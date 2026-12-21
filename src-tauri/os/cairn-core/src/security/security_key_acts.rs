@@ -1,43 +1,3 @@
-//! Security-key verification for the secret acts: a `secret_slot` supply, and
-//! the secret store's recovery-code issuance, reset and restore.
-//!
-//! Each act has its own typed, domain-separated encoding ([`SecretAct`]). The
-//! hash a key signs is the SHA-256 of that encoding, which opens with the act's
-//! domain and carries the single-use ceremony id and the installation and
-//! operator-credential scope. A supply also carries the card's shared material
-//! projection (`requests::materiality`), computed under the same ceremony id,
-//! so a label-only change to the card still verifies and a material one does
-//! not.
-//!
-//! # Secret-bearing input
-//!
-//! Supplied values and a typed recovery code never enter an encoding or any
-//! record. They are bound by a commitment salted with 32 random bytes the
-//! runner holds in memory for the ceremony's life only ([`SALTS`]), so neither
-//! the issued hash, nor the stored ceremony, nor the proof is an offline
-//! guessing oracle for a low-entropy secret. The native side keeps the bytes it
-//! read (the values, the backup) frozen and sends them again with the
-//! assertion; the runner recomputes the hash from what arrived and refuses any
-//! difference. A runner restart loses the salt, and the ceremony with it.
-//!
-//! # Verification is not authority
-//!
-//! [`verify`] checks the assertion and builds the operator's key-verified
-//! appearance without consuming anything. Both slot supplies and store acts
-//! consume the ceremony in a durable claim before touching the sealed file
-//! (`security_key_effect_claims::claim`). A slot's acceptance transaction
-//! settles that exact claim without consuming or advancing the counter again
-//! (`requests::supply_secret_slot_with_key_proof`).
-//!
-//! # Signers
-//!
-//! Every ceremony is issued for one [`Signer`]: an enrolled FIDO2 security
-//! key, or this Mac's enrolled Secure Enclave key, bound by id. A ceremony
-//! settles only on a [`PresentedProof`] from the signer it was issued for, so
-//! a FIDO2 assertion never answers a Mac key ceremony, nor the reverse. Only
-//! a FIDO2 key keeps a counter; a Mac key's replay defence is the ceremony's
-//! single-use consumption alone.
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
@@ -64,7 +24,6 @@ use zeroize::Zeroizing;
 use super::mac_key_verification::{self as mac_verifier, EnrolledMacKey};
 use super::security_key_verification::{self as verifier, Rejected};
 
-/// Which enrolled key the operator chose to sign an act with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Signer {
@@ -73,8 +32,6 @@ pub enum Signer {
     MacKey,
 }
 
-/// What a prepare hands the native side to sign: the challenge shape of the
-/// signer it was issued for, serialized bare.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum IssuedChallenge {
@@ -82,7 +39,6 @@ pub enum IssuedChallenge {
     MacKey(mac_key::Challenge),
 }
 
-/// What the native side presents for one act ceremony.
 #[derive(Debug, Clone)]
 pub enum PresentedProof {
     SecurityKey(ActAssertion),
@@ -112,8 +68,6 @@ impl From<mac_key::Assertion> for PresentedProof {
 
 const NOT_A_CEREMONY: &str = "That is not a key-approval ceremony";
 
-/// The version of every secret-act encoding. A verification record names it
-/// as the version of what its signature covered.
 pub const SECRET_ACT_ENCODING_VERSION: u32 = 1;
 
 const SLOT_SUPPLY_DOMAIN_V1: &[u8] = b"cairn.secret_slot.supply.security_key.v1\0";
@@ -122,19 +76,13 @@ const RESET_DOMAIN_V1: &[u8] = b"cairn.secret_store.reset.security_key.v1\0";
 const RESTORE_DOMAIN_V1: &[u8] = b"cairn.secret_store.restore.security_key.v1\0";
 const COMMITMENT_DOMAIN_V1: &[u8] = b"cairn.security_key.secret_commitment.v1\0";
 
-/// The credential the desktop operator's invokes carry; only an appearance
-/// proven with it may be raised by a key.
 pub(crate) const DESKTOP_OPERATOR_CREDENTIAL_REF: &str = "desktop_operator_credential";
 
-/// One secret act, as the key signs it. Borrowed: values and codes are never
-/// copied into it.
 pub enum SecretAct<'a> {
     SlotSupply {
-        /// SHA-256 of the card's material projection under this ceremony.
         request_projection: [u8; 32],
         scope: &'a str,
         name: &'a str,
-        /// The bound consumer, as `secret_slot::act_digest` encodes it.
         consumer: &'a str,
         audience: Option<&'a str>,
         source: &'a str,
@@ -154,8 +102,6 @@ pub enum SecretAct<'a> {
     },
 }
 
-/// A big-endian `u32` length and the bytes, the layout of
-/// `approvals::put_text` and the material projection.
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     let len = u32::try_from(bytes.len()).expect("secret act fields are far below 4 GiB");
     out.extend_from_slice(&len.to_be_bytes());
@@ -181,8 +127,6 @@ fn commitment(salt: &[u8; 32], fill: impl FnOnce(&mut Vec<u8>)) -> [u8; 32] {
 }
 
 impl SecretAct<'_> {
-    /// The canonical bytes for `ceremony` in `scope`. Secret inputs appear only
-    /// as their salted commitment.
     fn encode(&self, ceremony: &CeremonyId, scope: &SecurityKeyScope, salt: &[u8; 32]) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         out.extend_from_slice(match self {
@@ -234,7 +178,6 @@ impl SecretAct<'_> {
                 allow_older,
                 replace_existing,
             } => {
-                // A backup is sealed ciphertext: its digest reveals nothing.
                 out.extend_from_slice(&Sha256::digest(backup));
                 put_optional(&mut out, *file_name);
                 out.push(u8::from(*allow_older));
@@ -259,7 +202,9 @@ impl SecretAct<'_> {
 
 type SecretActSalts = HashMap<String, (Zeroizing<[u8; 32]>, i64)>;
 
-/// Each open secret-act ceremony's salt, in this process only.
+// WHY: salts live in this process only, so neither the issued hash, the stored ceremony nor the
+// proof is an offline guessing oracle for a low-entropy secret; a runner restart loses the
+// ceremony.
 static SALTS: Mutex<Option<SecretActSalts>> = Mutex::new(None);
 
 fn salts<T>(f: impl FnOnce(&mut SecretActSalts) -> T) -> T {
@@ -273,10 +218,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Issue a ceremony for `act`, superseding any other open one in the scope,
-/// and return what the native side asks the key to sign. Refused with nothing
-/// issued when the scope has no active key of the chosen signer: the operator
-/// chose the key, so the press fails rather than quietly asking for another.
 pub async fn prepare(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -303,12 +244,6 @@ pub async fn prepare(
     issued
 }
 
-/// Issue a ceremony whose key must sign `client_data_hash`, superseding any
-/// other open one in the scope, and return the challenge: for a security key
-/// with the scope's active credentials as its allow-list, for the Mac key
-/// bound to the scope's one active Mac key. Refused with nothing issued when
-/// the scope has no active key of that signer: the operator chose the key, so
-/// the press fails rather than quietly asking for another.
 pub(crate) async fn issue(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -388,8 +323,6 @@ async fn issue_at(
     Ok(challenge)
 }
 
-/// The scope's active Mac key after settling any forced removal due at `now`,
-/// so a key whose cooldown has passed is never bound or verified.
 async fn active_mac_key(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -399,7 +332,6 @@ async fn active_mac_key(
     mac_keys::active(db, scope).await
 }
 
-/// Issue an operator-act challenge with the actual persisted nonce and times.
 pub async fn prepare_operator_act(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -428,8 +360,6 @@ pub async fn prepare_operator_act(
     Ok((challenge, encoded.summary))
 }
 
-/// Rebuild the issued hash from current facts, verify the signature and
-/// spend the challenge before any handler is allowed to apply its act.
 pub async fn claim_operator_act(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -679,18 +609,13 @@ async fn verify_operator_act(
     Ok((verified, ceremony.context))
 }
 
-/// A verified, not yet consumed, key assertion for one act.
 #[derive(Debug, Clone)]
 pub struct VerifiedAct {
     pub proof: KeyProof,
     pub principal: PrincipalRef,
-    /// The desktop operator's appearance raised by the key: the record names
-    /// the ceremony, the enrolment reference, the algorithm and the hash.
     pub appearance: AppearanceSnapshot,
 }
 
-/// Why a presented assertion did not verify. `Changed` means the act's
-/// arguments or its card's material facts differ from what was issued.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     Changed,
@@ -714,8 +639,6 @@ impl From<Refusal> for String {
     }
 }
 
-/// The desktop operator's credential-proven appearance, the only one a key
-/// may raise: direct, over the authenticated desktop, by the machine.
 pub(crate) fn desktop_template(template: &AppearanceSnapshot) -> Result<(), String> {
     let evidence = template.evidence();
     let verification = &evidence.verification;
@@ -733,10 +656,6 @@ pub(crate) fn desktop_template(template: &AppearanceSnapshot) -> Result<(), Stri
     Ok(())
 }
 
-/// Check `presented` against the ceremony issued for `expected` and `act`,
-/// recomputed from the arguments that arrived now, and raise `template` with
-/// the key's verification. Consumes nothing; a failed check ends the
-/// ceremony so it can never complete later.
 pub async fn verify(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -748,14 +667,12 @@ pub async fn verify(
     let refused = |why: &str| Refusal::Refused(why.to_string());
     desktop_template(template).map_err(Refusal::Refused)?;
     let id = CeremonyId::parse(presented.ceremony_id()).ok_or_else(|| refused(NOT_A_CEREMONY))?;
-    // Taken, not read: whatever follows, this ceremony is never verified
-    // again, so a duplicate completion cannot reach the effect.
+    // WHY: taken, not read: whatever follows, this ceremony is never verified again, so a
+    // duplicate completion cannot reach the effect.
     let salt = salts(|salts| salts.remove(id.as_str()));
     let ceremony = open_ceremony(db, scope, &id, expected.purpose()).await?;
-    // No salt: another completion of this tap already took it, or the runner
-    // restarted. The ceremony is left alone: ending it here would let a
-    // duplicate submission spoil the completion that holds the salt, and
-    // without the salt nothing else can verify it before it expires.
+    // WHY: no salt means another completion of this tap took it, or the runner restarted. Ending
+    // the ceremony here would let a duplicate submission spoil the completion that holds the salt.
     let Some((salt, _)) = salt else {
         return Err(refused(
             "This security-key approval is already in use, or Cairn restarted after the key was asked; nothing was done by this request. Press again if nothing happened",
@@ -776,8 +693,6 @@ async fn burn(db: &LocalDb, scope: &SecurityKeyScope, id: &CeremonyId, why: Burn
     }
 }
 
-/// The ceremony `id`, still open, unexpired and issued for `purpose`. Any
-/// other state ends it, so it can never complete later.
 async fn open_ceremony(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -804,11 +719,6 @@ async fn open_ceremony(
     Ok(ceremony)
 }
 
-/// Verify `presented` against an open ceremony of `purpose`, and raise
-/// `template` with the key's verification. Consumes nothing; any failure ends
-/// the ceremony. For acts whose issued hash the runner can recheck at
-/// settlement without a held secret, such as an operator request's material
-/// projection, which settlement recomputes from the facts standing then.
 pub(crate) async fn verify_issued(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -823,9 +733,6 @@ pub(crate) async fn verify_issued(
     verify_ceremony(db, scope, id, &ceremony, presented, template).await
 }
 
-/// The named encoding a ceremony's issued hash covers, read from the
-/// ceremony itself so a caller can never label one act's signature as
-/// another's. Enrollment ceremonies sign no act.
 fn coverage(context: &CeremonyContext) -> Option<SignedCoverage> {
     match context {
         CeremonyContext::OperatorAct {
@@ -907,8 +814,6 @@ async fn verify_ceremony(
     })
 }
 
-/// A FIDO2 assertion over the ceremony's hash by an active security key whose
-/// counter, when it keeps one, rises.
 async fn verify_security_key(
     db: &LocalDb,
     scope: &SecurityKeyScope,
@@ -978,10 +883,6 @@ async fn verify_security_key(
     Ok((record, proof))
 }
 
-/// Both halves of a Mac key signature over the ceremony's hash, by the one
-/// key the ceremony was bound to, which must still be the scope's active Mac
-/// key once any forced removal due now has settled. The signed message names
-/// the key by its bare record id.
 #[allow(clippy::too_many_arguments)]
 async fn verify_mac_key(
     db: &LocalDb,
@@ -1037,8 +938,6 @@ async fn verify_mac_key(
         ceremony_id: id.clone(),
         key_id: key.id,
         algorithm: ProofKeyAlgorithm::P256MlDsa65,
-        // macOS `.userPresence` gated the signing; which factor answered is
-        // not recorded.
         user_verified: true,
         sign_count: 0,
         coverage,
@@ -1055,8 +954,6 @@ fn rejected_message(rejected: Rejected) -> String {
     format!("{rejected}; nothing was done")
 }
 
-/// End a verified ceremony whose settlement failed, so it cannot complete
-/// later. Best effort: an open ceremony also expires on its own.
 pub async fn abandon(db: &LocalDb, scope: &SecurityKeyScope, id: &CeremonyId) {
     if let Err(error) = ceremonies::burn(db, scope, id, Burn::Failed, now_ms()).await {
         log::warn!("an unsettled security-key ceremony could not be ended: {error}");

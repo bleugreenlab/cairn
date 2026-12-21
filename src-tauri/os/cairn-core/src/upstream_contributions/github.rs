@@ -1,44 +1,31 @@
-//! One read of an upstream pull request, with a deadline.
-
 use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::github::cli::UpstreamRepo;
 
-/// How long a read of the PR may take before filing refuses as unreachable.
 pub(crate) const READ_DEADLINE: Duration = Duration::from_secs(15);
 
-/// A pull request as GitHub reports it, reduced to what stewardship uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UpstreamPr {
     pub number: i64,
     pub title: String,
     pub url: String,
-    /// `open`, `closed` or `merged`; a draft is `open` with `draft` set.
     pub state: String,
     pub draft: bool,
     pub merge_commit_sha: Option<String>,
-    /// GitHub's `merged_at` for a merged PR, `closed_at` for a closed one.
     pub settled_at: Option<String>,
-    /// `owner/name` of the base repository and the base branch.
     pub base_repository: String,
     pub base_ref: String,
-    /// `owner/name` of the head repository; `None` when GitHub reports the
-    /// head repository deleted.
     pub head_repository: Option<String>,
     pub head_ref: String,
     pub head_sha: String,
     pub body: String,
 }
 
-/// Why a read gave no answer: the value was fine, GitHub was not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReadError {
-    /// GitHub did not answer inside [`READ_DEADLINE`], or `gh` failed to run
-    /// or answered with something other than a pull request.
     Unreachable(String),
-    /// GitHub answered that there is no such pull request.
     NotFound,
 }
 
@@ -89,7 +76,6 @@ struct WireRepo {
     full_name: String,
 }
 
-/// Parse `gh api repos/<o>/<n>/pulls/<n>`'s answer.
 pub(crate) fn parse(json: &str) -> Result<UpstreamPr, String> {
     let wire: WirePr =
         serde_json::from_str(json).map_err(|error| format!("unreadable pull request: {error}"))?;
@@ -150,7 +136,6 @@ async fn read(command: std::process::Command) -> Result<Vec<u8>, ReadError> {
     Ok(output.stdout)
 }
 
-/// Read the pull request, giving up at [`READ_DEADLINE`].
 pub(crate) async fn read_pr(upstream: &UpstreamRepo, number: i64) -> Result<UpstreamPr, ReadError> {
     let output = read(upstream.pr_read(number)).await?;
     parse(&String::from_utf8_lossy(&output)).map_err(ReadError::Unreachable)
@@ -485,7 +470,6 @@ fn activity_page_stream(
             {
                 continue;
             }
-            // Pending reviews have no submission time and are not activity.
             let Some(created_at) = wire.submitted_at.or(wire.created_at) else {
                 continue;
             };
@@ -520,8 +504,8 @@ async fn operator_login(upstream: &UpstreamRepo) -> Result<String, String> {
     Ok(login.to_string())
 }
 
-// A successful lookup is process-wide. A failed lookup is remembered only
-// for this tick, so a logged-out host does not repeat it for each PR.
+// WHY: a failed lookup is remembered only for this tick, so a logged-out host does not repeat it
+// for each PR.
 pub(crate) type TickLogin = tokio::sync::OnceCell<Result<String, String>>;
 
 async fn cached_operator_login(upstream: &UpstreamRepo) -> Result<String, String> {

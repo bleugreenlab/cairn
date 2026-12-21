@@ -1,4 +1,3 @@
-//! Admission evidence computed from executor predicates, never policy candidates.
 use super::corpus::{Arrival, Machine};
 use super::protocol_era::PeerProtocolEra;
 use cairn_common::executor_protocol::{
@@ -39,7 +38,6 @@ pub(super) fn hard_violations(
             violations.push("selector");
         }
     }
-    // A selector is an explicit placement instruction, even for immobile work.
     if !entry.mobility.may_spill()
         && entry.pinned_machine.is_none()
         && entry.selector.is_none()
@@ -136,7 +134,6 @@ pub(super) fn claim(
     }
 }
 
-/// Reconstruct executor charges from source inputs, not policy-produced candidates.
 #[cfg(test)]
 pub(super) fn executor_need(
     era: PeerProtocolEra,
@@ -153,9 +150,6 @@ pub(super) fn executor_need(
     )
 }
 
-/// The admission need of `entry` on `machine` from source inputs alone: the recorded
-/// reservation with its measured stamp, and the era's judgement of the recorded admission kind
-/// against the machine's recorded peer. It takes no candidate, assignment or charge.
 pub(super) fn executor_need_with_options(
     era: PeerProtocolEra,
     entry: &Arrival,
@@ -222,8 +216,6 @@ pub(super) fn safety_key(entry: &Arrival, machine: &str) -> super::super::dispat
     )
 }
 
-/// Crossed facts are incomparable: the candidate may choose its priorities,
-/// but must not choose a host strictly dominated on every frozen safety fact.
 pub(super) fn strictly_safer(
     other: super::super::dispatcher::HardKey,
     chosen: super::super::dispatcher::HardKey,

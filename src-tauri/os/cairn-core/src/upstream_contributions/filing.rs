@@ -1,25 +1,3 @@
-//! Filing an execution that stewards an existing upstream pull request
-//! (`execution.contribution`).
-//!
-//! Every refusal is decided before anything is written, names its remedy and
-//! says that nothing was filed. A filing that passes them reads the PR once on
-//! GitHub, records it as an `upstream_contributions` row, files the
-//! `upstream_contribution` request's `adopt` act for the operator, and starts
-//! the execution held on that request's `done`: the round's branch exists only
-//! once the operator has accepted the adoption.
-//!
-//! The row's `filing_issue_id` names the PR's steward. A filing reserves the
-//! PR for the execution it is about to start, in the same transaction that
-//! checks no round of the PR is live on any issue, its own included; the
-//! reservation refuses every other filing, from any issue, until that
-//! execution exists. The transaction that inserts the execution moves the
-//! steward to the filing's issue, and refuses the insert when the reservation
-//! is no longer the execution's (it expired and another filing took it over),
-//! so only the reservation's holder ever starts a round. A filing that fails
-//! drops its own reservation, and the steward never moved. A filing refused
-//! by an earlier round's pending settlement finishes that settlement and
-//! claims once more (`refresh::claim_for_filing`).
-
 use std::future::Future;
 use std::path::Path;
 
@@ -39,21 +17,15 @@ use cairn_core_base::storage::LocalDb;
 
 const NOTHING_FILED: &str = "Nothing was filed.";
 
-/// The forms `execution.contribution` takes, for refusals and affordances.
 pub const CONTRIBUTION_FORMS: &str = "`owner/name#N`, the PR's URL, `#N` or `N`";
 
-/// The pull request a filer named. A project has one recorded upstream, so a
-/// bare number has one meaning: that upstream's PR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContributionRef {
-    /// `owner/name` when the filer wrote one, checked against the upstream.
     pub repository: Option<String>,
     pub number: i64,
 }
 
 impl ContributionRef {
-    /// Parse `owner/name#N`, a GitHub PR URL, `#N`, `N`, or a positive integer.
-    /// The error is the sentence after the key's name.
     pub fn parse(value: &serde_json::Value) -> Result<Self, String> {
         let refused = || format!("must name a pull request as {CONTRIBUTION_FORMS}");
         match value {
@@ -116,7 +88,6 @@ impl ContributionRef {
     }
 }
 
-/// The launch options `contribution` cannot be combined with.
 pub fn refuse_launch_options(
     branch: Option<BranchTarget>,
     continuity: Option<&Continuity>,
@@ -139,7 +110,6 @@ pub fn refuse_launch_options(
     Ok(())
 }
 
-/// The project facts filing checks a PR against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Followed {
     pub project_key: String,
@@ -149,7 +119,6 @@ pub(crate) struct Followed {
 }
 
 impl Followed {
-    /// The upstream and its followed default branch, or why there is none.
     pub(crate) fn require(&self) -> Result<(&str, &str), String> {
         let key = &self.project_key;
         let Some(upstream) = self.upstream.as_deref() else {
@@ -177,7 +146,6 @@ impl Followed {
     }
 }
 
-/// A named repository must be the upstream.
 pub(crate) fn refuse_other_repository(
     named: &ContributionRef,
     upstream: &str,
@@ -192,8 +160,6 @@ pub(crate) fn refuse_other_repository(
     }
 }
 
-/// What GitHub reported must be an open PR into the followed branch whose head
-/// is origin.
 pub(crate) fn refuse_pr(
     upstream: &str,
     default_branch: &str,
@@ -226,12 +192,9 @@ pub(crate) fn refuse_pr(
     Ok(())
 }
 
-/// A PR checked on GitHub and ready to file, or to preview.
 #[derive(Debug, Clone)]
 pub struct CheckedContribution {
     pub project_id: String,
-    /// Names the existing row when an earlier filing recorded the PR, else a
-    /// fresh id the filing's import uses.
     pub target: ContributionTarget,
     pub title: String,
     pub head_sha: String,
@@ -239,8 +202,6 @@ pub struct CheckedContribution {
 }
 
 impl CheckedContribution {
-    /// One sentence saying what is adopted: the PR, its head at its commit,
-    /// and its base.
     pub fn adopting(&self) -> String {
         format!(
             "Adopting {} '{}': head {}:{} at {}, base {}:{}; waiting for the operator's adopt \
@@ -255,7 +216,6 @@ impl CheckedContribution {
         )
     }
 
-    /// [`Self::adopting`] for a preview, which writes nothing.
     pub fn would_adopt(&self) -> String {
         format!(
             "Would adopt {} '{}': head {}:{} at {}, base {}:{}; the execution would wait for the \
@@ -276,9 +236,6 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
-/// Check a named PR for filing on issue `issue` (`None` while the issue is
-/// still being created). Reads the project and makes one GitHub read; writes
-/// nothing, so a preview runs exactly this.
 pub async fn check(
     orch: &Orchestrator,
     project_key: &str,
@@ -375,8 +332,6 @@ pub async fn check(
     })
 }
 
-/// The refusal for a filing of `pr` from `issue_id` while `round` is live:
-/// a PR has one live round at a time, whichever issue files the next.
 fn round_is_live(pr: &str, round: &store::LiveRound, issue_id: Option<&str>) -> String {
     let execution = cairn_uri::build_issue_execution_uri(
         &round.project_key,
@@ -412,8 +367,8 @@ pub(crate) async fn remembered_conn(
 ) -> cairn_core_base::storage::DbResult<Option<ContributionRef>> {
     use cairn_core_base::storage::RowExt;
 
-    // A durable steward row can stand in for its offloaded snapshot. Compare
-    // sequences so an older, still-local round cannot hide the newer one.
+    // WHY: a durable steward row can stand in for its offloaded snapshot; sequences are compared
+    // so an older, still-local round cannot hide the newer one.
     let mut rows = conn
         .query(
             "SELECT e.snapshot, NULL AS upstream, NULL AS pr, e.seq, 1 AS from_snapshot,
@@ -474,8 +429,6 @@ pub(crate) async fn admit_plain_launch(db: &LocalDb, issue_id: &str) -> Result<(
     Ok(())
 }
 
-/// Resolve and validate a contribution before an executions append can write
-/// a parent, reserve the PR, or file an adoption request.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_round(
     orch: &Orchestrator,
@@ -526,8 +479,6 @@ pub async fn prepare_round(
     .map(Some)
 }
 
-/// Check caller-authored gates before claiming a PR. The insert repeats
-/// admission against its transaction, including gates filed concurrently.
 pub async fn check_round_after(
     orch: &Orchestrator,
     project_key: &str,
@@ -567,13 +518,9 @@ pub async fn check_round_after(
     .map_err(|error| error.to_string())
 }
 
-/// Why the composer cannot start a stewardship round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerRefusal {
-    /// The invoke carries no operator authority. Only the operator files a
-    /// round's adoption request without a run.
     NotOperator,
-    /// The round itself cannot start; the sentence says why and what to do.
     Refused(String),
 }
 
@@ -595,7 +542,6 @@ impl From<String> for ComposerRefusal {
     }
 }
 
-/// A stewardship round the composer checked, with the operator who starts it.
 pub struct ComposerRound {
     checked: CheckedContribution,
     operator: OperatorOrigin,
@@ -615,15 +561,6 @@ impl std::fmt::Debug for ComposerRound {
     }
 }
 
-/// The composer's check of a launch on an issue that stewards an upstream PR,
-/// before any seed validation or launch can write: `None` for an issue that
-/// stewards nothing, which launches as it always has; otherwise the PR checked
-/// on GitHub and ready to file. The composer's own refusals come first, then
-/// the operator, then the one GitHub read.
-///
-/// `operator` resolves the invoke's operator (`None` for a caller without
-/// operator authority). It is called only once the issue is known to steward
-/// a PR, so resolving it can never fail an ordinary launch.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_composer_round(
     orch: &Orchestrator,
@@ -702,7 +639,6 @@ pub async fn prepare_composer_round(
     Ok(Some(ComposerRound { checked, operator }))
 }
 
-/// An issue's project key and number.
 async fn issue_address(db: &LocalDb, issue_id: &str) -> Result<(String, i32), String> {
     let issue_id = issue_id.to_string();
     db.read(move |conn| {
@@ -727,12 +663,6 @@ async fn issue_address(db: &LocalDb, issue_id: &str) -> Result<(String, i32), St
     .ok_or_else(|| format!("The issue no longer exists. {NOTHING_FILED}"))
 }
 
-/// File the round the composer prepared ([`prepare_composer_round`]) for the
-/// operator who started it: the same claim, frozen `adopt` and held launch an
-/// agent's filing makes, with the operator as the adoption's filer. The issue,
-/// its number and the recipe are resolved here from `issue_id`, never from
-/// caller text. The launched execution is held with no jobs until the
-/// operator accepts the adoption.
 pub async fn file_composer_round(
     orch: &Orchestrator,
     round: ComposerRound,
@@ -781,17 +711,12 @@ pub async fn file_composer_round(
     Ok(started.execution)
 }
 
-/// A named contribution on an issue filing, with the run filing it: its
-/// `adopt` act is filed for that run.
 #[derive(Debug, Clone)]
 pub struct ContributionFiling {
     pub named: ContributionRef,
     pub filer: CallbackRequest,
 }
 
-/// Whether `recipe_id` can steward a PR: a builder node followed by a terminal
-/// PR node, which the `update` act replaces, and a review that writes the
-/// verdict every `update` is gated on. Writes nothing.
 pub async fn check_recipe(
     orch: &Orchestrator,
     project_id: &str,
@@ -806,8 +731,6 @@ pub async fn check_recipe(
     crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await
 }
 
-/// The execution a contribution filing starts: its id, minted before the
-/// `adopt` request that names it, and the PR it stewards.
 #[derive(Debug, Clone)]
 pub struct ContributionLaunch {
     execution_id: String,
@@ -827,7 +750,6 @@ impl ContributionLaunch {
     }
 }
 
-/// The `after` clause holding an execution until `request_uri` is done.
 fn adopted_gate(request_uri: &str) -> Result<Vec<crate::routes::TriggerClause>, String> {
     crate::execution::gates::authoring::parse_authored_after(
         Some(&serde_json::json!([
@@ -838,12 +760,6 @@ fn adopted_gate(request_uri: &str) -> Result<Vec<crate::routes::TriggerClause>, 
     )
 }
 
-/// Reserve `pr` for its filing issue and `execution_id` through `claim`, then
-/// run `launch`, which starts that execution on the reserved row. The
-/// launch's insert settles the reservation, making the filing issue the
-/// steward, and is refused if the reservation is no longer its own. A launch
-/// that fails drops the reservation if this filing still holds it, leaving
-/// the steward as it was.
 async fn launch_claimed<T, Fut>(
     db: &LocalDb,
     pr: &store::ImportedPr,
@@ -936,9 +852,6 @@ where
     })
 }
 
-/// File `checked` on issue `number`: reserve the PR, file the `adopt` act, and
-/// start the execution held on its `done`. A launch that fails withdraws the
-/// request it filed and hands the PR back to the steward it had.
 #[allow(clippy::too_many_arguments)]
 pub async fn file(
     orch: &Orchestrator,
@@ -968,8 +881,6 @@ pub async fn file(
     .await
 }
 
-/// Run the append adapter's optional parent update only after the PR claim
-/// succeeds. A claim refusal must not reparent the issue.
 #[allow(clippy::too_many_arguments)]
 pub async fn file_after_claim(
     orch: &Orchestrator,
@@ -1071,9 +982,6 @@ async fn file_after_claim_as(
     Ok(started)
 }
 
-/// File the round's `adopt` act and start the execution held on its `done`.
-/// A start that fails withdraws the request: a run's filing as its own
-/// withdrawal, an operator's as exactly the one contribution it made.
 #[allow(clippy::too_many_arguments)]
 async fn adopt_and_start(
     orch: &Orchestrator,
@@ -1343,8 +1251,6 @@ mod tests {
         assert!(remembered_in(r#"{"contribution":{}}"#).is_err());
     }
 
-    /// A project with issues 1 (`issue-a`), 2 and 3, and PR 5780 recorded as
-    /// stewarded by issue 1 between its rounds: no execution is live on it.
     async fn stewarded() -> (tempfile::TempDir, std::sync::Arc<LocalDb>) {
         let root = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(root.path().join("filing.db"))
@@ -1406,7 +1312,6 @@ mod tests {
         }
     }
 
-    /// [`launch_claimed`] on the store's own claim, which finishes nothing.
     async fn under_claim<T, Fut>(
         db: &LocalDb,
         pr: &store::ImportedPr,
@@ -1428,7 +1333,6 @@ mod tests {
         launch_claimed(db, pr, execution_id, claim, launch).await
     }
 
-    /// The `filing_issue_id` column as stored.
     async fn steward(db: &LocalDb) -> Option<String> {
         store::get(db, "row")
             .await
@@ -1437,14 +1341,10 @@ mod tests {
             .filing_issue_id
     }
 
-    /// The steward a refresh resolves against.
     async fn committed(db: &LocalDb) -> Option<String> {
         store::committed_steward(db, "row").await.unwrap()
     }
 
-    /// Start the execution `execution_id` on `issue`, stewarding the PR, as
-    /// the launch's insert does: the reservation settles in the transaction
-    /// that inserts the execution, or the insert is refused.
     async fn start(db: &LocalDb, issue: &str, execution_id: &str, seq: i64) -> Result<(), String> {
         let (issue, execution_id) = (issue.to_string(), execution_id.to_string());
         db.write(move |conn| {
@@ -1502,8 +1402,6 @@ mod tests {
         );
         assert_eq!(steward(&db).await.as_deref(), Some("issue-a"));
         assert_eq!(committed(&db).await.as_deref(), Some("issue-a"));
-        // The failed filing's reservation is gone: the steward's own next
-        // round files at once.
         under_claim(&db, &filed_from("issue-a"), "execution-a2", |_| async {
             start(&db, "issue-a", "execution-a2", 2).await
         })
@@ -1517,7 +1415,6 @@ mod tests {
         let (_root, db) = stewarded().await;
         let db = &*db;
         under_claim(db, &filed_from("issue-b"), "execution-b", |_| async {
-            // Issue 3 files after issue 2's claim, before its execution exists.
             let refused = under_claim(db, &filed_from("issue-c"), "execution-c", |_| async {
                 Ok::<_, String>(())
             })
@@ -1529,10 +1426,8 @@ mod tests {
                     && refused.contains(NOTHING_FILED),
                 "{refused}"
             );
-            // A provisional reservation is never the steward a refresh reads.
             assert_eq!(committed(db).await.as_deref(), Some("issue-a"));
             start(db, "issue-b", "execution-b", 2).await?;
-            // Once its execution exists, it is.
             assert_eq!(committed(db).await.as_deref(), Some("issue-b"));
             Ok(())
         })
@@ -1562,8 +1457,6 @@ mod tests {
         })
         .await
         .unwrap();
-        // The steward's own second filing, while its round is live, names
-        // that round and starts nothing.
         let refused = under_claim(db, &filed_from("issue-a"), "execution-a3", |_| async {
             start(db, "issue-a", "execution-a3", 3).await
         })
@@ -1576,9 +1469,6 @@ mod tests {
             "{refused}"
         );
         assert_eq!(live_executions(db).await, Some(1));
-        // Once that round has ended, the issue's next round files. The launch
-        // that starts it supersedes the ended round, as an issue keeps one
-        // canonical execution.
         db.execute(
             "UPDATE executions SET status='completed', lifecycle='superseded' \
              WHERE id='execution-a2'",
@@ -1595,9 +1485,6 @@ mod tests {
         assert_eq!(live_executions(db).await, Some(1));
     }
 
-    /// Issue 2's launch stalls past its reservation's lifetime, issue 3 takes
-    /// the PR over and starts its round, and then issue 2's launch resumes: its
-    /// insert is refused, so exactly one round is live and it is issue 3's.
     #[tokio::test]
     async fn a_filing_whose_expired_reservation_was_taken_over_cannot_start() {
         let (_root, db) = stewarded().await;
@@ -1622,11 +1509,6 @@ mod tests {
         assert_eq!(committed(db).await.as_deref(), Some("issue-c"));
     }
 
-    /// A filing passes the open-issue check and reserves, and then its issue
-    /// resolves before the launch (another finisher applying an earlier
-    /// round's settlement on it): the launch's insert is refused, so no
-    /// execution exists, the round stays where it was, the reservation is
-    /// dropped and another issue files at once.
     #[tokio::test]
     async fn a_filing_whose_issue_resolves_before_its_launch_starts_nothing() {
         let (_root, db) = stewarded().await;
@@ -1650,7 +1532,6 @@ mod tests {
         assert!(!execution_exists(db, "execution-a2").await);
         let row = store::get(db, "row").await.unwrap().unwrap();
         assert_eq!(row.filing_issue_id.as_deref(), Some("issue-a"));
-        // Within the reservation's lifetime: only a release reads Lost.
         assert_eq!(
             store::round_standing(db, "row", "execution-a2", 2)
                 .await
@@ -1665,11 +1546,6 @@ mod tests {
         assert_eq!(committed(db).await.as_deref(), Some("issue-b"));
     }
 
-    /// File `execution_id` from `issue` as one of two concurrent filings. Both
-    /// cross `claimed` once their claim has returned, a reserving filing inside
-    /// its launch and a refused one after its refusal, so neither execution
-    /// is inserted until both claims are decided: the loser meets the
-    /// winner's reservation, never its live round.
     async fn file_concurrently(
         db: &LocalDb,
         claimed: &tokio::sync::Barrier,
@@ -1690,10 +1566,6 @@ mod tests {
         filed
     }
 
-    /// Two filings from one issue each claim before either starts. Only the
-    /// claim's refusal of a held reservation keeps the second from reserving;
-    /// without it the insert-time check would refuse the first instead, with
-    /// a different message.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn of_two_simultaneous_filings_from_one_issue_one_starts() {
         let (_root, db) = stewarded().await;
@@ -1728,8 +1600,6 @@ mod tests {
         assert_eq!(live_executions(&db).await, Some(1));
     }
 
-    /// As above, from two issues: the loser is refused naming the winner's
-    /// issue, which becomes the steward.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn of_two_simultaneous_filings_from_different_issues_one_starts() {
         let (_root, db) = stewarded().await;
@@ -1774,8 +1644,6 @@ mod tests {
             matches!(claimed, store::Claim::Reserved { .. }),
             "{claimed:?}"
         );
-        // Issue 2's filing died before its execution existed; past the
-        // reservation's lifetime issue 3 reserves the PR.
         let mut late = filed_from("issue-c");
         late.observed_at_ms = 1 + store::RESERVATION_TTL_MS;
         let claimed = store::claim(&db, &late, "execution-c").await.unwrap();

@@ -1,19 +1,3 @@
-//! Offline, split-isolated placement research. The CLI never selects a policy.
-//!
-//! A frozen split is one self-contained file, `<split>.frozen.jsonl`: the verbatim extracted
-//! corpus JSONL followed by exactly one compact [`Baseline`] line. Three digests describe it:
-//! `corpora.<split>.sha256` is the plain byte SHA-256 of the whole file (what the evaluator
-//! snapshots and hashes, and what a returned envelope reports as `corpus_sha256`);
-//! `domain.baseline_digests.<split>_sha256` is the SHA-256 of the Baseline line's bytes; and the
-//! raw corpus digest, the SHA-256 of the corpus prefix, is what the Baseline and its embedded
-//! results record, so the file never has to contain its own digest.
-//!
-//! `run` reads nothing but that file. Every piece of policy it scores under (seeds, starvation
-//! bounds, unsupported-share ceiling, and the weight and imputation constants it checks) is the
-//! Baseline's [`Policy`]. The evaluator's whole-file digest check against its external frozen
-//! manifest is the trust root, and it re-enforces the hard gates from that manifest itself. So a
-//! baseline checkout or a candidate branched from the frozen base scores correctly while its
-//! in-tree registration is still the unfrozen template; only `freeze` reads that template.
 mod audit;
 pub mod corpus;
 pub mod engine;
@@ -34,10 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// The checked-in, unfrozen registration template, which `freeze` resolves against the
-/// production worktree it runs in. `run` never reads it.
 const REGISTRATION: &str = "bench/execution-placement/preregistration.json";
-/// Mirrors the weights `metrics` applies, which are code rather than data.
 const PRIORITY_WEIGHTS: [(&str, u64); 3] = [
     ("reviewCheck", 1),
     ("writeCheck", 2),
@@ -92,8 +73,6 @@ pub struct ResultEnvelope {
     pub per_trace: Vec<TraceResult>,
     pub command_class_coverage: corpus::Coverage,
 }
-/// The production base's same-split results, embedded as a frozen split file's final line.
-/// `raw_corpus_sha256` and every embedded result's `corpus_sha256` are the raw corpus digest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Baseline {
@@ -106,7 +85,6 @@ struct Baseline {
     #[serde(deserialize_with = "unique_seeds")]
     results: BTreeMap<u64, ResultEnvelope>,
 }
-/// Reads the seed-keyed baseline results, refusing a repeated seed instead of keeping the last.
 fn unique_seeds<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<BTreeMap<u64, ResultEnvelope>, D::Error> {
@@ -133,9 +111,6 @@ fn unique_seeds<'de, D: serde::Deserializer<'de>>(
     }
     deserializer.deserialize_map(Seeds)
 }
-/// The frozen runtime policy. Seeds, bounds and the unsupported ceiling are campaign data; the
-/// weights and imputation fields restate code constants so a file frozen under other semantics
-/// is refused rather than silently scored under these.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
@@ -166,7 +141,6 @@ fn validate_policy(policy: &Policy) -> Result<(), String> {
     }
     Ok(())
 }
-/// The policy `freeze` embeds: the template's registered values plus the tuning bounds.
 fn template_policy(
     manifest: &Value,
     starvation_bounds_ms: &BTreeMap<String, u64>,
@@ -189,8 +163,6 @@ struct FrozenSplit {
     corpus: Corpus,
     baseline: Baseline,
 }
-/// Shared-room functions a grouped replay runs and a placement_sim test reaches. `mark_granted`
-/// runs only when seeding grouped occupancy already running at capture, which no test covers.
 const SHARED_ROOM_FNS: [&str; 6] = [
     "configure",
     "recover",
@@ -199,7 +171,6 @@ const SHARED_ROOM_FNS: [&str; 6] = [
     "charge_offer",
     "resolve",
 ];
-/// Exercised (never candidate-editable) only when groups are configured.
 const SHARED_ROOM: &str = "src-tauri/os/cairn-core/src/fleet/dispatcher/shared_room.rs";
 fn push_absent(list: &mut Value, entry: String) -> Result<(), String> {
     let list = list
@@ -210,35 +181,22 @@ fn push_absent(list: &mut Value, entry: String) -> Result<(), String> {
     }
     Ok(())
 }
-/// What freeze discloses about one split beyond its digests. None of it is runtime policy.
 struct Disclosure {
     groups: usize,
     evidence: corpus::EvidenceCoverage,
     hard_key: corpus::EvidenceCoverage,
     release: corpus::ReleasePolicy,
     busy_seconds: f64,
-    /// Largest baseline unsupported share across seeds.
     unsupported_share: f64,
-    /// Arrivals per work class by requested selection: default, full, absent (no request join).
     requested_selection: BTreeMap<&'static str, [u64; 3]>,
-    /// Smallest and largest frozen offer latency across the split's traces.
     offer_latency_ms: (u64, u64),
-    /// Class-prior exposure of the split's arrivals and of its (arrival, machine) pairs.
     class_prior: [ExposureCounts; 2],
-    /// Arrivals by the origin of their joined durable request. Own-request provenance only: the
-    /// join can attach after the arrival and later subscribers can lift a seat, so no category is
-    /// a resolved seat.
     request_origin: corpus::RequestOriginCounts,
-    /// The split's peer-protocol basis, recorded versions and retired-feature requirements.
     peer_protocol: protocol_era::PeerProtocolInventory,
-    /// Command and residency counts over the split's stored arrivals and seeded occupants.
     admission: corpus::AdmissionKindEvidence,
     admission_model: corpus::AdmissionModel,
-    /// Rows of every registered runner-event kind inside the split's retained spans.
     runner_events: corpus::RunnerEventCoverage,
 }
-/// How one (arrival, machine) pair's recorded sizing compares with the class-prior charge that
-/// post-8490 production would apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exposure {
     Above,
@@ -246,9 +204,6 @@ enum Exposure {
     NoHardKeyRecord,
     NoProcessEvidenceRecord,
 }
-/// `above` is an upper bound within the evaluable pairs: the rationale's `sample_count` and
-/// `fallback`, which also suppress the class prior, are not in the corpus. `above` plus the
-/// unknown counts is the conservative corpus-level bound.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ExposureCounts {
     above: u64,
@@ -279,13 +234,6 @@ impl ExposureCounts {
         })
     }
 }
-/// Production's `charge_class_prior` raises unmeasured work whose demand is a class prior to
-/// `min(demand, prior_share_ceiling)`. The comparison is with the raw recorded charge, not the
-/// replayed one: the measured stamp only raises a charge and depends on machine capacity that
-/// changes mid-trace, so the raw charge over-approximates exposure in every reachable state.
-/// A pair the process fit refuses is not exposed to the charge.
-/// Only a missing record is unknown. A null budget or bound is what production saw, and
-/// `prior_share_ceiling` uses whichever is present, leaving the prior uncapped when neither is.
 fn class_prior_exposure(
     arrival: &corpus::Arrival,
     machine: &corpus::Machine,
@@ -309,8 +257,6 @@ fn class_prior_exposure(
     {
         return Ok(Exposure::NotAbove);
     }
-    // prior_share_ceiling reads only the budget and the service bound; every other capability
-    // is serde-defaulted.
     let capabilities: ExecutorCapabilities = serde_json::from_value(json!({
         "os": machine.os,
         "arch": machine.arch,
@@ -328,9 +274,6 @@ fn class_prior_exposure(
         Exposure::NotAbove
     })
 }
-/// Arrival and pair counts over every trace arrival and every corpus machine. An arrival is
-/// above if any pair is, else unknown if any pair is (a missing hard-key record first), else
-/// not above.
 fn class_prior_exposure_counts(corpus: &Corpus) -> Result<[ExposureCounts; 2], String> {
     let (mut arrivals, mut pairs) = (ExposureCounts::default(), ExposureCounts::default());
     for arrival in corpus.traces.iter().flat_map(|t| &t.arrivals) {
@@ -406,9 +349,6 @@ fn disclosure(
         ),
     })
 }
-/// Writes the shared-memory, process-evidence, hard-key-input, release and peer-protocol
-/// disclosures. Both splits come from one capture, so they must agree on the group configuration,
-/// the new base's first journal and the peer-protocol basis.
 fn disclose(manifest: &mut Value, tuning: &Disclosure, heldout: &Disclosure) -> Result<(), String> {
     if tuning.groups != heldout.groups {
         return Err("host memory groups differ between splits".into());
@@ -418,8 +358,8 @@ fn disclose(manifest: &mut Value, tuning: &Disclosure, heldout: &Disclosure) -> 
     {
         return Err("new base first journal differs between splits".into());
     }
-    // The engine paces zero-latency refusal retries 1 ms apart to guarantee termination. With a
-    // non-zero frozen latency that guard never binds; at zero it would shape corpus timings.
+    // WHY: the engine paces zero-latency refusal retries 1 ms apart to guarantee termination; at a
+    // zero frozen latency that pacing would shape corpus timings.
     if tuning.offer_latency_ms.0 == 0 || heldout.offer_latency_ms.0 == 0 {
         return Err("frozen offer latency is 0 ms, where the retry pacing guard would bind".into());
     }
@@ -433,8 +373,6 @@ fn disclose(manifest: &mut Value, tuning: &Disclosure, heldout: &Disclosure) -> 
     let ceiling = manifest["domain"]["max_unsupported_share"]
         .as_f64()
         .ok_or("registered max_unsupported_share is not a number")?;
-    // Headroom is how far the worst baseline seed sits below the ceiling; negative means the
-    // baseline itself would be reported unsupported_counterfactual.
     let unsupported = |d: &Disclosure| json!({"share": d.unsupported_share, "headroom": ceiling - d.unsupported_share});
     let share = |c: &corpus::EvidenceCoverage| {
         json!({
@@ -515,8 +453,6 @@ fn disclose(manifest: &mut Value, tuning: &Disclosure, heldout: &Disclosure) -> 
 fn frozen_name(split: Split) -> String {
     format!("{}.frozen.jsonl", split_name(split))
 }
-/// Separates a frozen split file into its corpus and Baseline and checks that they agree. No
-/// external digest is consulted here: the evaluator's whole-file digest is the trust root.
 fn open_frozen(bytes: &[u8], split: Split) -> Result<FrozenSplit, String> {
     let body = bytes
         .strip_suffix(b"\n")
@@ -550,7 +486,6 @@ fn open_frozen(bytes: &[u8], split: Split) -> Result<FrozenSplit, String> {
     }
     Ok(FrozenSplit { corpus, baseline })
 }
-/// Lays out a frozen split file and proves it reopens; returns it with its Baseline line digest.
 fn frozen_split(raw: &[u8], baseline: &Baseline) -> Result<(Vec<u8>, String), String> {
     if !raw.ends_with(b"\n") {
         return Err("extracted corpus must end with a newline".into());
@@ -647,7 +582,6 @@ fn simulate(corpus: &Corpus, seed: u64, multiplier: f64) -> Result<Vec<TraceRun>
         .map(|trace| engine::run_trace(corpus, trace, &model, seed, multiplier))
         .collect()
 }
-/// The only baseline-free measurement path is used while freezing the production base.
 fn evaluate(
     corpus: &Corpus,
     sha: &str,
@@ -734,7 +668,6 @@ fn finish_evaluation(
             command_class_coverage: coverage,
         });
     }
-    // Pooled expiration checks prevent many individually small regressions being concealed.
     let baseline = base.map(|b| &b.metrics).unwrap_or(&measured);
     failures.extend(metrics::gates(&measured, baseline, limits, None));
     let baseline = baseline.clone();
@@ -819,8 +752,6 @@ fn validate_result(result: &ResultEnvelope) -> Result<(), String> {
     }
     Ok(())
 }
-/// Scores one frozen split file under the policy its own Baseline carries, reading nothing
-/// else; the returned envelope's `corpus_sha256` is that file's digest.
 pub fn run_split(
     split: Split,
     frozen: &Path,
@@ -879,10 +810,6 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> Result<(), String> {
         true,
     )
 }
-/// Writes `<split>.frozen.jsonl` for both splits and the frozen campaign manifest,
-/// `preregistration.json`, into the extraction directory, outside the repository. The tuning
-/// file, its digests and the tuning-only starvation bounds are persisted in
-/// `preregistration.fragment.json` before any heldout byte is read.
 pub fn freeze(directory: &Path) -> Result<Value, String> {
     let mut manifest = registration()?;
     validate_registration(&manifest)?;
@@ -959,7 +886,6 @@ pub fn freeze(directory: &Path) -> Result<Value, String> {
             .require_journal_integrity()
             .map_err(|e| format!("{name}: {e}"))?;
         if split == Split::Heldout {
-            // Recomputed from the split files freeze was given, never read from a header.
             let separation = corpus::split_separation(
                 tuning_corpus.as_ref().ok_or("tuning split is not open")?,
                 &corpus,
@@ -1015,7 +941,6 @@ pub fn freeze(directory: &Path) -> Result<Value, String> {
         manifest["domain"]["baseline_digests"][format!("{name}_sha256")] = json!(baseline_sha);
         manifest["domain"]["corpus_id"] = json!(corpus_id);
         if split == Split::Tuning {
-            // The tuning-only guard is durable before the heldout file is opened.
             atomic_json(&directory.join("preregistration.fragment.json"), &manifest)?;
         }
     }
@@ -1191,7 +1116,6 @@ mod tests {
         unsafe_metrics
             .memory_safety_regressions_by_class
             .insert("reviewChecks".into(), 1);
-        // The same seed's baseline completed what the candidate did not.
         let shortfall = metrics::gates(&Metrics::default(), &m, &BTreeMap::new(), None);
         assert!(shortfall
             .iter()
@@ -1254,7 +1178,6 @@ mod tests {
         let path = directory.path().join("result.json");
         atomic_json(&path, &json!({"schema_version":1})).unwrap();
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
-        // Persisting onto a directory fails after creating and writing the temporary file.
         assert!(atomic_json(directory.path(), &json!({"schema_version":1})).is_err());
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         assert_eq!(read_json(&path).unwrap()["schema_version"], 1);
@@ -1265,7 +1188,6 @@ mod tests {
 mod envelope_tests {
     use super::*;
 
-    /// Builds a split's production baseline the way `freeze` does, for every registered seed.
     fn frozen_fixture(corpus: &Corpus, limits: &BTreeMap<String, u64>) -> (Vec<u8>, Baseline) {
         let raw = corpus.to_jsonl().unwrap();
         let raw_sha = corpus::sha256(&raw);
@@ -1290,7 +1212,6 @@ mod envelope_tests {
         };
         (raw, baseline)
     }
-    /// Appends a Baseline line without the consistency checks `frozen_split` applies.
     fn seal(raw: &[u8], baseline: &Baseline) -> Vec<u8> {
         let mut bytes = raw.to_vec();
         bytes.extend(serde_json::to_vec(baseline).unwrap());
@@ -1307,13 +1228,9 @@ mod envelope_tests {
         run_split(split, path, seed, None).unwrap_err()
     }
 
-    /// `freeze` reads each split through `Corpus::parse_jsonl`, which applies the shared era
-    /// validator before any baseline is computed. Seeded occupants are held to the same rule.
     #[test]
     fn freeze_input_refuses_post_cutoff_and_missing_queued_at_on_arrivals_and_seeded_occupants() {
         use corpus::{InitialRunning, SEAT_MODEL_CUTOFF_UNIX_MS};
-        /// Places the latest queue time at `queued_at`. Ordinary arrivals share one trace origin,
-        /// so they move together; a seeded occupant's clamped clock is free to move alone.
         fn latest_queued_at(mut corpus: Corpus, seeded: bool, queued_at: u64) -> Corpus {
             let trace = &mut corpus.traces[0];
             if seeded {
@@ -1375,7 +1292,6 @@ mod envelope_tests {
 
     #[test]
     fn frozen_split_file_checks_integrity_and_emits_all_three_measured_statuses() {
-        // The exported tuning file carries the mutation proof's name-tie and safety-dominance traces.
         let mut corpus = engine::tests::campaign_fixture();
         let temporary = tempfile::tempdir().unwrap();
         let directory = temporary.path();
@@ -1383,7 +1299,6 @@ mod envelope_tests {
         let (raw, baseline) = frozen_fixture(&corpus, &limits);
         let tuning_disclosure = disclosure(&corpus, &baseline.results).unwrap();
         let (frozen, baseline_sha) = frozen_split(&raw, &baseline).unwrap();
-        // The corpus is the file's verbatim prefix and nothing inside records the file's digest.
         let frozen_sha = corpus::sha256(&frozen);
         assert!(frozen.starts_with(&raw));
         assert_ne!(frozen_sha, baseline.raw_corpus_sha256);
@@ -1409,10 +1324,6 @@ mod envelope_tests {
         let ok = run_split(Split::Tuning, &path, 0, Some("fixture".into())).unwrap();
         assert_eq!(ok.status, "ok");
         assert_eq!(ok.corpus_sha256, frozen_sha);
-        // Requested selection is disclosed provenance only: the service model, placements,
-        // metrics, gates and reservation digests must not move with it. Only CPU timing varies.
-        // Seeded occupants are arrivals too, so the shared base carries one, and every variant
-        // differs from the others only in the value set on arrivals and seeded occupants alike.
         let mut seeded = corpus.clone();
         let mut resident = seeded.traces[0].arrivals[0].clone();
         resident.id = "inertness-resident".into();
@@ -1459,7 +1370,6 @@ mod envelope_tests {
             (service, value)
         };
         let default = inert(Some(corpus::RequestedSelectionProvenance::Default));
-        // Equal variants prove nothing unless the shared seeded base actually replays.
         assert_eq!(default.1["status"], "ok");
         assert!(default.1["per_trace"][0]["raw"]["seeded_entries"]
             .as_array()
@@ -1472,9 +1382,6 @@ mod envelope_tests {
         );
         assert_eq!(inert(None), default);
 
-        // Class-prior exposure on two machines. m1 carries one case per arrival; m2 holds a
-        // capped pair below the recorded charge for every arrival but the last, which has no
-        // records there, so arrival precedence (above, then unknown, then not above) shows.
         {
             use crate::placement_facts::HardKeyFacts;
             use crate::resource_profiles::{ProcessDemand, ProcessEvidence, SlotTree};
@@ -1530,11 +1437,8 @@ mod envelope_tests {
                 }
                 arrival
             };
-            // Budget cap 48 GiB leaves the 8 GiB prior above the recorded 1 GiB.
             let above = case(Some(facts(Some(64 * GIB), None)), true);
-            // A 1 GiB service bound caps the prior at 768 MiB, under the recorded 1 GiB.
             let below = case(Some(facts(Some(64 * GIB), Some(GIB))), true);
-            // Both caps null: evaluable, and production charges the prior uncapped.
             let uncapped = case(Some(facts(None, None)), true);
             let no_hard_key = case(None, true);
             let mut own_evidence = above.clone();
@@ -1543,8 +1447,6 @@ mod envelope_tests {
             let mut above_only_here = above.clone();
             above_only_here.hard_key_facts_by_machine.remove(&m2);
             above_only_here.process_evidence_by_machine.remove(&m2);
-            // A tree measured at m1's slot width stamps the replayed charge to 32 GiB, above the
-            // prior, yet the pair stays above: exposure compares with the raw recorded 1 GiB.
             let mut stamped = above.clone();
             stamped
                 .process_evidence_by_machine
@@ -1587,8 +1489,6 @@ mod envelope_tests {
             );
         }
 
-        // Every integrity failure is an error, never a policy outcome. The file must also be
-        // self-consistent, since the run has no registration to fall back on.
         let probe = directory.join("probe.jsonl");
         assert!(run_split(Split::Tuning, directory, 0, None)
             .unwrap_err()
@@ -1678,7 +1578,6 @@ mod envelope_tests {
             .gate_failures
             .iter()
             .all(|g| g.scope == "aggregate" && g.trace_id.is_none()));
-        // The service model pools evidence across traces, so every trace loses its history.
         for trace in &mut corpus.traces {
             trace.service_evidence.clear();
             for arrival in &mut trace.arrivals {
@@ -1713,7 +1612,6 @@ mod envelope_tests {
             &heldout_frozen,
             &heldout_baseline_sha,
         );
-        // The fixture manifest carries freeze's disclosures with the fixture's real values.
         let template_paths = manifest["domain"]["exercised_paths"].clone();
         let template_allowlist = manifest["allowlisted_paths"].clone();
         let mut split_groups = disclosure(&heldout, &heldout_baseline.results).unwrap();
@@ -1757,7 +1655,6 @@ mod envelope_tests {
         assert_eq!(exposed["arrivals"], arrivals.to_json());
         assert_eq!(exposed["pairs"], pairs.to_json());
         let arrival_count: usize = heldout.traces.iter().map(|t| t.arrivals.len()).sum();
-        // Hand-built arrivals retain no request join, so every one counts as no_join.
         assert_eq!(
             manifest["domain"]["request_origin_evidence"]["heldout"],
             json!({"request_origin_requested_cadence": 0, "request_origin_ordinary": 0,
@@ -1784,7 +1681,6 @@ mod envelope_tests {
             era["heldout"],
             heldout.peer_protocol_inventory().unwrap().to_json()
         );
-        // The hand-built fixtures require no peer feature: nothing is derived or exercised.
         assert_eq!(
             era["heldout"]["basis"],
             engine::tests::HISTORICAL_FIXTURE_PEER_PROTOCOL
@@ -1854,7 +1750,6 @@ mod envelope_tests {
             atomic_json(&path.join("heldout_ok.json"), &heldout_ok).unwrap();
             atomic_json(&path.join("gate_failed.json"), &failed).unwrap();
             atomic_json(&path.join("unsupported_counterfactual.json"), &unsupported).unwrap();
-            // Runtime fixtures: the self-contained frozen files the native CLI scores.
             atomic_write(&path.join(frozen_name(Split::Tuning)), &frozen, true).unwrap();
             atomic_write(
                 &path.join(frozen_name(Split::Heldout)),

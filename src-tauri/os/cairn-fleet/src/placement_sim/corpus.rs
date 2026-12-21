@@ -1,4 +1,3 @@
-//! Allow-listed, split-local inputs to the placement simulator.
 use crate::runner_events::RunnerEventKind;
 use cairn_common::executor_protocol::{
     CellCommandClass, LearnedResourceEstimate, MachineRole, PlacementMobility, PlacementWorkClass,
@@ -11,13 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const SCHEMA_VERSION: u32 = 1;
-/// Conservative deployment boundary: 2026-12-07T06:13:00Z.
 pub const SEAT_MODEL_CUTOFF_UNIX_MS: u64 = 1_796_623_980_000;
-/// Explicitly invented epoch for synthetic fixtures, never recorded journal evidence.
 pub const SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS: u64 = QUEUED_AT_EPOCH_FLOOR_UNIX_MS;
-/// Corpus domain begins 2025-01-01T00:00:00Z; smaller values are not accepted as absolute times.
 pub const QUEUED_AT_EPOCH_FLOOR_UNIX_MS: u64 = 1_735_689_600_000;
-/// The purge separating the last tuning outcome from the first heldout region.
 pub const PURGE_GAP_MS: u64 = 3_600_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +21,6 @@ pub enum SeatModel {
     Pre1502,
 }
 
-/// Joined durable request origin, not arrival-time subscription or resolved seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestOrigin {
@@ -74,19 +68,13 @@ pub enum Split {
     Heldout,
 }
 
-/// Replay preserves recorded sizing rather than reconstructing per-machine resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SizingEra {
     #[serde(rename = "pre-8490")]
     Pre8490,
 }
-/// How `Arrival::admission_kind` was derived. Required, with no default and no other variant: a
-/// corpus written under any other derivation fails to load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionModel {
-    /// `admission_kind_of_attempt` over the journal's persisted `attempt_id`, constant across an
-    /// entry's rows: the residency-acquire sentinel is `Residency`, every other non-empty id is
-    /// `Command`. The raw id is never stored.
     #[serde(rename = "attempt-sentinel-v1")]
     AttemptSentinelV1,
 }
@@ -98,12 +86,7 @@ pub struct CorpusHeader {
     pub schema_version: u32,
     pub sizing_era: SizingEra,
     pub seat_model: SeatModel,
-    /// The extracting build's `EXECUTOR_PROTOCOL_VERSION`, not a measured journal-writer version.
-    /// No preflight binds those builds. Recorded versions above this basis are refused by
-    /// `protocol_era`; per-runner journaling is needed to establish the writer's actual protocol.
-    /// Required, with no default.
     pub peer_protocol_basis: u32,
-    /// Required, with no default.
     pub admission_model: AdmissionModel,
     pub split: Split,
     pub flags: Vec<Derivation>,
@@ -113,8 +96,6 @@ pub struct CorpusHeader {
     pub evidence_coverage: EvidenceCoverage,
     pub hard_key_input_coverage: EvidenceCoverage,
     pub release_policy: ReleasePolicy,
-    /// Every registered runner-event kind and its rows observed inside this split. Required, with
-    /// no default: zero is an observation.
     pub runner_events: RunnerEventCoverage,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -211,7 +192,6 @@ pub struct Selector {
     pub os: Option<String>,
     pub required_toolchains: Vec<String>,
 }
-/// Requested intent, not effective scope: default can execute a partial or whole suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum RequestedSelectionProvenance {
@@ -224,7 +204,6 @@ pub enum RequestedSelectionProvenance {
 pub struct Arrival {
     pub id: String,
     pub at_ms: u64,
-    /// Recorded journal created_at, retained unchanged across trace rebasing.
     pub queued_at_unix_ms: u64,
     pub request_origin: RequestOrigin,
     pub waiting_since_ms: u64,
@@ -234,9 +213,7 @@ pub struct Arrival {
     pub priority: CellPriority,
     pub work_class: PlacementWorkClass,
     pub command_class: CellCommandClass,
-    /// Under the header's `AdmissionModel`; required, with no default.
     pub admission_kind: CellAdmissionKind,
-    /// Requested intent, not proof of the targets actually executed; absent without a request join.
     #[serde(rename = "requestedSelection")]
     pub requested_selection: Option<RequestedSelectionProvenance>,
     pub mobility: PlacementMobility,
@@ -253,8 +230,6 @@ pub struct Arrival {
     pub selector: Option<Selector>,
     pub pinned_machine: Option<String>,
     pub home_machine: Option<String>,
-    /// Feature names exactly as the journal recorded them, read only through the corpus's
-    /// `PeerProtocolEra`: a name retired since capture stays in the bytes unchanged.
     pub required_peer_features: Vec<String>,
     pub verdict_platforms: Vec<String>,
     pub historical_machine: Option<String>,
@@ -293,7 +268,6 @@ pub struct MachineEvent {
     pub kind: MachineEventKind,
     pub capacity: Option<Machine>,
 }
-/// Runner-event kinds the replay turns into machine state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeledRunnerEvent {
@@ -302,34 +276,23 @@ pub enum ModeledRunnerEvent {
     Drain,
     SelfUpdate,
 }
-/// Registered kinds the replay does not model, by what they record. Counted, never replayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IgnoredRunnerEvent {
     RunnerLifecycle,
     RuntimeHealth,
     DatabaseWriteHealth,
-    /// A machine that never attached: refused, or protocol-incompatible.
     ExecutorConnectionRefusal,
-    /// Probes and link resets; a reset's detach is its own `executor_detached` row.
     ExecutorLinkDiagnostics,
     ExecutorSubstrate,
     ListenerTransport,
-    /// Rows the runner-event writer dropped, which may include modeled kinds.
     JournalIntegrity,
     MemoryEvidence,
-    /// Database maintenance passes: retention and checkpoint folds.
     Retention,
     OperatorAction,
-    /// The installed runner's preview seed refreshes: host maintenance, not
-    /// placement.
     PreviewSeed,
-    /// An issue resolution's settlement latency: issue lifecycle, not
-    /// placement.
     IssueResolution,
-    /// Completed workload stop measurements, not a placement input.
     ResidentFloor,
-    /// A slow turn-end tail: agent lifecycle, not placement.
     TurnEndTail,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,9 +301,6 @@ pub enum RunnerEventClass {
     Modeled(ModeledRunnerEvent),
     Ignored(IgnoredRunnerEvent),
 }
-/// The one classification of the runner-event vocabulary, shared by extraction and corpus
-/// validation. It has no wildcard arm, so a newly registered kind does not compile until it is
-/// placed here.
 pub(crate) const fn runner_event_class(kind: RunnerEventKind) -> RunnerEventClass {
     use IgnoredRunnerEvent as I;
     use ModeledRunnerEvent as M;
@@ -383,18 +343,10 @@ pub(crate) const fn runner_event_class(kind: RunnerEventKind) -> RunnerEventClas
         K::TurnEndTailSlow => Ignored(I::TurnEndTail),
     }
 }
-/// Which `runner_events` rows a split's coverage counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunnerEventBoundary {
-    /// Rows whose `occurred_at_ms` lies in a retained trace's closed reach: from its region start
-    /// to the later of its trace end and its longest seeded occupant's recorded end. A row inside
-    /// several of the split's reaches counts once; excluded regions and state carried in from
-    /// before a reach are not counted.
     #[serde(rename = "retained-trace-spans-v1")]
     RetainedTraceSpansV1,
-    /// Rows outside every retained trace span of both splits: excluded regions, gaps between
-    /// regions and splits, and time before or after them. Disclosed once for the capture, never
-    /// replayed, and no completeness claim.
     #[serde(rename = "outside-retained-spans-v1")]
     OutsideRetainedSpansV1,
 }
@@ -412,7 +364,6 @@ pub struct RunnerEventCoverage {
     pub kinds: Vec<RunnerEventCount>,
 }
 impl RunnerEventCoverage {
-    /// One entry per registered kind, in `RunnerEventKind::ALL` order, counting `rows`.
     pub(crate) fn from_rows(
         rows: impl IntoIterator<Item = RunnerEventKind>,
     ) -> Result<Self, String> {
@@ -461,8 +412,6 @@ impl RunnerEventCoverage {
         }
         Ok(())
     }
-    /// A dropped-row gap inside the split's retained spans may hide attach, detach, drain or
-    /// self-update rows the replay depends on, so such a split cannot be frozen.
     pub fn require_journal_integrity(&self) -> Result<(), String> {
         let gaps: u64 = self
             .kinds
@@ -511,7 +460,6 @@ pub struct ServiceEvidence {
 pub struct Trace {
     pub id: String,
     pub split: Split,
-    /// Start relative to the extraction window, not the simulator clock.
     pub source_start_ms: u64,
     pub duration_ms: u64,
     pub offer_latency_ms: u64,
@@ -639,11 +587,9 @@ impl Corpus {
                 }
                 origin = Some(offset);
             }
-            // Seeded occupants clamp at_ms at zero when queued before the trace.
         }
         Ok(())
     }
-    /// Counts arrivals, not seeded occupants; a missing retained join is explicit no_join.
     pub fn request_origin_counts(&self) -> RequestOriginCounts {
         let mut counts = RequestOriginCounts::default();
         for arrival in self.traces.iter().flat_map(|trace| &trace.arrivals) {
@@ -661,9 +607,6 @@ impl Corpus {
         }
         counts
     }
-    /// Counts stored records, each once: every trace arrival and every seeded occupant of every
-    /// trace. An entry that arrives in one trace and is seeded into a later one, or is seeded
-    /// into two, is replayed in each and so is a record in each.
     pub fn admission_kind_evidence(&self) -> AdmissionKindEvidence {
         let mut evidence = AdmissionKindEvidence::default();
         for trace in &self.traces {
@@ -845,24 +788,15 @@ impl Exclusions {
         }
     }
 }
-/// Measured separation of one capture's two splits, recomputed from their stored records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SplitSeparation {
-    /// Latest source time any tuning member or seeded occupant reaches.
     pub tuning_reach_ms: Option<u64>,
     pub heldout_first_start_ms: Option<u64>,
     pub gap_ms: Option<u64>,
-    /// Tuning and heldout trace pairs whose reaches intersect.
     pub overlapping_trace_pairs: u64,
-    /// Member or seeded identities present in both splits, in either role.
     pub shared_identities: u64,
 }
-/// A retained trace's closed reach in source time: from its region start to the later of its
-/// trace end and its longest seeded occupant's recorded end, since that occupant's recorded
-/// service still runs there. Split files can come from outside freeze, so an end past `u64::MAX`
-/// is refused rather than wrapped or saturated. Runner-event counting and split separation both
-/// use this one interval.
 pub(crate) fn retained_reach(trace: &Trace) -> Result<(u64, u64), String> {
     let span = trace
         .initial_running
@@ -877,8 +811,6 @@ pub(crate) fn retained_reach(trace: &Trace) -> Result<(u64, u64), String> {
     })?;
     Ok((trace.source_start_ms, end))
 }
-/// The same reach in absolute journal time, where runner-event rows are stamped: shifted by the
-/// extraction origin, from which `source_start_ms` is measured.
 pub(crate) fn absolute_retained_reach(
     trace: &Trace,
     origin_unix_ms: u64,
@@ -903,7 +835,6 @@ fn trace_reaches(corpus: &Corpus) -> Result<Vec<TraceReach<'_>>, String> {
         .map(|trace| retained_reach(trace).map(|reach| (trace, reach)))
         .collect()
 }
-/// Every member and seeded identity of a split, with each role it plays and where.
 fn split_roles(corpus: &Corpus) -> Result<BTreeMap<&str, Vec<String>>, String> {
     let mut roles: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (trace, (start, end)) in trace_reaches(corpus)? {
@@ -922,10 +853,6 @@ fn split_roles(corpus: &Corpus) -> Result<BTreeMap<&str, Vec<String>>, String> {
     }
     Ok(roles)
 }
-/// The one split-isolation check, run at extraction and again at freeze on the files freeze is
-/// given. Refuses any member or seeded identity in both splits, any intersecting reaches, and a
-/// heldout start less than the purge hour after the last tuning reach, naming every offender.
-/// Identities, trace ids and source times are sanitized values.
 pub fn split_separation(tuning: &Corpus, heldout: &Corpus) -> Result<SplitSeparation, String> {
     if tuning.header.split != Split::Tuning
         || heldout.header.split != Split::Heldout
@@ -974,8 +901,6 @@ pub fn split_separation(tuning: &Corpus, heldout: &Corpus) -> Result<SplitSepara
     if !offenders.is_empty() {
         return Err(format!("splits are not isolated: {}", offenders.join("; ")));
     }
-    // Every check passed, so heldout starts at least the purge hour after the tuning reach and
-    // this subtraction cannot underflow.
     let gap_ms = tuning_reach_ms
         .zip(heldout_first_start_ms)
         .map(|(reach, start)| start - reach);

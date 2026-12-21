@@ -20,7 +20,6 @@ use cairn_common::executor_protocol::{
     LIVENESS_REFRESH_BOUND_MS,
 };
 
-/// A rotation authority whose durable record cannot be written.
 struct RefusingRotationControl;
 
 impl ListenerRotationControl for RefusingRotationControl {
@@ -49,11 +48,6 @@ impl ListenerRotationControl for RefusingRotationControl {
     }
 }
 
-/// The hold is the safety boundary, so a hold that cannot be persisted has
-/// to refuse the connection rather than be logged past. A machine admitted
-/// without one is handed the staged advertisement anyway and can then be
-/// cut over behind — exactly what the record exists to prevent — and no
-/// amount of logging keeps it from being stranded.
 #[test]
 fn a_connection_is_refused_when_its_cutover_hold_cannot_be_recorded() {
     let fleet = Fleet::default();
@@ -68,16 +62,11 @@ fn a_connection_is_refused_when_its_cutover_hold_cannot_be_recorded() {
         )
         .is_err());
 
-    // Refused outright rather than half-attached: nothing may be sent a
-    // staged pin it is not on the hook for, and a caller that sees an error
-    // must not find the machine attached anyway.
     assert_eq!(fleet.live_generation("dialed-in"), None);
     assert!(fleet.listener_rotation_gate_executor_ids().is_empty());
     assert!(fleet.undeclared_connected_executors().is_empty());
 }
 
-/// The colocated machine pins no listener certificate and places no hold,
-/// so a rotation record that cannot be written has no bearing on it.
 #[test]
 fn a_colocated_attach_survives_a_rotation_record_that_cannot_be_written() {
     let fleet = Fleet::default();
@@ -116,24 +105,10 @@ fn pending_listener_rotation_names_each_machine_and_its_presence_cause() {
     ]);
     assert_eq!(pending[0].name, "bglab-ub");
     assert_eq!(pending[1].name, "bglab-win");
-    // Connected but never declared: described by its own advertisement,
-    // because the live socket is the whole account of it.
     assert_eq!(pending[2].name, "executor-c");
-    // Neither enrolled nor connected: the gate was read against a fleet
-    // that has since changed.
     assert_eq!(pending[3].name, "executor-d");
 }
 
-/// The claim the whole design rests on, exercised as composition rather
-/// than as bookkeeping: a successor that has won a question does not get to
-/// run until the answer it displaced is confirmed dead.
-///
-/// Asserting only that the registry shows one holder would pass against the
-/// exact defect this guards. The registry showing one item is compatible
-/// with two items running — that is precisely what a fire-and-forget cancel
-/// produces — so what is asserted here is that the gate is still closed
-/// while the death is unconfirmed, and opens on the terminal outcome and
-/// nothing else.
 #[tokio::test]
 async fn a_successor_does_not_run_until_what_it_displaced_is_confirmed_dead() {
     let fleet = Fleet::default();
@@ -158,9 +133,8 @@ async fn a_successor_does_not_run_until_what_it_displaced_is_confirmed_dead() {
         cairn_common::task::spawn(async move { fleet.await_purpose_quiescent(&key, &newer).await })
     };
 
-    // Winning the key is not permission to dispatch. This also parks the
-    // waiter on its wakeup, so the notification below cannot be delivered
-    // before anyone is listening for it.
+    // WHY: this timeout also parks the waiter on its wakeup, so the
+    // notification below cannot fire before anyone is listening for it.
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), &mut waiting)
             .await
@@ -168,8 +142,6 @@ async fn a_successor_does_not_run_until_what_it_displaced_is_confirmed_dead() {
         "the successor must not proceed while the item it displaced is still alive"
     );
 
-    // The predecessor's terminal outcome arrives, exactly as the leader
-    // task delivers it.
     fleet.purposes.lock().unwrap().finish(&older);
     fleet.purpose_quiesced.notify_waiters();
 
@@ -180,15 +152,6 @@ async fn a_successor_does_not_run_until_what_it_displaced_is_confirmed_dead() {
     assert!(matches!(gate, PurposeGate::Clear));
 }
 
-/// The burst this issue exists for: three tips in quick succession, where
-/// the middle one is displaced while it is still waiting to dispatch.
-///
-/// Being displaced is what puts an item into the debt set, so a gate that
-/// only asked "does this question owe anything" would have the middle item
-/// waiting on itself — and it could only leave that set by completing work
-/// the gate was holding it back from starting. The deadlock was real,
-/// reachable from an ordinary merge stream, and cost the newest tip the full
-/// budget on a request that had provably never run.
 #[tokio::test]
 async fn an_item_displaced_while_waiting_to_dispatch_settles_instead_of_deadlocking() {
     let fleet = Fleet::default();
@@ -208,7 +171,6 @@ async fn an_item_displaced_while_waiting_to_dispatch_settles_instead_of_deadlock
         .unwrap()
         .admit(key.clone(), b.clone(), 20);
 
-    // B holds the question and waits for A's death.
     let mut b_gate = {
         let fleet = fleet.clone();
         let (key, b) = (key.clone(), b.clone());
@@ -221,7 +183,6 @@ async fn an_item_displaced_while_waiting_to_dispatch_settles_instead_of_deadlock
         "B must wait for A"
     );
 
-    // C arrives and takes the question from B, which is still at the gate.
     fleet
         .purposes
         .lock()
@@ -238,21 +199,11 @@ async fn an_item_displaced_while_waiting_to_dispatch_settles_instead_of_deadlock
         "B never dispatched, so it is settled rather than owed a death"
     );
 
-    // B settled its own debt on the way out, so the question owes only A.
     let registry = fleet.purposes.lock().unwrap();
     assert_eq!(registry.pending_retirements(&key), 1);
     assert!(registry.is_live_holder(&key, &c));
 }
 
-/// A debt that never clears refuses the successor rather than dispatching
-/// beside it.
-///
-/// Proceeding would knowingly create the overlap this whole design exists to
-/// prevent, on the reasoning that a logged overlap is better than a stall.
-/// It is not: a warning is a record, not a decision anyone made, and the
-/// operator symptom of that overlap is exactly what opened this issue. A
-/// refusal is visible, is re-armed by the next cadence, and never puts two
-/// answers to one question on the fleet.
 #[tokio::test(start_paused = true)]
 async fn a_debt_that_never_clears_refuses_rather_than_dispatching_beside_it() {
     let fleet = Fleet::default();
@@ -269,7 +220,6 @@ async fn a_debt_that_never_clears_refuses_rather_than_dispatching_beside_it() {
         .unwrap()
         .admit(key.clone(), newer.clone(), 20);
 
-    // Nothing ever clears the debt; the budget is what returns.
     let gate = fleet.await_purpose_quiescent(&key, &newer).await;
     assert!(
         matches!(gate, PurposeGate::Owed { .. }),
@@ -282,15 +232,6 @@ async fn a_debt_that_never_clears_refuses_rather_than_dispatching_beside_it() {
     );
 }
 
-/// The chokepoint's whole promise, composed rather than in pieces: arming a
-/// newer answer to a question retires the older one, and the retirement is
-/// recorded where the pre-submit gate will find it.
-///
-/// The phase the displaced item had reached is deliberately not part of the
-/// condition. An item still being placed has no executor to tell, so the
-/// record alone must stop it — that is what closes the window in which a
-/// superseded wave used to dispatch anyway and then chase itself with a
-/// cancel it could lose.
 #[test]
 fn arming_a_newer_answer_retires_the_older_before_it_can_dispatch() {
     let fleet = Fleet::default();
@@ -322,14 +263,10 @@ fn arming_a_newer_answer_retires_the_older_before_it_can_dispatch() {
         "a retirement must be recorded even with no executor to deliver it to"
     );
 
-    // The gate consumes the record, and consumes it once: a later item that
-    // was never retired must not inherit this one's cancellation.
     assert!(fleet.cancelled_leaders.lock().unwrap().remove(&older));
     assert!(!fleet.cancelled_leaders.lock().unwrap().contains(&newer));
 }
 
-/// A stale item is refused by the registry rather than left to race, so the
-/// key still names the newest answer afterwards.
 #[test]
 fn an_answer_older_than_the_live_one_never_becomes_the_live_one() {
     let fleet = Fleet::default();
@@ -362,8 +299,6 @@ fn debt_key() -> cairn_fleet::purpose::PurposeKey {
     cairn_fleet::purpose::PurposeKey::main_cadence("project", "rust-tests", "linux")
 }
 
-/// An unconfirmed debt on `executor_id`: granted there, then abandoned by
-/// the runner without the machine answering.
 fn unconfirmed_debt_on(
     fleet: &Fleet,
     id: &str,
@@ -407,11 +342,6 @@ pub(super) fn completion_of(
     }
 }
 
-/// The cairn/4482 specimen. Work retired before any machine claimed it is
-/// the runner's to end, and it ends now: waiting for a claim that may
-/// never come is what left a question owing a death for hours. The
-/// `Cancelled` it ends with is its own terminal outcome, so its successor
-/// is free.
 #[tokio::test]
 async fn retiring_offered_work_before_its_grant_ends_it_and_tells_the_machine() {
     let temp = tempfile::tempdir().unwrap();
@@ -493,8 +423,6 @@ async fn cancelling_unclaimed_work_parked_on_an_update_prevents_later_placement(
     })
     .await
     .expect("the pinned batch is queued");
-    // Long enough to have joined the dispatcher and been matched against the
-    // room the machine announced, were the update hold not keeping it off.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
         !std::iter::from_fn(|| machine.try_recv().ok())
@@ -520,7 +448,6 @@ async fn cancelling_unclaimed_work_parked_on_an_update_prevents_later_placement(
 
     orch.fleet
         .set_update_hold_for_test(COLOCATED_EXECUTOR_ID, false);
-    // Even an already-sent, late Claim cannot revive a withdrawn entry.
     orch.fleet.handle_executor_message(
         COLOCATED_EXECUTOR_ID,
         generation,
@@ -538,9 +465,6 @@ async fn cancelling_unclaimed_work_parked_on_an_update_prevents_later_placement(
     assert_eq!(orch.fleet.queue.len(), 0);
 }
 
-/// A request that arrives while a machine's brake already stands is never
-/// offered there and gets no new room frame, so the hold is journaled when
-/// it joins: the brake, by its detail, against that machine (cairn/6227).
 #[tokio::test]
 async fn a_request_arriving_under_a_standing_brake_is_journaled_against_it() {
     use cairn_common::executor_protocol::{DeclineReason, RoomClosure, RoomScope};
@@ -566,7 +490,6 @@ async fn a_request_arriving_under_a_standing_brake_is_journaled_against_it() {
     orch.fleet
         .record_room(COLOCATED_EXECUTOR_ID, generation, held.seq + 1, braked);
 
-    // Pinned to the braked machine, as the specimen was.
     let request = provenance_request();
     let submitting = scratch_submission_with_stop(&orch, None, true, None).await;
     let row = tokio::time::timeout(Duration::from_secs(5), async {
@@ -594,9 +517,6 @@ async fn a_request_arriving_under_a_standing_brake_is_journaled_against_it() {
     let _ = tokio::time::timeout(Duration::from_secs(5), submitting).await;
 }
 
-/// A home batch's grant is what a base advance's held terminal checkout
-/// waits on, because only a granted batch moves the home: one stopped before
-/// its grant is never reported, and one granted is, exactly once.
 #[tokio::test]
 async fn a_batch_stop_before_grant_withdraws_but_after_grant_waits_for_the_machine() {
     for grant_first in [false, true] {
@@ -634,8 +554,8 @@ async fn a_batch_stop_before_grant_withdraws_but_after_grant_waits_for_the_machi
                 }
             }
         }
-        // No yield between Claim and stop in the pre-grant case: this
-        // exercises the grant gate even when a claim is already ready.
+        // WHY: no yield between Claim and stop in the pre-grant case, so the
+        // grant gate is exercised even when a claim is already ready.
         stop.stop();
         let request = provenance_request();
         assert_eq!(
@@ -693,7 +613,6 @@ async fn a_batch_stop_before_grant_withdraws_but_after_grant_waits_for_the_machi
     }
 }
 
-/// Work retired while it is still being prepared is never queued at all.
 #[tokio::test]
 async fn work_retired_before_it_is_queued_never_enters_the_queue() {
     let temp = tempfile::tempdir().unwrap();
@@ -720,9 +639,6 @@ async fn work_retired_before_it_is_queued_never_enters_the_queue() {
     assert!(!orch.fleet.cancelled_leaders.lock().unwrap().contains(&old));
 }
 
-/// Revoking a machine's enrollment is the same evidence as removing it,
-/// attached or not. A detached machine has no link to end, and its debts
-/// would otherwise wait for a snapshot it can never send.
 #[tokio::test]
 async fn revoking_a_detached_machines_enrollment_settles_its_debts() {
     let temp = tempfile::tempdir().unwrap();
@@ -741,11 +657,6 @@ async fn revoking_a_detached_machines_enrollment_settles_its_debts() {
     );
 }
 
-/// A runner that stops waiting on a grant has learned nothing about the
-/// machine. The question keeps owing the death, named against that
-/// machine, until the machine itself says the attempt ended. A later
-/// report from the same connection that merely omits the attempt is not
-/// that statement.
 #[tokio::test]
 async fn a_grant_the_runner_gave_up_on_leaves_its_question_owed() {
     let temp = tempfile::tempdir().unwrap();
@@ -808,8 +719,6 @@ async fn a_grant_the_runner_gave_up_on_leaves_its_question_owed() {
     assert!(!orch.fleet.purpose_owes(&debt_key()));
 }
 
-/// Each kind of machine evidence settles an unconfirmed debt, and the two
-/// things that look like evidence and are not leave it standing.
 #[test]
 fn machine_evidence_settles_an_unconfirmed_debt_and_nothing_else_does() {
     let fleet = Fleet::default();
@@ -862,8 +771,6 @@ fn machine_evidence_settles_an_unconfirmed_debt_and_nothing_else_does() {
     );
 }
 
-/// A leader that vanishes before its grant owed nothing; one that vanishes
-/// after leaves its question owing, named against the machine.
 #[test]
 fn a_vanished_leader_settles_before_a_grant_and_leaves_its_debt_after() {
     let fleet = Fleet::default();
@@ -907,10 +814,6 @@ fn a_vanished_leader_settles_before_a_grant_and_leaves_its_debt_after() {
     );
 }
 
-/// A purpose item that only joined another leader's execution has no
-/// leader of its own to settle it. Retiring it ends its subscription, and
-/// with it the item; the execution it was the last to want then becomes
-/// the question's debt, cleared by that execution's own leader.
 #[tokio::test]
 async fn a_retired_joiner_ends_its_subscription_and_owes_the_execution_it_retired() {
     let fleet = Fleet::default();
@@ -1016,8 +919,6 @@ fn insert_bound_relay_context(pool: &Fleet) {
     );
 }
 
-/// Overlapping remote item reports update the live batch from placement to
-/// parallel execution, then the remaining item, and finally settlement.
 #[tokio::test]
 async fn a_run_batch_item_report_marks_the_item_running_on_its_live_control() {
     use crate::runs::batches::detached::{self, BatchProgress};
@@ -1119,9 +1020,6 @@ async fn a_run_batch_item_report_marks_the_item_running_on_its_live_control() {
     assert_eq!(detached::live_progress(&orch, &request_id), None);
 }
 
-/// A claimed attempt reads as preparing from its machine's own report, on the
-/// link it was claimed on: another attempt's report is not its, and once a
-/// command of it executes the report no longer speaks for it.
 #[test]
 fn a_claimed_attempt_reads_as_preparing_until_a_command_of_it_executes() {
     use cairn_common::executor_protocol::{GrantedAttempt, PreparationPhase, PreparingCellRequest};
@@ -1175,8 +1073,6 @@ fn a_claimed_attempt_reads_as_preparing_until_a_command_of_it_executes() {
     apply(vec![preparing], vec![executing_fixture(&key.0)]);
     assert_eq!(pool.observed_preparation(&key.0), None);
 
-    // A home move outlives the answered attempt and its acknowledgement.
-    // Unlike preparation, it must not depend on a queue binding.
     use cairn_common::executor_protocol::{FinishingCellRequest, FinishingPhase};
     let moving = FinishingCellRequest {
         cell_id: "slot-490".into(),
@@ -1412,10 +1308,6 @@ fn authorize(pool: &Fleet, generation: u64) -> Result<(), String> {
     )
 }
 
-/// A link gap detaches a batch's relay rather than ending it: calls on either
-/// link are refused naming the gap, output keeps being accepted, and the
-/// reattach that names the batch for the same attempt binds it to the new
-/// link (cairn/5631).
 #[tokio::test]
 async fn a_link_gap_detaches_a_batch_relay_and_its_reannouncement_rebinds_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -1459,11 +1351,9 @@ async fn a_link_gap_detaches_a_batch_relay_and_its_reannouncement_rebinds_it() {
         "the old link is not the batch's"
     );
 
-    // A late close of the link it has left does not detach it again.
     pool.relay_link_closed("executor-1", 7);
     assert!(authorize(pool, 8).is_ok());
 
-    // Its end is remembered, and a call after it is refused by that end.
     pool.settle_runner_contexts_for_request("request-1", "attempt-1");
     let refused = authorize(pool, 8).unwrap_err();
     assert!(
@@ -1472,9 +1362,6 @@ async fn a_link_gap_detaches_a_batch_relay_and_its_reannouncement_rebinds_it() {
     );
 }
 
-/// An overlapping redial: the new link reattaches before the old one's close
-/// is seen. The batch is rebound straight from the old link, and that close,
-/// arriving late, leaves it bound.
 #[test]
 fn an_overlapping_redial_rebinds_a_batch_still_bound_to_the_old_link() {
     let pool = Fleet::default();
@@ -1488,9 +1375,6 @@ fn an_overlapping_redial_rebinds_a_batch_still_bound_to_the_old_link() {
     assert!(authorize(&pool, 8).is_ok());
 }
 
-/// A superseded link's announcement, arriving after the new link's, changes
-/// nothing: neither one naming the batch (which would bind it back to the dead
-/// link) nor one omitting it (which would revoke a live batch).
 #[test]
 fn a_late_announcement_from_a_superseded_link_neither_rebinds_nor_revokes() {
     let pool = Fleet::default();
@@ -1534,9 +1418,6 @@ fn a_late_announcement_from_a_superseded_link_neither_rebinds_nor_revokes() {
     assert!(authorize_at(new).is_ok());
 }
 
-/// With no connection record to say which link is current, a batch's binding
-/// still never moves to an older link, and an older link's omission does not
-/// revoke a batch bound to a newer one.
 #[test]
 fn a_batch_binding_never_moves_to_an_older_link() {
     let pool = Fleet::default();
@@ -1565,9 +1446,6 @@ fn a_batch_binding_never_moves_to_an_older_link() {
     assert!(authorize(&pool, 10).is_ok());
 }
 
-/// A reattach that names the batch for another attempt, names another
-/// context, or comes from another executor does not rebind it; once its own
-/// executor reattaches without it, it is revoked, and a call on it says so.
 #[test]
 fn a_batch_relay_not_reannounced_for_its_attempt_is_revoked_by_name() {
     for (executor, announcement) in [
@@ -1597,8 +1475,6 @@ fn a_batch_relay_not_reannounced_for_its_attempt_is_revoked_by_name() {
     }
 }
 
-/// A batch dispatched on the new link after the executor composed its
-/// announcement is bound to that link already, and is kept.
 #[test]
 fn a_batch_bound_to_the_reattaching_link_is_kept_unannounced() {
     let pool = Fleet::default();
@@ -1617,8 +1493,6 @@ fn a_batch_bound_to_the_reattaching_link_is_kept_unannounced() {
     assert!(authorize(&pool, 8).is_ok());
 }
 
-/// The ledger that words a late refusal holds digests, never the capability
-/// itself, and a context it never saw is named as unknown.
 #[test]
 fn the_closed_context_ledger_keys_by_digest_only() {
     let pool = Fleet::default();
@@ -1649,13 +1523,6 @@ fn the_closed_context_ledger_keys_by_digest_only() {
         .starts_with("unknown runner callback context: not issued by this runner process"));
 }
 
-/// The acceptance case for the whole issue: a command that outlives the
-/// link that ordered it is delivered to whoever asked for it.
-///
-/// The executor keeps its cells running across a link gap, so the result of
-/// a check that was sixteen minutes into its run when the socket reset is
-/// still coming. It arrives on the connection that came back, under a new
-/// generation, and the waiter it belongs to has to still be there.
 #[tokio::test]
 async fn work_running_on_a_machine_outlives_the_link_that_ordered_it() {
     let pool = Fleet::default();
@@ -1664,8 +1531,6 @@ async fn work_running_on_a_machine_outlives_the_link_that_ordered_it() {
     let key = ("request".to_string(), "attempt".to_string());
     let result_rx = claim_entry(&pool, &key, COLOCATED_EXECUTOR_ID, generation, Some("job"));
 
-    // Nobody decided this. A socket reset is not a statement about the
-    // process on the other end of it.
     assert!(pool.disconnect_advertised_executor(COLOCATED_EXECUTOR_ID, generation));
     assert!(
         pool.queue.holds(&key),
@@ -1696,10 +1561,6 @@ async fn work_running_on_a_machine_outlives_the_link_that_ordered_it() {
     );
 }
 
-/// A committing batch whose machine's link bounces mid-run uploads its sealed
-/// delta on the link it finishes on (bug sink #910). Its claim is carried
-/// across the gap and its upload authority goes with it, while an attempt
-/// retired before the bounce stays refused and says why.
 #[tokio::test]
 async fn upload_authority_follows_a_claim_carried_across_a_link_bounce() {
     let temp = tempfile::tempdir().unwrap();
@@ -1723,7 +1584,6 @@ async fn upload_authority_follows_a_claim_carried_across_a_link_bounce() {
         attempt("cancelled"),
         attempt("unclaimed"),
     );
-    // A production claim always has a live waiter; hold each one for the test.
     let _waiters: Vec<_> = [&live, &cancelling, &cancelled]
         .into_iter()
         .map(|request| {
@@ -1769,8 +1629,6 @@ async fn upload_authority_follows_a_claim_carried_across_a_link_bounce() {
         .revoke_request("live", "attempt", "remote", finished_on);
     assert!(!orch.authorizes_object_transfer(&upload, &live.base_commit));
 
-    // A requested cancel is not settlement: publication may still win it, and
-    // once settlement on the new link retires the grant, the cancel says why.
     let racing = coordinate(&cancelling, finished_on);
     assert!(orch.authorizes_object_transfer(&racing, &cancelling.base_commit));
     orch.object_plane
@@ -1782,8 +1640,6 @@ async fn upload_authority_follows_a_claim_carried_across_a_link_bounce() {
     assert!(!orch.authorizes_object_transfer(&retired, &cancelled.base_commit));
     assert_eq!(orch.object_plane.request_refusal_reason(&retired), cancel);
 
-    // No claim was carried, so nothing carries the authority, and the refusal
-    // names both generations rather than a generic loss of authority.
     let stranded = coordinate(&unclaimed, finished_on);
     assert!(!orch.authorizes_object_transfer(&stranded, &unclaimed.base_commit));
     let reason = orch.object_plane.request_refusal_reason(&stranded);
@@ -1794,8 +1650,6 @@ async fn upload_authority_follows_a_claim_carried_across_a_link_bounce() {
     );
 }
 
-/// The machine's own account of what it is running is what keeps held work
-/// held, and the result then arrives on the new connection like any other.
 #[tokio::test]
 async fn work_a_reattached_machine_says_it_still_has_stays_held() {
     let pool = Fleet::default();
@@ -1847,10 +1701,6 @@ async fn work_a_reattached_machine_says_it_still_has_stays_held() {
     assert_eq!(result_rx.await.unwrap(), finished);
 }
 
-/// Holding work is not hoping for it. A machine that comes back without the
-/// work says so in the first snapshot of the new connection, and that is the
-/// answer — waiting out a watchdog for a result nobody is going to send is
-/// the other way to lose a lane.
 #[tokio::test]
 async fn a_machine_that_reattaches_without_the_work_resolves_it_at_once() {
     let pool = Fleet::default();
@@ -1863,9 +1713,6 @@ async fn a_machine_that_reattaches_without_the_work_resolves_it_at_once() {
     let (sender, _executor) = mpsc::unbounded_channel();
     let reattached = pool.attach_executor(sender);
 
-    // A first snapshot without it means the process behind the link was
-    // replaced while the link was down. Applied through the ingest the
-    // transport uses, since that is where this accounting was once skipped.
     pool.apply_executor_snapshot(
         COLOCATED_EXECUTOR_ID,
         reattached,
@@ -1929,10 +1776,6 @@ async fn a_witnessed_grant_disappearing_on_the_same_connection_settles_its_waite
     assert!(!pool.queue.holds(&key));
 }
 
-/// Granted work that has not spawned a process yet (acquiring its cell,
-/// materializing its checkout, between batch items) is listed only as a
-/// granted attempt. That is account enough: a link blip in one of those
-/// phases must not resolve live work as lost.
 #[tokio::test]
 async fn granted_work_without_a_process_yet_stays_held_across_a_reattach() {
     let pool = Fleet::default();
@@ -1962,9 +1805,6 @@ async fn granted_work_without_a_process_yet_stays_held_across_a_reattach() {
     );
 }
 
-/// The supervisor is the only thing that knows a machine's process is gone,
-/// because killing it is what the supervisor does. Its verdict resolves held
-/// work immediately rather than leaving it to a clock.
 #[tokio::test]
 async fn the_supervisors_verdict_that_a_machine_is_gone_resolves_its_held_work() {
     let pool = Fleet::default();
@@ -1988,7 +1828,6 @@ async fn the_supervisors_verdict_that_a_machine_is_gone_resolves_its_held_work()
     assert!(pool.queue.is_empty());
 }
 
-/// Dial `executor_id` in as a remote, as the transport does on every Hello.
 fn dial_remote(pool: &Fleet, executor_id: &str) -> u64 {
     let (_, connection) = fleet_entry(executor_id, "linux", 0, &[]);
     pool.attach_advertised_executor(
@@ -1999,10 +1838,6 @@ fn dial_remote(pool: &Fleet, executor_id: &str) -> u64 {
     .expect("attach")
 }
 
-/// The 10-19 specimen: the runner slept, each remote's kernel gave up on
-/// its link and the executor redialled, and the runner, which never saw a
-/// close, still held the old connection when the new one arrived. That is
-/// a link gap whose close went unseen, and the work comes through it.
 #[tokio::test]
 async fn a_redial_that_replaces_an_unclosed_connection_holds_its_work() {
     let pool = Fleet::default();
@@ -2067,13 +1902,6 @@ async fn a_redial_that_replaces_an_unclosed_connection_holds_its_work() {
     assert_eq!(result_rx.await.unwrap(), finished);
 }
 
-/// The transport drains a closed link's ingest before it ends the
-/// generation, so a result read off that socket is settled. A redial that
-/// replaces an unclosed link cannot wait for that drain: the claim is
-/// rebound first, and a result the runner already received on the old link
-/// arrives stamped with the old generation. The executor no longer lists
-/// the attempt as granted, so no second result is coming, and dropping
-/// this one would leave the waiter to the end-to-end watchdog.
 #[tokio::test]
 async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
     let pool = Fleet::default();
@@ -2159,11 +1987,6 @@ async fn a_result_read_off_the_replaced_link_settles_the_rebound_claim() {
     assert!(!pool.queue.holds(&key));
 }
 
-/// An executor that updates while it holds work redials at the newer
-/// protocol, and the claim is carried onto that link. The work ran at the
-/// version it was placed at, so that is the version its result records
-/// (testing's provenance condition, cairn/8149), never the one the
-/// delivering link speaks.
 #[tokio::test]
 async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() {
     use cairn_common::executor_protocol::{PeerProtocol, MIN_SUPPORTED_EXECUTOR_PROTOCOL};
@@ -2182,7 +2005,6 @@ async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() 
         .expect("attach");
     let key = ("request".to_string(), "attempt".to_string());
     let result_rx = claim_entry(&pool, &key, "fedora", first, None);
-    // What dispatch does once the machine's claim lands on the link it chose.
     pool.queue.record_placed_protocol(&key, older.version());
 
     let second = dial_remote(&pool, "fedora");
@@ -2226,8 +2048,6 @@ async fn a_result_records_the_protocol_its_work_was_placed_at_across_a_redial() 
     }
 }
 
-/// Accepting a result from an older link is about the same machine's claim
-/// carried forward, never about another machine's claim.
 #[tokio::test]
 async fn a_result_from_another_machine_does_not_settle_the_claim() {
     let pool = Fleet::default();
@@ -2255,9 +2075,6 @@ async fn a_result_from_another_machine_does_not_settle_the_claim() {
     );
 }
 
-/// The same redial from a process that restarted while the link was down.
-/// Its opening snapshot lists none of the old work, and that is what
-/// settles it, naming the generation that lost it.
 #[tokio::test]
 async fn a_replacing_redial_from_a_restarted_process_settles_its_work_on_the_first_snapshot() {
     let pool = Fleet::default();
@@ -2287,8 +2104,6 @@ async fn a_replacing_redial_from_a_restarted_process_settles_its_work_on_the_fir
     );
 }
 
-/// The old socket does close eventually, and by then it is not the
-/// machine's link. Its close must not reach the work it handed on.
 #[tokio::test]
 async fn the_replaced_generations_late_close_leaves_the_rebound_work_alone() {
     let pool = Fleet::default();
@@ -2309,8 +2124,6 @@ async fn the_replaced_generations_late_close_leaves_the_rebound_work_alone() {
     );
 }
 
-/// The colocated machine is the one case where the runner knows a
-/// replacement is a new process: its supervisor spawned it.
 #[tokio::test]
 async fn a_colocated_replace_still_fails_its_work() {
     let pool = Fleet::default();
@@ -2330,9 +2143,6 @@ async fn a_colocated_replace_still_fails_its_work() {
     ));
 }
 
-/// Recycling the colocated executor is a fact about one machine. The
-/// remotes keep their links and their work, and the listener every remote
-/// dials is not restaged by it.
 #[tokio::test]
 async fn resetting_the_colocated_link_leaves_remote_links_untouched() {
     let pool = Fleet::default();
@@ -2381,9 +2191,6 @@ async fn resetting_the_colocated_link_leaves_remote_links_untouched() {
     );
 }
 
-/// The runner's own shutdown answers a claim on its colocated machine at
-/// once, and says what happened: the runner stopped. Answering it as a
-/// closed connection is what recorded a restart as the machine's fault.
 #[tokio::test]
 async fn runner_shutdown_answers_a_colocated_claim_with_the_stop() {
     let pool = Fleet::default();
@@ -2463,21 +2270,6 @@ fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     }
 }
 
-/// The request's env reaches every command in the batch.
-///
-/// This is the second half of the run-identity seam: `placed_process_env`
-/// composes what a batch carries, and this is where that vector becomes the
-/// env of each process the executor spawns. A composer that states the run
-/// and a serializer that drops it would leave every agent shell anonymous
-/// while both halves looked correct in isolation (CAIRN-3381), so assert the
-/// crossing rather than either side of it.
-///
-/// The same batch carries the declared-check exemption per item. A shell item
-/// the project declares as a check (here the `{changedFiles}` shape the
-/// cadence substitutes) runs as the check cadences run it, and everything
-/// beside it keeps the batch's fence: an inline-code item, the same command
-/// smuggling shell syntax, the same command spelled as a direct program, and
-/// the same command with positional arguments.
 #[test]
 fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_checks() {
     let env = vec![
@@ -2577,15 +2369,10 @@ fn a_placed_batch_hands_its_env_to_every_command_and_exempts_only_declared_check
         "only the declared check leaves the batch's fence"
     );
 
-    // No reading of the declarations, as in a live checkout or a page call:
-    // nothing is exempt.
     let batch = serialize(None);
     assert!(batch.items.iter().all(|item| item.sandbox_mode.is_none()));
 }
 
-/// cairn/9605: a call's statement carried onto resolved items is what the
-/// process batch dispatch emits states as one, which is what both the runner's
-/// pricing and the executor read.
 #[test]
 fn a_carried_call_admission_is_the_emitted_batch_statement() {
     use cairn_common::executor_protocol::StatedAdmission;
@@ -2658,16 +2445,6 @@ fn a_carried_call_admission_is_the_emitted_batch_statement() {
     );
 }
 
-/// Testing's acceptance case for the per-item sandbox mode (cairn/8149): a
-/// fenced batch carrying a declared check, serialized as dispatch serializes
-/// it, must never run on an executor that would drop the item mode and run the
-/// check fenced, letting its fence-sensitive tests skip to green. Since the
-/// minimum rose to v186 every accepted executor honours the mode, so the batch
-/// asks for no peer feature and places on the oldest one; a batch whose
-/// feature an executor does predate still waits for it, saying why.
-/// A machine whose kernel cannot fence is never offered fenced work: a batch
-/// that names it, or cannot leave it, is refused at once with the reason, and
-/// the same work unfenced still places there.
 #[test]
 fn fenced_work_is_never_offered_to_a_machine_that_cannot_fence() {
     let (id, mut entry) = fleet_entry("bgcar", "linux", 0, &[]);
@@ -2748,8 +2525,6 @@ fn a_fenced_batch_with_a_declared_check_places_on_the_oldest_accepted_executor()
 
     let mut batch = serialize(ProcessSandboxMode::Confined);
     assert!(batch.items.iter().any(|item| item.sandbox_mode.is_some()));
-    // Its one item runs as the check cadences run it, so it needs no fence of
-    // the machine whatever the batch's mode says.
     assert!(!batch.spawns_fenced());
     let mut fenced = targeted_request("linux");
     fenced.required_peer_features = batch.required_peer_features();
@@ -2813,9 +2588,6 @@ fn cache_descriptor_requires_a_cache_capable_peer() {
     );
 }
 
-/// An operator act's request requires no peer feature for its login-shell
-/// environment: the minimum supported executor protocol (v190) carries it, so
-/// every attached executor runs the act as the operator approved it.
 #[test]
 fn an_operator_act_needs_no_gate_for_the_login_shell() {
     let act = crate::operator_requests::fenced_command::OperatorAct::for_test(
@@ -2843,13 +2615,9 @@ fn an_operator_act_needs_no_gate_for_the_login_shell() {
         act_request.required_peer_features,
         batch.required_peer_features()
     );
-    // v190 brought the login-shell environment.
     const { assert!(cairn_common::executor_protocol::MIN_SUPPORTED_EXECUTOR_PROTOCOL >= 190) };
 }
 
-/// The SDK travels with a batch that can run JavaScript and with no other,
-/// so shell, Python, and MATLAB work is not taxed with bytes it never reads
-/// -- and so neither way of reaching bun is left out.
 #[test]
 fn a_placed_shell_batch_preserves_procedure_arguments() {
     let batch = serialize_process_batch(
@@ -2909,13 +2677,11 @@ fn the_sdk_travels_with_javascript_batches_by_either_route() {
         environment: Default::default(),
     };
 
-    // An inline TypeScript item resolves to a direct `bun` program.
     assert!(batch_runs_javascript(&[item(
         ProcessBatchExecution::Direct,
         "bun",
         vec!["-e", "import {read} from '@cairn/sdk'"]
     )]));
-    // A shell item carries its command line in `args` instead.
     assert!(batch_runs_javascript(&[item(
         ProcessBatchExecution::NativeShell,
         "",
@@ -2926,7 +2692,6 @@ fn the_sdk_travels_with_javascript_batches_by_either_route() {
         "",
         vec!["bunx --bun vite build"]
     )]));
-    // A batch with no JavaScript in it carries nothing.
     assert!(!batch_runs_javascript(&[
         item(
             ProcessBatchExecution::Direct,
@@ -2939,15 +2704,11 @@ fn the_sdk_travels_with_javascript_batches_by_either_route() {
             vec!["cargo test --workspace"]
         ),
     ]));
-    // A `.ts` skill script reaches the executor as a launcher that names its
-    // runtime as an argument.
     assert!(batch_runs_javascript(&[item(
         ProcessBatchExecution::Direct,
         "sh",
         vec!["-c", "launcher", "cairn-skill-script", "x.ts", "1", "bun"]
     )]));
-    // A program whose name merely CONTAINS a runtime name is not that
-    // runtime, so the direct match is exact rather than a substring.
     assert!(!batch_runs_javascript(&[item(
         ProcessBatchExecution::Direct,
         "nodemon",
@@ -2984,7 +2745,6 @@ fn every_item_of_a_cell_batch_is_pointed_at_the_compile_cache() {
     );
 
     assert_eq!(batch.items[0].env, injected);
-    // A caller that named the variable itself meant it.
     assert_eq!(
         batch.items[1].env,
         vec![("SCCACHE_SERVER_PORT".to_string(), "4300".to_string())]
@@ -3023,26 +2783,12 @@ async fn disconnected_lifetime_lease_is_unavailable_not_not_found() {
     ));
 }
 
-/// A deadline fixed before an operation queues measures the queue. The
-/// budget belongs to the operation's own waiting, so it has to start where
-/// the queueing ended — otherwise an acquisition that waited out its turn
-/// arrives already expired and fails for the waiting rather than for
-/// anything about the environment it asked for.
-/// The liveness report is what makes a long wait horizon safe, so it has to
-/// be honest in both directions: a request whose caller was dropped must fall
-/// out of it, and a request with even one live subscriber must stay in.
-///
-/// Reporting a live request as absent evicts work somebody is waiting for.
-/// Reporting a dead one as present reintroduces the phantom queue slot the
-/// short deadline used to prevent.
 #[test]
 fn the_waiting_report_names_exactly_the_requests_with_a_live_waiter() {
     let pool = Fleet::default();
     let (live_tx, _live_rx) = oneshot::channel::<CellOutcome>();
     let (abandoned_tx, abandoned_rx) = oneshot::channel::<CellOutcome>();
     drop(abandoned_rx);
-    // The abandoned waiter's receiver is already dropped, which is exactly
-    // what "nobody is waiting for this" looks like from the queue's side.
     drop((live_tx, abandoned_tx));
     let live_key = ("live".to_string(), "attempt".to_string());
     let abandoned_key = ("abandoned".to_string(), "attempt".to_string());
@@ -3059,8 +2805,6 @@ fn the_waiting_report_names_exactly_the_requests_with_a_live_waiter() {
         vec!["live".to_string()]
     );
 
-    // A queued acquisition is nameable too, by the entry id both sides derive
-    // from the holder rather than by a correlation only the runner knows.
     let holder = ResidencyHolder::Job {
         job_id: "job-1".into(),
     };
@@ -3079,8 +2823,6 @@ fn the_waiting_report_names_exactly_the_requests_with_a_live_waiter() {
         vec!["live".to_string(), residency_queue_entry_id(&holder)]
     );
 
-    // An empty report is a legitimate statement, not a missing one: it is how
-    // an idle runner frees every slot it was holding.
     drop(_live_holder);
     pool.queue
         .fail_claims_for(COLOCATED_EXECUTOR_ID, "test teardown", unix_time_ms());
@@ -3090,17 +2832,6 @@ fn the_waiting_report_names_exactly_the_requests_with_a_live_waiter() {
         .is_empty());
 }
 
-/// A report tells one link about its own waiters and nobody else's.
-///
-/// Request ids are not globally unique. An acquisition's queue entry id is
-/// derived from its holder, so two executors serving the same job mint the
-/// identical string — which is exactly the case a report has to get right,
-/// because asserting liveness for a waiter that belongs to another link keeps
-/// an abandoned entry alive for as long as the other link's waiter lives, and
-/// a slot held for nobody is what the liveness window exists to free.
-///
-/// The generation is part of the scope for the same reason: a waiter recorded
-/// against a link that has since bounced says nothing about its replacement.
 #[test]
 fn a_waiting_report_never_asserts_liveness_for_another_link() {
     let pool = Fleet::default();
@@ -3142,13 +2873,6 @@ fn a_waiting_report_never_asserts_liveness_for_another_link() {
     );
 }
 
-/// A machine keeps a headroom hold only while the runner's waiting report
-/// names its request, and the reserve offer that installs a hold is refused,
-/// which leaves the request queued and bound to no link. So the report names
-/// a queued request its link was asked to hold room for, on that link and
-/// generation alone, and stops naming it as the hold ends: claimed on
-/// another machine, withdrawn, abandoned by its waiter, moved to another
-/// machine, or its link ended.
 #[test]
 fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
     use super::dispatcher::{Candidate, Waiting};
@@ -3174,7 +2898,6 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
         None,
         CompileSlots::of(8),
     );
-    // Every core given out: nothing fits, and a drained room holds the work.
     let busy = AnnouncedRoom {
         slots: CompileSlots::of(32),
         compiling: 0,
@@ -3224,8 +2947,6 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
             })
             .collect::<HashMap<_, _>>()
     };
-    // Standing work queued for a waiter, reserve-offered to `exec` (the
-    // first name of the machines equally able), which refused the offer.
     let reserved = |machines: &[&str]| {
         let pool = Fleet::default();
         let key = ("held".to_string(), "attempt".to_string());
@@ -3293,8 +3014,6 @@ fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
         "asked of the machine it moved to"
     );
 
-    // Re-offered to its own machine after the dispatcher was read and before
-    // the queue is: the reservation read first still names it, offered now.
     let (pool, entry_id, _waiter) = reserved(&["exec"]);
     let read_first = pool.reserved_on_link("exec", 1);
     assert!(pool.queue.offer(&entry_id, "exec", "exec", 1, now));
@@ -3371,10 +3090,6 @@ fn acquisition_identity_is_held_by_the_queue_and_released_on_drop() {
     assert!(pool.queue.enqueue(new_entry(), unix_time_ms()).is_ok());
 }
 
-/// One job's acquisition must never gate another's. Placement waits for as
-/// long as the chosen executor keeps reporting progress, so a gate spanning
-/// the fleet turns one job's cold start into every other job's stall — and
-/// the stalled jobs then fail on deadlines the stall itself consumed.
 #[tokio::test]
 async fn acquiring_one_environment_never_gates_another() {
     let temp = tempfile::tempdir().unwrap();
@@ -3417,10 +3132,6 @@ async fn acquiring_one_environment_never_gates_another() {
     drop(held);
 }
 
-/// A request whose horizon elapsed while a live substrate kept reporting
-/// progress has to say so. Untargeted requests reach here — a job's
-/// execution environment names no executor — so a diagnostic that assumed
-/// a selector panicked at exactly the point the wait had already run out.
 #[tokio::test]
 async fn an_elapsed_horizon_under_a_live_substrate_diagnoses_rather_than_panicking() {
     let pool = Fleet::default();
@@ -3450,8 +3161,6 @@ fn result_identity() -> CheckResultIdentity {
     CheckResultIdentity::new("project", "check", "input")
 }
 
-/// A machine whose page-call probe did not run a program a page-call batch
-/// needs is passed over, and says which program and why.
 #[test]
 fn a_page_call_program_the_probe_did_not_run_is_refused_by_name() {
     use cairn_common::executor_protocol::PageCallProgramEvidence;
@@ -3516,9 +3225,6 @@ fn measured_nested_sandbox_capability_controls_only_sensitive_placement() {
         "ordinary work remains placeable"
     );
 
-    // An executor that measured from its own process, as every executor
-    // did before cairn/5316: its `available` is the claim a machine whose
-    // lanes all exited 71 kept making, so it places nothing.
     let mut evidence = SandboxCapabilityEvidence {
         cairn_sandboxed_marker: false,
         nested_sandbox_write_available: true,
@@ -3540,8 +3246,6 @@ fn measured_nested_sandbox_capability_controls_only_sensitive_placement() {
     capabilities.sandbox = Some(evidence.clone());
     assert!(matches_sandbox_capability(&capabilities, &selector));
 
-    // A check lane under the credential floor: measured, refused, and the
-    // inventory a refusal prints carries the kernel rule as the reason.
     let floored = SandboxCapabilityEvidence {
         cairn_sandboxed_marker: false,
         nested_sandbox_write_available: false,
@@ -3564,14 +3268,6 @@ fn measured_nested_sandbox_capability_controls_only_sensitive_placement() {
     );
 }
 
-/// Whole-machine demand is declared as saturation, because a submitter cannot
-/// know which executor will take the work. Resolving it must yield the
-/// executor's ENTIRE admission budget: anything less leaves headroom, and a
-/// lane that declared the whole machine would run beside something else.
-///
-/// Asserted against the budget function the executor itself admits against,
-/// so the two cannot drift back apart. A single-core host is the case that
-/// caught the drift — its budget floor is 2, not 1.
 #[test]
 fn whole_machine_demand_resolves_to_the_entire_budget_of_its_executor() {
     let whole_machine = ResourceReservation::WHOLE_MACHINE_CONCURRENCY;
@@ -3649,14 +3345,6 @@ fn batch_envelope(
     }
 }
 
-/// The check adapter must not sever the envelope between admission and
-/// launch.
-///
-/// Checks are a primary batch producer, so an adapter that evaluates a
-/// containment selector at placement and then hands the executor a batch
-/// with no envelope would leave the admission-to-spawn window open for
-/// exactly the workloads the cadence runs most often. The runner would have
-/// enforced the requirement and the executor would have nothing to re-check.
 #[test]
 fn a_check_batch_carries_the_envelope_it_was_placed_on() {
     use cairn_common::executor_protocol::EdgeId;
@@ -3686,8 +3374,6 @@ fn a_check_batch_carries_the_envelope_it_was_placed_on() {
     );
 }
 
-/// And a check that asked for nothing is unchanged: the fence is opt-in, so
-/// adding the field cannot start refusing work nobody constrained.
 #[test]
 fn a_check_batch_without_an_envelope_is_unchanged() {
     let mut request = provenance_request();
@@ -3706,9 +3392,6 @@ fn a_check_batch_without_an_envelope_is_unchanged() {
     assert_eq!(batch.containment, None);
 }
 
-/// An executor that reports nothing is refused, and is told apart from one
-/// that measured an edge and found it wanting. Both refuse; they send an
-/// operator to different places, so the words have to differ too.
 #[test]
 fn an_executor_without_containment_reporting_is_refused_in_its_own_terms() {
     use cairn_common::executor_protocol::EdgeId;
@@ -3720,12 +3403,6 @@ fn an_executor_without_containment_reporting_is_refused_in_its_own_terms() {
         .expect("an unreporting executor cannot satisfy an envelope");
 }
 
-/// cairn/8888: a caller's statement is applied over the fully resolved
-/// reservation and never in place of it. A floor raises a prior and leaves a
-/// larger learned figure alone, combines as the items run, and never becomes
-/// a measurement; a stated class gives the item an identity of its own,
-/// stable for identical code and distinct per body and class; and a floor no
-/// machine admits is a hard rejection of that machine.
 #[tokio::test]
 async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measurement() {
     use cairn_common::executor_protocol::{StatedAdmission, StatedMemorySetBy};
@@ -3786,7 +3463,6 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         }
     };
 
-    // A 2 GiB prior is floored to 18 GiB, and the floor is no measurement.
     let (_, floored) = resolve(batch(true, vec![inline("build()", Some(floor(18)))])).await;
     assert_eq!(floored.reservation.memory_bytes, 18 * GIB);
     assert_eq!(floored.reservation.measured_peak_bytes, None);
@@ -3816,7 +3492,6 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         floored.memory_basis()
     );
 
-    // A larger figure resolution found is left alone, and says so.
     let mut learned = floored.clone();
     learned.reservation.memory_bytes = 24 * GIB;
     learned.reservation.stated = None;
@@ -3840,7 +3515,6 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         learned.memory_basis()
     );
 
-    // Floors take the largest in turn and the sum at once.
     let two = |sequential| {
         batch(
             sequential,
@@ -3856,8 +3530,6 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         18 * GIB
     );
 
-    // A stated class is learned as itself: stable for identical code,
-    // distinct per body and per class.
     let classed = |body: &str, class: CellCommandClass| {
         inline(
             body,
@@ -3888,8 +3560,6 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
     );
     assert_eq!(identity(inline("build()", Some(floor(18)))), None);
     assert_eq!(identity(inline("build()", None)), None);
-    // A body carried in argv (bun, the python3 fallback) is cut from the
-    // classified text, but two bodies are still two commands.
     let argv_body = |program: &str, flag: &str, body: &str| ProcessBatchItem {
         stop_grace_ms: None,
         execution: ProcessBatchExecution::Direct,
@@ -3913,7 +3583,6 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
         );
     }
 
-    // A floor no machine admits refuses the machine outright.
     let (_, mut small) = fleet_entry("bginf-sp1", "linux", 0, &[]);
     Arc::make_mut(&mut small.advertisement)
         .capabilities
@@ -3937,10 +3606,6 @@ async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measure
     );
 }
 
-/// cairn/8888: a result names an unstated opaque batch's measured peak and
-/// the admission to state next time, at its threshold and not below it, and
-/// a stated floor far above what was measured, and how long the batch waited
-/// to run alone.
 #[test]
 fn a_result_names_the_admission_to_state_or_correct() {
     use cairn_common::executor_protocol::{
@@ -3998,7 +3663,6 @@ fn a_result_names_the_admission_to_state_or_correct() {
     );
     let plain = note(None, CellCommandClass::Other, 9 * GIB, false, None).expect("named");
     assert!(plain.contains("admission: {memory: \"11GiB\"}"), "{plain}");
-    // Below either line, and for classified work, nothing is said.
     assert_eq!(
         note(None, CellCommandClass::Other, 7 * GIB, false, None),
         None
@@ -4046,10 +3710,6 @@ fn a_result_names_the_admission_to_state_or_correct() {
     );
 }
 
-/// A parallel batch runs as many items at once as it was charged for, so it
-/// is charged for every item it runs together. Charging only its heaviest
-/// item, as a sequential batch rightly is, ran an agent's parallel items one
-/// after another.
 #[tokio::test]
 async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("parallel-batch-width.db").await);
@@ -4108,8 +3768,6 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
         "a batch wider than the machine runs in waves rather than never fitting"
     );
 
-    // A compile takes one compile slot, whose width its items split, sequential
-    // or parallel (cairn/7303): 16 cores are two slots of eight.
     let mut compile = provenance_request();
     compile.command_class = CellCommandClass::CargoCheck;
     for sequential in [true, false] {
@@ -4136,8 +3794,6 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
         warmth: ExecutionWarmth::Cold,
         now_unix_ms: NOW,
     };
-    // Both a single compile and either batch shape follow the current net
-    // slot width; a standing change must replace, not reuse, the memoized need.
     for batch in [None, Some(batch(true, 3)), Some(batch(false, 3))] {
         let plan = ReservationPlan::new(db.clone(), &compile, batch.as_ref());
         for (standing, expected, worked_out) in
@@ -4160,13 +3816,6 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
     }
 }
 
-/// A minted identity is no licence to its class suite's build-job figures,
-/// which some other command of the class measured. A 30 GiB largest job
-/// learned under `class:cargoTest` here must not make `cargo test -p
-/// cairn-codec` too large for a 20 GiB executor bound (the test placement's
-/// `executor_bound_rejection` applies); the same figures learned under a
-/// configured suite still do. The class's rustc is still what the unmeasured
-/// command is charged (cairn/8490), held to the bound's single-request share.
 #[tokio::test]
 async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     const GIB: u64 = 1 << 30;
@@ -4273,8 +3922,6 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
         "charged the class's rustc up to the bound's share: {:?}",
         small.rationale
     );
-    // Measured once on another machine, the command is charged its own
-    // largest process here, never the 2 GiB prior again.
     let identity = resource_profiles::ad_hoc_identity(
         &request.project_id,
         "cargo test -p cairn-codec --lib",
@@ -4326,14 +3973,6 @@ async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     );
 }
 
-/// bbs, 12-06 (cairn/8490): an agent's first `cargo test` was placed on its
-/// class's rustc, estimated at 39 GiB, and charged the 2 GiB cold-start floor,
-/// so the full rust-tests lane was admitted beside it and the cgroup killed
-/// both. The estimate is the charge: work with no profile of its own is
-/// charged its class prior's single process, and the decision record names
-/// that basis. A compile lane admitted moments earlier owes its whole charge
-/// while the live reading still shows the room free, and the charge waits
-/// behind it.
 #[tokio::test]
 async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
     use cairn_common::executor_protocol::{
@@ -4437,8 +4076,6 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
         None,
         CompileSlots::of(32),
     );
-    // bbs as the live reading saw it, 46 GiB under its bound and nothing
-    // resident yet.
     let room = |owed_bytes: u64, compiling: u32| AnnouncedRoom {
         standing: Default::default(),
         slots: CompileSlots::of(32),
@@ -4465,15 +4102,11 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
         transient_work: None,
     };
     assert_eq!(fits(&room(0, 0), &need), Ok(()), "an idle machine takes it");
-    // The rust-tests lane admitted moments earlier owes its 30.5 GiB charge;
-    // the live reading has not seen any of it.
     assert!(matches!(
         fits(&room(30 * GIB + GIB / 2, 1), &need),
         Err(RoomShort::Memory(_))
     ));
 
-    // On a smaller machine the prior defers rather than refuses: it is
-    // charged that machine's single-request share.
     let mut small = capabilities.clone();
     small.memory_budget_bytes = Some(16 * GIB);
     let held = resolve(small).await;
@@ -4487,9 +4120,6 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
     );
 }
 
-/// cairn/8582: an agent's `cargo test -p cairn-common` that its submitter
-/// proved narrow is charged narrow compiles' prior, and its decision record
-/// names that suite; the same item unproved keeps cairn-core's.
 #[tokio::test]
 async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
     use cairn_fleet::check_declaration::CompileClosure;
@@ -4793,9 +4423,6 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
             );
             pool.announce_room_with_memory_for_test(LARGE, 1, Some((60 * GIB, 62 * GIB)));
         } else if deferred {
-            // The dispatcher may already have charged the room for this offer.
-            // Check that the prior did not exclude the small host, then check
-            // the assignment itself below.
             assert!(
                 !matches!(
                     small_status,
@@ -4826,11 +4453,6 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
     }
 }
 
-/// A caller's statement does not hide a measurement on any executor, grouped
-/// or not. `rust-tests` stated at 4 GiB, whose `rustc` was measured at 30 GiB
-/// here, would run under an ungrouped executor's 20 GiB service bound on its
-/// statement alone; resolved for placement it keeps the stated memory and is
-/// refused at the bound by its measured charge, where the kernel would kill it.
 #[tokio::test]
 async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured_process() {
     const GIB: u64 = 1 << 30;
@@ -4906,7 +4528,6 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
         ResourceReservationSource::Declared
     );
 
-    // `fleet_entry` configures no shared host group: an ordinary executor.
     let (_, mut bounded) = fleet_entry("bounded", "linux", 0, &[]);
     assert!(bounded.health.host.shared_memory.is_none());
     Arc::make_mut(&mut bounded.advertisement)
@@ -4933,7 +4554,6 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
     assert_eq!(bound_bytes, 20 * GIB);
     assert!(charge_bytes >= 30 * GIB, "{charge_bytes}");
 
-    // Without a bound the same charge has nothing to exceed.
     let (_, unbounded) = fleet_entry("unbounded", "linux", 0, &[]);
     assert_eq!(
         cairn_fleet::connection::executor_bound_rejection(&unbounded, &resolved.reservation),
@@ -4941,22 +4561,12 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
     );
 }
 
-/// A reservation has two independent halves, and the record must carry both.
-///
-/// Concurrency comes from the caller and memory/disk come from the learned
-/// profile, so an explanation that names only one of them describes a number
-/// nobody chose. This is the record that made a caller-declared whole-machine
-/// charge read as "learned from 1 observation, fell back because
-/// belowConfidenceFloor" — an explanation for the memory estimate, attached
-/// to a concurrency figure that learning cannot produce (CAIRN-3345).
 #[tokio::test]
 async fn a_declared_concurrency_and_a_learned_lookup_are_both_on_the_record() {
     let db =
         Arc::new(cairn_core_base::storage::migrated_test_db("reservation-provenance.db").await);
     let capabilities = capabilities_with_cores(16);
     let mut request = provenance_request();
-    // Not a compile, which asks at least one compile slot whatever it
-    // declares: this is about whose number the declared half is.
     request.command_class = CellCommandClass::Other;
     request.resource_reservation = ResourceReservation {
         stated: None,
@@ -4999,8 +4609,6 @@ async fn a_declared_concurrency_and_a_learned_lookup_are_both_on_the_record() {
         "and the learned half still explains itself in its own terms"
     );
 
-    // An exclusive check declares saturation, and that too is declared
-    // provenance rather than a conclusion drawn from a thin profile.
     request.resource_reservation.concurrency_units = ResourceReservation::WHOLE_MACHINE_CONCURRENCY;
     let exclusive = ReservationPlan::new(db.clone(), &request, None)
         .resolve_for(
@@ -5063,13 +4671,6 @@ async fn a_declared_concurrency_and_a_learned_lookup_are_both_on_the_record() {
     );
 }
 
-/// Put an entry in the queue in exactly the state a real dispatch leaves it:
-/// offered to this machine, then claimed by it.
-///
-/// These tests used to build that state by inserting into a map of in-flight
-/// requests. Driving the queue's own transitions instead is what makes them
-/// tests of the state machine dispatch actually uses, rather than of a shape
-/// that merely resembled it.
 fn claim_entry(
     pool: &Fleet,
     key: &RequestIdentity,
@@ -5122,9 +4723,6 @@ fn enqueue_entry(
         .expect("a fresh request identity enqueues")
 }
 
-/// A pure-verdict execution led by `leader`, with its own check and one
-/// other request's check coalesced onto it, under the identities
-/// [`cairn_fleet::coalescing::check_subscriber`] mints.
 fn dispatched_check(pool: &Fleet, leader: &RequestIdentity) -> (RequestIdentity, RequestIdentity) {
     let own = (format!("{}:check", leader.0), format!("{}:check", leader.1));
     let joined = (
@@ -5177,8 +4775,6 @@ fn enqueue_owned_entry(pool: &Fleet, key: &RequestIdentity) -> String {
         .0
 }
 
-/// A run's wait text is the queued request's account, the one the check row
-/// and the placement view read, until a machine claims it.
 #[test]
 fn unplaced_wait_quotes_the_queued_account_until_claimed() {
     let pool = Fleet::default();
@@ -5316,11 +4912,6 @@ fn check_dispatch_phase_reports_running_from_the_claim_and_who_a_joiner_joined()
     ));
 }
 
-/// cairn/6499's specimen: a check lane pinned to one machine that refuses it
-/// every time. No placement decision names that machine, so its page had
-/// nothing to say and the requester read the lane as lost. The queue's own
-/// account answers by request id: the machine's refusal verbatim, under the
-/// room it came under, and gone once a machine claims it.
 #[test]
 fn a_queued_request_is_accounted_for_by_request_id_with_the_room_it_was_refused_under() {
     let pool = Fleet::default();
@@ -5360,10 +4951,6 @@ fn a_queued_request_is_accounted_for_by_request_id_with_the_room_it_was_refused_
     );
 }
 
-/// A write-check batch is queued under its own request identity and never
-/// coalesced, so its phase is read by that identity: placing with each
-/// machine's decline while held, then running on the machine that claimed
-/// it.
 #[test]
 fn request_dispatch_phase_reads_a_write_check_batch_by_its_own_identity() {
     let pool = Fleet::default();
@@ -5413,11 +5000,6 @@ fn request_dispatch_phase_reads_a_write_check_batch_by_its_own_identity() {
     );
 }
 
-/// cairn/8815's specimen: a run batch asked for any Mac and was held to its
-/// home on `local`, whose room was short. Its account named only local's
-/// room and the machines that do not match, so two idle-looking Macs read as
-/// busy or mispinned. The account now leads with the pin and names both Macs
-/// it keeps the batch off, and each Mac's own page says the same.
 #[tokio::test]
 async fn a_pinned_request_names_every_machine_its_selector_matches() {
     let policy = ActivePlacementPolicy::default_profile();
@@ -5502,9 +5084,6 @@ async fn a_pinned_request_names_every_machine_its_selector_matches() {
     assert!(local.starts_with("no announced room fits"), "{local}");
 }
 
-/// A queued request is stalled only when no machine is moving it toward
-/// placement, and structurally so only when nothing it may use can ever fit
-/// it: its pinned machine, or every machine it may run on.
 #[test]
 fn a_stall_is_read_from_typed_candidate_status() {
     use cairn_common::executor_protocol::PlacementRejectionReason;
@@ -5579,9 +5158,6 @@ fn a_stall_is_read_from_typed_candidate_status() {
     );
 }
 
-/// No status an account can hold renders as silence: each machine is named
-/// in the account's sentence and has a standing of its own for its page,
-/// including a cadence turn read back from an older decision.
 #[test]
 fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
     use cairn_common::executor_protocol::PlacementRejectionReason;
@@ -5628,8 +5204,6 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
             ahead_waiting_since_unix_ms: 12,
         }),
     ];
-    // No wildcard: a status added later fails to compile here until it is
-    // considered, and then listed above.
     for status in &statuses {
         match status {
             CheckCandidateStatus::Offered
@@ -5689,7 +5263,6 @@ fn every_candidate_status_is_told_in_the_account_and_on_its_machine_page() {
     );
 }
 
-/// The kind of an account row, for assertions that name it.
 fn status_kind(status: &CheckCandidateStatus) -> &'static str {
     match status {
         CheckCandidateStatus::Offered => "offered",
@@ -5708,11 +5281,6 @@ fn status_kind(status: &CheckCandidateStatus) -> &'static str {
     }
 }
 
-/// A fleet of five linux machines, one per way a machine can stand with
-/// waiting work: `refuser`, `small` and `stale` announce a room with no
-/// memory available, `silent` is attached and has announced nothing, and
-/// `private-away` (publicly `public-away`) is drained by an operator once
-/// the work is queued, as `stale`'s link goes silent then ([`go_stale`]).
 fn account_fleet(now: u64) -> Fleet {
     const GIB: u64 = 1 << 30;
     let pool = Fleet::default();
@@ -5732,9 +5300,6 @@ fn account_fleet(now: u64) -> Fleet {
     pool
 }
 
-/// `stale`'s link has heard nothing for ten minutes, and an operator drains
-/// `private-away`. A pin to a link already stale, or to a machine already
-/// drained, is refused at once, so both happen once the work has queued.
 fn go_stale(pool: &Fleet, now: u64) {
     let mut connections = pool.lock_connections();
     connections.get_mut("stale").unwrap().last_progress_unix_ms = now - 10 * 60_000;
@@ -5751,13 +5316,6 @@ fn go_stale(pool: &Fleet, now: u64) {
     }];
 }
 
-/// cairn/6499 under the dispatcher: one account says why a queued request
-/// waits, machine by machine, whether it may spill or is pinned: a refusal
-/// verbatim with the room it came under, a room that fits nothing with what
-/// it is short of, a machine that has announced nothing (silence, never
-/// "no room"), a stale link, and a machine away for now, named publicly.
-/// A refusal under a room the machine has replaced is superseded, never the
-/// reason now.
 #[tokio::test]
 async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machine() {
     const REFUSAL: &str = "owed 6.5 GiB + 2.0 GiB for this request > available 6.4 GiB";
@@ -5776,7 +5334,6 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
         "stale: link stale since ",
         "away for now: public-away held from new admission: operator generation 3: storage repair",
     ];
-    // Spill-eligible first, then pinned to each machine in turn.
     let pins: Vec<Option<&str>> = std::iter::once(None)
         .chain(
             ["refuser", "small", "silent", "stale", "private-away"]
@@ -5811,7 +5368,6 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
             .unwrap_or_else(|outcome| panic!("{pin:?} waits rather than {outcome:?}"));
         go_stale(&pool, now);
         if matches!(pin, None | Some("refuser")) {
-            // The machine refuses it under its room #1, in its own words.
             assert!(pool.queue.offer(&entry, "refuser", "refuser", 1, now));
             pool.queue.decline(
                 &entry,
@@ -5857,7 +5413,6 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
             }
         }
         assert!(!held.contains("private-away"), "{held}");
-        // A pin is named, with every machine it alone keeps the work off.
         let public = |name: &'static str| match name {
             "private-away" => "public-away",
             name => name,
@@ -5887,8 +5442,6 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
             }
         }
         if pin.is_none() {
-            // The same figures announced again move the seq, but the machine
-            // would refuse the same need against them: the refusal stands.
             pool.announce_room_with_memory_for_test("refuser", 1, Some((0, 512 << 30)));
             let Some(CheckDispatchPhase::Placing {
                 declines,
@@ -5908,7 +5461,6 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
             crate::execution::checks::describe_queued_hold(&declines, Some(&account), None)
                 .unwrap();
 
-            // New figures replace the room the refusal came under.
             pool.announce_room_with_memory_for_test("refuser", 1, Some((0, 256 << 30)));
             let Some(CheckDispatchPhase::Placing {
                 declines,
@@ -5937,11 +5489,6 @@ async fn one_account_says_why_a_pinned_or_spillable_request_waits_on_each_machin
     }
 }
 
-/// Work waiting on a machine's update is told so while it waits, in the
-/// update's own words, without promising a safe restart time while work
-/// remains there; the refusal at its horizon records the machine as
-/// update-pending with no bound. Before cairn/6382 work parked on bbs's
-/// 68-minute drain left no decision anywhere.
 #[tokio::test]
 async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_remains() {
     let pool = Fleet::default();
@@ -5988,7 +5535,6 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
             .expect("work naming an updating machine waits for it"),
     );
     pool.unplaced_wait(&request.request_id).unwrap();
-    // An unmeasured scheduling budget never promises a safe restart.
     assert_eq!(
         pool.self_update.lock().unwrap().returns_by(&executor_id),
         None
@@ -6016,9 +5562,6 @@ async fn a_wait_on_a_machines_update_records_an_unknown_safe_bound_while_work_re
     assert!(bounds.iter().all(Option::is_none), "{bounds:?}");
 }
 
-/// The machine a request pinned to `local` was placed on, or the outcome it
-/// was owed, waiting as a run batch's attempt waits: in the dispatcher until
-/// an assignment or its horizon.
 const FULL_COMPILE_SLOT_REFUSAL: &str = "needs 1 compile slot, 0 of 1 free";
 
 async fn place_interactive(
@@ -6074,15 +5617,6 @@ async fn place_interactive(
         .map_err(Box::new)
 }
 
-/// cairn/8323, as `local` stood at 21:35Z on 2026-12-05: another agent's
-/// cargo test holds its one compile slot (8 units) and six idle residents
-/// hold the other six. An agent's shell pinned to its worktree there runs at
-/// once, but a batch that also runs `cargo check` is a compile and waits for
-/// the slot like any compile (cairn/8171). That wait is never silent: at the
-/// horizon the decision records the pinned machine's room wait in the
-/// account's own words, the machine's placement view finds it, and the
-/// refusal names the slot without the fleet inventory or the credential
-/// floor's catalogue of homes.
 #[tokio::test]
 async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_naming_the_slot() {
     use cairn_common::executor_protocol::{
@@ -6220,10 +5754,6 @@ async fn a_pinned_interactive_compile_behind_a_full_compile_slot_is_refused_nami
     );
 }
 
-/// A refusal's inventory states a Mac's nested-Seatbelt state only for work
-/// that needs a nested Seatbelt write, and never the probe's detail, which
-/// under the credential floor lists every Cairn home and credential file the
-/// floor covers: that is the machine's own page.
 #[test]
 fn a_refusal_inventory_names_the_nesting_state_only_for_work_that_needs_it() {
     let (_, mut floored) = capable_and_floored_evidence();
@@ -6248,17 +5778,12 @@ fn a_refusal_inventory_names_the_nesting_state_only_for_work_that_needs_it() {
     assert!(!nesting.contains("operator_auth_secret"), "{nesting}");
 }
 
-/// An enrolled machine away within its link grace is a bounded wait for
-/// work that names it, told as reconnecting; a pin or a public name waits
-/// the same, and an expired absence is refused rather than waited on.
 #[tokio::test]
 async fn detached_targeted_requests_wait_only_within_the_return_bound() {
     let pool = Fleet::default();
     pool.declare_enrolled_remote("win", "windows-builder", "windows", "x86_64");
     let mut request = targeted_request("windows");
     request.repository = spillable_request().repository;
-    // The absence is stamped when the enrollments are read, so `now` comes
-    // after: the return bound is then within the grace of `now`.
     let detached = pool.unattached_enrolled_remotes();
     let now = unix_time_ms();
     let attached = HashMap::new();
@@ -6305,7 +5830,6 @@ async fn detached_targeted_requests_wait_only_within_the_return_bound() {
     pool.unplaced_wait(&request.request_id).unwrap();
 
     for named in [false, true] {
-        // Each from a fresh enrollment: the previous case expired its absence.
         let pool = Fleet::default();
         pool.declare_enrolled_remote("win", "windows-builder", "windows", "x86_64");
         let mut pinned = request.clone();
@@ -6366,10 +5890,6 @@ fn check_dispatch_phase_is_none_once_the_execution_settles() {
     );
 }
 
-/// cairn/7318: a request that waits costs the profile store nothing. Its
-/// needs on a machine are worked out once, and are worked out again only when
-/// a lesson names something they were derived from, so one command finishing
-/// leaves every other parked command's needs standing.
 #[tokio::test]
 async fn a_parked_requests_needs_are_worked_out_once_and_only_its_own_lessons_redo_them() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -6402,7 +5922,6 @@ async fn a_parked_requests_needs_are_worked_out_once_and_only_its_own_lessons_re
         };
     }
 
-    // Queued: one resolution each.
     let unmeasured = place!(&plan_x, &request_x).await;
     place!(&plan_y, &request_y).await;
     assert_eq!(plan_x.take_needs_worked_out(), 1);
@@ -6412,8 +5931,6 @@ async fn a_parked_requests_needs_are_worked_out_once_and_only_its_own_lessons_re
         ResourceReservationSource::Unmeasured
     );
 
-    // Parked through two hundred placement passes: nothing is worked out and
-    // the store is not read for needs.
     let before = db.read_statement_count();
     for _ in 0..200 {
         assert_eq!(
@@ -6430,8 +5947,6 @@ async fn a_parked_requests_needs_are_worked_out_once_and_only_its_own_lessons_re
         "a pass that learned nothing reads nothing"
     );
 
-    // X finishes on a machine: X's needs are worked out again and see it, and
-    // Y's are untouched.
     let context = ReservationPlan::context_for("device", "executor", &capabilities);
     resource_profiles::seed_memory_profile_for_test(db.clone(), &x, &context, 6 * GIB).await;
     let learned = place!(&plan_x, &request_x).await;
@@ -6444,12 +5959,10 @@ async fn a_parked_requests_needs_are_worked_out_once_and_only_its_own_lessons_re
     );
     assert!(learned.reservation.memory_bytes >= 6 * GIB);
 
-    // A write to rows no need reads (contention, durations) redoes nothing.
     drop(super::profile_reads::Writing::apart_from_needs(&db));
     place!(&plan_x, &request_x).await;
     assert_eq!(plan_x.take_needs_worked_out(), 0);
 
-    // A different machine of the same request is its own context.
     plan_x
         .resolve_for(&request_x, "device", "other", &capabilities, 0, duration)
         .await;
@@ -6618,9 +6131,6 @@ fn executor_level_hold_is_level_readable_for_late_and_concurrent_waiters() {
     );
 }
 
-/// What the fixture below hands back: the fleet, the executor generation, the
-/// shared result identity, the leader's identity and result channel, and one
-/// identity/channel pair per coalesced follower.
 type ColocatedLeaderLink = (
     Fleet,
     u64,
@@ -6630,11 +6140,6 @@ type ColocatedLeaderLink = (
     Vec<(RequestIdentity, oneshot::Receiver<CoalescedDelivery>)>,
 );
 
-/// Wire a colocated connection whose leader is executing, with `followers`
-/// extra coalesced subscribers attached to the same result identity.
-///
-/// This is the incident's shape at the seam: an executor that stays attached
-/// and holds a live child process while the runner stops hearing from it.
 fn colocated_link_with_executing_leader(followers: usize) -> ColocatedLeaderLink {
     let pool = Fleet::default();
     let (sender, _executor) = mpsc::unbounded_channel();
@@ -6683,9 +6188,6 @@ fn colocated_link_with_executing_leader(followers: usize) -> ColocatedLeaderLink
         .unwrap()
         .insert(leader.clone());
 
-    // A live child process is what latches `execution_started` in
-    // `await_coalesced`, which is precisely the state that has no deadline
-    // left to expire against.
     assert!(pool.set_executor_snapshot(
         COLOCATED_EXECUTOR_ID,
         generation,
@@ -6726,9 +6228,6 @@ fn colocated_link_with_executing_leader(followers: usize) -> ColocatedLeaderLink
     )
 }
 
-/// The two thresholds must stay distinct: subscribers see `ConnectedStalled`
-/// for more than a minute before the supervisor takes the link away, which is
-/// what keeps remediation a last resort rather than a hair trigger.
 #[test]
 fn connected_stalled_is_observable_well_before_remediation_fires() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -6767,12 +6266,6 @@ fn connected_stalled_is_observable_well_before_remediation_fires() {
     ));
 }
 
-/// The 10-16 misreading, closed. The reader for this link has not run for
-/// 200 s, so the runner heard nothing in that time and charges the machine
-/// with none of it: placement names the runner as the gap, remediation does
-/// not bounce a healthy child, and the status every page shows stays
-/// online. The reader resuming hands the peer a fresh window rather than
-/// declaring it silent on the spot.
 #[test]
 fn a_link_the_runner_was_not_listening_to_is_never_charged_with_silence() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -6811,7 +6304,6 @@ fn a_link_the_runner_was_not_listening_to_is_never_charged_with_silence() {
     );
 }
 
-/// And a reader that was listening the whole time does charge the silence.
 #[test]
 fn a_link_silent_while_the_runner_listened_is_stale_and_bounced() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -6839,10 +6331,6 @@ fn a_link_silent_while_the_runner_listened_is_stale_and_bounced() {
     ));
 }
 
-/// The 12-14 bginf-studio specimen: its link kept delivering room
-/// announcements and pings for twenty minutes after its beat stopped. Frames
-/// are not beats, so placement and the status every page shows read it
-/// stale, and a reader that is away still charges it nothing.
 #[test]
 fn a_link_delivering_frames_without_beats_is_stale() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -6873,8 +6361,6 @@ fn a_link_delivering_frames_without_beats_is_stale() {
     ));
 }
 
-/// A cooldown passes a machine over for movable work, never for work pinned
-/// there, which has nowhere else to go.
 #[test]
 fn an_offer_cooldown_passes_over_movable_work_but_not_pinned_work() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -6919,9 +6405,6 @@ fn an_offer_cooldown_passes_over_movable_work_but_not_pinned_work() {
     );
 }
 
-/// An offer left unanswered while a beat the reader took is still waiting on
-/// ingest is the runner's backlog, not the machine: no cooldown is charged.
-/// Once ingest is caught up the same miss is the machine's.
 #[tokio::test]
 async fn an_unanswered_offer_behind_the_runners_backlog_charges_no_cooldown() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -6938,8 +6421,6 @@ async fn an_unanswered_offer_behind_the_runners_backlog_charges_no_cooldown() {
         .is_none());
 
     clock.heartbeat_applied(sequence);
-    // An answer that arrived after the timeout read the count, here before
-    // the miss is charged, means the offer path works.
     let seen = pool
         .offer_answers(COLOCATED_EXECUTOR_ID, generation)
         .unwrap();
@@ -6962,7 +6443,6 @@ async fn an_unanswered_offer_behind_the_runners_backlog_charges_no_cooldown() {
         Some(charged)
     );
 
-    // Any answer clears it; a different link's answer does not.
     pool.offer_answered(COLOCATED_EXECUTOR_ID, generation + 1);
     assert!(pool.lock_connections()[COLOCATED_EXECUTOR_ID]
         .offer_silence
@@ -6973,11 +6453,6 @@ async fn an_unanswered_offer_behind_the_runners_backlog_charges_no_cooldown() {
         .is_none());
 }
 
-/// The offer boundary is where a cooldown binds work the dispatcher already
-/// delivered. An assignment held until after a strike is recorded is turned
-/// back rather than offered into the cooldown; pinned work is not; once the
-/// cooldown runs out exactly one probe is out at a time, and a failed probe's
-/// longer cooldown binds the same way.
 #[tokio::test]
 async fn an_assignment_delivered_before_a_strike_is_not_offered_into_its_cooldown() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -7059,18 +6534,12 @@ fn an_unattached_colocated_link_is_not_a_link_to_bounce() {
     );
 }
 
-/// The regression guard for the whole issue: a subscriber whose execution had
-/// already started has no deadline left to expire against, so if remediation
-/// does not resolve it explicitly the link reset converts a stalled link into
-/// an indefinite hold.
 #[tokio::test]
 async fn abandoning_a_stalled_link_resolves_started_subscribers_typed() {
     let (pool, generation, _result_identity, leader, leader_rx, mut followers) =
         colocated_link_with_executing_leader(1);
     let (follower_identity, follower_rx) = followers.pop().unwrap();
 
-    // Deadline already in the past: only the `execution_started` latch is
-    // keeping this subscriber alive, exactly as in the incident.
     let waiting = cairn_common::task::spawn({
         let pool = pool.clone();
         let follower_identity = follower_identity.clone();
@@ -7095,16 +6564,12 @@ async fn abandoning_a_stalled_link_resolves_started_subscribers_typed() {
     );
     assert!(abandonment.disconnected);
     assert_eq!(abandonment.abandoned_attempts, 1);
-    // The fleet leaves the reset row to the supervisor that decided it.
     assert!(pool
         .runner_events()
         .recent()
         .iter()
         .all(|event| { event.kind != runner_events::RunnerEventKind::ExecutorLinkReset }));
 
-    // Resolution arrives as a published coalesced outcome rather than a
-    // subscriber-side error: the attempt really was decided, and the verdict
-    // it was decided with is retryable.
     let outcome = tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .expect("a subscriber must never hold indefinitely across a link reset")
@@ -7125,8 +6590,6 @@ async fn abandoning_a_stalled_link_resolves_started_subscribers_typed() {
         "a subscriber must resolve retryable across a link reset, got {resolved:?}"
     );
 
-    // The leader's own attempt resolves retryable through the same teardown,
-    // and every registry the connection owned is left empty for it.
     assert!(matches!(
         leader_rx.await.unwrap(),
         CellOutcome::Unavailable {
@@ -7147,8 +6610,6 @@ async fn abandoning_a_stalled_link_resolves_started_subscribers_typed() {
     drop(registry);
     assert!(!pool.coalesced_leaders.lock().unwrap().contains(&leader));
 
-    // Waiters see a recovering environment rather than a failing one, and the
-    // link is free for the supervisor's replacement generation.
     assert_eq!(
         pool.colocated_substrate().unwrap().state,
         ExecutorSubstrateState::SupervisorRespawning
@@ -7159,9 +6620,6 @@ async fn abandoning_a_stalled_link_resolves_started_subscribers_typed() {
     assert_eq!(pool.executor_generation(), None);
 }
 
-/// A verdict formed about one connection must never be executed against its
-/// replacement. Without the generation fence, a bounce that races a reattach
-/// tears down the healthy link that just arrived.
 #[test]
 fn a_stale_verdict_cannot_bounce_the_replacement_link() {
     let (pool, stale_generation, ..) = colocated_link_with_executing_leader(0);
@@ -7197,8 +6655,6 @@ fn a_stale_verdict_cannot_bounce_the_replacement_link() {
     drop(replacement_executor);
 }
 
-/// A restage is a change of advertisement. Republishing the same one, which
-/// every endpoint refresh and colocated reset may do, records nothing.
 #[test]
 fn only_a_changed_listener_advertisement_is_recorded_as_a_restage() {
     let pool = Fleet::default();
@@ -7253,9 +6709,6 @@ fn a_colocated_substrate_failure_is_recorded_once_per_declaration() {
     );
 }
 
-/// Put this connection's published facts that far in the past while leaving
-/// the link itself beating normally: the CAIRN-4362 specimen shape. Both
-/// clocks agree, as they do on a host that has not slept.
 fn facts_last_measured(pool: &Fleet, age_ms: u64) {
     let mut connections = pool.lock_connections();
     let entry = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
@@ -7265,9 +6718,6 @@ fn facts_last_measured(pool: &Fleet, age_ms: u64) {
     entry.link_clock.stage_facts_recomputed(age_ms);
 }
 
-/// Say that this connection's executor has reported which phase its refresh
-/// pass is stuck in, which is what a machine naming its own wedge looks
-/// like on the wire.
 fn refresh_blocked_in(pool: &Fleet, phase: LivenessRefreshPhase) {
     let mut connections = pool.lock_connections();
     let entry = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
@@ -7280,11 +6730,6 @@ fn refresh_blocked_in(pool: &Fleet, phase: LivenessRefreshPhase) {
         });
 }
 
-/// The bounce is not free: it ends the executor daemon and every batch
-/// running on the machine (CAIRN-4417). Spending that on a machine that is
-/// telling us exactly what it is stuck in trades a reported fault for an
-/// unreported one, so an explained freeze stays a health verdict and the
-/// link keeps its work.
 #[test]
 fn a_fact_freeze_the_executor_explains_is_not_bounced() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -7302,9 +6747,6 @@ fn a_fact_freeze_the_executor_explains_is_not_bounced() {
     );
 }
 
-/// Explaining a freeze is not a way to be trusted through it. The facts are
-/// exactly as stale as they were, every surface that judges freshness still
-/// says so, and only the remedy changed.
 #[test]
 fn an_explained_freeze_is_still_reported_as_stale_telemetry() {
     let (pool, ..) = colocated_link_with_executing_leader(0);
@@ -7324,9 +6766,6 @@ fn an_explained_freeze_is_still_reported_as_stale_telemetry() {
     );
 }
 
-/// And an explanation buys nothing against silence. A machine that reported
-/// a wedge and then stopped answering is gone, whatever its last beat said,
-/// or the marker becomes a way to be unbounceable.
 #[test]
 fn silence_outranks_an_explained_fact_freeze() {
     let (pool, ..) = colocated_link_with_executing_leader(0);
@@ -7345,9 +6784,6 @@ fn silence_outranks_an_explained_fact_freeze() {
     ));
 }
 
-/// Silence is the stronger statement, and the two send an operator to
-/// different places. A link nobody has heard from must never be reported as
-/// a machine with a telemetry problem.
 #[test]
 fn silence_outranks_frozen_facts_when_both_are_past_their_bounds() {
     let (pool, ..) = colocated_link_with_executing_leader(0);
@@ -7365,9 +6801,6 @@ fn silence_outranks_frozen_facts_when_both_are_past_their_bounds() {
     ));
 }
 
-/// A machine that never claimed a recompute clock cannot have one stop.
-/// `attach_executor` advertises none, which is exactly what an executor
-/// built before the split stamp sends.
 #[test]
 fn a_link_that_publishes_no_recompute_stamp_is_never_bounced_for_it() {
     let (pool, ..) = colocated_link_with_executing_leader(0);
@@ -7384,9 +6817,6 @@ fn a_link_that_publishes_no_recompute_stamp_is_never_bounced_for_it() {
     );
 }
 
-/// A link that has also gone silent belongs to silence remediation, which
-/// acts sooner and says something different. Reporting a telemetry stall
-/// here would let the carrier recycle it under the wrong name.
 #[test]
 fn a_silent_managed_link_reports_no_telemetry_stall() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -7402,8 +6832,6 @@ fn a_silent_managed_link_reports_no_telemetry_stall() {
     );
 }
 
-/// The same generation fence the silence path carries: a reattach that
-/// lands between assessment and action owns the link now.
 #[test]
 fn a_superseded_generation_reports_no_telemetry_stall() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -7415,11 +6843,6 @@ fn a_superseded_generation_reports_no_telemetry_stall() {
     );
 }
 
-/// A heartbeat the reader has received but ingest has not applied yet
-/// carries the executor's newer facts. While one waits, the facts on
-/// record are the runner's backlog, not the executor's freeze, and neither
-/// remediation path may bounce on them; once ingest applies it, the
-/// judgement is the executor's again.
 #[test]
 fn an_ingest_backlog_is_never_read_as_frozen_telemetry() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -7447,12 +6870,6 @@ fn an_ingest_backlog_is_never_read_as_frozen_telemetry() {
     ));
 }
 
-/// The 10-19 colocated resets: the runner and its executor slept together
-/// for a quarter of an hour, and the first beats after the wake carried
-/// facts whose wall-clock stamp was fifteen minutes old. The executor had
-/// been awake for seconds of it. A freeze is counted in time somebody
-/// could have recomputed, so the sleep is charged to nobody, while
-/// placement still refuses the old facts.
 #[test]
 fn a_suspended_runner_does_not_charge_its_sleep_to_colocated_facts() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -7480,7 +6897,6 @@ fn a_suspended_runner_does_not_charge_its_sleep_to_colocated_facts() {
         "facts measured before a sleep are still old facts"
     );
 
-    // Awake time with no recompute is a freeze, whatever the wall says.
     pool.link_clock(COLOCATED_EXECUTOR_ID, generation)
         .unwrap()
         .stage_facts_recomputed(EXECUTOR_TELEMETRY_STALL_REMEDIATION_MS + 1_000);
@@ -7493,9 +6909,6 @@ fn a_suspended_runner_does_not_charge_its_sleep_to_colocated_facts() {
     ));
 }
 
-/// What restarts the freeze is the executor's stamp moving, read off the
-/// beat as ingest applies it. A beat that carries the same stamp again is
-/// a beat, not a recompute.
 #[test]
 fn only_a_beat_whose_recompute_stamp_moved_restarts_the_freeze() {
     let (pool, generation, ..) = colocated_link_with_executing_leader(0);
@@ -7544,9 +6957,6 @@ fn only_a_beat_whose_recompute_stamp_moved_restarts_the_freeze() {
     );
 }
 
-/// The wedge arrives on every attached machine inside one window, so the
-/// cure must not be a fleet-wide recycle. One turn at a time, and a
-/// declined turn is simply retaken on a later poll.
 #[test]
 fn telemetry_bounces_are_taken_one_machine_at_a_time() {
     let pool = Fleet::default();
@@ -7558,10 +6968,6 @@ fn telemetry_bounces_are_taken_one_machine_at_a_time() {
     assert!(pool.claim_telemetry_stall_bounce(now + TELEMETRY_STALL_BOUNCE_SPACING_MS));
 }
 
-/// Ordering the two bounds is what keeps their verdicts from collapsing:
-/// telemetry remediation must never fire on a link silence would have
-/// already taken, and neither may fire before the health verdict that warns
-/// about it.
 #[test]
 fn stall_bounds_stay_ordered_against_the_health_verdicts_they_follow() {
     let bounds = LinkStallBounds::default();
@@ -7601,17 +7007,6 @@ fn deadline_evidence_preserves_fresh_executor_report() {
     );
 }
 
-/// The layer that hands the executor its per-item budget. An explicit bound
-/// must survive here byte-for-byte — including one far above the old
-/// ten-minute cap, which is the exact case whose output the socket used to
-/// discard — an omitted bound must become the batch ceiling rather than any
-/// smaller default, and only the ceiling itself may shorten a request.
-/// A run batch's request carries its items' descriptions as its command, and
-/// the executor's dependency catalog must never classify that label. Both
-/// halves of the crossing are asserted together: the label the queue and the
-/// desktop read, and the Cargo item the executor selects from the serialized
-/// batch. Classifying the label is how no run batch was ever offered a
-/// catalog (cairn/5289).
 #[test]
 fn a_run_batch_hands_the_catalog_its_cargo_item_and_keeps_its_label_for_display() {
     let resolved = vec![
@@ -7780,10 +7175,6 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
         } if diagnostic.starts_with(PROJECT_CONFIG_REFUSAL)
             && diagnostic.contains("failed to parse project config")
     ));
-    // Attach states the runner's drain posture, so an empty channel is not
-    // the available evidence. What this guards is that a refused request
-    // reached no executor: nothing beyond that opening frame was sent, and
-    // nothing ran.
     assert!(matches!(
         executor.try_recv(),
         Ok(ExecutorMessage::DrainModeRequest { enabled: false, .. })
@@ -7795,9 +7186,6 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
     assert!(!repository.join("command-ran").exists());
 }
 
-/// A request presented while the supervisor is still attaching waits for
-/// readiness instead of failing, and it waits on the horizon it declared
-/// rather than on one selection rewrote for it.
 #[tokio::test]
 async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
     let pool = Fleet::default();
@@ -7827,9 +7215,6 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         cwd: String::new(),
         env: Vec::new(),
         priority: CellPriority::ReviewCheck,
-        // Long enough to outlast the attach this test stages. A horizon
-        // shorter than the work is a requester saying it does not want the
-        // result, and nothing rewrites it into one that does.
         wait_horizon_unix_ms: unix_time_ms() + 5_000,
         waiting_since_unix_ms: 0,
         timeout_ms: 1_000,
@@ -7897,8 +7282,6 @@ async fn wedged_submission_times_out_cancels_and_does_not_block_the_next_attempt
 
     let first_key = ("request-1".to_string(), "attempt-1".to_string());
     let first_rx = claim_entry(&pool, &first_key, COLOCATED_EXECUTOR_ID, generation, None);
-    // A wedged submission is one whose grant was delivered, so the guard
-    // must cancel the work rather than withdraw a claim.
     let first_guard = EntryDropGuard {
         runtime: &pool.runtime,
         host: &pool,
@@ -7915,11 +7298,6 @@ async fn wedged_submission_times_out_cancels_and_does_not_block_the_next_attempt
         .unwrap_or_else(|_| executor_unavailable("executor request watchdog expired".into()));
     drop(first_guard);
     assert!(!pool.queue.holds(&first_key));
-    // Attaching states the runner's drain posture before any work is sent,
-    // so the cancellation is not the first frame. Skipping what attach says
-    // rather than asserting on frame position keeps this test about the
-    // watchdog cancelling a wedged submission, and keeps a future attach
-    // frame from turning it red again.
     let cancellation = loop {
         match executor.recv().await {
             Some(ExecutorMessage::DrainModeRequest { .. }) => continue,
@@ -7990,8 +7368,6 @@ async fn dropped_coalesced_leader_publishes_terminal_outcome() {
         armed: true,
     });
 
-    // A vanished leader is Cairn's own fault, and the subscriber is told
-    // exactly that rather than handed a machine-loss outcome.
     assert_eq!(
         rx.await.unwrap().err(),
         Some(CoalescedWaitError::LeaderVanished)
@@ -8002,10 +7378,6 @@ async fn dropped_coalesced_leader_publishes_terminal_outcome() {
     assert!(!pool.preparing_leaders.lock().unwrap().contains_key(&leader));
 }
 
-/// A leader that panicked while holding the in-flight registry leaves it
-/// poisoned. Its guard drops during that same unwind, and a second panic
-/// there would abort the runner; instead its subscribers are still told
-/// the leader vanished.
 #[tokio::test]
 async fn a_leader_that_panics_holding_the_registry_still_releases_its_subscribers() {
     let pool = Fleet::default();
@@ -8274,10 +7646,6 @@ async fn live_command_process_disables_subscriber_acquisition_deadline() {
         .await
         .expect("a kernel-live command must outlive the acquisition deadline");
     assert!(matches!(outcome.outcome, CellOutcome::Cancelled { .. }));
-    // Attaching states the runner's drain posture, so the channel is not
-    // empty to begin with. What this guards is that no *cancellation* went
-    // to the machine, which is a different claim from the machine hearing
-    // nothing at all.
     assert!(matches!(
         executor.try_recv(),
         Ok(ExecutorMessage::DrainModeRequest { enabled: false, .. })
@@ -8288,11 +7656,6 @@ async fn live_command_process_disables_subscriber_acquisition_deadline() {
     ));
 }
 
-/// The dial is the whole gate. An externally owned live checkout used to take
-/// a read-only profile structurally, so an `allow` agent's ambient batch was
-/// kernel-denied writing anything outside temp and the toolchain caches —
-/// `~/.cairn/jj-stores`, a slot directory, the checkout's own target dir
-/// (CAIRN-3227). The shape a *fenced* batch gets is unchanged.
 #[test]
 fn batch_confinement_follows_the_fence_dial_on_every_repository_shape() {
     use crate::models::Fence;
@@ -8406,8 +7769,6 @@ fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     }
 }
 
-/// A raw `cargo` check compiles non-incrementally without a wrapper script of
-/// its own to say so.
 #[test]
 fn check_process_batch_defaults_cargo_incremental_off() {
     let batch = check_process_batch(
@@ -8422,7 +7783,6 @@ fn check_process_batch_defaults_cargo_incremental_off() {
     );
 }
 
-/// A check that chose its own incremental mode keeps it, once.
 #[test]
 fn check_process_batch_preserves_an_explicit_cargo_incremental() {
     let batch = check_process_batch(
@@ -8472,8 +7832,6 @@ fn check_batches_discard_declared_duration_kill_budgets() {
         batch.items.iter().all(|item| item.timeout_ms == 0),
         "configured and learned duration bounds both lose kill authority"
     );
-    // The only authority a check item keeps is the stall bound, and it is
-    // the cadence's, whatever duration the item declared or learned.
     assert!(batch
         .items
         .iter()
@@ -8799,8 +8157,6 @@ fn inspection_preserves_placement_and_reach_history_per_executor() {
     for decision in [&refused, &tied, &newest, &refused, &waiting] {
         fleet.runtime.record_placement_decision(decision.clone());
     }
-    // With identical sort keys the live row precedes newer history, even
-    // when history also contains the live decision.
     fleet.queue.record_placement(&refused);
 
     let rows = fleet.inspect_executors(NOW);
@@ -8829,10 +8185,6 @@ fn inspection_preserves_placement_and_reach_history_per_executor() {
     }
 }
 
-/// What this runner sends a machine about its results: a settled result is
-/// acknowledged at once unless a run batch deferred it, and then only when
-/// the batch's guard drops; requests an earlier process's rows still claim
-/// are named in every liveness report.
 #[test]
 fn results_are_acknowledged_when_their_consumer_is_done_and_adopted_requests_stay_alive() {
     let fleet = Fleet::default();
@@ -8880,9 +8232,6 @@ fn results_are_acknowledged_when_their_consumer_is_done_and_adopted_requests_sta
         .contains(&"adopted".to_string()));
 }
 
-/// What a batch's durable row names as its machine when placement did not
-/// bind it: the machine that claimed its attempt, never one it was only
-/// offered to.
 #[test]
 fn a_request_is_named_by_the_machine_that_claimed_it_never_by_an_offer() {
     let fleet = Fleet::default();
@@ -8910,8 +8259,6 @@ fn a_request_is_named_by_the_machine_that_claimed_it_never_by_an_offer() {
 }
 
 impl Fleet {
-    /// A live colocated job home and its executor link, for tests that need to
-    /// observe real residency operations without launching an executor process.
     pub(crate) fn attach_job_home_for_test(
         &self,
         project_id: &str,
@@ -8932,8 +8279,6 @@ impl Fleet {
         let (sender, receiver) = mpsc::unbounded_channel();
         connection.sender = sender;
         connection.snapshots_received = 1;
-        // A current executor holds a base advance's refresh for a terminal's
-        // command; `advertise_terminal_command_hold_for_test` turns it off.
         Arc::make_mut(&mut connection.advertisement)
             .capabilities
             .terminal_command_hold = true;
@@ -8963,8 +8308,6 @@ impl Fleet {
         (receiver, generation, cell)
     }
 
-    /// Make executor `id` advertise, or not, that it holds a refresh for a
-    /// terminal's command, as an executor built before that does not.
     pub(crate) fn advertise_terminal_command_hold_for_test(&self, id: &str, holds: bool) {
         if let Some(connection) = self.lock_connections().get_mut(id) {
             Arc::make_mut(&mut connection.advertisement)
@@ -8973,9 +8316,6 @@ impl Fleet {
         }
     }
 
-    /// Attach one test executor whose snapshot reports exactly `cells`, so a
-    /// caller outside this module can exercise a decision that reads
-    /// [`Fleet::snapshot`].
     pub(crate) fn seed_cells_for_test(
         &self,
         cells: Vec<cairn_common::executor_protocol::PersistentCellState>,
@@ -8985,9 +8325,6 @@ impl Fleet {
         self.lock_connections().insert(id, connection);
     }
 
-    /// Attach one machine that has reported its account once, listing
-    /// `granted` as attempts it still holds, and hand back every frame this
-    /// runner sends it.
     pub(crate) fn attach_unreported_machine_for_test(
         &self,
         id: &str,
@@ -9000,8 +8337,6 @@ impl Fleet {
         receiver
     }
 
-    /// Advertise a containment measurement on `id`'s current connection, as
-    /// an executor does once it has measured in this boot.
     pub(crate) fn advertise_containment_for_test(&self, id: &str) {
         let mut connections = self.lock_connections();
         let connection = connections.get_mut(id).expect("the executor is attached");
@@ -9017,15 +8352,12 @@ impl Fleet {
         });
     }
 
-    /// A placement template a test can persist a settlement with.
     pub(crate) fn cell_request_for_test(&self, request_id: &str) -> CellRequest {
         let mut request = targeted_request("linux");
         request.request_id = request_id.into();
         request
     }
 
-    /// Attach one test executor named `name` whose posted health reports
-    /// exactly `host`.
     pub(crate) fn seed_host_for_test(
         &self,
         name: &str,
@@ -9038,7 +8370,6 @@ impl Fleet {
     }
 }
 
-/// A machine with complete, fresh placement readings.
 fn measured(
     entry: &mut ExecutorConnectionState,
     cpu_utilization: f64,
@@ -9100,9 +8431,6 @@ pub(super) fn spillable_request() -> CellRequest {
     request
 }
 
-/// An enrolled machine answers to the name this runner enrolled it under,
-/// not the label its own executor.json carries, and a rename re-declaring it
-/// moves the live connection's name with no redial (cairn/6637).
 #[test]
 fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
     let fleet = Fleet::default();
@@ -9155,7 +8483,6 @@ fn an_enrolled_machine_is_selected_by_its_enrolled_name_and_follows_a_rename() {
     assert!(selects("fedora"));
     assert!(!selects("bginf-halo"));
 
-    // A machine with no enrollment record keeps its own label.
     let (_, stray) = fleet_entry("dialed-in", "linux", 0, &[]);
     fleet
         .attach_advertised_executor(
@@ -9266,9 +8593,6 @@ fn assert_renamed_executor_telemetry(enrolled_name: &str) {
     assert_stored(&advertisement);
 }
 
-/// A publication leg waiting for a publisher wakes on attach and on a new
-/// isolation verdict, and not on an advertisement that changes nothing a
-/// publisher's eligibility reads.
 #[test]
 fn publisher_changes_moves_on_attach_and_on_a_new_isolation_verdict_only() {
     use cairn_common::executor_protocol::BuildPrerequisiteStatus;
@@ -9352,13 +8676,6 @@ fn renamed_executor_telemetry_still_requires_machine_ids_and_current_generation(
     }
 }
 
-/// cairn/5360's acceptance at placement: a job's environment is on
-/// `bginf-halo` and a batch names `fedora`. Unpinned (the run path detaches
-/// it), only fedora can take it. Pinned to the environment (the one case a
-/// selector-bearing batch stays home: a committing batch beside a live
-/// process whose machine could not answer the selector), no machine can,
-/// and the environment's machine refuses it for the selector rather than
-/// running it there.
 #[test]
 fn a_batch_naming_another_machine_than_its_environment_runs_there_or_nowhere() {
     let now = unix_time_ms();
@@ -9414,9 +8731,6 @@ fn a_batch_naming_another_machine_than_its_environment_runs_there_or_nowhere() {
     ));
 }
 
-/// cairn/7220, the execution thread's ruling: a fresh-pipe floor latched
-/// on the home of work that cannot leave it is waited out, visibly, and
-/// the home posting recovery is what places the parked entry there.
 #[tokio::test]
 async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
     let pool = Fleet::default();
@@ -9477,8 +8791,6 @@ async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
         "a latched home is waited out, not refused"
     );
 
-    // The home posts two spaced healthy readings: the floor lifts, and
-    // the parked entry is placed there.
     {
         let mut connections = pool.lock_connections();
         let local = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
@@ -9494,11 +8806,6 @@ async fn immobile_work_waits_out_its_homes_pipe_floor_and_places_on_recovery() {
     assert_eq!(placed.selected.executor_id, COLOCATED_EXECUTOR_ID);
 }
 
-/// cairn/7220: the parked write lanes' refusals quoted bbs, the first
-/// untrusted remote by id, as the machine they could not leave. Work that
-/// cannot move is answered by its home alone: a home that cannot prepare
-/// the project says so, and a declared trust set its home is outside says
-/// so, each naming the home.
 #[test]
 fn an_immobile_refusal_names_its_home_and_never_another_machine() {
     let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]);
@@ -9524,8 +8831,6 @@ fn an_immobile_refusal_names_its_home_and_never_another_machine() {
     place(&connections, &request).expect_err("the home is not gated on");
 }
 
-/// Two Linux machines and a suite whose largest process is 10 GiB:
-/// bgsrv-ub (13 GiB total, 2 GiB standing) and `other` with `other_total`.
 async fn process_fit_fleet(
     db_name: &str,
     other_total: u64,
@@ -9595,16 +8900,6 @@ async fn process_fit_fleet(
     (pool, db, request)
 }
 
-/// cairn/5944's specimen across a runner restart and the terminal's own
-/// end. A terminal was started on bgsrv-ub with a `cargo test` compile by
-/// a runner that has since been rebuilt; its rustc was killed twice in one
-/// census (one millisecond, two pids), the command exited, and the terminal
-/// was released, so the machine posts no occupancy for it, only the kills,
-/// each carrying the project and command class the terminal started with.
-/// Starting another terminal of that class through `StartProcess` learns
-/// both kills once, even when replayed after another restart. Their load
-/// is unknown, so the kills alone never refuse the next terminal. A later
-/// oversized victim does refuse by size; an interactive shell is not judged.
 #[tokio::test]
 async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuses_the_next() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -9663,7 +8958,6 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
     let generation = entry.generation;
     let selected = selected_executor(&entry);
     let context = selected.profile_context();
-    // A fresh environment: nothing of the killed terminal is posted.
     let mut cell = materialization_read_cell("ub-home", "builder");
     cell.executor_id = "bgsrv-ub".into();
     let residency = cell.residency.clone().unwrap();
@@ -9816,12 +9110,6 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
     machine.await.unwrap();
 }
 
-/// The executor keeps its last kills by count, so a kill learned days ago
-/// is still posted when a new one arrives. Suite A was killed once three
-/// days ago and learned then; suite B is killed now. Learning B prunes old
-/// identities, and replaying the ring again and again never counts A's
-/// kill a second time: it is past the learning horizon, so A stays at one
-/// kill and still fits.
 #[tokio::test]
 async fn an_old_kill_still_posted_is_never_counted_again() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -9867,7 +9155,6 @@ async fn an_old_kill_still_posted_is_never_counted_again() {
     let selected = selected_executor(&entry);
     let context = selected.profile_context();
     pool.lock_connections().insert(id, entry);
-    // Day one: A's kill was learned when it happened.
     let suite_a = resource_profiles::suite_key(
         "p",
         None,
@@ -9920,13 +9207,6 @@ async fn an_old_kill_still_posted_is_never_counted_again() {
     );
 }
 
-/// cairn/7870: a terminal's command is judged on what a batch of the same
-/// command measured. Another typecheck of the project once held a 93.3 GiB
-/// `bun` on this 125 GiB machine, so its class suite refuses a typecheck gate
-/// no one has measured, as it refused rs/1969's. Once the gate ran as a batch
-/// and peaked at 2.7 GiB, the identity the batch's reservation plan minted
-/// for it is the one the terminal resolves, and the terminal starts; a
-/// typecheck no batch has measured is still refused on the class.
 #[tokio::test]
 async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -9981,8 +9261,6 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
         "{refused}"
     );
 
-    // The same gate as an agent's batch item: the plan mints its identity,
-    // and the run's 2.7 GiB is learned under it.
     let batch = ProcessBatch {
         grant_widening: None,
         preview: None,
@@ -10032,14 +9310,6 @@ async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     );
 }
 
-/// Work whose process fits only machines that are attached but away for now
-/// (here: drained) waits for one of them, rather than being refused as
-/// though no machine could ever hold it.
-///
-/// Red since the dispatcher took placement over: `refusal_at_join` refuses
-/// when every candidate is excluded for size, without asking whether a
-/// machine it filtered out as away for now would hold the work. The old
-/// placement loop parked on the size exclusion instead.
 #[tokio::test]
 async fn a_process_whose_only_fitting_machine_is_drained_waits_for_it() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -10058,8 +9328,6 @@ async fn a_process_whose_only_fitting_machine_is_drained_waits_for_it() {
         );
     }
 
-    // The drain lifts: the machine's facts moved, and the room it already
-    // announced takes the work.
     pool.lock_connections().get_mut("other").unwrap().drained = false;
     pool.machine_facts_posted("other");
     let placement = tokio::time::timeout(Duration::from_secs(5), placing)
@@ -10070,10 +9338,6 @@ async fn a_process_whose_only_fitting_machine_is_drained_waits_for_it() {
     assert_eq!(placement.selected.executor_id, "other");
 }
 
-/// The issue's test end to end: a never-seen identity of a suite whose
-/// rustc is 10 GiB is not offered to a 13 GiB machine and is offered to a
-/// 125 GiB one; when every machine is too small it is refused at once
-/// rather than waiting out its horizon.
 #[tokio::test]
 async fn a_process_larger_than_a_machine_is_placed_elsewhere_or_refused() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -10108,10 +9372,6 @@ async fn a_process_larger_than_a_machine_is_placed_elsewhere_or_refused() {
     );
 }
 
-/// cairn/8888 (harness, cairn://p/cairn/messages/316880): a batch whose stated
-/// memory floor no attached machine admits is refused at once, not left to
-/// wait out its ceiling, and the whole refusal names every machine with the
-/// most it admits.
 #[tokio::test]
 async fn a_stated_floor_no_machine_admits_is_refused_at_once_naming_each_machine() {
     use cairn_common::executor_protocol::StatedAdmission;
@@ -10180,11 +9440,6 @@ async fn a_stated_floor_no_machine_admits_is_refused_at_once_naming_each_machine
     );
 }
 
-/// cairn/8518: rust-tests learns a heavy and a narrow profile. On machines too
-/// small for the heavy suite's 10 GiB rustc, a narrow lane whose suite has
-/// measured nothing stands on the project's class prior, so it is deferred,
-/// not refused; once its suite has measured a small rustc it is placed there,
-/// where the heavy lane is still refused.
 #[tokio::test]
 async fn a_narrow_lane_is_placed_where_the_heavy_suite_cannot_be() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -10256,8 +9511,6 @@ async fn a_narrow_lane_is_placed_where_the_heavy_suite_cannot_be() {
         .expect("a small machine holds the narrow lane");
 }
 
-/// The room a machine of `total_bytes` announces with `free_cores` of its
-/// 64 cores not given out and all but 3 GiB of its memory available.
 fn sized_room(total_bytes: u64, free_cores: u64) -> cairn_common::executor_protocol::AnnouncedRoom {
     use cairn_common::executor_protocol::{
         Allowance, AnnouncedRoom, CompileSlots, DiskRoom, MemoryRoom,
@@ -10295,8 +9548,6 @@ fn sized_room(total_bytes: u64, free_cores: u64) -> cairn_common::executor_proto
     }
 }
 
-/// A resident transition during the initial figure must change both admission
-/// and the reservation offered, before the entry can be assigned or refused.
 #[tokio::test]
 async fn joining_compile_refigures_when_residents_start_or_stop() {
     use cairn_common::executor_protocol::CompileSlots;
@@ -10345,7 +9596,6 @@ async fn joining_compile_refigures_when_residents_start_or_stop() {
     }
 }
 
-/// Queue `request` and join it to the dispatcher, keeping its channel.
 async fn joined(
     pool: &Fleet,
     request: &CellRequest,
@@ -10376,8 +9626,6 @@ async fn joined(
     .unwrap_or_else(|outcome| panic!("waits rather than {outcome:?}"))
 }
 
-/// The machine the dispatcher next assigns from `deliveries`, or `None`
-/// when it assigns nothing within half a second.
 async fn assigned_within(
     deliveries: &mut mpsc::UnboundedReceiver<cairn_fleet::placement_state::Delivery>,
 ) -> Option<String> {
@@ -10390,8 +9638,6 @@ async fn assigned_within(
     }
 }
 
-/// A class prior prices a cold compile but is not a per-process measurement.
-/// A larger busy host does not keep an idle host's fitting room unused.
 #[tokio::test]
 async fn a_cold_compile_takes_fitting_room_while_the_larger_machine_is_busy() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -10463,8 +9709,6 @@ async fn a_cold_compile_takes_fitting_room_while_the_larger_machine_is_busy() {
     );
 }
 
-/// A clamped reservation still takes fitting announced room, whether the
-/// larger host is busy, no larger host exists, or the caller pins placement.
 #[tokio::test]
 async fn a_clamped_peak_does_not_wait_for_a_busy_larger_machine() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -10524,8 +9768,6 @@ async fn a_clamped_peak_does_not_wait_for_a_busy_larger_machine() {
     }
 }
 
-/// bgsrv-ub, freshly killed for memory, beside fedora, which has never run
-/// the command. Placement after the kill is the question.
 async fn killed_fleet(
     db_name: &str,
     ub_available: u64,
@@ -10537,8 +9779,6 @@ async fn killed_fleet(
     (pool, db, request)
 }
 
-/// [`killed_fleet`] over `db`. Without `record_kill` it is a runner booting
-/// onto a ledger an earlier one wrote.
 async fn killed_fleet_in(
     db: Arc<cairn_db::storage::LocalDb>,
     ub_available: u64,
@@ -10566,7 +9806,6 @@ async fn killed_fleet_in(
             .memory_budget_bytes = Some(budget);
         measured_at(&mut entry, 0.01, available, 500 * GIB, now);
         if id == "bgsrv-ub" {
-            // The size it had when the kernel killed the command there.
             Arc::make_mut(&mut entry.health).machine.memory = Measurement::measured(
                 now,
                 cairn_common::executor_protocol::MachineMemory {
@@ -10624,12 +9863,6 @@ async fn place_once(
     .expect("a machine takes it")
 }
 
-/// cairn/5416's specimen: a `rustc` killed at 3.4 GiB beside another
-/// compile on a 12.1 GiB machine now showing 2.5 GiB free. The re-armed
-/// lane is charged the kill, not the 2 GiB class prior that fit, so it goes
-/// to the machine that can take it. The charge is the victim's own floor: a compile runs at its one
-/// slot width, so there is no per-job model to narrow it and no width pricing
-/// to raise it (cairn/7303).
 #[tokio::test]
 async fn a_command_killed_for_memory_is_not_placed_back_where_it_does_not_fit() {
     let available = 2_684_354_560;
@@ -10647,7 +9880,6 @@ async fn a_command_killed_for_memory_is_not_placed_back_where_it_does_not_fit() 
     );
 }
 
-/// Reopening persisted kill evidence applies the same causal policy immediately.
 #[tokio::test]
 async fn a_runner_booting_onto_a_kill_ledger_retires_the_false_host_exclusion() {
     const GIB: u64 = 1 << 30;
@@ -10681,10 +9913,6 @@ async fn a_runner_booting_onto_a_kill_ledger_retires_the_false_host_exclusion() 
     );
 }
 
-/// What placement can tell about `request` on this fleet before any room is
-/// read: the one machine it could go to, when only one could, and every
-/// machine passed over with its reason. Which of several eligible machines
-/// takes the work is the dispatcher's, by announced room.
 #[derive(Debug)]
 struct PlacementDraft {
     selected: Option<(SelectedExecutor, PlacementSelection)>,
@@ -10707,7 +9935,6 @@ fn place(
     })
 }
 
-/// The selection record of the only machine that could take `request`.
 fn sole_selection(entry: &ExecutorConnectionState, request: &CellRequest) -> PlacementSelection {
     PlacementSelection {
         executor_name: executor_public_name(entry),
@@ -10735,8 +9962,6 @@ fn sole_selection(entry: &ExecutorConnectionState, request: &CellRequest) -> Pla
     }
 }
 
-/// The one machine `request` could go to on this fleet, `None` when none
-/// could, or the refusal owed at once.
 fn choose_executor(
     connections: &HashMap<String, ExecutorConnectionState>,
     request: &CellRequest,
@@ -10746,8 +9971,6 @@ fn choose_executor(
         .map(|(selected, _)| selected))
 }
 
-/// Every attached machine announces a roomy room, as a real executor does
-/// when it attaches.
 fn announce_every_room(pool: &Fleet) {
     let machines: Vec<(String, u64)> = pool
         .lock_connections()
@@ -10759,11 +9982,7 @@ fn announce_every_room(pool: &Fleet) {
     }
 }
 
-/// Every attached machine announces the memory room its posted reading
-/// gives it, the way its own admission would: the room is what decides
-/// whether work fits there.
 fn announce_posted_rooms(pool: &Fleet) {
-    /// A machine, its link, and its posted (available, total) memory.
     type Posted = (String, u64, Option<(u64, u64)>);
     let machines: Vec<Posted> = pool
         .lock_connections()
@@ -10786,9 +10005,6 @@ fn announce_posted_rooms(pool: &Fleet) {
     }
 }
 
-/// Wait for the dispatcher to assign the queued `entry_id` a machine, as
-/// `execute_entry` does, leaving the dispatcher on the way out.
-// The outcome owed, as `await_assignment` returns it.
 #[allow(clippy::result_large_err)]
 async fn assign(
     pool: &Fleet,
@@ -10805,7 +10021,6 @@ async fn assign(
         .await
 }
 
-/// Queue `request` and wait for the dispatcher to assign it a machine.
 #[allow(clippy::result_large_err)]
 async fn place_through_dispatcher(
     pool: &Fleet,
@@ -10851,8 +10066,6 @@ fn rejection_for<'a>(draft: &'a PlacementDraft, executor_id: &str) -> &'a Placem
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Untargeted is not the same property as free to move. An agent's own batch
-/// states no selector and is still bound to the machine holding its tree.
 #[test]
 fn conservative_untargeted_work_never_leaves_the_colocated_executor() {
     let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
@@ -10982,9 +10195,6 @@ fn pipes_reading(entry: &mut ExecutorConnectionState, at_unix_ms: u64, accepted_
     ));
 }
 
-/// cairn/6023: a machine whose fresh pipes hold 512 B is passed over for
-/// a healthy one, binds its own pins rather than being waited on, and is
-/// never held shut by evidence that has outlived the bounded stale hold.
 #[test]
 fn a_pipe_degraded_machine_is_passed_over_and_binds_its_pins() {
     use cairn_common::pipe_health::{FRESH_FOR_MS, STALE_HOLD_MS};
@@ -11053,10 +10263,6 @@ fn a_pipe_degraded_machine_is_passed_over_and_binds_its_pins() {
     );
 }
 
-/// cairn/6440: placement mirrors the executor's short-command rule. An
-/// agent's command batch is placed on a machine in recovery hysteresis and
-/// refused while its pipe reads below the floor; a check lane and a
-/// residency acquisition are refused in both phases.
 #[test]
 fn an_agent_command_passes_recovery_hysteresis_and_nothing_else_does() {
     let (_, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]);
@@ -11074,11 +10280,9 @@ fn an_agent_command_passes_recovery_hysteresis_and_nothing_else_does() {
             Some(PlacementRejectionReason::PipeDegraded { .. })
         )
     };
-    // Degraded: everything is refused.
     for request in [&command, &check, &acquisition] {
         assert!(rejected(&local, request, NOW));
     }
-    // Recovering at 65536 B: only the short command is placed.
     pipes_reading(&mut local, NOW + 5_000, 65_536);
     let at = NOW + 5_000;
     assert!(!rejected(&local, &command, at));
@@ -11086,15 +10290,6 @@ fn an_agent_command_passes_recovery_hysteresis_and_nothing_else_does() {
     assert!(rejected(&local, &acquisition, at));
 }
 
-/// The CAIRN-3452 specimen, as placement sees it.
-///
-/// A review wave with nowhere idle to go locally found one measured, idle
-/// Windows machine and took it, and the target-gated dead-code findings
-/// clippy only emits there were recorded as the PR's rust-lint verdict.
-/// Every input placement ranks on said bglab-win was the better machine.
-/// The one thing that makes it the wrong machine is not a reading at all:
-/// this project's gate has only ever meant green on macOS, so a Windows
-/// answer is not this check's answer however fast it arrives.
 #[test]
 fn a_verdict_never_travels_to_a_platform_the_project_does_not_gate_on() {
     let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]);
@@ -11131,9 +10326,6 @@ fn a_verdict_never_travels_to_a_platform_the_project_does_not_gate_on() {
     );
 }
 
-/// A mobile batch waits instead: a machine on a platform this verdict counts
-/// from may still attach, and the requester's horizon already bounds how
-/// long that hope lasts.
 #[test]
 fn mobile_work_waits_when_only_ungated_platforms_are_attached() {
     let (windows_id, mut windows) = fleet_entry("bglab-win", "windows", 0, &[]);
@@ -11151,8 +10343,6 @@ fn mobile_work_waits_when_only_ungated_platforms_are_attached() {
     assert!(draft.selected.is_none(), "{draft:?}");
 }
 
-/// Naming one machine is different: the caller settled placement, there is
-/// nothing for a measurement to decide, and the work runs where it was sent.
 #[test]
 fn naming_one_machine_runs_there_whether_or_not_it_can_be_measured() {
     let connections = HashMap::from([
@@ -11169,8 +10359,6 @@ fn naming_one_machine_runs_there_whether_or_not_it_can_be_measured() {
     assert_eq!(selection.executor_id, "bglab-ub");
 }
 
-/// A placement rejection is logged as its request, attempt and the rejection's
-/// JSON, and a periodic report of an unchanged verdict carries its repeats.
 #[test]
 fn a_placement_rejection_line_names_its_attempt_and_summarizes_repeats() {
     let rejection = PlacementRejection {
@@ -11354,9 +10542,6 @@ fn structural_filters_log_at_debug_and_operational_blocks_at_warn() {
     }
 }
 
-/// A machine's last decline replaces what the runner reads of it now, a
-/// structural reason is kept, and a decliner the rows no longer name is
-/// still accounted for.
 #[test]
 fn the_journal_replaces_readings_but_not_structural_reasons() {
     let row = |id: &str, reason| PlacementRejection {
@@ -11399,9 +10584,6 @@ fn the_journal_replaces_readings_but_not_structural_reasons() {
     assert_eq!(rows[2].executor_id, "gone");
 }
 
-/// A checkout that already exists on one machine cannot be recreated
-/// elsewhere from objects, so spilling it is not an option however idle the
-/// alternative looks.
 #[test]
 fn an_existing_checkout_is_never_spilled() {
     let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
@@ -11434,10 +10616,6 @@ fn an_existing_checkout_is_never_spilled() {
     ));
 }
 
-/// A machine is addressed by the name it advertises, normalized — which is
-/// the same name `cairn://executors` publishes. Selecting by a label an
-/// operator would actually type has to reach it, or the resource lists
-/// addresses that placement cannot use.
 #[test]
 fn a_named_selector_reaches_the_machine_the_resource_publishes() {
     let mut connections = HashMap::from([
@@ -11471,8 +10649,6 @@ fn a_named_selector_reaches_the_machine_the_resource_publishes() {
         );
     }
 
-    // A toolchain the fleet does not advertise narrows a matching name to
-    // nothing rather than falling back to the machine that shares its OS.
     let mut request = targeted_request("linux");
     request.executor = Some(ExecutorSelector {
         name: Some("bglab-ub".into()),
@@ -11482,9 +10658,6 @@ fn a_named_selector_reaches_the_machine_the_resource_publishes() {
     assert!(choose_executor(&connections, &request).is_err());
 }
 
-/// A refusal that names only what was wanted leaves an agent guessing, which
-/// is what opaque identities forced. It names the fleet too, from the same
-/// cache the resource reads, and points at that resource.
 #[test]
 fn a_no_match_refusal_names_the_request_and_every_machine_that_exists() {
     let mut connections = HashMap::from([fleet_entry("remote-a", "linux", 0, &[])]);
@@ -11502,9 +10675,6 @@ fn a_no_match_refusal_names_the_request_and_every_machine_that_exists() {
     choose_executor(&connections, &request).unwrap_err();
 }
 
-/// The enrollment outlives every link to the machine. A record that existed
-/// only while the machine was attached could not describe a machine that is
-/// not, which is the state worth describing.
 #[test]
 fn an_enrolled_machine_is_projected_before_it_ever_attaches() {
     let fleet = Fleet::default();
@@ -11514,9 +10684,6 @@ fn an_enrolled_machine_is_projected_before_it_ever_attaches() {
 
     assert_eq!(unattached.len(), 1);
     assert_eq!(unattached[0].name, "bglab-ub");
-    // Absent with nothing said about why: the runner does not reach for
-    // this machine, so it has no attempt to report and no business
-    // claiming one.
     assert!(matches!(
         unattached[0].link,
         RemoteLinkState::Absent {
@@ -11531,9 +10698,6 @@ fn an_enrolled_machine_is_projected_before_it_ever_attaches() {
     );
 }
 
-/// cairn/5510: a machine refused on protocol is stranded exactly while the
-/// runner has resolved its target and holds nothing to repair it with, and
-/// attaching ends the run of refusals.
 #[tokio::test]
 async fn a_refused_machine_is_stranded_only_while_the_runner_has_nothing_for_its_target() {
     const LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -11604,7 +10768,6 @@ async fn a_refused_machine_is_stranded_only_while_the_runner_has_nothing_for_its
         "an identity this runner never enrolled records nothing"
     );
 
-    // Published: the same refusal is now a self-update that can succeed.
     fleet.record_executor_artifact_build(LINUX, Ok("build-159".into()));
     assert_eq!(fleet.record_protocol_refusal("fedora", 159, 157), None);
     assert_eq!(fedora(&fleet), None);
@@ -11623,14 +10786,6 @@ async fn a_refused_machine_is_stranded_only_while_the_runner_has_nothing_for_its
     assert_eq!(fedora(&fleet), None, "attaching ends the run of refusals");
 }
 
-/// A machine that never dials is not a failure, and the wait for it is
-/// bounded.
-///
-/// The ceremony genuinely finished; what has not happened is on the other
-/// side of a link this runner does not own and cannot provoke. Waiting
-/// forever would hold an enrollment open on a machine that may simply be
-/// slow to boot, and reporting a failure would send someone looking for a
-/// break that is not there.
 #[tokio::test(start_paused = true)]
 async fn waiting_for_a_machine_that_never_dials_is_bounded_and_not_a_failure() {
     let fleet = Fleet::default();
@@ -11641,16 +10796,11 @@ async fn waiting_for_a_machine_that_never_dials_is_bounded_and_not_a_failure() {
         .await;
 
     assert!(!arrived, "nothing dialled, so the wait must report that");
-    // And the enrollment is untouched by the wait: only the machine's own
-    // connection moves it to connected.
     let enrolled = fleet.unattached_enrolled_remotes();
     assert_eq!(enrolled.len(), 1);
     assert!(!enrolled[0].link.is_connected());
 }
 
-/// The first-dial wait accepts any generation that attaches while it
-/// runs, not only one present when it began. The specimen's machine died
-/// at generation 1 and came back as generation 2; that is a dial.
 #[tokio::test]
 async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
     let fleet = std::sync::Arc::new(Fleet::default());
@@ -11677,9 +10827,6 @@ async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
                 .await
         }
     });
-    // Long enough for the waiter to have checked, found nothing, and
-    // registered for the next attach, so the dial below is one it hears
-    // rather than one it finds already present.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!waiting.is_finished(), "no generation is attached yet");
     let (_, second) = fleet_entry("sp1", "linux", 0, &[]);
@@ -11701,10 +10848,6 @@ async fn a_later_generation_attaching_during_the_first_dial_wait_ends_it() {
     );
 }
 
-/// The defect this whole seam exists for: a drain must be settable on a
-/// machine that is answering nothing, because that is when an operator
-/// reaches for it. The write records the refusal and says plainly that the
-/// machine has not been told.
 #[tokio::test]
 async fn a_machine_that_is_not_attached_can_still_be_drained() {
     let fleet = Fleet::default();
@@ -11723,10 +10866,6 @@ async fn a_machine_that_is_not_attached_can_still_be_drained() {
     );
 }
 
-/// The durability half. A drained machine that comes back — a power cycle,
-/// a supervisor respawn, a new generation — is still drained, and is told
-/// so as part of attaching. Before this, the drain evaporated on reconnect
-/// and the fleet re-dogpiled the machine it had just crushed.
 #[tokio::test]
 async fn a_drain_outlives_the_connection_it_was_set_on() {
     let fleet = Fleet::default();
@@ -11745,27 +10884,17 @@ async fn a_drain_outlives_the_connection_it_was_set_on() {
     assert!(fleet.is_drained(COLOCATED_EXECUTOR_ID));
 }
 
-/// The other direction, and the one that inverts the fleet if it is missed.
-///
-/// Drain mode is executor-PROCESS state, and a process outlives a link
-/// bounce. Clearing a drain while the machine is detached — the path this
-/// change exists to allow — has to reach that process when its link comes
-/// back, or the executor keeps refusing work the runner has started placing
-/// again: each side correct about itself, opposite about the fleet.
 #[tokio::test]
 async fn clearing_a_drain_while_detached_reaches_the_same_process_on_reconnect() {
     let fleet = Fleet::default();
-    // Drained while unreachable, which is the path this change allows.
     fleet
         .set_executor_drain_mode(COLOCATED_EXECUTOR_ID, true)
         .await;
 
-    // Its process was running the whole time; attaching is where it learns.
     let (first_sender, mut first) = mpsc::unbounded_channel();
     let first_generation = fleet.attach_executor(first_sender);
     assert_eq!(drain_told(&mut first), Some(true));
 
-    // The link drops. The process does not.
     fleet.disconnect_advertised_executor(COLOCATED_EXECUTOR_ID, first_generation);
     fleet
         .set_executor_drain_mode(COLOCATED_EXECUTOR_ID, false)
@@ -11789,9 +10918,6 @@ async fn clearing_a_drain_while_detached_reaches_the_same_process_on_reconnect()
     );
 }
 
-/// What the runner told an executor about draining on this connection, if
-/// anything. Drains the queue rather than reading one message, because an
-/// attach also carries whatever else the runner has to say.
 fn drain_told(executor: &mut mpsc::UnboundedReceiver<ExecutorMessage>) -> Option<bool> {
     let mut told = None;
     while let Ok(message) = executor.try_recv() {
@@ -11802,12 +10928,6 @@ fn drain_told(executor: &mut mpsc::UnboundedReceiver<ExecutorMessage>) -> Option
     told
 }
 
-/// A refusal carries notices only for machines its selector names, judged
-/// against the machine and not the row's reason: a publish-only machine the
-/// selector never named is refused for its role, which placement reports
-/// ahead of the selector, and still carries no notice. The judgement is the
-/// refusal's own, made on its decision's snapshot, so the machine detaching
-/// before the notices are attached changes nothing.
 #[test]
 fn a_refusals_notices_name_only_machines_its_selector_names() {
     let mut connections = HashMap::from([
@@ -11854,10 +10974,6 @@ fn a_refusals_notices_name_only_machines_its_selector_names() {
     );
 }
 
-/// Placement is the runner's own decision, so a drained machine is passed
-/// over here rather than by asking the machine to refuse the admission. A
-/// machine too wedged to answer is exactly the one whose refusal cannot be
-/// relied on.
 #[test]
 fn placement_passes_over_a_drained_machine_without_asking_it() {
     let mut connections = HashMap::from([
@@ -11954,12 +11070,6 @@ fn demand(gib: u64, source: ResourceReservationSource) -> ResourceReservation {
     }
 }
 
-/// A machine whose room a loading model has not taken yet refuses
-/// measured work that would need it, naming the model, and the refusal is
-/// waited on. Work whose memory was never measured is refused that room
-/// too (it fails closed), marked so it never evicts. A residency pin is
-/// exempt as from a drain, a healthy model leaves its machine's measured
-/// room to batches, and a discrete VRAM model never refuses one.
 #[test]
 fn a_loading_model_s_room_refuses_measured_work_and_is_waited_on() {
     let (_, mut sp1) = fleet_entry("bginf-sp1", "linux", 0, &[]);
@@ -12013,8 +11123,6 @@ fn a_loading_model_s_room_refuses_measured_work_and_is_waited_on() {
     assert_eq!(model_room_rejection(&sp1, Some(&learned), false), None);
 }
 
-/// Residents are stamped by public name on live connections and on
-/// attach, and replaced whole.
 #[test]
 fn model_residents_stamp_live_connections_by_name() {
     let fleet = Fleet::default();
@@ -12079,9 +11187,6 @@ fn engine_host(
     }
 }
 
-/// The resident's live usage is its own ranks' records, matched by exact
-/// name: one rank as sent, two local ranks summed only over one window, and
-/// a missing, duplicated, stale or unreported rank never summed.
 #[test]
 fn a_resident_joins_only_its_own_named_ranks_live_usage() {
     use cairn_common::executor_protocol::EngineUsageMetric;
@@ -12091,7 +11196,6 @@ fn a_resident_joins_only_its_own_named_ranks_live_usage() {
     let resident = model_resident("healthy", 98);
     let other = engine_rank("cairn-other-r0", window, 99_000, Some(99));
 
-    // An executor that predates the channel reports nothing.
     assert_eq!(
         resident_live_usage(&resident, &Default::default(), NOW),
         None
@@ -12103,7 +11207,6 @@ fn a_resident_joins_only_its_own_named_ranks_live_usage() {
     assert_eq!(usage, one.usage);
     assert_eq!(usage.cpu.unwrap().core_millis(), Some(1_800));
 
-    // Two ranks of the deployment on this machine, one window: summed.
     let two = MachineModelResident {
         engine_names: vec!["cairn-dsv4f-tp2-r0".into(), "cairn-dsv4f-tp2-r1".into()],
         ..resident.clone()
@@ -12116,7 +11219,6 @@ fn a_resident_joins_only_its_own_named_ranks_live_usage() {
     assert_eq!(usage.gpu_memory_bytes, Some(2 << 30));
     assert_eq!(usage.gpu_utilization_millis, None);
 
-    // A rank without RSS withholds the RSS sum, nothing else.
     let unread = engine_rank("cairn-dsv4f-tp2-r1", window, 1_000, None);
     let usage = resident_live_usage(
         &two,
@@ -12127,7 +11229,6 @@ fn a_resident_joins_only_its_own_named_ranks_live_usage() {
     assert_eq!(usage.resident_bytes, None);
     assert_eq!(usage.cpu.unwrap().window_cpu_ms, 10_000);
 
-    // Unlike windows are never summed.
     let shifted = engine_rank(
         "cairn-dsv4f-tp2-r1",
         (NOW - 7_000, NOW - 1_000),
@@ -12143,7 +11244,6 @@ fn a_resident_joins_only_its_own_named_ranks_live_usage() {
     assert_eq!(usage.cpu, None);
     assert!(usage.gap(EngineUsageMetric::Cpu).is_some());
 
-    // A missing or duplicated rank withholds every figure.
     for ranks in [vec![one.clone()], vec![one.clone(), one.clone(), second]] {
         let usage = resident_live_usage(&two, &engine_host(NOW - 1_000, ranks), NOW).unwrap();
         assert_eq!(
@@ -12153,15 +11253,12 @@ fn a_resident_joins_only_its_own_named_ranks_live_usage() {
         assert!(usage.gap(EngineUsageMetric::Membership).is_some());
     }
 
-    // A stale sample is not measured, however good it was.
     let stale = engine_host(NOW - ENGINE_USAGE_STALE_AFTER_MS - 1, vec![one]);
     let usage = resident_live_usage(&resident, &stale, NOW).unwrap();
     assert_eq!(usage.cpu, None);
     assert!(usage.gap(EngineUsageMetric::Membership).is_some());
 }
 
-/// Telemetry reaches the health snapshot, and never the residents placement
-/// compares: a new sample changes what readers see, not what placement holds.
 #[test]
 fn engine_telemetry_changes_the_snapshot_not_the_cached_residents() {
     let fleet = Fleet::default();
@@ -12186,7 +11283,6 @@ fn engine_telemetry_changes_the_snapshot_not_the_cached_residents() {
                 .health,
         )
         .host = engine_host(now - 1_000, vec![rank.clone()]);
-        // Placement republishes what it decided; nothing changed for it.
         fleet.set_model_residents(by_machine.clone());
         let connections = fleet.lock_connections();
         let entry = &connections["bginf-sp1"];
@@ -12476,9 +11572,6 @@ fn publication_leg(publisher_required: bool) -> CellRequest {
     request
 }
 
-/// A secret-bearing leg goes only to a publisher whose isolation measured
-/// PASS recently. Every other answer is a refusal naming why, a pin does
-/// not lift it, and unmeasured is never a pass.
 #[test]
 fn a_secret_bearing_leg_goes_only_to_a_freshly_measured_publisher() {
     let stale = PUBLISH_ISOLATION_STALE_AFTER_MS + 60_000;
@@ -12547,10 +11640,6 @@ fn a_secret_bearing_leg_goes_only_to_a_freshly_measured_publisher() {
     }
 }
 
-/// A publisher takes only the publication kinds it was enrolled for, a pin
-/// included: the desktop release account is never offered an executor leg,
-/// nor a default publisher a desktop release. The right kind still needs a
-/// fresh PASS.
 #[test]
 fn a_publisher_takes_only_the_publication_kinds_it_was_enrolled_for() {
     let stale = PUBLISH_ISOLATION_STALE_AFTER_MS + 60_000;
@@ -12614,9 +11703,6 @@ fn a_publisher_takes_only_the_publication_kinds_it_was_enrolled_for() {
     ));
 }
 
-/// An executor started as a publisher (it advertises a verdict) under any
-/// other role is refused everything, a pin included: its account holds
-/// the secret.
 #[test]
 fn a_publisher_enrolled_under_another_role_is_refused_all_work() {
     let mut connections = busy_home_and_idle_remote(MachineRole::General);
@@ -12639,8 +11725,6 @@ fn a_publisher_enrolled_under_another_role_is_refused_all_work() {
     }
 }
 
-/// A pin by name is refused before anything runs, naming the machine, its
-/// role, the class, and who can change it (cairn/4479).
 #[test]
 fn a_pin_by_name_onto_an_excluding_role_is_refused_naming_role_and_class() {
     let mut connections = busy_home_and_idle_remote(MachineRole::InferenceOnly);
@@ -12870,8 +11954,6 @@ fn explicit_only_uses_direct_name_or_residency_but_not_other_placement_hints() {
     }
 }
 
-/// Work already resident on a machine when its role changed may finish, as
-/// it may under a drain.
 #[test]
 fn a_residency_pin_crosses_a_role_that_changed_under_it() {
     let connections = busy_home_and_idle_remote(MachineRole::InferenceOnly);
@@ -12886,9 +11968,6 @@ fn a_residency_pin_crosses_a_role_that_changed_under_it() {
     assert_eq!(selection.executor_id, "sp1");
 }
 
-/// The colocated machine is bound by its role like any other, and work
-/// that cannot leave it is told so at once rather than waiting out its
-/// horizon on a fact only an operator changes.
 #[test]
 fn the_colocated_machine_is_not_exempt_from_its_role() {
     let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
@@ -12908,11 +11987,6 @@ fn the_colocated_machine_is_not_exempt_from_its_role() {
     ));
 }
 
-/// An attach that is already under way when a role is adopted must come
-/// out with the adopted role. The table lock is held here the way an
-/// adoption holds it, so the attach parks at its insert; the role changes
-/// while it waits. An attach that read the role before taking the lock
-/// would insert the role it read and keep it until the next adoption.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attach_racing_a_role_adoption_comes_out_with_the_adopted_role() {
     let fleet = Fleet::default();
@@ -12925,9 +11999,7 @@ async fn an_attach_racing_a_role_adoption_comes_out_with_the_adopted_role() {
             receiver
         })
     };
-    // Long enough for the attach to do everything ahead of the table lock.
     std::thread::sleep(Duration::from_millis(200));
-    // The adoption's write, made under the table lock as it makes it.
     fleet.machine_roles.lock().unwrap().insert(
         COLOCATED_EXECUTOR_ID.to_string(),
         MachineRole::InferenceOnly,
@@ -12940,8 +12012,6 @@ async fn an_attach_racing_a_role_adoption_comes_out_with_the_adopted_role() {
     );
 }
 
-/// Attach and hydrate both stamp the entry placement reads, in either
-/// order, from the one cache.
 #[tokio::test]
 async fn attach_and_hydrate_stamp_the_machine_role_in_either_order() {
     let attached_first = Fleet::default();
@@ -12977,8 +12047,6 @@ async fn attach_and_hydrate_stamp_the_machine_role_in_either_order() {
     );
 }
 
-/// Adopting durable state at startup must not depend on winning a race with
-/// the colocated executor's attach, which happens inside the same boot.
 #[tokio::test]
 async fn hydrating_a_drain_reaches_a_machine_that_attached_first() {
     let fleet = Fleet::default();
@@ -13005,9 +12073,6 @@ async fn hydrating_a_drain_reaches_a_machine_that_attached_first() {
             .drained
     );
 
-    // And an adoption holding no drain says so, because a runner restart's
-    // settings are not evidence about what a surviving executor process is
-    // still doing to its own admission.
     fleet.hydrate_drained(Vec::<String>::new());
     assert_eq!(drain_told(&mut executor), Some(false));
 }
@@ -13026,11 +12091,6 @@ fn removing_a_remote_generation_leaves_the_colocated_generation_stable() {
     assert_eq!(fleet.executor_generation(), Some(1));
 }
 
-/// The deadline evidence a waiting request reads is the link's own verdict.
-/// A peer silent while the runner listened is stalled. A runner that was not
-/// listening keeps the report, because it cannot charge the peer. A link heard
-/// from moments ago keeps it however old the wall-clock stamp is, which is
-/// the runner's host having slept rather than the peer having stopped.
 #[test]
 fn deadline_evidence_is_the_links_verdict_not_the_wall_clocks() {
     let reported = ExecutorSubstrateEvidence::without_queue(
@@ -13099,16 +12159,6 @@ fn remote_connection_history_is_bounded_and_newest_first() {
     );
 }
 
-/// The reading a kill would otherwise destroy.
-///
-/// An executor's memory telemetry lives inside the executor. When the
-/// kernel killed a Linux machine here for its size, the size it died at
-/// appeared nowhere afterwards — the process holding the measurement was
-/// the process that died, and the one that replaced it reported a fresh
-/// start from nothing. Retaining the last sample on the runner is what
-/// makes the end of a generation describable at all, and it is the reading
-/// the whole investigation turns on: resident size says whether memory was
-/// the cause, and the allocator split says where the fix belongs.
 #[test]
 fn a_generation_that_died_still_reports_the_size_it_reached() {
     let fleet = Fleet::default();
@@ -13128,32 +12178,23 @@ fn a_generation_that_died_still_reports_the_size_it_reached() {
             mmap_chunk_count: 1,
         },
     );
-    // The return value reports whether the public cell snapshot changed,
-    // which is a different question from whether the health was taken. The
-    // assertion that matters is downstream, on the transition.
     fleet.set_executor_snapshot("bglab-ub", 1, FleetSnapshot::default(), health);
 
-    // A step on the way to a generation is not its end, and pinning a size
-    // to it would date the reading to before anything was measured.
     fleet.record_remote_connection_transition(
         "bglab-ub",
         transition_for(RemoteConnectionPhase::ProtocolReady, 1),
     );
-    // Then the machine goes away the way this one goes away.
     assert!(fleet.disconnect_advertised_executor("bglab-ub", 1));
     fleet.record_remote_connection_transition(
         "bglab-ub",
         transition_for(RemoteConnectionPhase::RemoteProcessExited, 1),
     );
-    // And a generation that never got as far as reporting has no size to
-    // claim, which must read as absent rather than as a healthy zero.
     fleet.record_remote_connection_transition(
         "bglab-ub",
         transition_for(RemoteConnectionPhase::RemoteProcessExited, 2),
     );
 
     let remote = &fleet.unattached_enrolled_remotes()[0];
-    // Newest first.
     let [never_reported, ended, ready] = &remote.connection_timeline[..] else {
         panic!("three transitions: {:?}", remote.connection_timeline);
     };
@@ -13199,9 +12240,6 @@ fn transition_for(phase: RemoteConnectionPhase, generation: u64) -> RemoteConnec
     }
 }
 
-/// An attached machine is described in full by the executor projections, so
-/// listing it here too would invite two descriptions of one machine to
-/// disagree.
 #[test]
 fn an_attached_machine_is_absent_from_the_unattached_projection() {
     let fleet = Fleet::default();
@@ -13238,11 +12276,6 @@ fn listener_rotation_gate_covers_every_non_ceremony_enrollment() {
     assert!(fleet.listener_rotation_gate_executor_ids().is_empty());
 }
 
-/// A machine that dialed in holds the current pins and is about to be sent
-/// `ListenerUpdated`, so cutting over without its acknowledgement strands
-/// it whether or not a declaration for it has landed yet. The colocated
-/// executor is the one connection that cannot be stranded: it pins no
-/// listener certificate at all.
 #[test]
 fn listener_rotation_gate_covers_connected_machines_that_were_never_declared() {
     let fleet = Fleet::default();
@@ -13252,7 +12285,6 @@ fn listener_rotation_gate_covers_connected_machines_that_were_never_declared() {
         fleet.lock_connections().insert(executor_id, entry);
     }
 
-    // "declared" is both enrolled and connected, and is gated once.
     assert_eq!(
         fleet.listener_rotation_gate_executor_ids(),
         vec!["declared", "dialed-in"]
@@ -13274,8 +12306,6 @@ async fn listener_publication_notifies_live_subscribers() {
     assert_eq!(fleet.executor_listener(), Some(advertisement));
 }
 
-/// Removing a machine takes it out of the fleet rather than leaving behind
-/// one that fails to attach forever.
 #[test]
 fn forgetting_an_enrollment_removes_it_rather_than_failing_it() {
     let fleet = Fleet::default();
@@ -13292,7 +12322,6 @@ fn forgetting_an_enrollment_removes_it_rather_than_failing_it() {
     fleet.forget_enrolled_remote("bglab-ub");
 
     assert!(fleet.unattached_enrolled_remotes().is_empty());
-    // A machine nobody is enrolled with cannot accumulate attempts either.
     fleet.record_remote_attach_attempt(
         "bglab-ub",
         RemoteLinkState::BootstrapFailed {
@@ -13303,8 +12332,6 @@ fn forgetting_an_enrollment_removes_it_rather_than_failing_it() {
     assert!(fleet.unattached_enrolled_remotes().is_empty());
 }
 
-/// The home pin is the runner's own placement fact, not a selector: it is
-/// honored exactly, and it is not something a requester can state.
 #[test]
 fn a_pinned_batch_reaches_only_the_machine_holding_its_tree() {
     let connections = HashMap::from([
@@ -13322,16 +12349,10 @@ fn a_pinned_batch_reaches_only_the_machine_holding_its_tree() {
         "remote-b"
     );
 
-    // A pin to a machine that is gone refuses, and the refusal still lists
-    // the fleet an agent could read.
     request.pinned_executor_id = Some("remote-c".into());
     choose_executor(&connections, &request).unwrap_err();
 }
 
-/// When a batch is both pinned to its job's home and carrying a selector of
-/// its own, both are why nothing matched. Reporting only the pin tells an
-/// agent its batch was misplaced when what actually failed is the request it
-/// wrote — and leaves the word it typed out of the answer entirely.
 #[test]
 fn a_pinned_batch_that_also_asked_for_something_is_refused_in_its_own_words() {
     let connections = HashMap::from([fleet_entry("remote-a", "linux", 0, &[])]);
@@ -13341,9 +12362,6 @@ fn a_pinned_batch_that_also_asked_for_something_is_refused_in_its_own_words() {
     choose_executor(&connections, &request).unwrap_err();
 }
 
-/// Untargeted routing is unchanged by any of this: a batch that names no
-/// machine still takes the colocated compatibility path without consulting a
-/// selector, which is the seam CAIRN-3323 builds policy on.
 #[test]
 fn an_untargeted_batch_still_routes_to_the_colocated_executor() {
     let connections = HashMap::from([
@@ -13361,8 +12379,6 @@ fn an_untargeted_batch_still_routes_to_the_colocated_executor() {
     );
 }
 
-/// The projection an agent reads is deterministic, addressed by name, and
-/// carries each executor's own occupancy rather than a fleet aggregate.
 #[test]
 fn the_inspection_projection_is_name_ordered_and_per_machine() {
     let pool = Fleet::default();
@@ -13397,8 +12413,6 @@ fn the_inspection_projection_is_name_ordered_and_per_machine() {
 
     let inspected = pool.inspect_executors(NOW + 5_000);
 
-    // Sorted by public address, and the runner's own executor answers to the
-    // reserved name whatever its label says.
     assert_eq!(
         inspected
             .iter()
@@ -13407,10 +12421,8 @@ fn the_inspection_projection_is_name_ordered_and_per_machine() {
         vec!["bglab-ub", "local"]
     );
     assert!(inspected[1].colocated);
-    // Occupancy is attributed to the machine holding it, not summed.
     assert_eq!(inspected[1].occupancy.executing_requests.len(), 1);
     assert!(inspected[0].occupancy.executing_requests.is_empty());
-    // Ages derive from the one capture instant handed in.
     assert_eq!(inspected[0].captured_at_unix_ms, NOW + 5_000);
     assert_eq!(inspected[0].health.heartbeat_age_ms, 5_000);
     assert_eq!(
@@ -13420,10 +12432,6 @@ fn the_inspection_projection_is_name_ordered_and_per_machine() {
     assert_eq!(pool.executor_public_name("absent"), None);
 }
 
-/// The telemetry frame is built straight from the connection table so it
-/// need not clone every snapshot, and it must still be exactly the frame the
-/// inspection projection renders: online or stale, busy or idle, measured
-/// or not.
 #[test]
 fn the_telemetry_frame_matches_the_inspection_projection() {
     let pool = Fleet::default();
@@ -13485,9 +12493,6 @@ fn the_telemetry_frame_matches_the_inspection_projection() {
     );
 }
 
-/// A public name is an address, so configuration cannot introduce two
-/// machines answering to one, and no remote may claim the reserved local
-/// name.
 #[test]
 fn fleet_configuration_keeps_public_names_unique_and_reserves_local() {
     let remote = |id: &str, display: &str| {
@@ -13580,10 +12585,6 @@ fn cached_completion_history_is_explicit_bounded_and_newest_first() {
     assert!(recent[0].cached);
 }
 
-/// A run-request card is unavailable while its machine's link is stale. When
-/// beats resume on the same connection with the containment unchanged, that
-/// recovery is the only event saying the card can be accepted again, so it
-/// republishes the card's facts with no read or press.
 #[test]
 fn a_beat_that_brings_a_stale_link_back_republishes_run_request_facts() {
     use crate::operator_requests::republish::{signalled, FactsInput};
@@ -13633,9 +12634,6 @@ fn a_beat_that_brings_a_stale_link_back_republishes_run_request_facts() {
     assert_eq!(signals(), 1, "an ordinary beat on a live link does not");
 }
 
-/// A machine whose readings are fresh but whose link has gone silent is a
-/// connection problem, and the snapshot keeps the last measurements it was
-/// given rather than discarding them.
 #[test]
 fn a_stale_connection_keeps_the_measurements_it_last_carried() {
     let pool = Fleet::default();
@@ -13726,10 +12724,6 @@ fn build_skew_compares_the_running_executor_to_the_runner_deployed_artifact() {
     assert_eq!(skew.executor_build_id, "running-build");
 }
 
-/// cairn/6145: what the machines report about a request placed before a
-/// restart. Attachment alone says nothing; once every machine has delivered
-/// a snapshot on its link, an attempt it lists is held and one absent from
-/// every report is gone.
 #[test]
 fn a_request_report_speaks_only_once_every_machine_has_reported() {
     let pool = Fleet::default();
@@ -13766,11 +12760,6 @@ fn a_request_report_speaks_only_once_every_machine_has_reported() {
     );
 }
 
-/// cairn/6991: a request whose holder is known is judged by that machine's
-/// report alone. Another enrolled machine being away (bgsrv-ub2, offline
-/// for days) no longer leaves every restart-detached batch unknown; the
-/// holder away names itself as what the request waits for; and with no
-/// known holder the away machine is named instead.
 #[test]
 fn a_request_report_judges_the_machine_that_claimed_it() {
     let pool = Fleet::default();
@@ -13818,9 +12807,6 @@ fn a_request_report_judges_the_machine_that_claimed_it() {
     );
 }
 
-/// A remote running a different build from the one the runner serves for
-/// its target is refused new work, and directed over its own link only once
-/// its work has drained and two snapshots since the hold say so.
 #[test]
 fn a_build_skewed_remote_is_held_then_directed_over_its_link_once_empty() {
     use cairn_common::executor_protocol::SelfUpdatePhase;
@@ -13935,8 +12921,6 @@ fn a_build_skewed_remote_is_held_then_directed_over_its_link_once_empty() {
     );
 }
 
-/// Being emptied for an update ends on its own, so work only that machine
-/// could take waits for it rather than dying for want of a machine.
 #[test]
 fn placement_waits_on_a_machine_emptied_for_its_update() {
     let mut connections = HashMap::from([
@@ -13981,10 +12965,6 @@ fn placement_waits_on_a_machine_emptied_for_its_update() {
     );
 }
 
-/// cairn/6382's acceptance: a job resident on a machine draining for its
-/// update runs its next batch there, on the outgoing build, and the update
-/// waits for it like any other in-flight command. Work that would make a
-/// new environment there is still held.
 #[test]
 fn an_update_hold_admits_work_pinned_to_the_execution_home_it_already_hosts() {
     let (executor_id, mut resident_home) = fleet_entry("bbs", "linux", 0, &[]);
@@ -14008,10 +12988,6 @@ fn an_update_hold_admits_work_pinned_to_the_execution_home_it_already_hosts() {
     assert!(draft.selected.is_none(), "new work is still held");
 }
 
-/// The resident exception belongs to the self-update effect alone. A check
-/// lane pinned to the home builds a new cell, so it waits for the update;
-/// an operator drain beside the update refuses the resident batch too, and
-/// only then does the executor's own boolean refuse.
 #[test]
 fn only_the_update_drain_admits_resident_work_and_only_alone() {
     let (executor_id, mut resident_home) = fleet_entry("bbs", "linux", 0, &[]);
@@ -14056,9 +13032,6 @@ fn only_the_update_drain_admits_resident_work_and_only_alone() {
     );
 }
 
-/// cairn/6382's misattribution: a batch pinned to its home on bgsrv-ub,
-/// waiting there for room, was told it waited on bbs being emptied for an
-/// update. A machine the pin excludes says so, never its hold.
 #[test]
 fn a_pin_elsewhere_is_not_reported_as_waiting_on_another_machines_update() {
     let mut connections = HashMap::from([
@@ -14097,9 +13070,6 @@ fn a_pin_elsewhere_is_not_reported_as_waiting_on_another_machines_update() {
     );
 }
 
-/// A machine that closes its link to install the runner's build is about
-/// to return. Work that named it waits for that rather than being refused
-/// the moment the update hold is about to end.
 #[tokio::test]
 async fn work_naming_a_machine_installing_its_update_waits_for_its_return() {
     let pool = Fleet::default();
@@ -14147,8 +13117,6 @@ async fn work_naming_a_machine_installing_its_update_waits_for_its_return() {
     );
 }
 
-/// A capable Mac and one whose check lanes run under the operator
-/// credential floor, as both evidence shapes are published.
 fn capable_and_floored_evidence() -> (SandboxCapabilityEvidence, SandboxCapabilityEvidence) {
     let context = cairn_common::executor_protocol::NestedSandboxProbeContext {
         launcher: cairn_common::executor_protocol::SandboxLauncherClass::Unconfined,
@@ -14207,9 +13175,6 @@ fn nested_sandbox_lane(os: &str) -> CellRequest {
     request
 }
 
-/// The waiver is for the floor alone. A Mac whose executor is itself
-/// confined, or that could not tell, is refused as before, and so is one
-/// that measured from its own process.
 #[test]
 fn only_the_credential_floor_is_waived() {
     let (_, floored) = capable_and_floored_evidence();
@@ -14262,9 +13227,6 @@ fn only_the_credential_floor_is_waived() {
     );
 }
 
-/// Linux placement for the same lane is untouched: a Linux machine
-/// satisfies the requirement, records no waiver, and holds a floored Mac
-/// back from a lane that would count either platform.
 #[test]
 fn the_nested_sandbox_preference_leaves_linux_placement_alone() {
     let (_, floored) = capable_and_floored_evidence();
@@ -14285,13 +13247,6 @@ fn the_nested_sandbox_preference_leaves_linux_placement_alone() {
     assert_eq!(draft.selected.expect("placed").0.executor_id, "fedora");
 }
 
-/// The price of emitting beats from a task that computes nothing is that a
-/// wedged producer keeps beating. A beat arriving on schedule while the
-/// facts it carries were measured ten minutes ago is not evidence of a
-/// healthy executor, and the snapshot has to say so on the payload's age
-/// alone. It must also keep reporting the heartbeat itself as fresh,
-/// because the link genuinely is: conflating the two would make every
-/// healthy executor look stale to the connection-health surfaces.
 #[test]
 fn a_beat_on_schedule_carrying_facts_that_stopped_moving_is_not_online() {
     let pool = Fleet::default();
@@ -14317,7 +13272,6 @@ fn a_beat_on_schedule_carrying_facts_that_stopped_moving_is_not_online() {
     assert_eq!(fresh.status, ExecutorHealthStatus::Online);
     assert_eq!(fresh.liveness_age_ms, Some(0));
 
-    // The publisher keeps its cadence. The refresher does not.
     let much_later = beat_at + 10 * 60 * 1_000;
     advertisement.observed_at_unix_ms = much_later;
     assert!(pool.handle_executor_message(
@@ -14348,10 +13302,6 @@ fn a_beat_on_schedule_carrying_facts_that_stopped_moving_is_not_online() {
     );
 }
 
-/// An executor that makes no claim about when its facts were measured is
-/// judged on its heartbeat alone. Absence of the claim is not evidence of
-/// infinite staleness, or every executor predating the field would read as
-/// permanently wedged.
 #[test]
 fn an_executor_that_reports_no_payload_age_is_judged_on_its_heartbeat() {
     let pool = Fleet::default();
@@ -14498,8 +13448,6 @@ fn executing(command: &str, upper_duration_ms: u64) -> ExecutingCellRequest {
 
 const FORECAST_PROJECT: &str = "p";
 
-/// A colocated macOS machine that frees in four seconds, beside a remote
-/// Linux one that does not free for five minutes.
 fn occupied_fleet() -> Fleet {
     let pool = Fleet::default();
     for (id, os, colocated, occupant, relief_ms) in [
@@ -14515,17 +13463,12 @@ fn occupied_fleet() -> Fleet {
         let (executor_id, mut connection) = fleet_entry(id, os, 0, &[]);
         connection.colocated = colocated;
         Arc::make_mut(&mut connection.snapshot).executing_requests = vec![occupant];
-        // The relief number is the machine's own, posted with its health.
-        // The runner no longer derives it from the occupant list beside it;
-        // the list is still here because it is what names the wait.
         Arc::make_mut(&mut connection.health).predicted_relief_ms = Some(relief_ms);
         pool.lock_connections().insert(executor_id, connection);
     }
     pool
 }
 
-/// A colocated check batch's scope: mobile, unpinned, over a colocated
-/// checkout that can be recreated from managed objects elsewhere.
 fn forecast_scope<'a>(
     repository: &'a RepositoryLocator,
     selector: Option<&'a ExecutorSelector>,
@@ -14568,10 +13511,6 @@ fn forecast_repository() -> RepositoryLocator {
     }
 }
 
-/// Forecast fixtures share one synthetic instant for connection freshness,
-/// occupant start time, and occupancy evaluation. Exact relief therefore
-/// identifies which machine spoke without elapsed wall time making the
-/// assertion scheduler-dependent.
 #[track_caller]
 fn assert_relief_near(occupancy: &occupancy::MachineOccupancy, expected_ms: u64, because: &str) {
     let occupancy::MachineOccupancy::Predicted(forecast) = occupancy else {
@@ -14583,15 +13522,6 @@ fn assert_relief_near(occupancy: &occupancy::MachineOccupancy, expected_ms: u64,
     );
 }
 
-/// A machine the work cannot land on says nothing about when the work can
-/// start.
-///
-/// The specimen: a Linux-targeted check whose only eligible machine is busy
-/// for five minutes, beside a colocated macOS machine that frees in four
-/// seconds. Scoping the forecast by mobility alone would hand that check a
-/// four-second reading, clamp its wait to the floor, surface it as
-/// unavailable while its real blocker was still finite, and name the macOS
-/// work on the row — which is the whole failure this policy exists to end.
 #[test]
 fn a_forecast_ignores_machines_the_work_could_never_land_on() {
     let pool = occupied_fleet();
@@ -14633,17 +13563,6 @@ fn a_forecast_ignores_machines_the_work_could_never_land_on() {
     );
 }
 
-/// Selector matching is not eligibility, and reading it as though it were is
-/// the same bug in a costume.
-///
-/// Here the four-second machine satisfies every selector the work could
-/// state and is still ineligible: it does not serve this project, or its
-/// link has closed. Both are facts `candidate_rejection` knows and a
-/// selector check cannot see, and either one alone would have the forecast
-/// predict relief from a machine the work will never reach — clamping the
-/// wait to the floor and printing that machine's occupant on the row.
-/// Two remote machines that satisfy every selector this work could state:
-/// `fast` frees in four seconds, `slow` in five minutes.
 fn two_remotes() -> Fleet {
     let pool = Fleet::default();
     for (id, occupant, relief_ms) in [
@@ -14659,23 +13578,10 @@ fn two_remotes() -> Fleet {
     pool
 }
 
-/// Selector matching is not eligibility, and reading it as though it were is
-/// the same bug in a costume.
-///
-/// Here the four-second machine satisfies every selector the work could
-/// state and is still ineligible: it does not serve this project, or its
-/// link has closed. Both are facts `candidate_rejection` knows and a
-/// selector check cannot see, and either one alone would have the forecast
-/// predict relief from a machine the work will never reach — clamping the
-/// wait to the floor and printing that machine's occupant on the row.
-/// A machine that can take no check never moves the capability identity a
-/// check lane is keyed by, so enrolling one re-arms nothing.
 #[test]
 fn an_inference_only_machine_does_not_move_the_check_capability_identity() {
     let repository = forecast_repository();
     let scope = forecast_scope(&repository, None, PlacementMobility::SpillEligible);
-    // Stamped with the real clock, which is what this identity judges
-    // link freshness against.
     let now = unix_time_ms();
     let pool = Fleet::default();
     let (id, builder) = fleet_entry_at("fedora", "linux", 0, &[], now);
@@ -14735,12 +13641,6 @@ fn attaching_explicit_only_does_not_change_ambient_check_environments() {
     assert_eq!(read_scope(), before);
 }
 
-/// cairn/5671. A machine whose telemetry goes stale stays eligible, so the
-/// capability set alone cannot tell a blind window from its end, and a
-/// lane suppressed during one outlived it. The identity names the
-/// blindness: the counter a blind window charges is not the one the
-/// recovered fleet reads, so the machine reporting again is itself the
-/// fleet change that re-arms the lane, with no operator in the loop.
 #[test]
 fn a_machine_recovering_its_telemetry_moves_the_check_capability_identity() {
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -14758,8 +13658,6 @@ fn a_machine_recovering_its_telemetry_moves_the_check_capability_identity() {
         "fresh readings are not blind"
     );
 
-    // The 10-31 specimen: the refresh pass wedged, so the last reading
-    // ages past its bound while the link stays up.
     let stale_at = now - EXECUTOR_TELEMETRY_STALE_AFTER_MS - 18_000;
     measured_at(
         pool.lock_connections().get_mut(&id).unwrap(),
@@ -14969,13 +13867,6 @@ fn a_forecast_reads_only_machines_placement_itself_would_keep() {
     );
 }
 
-/// Mobility follows placement's own rule, which is about being UNtargeted.
-///
-/// A pinned-or-colocated batch that named nothing stays home, so only the
-/// colocated machine speaks for it. The same batch that named a machine has
-/// said where it goes, and placement lets it leave home — so the forecast
-/// must follow it there rather than answering about a machine it is no
-/// longer headed for.
 #[test]
 fn a_colocated_default_binds_untargeted_work_and_releases_targeted_work() {
     let pool = occupied_fleet();
@@ -15007,9 +13898,6 @@ fn a_colocated_default_binds_untargeted_work_and_releases_targeted_work() {
     );
 }
 
-/// A checkout that exists on exactly one machine cannot be recreated
-/// elsewhere, so no remote machine's occupancy speaks for work that carries
-/// one — however mobile the batch declared itself.
 #[test]
 fn a_forecast_ignores_remotes_for_work_whose_checkout_cannot_travel() {
     let repository = RepositoryLocator::ExistingCheckout {
@@ -15038,9 +13926,6 @@ fn disconnect_is_generation_fenced_for_health_invalidation() {
     assert!(!pool.disconnect_advertised_executor(&executor_id, 1));
 }
 
-/// A machine's load history is the runner's, kept by executor identity, so
-/// a link that drops and comes back extends the graph rather than
-/// restarting it, and a frame from the replaced link adds nothing.
 #[test]
 fn a_machines_load_ring_survives_its_link_reconnecting() {
     let pool = Fleet::default();
@@ -15125,9 +14010,6 @@ fn materialization_read_selection_rejects_owner_mismatch() {
     ));
 }
 
-/// Another project's cell with the same ID, listed first in the same
-/// executor's snapshot. Cell IDs are numbered per project, so this is an
-/// ordinary snapshot on any executor serving two projects.
 fn same_id_cell_in_other_project(
     held_by: Option<&str>,
 ) -> cairn_common::executor_protocol::PersistentCellState {
@@ -15200,7 +14082,6 @@ fn a_panic_holding_the_connection_table_leaves_the_fleet_serving() {
     assert!(panicked.is_err());
     assert!(pool.connections.is_poisoned());
 
-    // The path whose failure closed every executor link.
     let snapshot = FleetSnapshot {
         cells: vec![materialization_read_cell("slot-1", "job")],
         ..FleetSnapshot::default()
@@ -15260,8 +14141,6 @@ fn fleet_lifetime_retry_routes_to_original_executor() {
     let second = answering_fleet_entry("second", "linux", 0, &[]);
     pool.lock_connections().extend([first, second]);
     let mut request = dev_instance_request("launcher");
-    // The executor holds the same repository by identity, addressed as
-    // managed objects because it is not colocated.
     let persisted_repository = RepositoryLocator::ManagedObjects {
         project_id: "p".into(),
         repository_id: "repo".into(),
@@ -15345,10 +14224,6 @@ async fn executor_restart_reconfigures_a_reacquired_live_residency() {
     ));
     let answering_fleet = orch.fleet.clone();
     let answer = cairn_common::task::spawn(async move {
-        // Attach states the runner's drain posture before any work arrives,
-        // so the re-acquire is not necessarily the first frame. Skipping
-        // what attach says keeps this test about atomicity of config with
-        // re-acquire rather than about frame position.
         let (correlation_id, config) = loop {
             match replacement_executor.recv().await {
                 Some(ExecutorMessage::DrainModeRequest { .. }) => continue,
@@ -15392,12 +14267,6 @@ async fn executor_restart_reconfigures_a_reacquired_live_residency() {
     assert!(matches!(result, ResidencyResult::State { .. }));
 }
 
-/// The incident end to end at the fleet's own entry point: a job whose
-/// environment was on a machine that is no longer connected acquires again,
-/// lands on a live machine, and leaves the route authority naming only that
-/// machine. Before this, the same call returned `Admission` — "the executor
-/// holding this execution environment is disconnected" — on every batch for
-/// the rest of the job's life (CAIRN-4332).
 #[tokio::test]
 async fn a_job_whose_machine_is_gone_acquires_again_on_a_live_one() {
     let temp = tempfile::tempdir().unwrap();
@@ -15518,22 +14387,10 @@ async fn executor_restart_configures_a_cell_in_the_submission_that_consumes_it()
 
     let answering_fleet = orch.fleet.clone();
     let answer = cairn_common::task::spawn(async move {
-        // Attach states the runner's drain posture before any work is sent,
-        // so the submission is not necessarily the first frame. Skipping
-        // what attach says rather than asserting on frame position keeps
-        // this test about the claim it makes — that a grant carries the
-        // runtime config for the cell that consumes it — and keeps a future
-        // attach frame from turning it red again.
-        //
-        // The config rides the grant rather than the offer because the grant
-        // is what binds: an offer carries nothing a machine could act on, so
-        // it could not carry this either.
         let (config, request) = loop {
             match replacement_executor.recv().await {
                 Some(ExecutorMessage::DrainModeRequest { .. }) => continue,
                 Some(ExecutorMessage::Offer { entry_id, .. }) => {
-                    // Answer the offer the way a live machine would, so the
-                    // runner reaches the grant this test is about.
                     answering_fleet.handle_executor_message(
                         COLOCATED_EXECUTOR_ID,
                         replacement_generation,
@@ -15618,8 +14475,8 @@ async fn a_drain_between_claim_and_grant_releases_the_unstarted_machine_reservat
             entry_id: offered.clone(),
         },
     );
-    // This current-thread test does not yield between accepting Claim and
-    // publication, so the resumed dispatch must encounter the new fence.
+    // WHY: this current-thread test does not yield between accepting Claim
+    // and publication, so the resumed dispatch must meet the new fence.
     let fence =
         orch.fleet
             .fence_admission_owned("remote", "removal".into(), "claim-race fence".into());
@@ -15671,9 +14528,6 @@ async fn a_drain_between_claim_and_grant_releases_the_unstarted_machine_reservat
     assert_machine_released(&machine, &summary).await;
 }
 
-/// A real executor pool standing in for the machine on the other end of
-/// the link, so a test observes the machine's own accounting rather than
-/// asserting on the frames a scripted peer happened to receive.
 fn claiming_machine() -> (tempfile::TempDir, cairn_exec::Fleet) {
     let home = tempfile::tempdir().unwrap();
     let machine =
@@ -15681,8 +14535,6 @@ fn claiming_machine() -> (tempfile::TempDir, cairn_exec::Fleet) {
     (home, machine)
 }
 
-/// Answer an offer the way the executor's link handler does: on the
-/// blocking pool, where the handler runs.
 async fn machine_claims(
     machine: &cairn_exec::Fleet,
     entry_id: &str,
@@ -15698,9 +14550,6 @@ async fn machine_claims(
     .await;
 }
 
-/// Apply a runner frame that withdraws or cancels work, the way the
-/// executor's link handler does: on the blocking pool, where the handler
-/// runs.
 async fn machine_hears(machine: &cairn_exec::Fleet, frame: ExecutorMessage) {
     let machine = machine.clone();
     cairn_exec::blocking::offload(move || match frame {
@@ -15720,13 +14569,8 @@ async fn machine_hears(machine: &cairn_exec::Fleet, frame: ExecutorMessage) {
     .await;
 }
 
-/// The silence bound the granted-attempt tests run under, short enough that
-/// a verdict arrives in well under a second.
 const TEST_CLAIMED_SILENCE_MS: u64 = 300;
 
-/// A batch the colocated machine has claimed and been granted, with the
-/// runner waiting on its result. The machine has posted no snapshot since
-/// the grant, so until a test posts one it has not accounted for the work.
 async fn granted_and_held(
     orch: &Arc<Orchestrator>,
 ) -> (
@@ -15750,7 +14594,6 @@ async fn granted_and_held(
     (generation, submitting, machine)
 }
 
-/// The same batch, offered to the colocated machine and not yet answered.
 async fn offered_and_held(
     orch: &Arc<Orchestrator>,
 ) -> (
@@ -15777,8 +14620,6 @@ async fn offered_and_held(
     (generation, submitting, machine, offered)
 }
 
-/// Submit a scratch-only batch pinned to the colocated executor, as a
-/// leader would, without waiting for its outcome.
 async fn scratch_submission(orch: &Arc<Orchestrator>) -> tokio::task::JoinHandle<ExecutedRequest> {
     scratch_submission_with_stop(orch, None, true, None).await
 }
@@ -15850,9 +14691,6 @@ async fn scratch_submission_with_stop(
     })
 }
 
-/// A `fenced_command` cell, as the fleet's operator-act path names one,
-/// with `record` as its grant-record policy (`None`: none registered), on a
-/// fake colocated machine; returns once the machine has claimed its offer.
 async fn claimed_operator_cell(
     orch: &Arc<Orchestrator>,
     record: Option<cairn_fleet::execution_lifetime::GrantRecord>,
@@ -15918,8 +14756,6 @@ async fn claimed_operator_cell(
     (submitting, machine)
 }
 
-/// An acting request attempt under claim `claim`, with nothing else a real
-/// acceptance carries: all a grant record reads and writes.
 async fn acting_attempt(orch: &Orchestrator, attempt: &str, claim: &str) {
     for statement in [
         "INSERT INTO request_cohorts(id,workspace_id,coalescing_key,kind,state,created_at,updated_at) VALUES('cohort','workspace','key','lift_drain','acting',1,1)".to_string(),
@@ -15952,8 +14788,6 @@ fn record_before_send(attempt: &str, claim: &str) -> cairn_fleet::execution_life
     )
 }
 
-/// The machine's messages until it is told its claim is withdrawn, failing
-/// on a grant: none may cross before the grant record stands.
 async fn until_withdrawn(machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>) {
     loop {
         match tokio::time::timeout(Duration::from_secs(15), machine.recv()).await {
@@ -15974,14 +14808,11 @@ fn no_grant_sent(machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>) {
     }
 }
 
-/// A grant record that cannot be written sends no grant: the machine's
-/// claim is withdrawn and the attempt reads as never sent.
 #[tokio::test]
 async fn a_grant_record_that_cannot_be_written_sends_no_grant() {
     let temp = tempfile::tempdir().unwrap();
     let orch = Arc::new(test_orchestrator(temp.path()).await);
     acting_attempt(&orch, "att", "claim").await;
-    // Under another claim, the compare-and-swap writes nothing.
     let (submitting, mut machine) =
         claimed_operator_cell(&orch, Some(record_before_send("att", "another-claim"))).await;
     until_withdrawn(&mut machine).await;
@@ -15995,9 +14826,6 @@ async fn a_grant_record_that_cannot_be_written_sends_no_grant() {
     assert_eq!(granted_at(&orch, "att").await, None);
 }
 
-/// A grant record write that outlives its budget releases the machine
-/// first, while the write is still parked, then waits for it and takes the
-/// record back: no grant is sent, and the attempt reads as never sent.
 #[tokio::test]
 async fn a_grant_record_write_past_its_budget_releases_the_machine_then_takes_the_record_back() {
     let temp = tempfile::tempdir().unwrap();
@@ -16007,7 +14835,6 @@ async fn a_grant_record_write_past_its_budget_releases_the_machine_then_takes_th
     let (submitting, mut machine) =
         claimed_operator_cell(&orch, Some(record_before_send("att", "claim"))).await;
     until_withdrawn(&mut machine).await;
-    // The claim is withdrawn while the write has not even begun.
     assert_eq!(granted_at(&orch, "att").await, None);
     gate.add_permits(1);
     let executed = settled(submitting).await;
@@ -16020,8 +14847,6 @@ async fn a_grant_record_write_past_its_budget_releases_the_machine_then_takes_th
     assert_eq!(granted_at(&orch, "att").await, None);
 }
 
-/// A `fenced_command` cell that reaches its grant with no grant-record
-/// policy is refused, never sent unrecorded.
 #[tokio::test]
 async fn a_fenced_command_cell_with_no_grant_record_policy_is_refused() {
     let temp = tempfile::tempdir().unwrap();
@@ -16044,8 +14869,6 @@ async fn settled(submitting: tokio::task::JoinHandle<ExecutedRequest>) -> Execut
         .unwrap()
 }
 
-/// Claim every offer the fake colocated machine receives and hand back the
-/// batch of the first grant.
 async fn granted_batch(
     orch: &Orchestrator,
     generation: u64,
@@ -16069,12 +14892,6 @@ async fn granted_batch(
     }
 }
 
-/// A branch preview's batch and an operator act's batch reach the colocated
-/// machine without the machine's build-service client env, while an ordinary
-/// cell batch on the same machine carries it. The confined runner build cannot
-/// read the cache wrapper `RUSTC_WRAPPER` would name; an operator act loses
-/// the wrapper's `CAIRN_*` routing gate to the executor, so its compiles would
-/// go to a daemon that cannot write the act's target directory.
 #[tokio::test]
 async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_the_build_service_env(
 ) {
@@ -16088,9 +14905,6 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
     )
     .unwrap();
     let orch = Arc::new(test_orchestrator(temp.path()).await);
-    // A registered project whose checkout is not the live one, located the
-    // way the preview service names a preview's repository: a scratch-only
-    // request never resolves a build-service env at all.
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     let repo = repo.display().to_string();
@@ -16136,7 +14950,6 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
         node_scratch: None,
     };
 
-    // Control: the fixture really injects the env into an ordinary cell batch.
     let mut request = colocated_request("ordinary");
     let prepared = orch
         .fleet
@@ -16202,10 +15015,6 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
         .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
         .unwrap_or_else(|outcome| panic!("a colocated request prepares: {outcome:?}"));
-    // The batch an operator act sends, built by the function its submission
-    // uses. The act itself is not submitted here: its cell request selects
-    // only a machine whose credential floor is measured refused, which this
-    // fake machine does not report.
     let act = crate::operator_requests::fenced_command::OperatorAct::for_test(
         cairn_common::requests::FencedCommandAct {
             executor_id: COLOCATED_EXECUTOR_ID.into(),
@@ -16221,8 +15030,6 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
             declaration: None,
         },
     );
-    // Registered as the act's submission registers it: dispatch refuses a
-    // batch naming a runner context it does not know.
     let runner_context_id = "operator-act-context".to_string();
     orch.fleet.runner_contexts.lock().unwrap().insert(
         runner_context_id.clone(),
@@ -16261,15 +15068,12 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
     act.abort();
 }
 
-/// Route this fleet's queue journal to the test, so the terminal row each
-/// entry leaves behind can be read.
 fn journal_rows(orch: &Orchestrator) -> mpsc::UnboundedReceiver<queue::QueueJournalBatch> {
     let (sender, receiver) = mpsc::unbounded_channel();
     orch.fleet.queue.attach_journal(sender);
     receiver
 }
 
-/// The terminal row journaled for one request, once it has one.
 fn terminal_row(
     journal: &mut mpsc::UnboundedReceiver<queue::QueueJournalBatch>,
     request_id: &str,
@@ -16286,12 +15090,6 @@ fn terminal_row(
         .unwrap_or_else(|| panic!("no terminal row journaled for {request_id}"))
 }
 
-/// The cairn/4966 property, for every caller: dropping the future that
-/// awaits a granted request is a cancellation. The machine running it is
-/// told to stop, the entry leaves the queue at once with a row that says a
-/// caller went away and where the request stood, and the machine's own
-/// terminal answer, arriving after, is accepted harmlessly rather than
-/// reviving anything. Nothing is left for a restart to find.
 #[tokio::test]
 async fn dropping_the_caller_of_a_running_request_cancels_it_and_says_why() {
     let temp = tempfile::tempdir().unwrap();
@@ -16322,8 +15120,6 @@ async fn dropping_the_caller_of_a_running_request_cancels_it_and_says_why() {
     assert_eq!(row.state, "cancelled");
     row.detail.expect("a withdrawal names its cause");
 
-    // The executor ends the item and answers; the request is already
-    // settled, so the answer finds nothing to settle and changes nothing.
     orch.fleet.handle_executor_message(
         COLOCATED_EXECUTOR_ID,
         generation,
@@ -16339,10 +15135,6 @@ async fn dropping_the_caller_of_a_running_request_cancels_it_and_says_why() {
     assert_eq!(orch.fleet.queue.len(), 0);
 }
 
-/// Work still being placed when the runner begins to stop is withdrawn
-/// naming the stop. Before, it went on waiting, found the colocated machine
-/// gone once the shutdown removed it, and was recorded as work no machine
-/// could run.
 #[tokio::test]
 async fn runner_shutdown_withdraws_an_offered_request_naming_the_stop() {
     let temp = tempfile::tempdir().unwrap();
@@ -16357,9 +15149,6 @@ async fn runner_shutdown_withdraws_an_offered_request_naming_the_stop() {
         CellOutcome::Unavailable {
             reason: CellUnavailableReason::RunnerStopping { .. },
             diagnostic,
-            // The shutdown's own close of the colocated link returns the
-            // unanswered offer to the queue before this request wakes, so the
-            // phase it names is where it stood when it was withdrawn.
         } => assert!(
             diagnostic.contains("began shutting down")
                 && diagnostic.contains("waiting to be placed"),
@@ -16376,9 +15165,6 @@ async fn runner_shutdown_withdraws_an_offered_request_naming_the_stop() {
     assert_eq!(row.state, "cancelled");
 }
 
-/// Work running on the colocated machine when the runner begins to stop is
-/// answered with the stop, never with the closed connection the shutdown
-/// produces on its way out.
 #[tokio::test]
 async fn runner_shutdown_ends_a_running_request_with_the_stop() {
     let temp = tempfile::tempdir().unwrap();
@@ -16407,11 +15193,6 @@ async fn runner_shutdown_ends_a_running_request_with_the_stop() {
     terminal_row(&mut journal, &provenance_request().request_id);
 }
 
-/// A stop that reaches a granted request before its machine answers (an
-/// enrolled machine, whose link the shutdown leaves alone) ends the wait,
-/// tells the machine to stop, and keeps the account of the grant, so a run
-/// batch is reported as handed over with no result rather than as never
-/// having run.
 #[tokio::test]
 async fn a_stop_during_the_grant_wait_keeps_the_grant_and_cancels_the_work() {
     let temp = tempfile::tempdir().unwrap();
@@ -16453,10 +15234,6 @@ async fn a_stop_during_the_grant_wait_keeps_the_grant_and_cancels_the_work() {
         .unwrap_or_default();
 }
 
-/// A result the runner has already accepted is the answer, whatever
-/// arrives after it. The machine's completion is settled into the queue
-/// and the stop is recorded before the waiting task is polled at all; the
-/// caller still receives the completion, and its bookkeeping runs.
 #[tokio::test]
 async fn a_result_accepted_before_the_stop_is_not_replaced_by_it() {
     let temp = tempfile::tempdir().unwrap();
@@ -16485,8 +15262,6 @@ async fn a_result_accepted_before_the_stop_is_not_replaced_by_it() {
     assert_eq!(orch.fleet.queue.len(), 0);
 }
 
-/// A request that arrives after the stop never enters the queue: there is
-/// no runner left to wait on its answer.
 #[tokio::test]
 async fn a_request_after_the_stop_is_refused_without_being_queued() {
     let temp = tempfile::tempdir().unwrap();
@@ -16576,10 +15351,6 @@ fn executing_fixture(request_id: &str) -> ExecutingCellRequest {
     }
 }
 
-/// The self-update drain judges a running attempt by the stall-stop
-/// window its own sample carried (cairn/5672), matched by attempt: a
-/// window for another attempt of the same request, or none, leaves it
-/// nothing to judge by.
 #[test]
 fn snapshot_work_carries_each_running_attempts_stall_window() {
     use cairn_common::executor_protocol::{
@@ -16637,8 +15408,6 @@ fn snapshot_work_carries_each_running_attempts_stall_window() {
         ]
     );
 
-    // Witnesses for one physical attempt union, but retries of one request
-    // remain distinct even while an older result is retained.
     Arc::make_mut(&mut entry.snapshot).granted_attempts = vec![
         cairn_common::executor_protocol::GrantedAttempt {
             request_id: "r1".into(),
@@ -16662,9 +15431,6 @@ fn snapshot_work_carries_each_running_attempts_stall_window() {
     );
 }
 
-/// A result the machine holds on disk for its acknowledgement survives the
-/// restart, so it is not drain work. A granted attempt with no command is
-/// named by the phase its machine reports, never assumed to be preparing.
 #[test]
 fn snapshot_work_skips_retained_results_and_names_a_granted_attempts_phase() {
     use cairn_common::executor_protocol::{GrantedAttempt, PreparationPhase, PreparingCellRequest};
@@ -16701,9 +15467,6 @@ fn snapshot_work_skips_retained_results_and_names_a_granted_attempts_phase() {
     assert_eq!(work[1].started_at_unix_ms, Some(10));
 }
 
-/// A terminal, a REPL and a dev instance are residents the restart ends,
-/// named with whose they are and addressed for their owner's notice; a
-/// long-lived service is cycled; a service's one-shot command is work.
 #[test]
 fn snapshot_work_names_residents_apart_from_work_and_services() {
     use cairn_common::executor_protocol::{
@@ -16775,10 +15538,6 @@ fn snapshot_work_names_residents_apart_from_work_and_services() {
     );
 }
 
-/// The cairn/4912 shape: a machine is granted a batch and is never heard
-/// from about it again. The outcome the runner composes when the machine's
-/// silence ends the wait has to arrive with the account of the grant, not
-/// as a bare refusal a caller would read as "nothing ran".
 #[tokio::test]
 async fn a_grant_the_machine_never_answers_is_reported_as_unanswered() {
     let temp = tempfile::tempdir().unwrap();
@@ -16793,9 +15552,6 @@ async fn a_grant_the_machine_never_answers_is_reported_as_unanswered() {
         "a connected machine that never listed the grant: {:?}",
         executed.outcome
     );
-    // Ending the wait on the machine's silence is the runner's own
-    // decision, and its journal row says so rather than blaming a caller
-    // that is still waiting.
     terminal_row(&mut journal, &provenance_request().request_id)
         .detail
         .unwrap_or_default();
@@ -16809,10 +15565,6 @@ async fn a_grant_the_machine_never_answers_is_reported_as_unanswered() {
     assert_eq!(grant.connection_drops, Some(0));
 }
 
-/// The cairn/4981 specimen inverted: a claimed attempt its machine keeps
-/// accounting for is waited on through many multiples of the silence
-/// bound, across the held phase and the executing one, and ends with the
-/// machine's own answer. No elapsed time since the grant ends it.
 #[tokio::test]
 async fn a_claimed_attempt_its_machine_keeps_accounting_for_is_never_ended_by_time() {
     let temp = tempfile::tempdir().unwrap();
@@ -16865,8 +15617,6 @@ async fn a_claimed_attempt_its_machine_keeps_accounting_for_is_never_ended_by_ti
     assert!(executed.grant_without_result.is_none());
 }
 
-/// What a machine's posted state says about one attempt, strongest first,
-/// and a link judged silent says nothing whatever it last posted.
 #[test]
 fn the_account_of_a_claimed_attempt_reads_the_machines_own_lists() {
     let request = provenance_request();
@@ -16886,9 +15636,6 @@ fn the_account_of_a_claimed_attempt_reads_the_machines_own_lists() {
     );
 }
 
-/// Progress resets the quiet clock whenever it is read; only an absence
-/// that lasts the whole bound ends the wait, and it is measured from the
-/// grant when the machine never listed the attempt at all.
 #[test]
 fn only_an_absence_lasting_the_bound_ends_a_claimed_wait() {
     const BOUND: u64 = 600_000;
@@ -16898,7 +15645,6 @@ fn only_an_absence_lasting_the_bound_ends_a_claimed_wait() {
         watch.observe(ClaimedAttemptAccount::NotListed, granted + BOUND - 1, BOUND),
         None
     );
-    // Hours of execution, read every few seconds, never end it.
     for hour in 1..=6 {
         let at = granted + hour * 3_600_000;
         assert_eq!(
@@ -16932,10 +15678,6 @@ fn only_an_absence_lasting_the_bound_ends_a_claimed_wait() {
     );
 }
 
-/// A link that drops under a held claim and never comes back is one drop,
-/// counted from the claim's own history. Nothing here reattaches, so a
-/// count that implied a reconnection would be claiming something that did
-/// not happen.
 #[tokio::test]
 async fn a_link_that_drops_and_stays_down_is_counted_as_one_drop() {
     let temp = tempfile::tempdir().unwrap();
@@ -16958,10 +15700,6 @@ async fn a_link_that_drops_and_stays_down_is_counted_as_one_drop() {
     assert_eq!(grant.connection_drops, Some(1), "{:?}", executed.outcome);
 }
 
-/// An executor's own refusal after a grant is not proof nothing ran. A
-/// sequential batch whose first item finished comes back as `Spawn` when
-/// the cache checkpoint after it fails, so that report carries the grant
-/// like any other outcome without a result.
 #[tokio::test]
 async fn an_executor_refusal_after_a_grant_still_carries_the_grant() {
     let temp = tempfile::tempdir().unwrap();
@@ -16999,11 +15737,6 @@ async fn an_executor_refusal_after_a_grant_still_carries_the_grant() {
     );
 }
 
-/// Everything the claim took is back: its identity binds again, and the
-/// next offer for the same project claims on the same link. A leaked ticket
-/// fails the second half as provisioning for the withdrawn request. Both
-/// halves run on the blocking pool, as the machine's link handler would
-/// run them.
 async fn assert_machine_released(
     machine: &cairn_exec::Fleet,
     summary: &cairn_common::executor_protocol::OfferSummary,
@@ -17024,14 +15757,6 @@ async fn assert_machine_released(
     .await;
 }
 
-/// A pending route records that an acquisition may have reached an executor
-/// the runner never heard back from, and while that executor answers, the
-/// record is worth honoring: the cell might be there, and placing a second
-/// one would split the owner across two environments.
-///
-/// Once the connection is gone the record names a session that ended. Holding
-/// the owner to it is what left jobs unable to run anywhere at all, because
-/// nothing else ever removes such a route.
 #[test]
 fn a_pending_route_binds_its_owner_only_while_that_executor_answers() {
     let pool = Fleet::default();
@@ -17055,8 +15780,6 @@ fn a_pending_route_binds_its_owner_only_while_that_executor_answers() {
         "first"
     );
 
-    // Dispatch was accepted, but neither a response nor an occupant snapshot
-    // arrived before the owning connection disappeared for good.
     pool.lock_connections().remove("first");
     machine_left(&pool, "first");
     assert!(pool
@@ -17117,11 +15840,6 @@ fn interrupted_dev_readmission_preserves_the_established_route() {
     ));
 }
 
-/// Put an executor's link outage far enough in the past that the runner has
-/// stopped reading it as a flap.
-/// A connection that answered just now. Residency routing judges a route by
-/// the staleness rule dispatch uses, so a home that a test means to be live
-/// has to have spoken recently, not at the fixed test instant.
 fn answering_fleet_entry(
     id: &str,
     os: &str,
@@ -17135,10 +15853,6 @@ fn machine_left(pool: &Fleet, executor_id: &str) {
     pool.stage_link_absent(executor_id, ENVIRONMENT_LEASE_GRACE_MS + 1);
 }
 
-/// A machine is lost when it has gone unanswered for the grace in time the
-/// runner was awake. The hour here is the runner's own host asleep: the link
-/// closed under it, and the machine had answered ten awake seconds earlier,
-/// so neither the owner's wake nor eviction may fire over a healthy box.
 #[test]
 fn a_runners_own_sleep_is_not_charged_to_a_machine_whose_link_closed() {
     let (pool, mut request, inbox) = pool_with_a_silent_home(3_600_000);
@@ -17154,7 +15868,6 @@ fn a_runners_own_sleep_is_not_charged_to_a_machine_whose_link_closed() {
     assert_eq!(pool.residency_routes.lock().unwrap().len(), 1);
     assert!(pool.take_environment_eviction(&request.holder).is_none());
 
-    // The same closed link after the grace of awake time really has passed.
     pool.lock_connections()
         .get("bbs")
         .unwrap()
@@ -17163,7 +15876,6 @@ fn a_runners_own_sleep_is_not_charged_to_a_machine_whose_link_closed() {
     assert!(pool.machine_lost_past_grace("bbs"));
 }
 
-/// Absence is counted the same way, and reconnecting ends it.
 #[test]
 fn an_absent_machine_is_lost_only_past_the_grace_and_until_it_returns() {
     let pool = Fleet::default();
@@ -17175,9 +15887,6 @@ fn an_absent_machine_is_lost_only_past_the_grace_and_until_it_returns() {
     assert!(!pool.machine_lost_past_grace("pi1"));
 }
 
-/// An unnamed service waits for the runner's own machine at boot, so a
-/// remote that attaches first does not take it. The wait is bounded, for a
-/// runner whose executor never comes, and belongs to the first attach only.
 #[tokio::test]
 async fn an_unnamed_placement_waits_only_for_the_first_colocated_attach() {
     let pool = Fleet::default();
@@ -17207,10 +15916,6 @@ async fn an_unnamed_placement_waits_only_for_the_first_colocated_attach() {
     );
 }
 
-/// A runner restart keeps a service on its machine while that machine
-/// answers: the route is persisted, and an acquisition converges on it
-/// rather than ranking the fleet again, even where the ranking would choose
-/// somewhere else.
 #[test]
 fn a_restarted_runner_acquires_a_service_where_its_persisted_route_says() {
     let temp = tempfile::tempdir().unwrap();
@@ -17245,9 +15950,6 @@ fn a_restarted_runner_acquires_a_service_where_its_persisted_route_says() {
     assert_eq!(selected.executor_id, "pi1");
 }
 
-/// cairn/4931 specimen A: bbs holds a job's environment with terminal `dev`
-/// running in it, and its link stays in the connection table while the
-/// machine says nothing. `quiet_ms` is how long ago it last answered.
 fn pool_with_a_silent_home(
     quiet_ms: u64,
 ) -> (
@@ -17296,12 +15998,6 @@ fn pool_with_a_silent_home(
     (pool, request, inbox)
 }
 
-/// Presence in the connection table is not liveness. A machine that stays
-/// attached and says nothing for the whole lease grace is gone for the
-/// purposes of its environment, exactly like one that disconnected: the
-/// environment is rebuilt, the cause and the process it cost are stated,
-/// the executors page records it, and the silent machine is told to let go
-/// of the cell in case it ever answers again.
 #[test]
 fn a_silent_home_still_in_the_connection_table_is_evicted_after_the_lease_grace() {
     let (pool, mut request, mut inbox) =
@@ -17341,9 +16037,6 @@ fn a_silent_home_still_in_the_connection_table_is_evicted_after_the_lease_grace(
     ));
 }
 
-/// Silence that has not yet outlasted the grace holds the environment, and
-/// the caller waits rather than being refused. The diagnostic names the
-/// silence, when the rebuild will happen, and what it would cost.
 #[test]
 fn a_silent_home_within_the_grace_is_held_and_says_when_it_will_be_rebuilt() {
     let (pool, mut request, _inbox) =
@@ -17376,9 +16069,6 @@ fn a_silent_home_within_the_grace_is_held_and_says_when_it_will_be_rebuilt() {
     assert!(pool.take_environment_eviction(&request.holder).is_none());
 }
 
-/// Two routes for one owner, one machine answering and one silent, is not a
-/// contradiction: the silent one cannot serve a batch, so the answering one
-/// holds the environment and the silent route is forgotten.
 #[test]
 fn a_silent_route_beside_a_live_one_yields_to_the_live_one() {
     let (pool, mut request, _inbox) =
@@ -17403,12 +16093,6 @@ fn a_silent_route_beside_a_live_one_yields_to_the_live_one() {
     assert_eq!(routes.values().next().unwrap().executor_id, "second");
 }
 
-/// The mistake the grace exists to prevent, and the reason absence alone
-/// cannot decide this: a transport that dropped leaves the executor process
-/// running and its cells intact, so rebuilding on the first missed
-/// connection would spend an agent's uncommitted files on a network blip.
-/// The environment is held and the caller waits; only a machine still
-/// unreachable when the grace runs out is treated as gone.
 #[test]
 fn a_link_that_dropped_is_not_yet_a_machine_that_left() {
     let pool = Fleet::default();
@@ -17429,7 +16113,6 @@ fn a_link_that_dropped_is_not_yet_a_machine_that_left() {
         },
     );
 
-    // The link goes down the way an ordinary peer or I/O close takes it.
     assert!(pool.disconnect_advertised_executor("first", 1));
     let refusal = pool
         .resolve_residency_acquire_route(&mut request)
@@ -17449,7 +16132,6 @@ fn a_link_that_dropped_is_not_yet_a_machine_that_left() {
     assert_eq!(pool.residency_routes.lock().unwrap().len(), 1);
     assert!(pool.take_environment_eviction(&request.holder).is_none());
 
-    // The same outage, once it has outlasted the grace.
     machine_left(&pool, "first");
     assert!(pool
         .resolve_residency_acquire_route(&mut request)
@@ -17459,11 +16141,6 @@ fn a_link_that_dropped_is_not_yet_a_machine_that_left() {
     assert!(pool.take_environment_eviction(&request.holder).is_some());
 }
 
-/// A runner restart carries the route authority forward into a process where
-/// nothing is connected yet, which is exactly when a route is a claim about
-/// the past rather than a fact about the present. It binds an owner only
-/// while the machine it names is there to hold the environment, and the
-/// eviction is persisted so the next restart does not resurrect it.
 #[test]
 fn runner_restart_does_not_bind_an_owner_to_a_machine_that_never_returns() {
     let temp = tempfile::tempdir().unwrap();
@@ -17498,10 +16175,6 @@ fn runner_restart_does_not_bind_an_owner_to_a_machine_that_never_returns() {
         .is_empty());
 }
 
-/// The whole of CAIRN-4332 in its smallest shape: an owner whose environment
-/// was on a machine that is gone is placed again on a machine that is here,
-/// rather than refused for as long as the route survives — which was
-/// forever, since only that machine's own snapshots could have retired it.
 #[test]
 fn an_environment_whose_executor_is_gone_is_rebuilt_rather_than_refused() {
     let pool = Fleet::default();
@@ -17526,8 +16199,6 @@ fn an_environment_whose_executor_is_gone_is_rebuilt_rather_than_refused() {
         .unwrap()
         .is_none());
     assert!(pool.residency_routes.lock().unwrap().is_empty());
-    // The loss is a fact the agent is owed, exactly once: its next batch runs
-    // in a fresh checkout, and anything only the old environment held is gone.
     assert!(matches!(
         pool.take_environment_eviction(&request.holder),
         Some(EnvironmentEviction {
@@ -17539,11 +16210,6 @@ fn an_environment_whose_executor_is_gone_is_rebuilt_rather_than_refused() {
     assert!(pool.take_environment_eviction(&request.holder).is_none());
 }
 
-/// A supervised link that is bouncing is not a machine that is gone, and the
-/// difference decides opposite answers: the environment is seconds away, so
-/// the batch waits for it instead of abandoning a cell that is about to
-/// answer again. Only the runner's own restoration evidence buys that wait,
-/// and the moment it stops, the environment is rebuilt like any other.
 #[test]
 fn an_environment_waits_out_a_colocated_link_the_runner_is_restoring() {
     let pool = Fleet::default();
@@ -17588,10 +16254,6 @@ fn an_environment_waits_out_a_colocated_link_the_runner_is_restoring() {
     assert!(pool.residency_routes.lock().unwrap().is_empty());
 }
 
-/// The other half of re-placement: a machine that comes back still holding an
-/// owner's old cell must not become a second home for it. Two routes for one
-/// owner is an ambiguity no acquisition can resolve, so the leftover is
-/// released and the live environment keeps the owner.
 #[test]
 fn a_returning_executor_releases_an_environment_that_moved_while_it_was_away() {
     let pool = Fleet::default();
@@ -17638,9 +16300,6 @@ fn a_returning_executor_releases_an_environment_that_moved_while_it_was_away() {
     ));
 }
 
-/// A job home is where the job's work already is, and a machine that is gone
-/// is not that. Reading a dead route as occupancy is what measured a batch's
-/// selector against a machine nothing could run on.
 #[test]
 fn a_job_home_on_a_departed_machine_is_not_read_as_occupancy() {
     let pool = Fleet::default();
@@ -17664,8 +16323,6 @@ fn a_job_home_on_a_departed_machine_is_not_read_as_occupancy() {
     );
 }
 
-/// A job whose environment is on remote `bglab-mac`, whose link has dropped,
-/// with `local` connected beside it.
 fn pool_with_home_on_an_absent_remote() -> (Fleet, ResidencyHolder) {
     let pool = Fleet::default();
     let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]);
@@ -17687,11 +16344,6 @@ fn pool_with_home_on_an_absent_remote() -> (Fleet, ResidencyHolder) {
     (pool, holder)
 }
 
-/// cairn/4712 review: while the home's link is down, the prediction is the
-/// recorded machine, never the colocated guess. Guessing `local` made a
-/// selector for `local` look like it matched the home, so a verdict batch
-/// waited on the absent remote's acquisition, and a committing batch naming
-/// the remote was refused as if its terminal were on `local`.
 #[test]
 fn an_absent_home_is_predicted_where_its_route_says_not_on_the_colocated_machine() {
     let (pool, holder) = pool_with_home_on_an_absent_remote();
@@ -17854,10 +16506,6 @@ fn a_windows_targeted_refusal_names_the_absent_windows_machine_and_its_cause() {
     assert!(diagnostic.contains("ssh connection timed out"));
 }
 
-/// A pin is a question about one machine. Answering it with the whole
-/// absent fleet sends an operator to fix a host the work would have refused
-/// anyway, which is the same defect `PinMismatch` exists to prevent inside
-/// `candidate_rejection`.
 #[test]
 fn a_pinned_refusal_names_only_the_machine_the_work_is_pinned_to() {
     let mut request = targeted_request("linux");
@@ -17899,9 +16547,6 @@ fn a_pinned_refusal_names_only_the_machine_the_work_is_pinned_to() {
     assert!(!diagnostic.contains("bglab-sp1"));
 }
 
-/// A delta against a revision the runner does not hold changes nothing and
-/// asks for the whole inventory once; the whole answer replaces the set;
-/// a change from a retired link is refused.
 #[test]
 fn an_unmatched_warm_root_delta_asks_once_for_the_whole_inventory() {
     let fleet = Fleet::default();
@@ -17965,7 +16610,6 @@ fn an_unmatched_warm_root_delta_asks_once_for_the_whole_inventory() {
     let after = held(&fleet);
     assert_eq!(after.revision(), 7);
     assert!(after.holds(&test_warm_roots("repo", &[]).repository, "a9"));
-    // A change older than the answer, left queued behind it, is stale.
     fleet.handle_executor_message(
         "gap",
         generation,
@@ -18049,10 +16693,6 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
     let pool = Fleet::default();
     let (executor_tx, mut executor_rx) = mpsc::unbounded_channel();
     let generation = pool.attach_executor(executor_tx);
-    // Attaching states the runner's drain posture, so the channel is not
-    // empty to begin with. What this test guards is that no *cancellation*
-    // is sent while another job still wants the execution, which is a
-    // different claim from the machine hearing nothing at all.
     assert!(matches!(
         executor_rx.try_recv(),
         Ok(ExecutorMessage::DrainModeRequest { enabled: false, .. })
@@ -18108,8 +16748,6 @@ fn cancelling_one_subscriber_job_keeps_other_jobs_execution() {
     assert!(!pool.cancelled_leaders.lock().unwrap().contains(&first));
 }
 
-/// Admit `request` to `registry` the way both pure-verdict submission
-/// paths do, as its own subscriber and would-be leader.
 fn admit_request(registry: &mut InFlightRegistry, request: &CellRequest) -> (CoalescingKey, bool) {
     let identity = (request.request_id.clone(), request.attempt_id.clone());
     let (waiter, _) = oneshot::channel();
@@ -18141,9 +16779,6 @@ fn check_request_on(id: &str, os: Option<&str>) -> CellRequest {
     request
 }
 
-/// `cairn check run --os linux` and `--os macos` on one commit hash to the
-/// same content identity. Each must lead its own execution, so that each
-/// verdict is produced under the placement its own request demanded.
 #[test]
 fn requests_demanding_different_platforms_lead_separate_executions() {
     let mut registry = InFlightRegistry::default();
@@ -18167,8 +16802,6 @@ fn requests_demanding_different_platforms_lead_separate_executions() {
         assert_eq!(execution.subscribers.len(), 1);
     }
 
-    // A later request for either platform joins the execution that
-    // demanded it, never the other one.
     let (joined, opened) =
         admit_request(&mut registry, &check_request_on("macos-2", Some("macos")));
     assert!(!opened);
@@ -18225,7 +16858,6 @@ async fn shared_publication_registration_allows_pending_retry_but_not_settled_mo
         (), |row| row.text(0),
     ).await.unwrap();
     assert_eq!(bindings, vec!["attached-group", "receipt-group"]);
-    // A malformed batch cannot partially move the first pending handle.
     assert!(register_manual_check_publications(
         &db,
         "p".into(),
@@ -18282,8 +16914,6 @@ fn shared_publication_identity_tracks_the_actual_execution_not_its_content() {
     );
 }
 
-/// The existing behaviour stays: requests without a demand share one
-/// execution, and a request without a demand may join one that has one.
 #[test]
 fn requests_without_a_platform_demand_still_coalesce() {
     let mut registry = InFlightRegistry::default();
@@ -18296,8 +16926,6 @@ fn requests_without_a_platform_demand_still_coalesce() {
     assert_eq!(registry.by_key.len(), 1);
     assert_eq!(registry.by_key[&first_key].subscribers.len(), 2);
 
-    // A linux demand cannot ride the unconstrained leader, but an
-    // unconstrained request may still ride a linux one.
     let mut pinned_first = InFlightRegistry::default();
     let (linux_key, _) =
         admit_request(&mut pinned_first, &check_request_on("linux", Some("linux")));
@@ -18309,8 +16937,6 @@ fn requests_without_a_platform_demand_still_coalesce() {
     assert!(linux_opened);
 }
 
-/// Register one coalesced execution led by `leader`, with each of
-/// `subscribers` waiting on it for its own job.
 fn register_coalesced(
     pool: &Fleet,
     leader: &RequestIdentity,
@@ -18442,8 +17068,6 @@ async fn queued_check_withdrawal_race(case: QueuedWithdrawalCase) {
         own_rx.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    // Even a horizon already reached cannot turn an answered offer into
-    // a retry while its claim waits for the persistence decision.
     tokio::select! {
         biased;
         _ = pool.await_offer_answer(&entry_id, 0) => panic!("a deferred claim is already an answer"),
@@ -18503,8 +17127,6 @@ async fn queued_check_withdrawal_race(case: QueuedWithdrawalCase) {
                 1
             );
         }
-        // This time the claim has already won. The consumer must not move,
-        // even though its durable row could still say queued.
         let consumer = if shared { "other-row" } else { "own-row" };
         assert_eq!(
             pool.withdraw_queued_check_request(consumer, async { panic!("claim has won") })
@@ -18540,11 +17162,6 @@ async fn queued_check_withdrawal_keeps_the_claim_fenced_after_the_filer_leaves()
     queued_check_withdrawal_race(QueuedWithdrawalCase::FilerLeft).await;
 }
 
-/// A compaction resets the session and a message edit cuts it back, neither
-/// the commit: of three waits in the job on one shared answer, the job-wide
-/// cancel ends only the session's own run batch, and leaves the turn-end
-/// wave's and the write-cadence lane's to finish. Stopping the job still ends
-/// both.
 #[tokio::test]
 async fn a_compaction_or_a_message_edit_spares_the_jobs_review_priority_work() {
     for cause in [CancelCause::OperatorCompact, CancelCause::MessageEdited] {
@@ -18616,9 +17233,6 @@ async fn session_cut_spares_review_priority_work(cause: CancelCause) {
     );
 }
 
-/// The same rule on the queue: a compaction or a message edit sends `Cancel`
-/// for the job's claimed run batch and not for its claimed review or write
-/// check. A Stop sends it for all three.
 #[test]
 fn a_compaction_or_a_message_edit_cancels_the_jobs_claimed_batch_and_not_its_checks() {
     for (cause, ended) in [
@@ -18702,9 +17316,6 @@ fn claimed_work_cancelled_by(cause: CancelCause, ended: usize) {
     assert_eq!(cancelled, expected, "{cause:?}");
 }
 
-/// A turn-end wave abandons its lanes by dropping the future awaiting
-/// them. Another consumer in the same job waiting on the same answer — a
-/// manual check, a merge gate — must still receive it.
 #[tokio::test]
 async fn dropping_one_consumers_wait_leaves_a_same_job_sibling_its_result() {
     let pool = Fleet::default();
@@ -18751,8 +17362,6 @@ async fn dropping_one_consumers_wait_leaves_a_same_job_sibling_its_result() {
     ));
 }
 
-/// A job stop ends a lane that is still waiting. Its waiter is told the
-/// stop, never handed a closed channel it would read as a lost machine.
 #[tokio::test]
 async fn a_job_stop_tells_its_waiting_subscriber_why() {
     let pool = Fleet::default();
@@ -18780,8 +17389,6 @@ async fn a_job_stop_tells_its_waiting_subscriber_why() {
     );
 }
 
-/// Another job's stop releases only that job's interest: a follower in a
-/// different job keeps waiting and receives the leader's result.
 #[tokio::test]
 async fn a_job_stop_leaves_another_jobs_follower_its_result() {
     let pool = Fleet::default();
@@ -18819,8 +17426,6 @@ async fn a_job_stop_leaves_another_jobs_follower_its_result() {
     ));
 }
 
-/// A job stop that reaches a request outside any coalesced execution sends
-/// the machine `Cancel` and keeps why, for the outcome that comes back.
 #[test]
 fn a_job_stop_records_its_cause_for_a_dispatched_request() {
     let pool = Fleet::default();
@@ -18842,9 +17447,6 @@ fn a_job_stop_records_its_cause_for_a_dispatched_request() {
     );
 }
 
-/// Cancelling the last consumer of a shared execution stops it, but the
-/// execution stays joinable until its terminal outcome. A follower that
-/// joins in that window learns the real cause, not "cause not recorded".
 #[tokio::test]
 async fn a_follower_joining_a_cancelled_execution_learns_why() {
     let pool = Fleet::default();
@@ -18876,7 +17478,6 @@ async fn a_follower_joining_a_cancelled_execution_learns_why() {
             .insert(follower.clone(), key.clone());
     }
 
-    // What the leader's task does when its cancelled outcome comes back.
     let account = CellAccount {
         left_running: None,
         cancel_cause: pool.cancel_causes.lock().unwrap().take(&leader),
@@ -18903,8 +17504,6 @@ async fn a_follower_joining_a_cancelled_execution_learns_why() {
     );
 }
 
-/// A claim carried across a reconnect is answered for by its new
-/// generation, and that is the generation its caller collects.
 #[tokio::test]
 async fn the_settling_binding_is_the_rebound_generation() {
     let pool = Fleet::default();
@@ -18942,10 +17541,6 @@ fn abandoning_last_subscriber_keeps_the_leader_coalescible_until_terminal_outcom
     let pool = Fleet::default();
     let (executor_tx, mut executor_rx) = mpsc::unbounded_channel();
     let generation = pool.attach_executor(executor_tx);
-    // Attaching states the runner's drain posture on every connection, so
-    // that frame is already queued ahead of anything this test provokes.
-    // What is asserted below is that the leader is told to cancel, never
-    // that the cancel is the first thing the machine ever hears.
     assert!(matches!(
         executor_rx.try_recv(),
         Ok(ExecutorMessage::DrainModeRequest { enabled: false, .. })
@@ -19300,8 +17895,6 @@ fn adopted_executor_lost_process_is_reconciled_to_lifetime_subscribers() {
     );
 }
 
-/// A cell holding one resident process, at a stated cell epoch and process
-/// generation.
 fn resident_process_cell(
     residency: CellResidency,
     cell_epoch: u64,
@@ -19357,14 +17950,6 @@ fn resident_process_cell(
     }
 }
 
-// ── Ingested output is scrubbed against this runner's registry ─────────
-//
-// Terminals, REPLs, workflows and dev instances are each given a
-// per-process relay capability this runner mints: kept by the executor and
-// attached on the lineage socket on unix, carried in `CAIRN_MCP_SECRET` only
-// on Windows. The executor's scrubber does not register it; this runner's
-// does. These cover the pass that closes that gap.
-
 const RESIDENT_SECRET: &str = "resident-Qa9Zm2Xp7Lr4";
 
 fn register_resident_secret(id: &str) -> crate::security::SecretGuard<'static> {
@@ -19379,7 +17964,6 @@ fn register_resident_secret(id: &str) -> crate::security::SecretGuard<'static> {
         .expect("registerable")
 }
 
-/// Collect what reaches resident-process subscribers, in order.
 fn subscribed_events(pool: &Fleet) -> Arc<Mutex<Vec<ResidentProcessEvent>>> {
     let received = Arc::new(Mutex::new(Vec::new()));
     let captured = received.clone();
@@ -19390,8 +17974,6 @@ fn subscribed_events(pool: &Fleet) -> Arc<Mutex<Vec<ResidentProcessEvent>>> {
     received
 }
 
-/// One stdout chunk from the service fixture's process, as an executor
-/// would send it.
 fn service_output(residency: &CellResidency) -> ExecutorMessage {
     ExecutorMessage::ResidentProcessEvent {
         event: ResidentProcessEvent {
@@ -19409,8 +17991,6 @@ fn service_output(residency: &CellResidency) -> ExecutorMessage {
     }
 }
 
-/// A per-process subscriber leaves with its owner instead of accumulating
-/// for the runner's life, while a detached one stays.
 #[test]
 fn a_dropped_resident_subscription_hears_nothing_more() {
     let pool = Fleet::default();
@@ -19455,8 +18035,6 @@ fn a_dropped_resident_subscription_hears_nothing_more() {
     );
 }
 
-/// Dispatch does not hold the registry while subscribers run, so the owner
-/// a subscriber releases can unregister it without deadlocking.
 #[test]
 fn a_subscriber_can_unregister_itself_while_it_is_dispatched_to() {
     let pool = Fleet::default();
@@ -19495,9 +18073,6 @@ fn resident_output_text(events: &[ResidentProcessEvent]) -> String {
         .collect()
 }
 
-/// The split that a per-chunk pass cannot catch. Relayed output arrives in
-/// frames whose boundaries fall wherever the executor's coalescer put them,
-/// so the halves of one credential routinely land in two events.
 #[test]
 fn a_credential_split_across_two_resident_events_is_caught() {
     let _guard = register_resident_secret("resident-split");
@@ -19535,13 +18110,9 @@ fn a_credential_split_across_two_resident_events_is_caught() {
                 },
             );
         }
-        // The exit is what drains the stream, and asserting the total only
-        // after it is deliberate. How much a scrubber withholds mid-stream is
-        // a schedule, not a guarantee, and this registry is the process-wide
-        // one — any other test in this binary that materializes a callback
-        // credential adds needles to it and shifts that schedule. Pinning the
-        // schedule would make this test fail depending on what ran beside it;
-        // pinning the total is the property it is named for.
+        // WHY: the scrubber registry is process-wide, so other tests in this
+        // binary shift how much is withheld mid-stream; only the total after
+        // the exit is independent of what ran beside it.
         pool.handle_executor_message(
             COLOCATED_EXECUTOR_ID,
             generation,
@@ -19558,7 +18129,6 @@ fn a_credential_split_across_two_resident_events_is_caught() {
     }
 }
 
-/// The exit event for the fixture's resident process.
 fn exited(residency: &CellResidency) -> ResidentProcessEvent {
     ResidentProcessEvent {
         holder: residency.holder.clone(),
@@ -19578,9 +18148,6 @@ fn exited(residency: &CellResidency) -> ResidentProcessEvent {
     }
 }
 
-/// The withheld tail has to reach the scrollback BEFORE the exit that seals
-/// it. A terminal captures its output tail when it finalizes, so a tail
-/// released after the exit event lands in a buffer nobody reads again.
 #[test]
 fn a_resident_exit_releases_the_withheld_tail_before_the_exit_itself() {
     let _guard = register_resident_secret("resident-exit");
@@ -19602,12 +18169,8 @@ fn a_resident_exit_releases_the_withheld_tail_before_the_exit_itself() {
         process_generation: 2,
         event: kind,
     };
-    // Ends on a genuine proper prefix of the registered credential, which is
-    // what the scrubber must withhold: at this moment those bytes are
-    // indistinguishable from the head of a value whose tail is in the next
-    // chunk. Chosen deliberately rather than relying on ordinary text
-    // happening to be withheld, so the test does not depend on what else
-    // this binary registered into the process-wide registry.
+    // WHY: a proper prefix of the registered credential is withheld whatever
+    // else this binary registered into the process-wide registry.
     let head = &RESIDENT_SECRET[..8];
     pool.handle_executor_message(
         COLOCATED_EXECUTOR_ID,
@@ -19653,8 +18216,6 @@ fn a_resident_exit_releases_the_withheld_tail_before_the_exit_itself() {
     );
 }
 
-/// The model-visible copy of a batch's output, and the diagnostics that
-/// quote a failing command's output alongside it.
 #[test]
 fn a_terminal_outcome_is_scrubbed_before_its_waiter_sees_it() {
     let _guard = register_resident_secret("resident-outcome");
@@ -19722,20 +18283,12 @@ fn a_terminal_outcome_is_scrubbed_before_its_waiter_sees_it() {
     }
 }
 
-/// The capability lives exactly as long as the context that authorizes it.
-///
-/// Every revocation path removes from `runner_contexts`, so this checks the
-/// registration is released by the map entry going away rather than by any
-/// one call site remembering to do it (CAIRN-3385).
 #[test]
 fn revoking_a_runner_context_unregisters_its_capability() {
     use crate::security::registry;
 
     let capability = "runner-context-capability-3824";
     let label = "request-3824:attempt-3824";
-    // Matched by prefix: the id carries a process-local sequence so that two
-    // live contexts can never spell the same one and silently replace each
-    // other's registered forms.
     let registered = |present: bool| {
         let prefix = format!("batch-capability:{label}:");
         assert_eq!(
@@ -19776,10 +18329,6 @@ fn revoking_a_runner_context_unregisters_its_capability() {
     registered(false);
 }
 
-/// An executor's snapshot of what it is running and its events about that
-/// work travel as separate streams, so the event can land first. It has to
-/// reach subscribers anyway: a process that lives a second cannot be made
-/// to wait for the runner's cache to agree about it (CAIRN-3444).
 #[test]
 fn resident_events_survive_a_snapshot_that_has_not_caught_up() {
     let pool = Fleet::default();
@@ -19810,8 +18359,6 @@ fn resident_events_survive_a_snapshot_that_has_not_caught_up() {
         },
     };
 
-    // Nothing is known about this cell yet: the residency was acquired and
-    // the process started since the last beat.
     pool.handle_executor_message(
         COLOCATED_EXECUTOR_ID,
         generation,
@@ -19819,8 +18366,6 @@ fn resident_events_survive_a_snapshot_that_has_not_caught_up() {
     );
     assert_eq!(received.lock().unwrap().len(), 1);
 
-    // A snapshot that agrees changes nothing, and one that knows a later
-    // generation at the same key refuses the process before it.
     pool.set_executor_snapshot(
         COLOCATED_EXECUTOR_ID,
         generation,
@@ -19866,7 +18411,6 @@ fn resident_events_survive_a_snapshot_that_has_not_caught_up() {
         "an epoch the cell has moved past is stale whatever its generation"
     );
 
-    // A link that has since bounced speaks for nobody.
     pool.handle_executor_message(
         COLOCATED_EXECUTOR_ID,
         generation + 1,
@@ -19893,10 +18437,6 @@ fn darwin_remote_config() -> RemoteExecutorConfig {
     }
 }
 
-/// Every enrolled machine is described twice: by this enum before it
-/// attaches, and by its own advertisement after. `std::env::consts::ARCH` is
-/// what the executor advertises, so a variant whose `arch()` disagreed with
-/// it would make one machine appear to change architecture on attach.
 #[test]
 fn arch_agrees_with_what_an_attached_executor_advertises() {
     for platform in [
@@ -19905,8 +18445,6 @@ fn arch_agrees_with_what_an_attached_executor_advertises() {
         RemotePlatform::WindowsX86_64,
         RemotePlatform::DarwinArm64,
     ] {
-        // Rust spells these the same way on every host it supports, so the
-        // triple each variant names carries the arch it must report.
         assert!(
             platform.target().starts_with(platform.arch()),
             "{platform:?} reports arch {} but targets {}",
@@ -19915,8 +18453,6 @@ fn arch_agrees_with_what_an_attached_executor_advertises() {
         );
     }
 
-    // And concretely, against the machine running this test: whichever
-    // variant describes this host must report what this host reports.
     let host = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         Some(RemotePlatform::DarwinArm64)
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -19950,8 +18486,7 @@ fn linux_arm64_paths_validate_by_the_posix_absolute_rule() {
     };
     assert!(windows_shaped.validate().is_err());
 
-    // The wire spelling settings files carry, and the one
-    // `packages/ui/src/api/fleet.ts` mirrors.
+    // WHY: `packages/ui/src/api/fleet.ts` mirrors this wire spelling.
     let encoded = serde_json::to_value(&config).unwrap();
     assert_eq!(encoded["platform"], serde_json::json!("linux-arm64"));
     assert_eq!(
@@ -19987,7 +18522,6 @@ fn platform_round_trips_as_kebab_case_and_defaults_to_linux_when_absent() {
         darwin_remote_config()
     );
 
-    // Settings files written before Darwin existed carry no `platform` key.
     let mut legacy = serde_json::to_value(darwin_remote_config()).unwrap();
     legacy.as_object_mut().unwrap().remove("platform");
     assert_eq!(
@@ -19998,8 +18532,6 @@ fn platform_round_trips_as_kebab_case_and_defaults_to_linux_when_absent() {
     );
 }
 
-// Bound the entire scenario, including fixture setup and all join branches.
-// Keeping futures in the join means a timeout drops every acquisition too.
 async fn residency_queue_scenario(future: impl std::future::Future<Output = ()>) {
     tokio::time::timeout(Duration::from_secs(20), future)
         .await
@@ -20120,8 +18652,6 @@ async fn residency_queue_grant(
     }
 }
 
-/// Grant `job`'s fresh acquisition on `remote` and return the cell the
-/// grant answered with. No snapshot carries it.
 async fn residency_grant_on_remote(
     orch: &Orchestrator,
     remote: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
@@ -20164,8 +18694,6 @@ fn residency_fence_of(cell: &PersistentCellState) -> ResidencyFence {
     }
 }
 
-/// Stop a process in `cell` and answer for `executor` on `generation`,
-/// asserting the operation went out on that link with the cell's fence.
 async fn residency_stop_routed_to(
     orch: &Orchestrator,
     receiver: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
@@ -20207,9 +18735,6 @@ async fn residency_stop_routed_to(
     result
 }
 
-/// A snapshot taken before the grant can reach the runner after the grant's
-/// answer. It does not carry the cell, and rewriting the executor's routes
-/// from it must not erase the route the grant just recorded.
 #[tokio::test]
 async fn a_snapshot_older_than_the_grant_keeps_the_grants_route() {
     residency_queue_scenario(async {
@@ -20246,8 +18771,6 @@ async fn a_snapshot_older_than_the_grant_keeps_the_grants_route() {
     .await;
 }
 
-/// After a runner restart no grant is held, and a route recorded only from
-/// an executor's report routes exactly as it always has.
 #[tokio::test]
 async fn a_route_recorded_only_by_a_report_routes_to_its_executor() {
     residency_queue_scenario(async {
@@ -20324,8 +18847,6 @@ fn completed_for(request: &CellRequest, executor_id: &str, generation: u64) -> C
     }
 }
 
-/// The next frame that is about work, skipping the runner restating its
-/// drain posture and its answer to a heartbeat.
 async fn next_work_frame(
     receiver: &mut mpsc::UnboundedReceiver<ExecutorMessage>,
 ) -> Option<ExecutorMessage> {
@@ -20339,10 +18860,6 @@ async fn next_work_frame(
     }
 }
 
-/// A branch review check that coalesces onto a main-cadence run still before
-/// its freshness ceiling lifts that run out of yielding: the review waits in
-/// its own ordinary seat, and the run keeps its ceiling as the instant it
-/// stands and is entitled to hold room (tenet 1502).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
     use cairn_fleet::seat::{CheckSeat, Seat};
@@ -20429,10 +18946,6 @@ async fn a_review_joining_a_fresh_main_cadence_run_lifts_it_out_of_yielding() {
     assert!(!shared.yields(now) && shared.stands(ceiling));
 }
 
-/// Two joins racing each other apply their seats in the order placement read
-/// them. A deferred request's reseat that started first but waited on the
-/// placement lock while a review joined reads the review too: it cannot
-/// install the older, yielding combination over the review's lift.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() {
     use cairn_fleet::seat::{CheckSeat, Seat};
@@ -20494,12 +19007,9 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
         );
     };
 
-    // Placement is busy; a deferred request joins and its reseat waits. The
-    // whole sequence runs on plain OS threads: while placement is held the
-    // fleet's own placement tasks can block every runtime worker on it, so
-    // nothing that must release it may wait for a worker. The reseat's hook
-    // fires before it takes either lock, so it never waits behind a task
-    // that queued on `connections` first.
+    // WHY: while placement is held, the fleet's placement tasks can block
+    // every runtime worker on it, so the sequence runs on plain OS threads;
+    // the reseat hook fires before it takes either lock.
     let fleet = orch.fleet.clone();
     let reseat_leader = leader.clone();
     tokio::task::spawn_blocking(move || {
@@ -20519,7 +19029,6 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
             fleet.on_reseat_waiting_for_test(arrived_tx);
             scope.spawn(|| fleet.reseat_leader(&reseat_leader));
             arrived_rx.recv().unwrap();
-            // A review joins while that reseat still waits for the lock.
             join(&fleet, "review", Seat::Ordinary);
             release_tx.send(()).unwrap();
         });
@@ -20542,7 +19051,6 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
         orch.fleet.queue.with_entry(&entry_id, |entry| entry.seat()),
         Some(shared)
     );
-    // A stale read published late is ignored.
     orch.fleet
         .queue
         .set_seat(&leader, Seat::cadence(ceiling), 0);
@@ -20552,16 +19060,6 @@ async fn a_reseat_waiting_on_placement_reads_the_joins_that_arrived_meanwhile() 
     );
 }
 
-/// A shared execution belongs to everyone who joined it, not to the caller
-/// that happened to open it.
-///
-/// A turn-end review wave whose hook fired off any runtime runs on a
-/// current-thread runtime of its own, so a leader it opens is spawned from
-/// there. Cancelling the wave returns from that runtime's `block_on` and
-/// drops the runtime, which ends every task still on it. A leader that ran
-/// there died mid-execution with its completion guard armed, and every
-/// consumer that had joined it was told the leader vanished while the
-/// machine was still doing the work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
     let temp = tempfile::tempdir().unwrap();
@@ -20601,7 +19099,6 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
                 _ = wave_cancelled => {}
             }
         });
-        // The runtime drops here, as the wave's own does when it returns.
     });
     let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
         panic!("the wave's check is offered");
@@ -20686,7 +19183,6 @@ async fn a_shared_execution_outlives_the_runtime_of_the_wave_that_opened_it() {
     );
 }
 
-/// The machine's report of a one-suite check batch whose suite passed.
 fn passed_check_batch(request: &CellRequest, generation: u64) -> CellOutcome {
     use cairn_common::executor_protocol::ProcessBatchItemOutcome;
     let mut outcome = completed_for(request, COLOCATED_EXECUTOR_ID, generation);
@@ -20728,7 +19224,6 @@ fn passed_check_batch(request: &CellRequest, generation: u64) -> CellOutcome {
     outcome
 }
 
-/// Claim `entry_id` on the colocated machine and wait for its grant.
 async fn claim_until_granted(
     fleet: &Fleet,
     generation: u64,
@@ -20751,8 +19246,6 @@ async fn claim_until_granted(
     }
 }
 
-/// One requested check verdict, submitted the way a check request's driver
-/// submits it, under the request id a check request row records.
 fn spawn_requested_check(
     orch: &crate::orchestrator::Orchestrator,
     request_id: &str,
@@ -20783,11 +19276,6 @@ fn spawn_requested_check(
     })
 }
 
-/// Cancelling one check request withdraws only its own consumer. A newer
-/// request that joined the same lane keeps it, queued or placed, and gets the
-/// machine's verdict rather than "the operator cancelled this request"
-/// (cairn/8663: a builder cancelled two stale requests and lost the two fresh
-/// ones that had joined them).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_a_check_request_leaves_the_requests_that_joined_its_lane_their_answer() {
     for placed in [false, true] {
@@ -20891,8 +19379,6 @@ async fn cancelling_a_check_request_leaves_the_requests_that_joined_its_lane_the
     }
 }
 
-/// A check request that is the only consumer of its queued lane still retires
-/// the lane when it is cancelled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelling_the_only_request_on_a_queued_check_lane_withdraws_the_lane() {
     let temp = tempfile::tempdir().unwrap();
@@ -20923,8 +19409,6 @@ async fn cancelling_the_only_request_on_a_queued_check_lane_withdraws_the_lane()
     .expect("a lane nobody waits on is withdrawn before any machine claims it");
 }
 
-/// A command's exit is progress, not authority to publish a reusable verdict.
-/// Cleanup can still fail after the command's raw success callback.
 #[tokio::test]
 async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
     use cairn_common::executor_protocol::{StorageFailureKind, StorageFailureStage};
@@ -21064,16 +19548,6 @@ async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
     assert!(orch.fleet.in_flight.lock().unwrap().by_key.is_empty());
 }
 
-/// An agent's batch carries no command identities, and its items' kills
-/// live only in their own outcomes. Through the real completion path each
-/// item teaches its own command class: the two cargo items killed below
-/// the fit line count two crowded kills because their starting load is
-/// unknown, and the vitest item's process is learned under vitest, not
-/// cargo. Those kills teach the victim's size without ending the fit.
-///
-/// The runner mints an identity for each cargo item and none for vitest,
-/// which runs first, so each cargo identity must learn its own item's kill
-/// rather than the outcome one position before it.
 #[tokio::test]
 async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() {
     use cairn_common::executor_protocol::ProcessBatchItemOutcome;
@@ -21251,8 +19725,6 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     };
     let cargo_test = cairn_common::executor_protocol::CellCommandClass::CargoTest;
     for package in ["cairn-core", "cairn-db"] {
-        // A later run of the same command under another filter is the same
-        // identity, and resolves to what this one measured of itself.
         let identity = resource_profiles::ad_hoc_identity(
             &project_id,
             &format!("cargo test -p {package} -- some::filter"),
@@ -21310,11 +19782,6 @@ async fn an_identity_free_batch_teaches_each_items_suite_and_counts_its_kills() 
     assert_eq!(kills.crowded.unwrap().count, 2);
 }
 
-/// cairn/8518: a configured check's item teaches the memory class its runner
-/// declared compiling, through the real completion path. A lane placed narrow
-/// that widened to the workspace raises the heavy suite and leaves the narrow
-/// one untouched; a lane placed heavy whose runner kept its build narrow
-/// teaches the narrow suite.
 #[tokio::test]
 async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
     use cairn_common::executor_protocol::ProcessBatchItemOutcome;
@@ -21396,9 +19863,7 @@ async fn a_check_item_teaches_the_memory_class_its_runner_declared() {
         }
         };
         let outcomes = vec![
-            // Placed narrow, widened to the workspace.
             item("rust-tests-0", "heavy", 17 * GIB),
-            // Placed heavy, compiled only a leaf crate.
             item("rust-tests-1", "narrow", 3 * GIB),
         ];
         let mut outcome = completed_for(&request, COLOCATED_EXECUTOR_ID, generation);
@@ -21490,9 +19955,6 @@ fn held_by(pid: u32) -> cairn_common::executor_protocol::ColocatedGenerationHold
     }
 }
 
-/// Only the launch the runner last issued a nonce to is its executor; an
-/// empty nonce, which every executor that predates the binding sends, is
-/// never admitted.
 #[test]
 fn only_the_last_issued_supervision_nonce_is_admitted() {
     let fleet = Fleet::default();
@@ -21505,9 +19967,6 @@ fn only_the_last_issued_supervision_nonce_is_admitted() {
     assert!(!fleet.admits_colocated_supervision(""));
 }
 
-/// A failure streak is history, so it survives the declaration every
-/// attempt replaces and ends only at readiness. The last handoff outlives
-/// readiness, so an escalation stays visible after it worked.
 #[test]
 fn the_supervision_streak_survives_redeclaration_and_resets_on_readiness() {
     use cairn_common::executor_protocol::{
@@ -21544,8 +20003,6 @@ fn the_supervision_streak_survives_redeclaration_and_resets_on_readiness() {
     assert_eq!(supervision.last_retirement, Some(retirement));
 }
 
-/// The same holder keeps the moment it was first found, so the view reads
-/// how long it has been in the way, and the substrate names it.
 #[test]
 fn a_generation_hold_names_its_holder_and_keeps_its_first_sighting() {
     let fleet = Fleet::default();
@@ -21563,17 +20020,12 @@ fn a_generation_hold_names_its_holder_and_keeps_its_first_sighting() {
     let evidence = fleet.colocated_substrate().unwrap();
     assert_eq!(evidence.state, ExecutorSubstrateState::GenerationHeld);
     evidence.diagnostic.unwrap();
-    // Not a recovery the caller can wait on.
     assert_eq!(
         fleet.link_restoration(),
         placement::LinkRestoration::NotRestoring
     );
 }
 
-/// A kernel wait is named with the process, its stage and its threads, keeps
-/// the moment it was first found while the stage is unchanged, and reads as
-/// a recovery a caller may wait on: it ends when the host's storage
-/// returns, with nothing further asked of the runner.
 #[test]
 fn a_kernel_wait_names_its_threads_and_is_a_recovery_in_progress() {
     use cairn_common::executor_protocol::KernelWaitStage;
@@ -21620,8 +20072,6 @@ fn a_kernel_wait_names_its_threads_and_is_a_recovery_in_progress() {
     assert_eq!(fleet.colocated_supervision().kernel_wait, None);
 }
 
-/// A held generation refuses local placement at once, naming the holder,
-/// instead of parking the request on something no progress of ours ends.
 #[tokio::test]
 async fn a_held_generation_refuses_local_placement_with_its_holder() {
     let temp = tempfile::tempdir().unwrap();
@@ -21646,10 +20096,6 @@ async fn a_held_generation_refuses_local_placement_with_its_holder() {
     );
 }
 
-/// Work only a machine whose room a loading model holds could take waits
-/// on the model rather than being refused, placement's model pass hears of
-/// the refusal on that machine (and only that machine), and the room
-/// returning places the work there.
 #[tokio::test]
 async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_it_returns() {
     let pool = Fleet::default();
@@ -21668,8 +20114,6 @@ async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_i
         .profile
         .routes
         .insert(request.placement_work_class, PlacementStance::RemoteOnly);
-    // Fresh against the clock admission reads, so the machine is measured
-    // rather than blind.
     measured_at(
         pool.lock_connections().get_mut("remote").unwrap(),
         0.1,
@@ -21732,10 +20176,6 @@ async fn work_refused_a_model_s_room_waits_reports_the_refusal_and_places_when_i
     assert_eq!(placement.selected.executor_id, "remote");
 }
 
-/// Work whose memory was never measured, offered only a machine whose
-/// loading model has room still to take, is refused that room (it fails
-/// closed) and waits, without the refusal being reported for eviction.
-/// The model turning healthy places it there.
 #[tokio::test]
 async fn unmeasured_work_waits_out_a_loading_model_and_places_once_it_is_healthy() {
     let pool = Fleet::default();
@@ -21892,8 +20332,6 @@ async fn an_unanswered_offer_horizon_names_the_machine_in_outcome_and_rejection(
     }
 }
 
-/// Expiry keeps the admission account both before withdrawal and when the
-/// timeout loses the race to the dispatcher's queued delivery.
 #[tokio::test]
 async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
     for path in [
@@ -21912,7 +20350,6 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
             owner_id: request.project_id.clone(),
         };
         request.resource_reservation = demand(0, ResourceReservationSource::Unmeasured);
-        // Drive the boundary explicitly without waiting on either real clock.
         request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
         let horizon = request.wait_horizon_unix_ms;
         let mut policy = ActivePlacementPolicy::default_profile();
@@ -22006,11 +20443,6 @@ async fn a_starting_models_unmeasured_wait_keeps_its_account_at_expiry() {
     }
 }
 
-/// A machine declines, announces a new room, and is offered the request
-/// again, but the requester's horizon arrives while that re-offer is out. The
-/// refusal still names the decline, and the newest placement decision for
-/// the request is that same refusal carrying the same decline, not the
-/// still-selected offer.
 #[tokio::test]
 async fn a_horizon_that_arrives_during_a_re_offer_records_the_refusal_it_returns() {
     let temp = tempfile::tempdir().unwrap();
@@ -22035,14 +20467,11 @@ async fn a_horizon_that_arrives_during_a_re_offer_records_the_refusal_it_returns
             },
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-        // The decline stands under the figures it was made against; new
-        // figures are what make the machine worth asking again.
         fleet.announce_room_with_memory_for_test(
             COLOCATED_EXECUTOR_ID,
             generation,
             Some((256 << 30, 512 << 30)),
         );
-        // The re-offer arrives and is never answered.
         assert!(matches!(
             next_work_frame(&mut executor).await,
             Some(ExecutorMessage::Offer { .. })
@@ -22054,7 +20483,6 @@ async fn a_horizon_that_arrives_during_a_re_offer_records_the_refusal_it_returns
     request.repository = RepositoryLocator::ScratchOnly {
         owner_id: request.project_id.clone(),
     };
-    // Long enough for the re-offer to go out before the horizon arrives.
     request.wait_horizon_unix_ms = unix_time_ms() + 2_500;
     let outcome = orch.fleet.submit(&orch, request).await;
     machine.abort();
@@ -22092,8 +20520,6 @@ async fn a_horizon_that_arrives_during_a_re_offer_records_the_refusal_it_returns
     );
 }
 
-/// `executor-windows-check`'s placement question, against a fleet that has
-/// its colocated executor and a Linux machine attached and nothing on Windows.
 fn windows_check_fleet() -> Fleet {
     let fleet = Fleet::default();
     let mut connections = fleet.lock_connections();
@@ -22176,9 +20602,6 @@ fn test_lease(
     }
 }
 
-/// A leased machine admits only its holder's own work: the holder job and
-/// its tasks, never their check lanes, and no other caller's work, resident
-/// or not. Released, it admits everyone again.
 #[test]
 fn a_leased_machine_admits_only_its_holders_non_check_work() {
     let fleet = Fleet::default();
@@ -22358,9 +20781,6 @@ async fn a_leased_machine_admits_fenced_commands_from_thread_job_families() {
     }
 }
 
-/// Quiet needs positive, current evidence: a machine that is not attached, or
-/// that has not reported twice since the hold took effect (an admission sent
-/// just before it may not be in its last report), is not quiet.
 #[test]
 fn a_lease_is_quiet_only_on_reports_made_after_its_hold() {
     let fleet = Fleet::default();
@@ -22405,9 +20825,6 @@ fn a_lease_is_quiet_only_on_reports_made_after_its_hold() {
     );
 }
 
-/// A check lane is never the holder's work, so one the holder's job started
-/// before it acquired keeps the lease from quiet while it runs; the holder's
-/// own batch does not.
 #[test]
 fn a_holders_running_check_keeps_its_lease_from_quiet() {
     use cairn_common::wire_vocabulary::CellPriority;
@@ -22457,9 +20874,6 @@ fn a_holders_running_check_keeps_its_lease_from_quiet() {
     );
 }
 
-/// Holder work that reached the machine before the deadline renews a lease
-/// even when the first tick to see it comes after the deadline; work admitted
-/// after the deadline does not.
 #[test]
 fn holder_work_admitted_before_the_deadline_renews_a_lease_ticked_after_it() {
     use cairn_fleet::leases::{expiry_step, ExpiryStep};
@@ -22494,8 +20908,6 @@ fn holder_work_admitted_before_the_deadline_renews_a_lease_ticked_after_it() {
         ExpiryStep::Renew,
         "an admission just before the deadline renews at the late tick"
     );
-    // Two sends straddling the deadline before one tick: the late one does
-    // not erase the one that renews.
     let send = |at: u64| {
         fleet.drain_projection.lock().unwrap().note_lease_admission(
             "l1".into(),
@@ -22533,8 +20945,6 @@ fn holder_work_admitted_before_the_deadline_renews_a_lease_ticked_after_it() {
     );
 }
 
-/// A detached leased machine still holds non-holder work on the lease, not on
-/// its return, and still takes its holder's.
 #[test]
 fn a_detached_leased_machine_keeps_non_holder_work_waiting_on_the_lease() {
     let mut request = spillable_request();
@@ -22593,8 +21003,6 @@ fn fleet_entry_enrolled(id: &str) -> EnrolledRemote {
     }
 }
 
-/// A resident process start is judged as the work of the caller that asked,
-/// never of the job a shared residency names as its holder.
 #[tokio::test]
 async fn a_resident_start_is_attributed_to_its_caller_not_its_residency() {
     assert_eq!(
@@ -22610,8 +21018,6 @@ async fn a_resident_start_is_attributed_to_its_caller_not_its_residency() {
     assert_eq!(seen.as_deref(), Some("holder-task"));
 }
 
-/// A lease is an intentional hold for main cadence, like an operator drain:
-/// a lane every capable machine of which is leased or drained is deferred.
 #[test]
 fn main_check_capacity_defers_when_every_candidate_is_leased_or_operator_drained() {
     let fleet = windows_check_fleet();
@@ -22753,8 +21159,6 @@ fn a_platform_no_known_machine_runs_is_unplaceable() {
     ));
 }
 
-/// An enrolled machine that is not attached is a wait, not an absence: what it
-/// will advertise is unknown until it attaches.
 #[test]
 fn an_enrolled_but_detached_machine_on_the_platform_is_a_wait() {
     let fleet = windows_check_fleet();
@@ -22801,8 +21205,6 @@ fn untargeted_work_is_never_unplaceable() {
     );
 }
 
-/// Before the runner's own executor first attaches, the runner's platform is
-/// still reachable: a restart's attach race is not a gap in the fleet.
 #[test]
 fn the_colocated_executor_counts_on_its_platform_before_it_attaches() {
     let fleet = Fleet::default();
@@ -22821,9 +21223,6 @@ fn the_colocated_executor_counts_on_its_platform_before_it_attaches() {
         .is_some());
 }
 
-/// A withdrawal is a verdict about the session that refused: it lapses when
-/// the machine reattaches under another generation, when it is not attached,
-/// and after the withdrawal window, whichever comes first.
 #[test]
 fn a_home_withdrawal_lapses_with_the_session_or_the_window() {
     let home = WithdrawnHome {
@@ -22843,7 +21242,6 @@ fn a_home_withdrawal_lapses_with_the_session_or_the_window() {
     );
 }
 
-/// The acquisition a machine is offered, claimed through to its grant.
 async fn residency_queue_claimed(
     pool: &Fleet,
     executor: &str,
@@ -22861,7 +21259,6 @@ async fn residency_queue_claimed(
     residency_queue_grant(receiver, Some(&entry)).await
 }
 
-/// A machine takes the offer it is sent and provisions the home.
 async fn residency_queue_accepts(
     pool: &Fleet,
     executor: &str,
@@ -22873,7 +21270,6 @@ async fn residency_queue_accepts(
     residency_queue_reply(pool, executor, generation, correlation, &granted);
 }
 
-/// A machine takes the offer it is sent and answers the grant with a failure.
 async fn residency_queue_refuses(
     pool: &Fleet,
     executor: &str,
@@ -22918,10 +21314,6 @@ fn on_platform(os: &str) -> ExecutorSelector {
     }
 }
 
-/// Announce `id`'s room again with standing residents holding every unit of
-/// its budget, as a machine full of idle terminals and services does: a
-/// home's own zero charge still fits, but nothing is left to host its work
-/// while they remain.
 fn announce_standing_full_room(pool: &Fleet, id: &str, generation: u64) {
     let (seq, mut room) = {
         let connections = pool.lock_connections();
@@ -22935,8 +21327,6 @@ fn announce_standing_full_room(pool: &Fleet, id: &str, generation: u64) {
     pool.record_room(id, generation, seq + 1, room);
 }
 
-/// A home is charged nothing, and still hosts at least a unit of work it
-/// must have room for; a pinned or colocated home is judged by its pin.
 #[test]
 fn a_fresh_home_hosts_at_least_a_unit_and_is_charged_none() {
     let request = residency_queue_untargeted("thread");
@@ -22977,8 +21367,6 @@ fn a_fresh_home_hosts_at_least_a_unit_and_is_charged_none() {
     );
 }
 
-/// An untargeted home no announced machine can ever host is refused when it
-/// joins, not left to wait out its horizon.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_home_no_announced_machine_can_host_is_refused_at_once() {
     residency_queue_scenario(async {
@@ -23016,8 +21404,6 @@ async fn a_home_no_announced_machine_can_host_is_refused_at_once() {
     .await;
 }
 
-/// A job's home drained off its machine is acquired again where its work
-/// fits, past a machine its standing residents fill.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drained_home_is_acquired_again_past_a_machine_its_residents_fill() {
     residency_queue_scenario(async {
@@ -23071,9 +21457,6 @@ async fn a_drained_home_is_acquired_again_past_a_machine_its_residents_fill() {
     .await;
 }
 
-/// cairn/9564: a machine whose standing residents fill it is never offered a
-/// fresh home, though room left alone would rank it first, and the record of
-/// the placement says why it was passed over.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fresh_home_is_never_acquired_where_standing_residents_fill_the_machine() {
     residency_queue_scenario(async {
@@ -23130,8 +21513,6 @@ async fn a_fresh_home_is_never_acquired_where_standing_residents_fill_the_machin
     .await;
 }
 
-/// A home its caller named to a full machine waits for that machine alone,
-/// and is refused at its horizon saying the residents are why.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_home_named_to_a_full_machine_waits_there_and_is_refused_saying_why() {
     residency_queue_scenario(async {
@@ -23158,7 +21539,6 @@ async fn a_home_named_to_a_full_machine_waits_there_and_is_refused_saying_why() 
                 orch.fleet.parked_against("a-full")
             }
         );
-        // The machine's own parked list tells it as the account does.
         let waits_for = parked
             .iter()
             .find_map(|parked| parked.waits_for.clone())
@@ -23184,8 +21564,6 @@ async fn a_home_named_to_a_full_machine_waits_there_and_is_refused_saying_why() 
     .await;
 }
 
-/// cairn/5875's first specimen: the idle Windows and Linux machines both
-/// sort ahead of the Mac, and neither is ever offered the home.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_platform_selector_never_acquires_a_home_on_another_platform() {
     residency_queue_scenario(async {
@@ -23267,7 +21645,6 @@ async fn a_selector_no_machine_satisfies_is_refused_by_name_and_acquires_nothing
     .await;
 }
 
-/// cairn/5875's third requirement, through one `operate_residency`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_first_grant_continues_to_the_next_machine_in_the_same_call() {
     residency_queue_scenario(async {
@@ -23375,8 +21752,6 @@ async fn every_machine_refusing_names_every_refusal_promptly() {
         ] {
             assert!(diagnostic.contains(named), "names {named}: {diagnostic}");
         }
-        // The scenario's own 20 s bound is what holds this to "promptly": the
-        // horizon above is an hour, so nothing here waited it out.
     })
     .await;
 }
@@ -23431,7 +21806,6 @@ async fn a_named_selector_is_refused_without_withdrawing_the_machine() {
         let orch = test_orchestrator(temp.path()).await;
         let (generation, mut remote) = residency_queue_attach(&orch.fleet, "remote");
         let (_, mut other) = residency_queue_attach(&orch.fleet, "other");
-        // `residency_queue_request` names `remote`.
         let request = residency_queue_request("thread");
         let refusal = "provision residency checkout: Access is denied";
         let (refused, ()) = tokio::join!(
@@ -23470,9 +21844,6 @@ async fn a_named_selector_is_refused_without_withdrawing_the_machine() {
     .await;
 }
 
-/// A platform selector narrowed to one machine is the same case as a name:
-/// a transient failure there must not refuse every matching batch for the
-/// length of a withdrawal without the machine ever being asked again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_selector_with_one_matching_machine_asks_it_again_after_a_refusal() {
     residency_queue_scenario(async {
@@ -23530,8 +21901,6 @@ async fn a_selector_with_one_matching_machine_asks_it_again_after_a_refusal() {
     .await;
 }
 
-/// Two machines match: the first refusal steers to the second, and running
-/// out leaves the last one askable rather than locking the selector out.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_selector_that_runs_out_of_machines_names_both_and_keeps_the_last_askable() {
     residency_queue_scenario(async {
@@ -23626,7 +21995,6 @@ async fn scratch_holder_acquisition_prefers_room_without_overriding_a_declared_s
                     .record_room("z-holder", holder_generation, held.seq + 1, room);
             }
             let mut request = residency_queue_untargeted("job");
-            // Interactive acquisitions bypass memory capacity, but not disk admission.
             request.footprint.disk_growth_bytes = 1 << 30;
             if declared {
                 request.executor = Some(ExecutorSelector {
@@ -23695,8 +22063,6 @@ async fn scratch_holder_acquisition_prefers_room_without_overriding_a_declared_s
     .await;
 }
 
-/// A scratch affinity guess reaches the acquisition as a price and never as
-/// a selector, so the machine it favours can refuse and be passed over.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scratch_affinity_guess_never_pins_a_home() {
     residency_queue_scenario(async {
@@ -23751,8 +22117,6 @@ async fn a_scratch_affinity_guess_never_pins_a_home() {
     .await;
 }
 
-/// The refusal and the predicate meet here: a job a guess sends back to the
-/// machine that just refused its home would undo the withdrawal.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guess_does_not_send_a_job_back_to_the_machine_that_refused_its_home() {
     residency_queue_scenario(async {
@@ -23830,12 +22194,6 @@ async fn a_guess_does_not_send_a_job_back_to_the_machine_that_refused_its_home()
     .await;
 }
 
-/// A route can outlive the environment it names: the executor released or
-/// reclaimed the residency, and answers a reattachment that it holds
-/// nothing to converge on. Reattaching again would get that answer
-/// forever, which is how a service's automatic restarts were refused until
-/// it failed (cairn/6528). The fleet forgets the route and places the same
-/// acquisition through the queue, so it is granted a fresh environment.
 #[tokio::test]
 async fn residency_reattachment_to_a_released_environment_is_placed_through_the_queue() {
     residency_queue_scenario(async {
@@ -23956,8 +22314,6 @@ async fn residency_queue_claim_then_route_persistence_failure_has_no_object_auth
                     };
                     assert!(!orch.object_plane.authorizes(&coordinate, "base"));
                     machine_claims(&machine, &entry, &summary).await;
-                    // Break persistence only after all placement preparation and
-                    // route resolution succeeded, before the real Claim arrives.
                     std::fs::write(&route_parent, "not a directory").unwrap();
                     orch.fleet.handle_executor_message("remote", generation, ExecutorMessage::Claim { entry_id: entry.clone() });
                     assert!(matches!(orch.fleet.queue.state_of(&entry), Some(queue::EntryState::Claimed { .. })));
@@ -23981,8 +22337,6 @@ async fn residency_queue_claim_then_route_persistence_failure_has_no_object_auth
             assert_machine_released(&machine, &summary).await;
         }).await;
 }
-
-// --- cairn/4798: placement honors what preparation and the build need ---
 
 const LINUX_PREREQUISITES: &str = "scripts/setup-self-hosted-runner-linux.sh";
 const SETUP: &str = "setup-bun-install";
@@ -24075,8 +22429,6 @@ fn probed(entry: &mut ExecutorConnectionState, bun_detected: bool) {
     advertising(entry, if bun_detected { &["bun"] } else { &[] });
 }
 
-/// A machine whose only npm record is `probe`, advertising it exactly when the
-/// record is a verdict that it is there.
 fn npm_probed(
     entry: &mut ExecutorConnectionState,
     probe: cairn_common::executor_protocol::ToolchainProbe,
@@ -24121,10 +22473,6 @@ fn npm_record(
     }
 }
 
-/// The infra-stacks lane on bginf-sp1: a lane that names npm takes a machine
-/// whose npm is verified, and one whose npm was verified and whose latest
-/// probe timed out; it refuses one that measured npm absent, and one no probe
-/// has completed on, each refusal naming the state it acted on.
 #[test]
 fn a_lane_requiring_a_toolchain_reads_its_probe_state() {
     let selector = ExecutorSelector {
@@ -24154,9 +22502,6 @@ fn a_lane_requiring_a_toolchain_reads_its_probe_state() {
         .describe();
 }
 
-/// Setup is the one consumer that learns from its own failure (tenet 951), so
-/// a setup toolchain no probe has completed on is a gap the machine stays
-/// eligible across; a measured absence still refuses, naming its evidence.
 #[test]
 fn a_setup_toolchain_that_was_never_measured_is_a_gap_not_a_refusal() {
     let (_, mut entry) = fleet_entry("bginf-sp1", "linux", 0, &[]);
@@ -24206,9 +22551,6 @@ fn a_structural_project_mismatch_is_not_masked_by_a_transient_hold_or_link() {
     ));
 }
 
-/// A thin fleet whose only machine cannot prepare the project, for work
-/// that cannot leave it: refused now, naming the requirement, rather than
-/// waiting out a horizon on a fact time does not change.
 #[test]
 fn immobile_work_on_a_machine_that_cannot_prepare_it_is_refused_at_once() {
     let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
@@ -24222,11 +22564,6 @@ fn immobile_work_on_a_machine_that_cannot_prepare_it_is_refused_at_once() {
     place(&connections, &request).expect_err("nothing can prepare it");
 }
 
-/// A machine whose build volume is unplugged is filtered out of cell work
-/// the way a drained one is: another machine takes the work and nothing
-/// is recorded against this one. A pin to it is refused with the reason,
-/// work that needs no cell is not its volume's to refuse, and a volume
-/// that is present refuses nothing.
 #[test]
 fn an_absent_build_volume_filters_cell_work_and_only_cell_work() {
     use cairn_common::executor_protocol::{BuildVolumeReport, BuildVolumeState};
@@ -24282,9 +22619,6 @@ fn an_absent_build_volume_filters_cell_work_and_only_cell_work() {
     );
 }
 
-/// Rust work is refused where the attach-time prerequisite verdict reads
-/// MISSING, scoped to projects that declare the script it came from; work
-/// that needs no Rust build keeps flowing there.
 #[test]
 fn a_missing_prerequisite_verdict_refuses_rust_work_for_projects_that_declare_the_script() {
     use cairn_common::executor_protocol::{BuildPrerequisiteCheck, BuildPrerequisiteStatus};
@@ -24318,20 +22652,15 @@ fn a_missing_prerequisite_verdict_refuses_rust_work_for_projects_that_declare_th
     let described = refused.describe();
     assert!(described.contains("cmake libclang-dev"), "{described}");
 
-    // A bun lane is not rust work.
     assert_eq!(
         verdict(&bbs, &rust_lane(&[LINUX_PREREQUISITES], &["bun"], &[])),
         None
     );
-    // A project that does not declare the script is described by nothing
-    // the probe measured.
     assert_eq!(verdict(&bbs, &rust_lane(&[], &["bun", "rust"], &[])), None);
-    // Rust required by the project's setup, with no selector at all.
     assert!(matches!(
         verdict(&bbs, &rust_lane(&[LINUX_PREREQUISITES], &[], &["rust"])),
         Some(PlacementRejectionReason::BuildPrerequisitesMissing { .. })
     ));
-    // Unknown is not missing.
     for unknown in [
         Some(prerequisites(BuildPrerequisiteStatus::Unchecked)),
         None,
@@ -24347,9 +22676,6 @@ fn a_missing_prerequisite_verdict_refuses_rust_work_for_projects_that_declare_th
             None
         );
     }
-    // A MISSING from a probe whose script died on the shell's own error
-    // about its staged copy, as executors before the staging fix reported
-    // it, is not a verdict about the machine.
     Arc::make_mut(&mut bbs.advertisement).capabilities.build_prerequisites = Some(BuildPrerequisiteCheck {
         detail: "/var/folders/k1/T/cairn-prerequisite-b440083b/setup-self-hosted-runner-linux.sh: line 26: /var/folders/k1/T/cairn-prerequisite-b440083b/lib/runner-isolation.sh: No such file or directory".into(),
         ..prerequisites(BuildPrerequisiteStatus::Missing)
@@ -24361,7 +22687,6 @@ fn a_missing_prerequisite_verdict_refuses_rust_work_for_projects_that_declare_th
         ),
         None
     );
-    // A re-attach whose verdict reads satisfied lifts it.
     Arc::make_mut(&mut bbs.advertisement)
         .capabilities
         .build_prerequisites = Some(prerequisites(BuildPrerequisiteStatus::Satisfied));
@@ -24376,8 +22701,6 @@ fn a_missing_prerequisite_verdict_refuses_rust_work_for_projects_that_declare_th
 
 const WINDOWS_PREREQUISITES: &str = "scripts/setup-self-hosted-runner-windows.ps1";
 
-/// bgsrv-win as its Windows script now reports it: LLVM for libclang, and
-/// no clang-cl where cc looks for one.
 fn missing_clang_cl() -> cairn_common::executor_protocol::BuildPrerequisiteCheck {
     cairn_common::executor_protocol::BuildPrerequisiteCheck {
         script: format!("{WINDOWS_PREREQUISITES} -CheckPrerequisites"),
@@ -24420,10 +22743,6 @@ fn missing_rust_prerequisites_gate_named_rust_work_not_named_python() {
     ));
 }
 
-/// The specimen (cairn://posts/524): an unpinned
-/// `bun run test:rust -p cairn-core` names no toolchain and cairn's setup is
-/// `bun install`, so only the command says it builds Rust. It is refused,
-/// naming what the machine lacks; work that builds no Rust still lands.
 #[test]
 fn a_cargo_command_is_rust_work_without_a_rust_selector() {
     let win = windows_without_clang_cl();
@@ -24470,10 +22789,6 @@ fn a_cargo_command_is_rust_work_without_a_rust_selector() {
     }
 }
 
-/// A job's execution environment is where its terminals and unpinned
-/// batches run, so it is placed as Rust work: a terminal that lands on a
-/// machine that cannot build the project takes every later build with it.
-/// Residencies that are not an agent's working tree are not.
 #[test]
 fn a_jobs_execution_environment_is_rust_work_and_other_residencies_are_not() {
     let mut win = windows_without_clang_cl();
@@ -24506,14 +22821,10 @@ fn a_jobs_execution_environment_is_rust_work_and_other_residencies_are_not() {
         let other = acquisition(holder.clone());
         assert!(!gated(&win, &other), "{holder:?}");
     }
-    // A request that only carries a job's storage key as its command is not
-    // an acquisition.
     let mut lookalike = spillable_request();
     lookalike.command = "job:job-1".into();
     assert!(!PlacementScope::of(&lookalike).compiles_rust);
 
-    // The verdict a re-attach brings once clang-cl is installed lets the
-    // environment in.
     Arc::make_mut(&mut win.advertisement)
         .capabilities
         .build_prerequisites = Some(cairn_common::executor_protocol::BuildPrerequisiteCheck {
@@ -24597,7 +22908,6 @@ fn untargeted_work_never_reaches_windows_and_any_explicit_choice_does() {
     }
 }
 
-/// The executors page shows what placement enforces, per project.
 #[test]
 fn the_executors_page_reports_project_eligibility_as_placement_decides_it() {
     let pool = Fleet::default();
@@ -24621,14 +22931,8 @@ fn the_executors_page_reports_project_eligibility_as_placement_decides_it() {
     assert!(inspection.project_eligibility[1].refusals.is_empty());
 }
 
-/// Whether a machine's recorded setup refusal applies is one decision, and
-/// the executors page and placement are driven through the same cases. A
-/// refusal that cannot be matched to the setup this runner knows the project
-/// runs (unknown since a restart, or changed) does not exclude the machine.
 #[test]
 fn the_page_and_placement_judge_a_setup_refusal_through_the_same_cases() {
-    // (case, the project's setup identity as this runner knows it, a refusal
-    // is recorded under SETUP, the refusal applies)
     let cases: [(&str, Option<&str>, bool, bool); 4] = [
         ("matching identity", Some(SETUP), true, true),
         ("different identity", Some("setup-changed"), true, false),
@@ -24646,8 +22950,6 @@ fn the_page_and_placement_judge_a_setup_refusal_through_the_same_cases() {
         if recorded {
             assert!(record(&pool, &id), "{case}");
         }
-        // What a request carries when this runner has not resolved the
-        // project's setup: no identity at all.
         let requirements = ProjectPlacementRequirements {
             setup_identity: identity.unwrap_or_default().into(),
             ..ProjectPlacementRequirements::default()
@@ -24683,7 +22985,6 @@ fn the_page_and_placement_judge_a_setup_refusal_through_the_same_cases() {
             (applies, applies),
             "{case}: (page, placement)"
         );
-        // A recorded refusal that does not apply is still shown, as such.
         let shown_unapplied = page.is_some_and(|project| {
             matches!(
                 project.unapplied_refusals.as_slice(),
@@ -24694,9 +22995,6 @@ fn the_page_and_placement_judge_a_setup_refusal_through_the_same_cases() {
     }
 }
 
-/// The new wire shapes: the outcome variant round-trips, and a request
-/// from a peer that predates `projectRequirements` decodes as requiring
-/// nothing (and an empty one is not sent).
 #[test]
 fn preparation_wire_shapes_round_trip_and_default() {
     let reason = CellUnavailableReason::PreparationCommandNotFound {
@@ -24721,15 +23019,10 @@ fn preparation_wire_shapes_round_trip_and_default() {
     assert_eq!(decoded.project_requirements, needing.project_requirements);
 }
 
-/// A host toolchain missing from the machine excludes it for that project
-/// and setup only, and the result names the machine and says whose fault
-/// it is. A live checkout, a different project, and a changed setup are
-/// not refused on it; a plain preparation failure records nothing.
 #[test]
 fn a_preparation_refusal_excludes_the_machine_for_its_project_and_setup_only() {
     let pool = Fleet::default();
     let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
-    // Serves every project, so only the refusal can tell p from q.
     Arc::make_mut(&mut entry.advertisement)
         .capabilities
         .projects_served
@@ -24764,8 +23057,6 @@ fn a_preparation_refusal_excludes_the_machine_for_its_project_and_setup_only() {
     let mut live = for_p.clone();
     live.repository = live_checkout();
     *live.project_requirements = Default::default();
-    // A remote cannot take a live checkout at all; what matters is that
-    // the refusal is never the preparation one.
     assert!(!verdict(&live).is_some_and(|reason| is_preparation_rejection(&reason)));
     let mut changed = for_p.clone();
     changed.project_requirements.setup_identity = "setup-changed".into();
@@ -24789,9 +23080,6 @@ fn a_preparation_refusal_excludes_the_machine_for_its_project_and_setup_only() {
         .is_empty());
 }
 
-/// Preparation stamps a project's declared and learned capabilities onto
-/// every request, a live checkout's included, since a build fetches its
-/// dependencies whether or not setup runs.
 #[tokio::test]
 async fn preparation_stamps_declared_and_learned_capabilities_on_every_checkout() {
     let project = tempfile::tempdir().unwrap();
@@ -24852,8 +23140,6 @@ async fn preparation_stamps_declared_and_learned_capabilities_on_every_checkout(
     );
 }
 
-/// The setup-toolchain gate is about preparation, so it does not apply to
-/// a live checkout, which is never prepared.
 #[test]
 fn a_live_checkout_is_not_held_to_what_setup_needs() {
     let (_, mut bare) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
@@ -24865,7 +23151,6 @@ fn a_live_checkout_is_not_held_to_what_setup_needs() {
         candidate_rejection(&bare, PlacementScope::of(&managed), NOW),
         Some(PlacementRejectionReason::PreparationToolchainMissing { .. })
     ));
-    // Preparation stamps no setup requirement on a live checkout.
     let mut live = managed.clone();
     live.repository = live_checkout();
     *live.project_requirements = Default::default();
@@ -24879,9 +23164,6 @@ fn a_live_checkout_is_not_held_to_what_setup_needs() {
     assert!(!runs_project_setup(&live_checkout()));
 }
 
-/// A refusal survives a reconnect with identical evidence (a reconnect is
-/// not a repair), is dropped by a re-attach that now finds the toolchain,
-/// and is cleared outright by `repaired`.
 #[tokio::test]
 async fn a_refusal_lasts_until_the_machines_evidence_changes_or_it_is_repaired() {
     let pool = Fleet::default();
@@ -24912,8 +23194,6 @@ async fn a_refusal_lasts_until_the_machines_evidence_changes_or_it_is_repaired()
     assert!(after_repair.preparation_refusals.is_empty());
 }
 
-/// Refusals persist across a runner restart: hydrated from the store and
-/// stamped onto a machine that attached before the store was read.
 #[tokio::test]
 async fn refusals_are_durable_across_a_runner_restart() {
     let db =
@@ -24937,9 +23217,6 @@ async fn refusals_are_durable_across_a_runner_restart() {
     );
 }
 
-/// The specimen's second batch: a job home on a machine that cannot
-/// prepare its project is evicted at the next acquisition, which falls
-/// through to placement, and the agent is told why.
 #[test]
 fn a_home_that_cannot_prepare_its_project_is_rebuilt_elsewhere() {
     for predictive in [false, true] {
@@ -24982,10 +23259,6 @@ fn a_home_that_cannot_prepare_its_project_is_rebuilt_elsewhere() {
     }
 }
 
-/// A bad branch must not cost a good machine its home: a missing
-/// branch-owned script arrives as plain `Preparation` and records nothing.
-/// A live checkout's home is never evicted for preparation, since it never
-/// prepares, and nothing is evicted before this runner knows the setup.
 #[test]
 fn a_branch_owned_failure_a_live_checkout_or_an_unknown_setup_keeps_its_home() {
     for case in ["bad-branch", "live", "unknown-setup"] {
@@ -25039,9 +23312,6 @@ fn a_branch_owned_failure_a_live_checkout_or_an_unknown_setup_keeps_its_home() {
     }
 }
 
-/// cairn/5423's specimen: fedora is drained and holds the main cadence
-/// job's environment, and bbs is a machine that could take it. `live` is
-/// what runs inside the environment, if anything.
 fn pool_with_a_drained_home(
     live: Option<cairn_common::executor_protocol::ResidentProcessKind>,
     another_machine: bool,
@@ -25084,11 +23354,6 @@ fn pool_with_a_drained_home(
     (pool, request, inbox)
 }
 
-/// An idle environment on a drained machine is not resident work: its
-/// job's next batch is new work. The route is forgotten, the cell is
-/// released on fedora, and the acquisition falls through to placement,
-/// which passes fedora over for the drain and takes bbs. The agent is told
-/// the environment was rebuilt because of the drain.
 #[test]
 fn an_idle_environment_on_a_drained_machine_is_released_and_acquired_elsewhere() {
     let (pool, mut request, mut inbox) = pool_with_a_drained_home(None, true);
@@ -25127,8 +23392,6 @@ fn an_idle_environment_on_a_drained_machine_is_released_and_acquired_elsewhere()
     assert!(pool.drained_home_holding(&request.holder).is_none());
 }
 
-/// Withdrawing a home must not let its still-running batch restore route
-/// authority from a later snapshot, before or after the replacement arrives.
 #[test]
 fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
     for draining in [false, true] {
@@ -25201,9 +23464,6 @@ fn a_batch_does_not_bind_a_drained_home_or_restore_its_released_route() {
     }
 }
 
-/// cairn/9596: only a macOS machine with a memory reading, and a protocol that
-/// admits it, may take work as an idle-memory fallback; a Linux machine's
-/// kernel kills an oversized process, so it never may.
 #[test]
 fn idle_memory_fallback_is_a_macos_machine_at_the_current_protocol() {
     use super::dispatcher::IdleFallback;
@@ -25224,13 +23484,9 @@ fn idle_memory_fallback_is_a_macos_machine_at_the_current_protocol() {
     assert_eq!(eligibility(&machine("linux")), IdleFallback::Ineligible);
 }
 
-/// A peer feature a batch can require of its executor, which these tests hold
-/// a job's home to.
 const BATCH_GATE: cairn_common::executor_protocol::PeerFeature =
     cairn_common::executor_protocol::PeerFeature::ALL[0];
 
-/// cairn/5423's specimen with fedora attached and undrained, but speaking the
-/// protocol just below what the batch relies on ([`BATCH_GATE`]).
 fn pool_with_an_outdated_home(
     live: Option<cairn_common::executor_protocol::ResidentProcessKind>,
 ) -> (
@@ -25256,10 +23512,6 @@ fn batch_terms() -> HomePrices {
     }
 }
 
-/// An executor update is a wait, not a reason to discard an environment: a
-/// home on an executor too old for a batch is reattached as it is, for any
-/// acquisition, and only what the batch decides from the refusal moves the
-/// batch. A fresh home held to the batch's gate passes fedora over for bbs.
 #[test]
 fn a_home_too_old_for_a_batch_is_kept_and_a_fresh_one_goes_to_a_capable_machine() {
     let (pool, mut request, mut inbox) = pool_with_an_outdated_home(None);
@@ -25303,10 +23555,6 @@ fn a_home_too_old_for_a_batch_is_kept_and_a_fresh_one_goes_to_a_capable_machine(
     );
     drop(connections);
 
-    // The batch's own request is home-bound, not mobile: unpinned it could
-    // only wait on the colocated machine. The alternative is a pin to bbs,
-    // which placement then takes; with bbs outdated too there is none, and
-    // the batch keeps its warm home.
     let mut batch = placement.clone();
     batch.placement_mobility = PlacementMobility::PinnedOrColocated;
     assert!(!pool.lock_connections()["bbs"].colocated);
@@ -25329,8 +23577,6 @@ fn a_home_too_old_for_a_batch_is_kept_and_a_fresh_one_goes_to_a_capable_machine(
         ),
         None
     );
-    // Judged as preparation will judge it: bbs cannot set the project up, so
-    // it is no alternative, and the batch waits for its home's update.
     batch.pinned_executor_id = None;
     pool.known_project_requirements.lock().unwrap().insert(
         batch.project_id.clone(),
@@ -25364,8 +23610,6 @@ fn a_named_drained_home_is_not_withdrawn() {
     assert!(inbox.try_recv().is_err());
 }
 
-/// A terminal binds its environment. Plain drain leaves it alone, and
-/// admission still refuses the next batch on that drained home.
 #[test]
 fn a_live_process_keeps_its_environment_on_a_drained_machine_and_says_so() {
     use cairn_common::executor_protocol::ResidentProcessKind;
@@ -25389,8 +23633,6 @@ fn a_live_process_keeps_its_environment_on_a_drained_machine_and_says_so() {
 
         pool.drained_home_holding(&request.holder)
             .expect("the batch is told it is on a drained machine");
-        // Keeping the resident environment does not admit new work, even when
-        // that work is pinned to the machine holding the terminal.
         let mut pinned = residency_placement_request(&request);
         pinned.pinned_executor_id = Some("fedora".into());
         assert_eq!(
@@ -25404,10 +23646,6 @@ fn a_live_process_keeps_its_environment_on_a_drained_machine_and_says_so() {
     }
 }
 
-/// Releasing an environment no other machine could take would only
-/// rebuild it on the drained machine and lose its state at every batch.
-/// Alone on the fleet, or a live checkout that exists only where it is,
-/// it stays, and the batch says why.
 #[test]
 fn an_environment_nothing_else_can_take_stays_on_a_drained_machine() {
     for case in ["alone", "live-checkout"] {
@@ -25432,9 +23670,6 @@ fn an_environment_nothing_else_can_take_stays_on_a_drained_machine() {
     }
 }
 
-/// What a drain keeps: every resident environment, and by name the ones
-/// live work holds, which is what the drain write and the executors page
-/// both say.
 #[test]
 fn drain_residents_count_every_environment_and_name_the_held_ones() {
     let mut snapshot = FleetSnapshot::default();
@@ -25470,8 +23705,6 @@ fn drain_residents_count_every_environment_and_name_the_held_ones() {
     );
 }
 
-/// A refusal describes the setup it failed under. Once the project runs a
-/// different setup it is forgotten on every machine, not left standing.
 #[test]
 fn a_changed_setup_forgets_the_refusals_recorded_under_the_old_one() {
     let pool = Fleet::default();
@@ -25495,18 +23728,14 @@ fn a_changed_setup_forgets_the_refusals_recorded_under_the_old_one() {
     }
 }
 
-/// The store is written in the order memory changed. A recording whose
-/// write is still queued cannot outlive a `repaired` that follows it, a
-/// restart cannot bring it back, and startup hydration cannot restore a
-/// row that a repair cleared while the store was still being read.
 #[tokio::test]
 async fn a_repair_is_never_overtaken_by_an_older_recording_or_by_hydration() {
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("preparation-ordering.db").await);
     let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
     probed(&mut entry, false);
 
-    // Record, then repair, with the recording's write still queued: no
-    // await separates them, so the writer has not run.
+    // WHY: no await separates record and repair, so the recording's write
+    // is still queued.
     let pool = Fleet::default();
     pool.lock_connections().insert(id.clone(), entry.clone());
     pool.attach_preparation_store(db.clone());
@@ -25524,7 +23753,6 @@ async fn a_repair_is_never_overtaken_by_an_older_recording_or_by_hydration() {
         .preparation_refusals
         .is_empty());
 
-    // An old row on disk, repaired before startup hydration reads it.
     preparation::record(
         &db,
         &id,
@@ -25557,9 +23785,6 @@ async fn a_repair_is_never_overtaken_by_an_older_recording_or_by_hydration() {
     assert!(preparation::load_all(&db).await.unwrap().is_empty());
 }
 
-/// The held refusals and each connection's copy change under one lock
-/// order, so a recording racing a repair can never leave the connection
-/// — which placement reads — holding a refusal the repair cleared.
 #[test]
 fn a_recording_racing_a_repair_never_leaves_a_stale_connection_copy() {
     for _ in 0..200 {
@@ -25602,9 +23827,6 @@ fn a_recording_racing_a_repair_never_leaves_a_stale_connection_copy() {
     }
 }
 
-/// A repair that could not be made durable is reported as failed: a
-/// delete that failed, and a store whose writer has stopped, are not
-/// "repaired" — a restart would bring the refusal back.
 #[tokio::test]
 async fn a_repair_that_is_not_durable_fails() {
     let db =
@@ -25637,10 +23859,6 @@ async fn a_repair_that_is_not_durable_fails() {
         .unwrap_err();
 }
 
-/// The ordering the cached setup alone gets wrong: a refusal recorded
-/// under the old setup, the project's canonical setup changed, and the
-/// next acquisition. It must judge the home by the setup the project runs
-/// now, so the existing home is kept rather than evicted.
 #[tokio::test]
 async fn an_acquisition_judges_its_home_by_the_current_canonical_setup() {
     let temp = tempfile::tempdir().unwrap();
@@ -25687,8 +23905,6 @@ async fn an_acquisition_judges_its_home_by_the_current_canonical_setup() {
         },
         ExecutorSubstrateReport::default(),
     ));
-    // What the runner believed before the canonical setup changed: the
-    // home's machine failed the old setup, and the cache still says so.
     orch.fleet
         .known_project_requirements
         .lock()
@@ -25779,10 +23995,6 @@ async fn residency_queue_duplicate_horizon_names_live_entry_and_state() {
         }).await;
 }
 
-/// A grant speaks only for the link it was answered on. With that link
-/// gone, the refusal names the machine and that it stopped answering; on
-/// the machine's next link, before and after that link's opening snapshot,
-/// the refusal names what the runner then knows.
 #[tokio::test]
 async fn a_grant_on_a_retired_link_is_refused_naming_the_routing_case() {
     residency_queue_scenario(async {
@@ -25830,12 +24042,6 @@ async fn a_grant_on_a_retired_link_is_refused_naming_the_routing_case() {
     .await;
 }
 
-/// Object authority names one machine, one request, and one connection
-/// generation, and only the runner closes it. Opening it at the claim left
-/// it open whenever the runner then failed to dispatch: the machine never
-/// received `Granted`, so it had nothing to fail and nothing to report, and
-/// its read access to that request's objects survived until the connection
-/// ended. Authority belongs to the grant, not to the claim.
 #[tokio::test]
 async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     let temp = tempfile::tempdir().unwrap();
@@ -25856,13 +24062,7 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     request.repository = RepositoryLocator::ScratchOnly {
         owner_id: request.project_id.clone(),
     };
-    // Placement will not choose a machine it cannot see, and a fixture
-    // machine posts no measurements. The pin settles placement so this test
-    // is about what happens after the claim rather than about ranking.
     request.pinned_executor_id = Some("remote".into());
-    // A batch naming a runner callback context this runner does not hold is
-    // the smallest pre-grant failure there is: binding that context is the
-    // last fallible step between the claim and the grant.
     let batch = ProcessBatch {
         grant_widening: None,
         preview: None,
@@ -25887,10 +24087,6 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
                 .await
         })
     };
-    // Answering here rather than in the spawned task keeps the receiver in
-    // hand afterwards, so what the machine did NOT hear is checkable, and
-    // bounds every wait: a runner that never offers is a failure this test
-    // reports rather than a hang.
     let (offered, summary) = loop {
         match tokio::time::timeout(std::time::Duration::from_secs(30), remote.recv()).await {
             Ok(Some(ExecutorMessage::DrainModeRequest { .. })) => continue,
@@ -25923,8 +24119,6 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
         ),
         "the dispatch fails after the claim, got {outcome:?}"
     );
-    // The machine is told the grant is never coming, and nothing else: no
-    // grant, and nothing that would leave its ticket standing.
     match remote.try_recv() {
         Ok(frame @ ExecutorMessage::Lost { .. }) => {
             assert!(matches!(&frame, ExecutorMessage::Lost { entry_id } if *entry_id == offered));
@@ -25955,8 +24149,6 @@ async fn a_claim_the_runner_never_grants_leaves_no_object_authority_behind() {
     );
 }
 
-/// A withdrawal standing from an untargeted acquisition steers later ones. It
-/// must not stop a caller who then names that machine from reaching it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_standing_withdrawal_never_bars_a_machine_the_caller_names() {
     residency_queue_scenario(async {
@@ -26047,10 +24239,6 @@ async fn a_thread_home_lands_off_platform_when_nothing_else_can_take_it() {
     .await;
 }
 
-/// The specimen ordering: the executor's answer to a grant reaches the
-/// runner before any snapshot showing the cell. An operation sent straight
-/// after the acquire routes to the granting link by the grant itself, and
-/// the fence a holder-only caller reads comes from the grant too.
 #[tokio::test]
 async fn an_operation_right_after_its_grant_routes_to_the_granting_link() {
     residency_queue_scenario(async {
@@ -26080,8 +24268,6 @@ async fn an_operation_right_after_its_grant_routes_to_the_granting_link() {
     .await;
 }
 
-/// A freshly attached machine on another platform has never been selected,
-/// which sorts it first on every tie, and its id sorts first too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_home_prefers_the_runners_platform_over_a_fresh_machine() {
     residency_queue_scenario(async {
@@ -26124,8 +24310,6 @@ async fn a_thread_home_prefers_the_runners_platform_over_a_fresh_machine() {
 
 const NO_LANDLOCK: &str = "its kernel has no Landlock (ABI none)";
 
-/// Give an attached machine `role` and have it report that it cannot fence,
-/// as bgsrv-apps did.
 fn cannot_fence(pool: &Fleet, id: &str, role: MachineRole) {
     let mut connections = pool.lock_connections();
     let entry = connections.get_mut(id).unwrap();
@@ -26143,9 +24327,6 @@ fn service_acquisition(service_id: &str) -> ResidencyAcquireRequest {
     request
 }
 
-/// A service whose process spawns confined is never placed on a machine
-/// that cannot fence, even the services-only machine that ranks first for
-/// services; it lands on the general machine that can.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence() {
     residency_queue_scenario(async {
@@ -26213,9 +24394,6 @@ async fn a_fenced_service_passes_over_a_services_only_machine_that_cannot_fence(
     .await;
 }
 
-/// With no machine able to fence, the runner's own among them, the
-/// acquisition is refused saying why, before any machine is offered it and so
-/// before any spawn.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fenced_service_no_machine_can_fence_is_refused_naming_landlock() {
     residency_queue_scenario(async {
@@ -26247,9 +24425,6 @@ async fn a_fenced_service_no_machine_can_fence_is_refused_naming_landlock() {
     .await;
 }
 
-/// A service home already on a machine that cannot fence is not reattached,
-/// where every start would be refused at spawn: it is evicted and rebuilt on
-/// a machine that can.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_home_on_a_machine_that_cannot_fence_is_rebuilt_where_one_can() {
     residency_queue_scenario(async {
@@ -26294,9 +24469,6 @@ async fn a_service_home_on_a_machine_that_cannot_fence_is_rebuilt_where_one_can(
     .await;
 }
 
-/// A service whose home an operator drained is placed on the machine that is
-/// not draining when it acquires again, which is what a lease settling its
-/// home before a start does (`ServiceLease::settle_home`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_acquisition_leaves_its_drained_home() {
     residency_queue_scenario(async {
@@ -26413,8 +24585,6 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
                 "existing",
                 ResidentStreamFraming::Lines,
             );
-        // A declaration on the refused start must not change this byte stream
-        // into a line-buffered stream. The existing declaration must survive.
         orch.object_plane
             .scratch
             .authorize("remote", generation, "existing-scratch");
@@ -26492,8 +24662,6 @@ async fn oversized_launch_callers_refuse_without_disturbing_existing_state() {
         ));
         {
             use crate::security::{registry, SecretCategory, SecretId, SecretMaterial};
-            // Ordinary text settles immediately in either mode. A registered
-            // newline prefix makes an NDJSON terminator distinguish the modes.
             let _secret = registry()
                 .register(
                     SecretId::new("launch-refusal-framing"),
@@ -26650,7 +24818,6 @@ async fn resolved_environment_retries_after_response_guard_and_resident_exit() {
              INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at)
                VALUES('response','p','job','exited',1,1);"
         ).await.unwrap();
-        // Resolved by raw SQL: record the owed resources a settled resolution leaves.
         orch.db.local.write(|conn| Box::pin(async move {
             crate::execution::resolution_cleanups::record_acquisition(
                 conn, "i", crate::transitions::Resolution::Merged,
@@ -26691,8 +24858,6 @@ async fn resolved_environment_retries_after_response_guard_and_resident_exit() {
         assert!(!cell.occupancy.is_empty());
         assert!(cell.occupancy.is_quiet());
         report(cell.clone());
-        // No live run, terminal row, batch or response guard remains. Only the
-        // fleet's Job residency can rediscover this resolved owner.
         let ((), ()) = tokio::join!(
             reconcile_resolved_resources(&orch),
             async {
@@ -26923,9 +25088,6 @@ fn grouped_history_changes_capacity_without_mutating_raw_memory() {
         cairn_fleet::connection::entry_process_capacity(&publisher),
         Some(118 * GIB)
     );
-    // Both siblings busy: 30 and 20 GiB of their own on 100 GiB used leaves
-    // 50 GiB that is neither's. It outlives their work as the hour's peak,
-    // and placement sees 128 - 50 before any bound.
     slot(HOUR + 5_000, 100 * GIB, 30 * GIB, 20 * GIB);
     slot(HOUR + 10_000, 10 * GIB, 0, 0);
     assert_eq!(
@@ -27126,9 +25288,6 @@ fn shared_group_recovers_busy_work_then_waits_for_real_commitment_room() {
         .can_charge("publish", "publisher", 1, publication, now));
 }
 
-/// `id` as a member of a 128 GiB shared host the runner's ledger trusts now:
-/// fresh, its census complete, its commitment inventory complete and empty,
-/// posting `raw` as its account-local standing.
 fn ledger_member(
     id: &str,
     history: &Arc<Mutex<super::host_memory::History>>,
@@ -27189,12 +25348,6 @@ fn ledger_member(
     entry
 }
 
-/// cairn/8291's live numbers through warm-up. `general` ran 100 GiB of its own
-/// work earlier in the publisher's raw window and has finished it, so the
-/// publisher still posts 110 GiB raw standing. Until the reconciled hour is
-/// warm the shared ceiling sets that aside (128 - 110 = 18 GiB): a small job
-/// fits, the 23.2 GiB publication leg waits. The warm hour proves only 10 GiB
-/// is ambient, and the same leg then fits.
 #[test]
 fn a_poisoned_raw_standing_holds_the_publication_until_the_shared_hour_warms() {
     const GIB: u64 = 1 << 30;
@@ -27210,7 +25363,6 @@ fn a_poisoned_raw_standing_holds_the_publication_until_the_shared_hour_warms() {
         )]));
     let base = super::host_memory::elapsed_ms() - HOUR;
     let slot = |boot_ms: u64| {
-        // General's 100 GiB ends ten minutes into the hour; 10 GiB is ambient.
         let busy = boot_ms < 600_000;
         for id in ["general", "publisher"] {
             history.lock().unwrap().observe(
@@ -27283,11 +25435,6 @@ fn a_poisoned_raw_standing_holds_the_publication_until_the_shared_hour_warms() {
         .can_charge("leg", "publisher", generation, 119 * GIB, now));
 }
 
-/// A shared host whose hour is not yet warm, with every member fresh and its
-/// accounting complete, still admits fitting work: the ceiling sets aside the
-/// largest member's raw standing rather than closing the group. Charges made
-/// then survive a census gap, the siblings still cannot spend the same bytes,
-/// and missing raw standing, incomplete inventory or staleness still hold.
 #[test]
 fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_charges() {
     const GIB: u64 = 1 << 30;
@@ -27300,7 +25447,6 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
             "host".into(),
             vec!["general".into(), "publisher".into()],
         )]));
-    // 20 GiB used, 8 GiB general's and 2 GiB the publisher's: 10 GiB residual.
     let slot = |boot_ms: u64, at: u64| {
         for (id, own) in [("general", 8 * GIB), ("publisher", 2 * GIB)] {
             history.lock().unwrap().observe(
@@ -27346,8 +25492,6 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
             .can_charge(entry, member, generation, bytes, now)
     };
 
-    // Startup warm-up: fifteen seconds of history. The ceiling is 128 less
-    // the publisher's 18 GiB raw standing, its sibling's work counted in it.
     fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
     let projection = history
         .lock()
@@ -27405,8 +25549,6 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
         .host
         .shared_memory = Some(complete);
 
-    // One five-second slot goes missing; the next aligned slot restarts
-    // coverage. The group stays open and the earlier charge stays owed.
     slot(20_000, super::host_memory::elapsed_ms());
     fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
     let projection = history
@@ -27419,7 +25561,6 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
     assert!(ledger(&dispatcher, "leg", "publisher", 106 * GIB));
     assert!(!ledger(&dispatcher, "leg", "publisher", 107 * GIB));
 
-    // The reconciled residual since warm-up began bounds small raw figures.
     for id in ["general", "publisher"] {
         Arc::make_mut(&mut connections.get_mut(id).unwrap().health)
             .memory_record
@@ -27429,7 +25570,6 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
     assert!(ledger(&dispatcher, "leg", "publisher", 114 * GIB));
     assert!(!ledger(&dispatcher, "leg", "publisher", 115 * GIB));
 
-    // A member with no raw standing gives the warming group no ceiling.
     Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
         .memory_record
         .standing_bytes = None;
@@ -27442,7 +25582,6 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
         .memory_record
         .standing_bytes = Some(GIB);
 
-    // Incomplete obligation accounting holds whether or not history is warm.
     let inventory = Arc::make_mut(&mut connections.get_mut("publisher").unwrap().health)
         .shared_memory_commitments
         .as_mut()
@@ -27460,7 +25599,6 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
     fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
     assert!(ledger(&dispatcher, "more", "general", 2 * GIB));
 
-    // Stale members hold too, and the charge outlives the hold.
     let later = now + 60_000;
     fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, later);
     assert!(!dispatcher
@@ -27575,12 +25713,10 @@ async fn only_grouped_machine_samples_wake_placement() {
         fleet.mark_admit_refused_for_test(id);
     }
 
-    // Instantaneous room reaches placement through the room announcement.
     assert!(fleet.apply_machine_sample("solo", 1, MachineSample::default()));
     assert!(fleet.admit_refused_for_test("solo"));
     assert!(!fleet.placement_facts_recorded_for_test("solo"));
 
-    // A grouped sample moves shared history, so both members are refigured.
     assert!(fleet.apply_machine_sample("general", 1, MachineSample::default()));
     for id in ["general", "publisher"] {
         assert!(!fleet.admit_refused_for_test(id), "{id}");
@@ -27589,8 +25725,6 @@ async fn only_grouped_machine_samples_wake_placement() {
     assert!(fleet.admit_refused_for_test("solo"));
 }
 
-/// An orderly stop meeting a granted run batch: a durable row's hold keeps a
-/// remote batch running for the next runner; nothing else does.
 mod run_batch_stop {
     use super::*;
     use cairn_common::wire_vocabulary::CellAdmissionKind;
@@ -27604,8 +25738,6 @@ mod run_batch_stop {
         _waiter: tokio::sync::oneshot::Receiver<CellOutcome>,
     }
 
-    /// The run batch granted to `executor_id`, with the guard its dispatch
-    /// holds while it waits for the machine's answer.
     fn granted<'a>(fleet: &'a Fleet, executor_id: &str) -> Granted<'a> {
         let machine = fleet.attach_unreported_machine_for_test(executor_id);
         let generation = fleet.link_generation(executor_id).unwrap();
@@ -27655,14 +25787,12 @@ mod run_batch_stop {
         }
     }
 
-    /// Stop the runner as the dispatch's stop arm does, then end the wait.
     fn stop_and_drop(fleet: &Fleet, mut guard: EntryDropGuard<'_>) {
         fleet.runner_stop.begin(50);
         guard.cause = Some(WithdrawalCause::RunnerStopped(50));
         drop(guard);
     }
 
-    /// Whether the machine was told `Cancel`, and whether `Lost`.
     fn told(machine: &mut mpsc::UnboundedReceiver<ExecutorMessage>) -> (bool, bool) {
         let mut told = (false, false);
         while let Ok(frame) = machine.try_recv() {
@@ -27715,8 +25845,6 @@ mod run_batch_stop {
         assert!(!fleet.left_running_at_stop(REQUEST));
     }
 
-    /// The colocated executor is shut down with the runner, so its work
-    /// cannot outlive the stop and is cancelled and settled as before.
     #[tokio::test]
     async fn an_orderly_stop_cancels_a_colocated_run_batch_even_when_held() {
         let fleet = Fleet::default();
@@ -27729,9 +25857,6 @@ mod run_batch_stop {
         assert!(!fleet.left_running_at_stop(REQUEST));
     }
 
-    /// A hold is taken before its row is written, so a stop during the write
-    /// keeps the batch. When that write then fails, nothing claims the result
-    /// for the next runner, and the cancel the stop withheld is sent.
     #[tokio::test]
     async fn a_hold_whose_row_was_never_written_cancels_the_batch_the_stop_kept() {
         let fleet = Fleet::default();
@@ -27746,8 +25871,6 @@ mod run_batch_stop {
         assert!(!fleet.left_running_at_stop(REQUEST));
     }
 
-    /// Shutdown may drop a batch's owner before its dispatch: a hold released
-    /// once the stop began still keeps the batch running.
     #[tokio::test]
     async fn a_hold_dropped_after_the_stop_began_still_counts() {
         let fleet = Fleet::default();

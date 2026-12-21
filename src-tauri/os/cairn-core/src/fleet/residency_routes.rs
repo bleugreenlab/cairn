@@ -25,27 +25,16 @@ use cairn_fleet::unix_time_ms;
 use cairn_fleet::residency_store::residency_runtime_config_request;
 use cairn_fleet::residency_store::ResidencyRoute;
 
-/// How long an acquisition whose reattachment found no environment waits
-/// before resolving its route again, so a snapshot still reporting a cell the
-/// executor is releasing cannot spin it.
 pub(super) const REATTACH_REFUSED_PACE_MS: u64 = 250;
 
-/// What [`Fleet::reattach_residency`] leaves the acquisition to do.
 pub(super) enum Reattached {
-    /// The executor's answer, which is the acquisition's.
     Answered(Box<ResidencyResult>),
-    /// The route named an environment its executor no longer holds and is
-    /// gone; place the acquisition again.
     RouteForgotten,
     DevSetupAdmissionRequired,
 }
 
 use cairn_fleet::residency_store::HomePrices;
 
-/// A final acquisition result, with what the machines before it answered. A
-/// refusal keeps its kind and outcome, so it classifies as it would have alone.
-/// A success needs no account: the batch's result names the machine it ran
-/// on, and the refusals before it stay in the log and the placement record.
 pub(super) fn naming_earlier_refusals(
     result: ResidencyResult,
     refused: &[String],
@@ -152,10 +141,8 @@ impl Fleet {
         orch: &dyn ResidencyHost,
         operation: ResidencyOperation,
     ) -> ResidencyResult {
-        // Boxed: both futures are large (placement, preparation, and route
-        // resolution all live inside them), and a caller that awaits this
-        // under `block_on` would otherwise carry their whole state on its
-        // stack, which deep callers such as terminal start overflowed.
+        // WHY: boxed, because these futures are large and a caller awaiting this under
+        // `block_on` overflowed its stack at terminal start.
         match operation {
             ResidencyOperation::Acquire { request } => {
                 self.acquire_priced_home(orch, *request, HomePrices::default())
@@ -165,8 +152,6 @@ impl Fleet {
         }
     }
 
-    /// Acquire an environment whose fresh home is priced by `prices`. Boxed for
-    /// the same reason as [`Self::operate_residency`].
     pub(crate) async fn acquire_priced_home(
         &self,
         orch: &dyn ResidencyHost,
@@ -176,30 +161,20 @@ impl Fleet {
         Box::pin(self.acquire_residency(orch, request, prices)).await
     }
 
-    /// Acquire an environment, treating a machine that refuses to provision it
-    /// as one more claim rather than the end of the call: the machine is
-    /// withdrawn, and the same acquisition goes to the next machine inside the
-    /// same wait horizon. Only when none remains is the caller refused, and then
-    /// the refusal names every machine that answered.
     pub(super) async fn acquire_residency(
         &self,
         orch: &dyn ResidencyHost,
         original: ResidencyAcquireRequest,
         prices: HomePrices,
     ) -> ResidencyResult {
-        // Route resolution below may evict the existing home on what the
-        // project's setup needs, so the setup it judges by must be the current
-        // canonical one, not whatever the last preparation cached.
-        //
-        // Boxed: preparation's future is large, and inlining it into this
-        // already-deep acquisition future overflowed the stack of a terminal
-        // acquisition.
+        // WHY: route resolution may evict the home on the project's setup, so it judges by the
+        // current canonical setup; boxed, because inlining preparation overflowed a terminal
+        // acquisition's stack.
         Box::pin(self.refresh_project_setup(orch, &original)).await;
         let mut refused = Vec::new();
         loop {
             let mut retry = None;
-            // Boxed for the same reason: this future holds placement, preparation
-            // and route resolution across its awaits.
+            // WHY: boxed for the same stack depth.
             let result =
                 Box::pin(self.acquire_residency_attempt(orch, &original, &prices, &mut retry))
                     .await;
@@ -210,20 +185,6 @@ impl Fleet {
         }
     }
 
-    /// Reattach an owner to the environment its route says `executor_id`
-    /// holds: an acquisition sent with no queue grant, which the executor
-    /// answers only by converging on a residency it still has.
-    ///
-    /// The route can outlive the environment. An executor that reclaimed or
-    /// released the residency (a lapsed heartbeat, a release still finishing
-    /// that a snapshot reported mid-way) answers `NotFound`, and asking it
-    /// again would get the same answer forever: the service supervisor's
-    /// restarts were refused this way until the service was marked failed
-    /// (cairn/6528). So that route is forgotten and the caller places the same
-    /// acquisition through the queue, the one path that can build a fresh
-    /// environment. Retrying is paced, because a snapshot taken before the
-    /// release finished can report the cell again and restore the route, and
-    /// bounded by the acquisition's wait horizon.
     pub(super) async fn reattach_residency(
         &self,
         orch: &dyn ResidencyHost,
@@ -277,8 +238,6 @@ impl Fleet {
         Reattached::RouteForgotten
     }
 
-    /// One claim on one machine. `retry` is set, with the refusal's sentence,
-    /// when the machine granted this attempt refused and another may take it.
     pub(super) async fn acquire_residency_attempt(
         &self,
         orch: &dyn ResidencyHost,
@@ -290,13 +249,10 @@ impl Fleet {
             residency_queue_entry_id(&original.holder),
             RESIDENCY_ACQUIRE_ATTEMPT_ID.into(),
         );
-        // Duplicate refusal is a signal to converge, not a failed acquisition.
-        // Always inspect the live identity before consulting route authority:
-        // the winner may already have published its still-pending route.
         let (entry_id, mut entry_rx, placement, prepared) = loop {
             if let Some((entry_id, state, wake)) = self.queue.wake_by_identity(&identity) {
-                // Registered before the state is read again, so a change in
-                // between is not missed.
+                // WHY: created before the state is read again, because a `Notified` hears every
+                // later `notify_waiters` without being polled, so a change in between still wakes it.
                 let notified = wake.notified();
                 if self
                     .queue
@@ -329,8 +285,6 @@ impl Fleet {
             let mut readmit_executor_id = None;
             match self.resolve_residency_acquire_route(&mut acquisition) {
                 Ok(Some(selected)) => {
-                    // A winner may have entered between the first check and
-                    // route resolution. Do not dispatch into its pending route.
                     if self
                         .queue
                         .with_entry_by_identity(&identity, |_| ())
@@ -401,9 +355,6 @@ impl Fleet {
             ) {
                 return residency_core_failure(ResidencyFailureKind::Admission, diagnostic, None);
             }
-            // A machine that just refused to provision this owner's environment
-            // would refuse it again, and an idle one claims every fresh
-            // acquisition first. Placement looks past it until it lapses.
             let withdrawals = self.withdrawals_that_steer(&placement, &original.holder);
             placement.avoided_executor_ids.extend(withdrawals);
             placement.home_affinity = prices.home_affinity.clone();
@@ -413,8 +364,6 @@ impl Fleet {
                     request: placement.clone(),
                     admission_kind: CellAdmissionKind::Residency,
                     interactive: original.holder.is_interactive(),
-                    // An acquisition is what provisions the environment, so
-                    // it never names one to run inside.
                     execution_residency: None,
                     hosted_work: HostedWork::of_acquisition(
                         prices.hosted_work.as_ref(),
@@ -426,8 +375,6 @@ impl Fleet {
             ) else {
                 continue;
             };
-            // Preparing can yield for long enough for a winner to acquire and
-            // leave the queue. Recheck authority under our new identity hold.
             let mut acquisition = original.clone();
             let routed = self.resolve_residency_acquire_route(&mut acquisition);
             if !matches!(routed, Ok(None))
@@ -470,13 +417,9 @@ impl Fleet {
         };
         let mut deliveries = None;
         'offer: loop {
-            // An entry comes back here only when it has returned to the queue,
-            // so whatever claim follows is a new one. A grant delivered to an
-            // earlier claim -- even by the same machine, reconnected -- says
-            // nothing about it, and remembering it would make the guard Cancel
-            // a claim no grant reached, leaving that claim's ticket standing.
-            // A held claim rebound across a link gap never passes through here,
-            // so it keeps its grant.
+            // WHY: an entry reaches here only after returning to the queue, so a grant to an
+            // earlier claim says nothing about the next; remembering it would Cancel a claim no
+            // grant reached and leave its ticket standing.
             entry_guard.granted_to = None;
             let Placement {
                 selected,
@@ -524,8 +467,6 @@ impl Fleet {
                     });
                 }
             }
-            // An acquisition is what provisions the environment, so it never
-            // names one to run inside.
             match self
                 .offer_once(
                     &entry_id,
@@ -571,8 +512,6 @@ impl Fleet {
                 selected_link_dispatch_error(&connections, &selected, unix_time_ms())
             };
             if let Some(diagnostic) = dispatch_error {
-                // A machine declaration may already have made this claim
-                // offerable. A link gap alone never does.
                 if matches!(
                     self.queue.state_of(&entry_id),
                     Some(queue::EntryState::Queued)
@@ -729,10 +668,6 @@ impl Fleet {
                     request.request_id = format!("{}:start:{process_key}", request.request_id);
                     request.attempt_id = "start-process".into();
                     request.resident_executor_id = Some(selected.executor_id.clone());
-                    // A start is the work of the caller that asked for it, not of
-                    // whoever holds the residency it starts in: a shared project
-                    // residency names its first acquirer. A machine lease judges
-                    // it by this, and a start no caller named is no one's work.
                     let caller = super::leases::current_caller();
                     request.requesting_job_id = caller.clone();
                     if let Some(owner) = request.owner.as_mut() {
@@ -740,7 +675,6 @@ impl Fleet {
                     }
                     admission_request = Some(request);
                 }
-                // Judged before anything is prepared: a refusal costs nothing.
                 if let ResidencyOperation::StartProcess { process, .. } = &operation {
                     if let Some(refusal) = self
                         .resident_command_misfit(
@@ -817,7 +751,6 @@ impl Fleet {
         .await
     }
 
-    /// Stage a machine absent for `ago_ms` of awake time.
     #[cfg(test)]
     pub(crate) fn stage_link_absent(&self, executor_id: &str, ago_ms: u64) {
         self.link_absence_since.lock().unwrap().insert(
@@ -826,26 +759,6 @@ impl Fleet {
         );
     }
 
-    /// Where an acquisition for an owner that already has an environment must
-    /// go, or `None` when it is free to be placed.
-    ///
-    /// A route is a **lease against a live executor session**, not a permanent
-    /// binding. The cell it names lives inside that session, so a session that
-    /// ended took the environment with it and the route that survives names
-    /// nothing. Reading such a route as authority anyway is what stranded jobs
-    /// indefinitely (CAIRN-4332): every batch resolved the dead binding and was
-    /// refused structurally, while nothing ever removed the route, because route
-    /// reconciliation rewrites an executor's routes from that executor's own
-    /// snapshots and a disconnected executor sends none. The refusal was
-    /// therefore permanent, on a fleet with live machines that could have
-    /// rebuilt the environment in seconds.
-    ///
-    /// So a route with no live session behind it is evicted here and the
-    /// acquisition falls through to ordinary placement, which materializes the
-    /// environment again at the state the durable side holds. The one exception
-    /// is a link the runner is actively restoring: that environment is not gone,
-    /// it is seconds away, so the failure is capacity-shaped and the caller
-    /// waits for it rather than moving.
     #[allow(clippy::result_large_err)]
     pub(super) fn resolve_residency_acquire_route(
         &self,
@@ -869,10 +782,8 @@ impl Fleet {
         if existing.is_empty() {
             return Ok(None);
         }
-        // A route counts as live by the same rule dispatch will judge it by. A
-        // connection still in the table that has stopped answering would pass a
-        // presence test here and then fail dispatch for staleness, refusing every
-        // batch while nothing ever evicted it (cairn/4931).
+        // WHY: liveness uses the rule dispatch judges by; a presence test would keep a silent
+        // connection's route while dispatch refused every batch on it.
         let now = unix_time_ms();
         let mut unanswered = Vec::new();
         let mut answering = Vec::new();
@@ -893,9 +804,6 @@ impl Fleet {
                 })
                 .collect::<Vec<_>>()
         };
-        // Two machines both claiming to hold one owner's environment right now is
-        // a contradiction only they can resolve, and picking one would be picking
-        // which live cell to orphan.
         if live.len() > 1 {
             return Err(residency_core_failure(
                 ResidencyFailureKind::ConflictingDeclaration,
@@ -946,16 +854,7 @@ impl Fleet {
                 None,
             ));
         }
-        // The route carries the coordinate the executor actually holds, which is
-        // where an acquirer's own repository locator can legitimately differ
-        // (a colocated path resolved differently, say). The identity above is
-        // what makes them the same environment; this is the address.
         request.repository = route.repository.clone();
-        // A home on a machine that cannot prepare its project fails every batch
-        // pinned there before it runs, so it is not worth keeping: rebuild it
-        // where the project can be prepared. Uncommitted state is lost, which
-        // the eviction notice says, and is the lesser loss than a job that can
-        // run nothing at all.
         let project_id = route.repository.identity().project_id;
         if let Some(reason) =
             self.home_preparation_rejection(&selected.executor_id, &route.repository, &project_id)
@@ -970,54 +869,18 @@ impl Fleet {
             )?;
             return Ok(None);
         }
-        // Release waits behind a bound batch's operation lock. A live process
-        // cannot survive release, so only processes bind a drained home.
         if self.drained_home_can_withdraw(&selected.executor_id, request) {
             self.evict_home(&request.holder, &selected, EvictionCause::Drained)?;
             return Ok(None);
         }
-        // One live session answers for this environment, so a route left over
-        // from a session that ended is stale by construction. Dropping it now
-        // keeps a later reconnection from resurrecting an ambiguity that no
-        // acquisition could resolve.
         self.forget_superseded_routes(&request.holder, &route.executor_id);
         Ok(Some(selected))
     }
 
-    /// Where a batch whose home `home` cannot run it until that machine's
-    /// executor updates runs instead: a machine that would take `request`
-    /// pinned to it, by THE eligibility relation placement uses, the colocated
-    /// machine first and then by id. `None` when no other connected machine
-    /// can, and the batch keeps its warm home and waits for the update.
-    ///
-    /// The answer is a pin, as for a home that cannot hold the batch's memory:
-    /// the batch's request is not mobile, so without one it could only wait on
-    /// the colocated machine, which may be the outdated home itself.
     pub fn update_alternative(&self, home: &str, request: &CellRequest) -> Option<String> {
         self.machine_other_than(home, request.clone())
     }
 
-    /// Answer for an environment whose every route names an executor that is not
-    /// answering, and leave the route authority in the state that answer implies.
-    ///
-    /// Disconnected and silent are one case measured from one instant: when the
-    /// machine last answered. A machine that stays attached while saying nothing
-    /// cannot serve a batch any better than one that left, and a half-open
-    /// remote socket can stay attached indefinitely, so presence earns no more
-    /// grace than absence does.
-    ///
-    /// Absence from the connection map is not death. A transport that dropped
-    /// leaves the executor process running and its cells intact, so treating the
-    /// first missed connection as proof the environment is gone would turn every
-    /// network blip into lost uncommitted files, packages, and resident
-    /// processes. What separates the two is time: a link that flapped comes back,
-    /// and a machine that left does not. So the environment is held for a grace
-    /// period during which the failure is capacity-shaped and the caller waits,
-    /// and only a machine still unreachable at the end of it is treated as gone.
-    ///
-    /// Evicting the routes is what makes the next step placement rather than
-    /// refusal, and it is done before anything is placed so the two cannot
-    /// disagree about how many environments this owner has.
     #[allow(clippy::result_large_err)]
     pub(super) fn evict_lost_environment(
         &self,
@@ -1028,10 +891,6 @@ impl Fleet {
             self.executor_link_restoration(&route.executor_id)
                 == placement::LinkRestoration::Restoring
         }) {
-            // Not lost, just away: the supervisor says it is bringing this link
-            // back, and rebuilding the environment somewhere else would abandon a
-            // cell that is about to answer again. Carrying the placement evidence
-            // is what makes this a wait rather than a refusal.
             let diagnostic = format!(
                 "the machine holding this execution environment ({}) is reconnecting",
                 self.executor_name_for_text(&restoring.executor_id)
@@ -1046,9 +905,6 @@ impl Fleet {
             ));
         }
         let now = unix_time_ms();
-        // The most recently heard machine decides: while any of this owner's
-        // routes still has a machine that might answer, the environment is not
-        // yet gone.
         let Some((deciding, quiet)) = lost
             .iter()
             .min_by_key(|(_, quiet)| now.saturating_sub(quiet.since_unix_ms))
@@ -1059,8 +915,6 @@ impl Fleet {
         let lost_processes = self.resident_processes_held_for(holder, lost);
         if quiet_ms < ENVIRONMENT_LEASE_GRACE_MS {
             let machine = self.executor_name_for_text(&deciding.executor_id);
-            // Rounded up: a deadline stated a second early is one the caller
-            // can watch pass with nothing happening.
             let remaining =
                 describe_quiet_ms((ENVIRONMENT_LEASE_GRACE_MS - quiet_ms).div_ceil(1_000) * 1_000);
             let state = match quiet.cause {
@@ -1101,8 +955,6 @@ impl Fleet {
                 generation,
             },
         };
-        // Named in a stable order, because this reaches an agent as prose and
-        // the map these came from has no order of its own.
         let mut names = lost
             .iter()
             .map(|(route, _)| self.executor_name_for_text(&route.executor_id))
@@ -1110,9 +962,6 @@ impl Fleet {
         names.sort();
         names.dedup();
         let executor = names.join(", ");
-        // A silent machine still holds the cell, and may start answering again
-        // before the rebuild has reported in. Telling it now to let go keeps it
-        // from re-recording this owner's environment beside the new one.
         let fences = self.residency_fences_held_on_silent(holder, lost);
         if let Err(error) = self.update_residency_routes(|routes| {
             routes.retain(|_, route| route.holder != *holder);
@@ -1173,10 +1022,6 @@ impl Fleet {
         Ok(())
     }
 
-    /// Resolve the project's setup from canonical configuration now, updating
-    /// the cached requirements and forgetting refusals recorded under a setup
-    /// it no longer runs. If it cannot be resolved, the cache is dropped, so
-    /// no home is evicted on a setup this runner cannot confirm.
     pub(super) async fn refresh_project_setup(
         &self,
         orch: &dyn ResidencyHost,
@@ -1194,15 +1039,6 @@ impl Fleet {
         }
     }
 
-    /// Why the machine `holder`'s recorded route names cannot take a rejoin
-    /// now, as `(executor id, sentence)`: its link dropped or went silent, it
-    /// refuses resident work (a full drain), or a whole-machine lease keeps
-    /// `job_id` off it. `None` when it can, or when nothing is routed.
-    ///
-    /// Read before a run batch acquires its home. Acquisition waits out a
-    /// dropped link's grace, is refused by a lease, and evicts a drained home,
-    /// none of which work pinned there only for warmth should meet: it runs
-    /// elsewhere instead and leaves the route as it is (tenet 1395).
     pub fn home_unavailable_for_rejoin(
         &self,
         holder: &ResidencyHolder,

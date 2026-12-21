@@ -1,21 +1,6 @@
-//! The harness's merge-queue repairs: one row per ejected entry whose
-//! confirmed ejection opened a `queue-fix` execution (docs/checks.md, "Merge
-//! queue", "Harness: check-in, freeze and outcomes").
-//!
-//! A fix is opened once per ejected entry, with its execution id minted
-//! before the execution launches, and settled once: `reentered` when its
-//! repaired head checked back in, `escalated` when the harness or the queue
-//! gave up and told the filer, `landed` when the issue's PR landed anyway, or
-//! `withdrawn` when the issue or PR closed. At most one fix per issue is open
-//! (`idx_merge_queue_fixes_one_open`). That open row is the one fact the
-//! branch freeze's exemption, the run queue's seat exclusion, head-of-line
-//! scoping and the budget sweep read. Identity and settlement are immutable,
-//! which the table's triggers enforce.
-
 use super::{DbResult, LocalDb, RowExt, TrackedConnection};
 use crate::turso::Value;
 
-/// Where a fix stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FixState {
     Open,
@@ -52,19 +37,16 @@ impl FixState {
     }
 }
 
-/// A fix to open for an ejected entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewFix {
     pub entry_id: String,
     pub project_id: String,
     pub issue_id: String,
     pub incident_ref: Option<String>,
-    /// `code_failure` or `merge_conflict`.
     pub ejection: String,
     pub landed_sha: String,
     pub original_head: String,
     pub diagnostics: String,
-    /// The ejected entry's own round; its repair re-enters at the next.
     pub fix_round: i64,
     pub execution_id: String,
     pub opened_at_ms: i64,
@@ -89,8 +71,6 @@ pub struct QueueFix {
     pub reentry_entry_id: Option<String>,
     pub reason: Option<String>,
     pub settled_at_ms: Option<i64>,
-    /// When the filer was told of the escalation. An escalated fix without it
-    /// still owes the notice.
     pub notified_at_ms: Option<i64>,
 }
 
@@ -142,20 +122,14 @@ async fn one(
     rows.next().await?.map(|row| map(&row)).transpose()
 }
 
-/// How opening a fix ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
-    /// A new open fix; its execution is owed a launch.
     Inserted(QueueFix),
-    /// This entry's fix already exists, in whatever state: a replayed
-    /// ejection changes nothing.
     Existing(QueueFix),
-    /// Another entry of the same issue has an open fix; nothing was written.
     IssueBusy(QueueFix),
     AttemptReplaced,
 }
 
-/// Open `new` in the caller's transaction. Idempotent on the ejected entry.
 pub async fn open_conn(conn: &TrackedConnection, new: &NewFix) -> DbResult<Opened> {
     if let Some(existing) = get_conn(conn, &new.entry_id).await? {
         return Ok(Opened::Existing(existing));
@@ -226,7 +200,6 @@ pub async fn get(db: &LocalDb, entry_id: &str) -> DbResult<Option<QueueFix>> {
     .await
 }
 
-/// The issue's open fix, if it has one.
 pub async fn open_for_issue_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -248,7 +221,6 @@ pub async fn open_for_issue(db: &LocalDb, issue_id: &str) -> DbResult<Option<Que
     .await
 }
 
-/// The open fix `execution_id` is the repair of, if any.
 pub async fn open_for_execution(db: &LocalDb, execution_id: &str) -> DbResult<Option<QueueFix>> {
     db.query_opt(
         format!(
@@ -260,7 +232,6 @@ pub async fn open_for_execution(db: &LocalDb, execution_id: &str) -> DbResult<Op
     .await
 }
 
-/// The fix `execution_id` is the repair of, in any state.
 pub async fn for_execution_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -273,8 +244,6 @@ pub async fn for_execution_conn(
     .await
 }
 
-/// Every open fix, oldest first: what boot recovery relaunches and the
-/// budget sweep reads.
 pub async fn all_open(db: &LocalDb) -> DbResult<Vec<QueueFix>> {
     db.query_all(
         format!(
@@ -287,7 +256,6 @@ pub async fn all_open(db: &LocalDb) -> DbResult<Vec<QueueFix>> {
     .await
 }
 
-/// Every open fix whose deadline passed by `now_ms`.
 pub async fn overdue(db: &LocalDb, now_ms: i64) -> DbResult<Vec<QueueFix>> {
     db.query_all(
         format!(
@@ -300,8 +268,6 @@ pub async fn overdue(db: &LocalDb, now_ms: i64) -> DbResult<Vec<QueueFix>> {
     .await
 }
 
-/// Every escalated fix whose filer has not been told yet: what the sweep
-/// tells again.
 pub async fn unnotified_escalations(db: &LocalDb) -> DbResult<Vec<QueueFix>> {
     db.query_all(
         format!(
@@ -314,7 +280,6 @@ pub async fn unnotified_escalations(db: &LocalDb) -> DbResult<Vec<QueueFix>> {
     .await
 }
 
-/// Record that the filer was told of `entry_id`'s escalation. Once only.
 pub async fn mark_notified(db: &LocalDb, entry_id: &str, now_ms: i64) -> DbResult<()> {
     super::merge_queue::write_project_change(
         db,
@@ -326,7 +291,6 @@ pub async fn mark_notified(db: &LocalDb, entry_id: &str, now_ms: i64) -> DbResul
     .map(drop)
 }
 
-/// How a fix settles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement<'a> {
     pub state: FixState,
@@ -335,9 +299,6 @@ pub struct Settlement<'a> {
     pub now_ms: i64,
 }
 
-/// Settle `entry_id`'s fix in the caller's transaction, only from `open`.
-/// Returns the settled row, or `None` when there was no open fix to settle
-/// (absent, or settled already): exactly one settlement wins.
 pub async fn settle_conn(
     conn: &TrackedConnection,
     entry_id: &str,
@@ -393,7 +354,6 @@ pub async fn settle(
     .await
 }
 
-/// Settle the issue's open fix, if it has one.
 pub async fn settle_open_for_issue(
     db: &LocalDb,
     issue_id: &str,

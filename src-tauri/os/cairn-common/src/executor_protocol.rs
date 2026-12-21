@@ -12765,6 +12765,12 @@ pub struct LearnedResourceEstimate {
 /// session, so the runner sends a paired host's inference enrollment no stage,
 /// and mints no grant for one, until it has updated.
 /// Older executors: gated by [`PeerFeature::DedicatedAdapterStaging`].
+///
+/// cairn/10510 does not move the number. It folds two empty argument-accepting
+/// arms in the executor's dependency catalog into one guard that accepts exactly
+/// the same cargo arguments. The catalog is executor-local and no frame, field or
+/// fingerprint string crosses the boundary differently, so an older peer on
+/// either side sees nothing change.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]

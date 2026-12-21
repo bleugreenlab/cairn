@@ -1,15 +1,3 @@
-//! The harness's repair of an ejected merge-queue head (tenet 1547;
-//! docs/checks.md, "Harness: check-in, freeze and outcomes").
-//!
-//! The fix ends exactly once. An `approved` review at the repaired head
-//! re-checks it in as the next fix round ([`on_review_verdict`]). Changes
-//! requested (the recipe's one round is spent), a `declined` result, the
-//! execution failing or being cancelled, the deadline passing, and the queue's
-//! own escalation each escalate it ([`escalate`]): the execution is cancelled
-//! and the filer is told once. Nothing tells the filer of a fix that opens.
-//! The periodic [`sweep`] reads every open fix, so a launch, decline or
-//! failure a crash cut off is finished on the next pass.
-
 use std::sync::Arc;
 
 use cairn_db::storage::merge_queue::{self as store, EntryPrecondition, EntryState, QueueEntry};
@@ -22,7 +10,6 @@ use crate::execution::review_verdicts::Approval;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 
-/// Why the harness escalated a fix, as its row and the filer's notice name it.
 pub mod reason {
     pub const BUDGET_EXCEEDED: &str = "budget_exceeded";
     pub const DESIGN_INTENT: &str = "design_intent";
@@ -33,7 +20,6 @@ pub mod reason {
     pub const PIN_BUMP_RETURNED: &str = "pin_bump_returned";
 }
 
-/// The confirmed ejection a fix opens for.
 #[derive(Debug, Clone)]
 pub struct Ejection {
     pub kind: EjectionKind,
@@ -51,7 +37,6 @@ fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
 }
 
-/// The entry and the database that owns it.
 pub async fn locate_entry(
     orch: &Orchestrator,
     entry_id: &str,
@@ -64,7 +49,6 @@ pub async fn locate_entry(
     Err(format!("merge queue entry {entry_id} is in no database"))
 }
 
-/// The repair budget: the queue breaker's window, 30 minutes by default.
 async fn budget_ms(orch: &Orchestrator, project_id: &str) -> i64 {
     super::driver::config_at_tip(orch, project_id)
         .await
@@ -73,9 +57,6 @@ async fn budget_ms(orch: &Orchestrator, project_id: &str) -> i64 {
         .map_or(1_800_000, |seconds| seconds as i64 * 1000)
 }
 
-/// Open the fix a confirmed ejection of `entry_id` owes, and launch it.
-/// Idempotent on the entry: a replayed ejection relaunches nothing that
-/// exists and briefs nobody twice.
 pub async fn open(orch: &Orchestrator, entry_id: &str, ejection: Ejection) -> Result<(), String> {
     let (db, entry) = locate_entry(orch, entry_id).await?;
     if entry.state != EntryState::Ejected {
@@ -158,9 +139,6 @@ async fn execution_status(db: &LocalDb, execution_id: &str) -> Result<Option<Str
     .map_err(|error| error.to_string())
 }
 
-/// Launch the fix's execution if it does not exist yet, then brief its
-/// builder. Both steps are idempotent, so a crash between the row and the
-/// launch is finished by the next [`sweep`].
 async fn launch(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -182,8 +160,6 @@ async fn launch(
     brief(orch, db, branch, fix).await
 }
 
-/// The repair's own prompt: what was ejected, where, why, and by when. Sent
-/// to the builder once, keyed by the ejected entry.
 fn brief_text(branch: &str, fix: &QueueFix) -> String {
     let deadline = cairn_platform::clock::stamp_millis(fix.deadline_ms)
         .unwrap_or_else(|| format!("{} ms", fix.deadline_ms));
@@ -231,7 +207,6 @@ async fn brief(
         .await
         .map_err(|error| error.to_string())?;
     let Some(builder) = builder else {
-        // A held or not yet materialized launch; the next sweep briefs it.
         return Ok(());
     };
     let (orch, content, key) = (
@@ -347,8 +322,6 @@ fn describe(reason: &str) -> String {
     }
 }
 
-/// Tell the filer once, keyed by `key`. The filer is the issue's coordinating
-/// job (its filing thread or parent node); an issue with none gets a comment.
 async fn notify_filer(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -408,7 +381,6 @@ fn notice_key(entry_id: &str) -> String {
     format!("merge-queue-escalated:{entry_id}")
 }
 
-/// Cancel a repair's execution if it is still running.
 async fn cancel_execution(orch: &Orchestrator, db: &LocalDb, fix: &QueueFix) {
     match execution_status(db, &fix.execution_id).await {
         Ok(Some(status)) if matches!(status.as_str(), "running" | "paused" | "held") => {}
@@ -436,8 +408,6 @@ async fn cancel_execution(orch: &Orchestrator, db: &LocalDb, fix: &QueueFix) {
     }
 }
 
-/// Escalate an open fix the harness gives up on: settle it, cancel its
-/// execution, and tell the filer once. A fix already settled changes nothing.
 pub async fn escalate(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -453,10 +423,6 @@ pub async fn escalate(
     finish_escalation(orch, db, &settled, why, &[]).await
 }
 
-/// What an escalated fix owes after its row settled: its execution
-/// cancelled and its filer told, after which the row records the notice. A
-/// crash or failed delivery before that leaves the row untold, and the
-/// [`sweep`] finishes it under the same once key.
 async fn finish_escalation(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -489,9 +455,6 @@ async fn finish_escalation(
         .map_err(|error| error.to_string())
 }
 
-/// The queue's own escalation of `entry_id`: any repair of its issue ends,
-/// and the filer is told once. Keyed by the repair's ejected entry when one
-/// was open, so a harness timeout racing this escalation tells the filer once.
 pub async fn on_queue_escalation(
     orch: &Orchestrator,
     entry_id: &str,
@@ -501,11 +464,9 @@ pub async fn on_queue_escalation(
     terminal: bool,
 ) -> Result<(), String> {
     let (db, entry) = locate_entry(orch, entry_id).await?;
-    // Only this entry's own repair is this escalation's: a replay arriving
-    // after the issue was reworked and ejected again never touches the newer
-    // repair. The notice is keyed by this entry whatever happened, so a
-    // replay, and the harness's own escalation of the same repair, tell the
-    // filer once.
+    // WHY: only this entry's own repair is this escalation's, so a replay after the issue was
+    // reworked and ejected again never touches the newer repair; the notice is keyed by this
+    // entry, so a replay and the harness's own escalation tell the filer once.
     let fix = if terminal {
         None
     } else {
@@ -552,9 +513,6 @@ pub async fn on_queue_escalation(
     .await
 }
 
-/// A review verdict was recorded in `execution_id`. When that execution is an
-/// open fix's repair, an approval re-checks the repaired head in and changes
-/// requested escalates: the recipe's one round is spent.
 pub async fn on_review_verdict(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -582,12 +540,6 @@ pub async fn on_review_verdict(
     }
 }
 
-/// Check the repaired head back in as the ejected entry's next round, under
-/// the filer's standing authorization plus the repair's own approval, once
-/// the same gates an agent's check-in takes hold: the queue is open and every
-/// gate lane the queue does not run passed at the head. Until then nothing is
-/// checked in or escalated; the [`sweep`] asks again each pass, and the
-/// deadline bounds the wait.
 async fn reenter(orch: &Orchestrator, db: &LocalDb, fix: &QueueFix) -> Result<(), String> {
     let ejected = store::get_entry(db, &fix.entry_id)
         .await
@@ -595,7 +547,6 @@ async fn reenter(orch: &Orchestrator, db: &LocalDb, fix: &QueueFix) -> Result<()
         .ok_or_else(|| format!("merge queue entry {} vanished", fix.entry_id))?;
     let authorized = match ingress::authorize(orch, db, &fix.project_id, &fix.issue_id).await {
         Ok(authorized) if authorized.submission.head.execution_id == fix.execution_id => authorized,
-        // The approval is not of the repair's own submission (yet).
         Ok(_) => return Ok(()),
         Err(why) => {
             log::debug!(
@@ -646,7 +597,6 @@ async fn reenter(orch: &Orchestrator, db: &LocalDb, fix: &QueueFix) -> Result<()
     }
 }
 
-/// The repair's declared outcome, when its builder wrote one.
 async fn declined(db: &LocalDb, execution_id: &str) -> Result<Option<String>, String> {
     let data = db
         .query_opt_text(
@@ -668,10 +618,6 @@ async fn declined(db: &LocalDb, execution_id: &str) -> Result<Option<String>, St
         }))
 }
 
-/// One pass over every open fix: escalate a passed deadline, a declined
-/// repair, and a failed or cancelled execution; launch and brief a repair a
-/// crash left unlaunched. Run on the orchestrator's periodic lifecycle tick,
-/// whose first pass is at boot.
 pub async fn sweep(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         let open = match fixes::all_open(&db).await {
@@ -706,7 +652,6 @@ pub async fn sweep(orch: &Orchestrator) {
     }
 }
 
-/// One open fix's pass of the [`sweep`], as of `now_ms`.
 pub async fn sweep_fix(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -733,8 +678,6 @@ pub async fn sweep_fix(
             if let Some(entry) = entry {
                 brief(orch, db, &entry.branch, fix).await?;
             }
-            // An approval whose re-entry waited on its gates, or a delivery a
-            // crash cut off, re-enters here.
             reenter(orch, db, fix).await
         }
         None => {

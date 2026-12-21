@@ -1,19 +1,8 @@
-//! OS sandbox policy construction for a run, including the read-only
-//! live-checkout regime and the jj workspace-refresh carveout.
-
 use crate::authorization::fence::descriptor_grant;
 use crate::models::Fence;
 use crate::orchestrator::Orchestrator;
 use cairn_common::shell_words::command_for_classification;
 use cairn_core_base::services::sandbox;
-
-// The fence dial is the only gate on whether a fence profile exists: `allow`,
-// or a spawn with no agent run behind it, has none. What the dial does not
-// decide is the profile's *shape*, which follows the checkout:
-// - **Executor checkout cwd**: a fenced spawn confines writes to the cell.
-// - **User live-checkout cwd** (triage, project terminals): a fenced spawn keeps
-//   the checkout readable but kernel-denies every write into it, and no session
-//   grant, declared check, or accepted command re-opens it.
 
 fn is_safe_jj_workspace_refresh_status_command(command: &str) -> bool {
     let segments: Vec<&str> = command.split("&&").map(str::trim).collect();
@@ -61,25 +50,15 @@ fn apply_safe_jj_workspace_refresh_status_carveout(
         return;
     };
 
-    // `jj workspace update-stale && jj st` is Cairn's own workspace-refresh
-    // probe. Non-colocated jj workspaces keep the repo metadata behind a
-    // `.jj/repo` pointer outside the worktree, so allow that exact metadata path
-    // without turning the rest of the command into an unconfined run.
+    // WHY: non-colocated jj workspaces keep the repo metadata behind a `.jj/repo` pointer outside
+    // the worktree, so Cairn's own `jj workspace update-stale && jj st` refresh probe is allowed
+    // that exact path without becoming an unconfined run.
     policy.writable_extra.push(repo_dir);
 }
 
-/// Which checkout a process is about to run in.
-///
-/// This is structural, not inferable from the path. A job's execution home is an
-/// ordinary detached Git checkout carrying no `.jj` markers — on disk it is
-/// indistinguishable from the project's live checkout — yet one is the agent's
-/// own writable home and the other is read-only for agents, non-negotiably. The
-/// surface that spawns the process states which it holds.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RunCheckout {
-    /// The agent's own checkout: its jj residence, or its execution home.
     AgentOwned,
-    /// The project's live checkout, read-only for agents.
     ProjectLive,
 }
 
@@ -89,30 +68,19 @@ impl RunCheckout {
     }
 }
 
-/// What a process spawned for a run is wrapped in.
 #[derive(Debug, Clone)]
 pub enum RunConfinement {
-    /// The fence confines the spawn; the operator credential boundary rides in
-    /// the profile.
     Fenced {
         policy: Box<sandbox::SandboxPolicy>,
         fence: Fence,
     },
-    /// The fence leaves the spawn open, but it is still agent work, so it
-    /// carries the operator credential boundary alone.
     CredentialFloor,
-    /// A project-declared check run in the agent's own checkout. It runs the
-    /// way the check cadences run it (`cairn_fleet::check_declaration::CHECK_CADENCE_SANDBOX_MODE`): the
-    /// command is the project's but the code it runs is the branch's, so it
-    /// carries the operator credential boundary on a machine that holds a
-    /// credential, and nothing elsewhere, because macOS sandboxes do not nest
-    /// and a suite that starts its own `sandbox-exec` exits 71 inside any
-    /// profile at all.
+    // WHY: macOS sandboxes do not nest, and a suite that starts its own `sandbox-exec` exits 71
+    // inside any profile, so a declared check carries only the credential floor.
     DeclaredCheck,
 }
 
 impl RunConfinement {
-    /// The fence policy and the dial that produced it, when there is one.
     pub fn fenced(&self) -> Option<(&sandbox::SandboxPolicy, Fence)> {
         match self {
             Self::Fenced { policy, fence } => Some((policy.as_ref(), *fence)),
@@ -120,8 +88,6 @@ impl RunConfinement {
         }
     }
 
-    /// The executor's name for this decision, given the checkout a fenced
-    /// profile was shaped for.
     pub fn sandbox_mode(
         &self,
         checkout_kind: RunCheckout,
@@ -136,11 +102,6 @@ impl RunConfinement {
     }
 }
 
-/// The checks and test scripts a project declares, read once from its
-/// canonical main checkout (the worktree `cwd` only when the project's
-/// repository is unresolved), so a branch cannot declare its own.
-///
-/// One reading answers every shell item of an executor-dispatched batch.
 pub struct DeclaredChecks {
     checks: std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
     scripts: std::collections::BTreeSet<String>,
@@ -165,9 +126,8 @@ impl DeclaredChecks {
             )
             .await
             {
-                // Checks held in the workspace store do not run in this version,
-                // so they sanction no unconfined command either, and a Workspace
-                // project's code tree declares nothing: its package.json scripts
+                // WHY: checks held in the workspace store do not run in this version, so they
+                // sanction no unconfined command, and a Workspace project's package.json scripts
                 // are not read.
                 Ok(context) if context.is_workspace() => Default::default(),
                 Ok(context) => (
@@ -177,8 +137,6 @@ impl DeclaredChecks {
                     .unwrap_or_default(),
                     crate::config::check_exemption::load_project_scripts(checkout),
                 ),
-                // Without a resolved source nothing is known to be declared, so
-                // the checkout's scripts are not read either.
                 Err(error) => {
                     log::warn!("project {project_id}'s declared checks are unavailable: {error}");
                     Default::default()
@@ -187,8 +145,6 @@ impl DeclaredChecks {
         Self { checks, scripts }
     }
 
-    /// The declarations of an in-tree checkout at `source`, which the caller
-    /// has already established is trusted.
     #[cfg(test)]
     pub(crate) fn read(source: &std::path::Path) -> Self {
         Self {
@@ -200,11 +156,6 @@ impl DeclaredChecks {
         }
     }
 
-    /// Every check's `narrowMemoryClass` declaration as one, which an agent's
-    /// ad hoc compile is judged by (`fleet::narrow_compile`): the union of
-    /// their crate lists, so a compile is narrow only where every declaration
-    /// would call it narrow. `None` when no check declares the split, and then
-    /// every ad hoc compile keeps the heavy class.
     pub(crate) fn narrow_memory_class(
         &self,
     ) -> Option<crate::config::project_settings::NarrowMemoryClass> {
@@ -228,8 +179,6 @@ impl DeclaredChecks {
         Some(merged)
     }
 
-    /// Whether `command` runs a declared check. A whole-line
-    /// `bash -lc '<cmd>'` is read as `<cmd>`.
     pub(crate) fn declares(&self, command: &str) -> bool {
         crate::config::check_exemption::is_exempt_check_command(
             &command_for_classification(command),
@@ -239,8 +188,6 @@ impl DeclaredChecks {
     }
 }
 
-/// Whether `command` is a check or test the project declares; see
-/// [`DeclaredChecks`].
 pub async fn is_declared_check(
     orch: &Orchestrator,
     project_id: &str,
@@ -289,8 +236,6 @@ pub fn resident_sandbox_policy(
     }
 }
 
-/// Resolve only explicit/session grants for transport. The resident executor
-/// supplies defaults from its own account, not from the runner's environment.
 pub async fn resolve_resident_run_confinement(
     orch: &Orchestrator,
     cwd: &str,
@@ -301,33 +246,14 @@ pub async fn resolve_resident_run_confinement(
 ) -> RunConfinement {
     use crate::authorization::fence::resolve_fence_policy;
 
-    // Exemptions and carveouts match what the command runs, so a whole-line
-    // `bash -lc '<cmd>'` is read as `<cmd>`; anything else as written.
     let classified = command.map(command_for_classification);
     let classified = classified.as_deref();
 
-    // The checkout decides the fenced profile's shape. The live checkout is
-    // read-only for a fenced agent and non-grantable with it: a denial there
-    // is answered with a plain explanation rather than a fence prompt, since no
-    // grant can publish through someone else's working tree.
     let readonly_non_worktree = checkout_kind.is_project_live();
 
-    // Project-declared check/test commands are trusted, not risky mutations: run
-    // them with host permissions (no fence prompt, no idle-hang), matching the
-    // turn-end cadence which already runs these exact commands unconfined.
-    // Executor-checkout only — the live checkout stays read-only.
-    //
-    // The trust source is the CANONICAL main checkout, not the agent-mutable
-    // worktree: the `checks` contract and package.json `scripts` are resolved from
-    // the project's live main checkout (worktree used only as a fallback when the
-    // project repo is unresolved). This is deliberately the OPPOSITE of the check
-    // cadences, which bind their contract to the commit they evaluate: here the
-    // question is not "which checks does this tree declare" but "has the project
-    // sanctioned this command to run unconfined", and only the canonical checkout
-    // can answer that. This runs host-side (not in the fenced agent subprocess),
-    // so reading the main checkout is not a fence crossing, and a branch cannot
-    // self-grant an unconfined run by committing its own check or package script.
-    // See `crate::config::check_exemption` and docs/worktree-fence.md.
+    // WHY: the canonical main checkout, not the agent-mutable worktree, decides which commands are
+    // sanctioned to run unconfined, so a branch cannot self-grant an unconfined run by committing
+    // its own check or package script (docs/worktree-fence.md).
     if !readonly_non_worktree {
         if let (Some(cmd), Some(pid)) = (command, project_id) {
             if is_declared_check(orch, pid, cwd, cmd).await {
@@ -339,11 +265,6 @@ pub async fn resolve_resident_run_confinement(
         }
     }
 
-    // The agent's dial decides whether a fence profile exists. `allow` means no
-    // fence boundary, including on the project's live checkout — the operator
-    // runs every agent at `allow` deliberately, and a fence the dial cannot
-    // switch off is the dial lying. A spawn with no resolvable run identity has
-    // no dial to consult.
     let Some(fence) = resolve_fence_policy(orch, run_id).await else {
         return RunConfinement::CredentialFloor;
     };
@@ -356,7 +277,6 @@ pub async fn resolve_resident_run_confinement(
         return RunConfinement::CredentialFloor;
     }
 
-    // The run's own session's grants: another agent's are not this spawn's.
     let granted: Vec<String> = match run_id {
         Some(run_id) => crate::authorization::containment_grants::session_for_run(orch, run_id)
             .await
@@ -367,23 +287,11 @@ pub async fn resolve_resident_run_confinement(
 
     let deny_read = orch.sandbox_deny_read();
 
-    // User-owned acceptance is the single trust decision for an exact command
-    // declared by this project. Accepted executor commands skip the fence
-    // profile, restoring the user's normal shell state and external credential
-    // access; the operator credential is not one of those. Live checkouts retain
-    // their structural read-only wrapper.
     let accepted_command = match (classified, project_id) {
         (Some(command), Some(project_id)) => {
             let accepted = crate::config::settings::load_accepted_fence_commands(&orch.config_dir)
                 .remove(project_id)
                 .unwrap_or_default();
-            // Shortcuts come from the project's canonical source, like the
-            // declared checks above, so a branch cannot declare its own and an
-            // untrusted in-tree project declares none: the primary checkout
-            // (this run's `cwd` only when the repository is unresolved) for an
-            // in-tree project, the pinned store snapshot for a Workspace one. A
-            // project whose source cannot be resolved has no shortcuts, so
-            // stays fenced.
             let main_repo = cairn_core_base::projects::crud::resolve_local_repo_path_and_key(
                 &orch.db, project_id,
             )
@@ -425,10 +333,6 @@ pub async fn resolve_resident_run_confinement(
         return RunConfinement::CredentialFloor;
     }
 
-    // A user live-checkout cwd is read-only (dropped from the writable set) but
-    // readable; an executor checkout remains writable within its cell boundary. Session path
-    // grants flow into either policy, but `for_readonly_checkout` drops any grant
-    // that lies within (or contains) the checkout, so a grant can never re-open it.
     let checkout = std::path::Path::new(cwd);
     let mut policy = run_fence_policy(checkout, readonly_non_worktree, deny_read);
     apply_session_grants(&mut policy, &granted);
@@ -442,10 +346,6 @@ pub async fn resolve_resident_run_confinement(
     }
 }
 
-/// Add a session's grants to a policy under the rule a rerun's approval meets, so
-/// a grant no crossing could have earned there (the `write` verb can self-approve
-/// a path such as a Cairn home) does not arrive through a terminal's policy. A
-/// grant this policy refuses is dropped and the spawn stays narrower.
 fn apply_session_grants(policy: &mut sandbox::SandboxPolicy, granted: &[String]) {
     for (path, access) in granted.iter().filter_map(|grant| descriptor_grant(grant)) {
         if let Err(reason) = policy.grant_crossing(&path, access) {
@@ -477,8 +377,6 @@ mod tests {
                     .writable_extra
                     .contains(&default.to_string_lossy().into_owned()));
             }
-            // Defaults are removed before grants, so an explicit path survives
-            // independently of which machine's defaults happen to contain it.
             apply_session_grants(&mut policy, &[Crossing::write_outside(explicit).descriptor]);
             let serialized = serde_json::to_value(resident_sandbox_policy(&policy)).unwrap();
             assert_eq!(
@@ -499,15 +397,11 @@ mod tests {
         ));
     }
 
-    /// A session grant reaches a policy under the rule an approval meets: a read
-    /// stays a read, a write lands, and neither a Cairn home nor a command's text
-    /// gets in.
     #[test]
     fn session_grants_reach_a_policy_only_as_a_bounded_grant() {
         use crate::authorization::fence::Crossing;
         let read = std::path::Path::new("/outside/known_hosts");
-        // Present on every platform the fence runs on: Landlock grants only a
-        // path that exists.
+        // WHY: Landlock grants only a path that exists.
         let write = std::path::Path::new("/etc/hosts");
         let granted = vec![
             Crossing::read_denied(read).descriptor,

@@ -72,8 +72,6 @@ impl Fixture {
                 "upstream",
             ],
         );
-        // Only the backing pointer is needed: bookmark resolution is already
-        // reduced to immutable tip IDs at the boundary under test.
         let pointer = store.join(".jj/repo/store");
         fs::create_dir_all(&pointer).unwrap();
         fs::write(
@@ -102,7 +100,6 @@ impl Fixture {
         h
     }
 
-    /// The current tips, whether or not the fork has synced upstream.
     fn tips(&self) -> History {
         History::read(
             StoreGit::of(&self.store).unwrap(),
@@ -185,7 +182,6 @@ async fn scanned_through(db: &LocalDb) -> String {
         .scanned_through
 }
 
-/// Every mark row ever written, cleared or live.
 async fn mark_rows(db: &LocalDb) -> i64 {
     db.query_opt("SELECT count(*) FROM fork_landing_upstreams", (), |r| {
         r.i64(0)
@@ -286,8 +282,6 @@ async fn scan_after_sync_matches_combined_and_individual_patches_and_persists_cu
     assert!(coverage.contains(&f.edited), "{coverage:?}");
     assert!(coverage.contains(&format!("{}..{}", f.base, f.l2)));
 
-    // A restart resumes from the persisted cursor and coverage: with upstream
-    // unchanged there is nothing to compare, so the cursor is not rewritten.
     let db = f.reopen(db).await;
     scan_fixture(&f, &db).await.unwrap();
     assert_eq!(
@@ -335,7 +329,6 @@ async fn landings_and_contributions_new_since_the_cursor_get_the_full_range() {
     let first = scanned_through(&db).await;
     assert!(live(&db, &f.l1).await.is_none());
 
-    // A contribution recorded after the scan, squashed upstream before the cursor.
     let row = f.contribution(&db, "closed", None).await;
     store::record_sources(&db, &row.id, &f.sources())
         .await
@@ -349,7 +342,6 @@ async fn landings_and_contributions_new_since_the_cursor_get_the_full_range() {
     }
     assert_eq!(scanned_through(&db).await, first);
 
-    // Upstream gains two commits the fork has not synced.
     git(&f.repo, &["checkout", "upstream"]);
     let early = commit(&f.repo, "early", "early\n");
     let late = commit(&f.repo, "late", "late\n");
@@ -357,8 +349,6 @@ async fn landings_and_contributions_new_since_the_cursor_get_the_full_range() {
     scan_tips(&f, &db).await.unwrap();
     assert_eq!(scanned_through(&db).await, late);
 
-    // A landing made after the cursor reached `late` repeats it, and upstream
-    // has not moved since.
     git(&f.repo, &["cherry-pick", &late]);
     let repeats_late = git(&f.repo, &["rev-parse", "HEAD"]);
     let db = f.reopen(db).await;
@@ -368,8 +358,6 @@ async fn landings_and_contributions_new_since_the_cursor_get_the_full_range() {
         ("patch_id".into(), late.clone())
     );
 
-    // Another repeats `early`, and upstream advances past the cursor before
-    // the next scan, so the incremental range alone would miss it.
     git(&f.repo, &["cherry-pick", &early]);
     let repeats_early = git(&f.repo, &["rev-parse", "HEAD"]);
     git(&f.repo, &["checkout", "upstream"]);
@@ -477,8 +465,6 @@ async fn a_git_diff_failure_leaves_the_previous_cursor() {
     );
 }
 
-/// Holds a comparison after its first chunk until the returned sender
-/// resumes it, reporting the pause on the returned receiver.
 fn pause_after_first_chunk() -> (
     std::sync::Arc<dyn Fn() + Send + Sync>,
     tokio::sync::oneshot::Receiver<()>,
@@ -527,7 +513,6 @@ async fn a_contribution_poll_finishes_while_a_multi_chunk_scan_is_paused() {
         .expect("timed out waiting for the scan to pause")
         .unwrap();
 
-    // The scan is mid-comparison; a merged contribution polls to its end.
     let row = f.contribution(&db, "merged", Some(&f.squash)).await;
     store::record_sources(&db, &row.id, &f.sources())
         .await

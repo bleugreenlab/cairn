@@ -1,12 +1,3 @@
-//! Request-store claims own operator executions and their unacknowledged
-//! results. A link disappearing is not evidence that an accepted command died.
-//!
-//! Every operator act is owned while the process that submitted it runs, a
-//! `lands` act included: its runs wait out a closed link for the machine's own
-//! outcome or its loss exactly as a raw act's do. Only raw acts are preloaded
-//! across a runner restart. A `lands` act's runs belong to the loop that seals
-//! and lands their deltas, which a restart ends, so its recovery reads the
-//! landing (`recover_lands`) rather than a cell.
 use super::*;
 use cairn_common::requests::RequestKind;
 use cairn_core_base::storage::RowExt;
@@ -20,20 +11,9 @@ pub(super) struct OperatorAdoptions {
     acts: HashMap<String, OperatorClaim>,
     changed: Arc<tokio::sync::Notify>,
     lost_before_reload: HashMap<String, String>,
-    /// Each submitted operator cell's grant-record policy, by cell identity,
-    /// while the submission is in flight. Every `fenced_command` cell has one;
-    /// placement refuses to send one that does not.
     grant_records: HashMap<RequestIdentity, GrantRecord>,
-    /// While a rebuild waits to relaunch, a new operator act for this Mac's
-    /// executor waits before it is placed, so it neither starts under a
-    /// runner about to stop nor keeps the wait going ([`Fleet::set_relaunch_hold`]).
     relaunch_hold: bool,
-    /// Acts for this Mac that passed the hold while it was released, by
-    /// request attempt, with when (Unix ms): each counts as held until its
-    /// submission ends, granted or not, so an act already queued for
-    /// placement when the hold engages is waited for rather than missed.
     relaunch_admitted: HashMap<String, i64>,
-    /// Holds each grant-record write until released, so a test can park it.
     #[cfg(test)]
     grant_mark_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -44,19 +24,12 @@ struct OperatorClaim {
     live_account_generation: Option<u64>,
     timeout: TimeoutState,
     generation: Option<u64>,
-    /// The cell attempt of the act's later run, once one was registered: the
-    /// rerun with no sandbox, or a `lands` act's run on a moved tip. `None`
-    /// reads as the rerun, which is all a reloaded claim can have.
     later: Option<String>,
-    /// Whether the later run is the active cell.
     rerun: bool,
     first: Option<CellOutcome>,
     second: Option<CellOutcome>,
     gone: Option<String>,
     partial_output: PartialOutput,
-    /// Whether `partial_output` is this process's relay of the active cell
-    /// from its start. A claim reloaded after a restart has heard none of what
-    /// ran before it, so its empty buffer is not "printed nothing".
     relayed_from_start: bool,
 }
 
@@ -95,13 +68,9 @@ impl Drop for OperatorTimeoutReservation<'_> {
     }
 }
 
-/// How much of an act's live output the orchestrator keeps while it runs.
 const PARTIAL_OUTPUT_HEAD_BYTES: usize = 64 * 1024;
 const PARTIAL_OUTPUT_TAIL_BYTES: usize = 192 * 1024;
 
-/// The output an act's machine has relayed so far: its first
-/// [`PARTIAL_OUTPUT_HEAD_BYTES`] and its latest [`PARTIAL_OUTPUT_TAIL_BYTES`],
-/// so a reader of a long run sees both how it began and where it is now.
 #[derive(Default)]
 struct PartialOutput {
     head: String,
@@ -156,30 +125,21 @@ impl PartialOutput {
     }
 }
 
-/// Where an operator act's active cell stands while its request is open, as
-/// the request page, its list row and the not-started notice word it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OperatorActStanding {
-    /// No machine has taken it. `wait` is placement's account of the wait
-    /// (the batch page's sentence); `None` while it is still being prepared
-    /// for placement.
     Waiting {
         since_ms: Option<u64>,
         wait: Option<String>,
     },
-    /// `on` claimed it and is preparing it; no command has started. A command
-    /// held back to run alone waits here.
     Preparing {
         on: String,
         phase: cairn_common::executor_protocol::PreparationPhase,
         detail: Option<String>,
         since_ms: u64,
     },
-    /// `on` claimed it and has not yet reported preparing or running it.
     Claimed {
         on: String,
     },
-    /// `on` reports its command executing, since it started.
     Running {
         on: String,
         since_ms: u64,
@@ -189,7 +149,6 @@ pub enum OperatorActStanding {
     Completed,
 }
 
-/// `23:57Z (1h 5m)`: a moment and how long ago it was.
 fn moment(ms: u64, now_ms: u64) -> String {
     let clock = chrono::DateTime::from_timestamp_millis(ms as i64)
         .map(|at| at.format("%H:%MZ").to_string())
@@ -213,14 +172,10 @@ impl OperatorActStanding {
         }
     }
 
-    /// Whether its command has certainly not started: no machine has it, or
-    /// the one that has it is still preparing it (or holding it to run alone).
     pub fn not_started(&self) -> bool {
         matches!(self, Self::Waiting { .. } | Self::Preparing { .. })
     }
 
-    /// Why its command has not started, as a clause, when it has not:
-    /// placement's account of the wait, or what its machine is doing first.
     pub fn not_started_account(&self, now_ms: u64) -> Option<String> {
         match self {
             Self::Waiting {
@@ -245,7 +200,6 @@ impl OperatorActStanding {
         }
     }
 
-    /// The page's `Execution:` sentence.
     pub fn sentence(&self, now_ms: u64) -> String {
         const KEEP: &str = "Do not resubmit it.";
         if let Some(account) = self.not_started_account(now_ms) {
@@ -265,7 +219,6 @@ impl OperatorActStanding {
         }
     }
 
-    /// The list row's short form.
     pub fn summary(&self, now_ms: u64) -> String {
         match self {
             Self::Waiting {
@@ -316,7 +269,6 @@ fn request_id(attempt: &str) -> String {
 }
 
 impl OperatorClaim {
-    /// The attempt's first cell and its later one.
     fn cells(&self, attempt: &str) -> [RequestIdentity; 2] {
         let later = self
             .later
@@ -399,8 +351,6 @@ impl Fleet {
         None
     }
 
-    /// Park every later grant-record write until the returned semaphore is
-    /// given a permit.
     #[cfg(test)]
     pub(crate) fn hold_grant_marks_for_test(&self) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -424,12 +374,6 @@ impl Fleet {
             .map(|c| c.executor_id.clone())
     }
 
-    /// Own the act's cell from before its grant, so a fallback the runner
-    /// raises once the grant crossed is answered by the machine
-    /// ([`Self::await_operator_act_cell`]). A cell other than the attempt's
-    /// first becomes the later run; a `lands` act registers each run on a
-    /// moved tip in turn, and the one it replaces was already read, so its
-    /// held result is acknowledged here.
     pub(crate) fn register_operator_act(
         &self,
         act: &crate::operator_requests::fenced_command::OperatorAct,
@@ -476,8 +420,6 @@ impl Fleet {
         }
     }
 
-    /// Capture before queue settlement: delivery into a live waiter is not the
-    /// durable request report and must not acknowledge the executor's only copy.
     pub(super) fn hold_operator_act_result(
         &self,
         key: &RequestIdentity,
@@ -509,8 +451,6 @@ impl Fleet {
         true
     }
 
-    /// Only scrubbed text from a context this process holds enters this buffer.
-    /// It is best effort, not a durable or complete executor output spool.
     pub(super) fn note_operator_output(&self, stream_id: &str, payload: &str) {
         let Some(attempt) = stream_id
             .strip_prefix("fenced_command:")
@@ -525,11 +465,6 @@ impl Fleet {
         claim.partial_output.push(payload);
     }
 
-    /// What the act's active cell has printed so far, as relayed to this
-    /// process: its head and latest tail past the buffer's bound. `None` when
-    /// this process holds no claim for it, and when its claim was reloaded
-    /// after a restart and has relayed nothing since, whose empty buffer says
-    /// nothing about what the command printed.
     pub fn operator_act_output(&self, attempt_id: &str) -> Option<String> {
         let state = self.operator_adoptions.lock().unwrap();
         let claim = state.acts.get(attempt_id)?;
@@ -537,7 +472,6 @@ impl Fleet {
             .then(|| claim.partial_output.text())
     }
 
-    /// Never submits. Absence of a current link leaves the claim pending.
     pub(crate) fn operator_act_recovery(
         &self,
         attempt_id: &str,
@@ -606,8 +540,6 @@ impl Fleet {
         }
     }
 
-    /// A live queue may stop waiting when a link closes. The request claim
-    /// remains the owner; wait for an actual result, positive loss, or shutdown.
     pub(crate) async fn await_operator_act_cell(
         &self,
         key: &RequestIdentity,
@@ -639,8 +571,6 @@ impl Fleet {
                         diagnostic: detail.clone(),
                     };
                 }
-                // No grant crossed the boundary; preparation/admission can fail
-                // definitively without any executor outcome.
                 if claim.generation.is_none() {
                     return fallback;
                 }
@@ -653,9 +583,6 @@ impl Fleet {
         }
     }
 
-    /// Engage or release the relaunch hold. Released, every act waiting on it
-    /// goes on to placement. Only the macOS rebuild consumer relaunches this
-    /// runner, so the hold is engaged and its held acts read there alone.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn set_relaunch_hold(&self, held: bool) {
         let mut state = self.operator_adoptions.lock().unwrap();
@@ -670,18 +597,6 @@ impl Fleet {
         self.operator_adoptions.lock().unwrap().relaunch_hold
     }
 
-    /// Wait while the relaunch hold stands for an act bound for this Mac's
-    /// executor, then admit it. The admission is taken under the same lock
-    /// the hold is set under, and counts the act as held until it drops at
-    /// the end of its submission, so a rebuild sees every act that passed
-    /// before the hold engaged, placed yet or not.
-    ///
-    /// Acts on other machines never wait: a rebuild stops only this one.
-    /// Neither does a later cell of an attempt already sent (a rerun with no
-    /// sandbox, a `lands` run on a moved tip): the attempt's grant already
-    /// holds the relaunch, and parking its next cell would wait on itself.
-    /// `Err` is the runner stopping first: the act is withdrawn before any
-    /// grant, so a restart carries its acceptance (tenet 1512).
     pub(super) async fn await_relaunch_hold(
         &self,
         executor_id: &str,
@@ -719,10 +634,6 @@ impl Fleet {
         }
     }
 
-    /// What a waiting relaunch holds for: every act for this Mac sent to it
-    /// and unsettled, and every act admitted past the hold and not yet
-    /// finished. The admissions are read first: one that finishes before the
-    /// store read is either granted there or never ran.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) async fn relaunch_held_acts(
         &self,
@@ -731,7 +642,6 @@ impl Fleet {
         self.relaunch_held_acts_on(db, COLOCATED_EXECUTOR_ID).await
     }
 
-    /// [`Fleet::relaunch_held_acts`] for the acts accepted for `executor_id`.
     #[cfg(any(target_os = "macos", test))]
     pub(crate) async fn relaunch_held_acts_on(
         &self,
@@ -750,7 +660,6 @@ impl Fleet {
         Ok(relaunch_held_acts(&unsettled, &admitted))
     }
 
-    /// Only the consumer calls this, after its request report commits.
     pub(crate) fn finish_operator_act(&self, attempt_id: &str) {
         let claim = self
             .operator_adoptions
@@ -837,13 +746,6 @@ impl Fleet {
             .collect()
     }
 
-    /// Where the act's active cell stands, with its machine's id and the
-    /// cell's identity. While it is unsettled the queue and the claiming
-    /// machine's snapshot answer ([`Fleet::cell_standing`]), the same account
-    /// a detached batch's page reads. A claim the queue no longer holds (one
-    /// reloaded after a restart) is read from its machine's snapshot at the
-    /// claim's own generation, by its exact cell; a grant alone is never read
-    /// as a start.
     pub fn operator_act_standing(
         &self,
         attempt_id: &str,
@@ -891,8 +793,6 @@ impl Fleet {
                     on,
                     started_at_ms: None,
                 }) => OperatorActStanding::Claimed { on },
-                // A grant crossed and its machine's snapshot says neither
-                // preparing nor executing: it holds the cell, nothing more is known.
                 None if generation.is_some() => OperatorActStanding::Claimed {
                     on: self.executor_name_for_text(&executor_id),
                 },
@@ -905,7 +805,6 @@ impl Fleet {
         Some((standing, executor_id, cell))
     }
 
-    /// Public request-resource projection, without exposing transport outcomes.
     pub fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value> {
         let (standing, executor_id, cell) = self.operator_act_standing(attempt_id)?;
         let now = unix_time_ms();
@@ -1001,8 +900,6 @@ impl Fleet {
         for claim in state.acts.values_mut() {
             if claim.executor_id == executor_id {
                 if claim.generation.is_none() && !claim.awaiting_account {
-                    // This process has not granted it. Preparation/admission
-                    // will return positive pre-effect failure to its waiter.
                     continue;
                 }
                 claim.awaiting_account = false;
@@ -1043,23 +940,16 @@ impl Fleet {
     }
 }
 
-/// One operator act this Mac's executor is running: what a rebuild's
-/// relaunch waits for.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RelaunchHeldAct {
-    /// The request's `cairn://requests/N`.
     pub request: String,
     pub attempt: String,
-    /// When its act was sent to the machine.
     pub started_at_unix_ms: i64,
-    /// Its start plus its own timeout: no wait for it lasts longer.
     pub deadline_unix_ms: i64,
 }
 
-/// An act's admission past the relaunch hold; dropping it ends the act's
-/// count against a waiting relaunch.
 pub(crate) struct RelaunchAdmission {
     state: Arc<Mutex<OperatorAdoptions>>,
     attempt: String,
@@ -1075,12 +965,6 @@ impl Drop for RelaunchAdmission {
     }
 }
 
-/// The acts a relaunch waits for, from the unsettled acts for this Mac and
-/// the admissions past the hold. A sent act counts from its grant until its
-/// own timeout. One admitted and not yet sent counts from its admission, and
-/// may still wait out a placement as long as any batch's before its timeout.
-/// One neither sent nor admitted is parked behind the hold, or carried, and
-/// cannot start before the runner stops.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn relaunch_held_acts(
     unsettled: &[store::UnsettledFencedAct],
@@ -1109,8 +993,6 @@ pub(crate) fn relaunch_held_acts(
         .collect()
 }
 
-/// Attach must finish this before opening Ready/result ingestion. Failure is
-/// not an empty registry: retry while the existing boot gate stays closed.
 pub(super) async fn preload(
     state: &Arc<Mutex<OperatorAdoptions>>,
     db: &Arc<cairn_core_base::storage::LocalDb>,
@@ -1140,8 +1022,6 @@ pub(super) async fn preload(
                     let Some(accepted) = &attempt.acceptance.fenced_command else {
                         continue;
                     };
-                    // A `lands` act's recovery reads its landing, not a cell
-                    // (see the module doc).
                     if accepted
                         .act
                         .declaration
@@ -1150,8 +1030,6 @@ pub(super) async fn preload(
                     {
                         continue;
                     }
-                    // No machine holds an attempt never sent: there is no
-                    // account to wait for, only a carry to evaluate.
                     if !granted.contains(&attempt.acceptance.attempt_id) {
                         continue;
                     }
@@ -1194,14 +1072,6 @@ mod tests {
         fleet
     }
 
-    /// cairn/9125: while a rebuild waits to relaunch, a new act for this
-    /// Mac's executor waits before placement, an act for another machine
-    /// does not, releasing the hold lets the waiter go, and a runner stop
-    /// during the hold withdraws it before any grant.
-    ///
-    /// An act admitted before the hold engaged stays counted, sent or not,
-    /// until its submission ends; a later cell of an attempt already sent is
-    /// never parked, since the attempt's own grant is what the wait counts.
     #[tokio::test]
     async fn the_relaunch_hold_parks_only_new_acts_for_this_mac() {
         let fleet = Fleet::default();
@@ -1263,9 +1133,6 @@ mod tests {
         ));
     }
 
-    /// A relaunch waits for every act sent to this Mac until its timeout,
-    /// and for one admitted before the hold that placement has not sent yet;
-    /// an act neither sent nor admitted cannot start, so it is not waited for.
     #[test]
     fn the_relaunch_waits_for_sent_and_admitted_acts_only() {
         let act = |attempt: &str, granted_at| store::UnsettledFencedAct {
@@ -1508,9 +1375,6 @@ mod tests {
         assert!(fleet.waiting_request_ids("executor", 1).is_empty());
     }
 
-    /// A grant-record cleanup never waits on a wedged write past its bound:
-    /// the grant budget while the runner runs, and the stopping fence from
-    /// the moment it stops, even when the wait was already under way.
     #[tokio::test(start_paused = true)]
     async fn a_cleanup_wait_is_bounded_running_and_from_the_moment_the_runner_stops() {
         let fleet = Fleet::default();
@@ -1530,13 +1394,9 @@ mod tests {
         let stopped = tokio::time::Instant::now();
         assert_eq!(wait.await, None);
         assert!(stopped.elapsed() <= STOPPING_MARK_FENCE);
-        // A wait that finishes is still answered after the stop.
         assert_eq!(fleet.bounded_cleanup(async { 7 }).await, Some(7));
     }
 
-    /// A `lands` act's run on a moved tip becomes the claim's later cell, in
-    /// place of the run before it, and is answered by the machine after its
-    /// link closes exactly as the first run is.
     #[tokio::test(start_paused = true)]
     async fn each_later_run_of_an_act_is_owned_in_turn() {
         let fleet = Fleet::default();
@@ -1579,7 +1439,6 @@ mod tests {
             "attempt-run3"
         );
 
-        // Refused before its grant, the runner's own answer stands.
         let refused = executor_unavailable("not placed".into());
         assert_eq!(
             fleet.await_operator_act_cell(&run3, refused.clone()).await,
@@ -1596,8 +1455,6 @@ mod tests {
         assert!(!fleet.owns_operator_act(&run3));
     }
 
-    /// Past its bound the live buffer keeps how the output began and where it
-    /// is now, with what it dropped between them marked.
     #[test]
     fn the_live_output_keeps_its_head_and_its_latest_tail() {
         let mut output = PartialOutput::default();
@@ -1611,16 +1468,11 @@ mod tests {
         assert!(text.ends_with("xxx\nlatest line\n") || text.ends_with("latest line\n"));
         assert!(text.contains("bytes omitted ...]\n"), "marker");
         assert!(text.len() <= PARTIAL_OUTPUT_HEAD_BYTES + PARTIAL_OUTPUT_TAIL_BYTES + 64);
-        // Multi-byte text is never cut inside a character.
         let mut wide = PartialOutput::default();
         wide.push(&"é".repeat(PARTIAL_OUTPUT_HEAD_BYTES + PARTIAL_OUTPUT_TAIL_BYTES));
         assert!(wide.text().contains("omitted"));
     }
 
-    /// A claim the queue holds nothing for and no snapshot describes is not
-    /// started before its grant and only `claimed` after it, never running;
-    /// settled claims keep their own states. A reloaded claim has no relayed
-    /// output to report.
     #[test]
     fn a_grant_alone_is_never_read_as_a_start() {
         let fleet = fleet(false);

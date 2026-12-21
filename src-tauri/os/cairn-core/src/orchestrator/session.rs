@@ -1,11 +1,3 @@
-//! Session management (configuration resolution, agent dispatch).
-//!
-//! This module handles resolving session configuration (tools, model, prompt,
-//! MCP config) from agent configs and database state, then delegates to an
-//! `AgentBackend` for process spawning and event streaming.
-//!
-//! All functions take `&Orchestrator` instead of framework-specific handles.
-
 use crate::agent_process::stream::TranscriptEvent;
 use crate::backends::{self, SessionConfig, SessionStart};
 use crate::models::Model;
@@ -51,8 +43,6 @@ fn orchestrator_test_key(orch: &Orchestrator) -> usize {
     std::sync::Arc::as_ptr(&orch.db) as *const () as usize
 }
 
-/// Removes an orchestrator-scoped test backend when the test that installed it
-/// ends, so a later orchestrator allocated at the same address cannot inherit it.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct OrchestratorTestSessionBackend(usize);
 
@@ -66,12 +56,8 @@ impl Drop for OrchestratorTestSessionBackend {
     }
 }
 
-/// Serve every session this orchestrator starts, on any thread, from `factory`.
-///
-/// Admission promotion and startup recovery start sessions on Tokio's blocking
-/// pool, which the thread-local injection above cannot reach. The factory is
-/// not consumed, so a duplicate start is still observed by the test backend
-/// instead of silently falling through to a real provider.
+// WHY: admission promotion and startup recovery start sessions on Tokio's
+// blocking pool, which the thread-local injection cannot reach.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn install_orchestrator_test_session_backend(
     orch: &Orchestrator,
@@ -108,40 +94,25 @@ fn backend_for_session(
     backends::backend_for_name(name)
 }
 
-/// The account routing chose for work on a subscription provider.
 pub(crate) struct RoutedSelection {
-    /// The Cairn account the work runs on: the subscription routing picked,
-    /// or the API-key account it fell back to. `None` only when the store
-    /// holds no account for the provider.
     pub(crate) account_id: Option<String>,
     pub(crate) identity: cairn_core_base::identity::UserIdentity,
-    /// Whether routing picked a subscription, the only choice a session pins.
     subscription: bool,
 }
 
-/// Whether a selection is a question or a commitment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SelectionMode {
-    /// Could this scope be served? Asked for every tier and model a
-    /// capability listing shows, so it reads no database and logs nothing:
-    /// selection balances against no live assignments.
     Probe,
-    /// Choose the account work runs on now, balanced against live
-    /// assignments the way a session is.
     Serve,
 }
 
-/// Which policy named an explicit account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AccountPolicySource {
-    /// The execution snapshot's agent policy: a thread's or an issue's run.
     Execution,
-    /// The project's provider-account override.
     Project,
 }
 
 impl AccountPolicySource {
-    /// What the account was selected for, as refusal and provenance text say it.
     fn scope(self) -> &'static str {
         match self {
             Self::Execution => "this execution",
@@ -150,24 +121,15 @@ impl AccountPolicySource {
     }
 }
 
-/// An account a policy names explicitly, and which policy named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExplicitAccount {
     pub(crate) id: String,
     pub(crate) source: AccountPolicySource,
 }
 
-/// The account policy a launch routes under: the execution snapshot's explicit
-/// account, else the project's, else Automatic.
-///
-/// Claude and Codex can set aside a removed account and record that fallback
-/// in launch provenance. Antigravity keeps the explicit selection exclusive
-/// across removal. An existing explicit account that cannot serve remains
-/// exclusive for every routed provider.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct AccountPolicy {
     pub(crate) explicit: Option<ExplicitAccount>,
-    /// Explicit selections set aside because their account was removed.
     pub(crate) gone: Vec<ExplicitAccount>,
 }
 
@@ -195,8 +157,6 @@ impl AccountPolicy {
             }));
         let mut policy = Self::default();
         for candidate in named {
-            // Without a store nothing can be judged gone; routing reports the
-            // missing credential itself.
             let exists = store.as_ref().is_none_or(|store| {
                 store
                     .accounts
@@ -212,7 +172,6 @@ impl AccountPolicy {
         policy
     }
 
-    /// The explicit account routing must use, or `None` for Automatic.
     pub(crate) fn explicit_id(&self) -> Option<&str> {
         self.explicit.as_ref().map(|explicit| explicit.id.as_str())
     }
@@ -223,7 +182,6 @@ impl AccountPolicy {
             .is_some_and(|explicit| explicit.source == AccountPolicySource::Execution)
     }
 
-    /// One provenance clause per explicit selection this policy set aside.
     fn set_aside_notes(&self) -> Vec<String> {
         self.gone
             .iter()
@@ -238,15 +196,9 @@ impl AccountPolicy {
     }
 }
 
-/// Routing's refusal of a launch.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RouteRefusal {
-    /// The policy names accounts that could serve the model, and none can now:
-    /// each is out of usage, blocked, or out of credits. The launch holds.
-    /// A provider left with no account in scope holds too, because adding or
-    /// signing in to one cures it the way a reset cures an exhausted account.
     NoSupply(cairn_models::supply::CapacityRefusal),
-    /// Anything waiting does not cure, said so it can be fixed.
     Refused(String),
 }
 
@@ -279,10 +231,6 @@ fn provider_name(provider: crate::credentials::RoutedProvider) -> &'static str {
     }
 }
 
-/// Whether Automatic routing over `provider` has no account in scope for
-/// `project_id` at all; no credential store means no account was ever added.
-/// An explicit policy is never empty: its account exists, so an empty set
-/// under it is misconfiguration that waiting does not cure.
 pub(crate) fn provider_has_no_account_in_scope(
     store: Option<&crate::credentials::CredentialStore>,
     provider: crate::credentials::RoutedProvider,
@@ -306,11 +254,6 @@ pub(crate) fn provider_has_no_account_in_scope(
             .all(|account| account.cause == Some(crate::credentials::RejectionCause::OutOfScope))
 }
 
-/// `text` as routing's refusal: [`RouteRefusal::NoSupply`] when what set the
-/// policy's accounts aside is supply, with the soonest reset any of them
-/// declares, or when the provider has no account in scope left, with the
-/// cure appended; [`RouteRefusal::Refused`] when it is configuration (every
-/// account signed out, or none serving this backend).
 pub(crate) fn routing_refusal(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -360,9 +303,6 @@ pub(crate) fn routing_refusal(
         return RouteRefusal::Refused(text);
     };
     let now = chrono::Utc::now().timestamp();
-    // Accounts the policy does not select say nothing about this launch. One
-    // it selects and rejects for no stated cause is a reading this cannot
-    // explain, and waiting on it is harmless.
     let supply = store
         .routed_account_diagnostics(
             provider,
@@ -383,7 +323,7 @@ pub(crate) fn routing_refusal(
     if !supply {
         return RouteRefusal::Refused(text);
     }
-    // `Now` disagrees with the refusal just met; trusting it would release
+    // WHY: `Now` disagrees with the refusal just met; trusting it would release
     // the hold into the same refusal at once, so it waits for the re-check.
     let (retry_at, retry_account) = match store.routed_availability(
         provider,
@@ -403,9 +343,6 @@ pub(crate) fn routing_refusal(
     })
 }
 
-/// Routing's answer: an explicit account (exclusive), else the subscription
-/// with the most headroom, else the API-key fallback, else a refusal that
-/// holds when the provider has no account at all.
 fn route(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -439,9 +376,6 @@ fn route(
     }
 }
 
-/// The account a sessionless one-shot (a response) runs on, chosen the way a
-/// session's is but with nothing to pin. Refuses, with the provider's
-/// Settings → Providers message, when no credential can serve.
 pub(crate) fn select_routed_serving_identity(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -486,18 +420,11 @@ fn no_credential_cure(provider: crate::credentials::RoutedProvider) -> &'static 
     }
 }
 
-/// How a session's next launch would authenticate.
 enum SessionRoute {
-    /// Its durable pin can still serve.
     Pinned(cairn_core_base::identity::UserIdentity),
-    /// Policy chose for it: a subscription account, or the API-key fallback.
     Selected(RoutedSelection),
 }
 
-/// The one answer to which account a session's launch runs on, asked by the
-/// launch itself (which then pins it) and by anything that must predict the
-/// launch without changing it. `Err` is routing's refusal: the policy names
-/// accounts and none can serve.
 fn route_session(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -507,13 +434,9 @@ fn route_session(
     policy: &AccountPolicy,
     mode: SelectionMode,
 ) -> Result<SessionRoute, RouteRefusal> {
-    // An existing session authenticates as its pin while that account can still
-    // serve: its conversation and prompt cache live there. Account policy — the
-    // snapshot's, then the project's — chooses only for sessions with no usable
-    // pin: new and successor sessions, or one whose account became unavailable.
-    // Editing either policy therefore never moves a healthy session, and a warm
-    // process and a cold resume of the same session always agree, because warm
-    // reuse likewise compares only the stored pin.
+    // WHY: a session keeps its pin while that account can serve, because its
+    // conversation and prompt cache live there; policy chooses only for a
+    // session with no usable pin, so a warm process and a cold resume agree.
     if let Some(identity) = pinned_account.and_then(|account_id| {
         orch.resolve_available_routed_account(provider, project_id, account_id, requested_model)
     }) {
@@ -530,9 +453,6 @@ fn route_session(
     .map(SessionRoute::Selected)
 }
 
-/// Whether a session's next launch would find an account to run on, without
-/// pinning or selecting anything. A provider with no account answers no, the
-/// same as one whose accounts are all exhausted.
 pub(crate) fn routed_session_can_launch(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -708,14 +628,7 @@ pub(crate) fn resolve_routed_session_identity(
         }
     }
     let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot_account_id);
-    // What this launch set aside before routing chose, each said in the job's
-    // provenance with where it routed instead.
     let mut set_aside = policy.set_aside_notes();
-    // A session not yet pinned runs on the account its job's selection ranked
-    // cheapest, so the account its provenance names is the one it uses. The
-    // execution's explicit account is the more specific policy and wins. An
-    // account that became unavailable since selection falls back to routing,
-    // and the job's provenance says so.
     let policy_names_account = if provider == crate::credentials::RoutedProvider::Agy {
         policy.explicit_id().is_some()
     } else {
@@ -793,8 +706,6 @@ pub(crate) fn resolve_routed_session_identity(
     )?)
 }
 
-/// The account `session`'s job selection named, when that selection chose a
-/// model on `provider`.
 fn selected_account(
     orch: &Orchestrator,
     session: &crate::models::Session,
@@ -812,10 +723,6 @@ fn selected_account(
     Ok(record.account)
 }
 
-/// Append to job `job_id`'s selection provenance each account choice this
-/// launch set aside, with where the session routed instead. A clause already
-/// recorded is not repeated, so a job relaunched under the same stale policy
-/// keeps one account of it. A job with no stored selection only logs it.
 fn record_routing_fallbacks(
     orch: &Orchestrator,
     job_id: Option<&str>,
@@ -864,9 +771,6 @@ fn record_routing_fallbacks(
     }
 }
 
-/// Pin the selected account before launch, then authenticate as whatever the
-/// durable pin names: a concurrent cold launch or repin that won the
-/// compare-and-set is the account this process must run on.
 #[allow(clippy::too_many_arguments)]
 fn persist_routed_account_and_resolve_identity(
     orch: &Orchestrator,
@@ -922,19 +826,9 @@ fn persist_routed_account_and_resolve_identity(
     }
 }
 
-/// Log target for the routine account-selection diagnostic a routed session
-/// launch emits.
 pub(crate) const ACCOUNT_SELECTION_LOG_TARGET: &str = "cairn::account_selection";
-/// Leads each selection line; the JSON diagnostic follows it.
 const ACCOUNT_SELECTION_LOG_PREFIX: &str = "Provider account selected: ";
 
-/// Why a routed launch runs on `account_id`: the policy that chose it and how
-/// every candidate stood at that moment, keyed by run and session.
-///
-/// Routine selection is a launch fact, not a conversation event, so this is
-/// logged rather than written to the transcript. The pin itself is durable on
-/// `sessions.account_id`. Only a rollover or depletion boundary, which the
-/// operator may need to act on, warrants a transcript row.
 fn account_selection_diagnostic(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -972,8 +866,6 @@ fn account_selection_diagnostic(
     }))
 }
 
-/// The explicit provider account an execution snapshot selects for a run's
-/// agent, or `None` for Automatic.
 pub(crate) fn snapshot_account_override(
     orch: &Orchestrator,
     run_id: &str,
@@ -994,8 +886,6 @@ pub(crate) fn snapshot_account_override(
     })
 }
 
-/// [`snapshot_account_override`] for a job, before any run of its next launch
-/// exists.
 pub(crate) fn snapshot_account_override_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -1018,8 +908,6 @@ pub(crate) fn snapshot_account_override_for_job(
     })
 }
 
-/// The account an execution snapshot's agent policy names, from its
-/// `(snapshot, agent id)` row.
 fn snapshot_policy_account(
     row: Option<(Option<String>, Option<String>)>,
 ) -> Result<Option<String>, String> {
@@ -1036,9 +924,6 @@ fn snapshot_policy_account(
         .map(str::to_string))
 }
 
-/// Resolve the non-subscription outcome after routed account selection fails.
-/// An explicit account is exclusive. Without one, a deliberately configured API
-/// key remains usable before managed-account inventory is reported unavailable.
 fn resolve_routed_fallback(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -1112,8 +997,6 @@ fn resolve_routed_fallback(
     Err(RouteRefusal::Refused(cure.into()))
 }
 
-/// Insert the assembled system prompt once per session/content hash so the UI
-/// can display the exact prompt without re-running prompt construction code.
 pub(crate) fn persist_system_prompt_event(
     orch: &Orchestrator,
     run_id: &str,
@@ -1121,9 +1004,8 @@ pub(crate) fn persist_system_prompt_event(
     backend: &str,
     segments: &[PromptSegment],
 ) {
-    // Concatenate the segments into the full prompt and record their byte spans as
-    // data on the event. Teardown archival uses the spans to content-address the
-    // static segments and inline only the dynamic tail, never re-running assembly.
+    // WHY: the recorded byte spans let teardown archival content-address the
+    // static segments and inline only the dynamic tail without re-running assembly.
     let mut full_prompt = String::new();
     let mut segment_map: Vec<serde_json::Value> = Vec::with_capacity(segments.len());
     for seg in segments {
@@ -1183,10 +1065,9 @@ pub(crate) fn persist_system_prompt_event(
                 let data = data.clone();
                 let hash = hash.clone();
                 Box::pin(async move {
-                    // Live-only reader (no archival reconstruction): session
-                    // setup reads the active session's own `system:prompt`
-                    // events while it is still running, before teardown makes
-                    // anything archivable. It never sees a gitcoord/zstd stub.
+                    // WHY: a live-only reader suffices: setup reads the running
+                    // session's own events before teardown archives anything,
+                    // so it never meets an archived stub.
                     let latest_data = if let Some(ref session_id) = session_id {
                         let mut rows = conn
                             .query(
@@ -1283,31 +1164,17 @@ pub(crate) fn persist_system_prompt_event(
 }
 
 struct SessionDbContext {
-    /// Stable home URI for this run (always a full node URI: cairn://p/PROJECT/N/EXEC/NODE).
-    /// Required — session startup fails if the run lacks the components to build it.
     home_uri: String,
     run_issue_id: Option<String>,
     project_id: Option<String>,
     project_key: Option<String>,
     project_path: Option<std::path::PathBuf>,
-    /// Effective base branch for this run's durable coordinate and PR target,
-    /// falling back to the project default for project-level runs or legacy rows.
     effective_base_branch: Option<String>,
     managed_branch: Option<String>,
-    /// The run's job id, used to key the per-job scratch dir surfaced in the
-    /// orientation block. `None` for runs with no owning job.
     job_id: Option<String>,
-    /// The run's recipe node id, used to resolve this node's `context-self`
-    /// living-doc targets for the prompt affordance. `None` for sub-agent task
-    /// jobs with no recipe node.
     recipe_node_id: Option<String>,
     goal_objective: Option<String>,
     clear_native_goal: bool,
-    /// Active project threads, for the Project Threads section. Empty when
-    /// the run's job was delegated by another job (`cairn:~/tasks`): its
-    /// parent owns cross-thread routing, so it is not handed the thread list.
-    /// `(home, jurisdiction)` in prompt order: each top-level thread, then its
-    /// child threads.
     available_threads: Vec<(cairn_uri::ThreadHome, Option<String>)>,
     project_roots: Vec<(i64, String)>,
 }
@@ -1418,11 +1285,6 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                 if let Some(project_id) = project_id.as_deref().filter(|_| !delegated_task) {
                     let mut thread_rows = conn
                         .query(
-                            // The injected Project Threads block names the threads
-                            // an agent may address, so it carries active threads
-                            // only. A closed thread leaves the block on the next
-                            // session built and returns to it on reopen.
-                            // A child thread rides under its parent (tenet 1510).
                             "SELECT t.name, t.jurisdiction, parent.name FROM threads t
                                LEFT JOIN threads parent ON parent.id = t.parent_thread_id
                               WHERE t.project_id = ?1 AND t.status = 'active'
@@ -1479,11 +1341,6 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
     })
 }
 
-/// Resolve a node's `context-self` living-doc targets for the prompt affordance:
-/// the ArtifactNodes this node owns and patches across its life (name + schema).
-/// Empty for jobs with no recipe node or no
-/// `context-self` edges. A read failure degrades to no affordance rather than
-/// failing session startup.
 fn resolve_ctx_self_targets(
     orch: &Orchestrator,
     execution_id: &str,
@@ -1534,7 +1391,6 @@ async fn managed_launch_base(
         .then_some(relationship.base_branch)
 }
 
-/// Capture only a named job's local managed bookmark and its actual fork point.
 pub(crate) async fn capture_launch_branch(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1546,8 +1402,8 @@ pub(crate) async fn capture_launch_branch(
 ) -> Option<cairn_core_base::storage::PreparedLaunchBranch> {
     let base_ref = managed_launch_base(orch, db, project, job_id, branch).await?;
 
-    // A project checkout can also contain a branch of this name. It is not the
-    // authority for the job's launch, and a missing store must not fall back to it.
+    // WHY: a project checkout can hold a branch of this name, but it is not the
+    // launch's authority, so a missing store must not fall back to it.
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
     if !cairn_core_base::jj::is_jj_dir(&store) {
         return None;
@@ -1615,8 +1471,6 @@ fn resolve_compile_advisory_line(
     .flatten()
 }
 
-/// The orientation line for the job's placement default, when it has an active
-/// one. A read failure degrades to no line rather than failing session startup.
 fn resolve_placement_default_line(
     orch: &Orchestrator,
     run_id: &str,
@@ -1673,10 +1527,6 @@ fn resolve_attached_buckets_section(orch: &Orchestrator, run_id: &str) -> Option
     .flatten()
 }
 
-/// Whether this node is long-running by recipe topology (see
-/// [`crate::execution::jobs::is_long_running_node`]) and so gets the standing-node
-/// framing instead of an output contract. A read failure degrades to `false` — the
-/// ordinary shape — rather than failing session startup.
 fn resolve_is_long_running(
     orch: &Orchestrator,
     execution_id: &str,
@@ -1709,9 +1559,6 @@ fn resolve_is_long_running(
     .unwrap_or(false)
 }
 
-/// Whether this node publishes its PR mid-session (see
-/// [`crate::execution::jobs::is_delivery_node`]). A read failure degrades to
-/// `false`, the handoff wording, rather than failing session startup.
 fn resolve_is_delivery(orch: &Orchestrator, execution_id: &str, node_id: &str) -> bool {
     let dbs = orch.db.clone();
     let execution_id = execution_id.to_string();
@@ -1733,10 +1580,6 @@ fn resolve_is_delivery(orch: &Orchestrator, execution_id: &str, node_id: &str) -
     .unwrap_or(false)
 }
 
-/// The output-artifact section: where this node's terminal artifact goes, the
-/// recipe author's framing for it, its typed fields, and the submit-then-stop
-/// protocol. The schema is not a visible tool input, so this is where the agent
-/// learns the contract.
 fn build_output_artifact_section(
     info: &crate::models::OutputSchemaInfo,
     schema_value: &serde_json::Value,
@@ -1751,9 +1594,6 @@ fn build_output_artifact_section(
     let mut section = format!(
         "## Output artifact\n\n{when}: write it with the `write` verb to `cairn:~/{name}` (mode `create`; use mode `patch` to revise). The payload is validated against the schema below before it is accepted.\n\n"
     );
-    // The contract's own description is where a recipe author puts the framing
-    // for THIS artifact — what shipping it means and when to write it. It rides
-    // on the node, so it disappears with the node when a transform prunes it.
     if let Some(description) = info.description.as_deref() {
         let description = description.trim();
         if !description.is_empty() {
@@ -1762,17 +1602,12 @@ fn build_output_artifact_section(
         }
     }
     section.push_str(&render_schema_fields(schema_value));
-    // A delivery producer's write opens its PR mid-session; nothing about it
-    // ends the turn, and its work ends when the issue resolves.
     if delivery {
         section.push_str(
             "\nWriting this artifact opens your pull request; it does not end your turn or your session. Each write submits your committed head for review once Cairn has published it, and the write's reply says which head was submitted. A later write updates the same PR in place, so write it again only for a new committed head or new PR prose; commits you have not submitted start no review and no handoff checks. Once a head is submitted its review starts, and review findings, check results and the filer's messages wake this same session. Ending a turn to wait for that feedback is normal; your work ends when the issue resolves.",
         );
         return section;
     }
-    // Writing the artifact is itself the signal that the work is ready — it
-    // notifies the user and advances the workflow. The gating sentence is only
-    // true when the node waits on a human.
     section.push_str(
         "\nWriting this artifact is the last action of your turn. The write itself signals that your work is ready — it notifies the user and pauses the run for review; a reply to this same session continues it.",
     );
@@ -2081,12 +1916,6 @@ mod declarative_owner_prompt_tests {
     }
 }
 
-/// The stewardship block for a node of an execution that stewards an existing
-/// upstream PR: the PR, the tip its branch starts at (once the operator has
-/// adopted it), the base it merges, and that it never opens a PR. The node that
-/// ends the round is told it files the `update` act only once the latest review
-/// verdict approves its head, which Cairn enforces; the review is told its
-/// verdict is the round's review record and reaches the builder through Cairn.
 fn build_contribution_section(
     target: &crate::models::ContributionTarget,
     adopted_tip: Option<&str>,
@@ -2154,11 +1983,6 @@ fn build_contribution_section(
     section
 }
 
-/// The block for a node of an execution porting fork landings upstream
-/// (`execution.cutFrom`): the read-only base, the landings and how to read
-/// them, the trailer every commit carries, and what the PR step does. The
-/// node that feeds the PR step (`builds`) is told how to port; every other
-/// node is told what the branch must hold.
 fn build_cut_section(cut: &crate::models::UpstreamCut, builds: bool) -> String {
     use crate::upstream_contributions::cut::fork_commit_trailer;
     let base = cut.upstream_branch.as_str();
@@ -2207,22 +2031,12 @@ fn build_cut_section(cut: &crate::models::UpstreamCut, builds: bool) -> String {
     section
 }
 
-/// What a node of a stewarding execution does in a round.
 enum ContributionRole {
-    /// The node that files `update` ([`branch_target::ends_contribution_round`]),
-    /// and whether a review follows it.
-    ///
-    /// [`branch_target::ends_contribution_round`]: crate::execution::branch_target::ends_contribution_round
-    EndsRound {
-        reviewed: bool,
-    },
-    /// A node the round-ender's control output fires (the review).
+    EndsRound { reviewed: bool },
     Reviews,
     Other,
 }
 
-/// [`build_contribution_section`] for `node_id` of `execution_id`, when that
-/// execution stewards an upstream PR. Any read failure yields no block.
 fn resolve_contribution_section(
     orch: &Orchestrator,
     execution_id: &str,
@@ -2306,22 +2120,10 @@ fn resolve_contribution_section(
     .flatten()
 }
 
-/// The standing-node framing: the exact mirror of the output-artifact section.
-/// A node whose recipe gives it no terminal contract and no downstream action
-/// never finishes — it settles idle at clean turn-end and keeps taking wakes — so
-/// it needs to be told that ending a turn is the normal move, not a failure to
-/// deliver. Emitted only when [`resolve_is_long_running`] holds, which by
-/// construction excludes every node that has an output contract.
 fn build_standing_node_section() -> String {
     "## Standing node\n\nThis node has no output artifact and never writes one — your recipe gives you no terminal contract, so there is nothing whose delivery would end the run. When a turn has nothing left to add, end it: the node settles idle and wakes again when something it is watching changes. The mission ends when the user closes the issue, not when you decide the work is done.".to_string()
 }
 
-/// Resolve the system-prompt instruction text a running node inherits from its
-/// upstream Instruction nodes (see
-/// [`crate::execution::jobs::resolve_instruction_prompt_conn`]). Returns an empty
-/// string for any node with no Instruction edge, and on any read error, so
-/// session startup never fails on this and a recipe with no Instruction node
-/// yields the bare role prompt.
 fn resolve_instruction_prompt(orch: &Orchestrator, execution_id: &str, node_id: &str) -> String {
     let dbs = orch.db.clone();
     let execution_id = execution_id.to_string();
@@ -2348,15 +2150,6 @@ fn resolve_instruction_prompt(orch: &Orchestrator, execution_id: &str, node_id: 
     .unwrap_or_default()
 }
 
-/// Render a JSON Schema object's properties as a `Fields:` list for the prompt:
-/// each property's name, type, required/optional flag, and description. Empty
-/// string when the schema declares no `properties`. Shared by the terminal
-/// output-artifact affordance and the living-doc (context-self) affordance so
-/// both surface a node's typed shape identically.
-///
-/// Fields are listed in the schema-order contract (required first), the same
-/// order a natively constrained call's grammar enforces, so the prompt never
-/// teaches a key sequence the grammar would truncate.
 fn render_schema_fields(schema_value: &serde_json::Value) -> String {
     let required: Vec<String> = schema_value
         .get("required")
@@ -2389,13 +2182,6 @@ fn render_schema_fields(schema_value: &serde_json::Value) -> String {
     out
 }
 
-/// Render the `## Living working documents` affordance for a node's
-/// `context-self` targets. Generic and recipe-driven: for each ArtifactNode the
-/// node owns it names the artifact (`cairn:~/<name>`) and lists its fields, then
-/// states the living-doc contract — create AND patch repeatedly across the whole
-/// run, which never ends the turn and never advances the DAG (the explicit
-/// contrast with the single terminal `context-out` artifact). Returns `None`
-/// when the node owns no named, schema-bearing ctx-self targets.
 fn build_ctx_self_section(
     targets: &[crate::models::OutputSchemaInfo],
     schema_dir: Option<&std::path::Path>,
@@ -2438,14 +2224,6 @@ fn build_ctx_self_section(
     Some(section)
 }
 
-/// Build the orientation block: where this run is, in terms an agent can act on.
-///
-/// Deliberately silent about the CLI process's own directory. Every path an
-/// agent can reach belongs to the environment its commands run in, not to the
-/// process beside them, so naming the latter could only mislead \u{2014} the same
-/// reasoning the scratch line below already follows.
-// Each argument is one independent line of the block, absent or present on
-// its own; bundling them would only rename the parameter list.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_orientation_block(
     home_uri: &str,
@@ -2478,16 +2256,11 @@ pub(crate) fn build_orientation_block(
     if let Some(line) = compile_advisory {
         out.push_str(&format!("- {line}\n"));
     }
-    // A declared default is the one placement fact that does hold across
-    // batches, until it is changed or the fleet clears it.
     if let Some(line) = placement_default {
         out.push_str(&format!("- {line}\n"));
     }
-    // Deliberately names no OS. The orchestrator's own platform says nothing
-    // about where an agent's commands run: the machine serving a job's batches
-    // is chosen at placement, is replaced when that environment is lost, and a
-    // batch with an `executor` selector can land on yet another one. Any single
-    // platform named here would go stale, so the line points at the answer.
+    // WHY: deliberately names no OS: the machine serving a job's batches is
+    // chosen at placement and can change, so any platform named here goes stale.
     out.push_str(
         "- Platform: not fixed \u{2014} each batch runs on whichever executor serves it, so check `uname -sm` in a batch before relying on OS-specific commands\n",
     );
@@ -2495,18 +2268,9 @@ pub(crate) fn build_orientation_block(
         out.push_str(&format!("- Model: `{}`\n", model));
     }
     if scratch_dir.is_some() {
-        // Deliberately symbolic. An ordinary machine does not brief you on where
-        // its temp directory is; you just use `$TMPDIR`. Naming a path here also
-        // advertised one the agent's own commands could not see, because commands
-        // run in the run's environment rather than beside the CLI process.
-        //
-        // `$TMPDIR` is the node's portable scratch (cairn/5253, tenet #1258):
-        // one per node, shared with its tasks, synced to whatever machine runs
-        // its work, and kept until the node closes. This line is the contract
-        // an agent works to, so it names the ceiling's default and the setting
-        // that moves it, what never travels, and that a host path is a fact
-        // about one machine. Sync cadence and refusal detail ride each run
-        // result, where they are observed.
+        // WHY: deliberately symbolic: commands run in the run's environment, not
+        // beside the CLI process, so an absolute path here would name one they
+        // cannot see.
         out.push_str(
             "- Scratch: `$TMPDIR` \u{2014} this node's working space for data you produce, shared with its sub-agent tasks, synced to whichever machine runs a batch, terminal, or REPL, and kept until this issue resolves (or this thread closes). It is not a record, so a task's results belong in what it returns. Up to 512 MiB travels unless `.cairn/config.yaml` sets `scratch.ceilingMiB`, never `node_modules`, `.venv`, `target` or nested git repositories, and any other host path is a fact about one machine\n",
         );
@@ -2514,12 +2278,6 @@ pub(crate) fn build_orientation_block(
     out
 }
 
-/// Render the `## Project checks` section: the project's configured `checks`
-/// contract (`.cairn/config.yaml`), each check with its command, policy, and
-/// cadence, over framing on WHEN the engine runs each cadence and HOW verdicts
-/// are delivered — so an agent trusts the automated cadence instead of
-/// re-testing by hand. Returns `None` for an empty contract so the section is
-/// omitted, mirroring the Available Agents / Skills empty-gating.
 fn build_project_checks_section(
     checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
 ) -> Option<String> {
@@ -2609,8 +2367,6 @@ fn build_available_terminals_section(
         out.push_str(&format!("- **{}**: `{}`\n", tc.name, tc.command));
     }
     let first = &terminal_commands[0];
-    // Show the slug the system would generate so the example is runnable; fall
-    // back to a command-derived slug when the name slugifies empty.
     let slug = {
         let from_name = crate::execution::terminal_slug::slugify(&first.name);
         if from_name.is_empty() {
@@ -2627,8 +2383,6 @@ fn build_available_terminals_section(
 }
 
 pub(crate) struct PromptMessage {
-    /// `messages.rowid` — monotonic with insertion order; the key for the
-    /// per-session channel-injection cursor (`Option<i64>`).
     pub(crate) rowid: i64,
     pub(crate) sender_name: String,
     pub(crate) content: String,
@@ -2641,27 +2395,15 @@ struct PeerAgent {
     uri: String,
 }
 
-/// Log target for a part of the messaging section that could not be gathered.
 pub(crate) const MESSAGING_CONTEXT_LOG_TARGET: &str = "cairn::messaging_context";
 
-/// The parts of a run's messaging section. Each is gathered on its own, so a
-/// part that fails, by an error or a panic, costs only itself.
 #[derive(Default)]
 struct MessagingParts {
-    /// `None` when the peers could not be read.
     peers: Option<Vec<PeerAgent>>,
-    /// `None` when the channel messages could not be read.
     recent: Option<Vec<PromptMessage>>,
     references: Option<String>,
 }
 
-/// One part of the messaging section, or `None` when gathering it failed. The
-/// failure is logged once, naming the run and the part. A panic is caught here
-/// rather than by the database bridge, which would otherwise take every other
-/// part down with it.
-/// What a messaging section's references block resolves: the messages people
-/// and agents wrote. Cairn's lifecycle posts are injected as messages too, but
-/// they cite their nodes as pointers, not as material to quote.
 fn cited_messages_text(recent: &[PromptMessage]) -> String {
     recent
         .iter()
@@ -2729,7 +2471,6 @@ async fn gather_messaging_parts(
         None => Some(Vec::new()),
     };
 
-    // Channel messages newer than this session's injection cursor.
     let current_run_id = run_id.to_string();
     let catch_up = messaging_part(run_id, "recent messages", async {
         db.read(|conn| {
@@ -2762,10 +2503,6 @@ async fn gather_messaging_parts(
         };
     };
 
-    // Record the newest injected message so the next cold resume of this
-    // session does not re-inject it. Runs without a session (legacy) carry no
-    // cursor and fall back to the recent-history view. A cursor that fails to
-    // move costs a repeat next time, not the messages read now.
     if let (Some(session_id), Some(max_rowid)) = (session_id, recent.iter().map(|m| m.rowid).max())
     {
         messaging_part(run_id, "channel cursor advance", async {
@@ -2779,10 +2516,6 @@ async fn gather_messaging_parts(
         .await;
     }
 
-    // What the injected messages cite, resolved once for all of them. It
-    // rides this per-run section, so the block lands in the user message and
-    // never in the cached system prompt. Text that cites no resource has
-    // nothing to resolve, so the resource surface is not consulted.
     let cited = cited_messages_text(&recent);
     let references = if cairn_common::references::cited_resource_uris(&cited).is_empty() {
         None
@@ -2830,8 +2563,6 @@ fn render_messaging_section(parts: MessagingParts) -> String {
         recent,
         references,
     } = parts;
-    // A part that could not be read may have held something, so the section
-    // still renders to say so; a part read as empty has nothing to say.
     fn nothing_to_say<T>(part: &Option<Vec<T>>) -> bool {
         part.as_ref().is_some_and(Vec::is_empty)
     }
@@ -2902,10 +2633,6 @@ fn render_messaging_section(parts: MessagingParts) -> String {
     out
 }
 
-/// Compose the per-run user message from the base task prompt and the dynamic
-/// messaging catch-up. Initial turns receive their clock here, outside the cached
-/// system prompt. Resume inputs already carry the richer elapsed-time prefix from
-/// the lifecycle boundary, including warm resumes that bypass this composer.
 fn compose_user_message_at(
     prompt: &str,
     messaging: &str,
@@ -3026,8 +2753,6 @@ async fn find_peer_agents(
     }
     drop(rows);
     for (job_id, is_task, mut peer) in listed {
-        // A task of a task carries every generation in its address, which
-        // the one job-to-home resolution assembles.
         if is_task {
             if let Some(home) =
                 cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?
@@ -3040,21 +2765,6 @@ async fn find_peer_agents(
     Ok(peers)
 }
 
-/// The channels a job's next turn injects as its "Recent Messages" catch-up,
-/// keyed by the job's owner. [`injected_channels_for_job`] is the one answer:
-/// [`build_messaging_context`] injects exactly these channels and
-/// [`pending_channel_messages_for_job`] lists exactly these as pending, so the
-/// composer never shows a channel card that no turn will carry.
-///
-/// An issue job hears its issue channel and the project channel. Every other
-/// job hears no channel, and in particular a thread job does not hear its own
-/// thread channel. The thread channel is the thread's conversation record (its
-/// `/messages` surface), not a delivery channel: every message to a thread
-/// enters through `messages::delivery::append_thread_message`, which also mints
-/// a direct push to the thread's job, and that push, stamped with the
-/// transcript event that carried it, is the delivery. Injecting the thread
-/// channel as well would hand the agent each message twice; listing it as
-/// pending without injecting it leaves cards that nothing ever consumes.
 #[derive(Debug, PartialEq, Eq)]
 enum InjectedChannels {
     None,
@@ -3064,9 +2774,6 @@ enum InjectedChannels {
     },
 }
 
-/// Resolve which channels `job_id`'s next turn injects; see [`InjectedChannels`].
-/// A job whose issue row is gone injects nothing, as does any job not owned by
-/// an issue.
 async fn injected_channels_for_job(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -3092,31 +2799,14 @@ async fn injected_channels_for_job(
     })
 }
 
-/// One channel's messages past a session's injection cursor, newest first.
-///
-/// A run reads up to two channels, the project's and its issue's, and each gets
-/// its own statement. With both in one `OR` and the
-/// channel bound as parameters, Turso planned the read through
-/// `idx_messages_channel_created` on `channel_type` alone and fetched every row
-/// of that type in the workspace to find one channel's handful: 53k issue
-/// messages, 55-160 ms per call on the 11-02 production clone (cairn/5619).
-/// `INDEXED BY` keeps a later `messages` index from flipping the plan again, the
-/// way 0225's did.
-///
-/// The walk is the channel's own index entries, newest first, stopping at the
-/// limit. Turso does not seek an index's trailing rowid, so `rowid > ?3` filters
-/// the walk rather than bounding it: a channel with fewer than `limit` matches
-/// past the cursor costs its whole history, which is that channel's size, never
-/// the workspace's. The own-job exclusion is a correlated primary-key probe,
-/// because an `IN (SELECT ...)` list under `OR` is rebuilt for every row.
-///
-/// A channel message already handed to this job as a direct copy (see
-/// [`ISSUE_CHANNEL_COPY_PREFIX`]) is skipped too, by a probe of the copy's
-/// recipient rows on their primary key, so the issue's agent reads it once.
-/// The `sender_name` of Cairn's lifecycle posts in a channel;
-/// [`CHANNEL_MESSAGES_SQL`] spells the same name.
 const SYSTEM_SENDER: &str = "system";
 
+// WHY: one statement per channel, pinned with `INDEXED BY`: under an `OR` of
+// both channels Turso planned through `channel_type` alone and walked every
+// message of that type in the workspace, and a later index can flip the plan
+// again. Turso cannot seek the trailing rowid, so `rowid > ?3` filters the walk
+// rather than bounding it, and the exclusions are primary-key probes because
+// an `IN (SELECT ...)` under `OR` is rebuilt for every row.
 const CHANNEL_MESSAGES_SQL: &str = "SELECT rowid, sender_name, content, created_at
      FROM messages INDEXED BY idx_messages_channel_seq
      WHERE channel_type = ?1 AND channel_id = ?2
@@ -3130,14 +2820,8 @@ const CHANNEL_MESSAGES_SQL: &str = "SELECT rowid, sender_name, content, created_
      ORDER BY rowid DESC
      LIMIT ?6";
 
-/// The id prefix of the direct copy of an issue-channel message delivered to
-/// the issue's agent: the copy of channel message `X` is `issue-channel:X`.
-/// [`CHANNEL_MESSAGES_SQL`] spells the same prefix.
 pub(crate) const ISSUE_CHANNEL_COPY_PREFIX: &str = "issue-channel:";
 
-/// The newest `limit` messages across `channels`, oldest first, excluding every
-/// run of `exclude_job_id` (a recipient never hears its own posts) and, unless
-/// `include_system`, lifecycle messages.
 async fn recent_messages_for_run(
     conn: &cairn_core_base::storage::TrackedConnection,
     channels: &InjectedChannels,
@@ -3153,7 +2837,6 @@ async fn recent_messages_for_run(
             issue_key,
         } => [("project", project_key), ("issue", issue_key)],
     };
-    // Rowids start at 1, so an absent cursor is `rowid > 0`.
     let cursor = cursor.unwrap_or(0);
     let mut messages = Vec::new();
     for (channel_type, channel_id) in channels {
@@ -3185,12 +2868,6 @@ async fn recent_messages_for_run(
     Ok(messages)
 }
 
-/// Non-stamping peek at the channel messages the job's next messaging-context
-/// build would inject, surfaced as pending-delivery chips. The channels come
-/// from [`injected_channels_for_job`], the same answer the injection reads, so a
-/// thread job lists none. This intentionally returns the non-system subset, so
-/// passive lifecycle awareness can reach agents without becoming dismissible UI
-/// noise.
 pub(crate) async fn pending_channel_messages_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -3226,10 +2903,6 @@ pub(crate) async fn pending_channel_messages_for_job(
     .await
 }
 
-/// Mark channel messages seen through `rowid` for the job's current session.
-/// The cursor is monotonic and channel-scoped: dismissing one channel chip marks
-/// that message and all older pending channel messages caught up, matching the
-/// injection cursor used when messages are delivered to the agent.
 pub(crate) async fn dismiss_channel_message_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -3257,9 +2930,6 @@ pub(crate) async fn dismiss_channel_message_for_job(
     .await
 }
 
-/// Resolve the session and job backing a run, used to scope the channel-injection
-/// cursor and to exclude every run from the recipient's own job across resumes.
-/// Returns `(None, None)` for legacy runs missing either relation.
 async fn session_and_job_id_for_run(
     conn: &cairn_core_base::storage::TrackedConnection,
     run_id: &str,
@@ -3292,9 +2962,6 @@ async fn read_channel_cursor(
     }
 }
 
-/// Move the session's channel-injection cursor forward to `rowid`. The guard
-/// keeps the cursor monotonic so a stale/concurrent build can never rewind it
-/// and re-surface already-injected messages.
 async fn advance_channel_cursor(
     conn: &cairn_core_base::storage::TrackedConnection,
     session_id: &str,
@@ -3311,13 +2978,6 @@ async fn advance_channel_cursor(
     Ok(())
 }
 
-/// Insert a synthetic system:error event for display in the transcript.
-///
-/// The event belongs to the turn the run is failing while that turn is still
-/// live, so `/chat/turn/N` holds the cause beside the prompt it answered. A
-/// failure with no live turn (a launch before any turn was admitted, or a warm
-/// run failing to admit its next one) stays turn-less, and the digest renders
-/// it in sequence position rather than inside a turn that already finished.
 pub fn insert_error_event(
     orch: &Orchestrator,
     run_id: &str,
@@ -3401,7 +3061,6 @@ pub(crate) fn turn_error_event(
     }
 }
 
-/// Extract session ID from a ClaudeEvent.
 #[allow(dead_code)]
 pub fn extract_session_id(event: &ClaudeEvent) -> Option<String> {
     match event {
@@ -3415,38 +3074,17 @@ pub fn extract_session_id(event: &ClaudeEvent) -> Option<String> {
     }
 }
 
-/// Subdirectory of a process residence holding assembled system prompts. Its own
-/// directory rather than the residence root, because the residence is also the
-/// agent's `$TMPDIR`: Cairn's own files should not be mixed in with whatever the
-/// agent's tooling scatters there.
+// WHY: the residence is also the agent's `$TMPDIR`, so Cairn's own files get a
+// subdirectory apart from whatever the agent's tooling leaves there.
 const PROMPT_DIR: &str = "prompts";
 
-/// Where a run's assembled system prompt is written: inside `residence`, the job
-/// scratch directory the agent process runs in.
-///
-/// The prompt reaches the CLI as a `--system-prompt-file` path, so it has to live
-/// somewhere the host can write and the spawned process can read. The residence
-/// is the one place Cairn already guarantees both: it provisions the directory
-/// per job, points a host spawn's `TMPDIR` at it, grants that spawn exactly this
-/// directory (`cairn_sandbox::SandboxPolicy::grant_tmpdir`), and reclaims the
-/// whole tree at job teardown.
-///
-/// This used to be a hardcoded `~/.cairn/tmp`, a second answer to "where is
-/// Cairn's home" that was wrong twice over. It ignored `CAIRN_HOME`, so a dev
-/// instance wrote its prompts into the production home that
-/// [`cairn_common::scratch::scratch_root`] deliberately separates it from; and it
-/// sat outside every sanctioned writable root, so assembling a prompt failed
-/// outright with `EPERM` whenever the host itself ran under the fence — aborting
-/// the resume after its attention pushes had already been stamped delivered.
+// WHY: the residence is the one place the host can write and the fenced spawn
+// can read (`SandboxPolicy::grant_tmpdir`), and it honours `CAIRN_HOME`; a
+// prompt outside it fails with `EPERM` whenever the host itself runs fenced.
 fn system_prompt_file_path(residence: &Path, run_id: &str) -> PathBuf {
     residence.join(PROMPT_DIR).join(format!("{run_id}.md"))
 }
 
-/// The per-run file in `residence` that carries the fully assembled system
-/// prompt. Claude delivers the entire uniform stack (the cairn, workspace,
-/// project, role, and orientation layers) as one `--system-prompt-file`, fully
-/// replacing CC's default; the file bytes equal the persisted segment concatenation exactly.
-/// The session's host places it, at the path [`cleanup_prompt_file`] removes.
 pub(crate) fn system_prompt_placement(
     residence: &Path,
     run_id: &str,
@@ -3467,21 +3105,12 @@ pub(crate) fn system_prompt_placement(
     }
 }
 
-/// Segment kinds in an assembled system prompt's recorded boundary map. Every
-/// kind except [`SEGMENT_KIND_DYNAMIC`] is static across runs (a backend or app
-/// constant, the workspace doctrine, or an agent's role body) and is
-/// content-addressed into the content store at archival; the dynamic tail (the
-/// per-run orientation block) stays inline on the event.
 const SEGMENT_KIND_CAIRN: &str = "cairn";
 const SEGMENT_KIND_WORKSPACE: &str = "workspace";
 const SEGMENT_KIND_PROJECT: &str = "project";
 const SEGMENT_KIND_AGENT: &str = "agent";
 use cairn_core_base::archival::SEGMENT_KIND_DYNAMIC;
 
-/// One labeled span of an assembled system prompt. Concatenating every segment's
-/// `text` in order reproduces the full prompt byte for byte; persisting the
-/// segments (not just the string) lets teardown archival content-address the
-/// static spans and inline only the per-run dynamic tail.
 #[derive(Debug, Clone)]
 pub struct PromptSegment {
     kind: &'static str,
@@ -3497,20 +3126,6 @@ impl PromptSegment {
     }
 }
 
-/// Assemble the ordered system-prompt segments shared by every backend. Their
-/// concatenation is the full system prompt, identical across Claude, Codex, and
-/// OpenRouter:
-/// `cairn + ["\n\n## Workspace Instructions\n\n" + workspace] +
-///  ["\n\n## Project Instructions\n\n" + project] + ["\n\n" + agent]`,
-/// where the agent piece splits into a static head and the inlined dynamic tail
-/// when `dynamic_tail` is a non-empty suffix of `agent`.
-///
-/// `cairn` is the Cairn base prompt (always first). `workspace` is the raw
-/// `~/.cairn/AGENTS.md` body and `project` the raw repository-root `AGENTS.md`
-/// body at the run's coordinate, read from the store at launch (each header is
-/// added here). `agent` is the full agent role content;
-/// when `dynamic_tail` does not apply, the whole agent content stays one static
-/// segment (still correct, just less dedup).
 pub(crate) fn assemble_prompt_segments(
     cairn: &str,
     workspace: Option<&str>,
@@ -3519,8 +3134,6 @@ pub(crate) fn assemble_prompt_segments(
     dynamic_tail: Option<&str>,
 ) -> Vec<PromptSegment> {
     let mut segments: Vec<PromptSegment> = Vec::new();
-    // The first top-level piece carries no leading separator; every subsequent
-    // piece is prefixed "\n\n".
     macro_rules! lead {
         () => {
             if segments.is_empty() {
@@ -3569,11 +3182,6 @@ pub(crate) fn assemble_prompt_segments(
     segments
 }
 
-/// The segments a run's `system:prompt` event recorded, rebuilt exactly: the
-/// prompt that run's process was launched with. `None` unless the recorded
-/// text, its byte spans and its hash all agree (an archived stub or an event
-/// predating the boundary map does not), so a caller never launches with an
-/// approximation of the original.
 pub(crate) fn recorded_prompt_segments(data: &str) -> Option<Vec<PromptSegment>> {
     let event: serde_json::Value = serde_json::from_str(data).ok()?;
     let content = event.get("content")?.as_str()?;
@@ -3610,7 +3218,6 @@ pub(crate) fn recorded_prompt_segments(data: &str) -> Option<Vec<PromptSegment>>
 mod recorded_prompt_tests {
     use super::*;
 
-    /// The event exactly as `persist_system_prompt_event` serializes it.
     fn recorded(segments: &[PromptSegment]) -> serde_json::Value {
         let full = flatten_prompt_segments(segments);
         let mut offset = 0;
@@ -3677,17 +3284,10 @@ mod recorded_prompt_tests {
     }
 }
 
-/// Concatenate every segment's text into the full system prompt string. Used by
-/// backends that deliver the prompt as a single blob (Claude's
-/// `--system-prompt-file`, OpenRouter's `system` message).
 pub(crate) fn flatten_prompt_segments(segments: &[PromptSegment]) -> String {
     segments.iter().map(|s| s.text.as_str()).collect()
 }
 
-/// The Codex `baseInstructions` payload: the `cairn` + `workspace` + `project`
-/// segment texts concatenated. Slicing the assembled segments (rather than
-/// rebuilding the string independently) makes Codex's sent bytes equal the
-/// persisted segments by construction, not by coincidence.
 pub(crate) fn base_instructions_from_segments(segments: &[PromptSegment]) -> String {
     segments
         .iter()
@@ -3700,9 +3300,6 @@ pub(crate) fn base_instructions_from_segments(segments: &[PromptSegment]) -> Str
         .collect()
 }
 
-/// The Codex `developerInstructions` payload: the `agent` + `dynamic` segment
-/// texts concatenated, or `None` when the agent content is empty. Paired with
-/// [`base_instructions_from_segments`] so base + developer == the full prompt.
 pub(crate) fn developer_instructions_from_segments(segments: &[PromptSegment]) -> Option<String> {
     let combined: String = segments
         .iter()
@@ -3716,13 +3313,6 @@ pub(crate) fn developer_instructions_from_segments(segments: &[PromptSegment]) -
     }
 }
 
-/// Remove a finished run's system prompt file from its job's residence.
-///
-/// The scratch tree outlives any one run, so without this a long-lived node
-/// accumulates one assembled prompt per turn until teardown reclaims the whole
-/// directory. A run whose host died leaves its file behind for teardown, which is
-/// why there is no separate startup sweep: the residence has an owner, unlike the
-/// global temp directory this replaced.
 pub(crate) fn cleanup_prompt_file(residence: &Path, run_id: &str) {
     let file_path = system_prompt_file_path(residence, run_id);
     if file_path.exists() {
@@ -3734,15 +3324,6 @@ pub(crate) fn cleanup_prompt_file(residence: &Path, run_id: &str) {
     }
 }
 
-/// Start an agent session (Claude or Codex).
-///
-/// Session ID handling:
-/// - `session_id`: Cairn's internal session ID (always set). Used for event storage.
-/// - `backend_id`: Backend conversation ID for resume. Claude session ID or Codex thread ID.
-///   None on first run; set from Session.backend_id on subsequent runs.
-///
-/// Callers are responsible for creating run/job/chat/event records with the correct
-/// session_id BEFORE calling this function.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_agent_session(
     orch: &Orchestrator,
@@ -3753,15 +3334,10 @@ pub(crate) fn start_agent_session(
     prepared_turn: Option<crate::backends::PreparedTurnReceiver>,
     agent_config: Option<&crate::models::AgentConfig>,
     _output_schema: Option<&crate::models::OutputSchemaInfo>,
-    // When true, the session's output is constrained to `_output_schema`'s
-    // resolved JSON Schema via the backend's NATIVE structured-output mechanism
-    // (CAIRN-2505). Set only for node-less ephemeral calls; every other session
-    // (recipe nodes, delegated task nodes) passes `false` and is unchanged.
     constrain_output_natively: bool,
     _is_job_level: bool,
     _execution_id: Option<&str>,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
-    // Whose words `prompt` speaks for, decided by the caller's launch path.
     opening_author: cairn_models::interface::session::InputAuthor,
     prepared_launch_branch: Option<&cairn_core_base::storage::PreparedLaunchBranch>,
 ) -> Result<(), String> {
@@ -3774,12 +3350,8 @@ pub(crate) fn start_agent_session(
     event.bytes = Some(prompt.len());
     event.emit();
 
-    // Ensure MCP config file exists and get its path. The output schema is no
-    // longer plumbed to cairn-cmd — agents write their artifact via `write`
-    // (validated server-side), and the schema is surfaced in the prompt.
     log::debug!("start_agent_session: ensuring MCP config");
 
-    // Resolve session DB context early — home_uri is required for the MCP config.
     let db_context = session_db_context(orch, run_id)?;
     if let Some(error) = db_context
         .project_id
@@ -3803,8 +3375,6 @@ pub(crate) fn start_agent_session(
     let process_residence = process_residence.to_string_lossy().to_string();
     log::info!("Session home URI: {}", home_uri);
 
-    // The session's library and contextual policy come from the project's
-    // selected config source, resolved once for the whole launch.
     let project_source = db_context
         .project_id
         .as_deref()
@@ -3823,10 +3393,6 @@ pub(crate) fn start_agent_session(
     let contextual_policy =
         crate::config::library_roots::contextual_packages(project_source.as_ref());
 
-    // Compose and shadow once, then apply the same selected agent set to both
-    // MCP initialization and the Available Agents prompt roster. The session's
-    // own agent is looked up before selection narrows the set: a role the
-    // project does not list for delegation still declares what it is.
     let (selected_file_agents, prompt_profile) = {
         use crate::config::contextual_packages::ContextualPackageKind;
         use crate::config::{agents as config_agents, ConfigResult};
@@ -3856,22 +3422,9 @@ pub(crate) fn start_agent_session(
     event.count = Some(selected_file_agents.len());
     event.emit();
 
-    // How this run's agent reaches Cairn's MCP server, built per run and passed
-    // inline to the backend (never a shared file) so concurrent sessions can't
-    // clobber each other's `CAIRN_HOME_URI`. Every locally spawned agent attaches
-    // over stdio through the `cairn-cmd mcp` shim. The run still gets a bearer
-    // minted for it alone and revoked when it finalizes: on macOS and Linux the
-    // shim reaches the runner's lineage socket and carries no credential, but on
-    // Windows it presents that bearer. Codex pools ephemeral calls in one
-    // app-server that serves many runs, which carries a bearer of its own scoped
-    // to that server's calls.
-    // A run on a profile generation's issue is marked in the private ledger
-    // before it gets any way to call back: this is the one funnel every agent
-    // process passes (`startup_readiness` pins that), and the bearer below is
-    // its first credential. A run on no generation's issue is marked nothing
-    // and behaves ordinarily; a ledger that cannot be written refuses the start.
-    // The same marker decides the session's launch shape: a backend that
-    // narrows its tools for a gate-held run does so from `held_at_gate`.
+    // WHY: a profile generation's run is marked in the private ledger here, before
+    // its first credential exists, because this is the one funnel every agent
+    // process passes; a ledger that cannot be written refuses the start.
     let held_at_gate = {
         let issue_ids: Vec<&str> = db_context.run_issue_id.iter().map(String::as_str).collect();
         run_db_blocking(|| {
@@ -3885,6 +3438,8 @@ pub(crate) fn start_agent_session(
         .map_err(|error| format!("run {run_id}: generation scope marker: {error}"))?
         .is_some()
     };
+    // WHY: the MCP config is built per run and passed inline, never a shared
+    // file, so concurrent sessions cannot clobber each other's `CAIRN_HOME_URI`.
     let mcp = crate::config::mcp_setup::runner_stdio_attachment(orch, Some(home_uri.as_str()));
     let mcp_bearer = Some(crate::callback::run_bearer::bearer_for_attachment(
         orch, &mcp, run_id, &home_uri,
@@ -3898,11 +3453,8 @@ pub(crate) fn start_agent_session(
 
     let workspace_settings = crate::config::settings::load_settings(&orch.config_dir);
 
-    // Use provided agent config (agents are now always explicitly passed)
     let agent_config = agent_config.cloned();
 
-    // Resolve tools, model, prompt, permissions, and select backend.
-    // All operations that need agent_config + DB access are grouped here.
     let (
         effective_model,
         final_prompt,
@@ -3920,10 +3472,9 @@ pub(crate) fn start_agent_session(
         let project_key = db_context.project_key.clone();
         let project_path_for_prompt = db_context.project_path.clone();
 
-        // Resolve-early: runtime extras (effort, thinking) come straight from the
-        // AgentConfig, resolved at launch/edit time — never recomputed against
-        // current presets here. This is the deferred-resolution deletion that
-        // keeps a resumed session stable across workspace-settings changes.
+        // WHY: runtime extras come from the AgentConfig resolved at launch or edit,
+        // never from current presets, so a resumed session stays stable across
+        // workspace-settings changes.
         let (max_thinking_tokens, reasoning_effort, service_tier) = {
             let extras = agent_config
                 .as_ref()
@@ -3938,8 +3489,6 @@ pub(crate) fn start_agent_session(
             )
         };
 
-        // The MCP config and prompt roster intentionally share the same already
-        // shadowed, policy-selected agent set.
         let available_agents: Vec<(String, String, String)> = {
             let mut result: Vec<_> = selected_file_agents
                 .iter()
@@ -3973,26 +3522,13 @@ pub(crate) fn start_agent_session(
 
         let available_threads_for_prompt = db_context.available_threads.clone();
 
-        // ================================================================
-        // Backend selection
-        // ================================================================
-
-        // Runtime model should already be resolved before session start.
         let resolved_model = model.clone();
 
-        // The provider that serves THIS model, resolved once for the whole
-        // system (`backends::effective_backend_name`). The model below is handed
-        // to the CLI verbatim, so the backend that receives it has to be the one
-        // the model resolves to; an agent default naming a different model does
-        // not get to reinterpret it (CAIRN-3798).
         let effective_backend_name = backends::effective_backend_name(
             agent_config.as_ref().and_then(|ac| ac.selection.as_ref()),
             resolved_model.as_ref().map(Model::as_str),
         );
 
-        // `sessions.backend` is Cairn's authoritative provider fact. Refuse to
-        // create downstream evidence under a row that names another provider;
-        // rotation/model-edit code must establish the row correctly first.
         let spawning_backend = effective_backend_name
             .as_deref()
             .unwrap_or(backends::CLAUDE_FAMILY_BACKEND);
@@ -4022,7 +3558,6 @@ pub(crate) fn start_agent_session(
 
         let backend = backend_for_session(orch, effective_backend_name.as_deref());
 
-        // Build canonical fence permissions. Escape gating happens in the verb handlers.
         let permissions = backends::AgentPermissions::new(
             agent_config
                 .as_ref()
@@ -4030,14 +3565,6 @@ pub(crate) fn start_agent_session(
                 .unwrap_or_default(),
         );
 
-        // Every agent is granted the three Cairn verbs and nothing else; each
-        // backend expresses that fixed floor itself, so nothing about tools is
-        // read from the agent's config. Logical namespace crossings and host
-        // capabilities are adjudicated by the verb handlers.
-
-        // Build system prompt content from agent prompt + context. Also yields the
-        // per-run dynamic tail (the orientation block + wrapper close) so archival
-        // can content-address the static agent head and inline only this suffix.
         let (system_prompt_content, system_prompt_dynamic_tail) = {
             let mut content = agent_config
                 .as_ref()
@@ -4051,11 +3578,6 @@ pub(crate) fn start_agent_session(
                 content.push_str(&format!("\n\n## Attached skill: {}\n\n{body}", pin.name));
             }
 
-            // Inject any upstream Instruction-node content into the system prompt,
-            // right after the role prompt and before the Available Agents section.
-            // Recipe authors carry role framing (for example, a coordinator's
-            // feature-specific tail) on Instruction nodes wired context-out -> context-in; a
-            // recipe with no Instruction node yields the bare role prompt.
             let instruction = match (db_context.recipe_node_id.as_deref(), _execution_id) {
                 (Some(node_id), Some(execution_id)) => {
                     resolve_instruction_prompt(orch, execution_id, node_id)
@@ -4069,8 +3591,6 @@ pub(crate) fn start_agent_session(
                 content.push_str(&instruction);
             }
 
-            // Sub-agents are spawned by appending to the node's tasks collection
-            // (`cairn:~/tasks`) via `write`, which every agent holds.
             if !available_agents.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");
@@ -4091,7 +3611,6 @@ pub(crate) fn start_agent_session(
                 content.push_str(&skill_catalog);
             }
 
-            // Empty for a delegated task (see `SessionDbContext::available_threads`).
             if !available_threads_for_prompt.is_empty() {
                 if !content.is_empty() {
                     content.push_str("\n\n");
@@ -4103,9 +3622,6 @@ pub(crate) fn start_agent_session(
                 ));
                 let mut children = false;
                 for (home, jurisdiction) in &available_threads_for_prompt {
-                    // A child thread is an indented line under its parent, its
-                    // charter cut to one line: route to the parent unless the
-                    // child's charter names the thing exactly.
                     let (indent, charter) = if home.is_child() {
                         children = true;
                         (
@@ -4147,13 +3663,9 @@ pub(crate) fn start_agent_session(
                 content.push_str(&section);
             }
 
-            // Only locally configured server identity belongs in the trusted
-            // prompt. Remote tool metadata is discovered through MCP resource
+            // WHY: only locally configured server identity belongs in the trusted
+            // prompt; remote tool metadata is discovered through MCP resource
             // reads, never through the catalog store during prompt assembly.
-            // The launch's one resolved source (one pinned snapshot for a
-            // Workspace project), the same its library came from, feeds every
-            // project-config section of this prompt. A launch whose source
-            // cannot be resolved has already been refused.
             let source = project_source.as_ref().map(|project| project.source());
             let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
                 &orch.config_dir,
@@ -4169,15 +3681,10 @@ pub(crate) fn start_agent_session(
                 content.push_str(&section);
             }
 
-            // Inject project-config-derived sections: available terminals and
-            // project references. Both read from the same loaded project config,
-            // as it is in force: an untrusted in-tree project suggests no command.
             if let Some(source) = source.as_ref() {
                 let proj_config =
                     crate::config::project_settings::load_project_settings_in_force(source);
 
-                // A reading role never commits, so the check cadence and the
-                // project's shortcut terminals are not its concern.
                 if let Some(checks) = proj_config.checks.as_ref().filter(|_| authoring) {
                     let section = build_project_checks_section(checks);
                     if let Some(section) = section {
@@ -4188,9 +3695,6 @@ pub(crate) fn start_agent_session(
                     }
                 }
 
-                // The standing grants this run's project holds, so a run that
-                // needs the reach cites it instead of filing a card. Omitted
-                // when nothing is held.
                 let standing = {
                     let (orch, run_id) = (orch.clone(), run_id.to_string());
                     cairn_core_base::storage::run_db_blocking(move || async move {
@@ -4206,8 +3710,6 @@ pub(crate) fn start_agent_session(
                     content.push_str(&section);
                 }
 
-                // Available Terminals: the project's named terminal shortcuts.
-                // Absent when none are configured.
                 if let Some(terminal_commands) =
                     proj_config.terminal_commands.as_ref().filter(|_| authoring)
                 {
@@ -4243,9 +3745,6 @@ pub(crate) fn start_agent_session(
                     content.push_str(sections);
                 }
             } else {
-                // Inject the output-artifact instruction when this node produces one.
-                // The schema is no longer a visible tool input, so the agent learns
-                // the target URI, the fields, and the submit-then-stop protocol here.
                 if let Some(info) = _output_schema {
                     if let Ok(schema_value) = crate::output_schemas::resolve_output_schema(
                         orch.schema_dir.as_deref(),
@@ -4265,11 +3764,6 @@ pub(crate) fn start_agent_session(
                     }
                 }
 
-                // The mirror of the output-artifact section: a node with no terminal
-                // contract whose recipe ships no terminal action is a standing node,
-                // so it is told how it ends instead of what it delivers. Both
-                // sections are recipe-driven and mutually exclusive by construction
-                // — a node that is neither gets neither.
                 if _output_schema.is_none() {
                     if let (Some(node_id), Some(execution_id)) =
                         (db_context.recipe_node_id.as_deref(), _execution_id)
@@ -4284,8 +3778,6 @@ pub(crate) fn start_agent_session(
                 }
             }
 
-            // A node of an execution stewarding an upstream PR learns the PR,
-            // its starting tip and base, and how a round ends.
             if let (Some(node_id), Some(execution_id)) =
                 (db_context.recipe_node_id.as_deref(), _execution_id)
             {
@@ -4297,11 +3789,6 @@ pub(crate) fn start_agent_session(
                 }
             }
 
-            // Inject the living-doc (context-self) affordance: any ArtifactNode
-            // this node's `context-self` port targets. Generic and recipe-driven
-            // — a node with no ctx-self targets (most nodes, and every sub-agent
-            // task) gets nothing here. Resolved fresh from the execution snapshot
-            // so it always reflects the running recipe's ports.
             if let (None, Some(node_id), Some(execution_id)) = (
                 &prompt_pins.owner_sections,
                 db_context.recipe_node_id.as_deref(),
@@ -4318,17 +3805,10 @@ pub(crate) fn start_agent_session(
                 }
             }
 
-            // Orientation block: the agent's coordinates for this run. Folds in
-            // the home-URI pointer that previously stood alone here. Everything
-            // appended from here on is the per-run dynamic tail.
             let dynamic_start = content.len();
             if !content.is_empty() {
                 content.push_str("\n\n");
             }
-            // Provision the per-job scratch dir up front so it exists the moment
-            // the agent reads the orientation block (before any `run` spawn that
-            // would otherwise lazily create it). The same path is exported as
-            // TMPDIR for each spawned command in `execute_process`.
             let scratch_dir = db_context.job_id.as_deref().map(|jid| {
                 crate::scratch::ensure_job_scratch_dir(jid, Some(&db_context.home_uri))
                     .to_string_lossy()
@@ -4359,22 +3839,14 @@ pub(crate) fn start_agent_session(
                 content.push_str(&section);
             }
 
-            // The dynamic tail = everything appended from `dynamic_start` (the
-            // orientation block and its leading separator) plus the wrapper close,
-            // a suffix of the wrapped content. `build_orientation_block` is never
-            // empty, so the wrapped content is always present.
             let dynamic_tail = format!("{}\n</agent_role>", &content[dynamic_start..]);
-            // Wrap in <agent_role> tags to distinguish from MCP instructions.
             let wrapped = format!("<agent_role>\n{}\n</agent_role>", content);
             (Some(wrapped), Some(dynamic_tail))
         };
 
-        // Per-run messaging catch-up (active peers + channel messages newer
-        // than this session's injection cursor) is dynamic per-turn state, not
-        // durable instruction. It rides the user message instead of the cached
-        // system prompt, holding the system-prompt prefix byte-identical across
-        // every resume in a session so the provider can reuse the prompt cache
-        // rather than re-prime the whole context on each wake.
+        // WHY: messaging catch-up rides the user message, not the cached system
+        // prompt, so the system-prompt prefix stays byte-identical across resumes
+        // and the provider reuses its prompt cache.
         let messaging_section = build_messaging_context(
             orch,
             project_key.as_deref().unwrap_or(""),
@@ -4397,11 +3869,6 @@ pub(crate) fn start_agent_session(
         )
     };
 
-    // Resolve identity: an explicit server identity always wins. A session on a
-    // subscription provider (Claude, Codex) otherwise retains its durable
-    // account pin while it is available. An execution snapshot override is the
-    // most specific policy, then a project override; otherwise an unavailable
-    // pin is replaced by the account with the most remaining usage.
     let routed_provider =
         crate::credentials::RoutedProvider::for_backend(&backend.name().to_ascii_lowercase());
     let requested_model = effective_model.as_ref().map(|model| model.as_str());
@@ -4470,9 +3937,6 @@ pub(crate) fn start_agent_session(
         }
     }
 
-    // Resolve the native output-constraint schema for a schema-constrained call.
-    // Only calls opt in (`constrain_output_natively`); the same contract that
-    // validates the stored artifact drives the constraint, so they cannot drift.
     let native_output_schema = if constrain_output_natively {
         _output_schema.and_then(|info| {
             crate::output_schemas::resolve_output_schema(orch.schema_dir.as_deref(), &info.schema)
@@ -4551,8 +4015,6 @@ pub(crate) fn start_agent_session(
         account_id: resolved_account_id,
         output_schema: native_output_schema,
         prompt_profile,
-        // Only the calls path passes `constrain_output_natively = true`, so this
-        // flags a node-less ephemeral call (CAIRN-2549). Codex pools these.
         is_ephemeral_call: constrain_output_natively,
         held_at_gate,
     };
@@ -4636,19 +4098,10 @@ mod tests {
         }
     }
 
-    /// The assembled prompt must land somewhere the sandbox grants writes.
-    ///
-    /// Not a style preference: a host that itself runs fenced — which is how
-    /// Cairn runs its own Rust suite — cannot start any agent at all if this
-    /// write is refused, and the refusal arrives after the resume has already
-    /// stamped its attention pushes delivered. The old `~/.cairn/tmp` failed this
-    /// and took every idle coordinator wake down with it.
     #[test]
     fn the_system_prompt_file_lands_inside_a_sandbox_granted_root() {
         let residence = crate::scratch::job_scratch_dir("job-under-test");
         let path = system_prompt_file_path(&residence, "run-under-test");
-        // The residence is what a host spawn of this job gets as its `TMPDIR`,
-        // and so what the fence grants it.
         let mut policy =
             cairn_sandbox::SandboxPolicy::for_run(Path::new("/project/wt"), &[], vec![]);
         policy.grant_tmpdir(&residence);
@@ -4663,8 +4116,6 @@ mod tests {
         );
     }
 
-    /// A prompt belongs to the run that spawned with it, so two runs of one job
-    /// never share a file and cleaning one up cannot strand the other.
     #[test]
     fn a_prompt_is_written_and_removed_per_run_within_one_residence() {
         use cairn_models::interface::session::SessionHost;
@@ -4790,8 +4241,6 @@ mod tests {
         assert!(planner.contains("Never open a PR"), "{planner}");
         assert!(!planner.contains("act `update`"), "{planner}");
 
-        // The review's verdict is the round's record and Cairn delivers it, so
-        // the reviewer is never told to message the builder itself.
         let review = build_contribution_section(&target, None, &ContributionRole::Reviews);
         for expected in [
             "`cairn:~/verdict`",
@@ -4816,18 +4265,11 @@ mod tests {
             None,
             None,
         );
-        // The resolved model is surfaced as part of the per-run dynamic tail.
         assert!(block.contains("Model: `claude-opus-4`"));
-        // The block names the environment the agent's commands run in. It never
-        // names the CLI process's own directory, which no agent surface reaches.
         assert!(block.contains("cairn://p/cairn/1288/1/builder"));
         assert!(block.contains("Project: `cairn`"));
-        // The project's own checkout is a distinct, read-only surface.
         assert!(block.contains("`/repos/cairn`"));
         assert!(block.contains("Base branch: `main`"));
-        // Scratch is named symbolically: the path an agent's commands actually
-        // see belongs to the run's environment, not to the CLI process, so
-        // advertising an absolute path here could only be wrong.
         assert!(!block.contains("/home/tester/.cairn/scratch/cairn.1288.1.builder"));
     }
 
@@ -4843,8 +4285,6 @@ mod tests {
             None,
             None,
         );
-        // The project's checkout is named and fenced; the CLI's own directory is
-        // not named at all, so it can never be mistaken for the repository.
         assert!(block.contains("Repository: `/repos/cairn`"));
         assert!(!block.contains("/tmp/job-residence"));
     }
@@ -4863,8 +4303,6 @@ mod tests {
         .expect("an active default orients")
     }
 
-    /// A declared placement default is stated beside the base branch, with
-    /// what inherits it and what never does.
     #[test]
     fn orientation_block_states_placement_default() {
         let line = placement_default_line();
@@ -4982,12 +4420,10 @@ mod tests {
         assert!(!block.contains("Base branch:"));
         assert!(!block.contains("Model:"));
         assert!(block.contains("Platform:"));
-        // No scratch line when the run has no owning job.
         assert!(!block.contains("Scratch:"));
         assert!(!block.contains("Placement default:"));
     }
 
-    /// A terminal contract shaped like the coordinator's `create-pr` port.
     fn pr_contract(description: Option<&str>) -> crate::models::OutputSchemaInfo {
         crate::models::OutputSchemaInfo {
             schema: crate::models::OutputSchema::Custom(serde_json::json!({
@@ -5004,8 +4440,6 @@ mod tests {
 
     #[test]
     fn output_artifact_section_renders_the_contract_description() {
-        // The recipe author's framing for THIS artifact rides on the contract,
-        // between the opening sentence and the field list.
         let schema = serde_json::json!({
             "type": "object",
             "required": ["title"],
@@ -5062,9 +4496,7 @@ mod tests {
         )];
         let section = build_ctx_self_section(&targets, None)
             .expect("a named, schema-bearing target should render a section");
-        // Names the living doc by its addressable URI.
         assert!(section.contains("cairn:~/board"));
-        // Surfaces the typed fields, required vs optional.
         assert!(section.contains("`scratch` (string, required): freeform notes"));
         assert!(section.contains("`items` (array, optional)"));
     }
@@ -5109,9 +4541,6 @@ mod tests {
 
     #[test]
     fn render_schema_fields_lists_fields_in_the_constrained_wire_order() {
-        // Sorted, `content` and the optional `summary` precede `title`. The
-        // list must instead follow the order a natively constrained call's
-        // grammar enforces, or it teaches the model to foreclose `summary`.
         let schema = crate::output_schemas::load_embedded_preset_schema("plan").unwrap();
         let rendered = render_schema_fields(&schema);
         let names: Vec<&str> = rendered
@@ -5143,11 +4572,8 @@ mod tests {
         ];
         let section = build_available_terminals_section(&cmds)
             .expect("non-empty list should render a section");
-        // Each shortcut by name + command.
         assert!(section.contains("- **Dev Server**: `npm run dev`"));
         assert!(section.contains("- **Tests**: `bun run test`"));
-        // A runnable create example: the system-generated slug for the first
-        // shortcut plus the command in the payload (create requires it).
         assert!(section.contains("cairn:~/terminal/dev-server"));
         assert!(section.contains("command:\"npm run dev\""));
     }
@@ -5179,8 +4605,6 @@ mod tests {
         .build()
     }
 
-    /// Exercise session configuration as well as segment assembly: a renderer-only
-    /// test would miss a second catalog read elsewhere in the launch path.
     #[tokio::test(flavor = "current_thread")]
     async fn assembled_prompt_is_byte_identical_with_hostile_or_unreadable_catalogs() {
         let db = Arc::new(migrated_db().await);
@@ -5265,8 +4689,6 @@ mod tests {
             CatalogVerdict, ToolScope,
         };
         use cairn_packs::server_config::{fingerprint_mcp_config, CatalogCredentialContext};
-        // This server has no configured credentials. None means genuinely unused,
-        // not an unavailable witness or a fabricated authenticated generation.
         let context = CatalogContext {
             ownership_scope: "workspace".into(),
             project_id: Some("p".into()),
@@ -5380,9 +4802,6 @@ mod tests {
         assert!(baseline.contains("Locally authored project instructions."));
         assert_eq!(baseline.matches("<agent_role>").count(), 1);
         assert_eq!(baseline.matches("</agent_role>").count(), 1);
-        // The fixture's paths live wherever this process keeps temp files (an
-        // executor's cell scratch, say), and that directory's name is not prose
-        // the prompt chose; the vocabulary guard is about the prose.
         let temp = std::env::temp_dir();
         let mut prose = baseline.clone();
         for root in [temp.canonicalize().unwrap_or_else(|_| temp.clone()), temp] {
@@ -5406,10 +4825,6 @@ mod tests {
         }
     }
 
-    /// A new session runs on the account its job's selection named, not the
-    /// one routing would pick on its own; when that account is gone by the
-    /// spawn, routing chooses as it always has and the job's provenance says
-    /// so.
     #[tokio::test(flavor = "current_thread")]
     async fn a_new_session_runs_on_the_account_its_selection_named() {
         let db = Arc::new(migrated_db().await);
@@ -5485,9 +4900,6 @@ mod tests {
         );
     }
 
-    /// An execution that hand-picked an account which was then removed resumes
-    /// on Automatic routing instead of refusing forever, and the job's
-    /// provenance says the selection was gone, once however often it relaunches.
     #[tokio::test(flavor = "current_thread")]
     async fn a_removed_execution_account_routes_automatically_with_provenance() {
         let db = Arc::new(migrated_db().await);
@@ -5524,7 +4936,6 @@ mod tests {
         orch.store_job_selection("j", &record).unwrap();
         orch.remove_account(&picked).unwrap();
 
-        // As a continuation resolves its launch account.
         let snapshot_account = snapshot_account_override_for_job(&orch, "j").unwrap();
         assert_eq!(snapshot_account.as_deref(), Some(picked.as_str()));
         for session in ["sess", "successor"] {
@@ -5562,9 +4973,6 @@ mod tests {
         );
     }
 
-    /// An explicit account that exists but has no headroom is still exclusive:
-    /// routing holds the launch rather than moving it, and the refusal names
-    /// which policy selected the account.
     #[tokio::test(flavor = "current_thread")]
     async fn an_exhausted_explicit_account_still_holds_and_names_its_source() {
         let db = Arc::new(migrated_db().await);
@@ -5649,9 +5057,6 @@ mod tests {
         );
     }
 
-    /// Automatic routing over a provider with no account in scope is a supply
-    /// shortage, cured by adding one; any account still in scope, or an
-    /// explicit policy, keeps the refusal a configuration one.
     #[tokio::test(flavor = "current_thread")]
     async fn an_empty_provider_holds_and_anything_left_in_scope_refuses() {
         use crate::credentials::{ApiProvider, ProviderAuth};
@@ -5946,8 +5351,6 @@ mod tests {
             }
         };
 
-        // A cold resume of the healthy session keeps its account, exactly as
-        // warm reuse does.
         let resumed = resolve("sess");
         assert!(matches!(
             resumed.claude_auth.as_ref(),
@@ -5955,12 +5358,9 @@ mod tests {
         ));
         assert_eq!(pin("sess").await.as_deref(), Some(current.as_str()));
 
-        // The successor session takes the edited policy.
         resolve("successor");
         assert_eq!(pin("successor").await.as_deref(), Some(chosen.as_str()));
 
-        // Once the pinned account cannot serve, the existing session follows
-        // the policy too.
         orch.record_account_hold(
             &current,
             crate::credentials::AccountHoldKind::Credits,
@@ -5995,7 +5395,6 @@ mod tests {
             }),
         )
         .unwrap();
-        // The snapshot outranked the project when this session was created.
         db.execute(
             "UPDATE sessions SET account_id = ?1 WHERE id = 'sess'",
             (snapshot_choice.as_str(),),
@@ -6003,7 +5402,6 @@ mod tests {
         .await
         .unwrap();
 
-        // The snapshot is edited for the successor; the project is unchanged.
         let resumed = resolve_routed_session_identity(
             &orch,
             crate::credentials::RoutedProvider::Claude,
@@ -6207,11 +5605,6 @@ mod tests {
         ));
     }
 
-    /// A launch prompt that quotes another project's image starts anyway: the
-    /// project's own image is attached, the other is left in the text as
-    /// written, and one note naming it reaches both the agent and the
-    /// transcript. An image of its own that no longer resolves degrades the
-    /// same way.
     #[tokio::test(flavor = "current_thread")]
     async fn a_launch_quoting_another_projects_image_starts_without_it_and_says_so() {
         let db = Arc::new(migrated_db().await);
@@ -6332,7 +5725,6 @@ mod tests {
         );
     }
 
-    /// A test reads back only the selection lines naming its own run.
     fn capture_account_selection_log() {
         crate::log_capture::capture_log(ACCOUNT_SELECTION_LOG_TARGET);
     }
@@ -6345,9 +5737,6 @@ mod tests {
             .find(|diagnostic| diagnostic["runId"] == run_id)
     }
 
-    /// Routine account selection is a launch fact, not a conversation event:
-    /// a session start under automatic balancing pins the account and logs
-    /// the selection diagnostic, and writes nothing into the transcript.
     #[tokio::test(flavor = "current_thread")]
     async fn automatic_balancing_session_start_logs_the_selection_without_a_transcript_row() {
         capture_account_selection_log();
@@ -6528,11 +5917,6 @@ mod tests {
         assert!(context.clear_native_goal);
     }
 
-    /// Which sections a session receives follows from two facts, never from
-    /// an agent's name: whether its job was delegated (a task leaves thread
-    /// routing to its parent) and whether its agent declares `readOnly` (a
-    /// reading role is told nothing about commits, checks, or terminals).
-    /// Drives real session start with the shipped agent definitions.
     #[tokio::test(flavor = "current_thread")]
     async fn prompt_sections_follow_delegation_and_the_agents_read_only_declaration() {
         let db = Arc::new(migrated_db().await);
@@ -6700,7 +6084,6 @@ mod tests {
                 assert!(has(prompt, section), "{label}: {section}");
             }
         }
-        // A thread's own routing list names its project's threads.
         assert!(thread.contains("cairn://p/thread-project/design"));
         assert!(
             explore.len() + 1_500 < build_task.len(),
@@ -6716,10 +6099,6 @@ mod tests {
         crate::system_prompt::assert_no_substrate_vocabulary("explore prompt", &prose);
     }
 
-    /// The injected **Project Threads** block names the threads an agent may
-    /// address, so it is an active listing. A closed thread leaves it on the
-    /// next session built and returns to it on reopen — which is exactly how a
-    /// closed thread stops being offered as somewhere to send work.
     #[tokio::test(flavor = "current_thread")]
     async fn the_prompt_thread_block_names_active_threads_only() {
         let db = Arc::new(migrated_db().await);
@@ -6917,8 +6296,6 @@ mod tests {
         assert!(raw.get("hash").and_then(|v| v.as_str()).unwrap().len() >= 64);
     }
 
-    /// The prompt event takes the run's first slot and the backend's own first
-    /// event appends after it — no shared counter, each allocating at insert.
     #[tokio::test]
     async fn persist_system_prompt_event_precedes_the_first_backend_event() {
         let db = Arc::new(migrated_db().await);
@@ -6943,8 +6320,6 @@ mod tests {
         );
     }
 
-    /// A re-persist of the same prompt content dedupes (no second row) and a
-    /// changed prompt appends after everything already in the transcript.
     #[tokio::test]
     async fn persist_system_prompt_event_dedupes_then_appends_when_changed() {
         let db = Arc::new(migrated_db().await);
@@ -6990,13 +6365,6 @@ mod tests {
         );
     }
 
-    /// The uniform assembly (cairn + workspace + project + agent) yields an
-    /// ordered segment map whose concatenation is the composed prompt, and whose
-    /// agent content is split into a static head and the inlined dynamic tail.
-    /// Messaging catch-up rides the user turn, not the cached system prompt.
-    /// The composer appends it after the task with a blank-line separator, and
-    /// collapses cleanly when either side is empty so a pure wake or a quiet
-    /// channel never injects stray whitespace.
     #[test]
     fn compose_user_message_prefixes_initial_turn_and_appends_messaging() {
         let clock = crate::clock::HostClock::fixed("America/Los_Angeles");
@@ -7071,8 +6439,6 @@ mod tests {
         );
     }
 
-    /// A run with no workspace or project doctrine omits those segments, and with
-    /// no dynamic tail the agent content stays one static segment.
     #[test]
     fn assemble_prompt_segments_omits_absent_pieces() {
         let segs = assemble_prompt_segments(
@@ -7088,9 +6454,6 @@ mod tests {
         assert_eq!(full, "cairn\n\n<agent_role>\nx\n</agent_role>");
     }
 
-    /// Codex derives its two payloads by slicing the same assembled segments, so
-    /// base + developer reproduces the full prompt (and the persisted segments)
-    /// exactly — byte-identity by construction.
     #[test]
     fn codex_base_and_developer_slices_recompose_the_full_prompt() {
         let agent = "<agent_role>\nbuilder body\n\nORIENTATION\n</agent_role>";
@@ -7104,7 +6467,6 @@ mod tests {
         );
         let base = base_instructions_from_segments(&segs);
         let developer = developer_instructions_from_segments(&segs).unwrap();
-        // Base = cairn + workspace + project; developer = agent + dynamic.
         assert_eq!(
             base,
             "cairn\n\n## Workspace Instructions\n\nws doctrine\n\n## Project Instructions\n\nproj doctrine"
@@ -7113,11 +6475,9 @@ mod tests {
             developer,
             "\n\n<agent_role>\nbuilder body\n\nORIENTATION\n</agent_role>"
         );
-        // base + developer == the flattened full prompt == persisted segments.
         assert_eq!(format!("{base}{developer}"), flatten_prompt_segments(&segs));
     }
 
-    /// With no agent content there is nothing to send as developer instructions.
     #[test]
     fn developer_instructions_absent_without_agent_segment() {
         let segs = assemble_prompt_segments("cairn", Some("ws"), None, None, None);
@@ -7128,8 +6488,6 @@ mod tests {
         );
     }
 
-    /// Seed the minimal workspace/project/issue/job/session rows needed for the
-    /// per-session channel cursor (`sess`).
     async fn seed_session(db: &LocalDb) {
         db.execute_script(
             "
@@ -7391,8 +6749,6 @@ mod tests {
         .unwrap()
     }
 
-    /// CAIRN-1302 Part 2: a channel message is injected at most once per
-    /// session (the cursor advances), while a newer message still surfaces.
     #[tokio::test]
     async fn channel_injection_dedupes_per_session() {
         let db = migrated_db().await;
@@ -7409,27 +6765,23 @@ mod tests {
         )
         .await;
 
-        // First injection: empty cursor surfaces the message.
         let cursor0 = read_cursor(&db, "sess").await;
         assert!(cursor0.is_none());
         let first = fetch_recent(&db, "proj/1", Some("j"), cursor0).await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].content, "salvage-frozen finished successfully");
 
-        // Advancing to the newest injected rowid persists the cursor.
         let max_rowid = first.iter().map(|m| m.rowid).max().unwrap();
         advance(&db, "sess", max_rowid).await;
         let cursor1 = read_cursor(&db, "sess").await;
         assert_eq!(cursor1, Some(max_rowid));
 
-        // Second injection on the same session: the message is deduped.
         let second = fetch_recent(&db, "proj/1", Some("j"), cursor1).await;
         assert!(
             second.is_empty(),
             "already-injected message must not re-surface"
         );
 
-        // A later message still surfaces.
         insert_msg(
             &db,
             "m2",
@@ -7446,15 +6798,10 @@ mod tests {
         assert_eq!(third[0].content, "new notice");
     }
 
-    /// Regression: a message arriving in the same wall-clock second as the
-    /// cursor but inserted later (larger rowid) must still surface. A
-    /// (created_at, id) cursor over random-UUID ids would drop it whenever the
-    /// later id sorts lower; the monotonic rowid cursor never does.
     #[tokio::test]
     async fn channel_injection_surfaces_same_second_later_arrival() {
         let db = migrated_db().await;
         seed_session(&db).await;
-        // First message at second 1000 with a high-sorting id.
         insert_msg(
             &db,
             "ffff",
@@ -7470,8 +6817,6 @@ mod tests {
         advance(&db, "sess", first.iter().map(|m| m.rowid).max().unwrap()).await;
         let cursor = read_cursor(&db, "sess").await;
 
-        // Second message: SAME second, inserted later (larger rowid), but a
-        // lexicographically-smaller id than the cursor's id.
         insert_msg(
             &db,
             "0000",
@@ -7488,10 +6833,6 @@ mod tests {
         assert_eq!(next[0].content, "same-second later");
     }
 
-    /// cairn/5619: the channel read seeks one channel's own index entries in
-    /// rowid order. A plan keyed on `channel_type` alone walks every message of
-    /// that type in the workspace, and a sorter means the newest-first walk no
-    /// longer stops at the limit.
     #[tokio::test]
     async fn channel_messages_seek_their_channel_in_rowid_order() {
         let db = migrated_db().await;
@@ -7524,9 +6865,6 @@ mod tests {
         assert!(!plan.contains("SCAN messages"), "{plan}");
     }
 
-    /// An issue-channel message delivered to the issue's agent as a direct copy
-    /// is not injected into that agent's catch-up a second time; every other
-    /// agent of the issue still hears it on the channel.
     #[tokio::test]
     async fn a_channel_message_delivered_as_a_direct_copy_is_not_injected_again() {
         let db = migrated_db().await;
@@ -7563,9 +6901,6 @@ mod tests {
         assert_eq!(other[0].content, "rebase");
     }
 
-    /// Both channels a run reads arrive as one oldest-first window of the newest
-    /// `limit`, other channels stay out, and the recipient's own runs never echo
-    /// back to it.
     #[tokio::test]
     async fn channel_window_merges_project_and_issue_and_skips_own_runs() {
         let db = migrated_db().await;
@@ -7657,9 +6992,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A thread's agent receives each thread message as the direct push
-    /// `append_thread_message` mints, so no channel delivers to it and none may
-    /// be listed as pending for it, however many rows sit past its cursor.
     #[tokio::test]
     async fn thread_jobs_inject_and_list_no_channel() {
         let db = migrated_db().await;
@@ -7710,9 +7042,6 @@ mod tests {
         assert!(pending.is_empty(), "{:?}", contents_of(&pending));
     }
 
-    /// An issue job, including one under a thread, hears its issue channel and
-    /// the project channel, and the pending list offers exactly what the
-    /// injection would carry.
     #[tokio::test]
     async fn issue_jobs_inject_and_list_their_issue_and_project_channels() {
         let db = migrated_db().await;
@@ -7767,9 +7096,6 @@ mod tests {
         );
     }
 
-    /// The issue agent `j` on run `run_id` (session `sess`), one peer agent
-    /// (Reviewer) on the same issue, and one issue-channel message `message`
-    /// waiting for `j`.
     async fn seed_messaging(db: &LocalDb, run_id: &str, message: &str) {
         seed_session(db).await;
         db.execute_script(format!(
@@ -7783,8 +7109,6 @@ mod tests {
         insert_msg(db, "m1", "issue", "proj/1", None, "operator", message, 1000).await;
     }
 
-    /// The messaging section `run_id` gets, and the lines it logged about the
-    /// parts it could not gather.
     fn messaging_for(orch: &Orchestrator, run_id: &str) -> (String, Vec<String>) {
         crate::log_capture::capture_log(MESSAGING_CONTEXT_LOG_TARGET);
         let section = build_messaging_context(orch, "proj", Some("i"), run_id);
@@ -7797,9 +7121,6 @@ mod tests {
 
     const PEER_LINE: &str = "- **Reviewer** (running) - `cairn://p/proj/1/1/reviewer`";
 
-    /// The reported case: a resolver that panics on what a message cites (a
-    /// database-engine assertion in production) costs its part and nothing
-    /// else, and says which part it cost.
     #[tokio::test]
     async fn a_part_whose_gathering_panics_is_left_out_and_logged() {
         crate::log_capture::capture_log(MESSAGING_CONTEXT_LOG_TARGET);
@@ -7819,9 +7140,6 @@ mod tests {
         );
     }
 
-    /// A lifecycle post is injected like any message, but what it cites is
-    /// never resolved: the section is built without consulting the resource
-    /// surface, which in this binary would end the test.
     #[tokio::test]
     async fn a_system_post_is_injected_without_resolving_what_it_cites() {
         let db = Arc::new(migrated_db().await);
@@ -7896,8 +7214,6 @@ mod tests {
         assert!(logged[0].contains("cursor write failure"), "{logged:?}");
     }
 
-    /// Only the peer listing reads `executions`, so dropping it fails that
-    /// part alone.
     #[tokio::test]
     async fn a_peers_read_failure_keeps_the_messages_and_says_so() {
         let db = Arc::new(migrated_db().await);
@@ -7917,8 +7233,6 @@ mod tests {
         assert!(logged[0].contains("active peers"), "{logged:?}");
     }
 
-    /// Only the channel read probes `message_recipients`, so dropping it fails
-    /// that part alone. Nothing was read, so the cursor stays put.
     #[tokio::test]
     async fn a_messages_read_failure_keeps_the_peers_and_says_so() {
         let db = Arc::new(migrated_db().await);

@@ -1,20 +1,3 @@
-//! This process's secret store, and its health in the notification center.
-//!
-//! [`start`] opens `<cairn_home>/secrets.sealed` on a thread of its own, so a
-//! keychain that waits on the operator never holds up startup, and registers a
-//! hold source that reports the store's degraded health: a locked or missing
-//! data key, or an unreadable file. It also reports a store with no recovery
-//! code, which is not degraded but would not survive losing this machine; that
-//! notice opens on first creation and again after any restore or reset that
-//! dropped the code. Plaintext is reached only through
-//! [`super::broker::store`]; this module hands out the backend, never a value.
-//!
-//! Neither hold is released from here. Resetting after a lost key and issuing
-//! a recovery code are desktop acts behind Touch ID
-//! ([`super::secret_store_escrow`]); the notification center's button for
-//! either opens the desktop's own path, and an override that reaches the
-//! runner is refused.
-
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cairn_secret_store::custody::{KeyCustody, KeyRead};
@@ -28,8 +11,6 @@ use cairn_core_base::services::EventEmitter;
 const SOURCE: &str = "secret_store_key";
 const HOLD_PREFIX: &str = "secret-store:";
 const RESET_LABEL: &str = "Reset secret store";
-/// The recovery-code notice's hold id. Never a health record's id, which is
-/// a UUID.
 const RECOVERY_HOLD: &str = "secret-store:recovery-code";
 const RECOVERY_LABEL: &str = "Set up a recovery code";
 const DESKTOP_ONLY: &str = "This is done in the Cairn desktop app, which asks for Touch ID: open Settings, then Secret store.";
@@ -38,15 +19,12 @@ static STORE: OnceLock<Arc<SealedFileStore>> = OnceLock::new();
 static ANNOUNCER: OnceLock<Arc<dyn EventEmitter>> = OnceLock::new();
 static RECOVERY_NOTICE: Mutex<Option<Notice>> = Mutex::new(None);
 
-/// The opened store, once [`start`] has opened it.
 pub fn backend() -> Option<Arc<dyn SecretBackend>> {
     STORE
         .get()
         .map(|store| store.clone() as Arc<dyn SecretBackend>)
 }
 
-/// Why this process's store cannot answer reads now, or `None` when it can.
-/// An opened store can still be starting, locked or without its key.
 pub(crate) fn unavailable() -> Option<String> {
     match STORE.get() {
         None => Some("The secret store has not been opened in this process yet.".to_string()),
@@ -66,7 +44,6 @@ fn unavailable_in(store: &SealedFileStore) -> Option<String> {
     }
 }
 
-/// The opened store itself, for the operator's escrow and restore acts.
 pub(crate) fn sealed() -> Result<Arc<SealedFileStore>, String> {
     STORE
         .get()
@@ -99,17 +76,14 @@ pub(crate) fn visit_export_secrets(
     }
 }
 
-/// Tell the notification center the store's holds may have changed.
 pub(crate) fn announce_change() {
     if let Some(emitter) = ANNOUNCER.get() {
         announce(&**emitter);
     }
 }
 
-/// Open the store in the background and return its hold source.
-///
-/// Also installs the broker as the provider-account resolver for the crates
-/// below `cairn-core`.
+// WHY: opened on a thread of its own, because a keychain that waits on the operator must never
+// hold up startup.
 pub fn start(emitter: Arc<dyn EventEmitter>) -> Arc<dyn HoldSource> {
     let _ = ANNOUNCER.set(emitter.clone());
     let announcer = emitter.clone();
@@ -130,10 +104,6 @@ pub fn start(emitter: Arc<dyn EventEmitter>) -> Arc<dyn HoldSource> {
     Arc::new(Health { _emitter: emitter })
 }
 
-/// Open this process's store over a private temporary home with an in-memory
-/// key, for tests that drive the broker through the process-wide store. The
-/// first caller opens it and every later one shares it, so such tests keep
-/// their slots apart by name.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn open_for_test() {
     STORE.get_or_init(|| {
@@ -159,8 +129,6 @@ fn announce(emitter: &dyn EventEmitter) {
     let _ = emitter.emit("db-change", serde_json::json!({ "table": HOLDS_TABLE }));
 }
 
-/// A platform with nowhere to keep the key: the store stays locked, and says
-/// why, rather than minting a key it could not keep.
 struct NoCustody(String);
 
 impl KeyCustody for NoCustody {
@@ -196,8 +164,6 @@ impl HoldSource for Health {
         };
         let now = chrono::Utc::now().timestamp();
         let health = store.health().and_then(|record| hold_for(&record, now));
-        // Only a readable store can say it has no code; a store that cannot
-        // answer shows its health hold instead.
         let missing_code = match store.state() {
             StoreState::Ready => store
                 .escrow_status()
@@ -214,16 +180,11 @@ impl HoldSource for Health {
         health.into_iter().chain(notice).collect()
     }
 
-    /// Both of this source's buttons are desktop acts behind Touch ID; the
-    /// desktop takes them its own way, never through a hold override.
     fn override_hold(&self, _hold_id: &str) -> Result<(), String> {
         Err(DESKTOP_ONLY.into())
     }
 }
 
-/// The recovery-code notice's lifecycle: opened when a readable store is
-/// first seen without a code, released when one appears, reported for a
-/// while after release, and opened afresh if the code is dropped again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Notice {
     opened_at: i64,
@@ -290,8 +251,6 @@ fn hold_for(record: &HealthRecord, now: i64) -> Option<Hold> {
     })
 }
 
-/// Reset after a lost key, if the store's open health record is one. Answers
-/// where the old store was kept.
 pub(crate) fn reset_after_key_loss(store: &SealedFileStore) -> Result<std::path::PathBuf, String> {
     let lost = store
         .health()
@@ -327,9 +286,6 @@ mod tests {
         store
     }
 
-    /// An opened store without its key answers the storage slot list as
-    /// unavailable even when no slot rows exist, and as ready once it has
-    /// its key again.
     #[tokio::test]
     async fn an_opened_store_without_its_key_is_unavailable_for_the_slot_list() {
         use crate::object_storage::{eligible_backend_slots_in, EligibleSlots};
@@ -370,8 +326,6 @@ mod tests {
             hold.reason
         );
 
-        // A hold override is a runner invoke a signed-in admin can make; reset
-        // is not one.
         struct Silent;
         impl EventEmitter for Silent {
             fn emit(&self, _event: &str, _payload: serde_json::Value) -> Result<(), String> {

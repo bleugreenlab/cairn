@@ -7,8 +7,6 @@ pub(super) fn runtime_update_hold_fixture(entry: &mut ExecutorConnectionState, e
     published_drains_fixture(entry, enabled, false);
 }
 
-/// What the published projection leaves on a machine: the self-update
-/// rollout's runtime record and, optionally, an operator drain beside it.
 pub(super) fn published_drains_fixture(
     entry: &mut ExecutorConnectionState,
     update: bool,
@@ -269,8 +267,6 @@ pub(super) fn materialization_read_cell(
     }
 }
 
-/// The managed-object repository every `fleet_entry` serves, under
-/// `repository_id`, holding `commits` as warm roots.
 pub(super) fn test_warm_roots(repository_id: &str, commits: &[&str]) -> WarmRepositoryRoots {
     WarmRepositoryRoots {
         repository: RepositoryLocator::ManagedObjects {
@@ -294,9 +290,6 @@ impl Fleet {
         self.connection_ready.notify_waiters();
     }
 
-    /// Record that job `job_id`'s home, holding `repository`, is routed to
-    /// `executor_id`, whether or not that machine is attached: what the
-    /// runner holds for a home whose machine has since gone away.
     pub fn route_job_home_for_test(
         &self,
         executor_id: &str,
@@ -318,8 +311,6 @@ impl Fleet {
             .insert((executor_id.to_string(), holder.storage_key()), route);
     }
 
-    /// A job's home as a machine reports it once acquired, under
-    /// `incarnation_id`, for tests that script a machine's residency answers.
     pub fn job_home_cell_for_test(
         executor_id: &str,
         job_id: &str,
@@ -331,10 +322,6 @@ impl Fleet {
         cell
     }
 
-    /// Begin this runner's orderly stop while run batch `request_id` is
-    /// granted as `attempt_id` to the attached machine `executor_id`, as the
-    /// batch's dispatch guard meets it, and answer whether the stop left the
-    /// batch running for the next runner.
     pub fn stop_with_run_batch_granted_for_test(
         &self,
         request_id: &str,
@@ -358,9 +345,6 @@ impl Fleet {
         self.attach_reported_project_machine_for_test(id, "p", granted)
     }
 
-    /// [`Self::attach_reported_machine_for_test`] for a machine joining while
-    /// work waits: the dispatcher hears of the link as a real attach tells
-    /// it, so waiting entries are worked out again for the new machine.
     pub fn attach_joining_machine_for_test(
         &self,
         id: &str,
@@ -396,7 +380,6 @@ impl Fleet {
             .collect();
         let generation = connection.generation;
         self.lock_connections().insert(id.clone(), connection);
-        // A real executor announces its room as it attaches (cairn/7303).
         self.announce_room_for_test(&id, generation);
         receiver
     }

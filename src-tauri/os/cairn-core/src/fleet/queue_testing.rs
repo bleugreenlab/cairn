@@ -1,20 +1,13 @@
 use cairn_fleet::queue::*;
 
-/// Test seams on the fleet that drive this queue's own transitions. Kept here,
-/// off the executor wire path, because they change nothing a peer receives.
 #[cfg(any(test, feature = "test-utils"))]
 impl super::Fleet {
-    /// Put one command batch for `job_id` in the queue exactly as a real
-    /// dispatch leaves it: offered to the colocated executor attached at
-    /// `generation`, then claimed by it. For tests outside this crate that
-    /// need a running batch a job-level cancel must reach.
     pub fn claim_job_command_for_test(
         &self,
         request_id: &str,
         job_id: &str,
         generation: u64,
     ) -> tokio::sync::oneshot::Receiver<super::CellOutcome> {
-        // An agent's run batch, as `mcp::handlers::run` submits one.
         self.claim_job_work_for_test(
             request_id,
             job_id,
@@ -23,8 +16,6 @@ impl super::Fleet {
         )
     }
 
-    /// [`Self::claim_job_command_for_test`] at `priority`: a check lane of the
-    /// job at `ReviewCheck` or `WriteCheck`.
     pub fn claim_job_work_for_test(
         &self,
         request_id: &str,
@@ -105,9 +96,6 @@ impl super::Fleet {
         receiver
     }
 
-    /// Put one command batch in the queue as a request the colocated machine
-    /// refused for its project's provisioning hold, `holder` having taken it:
-    /// queued, claimed by nobody.
     pub fn decline_for_provisioning_for_test(
         &self,
         request_id: &str,

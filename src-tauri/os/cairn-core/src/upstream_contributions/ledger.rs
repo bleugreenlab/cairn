@@ -13,7 +13,7 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 #[cfg(not(test))]
 const CHUNK_SIZE: usize = 2000;
-// Small enough that every fixture comparison crosses a chunk boundary.
+// WHY: small enough that every fixture comparison crosses a chunk boundary.
 #[cfg(test)]
 const CHUNK_SIZE: usize = 2;
 
@@ -89,9 +89,7 @@ impl ProjectRefs {
 struct History {
     git: StoreGit,
     upstream: String,
-    // Newest first, restricted to fork landings that are not upstream by identity.
     commits: Vec<String>,
-    /// Called on the comparison's thread after each chunk of patch IDs.
     #[cfg(test)]
     after_chunk: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
@@ -611,11 +609,9 @@ async fn scan_history(
 
 struct Comparison {
     matches: Matches,
-    /// Every coverage key compared through the upstream tip after this scan.
     covered: Vec<String>,
 }
 
-/// A contribution whose combined `base..head` diff can be compared.
 struct Ranged {
     key: String,
     base: String,
@@ -623,7 +619,6 @@ struct Ranged {
     candidate: Candidate,
 }
 
-/// Subjects compared against one range of upstream commits.
 struct Group<'a> {
     landings: Vec<&'a String>,
     ranged: Vec<Ranged>,
@@ -642,8 +637,6 @@ fn upstream_range(
     Ok(git.output(&args)?.lines().map(str::to_owned).collect())
 }
 
-/// Upstream commits since the oldest unmarked landing's parent forked from
-/// upstream; `None` when no landing anchors the range.
 fn first_scan_range(
     git: &StoreGit,
     landings: &[String],
@@ -660,9 +653,6 @@ fn first_scan_range(
     upstream_range(git, upstream, lower.as_deref()).map(Some)
 }
 
-/// Landings and combined ranges in `coverage` were compared through `prior`, so
-/// they need only the upstream commits after it. Anything else, including every
-/// subject when `prior` is not an ancestor of the tip, gets the first-scan range.
 fn compare(
     history: &History,
     landings: &[String],
@@ -727,8 +717,6 @@ fn compare(
         "comparing fork landing patches"
     );
 
-    // Covered subjects stay covered: the tip is unchanged or they are compared
-    // incrementally. New subjects are covered once they have a full range.
     let mut covered: Vec<String> = old_landings
         .iter()
         .map(|landing| (*landing).clone())
@@ -771,8 +759,6 @@ fn compare(
         compared.push((fork_patches, combined_patches, range));
     }
 
-    // Keep only matches for patches of interest, rather than the entire upstream
-    // patch history, and read each upstream commit's patch ID once.
     let wanted: HashSet<_> = compared
         .iter()
         .flat_map(|(fork, combined, _)| {
@@ -804,7 +790,6 @@ fn compare(
         combined: Vec::new(),
     };
     for (fork_patches, combined_patches, range) in compared {
-        // Newest upstream commit first, as rev-list lists them.
         let mut found = HashMap::new();
         for sha in &range {
             if let Some(patch) = upstream_patches.get(sha) {

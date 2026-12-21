@@ -1,4 +1,3 @@
-//! Application entry points for durable attention delivery.
 use super::attention::AttentionEvent;
 use super::attention_push::{Boundary, Wake};
 use super::Orchestrator;
@@ -41,7 +40,6 @@ pub(crate) async fn push_to_issue_watchers(
     )
     .await
 }
-/// `occurrence` names the operator message the catch-up is for.
 pub(crate) async fn create_catchup_pushes_for_watchers(
     db: &LocalDb,
     child_uri: &str,
@@ -83,8 +81,6 @@ pub async fn render_pushes_resolved(
         .await
 }
 
-/// Publish atomically in the destination store. Repeating the handoff after a
-/// crash cannot duplicate a pending or successfully carried generation.
 pub(crate) async fn publish_queue_summary(
     db: &LocalDb,
     recipient: &str,
@@ -105,8 +101,8 @@ pub(crate) async fn publish_queue_summary(
         let content = content.clone();
         let fingerprint = fingerprint.clone();
         Box::pin(async move {
-            // A slower publisher may hold a snapshot older than the generation
-            // another sweep already handed off. Never supersede it backwards.
+            // WHY: a slower publisher may hold a snapshot older than the generation
+            // another sweep already handed off, so never supersede it backwards.
             let mut latest = conn
                 .query(
                     "SELECT content_ref FROM attention_pushes WHERE recipient=?1 AND key=?2
@@ -141,8 +137,8 @@ pub(crate) async fn publish_queue_summary(
                 ).await?;
                 return Ok((false, true));
             }
-            // Publication can reconcile legacy prose or stale members without
-            // advancing the carrier generation. Invalidate any captured receipt.
+            // WHY: publication can reconcile legacy prose or stale members without
+            // advancing the carrier generation, so any captured receipt is invalidated.
             conn.execute(
                 "UPDATE attention_pushes SET content_ref=?1,generation=generation+1
                  WHERE recipient=?2 AND key=?3 AND fingerprint=?4
@@ -176,7 +172,6 @@ pub(crate) async fn publish_queue_summary(
     .map_err(|e| e.to_string())
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -198,8 +193,6 @@ pub mod testing {
         cairn_core_base::storage::migrated_test_db("attention-delivery.db").await
     }
 
-    /// Parent issue + watcher job, child issue-1 with a child job + run, and a
-    /// watcher subscription to the child issue.
     pub async fn seed(
         db: &LocalDb,
         sub_state: &str,
@@ -304,7 +297,6 @@ mod tests {
             .remove(0);
         assert_eq!(first.wake, Wake::Passive);
         assert!(!push::has_pending_waking_live(&db, "watcher").await.unwrap());
-        // Seed rendering is repeatable, not an acknowledgement.
         for _ in 0..2 {
             assert_eq!(
                 push::pending_queue_placement_text(&db, "watcher")
@@ -326,7 +318,6 @@ mod tests {
             1
         );
 
-        // A changed generation uses attention's ordinary same-key coalescing.
         summary.generation = 2;
         summary.text = "cairn/2 moved to queued 1.".into();
         assert_eq!(
@@ -380,8 +371,6 @@ mod tests {
                     .unwrap(),
                 (false, true)
             );
-            // Failed process handoff restores both event and receipt; the
-            // exact same generation becomes retryable without a synthetic chat.
             push::revert_delivery(&db, "queue-carry").await.unwrap();
             assert_eq!(
                 publish_queue_summary(&db, "watcher", "owner", &summary)
@@ -398,7 +387,6 @@ mod tests {
         }
     }
 
-    /// One post in the corpus, authored by an agent home.
     async fn seed_post(db: &LocalDb, title: &str, content: &str) -> crate::models::Post {
         use cairn_common::identity::{
             Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
@@ -439,10 +427,6 @@ mod tests {
         .await
         .unwrap()
     }
-    /// Posts reach their readers through the fact log now, so nothing writes a
-    /// `post:` push any more. One still pending from before the upgrade drains
-    /// like any push whose prefix the engine does not know: a reference-only
-    /// header, never an error.
     #[tokio::test]
     async fn a_legacy_post_push_still_drains_with_its_reference() {
         let db = migrated_db().await;
@@ -482,8 +466,6 @@ mod tests {
             );
         }
     }
-    /// Gives `child-job` a branch and records `plan` as its newest wave's plan:
-    /// a checks wake speaks about the head that plan judged.
     async fn record_wave_plan(db: &LocalDb, plan: &crate::execution::checks_turn_end::WavePlan) {
         db.execute(
             "UPDATE jobs SET branch = 'child-branch' WHERE id = 'child-job'",
@@ -504,7 +486,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A plan at `head` on `tree` that selected each `(check, input hash)`.
     fn planned(
         head: &str,
         tree: &str,
@@ -535,9 +516,6 @@ mod tests {
         }
     }
 
-    /// The delivery seam for CAIRN-3848: a checks wake carries the verdicts, so
-    /// the agent it rouses learns which lane went red and what failed in it
-    /// rather than being sent to a resource to find out.
     #[tokio::test]
     async fn checks_push_renders_the_verdicts_instead_of_a_pointer() {
         let db = migrated_db().await;
@@ -589,10 +567,6 @@ mod tests {
         );
         assert!(rendered.contains("✓ passing: rust-fmt"), "{rendered}");
     }
-    /// cairn://posts/547: `migrations` went red at an earlier commit, and the
-    /// head's config declares it with a key the running build does not read. The
-    /// delivered wake reads the head's unsupported set from the wave's recorded
-    /// plan and says what `/checks` says, instead of the earlier tree's red.
     #[tokio::test]
     async fn checks_push_lists_a_heads_unsupported_check_by_its_notice_not_an_old_red() {
         let db = migrated_db().await;
@@ -712,7 +686,6 @@ mod tests {
         );
         assert!(!mismatched.contains("PR #42"), "{mismatched}");
     }
-    /// Subscribe `job_id` to the child issue (`CHILD_URI`).
     async fn add_issue_sub(db: &LocalDb, job_id: &str) {
         let job_id = job_id.to_string();
         db.write(move |conn| {
@@ -735,8 +708,6 @@ mod tests {
     async fn push_to_issue_watchers_excludes_producing_node() {
         use crate::orchestrator::attention_push::list_pending;
         let db = migrated_db().await;
-        // 'watcher' is subscribed to the child issue; subscribe the producing
-        // node 'child-job' to the same issue so the exclusion is exercised.
         seed(&db, "active", None, None).await;
         add_issue_sub(&db, "child-job").await;
 
@@ -761,13 +732,8 @@ mod tests {
             watcher[0].content_ref,
             "cairn://p/proj/2/1/planner/questions/q-1"
         );
-        // The producing node never receives its own push.
         assert!(list_pending(&db, "child-job").await.unwrap().is_empty());
     }
-    /// The CAIRN-3293 specimen shape: a child issue is parented to the
-    /// coordinator's issue and produces a gate, while no `wake_subscriptions` row
-    /// exists anywhere. Before the recipient was derived, no push row was ever
-    /// created and the gate waited until a human noticed.
     #[tokio::test]
     async fn a_gate_reaches_the_coordinator_with_no_subscription_row() {
         use crate::orchestrator::attention_push::list_pending;
@@ -796,23 +762,13 @@ mod tests {
         assert_eq!(watcher.len(), 1, "the coordinating node receives the gate");
         assert_eq!(watcher[0].wake, Wake::Wake);
         assert_eq!(watcher[0].content_ref, "cairn://p/proj/2/1/planner/plan");
-        // The child's own node is still excluded from its own gate.
         assert!(list_pending(&db, "child-job").await.unwrap().is_empty());
     }
-    /// The existing-install shape behind migration `0130`: a superseded
-    /// coordinator that still holds a seeded child-attention row. While that row
-    /// exists it stays in the watcher set and the push creators write it a row for
-    /// a child it no longer owns. `muted` is not a free pass — it only makes the
-    /// row `passive`, which still rides along the next time that job runs. This is
-    /// why the migration deletes `muted` seeded defaults and not just `active`
-    /// ones; with the row gone, the derivation names the successor alone.
     #[tokio::test]
     async fn a_superseded_coordinators_seeded_row_is_what_keeps_it_watching() {
         use crate::orchestrator::attention_push::list_pending;
         let db = migrated_db().await;
         seed(&db, "active", None, None).await;
-        // `watcher` is the retired coordinator holding a muted seeded default;
-        // `successor` is the newer execution's coordinator on the same parent.
         db.execute_script(
             "DELETE FROM wake_subscriptions;
              UPDATE issues SET parent_issue_id = 'parent' WHERE id = 'issue-1';
@@ -839,8 +795,6 @@ mod tests {
         .await
         .unwrap();
 
-        // Pre-migration: the stale row draws a passive ride-along for a child the
-        // retired coordinator no longer drives.
         let stale = list_pending(&db, "watcher").await.unwrap();
         assert_eq!(stale.len(), 1, "the lingering row is what causes this");
         assert_eq!(stale[0].wake, Wake::Passive);
@@ -850,8 +804,6 @@ mod tests {
             "the live coordinator is roused either way"
         );
 
-        // What migration 0130 does. Clear the pushes too, so what follows can only
-        // come from a fresh creation.
         db.execute_script(
             "DELETE FROM wake_subscriptions WHERE id = 'seeded';
              DELETE FROM attention_pushes;
@@ -926,8 +878,6 @@ mod tests {
             assert_eq!(watcher[0].content_ref, CHILD_URI);
         }
     }
-    /// Stamp the fixture's child issue merged at `merged_at`, then announce it
-    /// the way the recompute sweep does when it crosses the terminal edge.
     async fn resolve_child(orch: &Orchestrator, merged_at: i64, updated_at: i64) {
         use crate::models::{IssueAttention, IssueStatus};
         use crate::orchestrator::attention::{AttentionEvent, AttentionFact};
@@ -958,7 +908,6 @@ mod tests {
         )
         .unwrap();
     }
-    /// Every live `resolved:` push for the fixture child, as (id, fingerprint).
     async fn resolved_pushes(orch: &Orchestrator, recipient: &str) -> Vec<(String, String)> {
         orch.db
             .local
@@ -972,8 +921,6 @@ mod tests {
             .await
             .unwrap()
     }
-    /// Seal every pending push for `recipient`, standing in for the watcher
-    /// having actually run and received them.
     async fn deliver_pending(orch: &Orchestrator, recipient: &str) {
         orch.db
             .local
@@ -985,13 +932,6 @@ mod tests {
             .await
             .unwrap();
     }
-    /// Two genuine resolutions inside one second are still two resolutions.
-    ///
-    /// The instants are whole seconds, so both carry `merged_at = 100` and a
-    /// timestamp alone cannot tell them apart. The generation can: `unresolve`
-    /// bumps it, so the second resolution supersedes the still-pending notice
-    /// with a key naming the resolution that now stands rather than being
-    /// silently absorbed into the first (CAIRN-4767).
     #[tokio::test]
     async fn two_resolutions_in_the_same_second_supersede_to_the_standing_one() {
         let db = migrated_db().await;
@@ -1020,14 +960,6 @@ mod tests {
             pushes[0]
         );
     }
-    /// The case a whole-second key could not express: resolve, **deliver**,
-    /// reopen, re-resolve — all sharing one wall-clock timestamp.
-    ///
-    /// With the notice already delivered there is no pending row to supersede,
-    /// so the fingerprint is the only thing standing between a genuine second
-    /// resolution and silence. Keyed on the instant alone the two are
-    /// indistinguishable and the coordinator is never told the child resolved
-    /// again; the generation is what separates them.
     #[tokio::test]
     async fn a_re_resolution_sharing_a_second_with_a_delivered_one_is_still_announced() {
         let db = migrated_db().await;
@@ -1045,7 +977,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // Byte-identical instant to the resolution already delivered.
         resolve_child(&orch, 100, 100).await;
 
         let pushes = resolved_pushes(&orch, "watcher").await;
@@ -1060,10 +991,6 @@ mod tests {
             "and it must carry its own generation"
         );
     }
-    /// A resolution notice whose child was reopened before the watcher drained
-    /// must stop delivering. Its referent IS the terminal status, so once that
-    /// is gone there is nothing left to report, and delivering would wake a
-    /// coordinator to announce a merge that no longer exists.
     #[tokio::test]
     async fn a_resolution_notice_stops_delivering_once_the_child_reopens() {
         use crate::orchestrator::attention_push::{list_pending, list_pending_live};
@@ -1311,9 +1238,6 @@ mod tests {
             1
         );
     }
-    /// Insert a `child-job` turn on its run with one chat event, so
-    /// `count_job_chat_turns` sees one more turn. The turn carries its job id as
-    /// every production turn writer stamps it; the count keys on `turns.job_id`.
     async fn add_chat_turn(db: &LocalDb, turn_id: &str, seq: i64) {
         let turn_id = turn_id.to_string();
         db.write(move |conn| {
@@ -1337,7 +1261,6 @@ mod tests {
         .await
         .unwrap();
     }
-    /// Undelivered catch-up pushes for a recipient.
     async fn pending_catchup(
         db: &LocalDb,
         recipient: &str,
@@ -1349,8 +1272,6 @@ mod tests {
             .filter(|p| p.key.starts_with("catchup:"))
             .collect()
     }
-    /// Insert a carrying event, stamp the pushes delivered, and advance their
-    /// read cursors in one transaction — the real delivery seam.
     async fn deliver(db: &LocalDb, push_ids: &[String], event_id: &str, seq: i64) {
         let push_ids = push_ids.to_vec();
         let event_id = event_id.to_string();
@@ -1386,7 +1307,7 @@ mod tests {
     async fn user_child_message_creates_one_passive_catchup_push() {
         let db = migrated_db().await;
         seed(&db, "active", None, None).await;
-        add_chat_turn(&db, "t1", 1).await; // tail = 1
+        add_chat_turn(&db, "t1", 1).await;
         create_catchup_push(&db, "watcher", &child_node_uri())
             .await
             .unwrap();
@@ -1394,7 +1315,6 @@ mod tests {
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].wake, Wake::Passive);
         assert_eq!(pushes[0].key, "catchup:child-job");
-        // No prior cursor -> one turn of lead-in (tail - 1 = 0).
         assert!(pushes[0].content_ref.ends_with("/chat?offset=0"));
         assert!(
             !crate::orchestrator::attention_push::has_pending_waking_live(&db, "watcher")
@@ -1403,11 +1323,6 @@ mod tests {
             "a passive catch-up push never wakes an idle parent"
         );
     }
-    /// End to end on the shape that broke (CAIRN-3712): a `plan>coordinator`
-    /// graph whose two nodes were minted in one pass and share a `created_at`. A
-    /// user message on a child the coordinator spawned addresses the catch-up to
-    /// the COORDINATOR; the upstream planner is not woken for work it never
-    /// delegated.
     #[tokio::test]
     async fn child_catchup_reaches_the_coordinator_that_spawned_it() {
         let db = migrated_db().await;
@@ -1456,17 +1371,14 @@ mod tests {
         use crate::orchestrator::attention_push::read_cursor;
         let db = migrated_db().await;
         seed(&db, "active", None, None).await;
-        add_chat_turn(&db, "t1", 1).await; // message moment: T0 = 1
+        add_chat_turn(&db, "t1", 1).await;
         create_catchup_push(&db, "watcher", &child_node_uri())
             .await
             .unwrap();
-        // The child works on before the parent resumes: T1 = 3.
         add_chat_turn(&db, "t2", 2).await;
         add_chat_turn(&db, "t3", 3).await;
         let pushes = pending_catchup(&db, "watcher").await;
         assert_eq!(pushes.len(), 1);
-        // Window start frozen at creation (T0 - 1 = 0); the end is open and read
-        // at delivery, so the gap turns are included for free.
         assert!(pushes[0].content_ref.ends_with("/chat?offset=0"));
         deliver(&db, std::slice::from_ref(&pushes[0].id), "carry-1", 100).await;
         assert_eq!(
@@ -1482,7 +1394,7 @@ mod tests {
         seed(&db, "active", None, None).await;
         add_chat_turn(&db, "t1", 1).await;
         add_chat_turn(&db, "t2", 2).await;
-        add_chat_turn(&db, "t3", 3).await; // T1 = 3
+        add_chat_turn(&db, "t3", 3).await;
         create_catchup_push(&db, "watcher", &child_node_uri())
             .await
             .unwrap();
@@ -1493,9 +1405,8 @@ mod tests {
             Some(3)
         );
 
-        // More child turns, then a SECOND user→child message.
         add_chat_turn(&db, "t4", 4).await;
-        add_chat_turn(&db, "t5", 5).await; // tail = 5
+        add_chat_turn(&db, "t5", 5).await;
         create_catchup_push(&db, "watcher", &child_node_uri())
             .await
             .unwrap();
@@ -1522,7 +1433,6 @@ mod tests {
             .unwrap();
         let id = pending_catchup(&db, "watcher").await[0].id.clone();
 
-        // Deliver, then force the carrying transaction to roll back.
         let res = db
             .write(move |conn| {
                 let id = id.clone();
@@ -1555,8 +1465,6 @@ mod tests {
             .await;
         assert!(res.is_err());
 
-        // Event, stamp, and cursor advance roll back together: catch-up redelivers
-        // against the OLD (absent) cursor.
         assert_eq!(
             read_cursor(&db, "watcher", "child-job").await.unwrap(),
             None
@@ -1568,12 +1476,8 @@ mod tests {
         use crate::orchestrator::attention_push::read_cursor;
         let db = migrated_db().await;
         seed(&db, "active", None, None).await;
-        // The addressed child node's job (child-job) has 2 chat turns.
         add_chat_turn(&db, "t1", 1).await;
         add_chat_turn(&db, "t2", 2).await;
-        // A sub-task job on the SAME issue accrues its own turns on its own run.
-        // node chat (job-scoped) never shows these, so the cursor must not count
-        // them — issue-scoped counting (the bug) would have reported 4.
         db.execute_script(
             "INSERT INTO jobs(id, project_id, issue_id, parent_job_id, uri_segment, status, current_session_id, created_at, updated_at)
                VALUES('task-job','p','issue-1','child-job','explore','running','sess3',1,1);
@@ -1603,21 +1507,10 @@ mod tests {
             "cursor counts only the addressed job's turns, not the issue's sub-task runs"
         );
     }
-    /// The child job's own launch prompt: the issue description its coordinator
-    /// wrote, stored as the job's first `user` event by `prepare_job`. Verbatim
-    /// head of the CAIRN-3386 builder's launch event.
     const LAUNCH_PROMPT: &str = "# Check cells fail preparation: `bun i` exits 127, bun not on the PATH the executor gives setup commands\n\nEvery rust-lint/rust-tests review check since the 2026-08-01 05:17 UTC rebuild reports 'Cairn could not prepare a working environment for this check.'";
-    /// A delegated artifact payload delivered into a review node's user slot by
-    /// the delegation runtime. Verbatim head of the CAIRN-3381 review node's
-    /// delivery event; hundreds of rows in the live database share the shape.
     const ARTIFACT_PAYLOAD: &str = "**create-pr**\n\n```json\n{\n  \"body\": \"## What was wrong\\n\\n`cairn check run <suite>` refused from an agent shell before doing anything.\",\n  \"title\": \"check: pass CAIRN_RUN_ID into agent shells\"\n}\n```";
-    /// A machinery resume: Cairn's own note to a node, carried into the same
-    /// user slot by `continue_job_impl` (`wake_upstream_after_checkpoint_failure`).
     const MACHINERY_RESUME: &str =
         "Checkpoint `checks` failed (exit 1) running `bun run check:rust`.";
-    /// Insert a `user` transcript event on the child job's run, in the shape
-    /// production stores it — serialized from the same struct the storage path
-    /// builds, so the fixture cannot drift from what actually lands in `data`.
     async fn add_transcript_user_event(
         db: &LocalDb,
         id: &str,
@@ -1659,13 +1552,9 @@ mod tests {
         .await
         .unwrap();
     }
-    /// Queue operator text at the child job without recording it in the
-    /// transcript — the state a busy child sits in until it claims the queue.
     async fn queue_operator_message(db: &LocalDb, id: &str, created_at: i64, content: &str) {
         insert_operator_message(db, id, created_at, None, content).await;
     }
-    /// Operator text that reached an idle child directly: recorded delivered on
-    /// arrival, because the resume it triggered carried it to the agent itself.
     async fn record_operator_send(db: &LocalDb, id: &str, created_at: i64, content: &str) {
         insert_operator_message(db, id, created_at, Some(created_at), content).await;
     }
@@ -1678,8 +1567,6 @@ mod tests {
     ) {
         insert_operator_message_for(db, "child-job", id, created_at, delivered_at, content).await;
     }
-    /// The same insert against an explicitly named job, for fixtures whose whole
-    /// point is which job the operator addressed.
     async fn insert_operator_message_for(
         db: &LocalDb,
         job_id: &str,
@@ -1714,7 +1601,6 @@ mod tests {
         .await
         .unwrap();
     }
-    /// `user` transcript events recorded across the child job's runs.
     async fn user_event_count(db: &LocalDb) -> i64 {
         db.query_one(
             "SELECT COUNT(*) FROM events e JOIN runs r ON r.id = e.run_id
@@ -1725,17 +1611,6 @@ mod tests {
         .await
         .unwrap()
     }
-    /// The CAIRN-3342 specimen. The operator messages a child node whose
-    /// coordinator has been superseded by a newer execution on the parent issue.
-    /// `issues.parent_job_id` still names the retired spawner, and it is still
-    /// perfectly resumable — what disqualifies it is that its execution is no
-    /// longer the parent's latest, so the child moves to the coordinator driving
-    /// the parent now.
-    ///
-    /// Supersession is an execution fact, not a recency one: a newer sibling root
-    /// job alone must never retire a spawner, because every node of one graph is
-    /// minted together and the coordinator's own upstream planner is such a
-    /// sibling.
     #[tokio::test]
     async fn operator_message_catchup_reaches_the_live_coordinator_not_the_spawner() {
         let db = migrated_db().await;
@@ -1790,9 +1665,6 @@ mod tests {
         assert_eq!(pending_catchup(&db, "watcher").await.len(), 1);
         assert!(pending_catchup(&db, "child-job").await.is_empty());
     }
-    /// Mute suppresses wakes, not facts (CAIRN-3238). A catch-up row is `Passive`
-    /// at creation — what a mute would downgrade a wake to anyway — so a muted
-    /// watcher still gets the ride-along.
     #[tokio::test]
     async fn a_muted_watcher_still_gets_the_passive_catchup() {
         let db = migrated_db().await;
@@ -1835,13 +1707,6 @@ mod tests {
             "messages the watcher has already seen are not repeated: {digest}"
         );
     }
-    /// The ordering the digest has to survive: the operator types at a **busy**
-    /// child, so the text is a pending queue row and nothing is in the transcript
-    /// yet. If the coordinator drains its catch-up in that gap — which it may,
-    /// since the push is passive and a builder turn is long — the push retires and
-    /// its read cursor advances, and nothing re-fires when the child finally
-    /// records the message. Reading the pending queue is what keeps that from
-    /// losing the operator's intervention permanently.
     #[tokio::test]
     async fn a_catchup_drained_before_the_child_reads_the_queue_still_names_the_message() {
         use crate::orchestrator::attention_push::read_cursor;
@@ -1862,9 +1727,6 @@ mod tests {
             "{digest}"
         );
 
-        // The coordinator drains before the child ever claims the queue: the push
-        // retires and the cursor advances past the child's tail, so this delivery
-        // was the only one that could have carried the message.
         let pushes = pending_catchup(&db, "watcher").await;
         deliver(&db, std::slice::from_ref(&pushes[0].id), "carry-1", 100).await;
         assert!(pending_catchup(&db, "watcher").await.is_empty());
@@ -1873,11 +1735,6 @@ mod tests {
             Some(1)
         );
     }
-    /// The claim is the node reading the message, not the watcher hearing about
-    /// it: a claimed row stays in the digest until the watcher's own read cursor
-    /// passes it, and stops being labelled as unread. Driven through the real
-    /// claim rather than a hand-built state, since the transition under test is
-    /// the claim's own.
     #[tokio::test]
     async fn a_message_claimed_but_not_yet_recorded_is_still_named() {
         let db = migrated_db().await;
@@ -1904,10 +1761,6 @@ mod tests {
             "{digest}"
         );
     }
-    /// Repeated text is repeated emphasis, not a duplicate. The operator really
-    /// does send the same short message twice, and two pending rows are two sends
-    /// — neither can be in the transcript yet, so nothing about them is redundant.
-    /// Content uniqueness across the digest would have hidden the second.
     #[tokio::test]
     async fn two_identical_operator_messages_are_two_messages() {
         let db = migrated_db().await;
@@ -1922,8 +1775,6 @@ mod tests {
 
         assert_eq!(digest.matches("please stop").count(), 2, "{digest}");
     }
-    /// The same repetition once one copy has been read: two sends are two
-    /// messages, and only the one the node has not reached is labelled unread.
     #[tokio::test]
     async fn a_repeated_message_is_named_once_per_send() {
         let db = migrated_db().await;
@@ -1933,7 +1784,6 @@ mod tests {
         crate::messages::queued::claim_all_for_job_async(&db, "child-job")
             .await
             .unwrap();
-        // A second send of the same text, still sitting in the queue.
         queue_operator_message(&db, "q-2", 310, "please stop").await;
 
         let digest = catchup_operator_digest(&db, "watcher", "child-job")
@@ -1942,13 +1792,6 @@ mod tests {
 
         assert_eq!(digest.matches("please stop").count(), 2, "{digest}");
     }
-    /// The CAIRN-3390 specimen set. Everything Cairn delivers to a node lands in
-    /// the same `user` slot the operator's own typing does — the job's launch
-    /// prompt (the issue description its coordinator wrote), a delegated artifact
-    /// payload handed to a review node, a machinery resume note — so a digest
-    /// built from that slot told each coordinator "the operator sent" over its own
-    /// words. Authorship, not role, decides: only the send recorded in the
-    /// operator-message record is named.
     #[tokio::test]
     async fn machinery_user_events_are_never_attributed_to_the_operator() {
         let db = migrated_db().await;
@@ -1957,9 +1800,6 @@ mod tests {
         add_transcript_user_event(&db, "u-launch", 10, 300, LAUNCH_PROMPT).await;
         add_transcript_user_event(&db, "u-payload", 11, 310, ARTIFACT_PAYLOAD).await;
         add_transcript_user_event(&db, "u-machinery", 12, 320, MACHINERY_RESUME).await;
-        // The operator resumes the child past its session limit. The transcript
-        // event this stores is indistinguishable from the three above; the record
-        // of who typed it is the row.
         add_transcript_user_event(&db, "u-operator", 13, 330, "^").await;
         record_operator_send(&db, "q-1", 330, "^").await;
 
@@ -1981,9 +1821,6 @@ mod tests {
             "a machinery resume note is not an operator message: {digest}"
         );
     }
-    /// The attribution half of the same rule: with nothing operator-authored to
-    /// report, the digest is absent rather than a header over machinery text. The
-    /// chat window that follows still carries those turns as context.
     #[tokio::test]
     async fn a_child_with_only_machinery_user_events_has_no_digest() {
         let db = migrated_db().await;
@@ -2034,9 +1871,6 @@ mod tests {
             );
         }
     }
-    /// Catch-up carries the bounded operator-message digest inline and leaves the
-    /// potentially enormous chat window behind its canonical URI for an on-demand
-    /// read.
     #[tokio::test]
     async fn rendered_catchup_leads_with_the_operator_digest() {
         let db = migrated_db().await;
@@ -2068,19 +1902,6 @@ mod tests {
             "{rendered}"
         );
     }
-    /// The CAIRN-4608 specimen, end to end through the fan-out that produced it:
-    /// the `general` thread session watching child issue 4602, whose Builder job
-    /// the operator resumed by hand twice with `^`. Both `queued_messages` rows
-    /// carry the CHILD's job id and were delivered to it in the same second.
-    ///
-    /// Driven through [`create_catchup_pushes_for_watchers`] and the real render
-    /// rather than by calling the digest with a hand-picked pair of ids, so what
-    /// decides the attribution is the durable relationship itself: a child whose
-    /// parent is a thread, resolved to that thread's live session. Reporting
-    /// these as messages to the thread is worse than omitting them — after a
-    /// compaction the prompt is the authoritative context a rebuilt session
-    /// reads, so the collapse invites the thread to answer messages it never
-    /// received while hiding that the operator was nudging a wedged child.
     #[tokio::test]
     async fn a_childs_operator_messages_are_never_attributed_to_the_watching_thread() {
         const THREAD_JOB: &str = "f6d3eaa4-54e8-4748-8740-610a96efe292";
@@ -2112,8 +1933,6 @@ mod tests {
         ))
         .await
         .unwrap();
-        // Two hand-typed resumes, delivered to the child in the second they were
-        // typed — the child read them, the thread never did.
         insert_operator_message_for(
             &db,
             CHILD_JOB,
@@ -2157,14 +1976,6 @@ mod tests {
             "both sends survive, once each: {rendered}"
         );
     }
-    /// The audience rule's other arm, pinned as the guard it is rather than as a
-    /// shipped path. Nothing creates a catch-up for a node's own chat — the
-    /// fan-out excludes jobs on the addressed node's own issue, and the
-    /// operator's text to a resumed job arrives as its own prompt section
-    /// through the queue claim (the seam covered in
-    /// `execution::jobs::lifecycle`). Rows that DO belong to the reader would
-    /// therefore be direct address, and this holds the wording to that fact so it
-    /// cannot silently become false if the exclusion ever changes.
     #[tokio::test]
     async fn rows_belonging_to_the_reader_would_read_as_direct_not_child_context() {
         let db = migrated_db().await;
@@ -2177,8 +1988,6 @@ mod tests {
 
         assert!(digest.contains("stop and re-read the issue"), "{digest}");
     }
-    /// Insert the child job's launch event on its opening turn, in the shape
-    /// production stores it now that launch prompts are namespaced.
     async fn add_launch_event(db: &LocalDb, turn_id: &str, seq: i64, content: &str) {
         let turn_id = turn_id.to_string();
         let data = serde_json::json!({
@@ -2215,14 +2024,6 @@ mod tests {
         .await
         .unwrap();
     }
-    /// The CAIRN-3408 specimen, end to end through the surface that produced it.
-    ///
-    /// A thread files a child, so the child's launch prompt IS the thread's own
-    /// issue description. The thread then gets a passive catch-up whose window
-    /// opens at turn 1 (`offset=0`, what a brand-new child's cursor resolves to).
-    /// What must come back is the operator's message and no trace of the body the
-    /// recipient itself wrote — under threads that echo is a per-turn context tax
-    /// paid forever.
     #[tokio::test]
     async fn rendered_catchup_never_echoes_the_recipients_own_launch_prompt() {
         let db = migrated_db().await;
@@ -2261,7 +2062,6 @@ mod tests {
         use crate::orchestrator::attention_push::read_cursor;
         let db = migrated_db().await;
         seed(&db, "active", None, None).await;
-        // The node job (child-job) has 1 turn; the addressed sub-task job has 2.
         add_chat_turn(&db, "t1", 1).await;
         db.execute_script(
             "INSERT INTO jobs(id, project_id, issue_id, parent_job_id, uri_segment, status, current_session_id, created_at, updated_at)
@@ -2280,8 +2080,6 @@ mod tests {
         .await
         .unwrap();
 
-        // A user message directed at the sub-task URI must scope catch-up to the
-        // task's own chat, not the parent node's.
         let task_uri = format!("{CHILD_URI}/1/builder/task/explore");
         create_catchup_push(&db, "watcher", &task_uri)
             .await
@@ -2289,7 +2087,6 @@ mod tests {
         let pushes = pending_catchup(&db, "watcher").await;
         assert_eq!(pushes.len(), 1);
         assert_eq!(pushes[0].key, "catchup:task-job");
-        // Renders the task chat; start = task tail - 1 = 1 (task has 2 turns).
         assert!(
             pushes[0]
                 .content_ref

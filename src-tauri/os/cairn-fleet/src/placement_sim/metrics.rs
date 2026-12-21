@@ -1,4 +1,3 @@
-//! Split-pooled metrics and closed-world safety gates.
 use super::engine::TraceRun;
 use cairn_common::executor_protocol::PlacementWorkClass;
 use cairn_common::wire_vocabulary::CellPriority;
@@ -40,21 +39,16 @@ pub struct Metrics {
     pub shared_memory_refusals: u64,
     pub headroom_holds_lost: u64,
     pub headroom_reasks: u64,
-    /// Ordinary (non-reserve) offers the executor refused at delivery because its room no longer
-    /// fit the offered Need; counted per refused offer, so one entry can count more than once.
     pub offers_refused_at_delivery: u64,
     pub offers_refused_at_delivery_by_class: BTreeMap<String, u64>,
     pub grouped_host_busy_seconds: f64,
     pub dispatcher_cpu_us_per_decision: f64,
-    /// Audited actual starts: the denominator the regression count is read against.
     pub memory_safety_starts: u64,
     pub memory_safety_starts_by_class: BTreeMap<String, u64>,
-    /// Starts where an admissible host strictly dominated the chosen one under the frozen order.
     pub memory_safety_regressions: u64,
     pub memory_safety_regressions_by_class: BTreeMap<String, u64>,
     pub memory_safety_regression_delta: f64,
     pub memory_safety_regression_delta_by_class: BTreeMap<String, f64>,
-    /// Arrivals whose single terminal outcome is a successful completion; retries never count.
     pub completed_entries: u64,
     pub completed_entries_by_class: BTreeMap<String, u64>,
     pub completion_shortfall_delta: f64,
@@ -290,7 +284,6 @@ pub fn gates(
     }
     failures
 }
-/// Gate family and metric family of each comparison against the same seed's frozen baseline.
 const BASELINE_GATES: [(&str, &str); 2] = [
     (
         "memory_safety_regression_increase",
@@ -301,8 +294,6 @@ const BASELINE_GATES: [(&str, &str); 2] = [
         "completion_shortfall_delta",
     ),
 ];
-/// In `BASELINE_GATES` order: candidate regressions minus baseline regressions, and baseline
-/// completions minus candidate completions, as a total and for every work class.
 fn baseline_deltas(m: &Metrics, base: &Metrics) -> [(f64, BTreeMap<String, f64>); 2] {
     fn difference(
         (left, left_by): (u64, &BTreeMap<String, u64>),
@@ -399,7 +390,6 @@ pub const ADMISSION_KINDS: [&str; 24] = [
     "stranded",
     "early_expiration",
 ];
-/// Wire prefixes of the maps keyed by work class; every class is always emitted.
 const WORK_CLASS_MAPS: [&str; 6] = [
     "offers_refused_at_delivery",
     "memory_safety_starts",
@@ -436,7 +426,6 @@ const MAP_PREFIXES: [(&str, &str); 11] = [
     ("max_starvation_by_class", "max_starvation_ms"),
     ("wait_p95_by_class", "wait_p95_ms"),
 ];
-/// Fills every delta against the same seed's frozen baseline; the baseline itself scores zero.
 pub fn set_baseline_deltas(metrics: &mut Metrics, baseline: &Metrics) {
     let [(regressions, regressions_by_class), (shortfall, shortfall_by_class)] =
         baseline_deltas(metrics, baseline);
@@ -520,7 +509,6 @@ pub fn deserialize_wire<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Metrics, D::Error> {
     let wire = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
-    // A frozen baseline lacking a metric must refuse, never read it as zero.
     if let Some(missing) = flat(&Metrics::default())
         .map_err(serde::de::Error::custom)?
         .into_keys()
