@@ -17,6 +17,36 @@ const TENET_SUPERSEDES: KeySpec = KeySpec::new(
     KeyType::Any,
     "the approved tenets this one replaces once approved: one number, or a list such as [1355, 1431] naming every rule it ends, including one that existed only to work around what it replaces; each must be approved and still in force, and one that is not refuses the whole proposal",
 );
+const TENET_PARENT: KeySpec = KeySpec::new(
+    "parent",
+    KeyType::Any,
+    "the approved tenet this one sits under, by number (1555) or canonical URI, in this project only; a strict tree, so a cycle is refused. On a patch it files or re-files the tenet at once, by any thread in the project, and clears its review mark; null unfiles it. Not with root, and never on a Root",
+);
+const TENET_ROOT: KeySpec = KeySpec::new(
+    "root",
+    KeyType::Bool,
+    "true places the tenet at the top of the tree as a Root, read in every run's orientation; on an approved tenet, true or false goes to the operator as a revision with the same statement (needs reason), and its place stands until he answers. Not with parent",
+);
+const TENET_GOVERNS: KeySpec = KeySpec::new(
+    "governs",
+    KeyType::Any,
+    "what the tenet governs, as a list of {kind, target} with kind uri (a cairn:// address), path, crate or symbol, at most 12; for display and blast-radius queries (?governs=), never retrieval ranking; replaces the whole list, [] clears it",
+);
+const TENET_BOUNDARY_WITH: KeySpec = KeySpec::new(
+    "boundary_with",
+    KeyType::Any,
+    "the tenets this one balances (shown as Balances #N on both sides): a number or URI, {tenet, note} with a one-line note, or a list of up to 4; approved or pending tenets of this project; replaces every pair this tenet is in, [] clears them",
+);
+const TENET_REVIEWED: KeySpec = KeySpec::new(
+    "reviewed",
+    KeyType::Bool,
+    "true: this approved tenet still holds as written after its parent was superseded or reworded; clears its review mark. Any thread in the project",
+);
+const TENET_PLACE_REASON: KeySpec = KeySpec::new(
+    "reason",
+    KeyType::Str,
+    "one line on why; required for a Root change on an approved tenet, which goes to the operator with it",
+);
 const TENET_WITHDRAW: KeySpec = KeySpec::new(
     "withdraw",
     KeyType::Bool,
@@ -71,6 +101,10 @@ pub(crate) const PROJECT_TENETS_CONTRACT: ResourceContract = ResourceContract {
         ProjectionSpec { key: "thread", values: "a thread name: only the tenets that thread proposed" },
         ProjectionSpec { key: "slug", values: "a migrated ruling's slug" },
         ProjectionSpec { key: "search", values: "case-insensitive statement substring" },
+        ProjectionSpec { key: "parent", values: "N (the approved tenets filed directly under #N), root (the approved Roots), or unfiled (approved tenets under no parent and not a Root)" },
+        ProjectionSpec { key: "governs", values: "a target or kind:target (uri, path, crate, symbol): the approved tenets that govern it, a path or address also matching tenets that govern an enclosing one; the blast-radius query" },
+        ProjectionSpec { key: "needs_review", values: "true: approved tenets whose parent was superseded or reworded since they were last reviewed" },
+        ProjectionSpec { key: "view", values: "tree: one level of the tenet tree without rationales (parent=root by default, N, or unfiled), each node with its descendant, contradicted and need-review counts" },
         ProjectionSpec { key: "offset", values: "N matching tenets skipped (a page's footer names the next page)" },
         ProjectionSpec { key: "limit", values: "N (default 50, max 200)" },
         ProjectionSpec { key: "format", values: "json for the full projection" },
@@ -80,10 +114,17 @@ pub(crate) const PROJECT_TENETS_CONTRACT: ResourceContract = ResourceContract {
     mutations: &[MutationSpec {
         mode: ChangeMode::Append,
         required: &[TENET_STATEMENT],
-        optional: &[TENET_RATIONALE, TENET_SUPERSEDES],
+        optional: &[
+            TENET_RATIONALE,
+            TENET_SUPERSEDES,
+            TENET_PARENT,
+            TENET_ROOT,
+            TENET_GOVERNS,
+            TENET_BOUNDARY_WITH,
+        ],
         authority: Authority::Anyone,
         label: "propose a tenet (threads only)",
-        example: "write({changes:[{target:\"cairn:@/tenets\",mode:\"append\",payload:{statement:\"Releases ship from main only.\",rationale:\"Why: ... Rejected: release branches, because ... Argued at cairn://p/PROJECT/N.\"}}]})",
+        example: "write({changes:[{target:\"cairn:@/tenets\",mode:\"append\",payload:{statement:\"Releases ship from main only.\",rationale:\"Why: ... Rejected: release branches, because ... Argued at cairn://p/PROJECT/N.\",parent:1555,governs:[{kind:\"path\",target:\"scripts/release\"}]}}]})",
     }],
 };
 
@@ -91,7 +132,7 @@ pub(crate) const PROJECT_TENET_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectTenet,
     uri_template: "cairn://p/{project}/tenets/{number}",
     name: "Tenet",
-    description: "One tenet by number (a migrated ruling's slug is an alias): its statement and rationale in force, the revision the verdict answered and the amendments since as diffs, any rewording awaiting the operator, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. The proposing thread amends it in place: a rationale change applies at once, a statement change applies at once while pending and goes to the operator as a rewording once approved; a different rule replacing it is a successor with supersedes. The proposing thread may also dismiss an evidence row that misreads the work. A rule an approved tenet ended but did not name is added to it by the operator in the desktop app's Tenets tab, never by an agent",
+    description: "One tenet by number (a migrated ruling's slug is an alias): its place in the tree (Root, or its parent breadcrumb, children and subtree health), what it governs and balances, any review its parent's change asks of it, its statement and rationale in force, the revision the verdict answered and the amendments since as diffs, any rewording awaiting the operator, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. The proposing thread amends it in place: a rationale change applies at once, a statement change applies at once while pending and goes to the operator as a rewording once approved; a different rule replacing it is a successor with supersedes. The proposing thread may also dismiss an evidence row that misreads the work. A rule an approved tenet ended but did not name is added to it by the operator in the desktop app's Tenets tab, never by an agent",
     read_projections: &[
         ProjectionSpec { key: "format", values: "json for the full projection" },
         ProjectionSpec {
@@ -129,6 +170,21 @@ pub(crate) const PROJECT_TENET_CONTRACT: ResourceContract = ResourceContract {
             label: "amend the tenet in place",
             authority: Authority::ProposingThread,
             example: "write({changes:[{target:\"cairn:@/tenets/1482\",mode:\"patch\",payload:{addition:\"The scheduled-measurement issue is cairn/8248, not cairn/8247.\",reason:\"wrong issue number\"}}]})",
+        },
+        MutationSpec {
+            mode: ChangeMode::Patch,
+            required: &[],
+            optional: &[
+                TENET_PARENT,
+                TENET_ROOT,
+                TENET_GOVERNS,
+                TENET_BOUNDARY_WITH,
+                TENET_REVIEWED,
+                TENET_PLACE_REASON,
+            ],
+            label: "place or annotate the tenet: file it under a parent, ask for a Root, set what it governs and balances, or record its review",
+            authority: Authority::Anyone,
+            example: "write({changes:[{target:\"cairn:@/tenets/1561\",mode:\"patch\",payload:{parent:1557,governs:[{kind:\"crate\",target:\"cairn-fleet\"}]}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Patch,

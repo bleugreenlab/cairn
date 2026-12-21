@@ -14,7 +14,8 @@ const COLUMNS: &str = "t.id, t.project_id, t.number, t.proposing_thread_id, t.sl
     t.status, t.verdict, t.comment, t.answered_by_json, t.answer_source, t.answered_at,
     t.origin, t.legacy_json, t.contradiction_alerted_at,
     t.proposer_principal_json, t.created_at, t.updated_at, t.rationale, t.revision,
-    t.answered_revision, t.answer_appearance_json";
+    t.answered_revision, t.answer_appearance_json, t.parent_tenet_id, t.is_root, t.placed_at,
+    t.placed_by_thread_id, t.needs_subtree_review_at, t.subtree_review_cause_tenet_id";
 
 pub(super) fn select_sql(filter: &str) -> String {
     format!("SELECT {COLUMNS} FROM {TABLE} t WHERE {filter}")
@@ -76,6 +77,14 @@ pub(super) fn decode(row: &cairn_db::turso::Row) -> DbResult<TenetRow> {
             .ok_or_else(|| DbError::Row("tenets.proposer_principal_json: missing".into()))?,
         created_at: row.i64(16)?,
         updated_at: row.i64(17)?,
+        structure: super::RowStructure {
+            parent_tenet_id: row.opt_text(22)?,
+            is_root: row.i64(23)? != 0,
+            placed_at: row.opt_i64(24)?,
+            placed_by_thread_id: row.opt_text(25)?,
+            needs_subtree_review_at: row.opt_i64(26)?,
+            subtree_review_cause_tenet_id: row.opt_text(27)?,
+        },
     })
 }
 
@@ -204,6 +213,8 @@ pub struct TenetView {
     pub rewording: Option<super::TenetRevision>,
     pub evidence: Vec<TenetEvidence>,
     pub thread_your_calls: i64,
+    #[serde(flatten)]
+    pub tree: super::TenetTreeFields,
 }
 
 pub fn answerer_label(
@@ -272,9 +283,18 @@ pub struct TenetFilter {
     pub thread_id: Option<String>,
     pub slug: Option<String>,
     pub search: Option<String>,
+    pub parent: Option<super::TreeParent>,
+    pub governs: Option<String>,
+    pub needs_review: bool,
     pub oldest_first: bool,
     pub offset: usize,
     pub limit: Option<usize>,
+}
+
+impl TenetFilter {
+    fn structural(&self) -> bool {
+        self.parent.is_some() || self.governs.is_some() || self.needs_review
+    }
 }
 
 struct ProjectFacts {
@@ -307,11 +327,16 @@ async fn project_views(
     db: &LocalDb,
     project_id: &str,
     rows: Vec<TenetRow>,
+    forest: Option<super::tree::Forest>,
 ) -> Result<Vec<TenetView>, String> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
     let facts = project_facts(db, project_id).await?;
+    let forest = match forest {
+        Some(forest) => forest,
+        None => super::tree::Forest::load(db, project_id, &facts.key).await?,
+    };
     let pid = project_id.to_string();
     let threads: HashMap<String, String> = db
         .query_all(
@@ -412,7 +437,14 @@ async fn project_views(
                 .iter()
                 .find(|revision| revision.state == super::RevisionState::Awaiting)
                 .cloned();
+            let tree = forest.fields(
+                &row,
+                rewording
+                    .as_ref()
+                    .map(|revision| revision.statement.as_str()),
+            );
             TenetView {
+                tree,
                 uri: uri.clone(),
                 project_key: facts.key.clone(),
                 proposing_thread: match &name {
@@ -602,7 +634,7 @@ pub async fn get(db: &LocalDb, project_id: &str, number: i64) -> Result<Option<T
         )
         .await
         .map_err(|error| format!("Failed to read tenet: {error}"))?;
-    Ok(project_views(db, project_id, rows)
+    Ok(project_views(db, project_id, rows, None)
         .await?
         .into_iter()
         .next())
@@ -639,6 +671,23 @@ pub async fn list_counted(
     filter: &TenetFilter,
 ) -> Result<(Vec<TenetView>, usize), String> {
     let mut rows = load_rows(db, "t.project_id = ?1", project_id.to_string()).await?;
+    let forest = if filter.structural() {
+        let facts = project_facts(db, project_id).await?;
+        let forest = super::tree::Forest::load(db, project_id, &facts.key).await?;
+        rows.retain(|row| {
+            filter
+                .parent
+                .is_none_or(|parent| forest.matches(&row.id, parent))
+                && filter
+                    .governs
+                    .as_deref()
+                    .is_none_or(|query| forest.governs_matches(&row.id, query))
+                && (!filter.needs_review || forest.needs_review(&row.id))
+        });
+        Some(forest)
+    } else {
+        None
+    };
     let search = filter.search.as_deref().map(str::to_lowercase);
     let awaiting = if filter.rewordings || filter.oldest_first {
         super::revisions::awaiting_by_tenet(db, project_id).await?
@@ -677,7 +726,7 @@ pub async fn list_counted(
     if let Some(limit) = filter.limit {
         rows.truncate(limit);
     }
-    Ok((project_views(db, project_id, rows).await?, total))
+    Ok((project_views(db, project_id, rows, forest).await?, total))
 }
 
 pub async fn for_thread(db: &LocalDb, thread_id: &str) -> Result<Vec<TenetView>, String> {
@@ -686,7 +735,7 @@ pub async fn for_thread(db: &LocalDb, thread_id: &str) -> Result<Vec<TenetView>,
     let Some(project_id) = rows.first().map(|row| row.project_id.clone()) else {
         return Ok(Vec::new());
     };
-    project_views(db, &project_id, rows).await
+    project_views(db, &project_id, rows, None).await
 }
 
 pub async fn pending_count(db: &LocalDb, project_id: &str) -> Result<i64, String> {

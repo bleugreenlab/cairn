@@ -180,3 +180,88 @@ mod amendments {
         assert!(page.contains("- Reason: tighter"), "{page}");
     }
 }
+
+mod place {
+    use cairn_core::tenets::testing::*;
+    use cairn_core::tenets::{parse_structure, propose_structured, Verdict};
+    use cairn_core_base::services::testing::CapturingEmitter;
+
+    async fn approved(
+        db: &cairn_core_base::storage::LocalDb,
+        statement: &str,
+        structure: serde_json::Value,
+    ) -> i64 {
+        let number = propose_structured(
+            db,
+            &CapturingEmitter::new(),
+            10,
+            &design(),
+            proposal(statement),
+            parse_structure(&structure, "prj", "payload.").unwrap(),
+        )
+        .await
+        .unwrap()
+        .number;
+        answer_with(db, number, by(Verdict::Yes, human()))
+            .await
+            .unwrap();
+        number
+    }
+
+    #[tokio::test]
+    async fn a_tenet_reads_with_its_place_in_the_tree() {
+        let db = fixture("tenets-place-read.db").await;
+        let top = approved(&db, "Agents organize.", serde_json::json!({"root": true})).await;
+        let balance = approved(
+            &db,
+            "The operator gates privileged acts.",
+            serde_json::json!({}),
+        )
+        .await;
+        let leaf = approved(
+            &db,
+            "Fleet placement is declared.",
+            serde_json::json!({
+                "parent": top,
+                "governs": [{"kind": "crate", "target": "cairn-fleet"}],
+                "boundary_with": {"tenet": balance, "note": "autonomy vs control"}
+            }),
+        )
+        .await;
+
+        let page =
+            cairn_resources::testing::tenets::read_entity(&db, "prj", &leaf.to_string(), &[])
+                .await
+                .unwrap();
+        let at = |needle: &str| {
+            page.find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {page}"))
+        };
+        assert!(at("## Place") < at("## Verdict"), "{page}");
+        assert!(
+            page.contains(&format!("- Under [#{top}](cairn://p/prj/tenets/{top})")),
+            "{page}"
+        );
+        assert!(page.contains("Governs: `crate:cairn-fleet`"), "{page}");
+        assert!(
+            page.contains(&format!("Balances [#{balance}](cairn://p/prj/tenets/{balance}): The operator gates privileged acts. — autonomy vs control")),
+            "{page}"
+        );
+
+        let root = cairn_resources::testing::tenets::read_entity(&db, "prj", &top.to_string(), &[])
+            .await
+            .unwrap();
+        assert!(root.contains("- **Root**"), "{root}");
+        assert!(root.contains("Children (1):"), "{root}");
+
+        let unfiled =
+            cairn_resources::testing::tenets::read_entity(&db, "prj", &balance.to_string(), &[])
+                .await
+                .unwrap();
+        assert!(unfiled.contains("- Unfiled:"), "{unfiled}");
+        assert!(
+            unfiled.contains(&format!("Balances [#{leaf}]")),
+            "read from either side: {unfiled}"
+        );
+    }
+}

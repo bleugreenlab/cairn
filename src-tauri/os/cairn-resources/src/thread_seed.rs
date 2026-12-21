@@ -3674,6 +3674,7 @@ mod tests {
             },
             created_at: 1_699_000_000,
             updated_at: 1_700_000_000,
+            structure: Default::default(),
         };
         TenetView {
             uri: format!("cairn://p/prj/tenets/{number}"),
@@ -3689,6 +3690,7 @@ mod tests {
             rewording: None,
             evidence: Vec::new(),
             thread_your_calls: 0,
+            tree: Default::default(),
             row,
         }
     }

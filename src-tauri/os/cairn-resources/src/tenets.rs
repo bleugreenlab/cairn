@@ -3,12 +3,14 @@ use cairn_uri::{build_project_tenets_uri, build_thread_uri};
 
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::tenets::{
-    RevisionState, TenetFilter, TenetRevision, TenetStatus, TenetView, Verdict,
+    Placement, RevisionState, TenetFilter, TenetPlace, TenetRevision, TenetStatus, TenetTree,
+    TenetView, TreeParent, Verdict,
 };
 use cairn_core_base::storage::LocalDb;
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
+const PLACE_CHILDREN_SHOWN: usize = 20;
 
 fn value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
     params
@@ -117,11 +119,198 @@ fn summary(view: &TenetView) -> String {
             rewording.revision, rewording.statement
         ));
     }
+    for line in place_lines(view) {
+        out.push_str(&format!("- {line}\n"));
+    }
     out.push_str(&format!("- Thread: {}\n", thread_link(view)));
     if let Some(slug) = &row.slug {
         out.push_str(&format!("- Slug: `{slug}`\n"));
     }
     out
+}
+
+fn tenet_link(number: i64, uri: &str) -> String {
+    format!("[#{number}]({uri})")
+}
+
+fn breadcrumb(place: &TenetPlace) -> String {
+    place
+        .ancestors
+        .iter()
+        .map(|ancestor| tenet_link(ancestor.number, &ancestor.uri))
+        .collect::<Vec<_>>()
+        .join(" › ")
+}
+
+fn governs_line(place: &TenetPlace) -> Option<String> {
+    (!place.governs.is_empty()).then(|| {
+        format!(
+            "Governs: {}",
+            place
+                .governs
+                .iter()
+                .map(|entry| format!("`{}`", entry.label()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+fn balances_line(place: &TenetPlace) -> Option<String> {
+    (!place.boundary_with.is_empty()).then(|| {
+        format!(
+            "Balances {}",
+            place
+                .boundary_with
+                .iter()
+                .map(|link| match &link.note {
+                    Some(note) => format!("{} ({note})", tenet_link(link.number, &link.uri)),
+                    None => tenet_link(link.number, &link.uri),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    })
+}
+
+fn review_line(place: &TenetPlace) -> Option<String> {
+    place.needs_subtree_review.as_ref().map(|review| {
+        format!(
+            "Needs review: its parent {} changed {}",
+            tenet_link(review.cause_number, &review.cause_uri),
+            cairn_core::internal::clock::age(review.at)
+        )
+    })
+}
+
+fn placement_line(view: &TenetView) -> Option<String> {
+    let place = &view.tree.place;
+    let proposed = view.row.status == TenetStatus::Proposed;
+    match place.placement {
+        Placement::Root if proposed => Some("Proposed as a **Root**".into()),
+        Placement::Root => Some("**Root**".into()),
+        Placement::Filed if proposed => Some(format!("Proposed under {}", breadcrumb(place))),
+        Placement::Filed => Some(format!("Under {}", breadcrumb(place))),
+        Placement::Unfiled => None,
+    }
+}
+
+fn place_lines(view: &TenetView) -> Vec<String> {
+    let place = &view.tree.place;
+    [
+        placement_line(view),
+        governs_line(place),
+        balances_line(place),
+        review_line(place),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn cascade_line(view: &TenetView) -> Option<String> {
+    let impact = view.tree.cascade_impact.as_ref()?;
+    let mut parts = Vec::new();
+    if !impact.folds.is_empty() {
+        parts.push(format!(
+            "folds {}",
+            impact
+                .folds
+                .iter()
+                .map(|number| format!("#{number}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if impact.affected_children_count > 0 {
+        let children = impact
+            .affected_children
+            .iter()
+            .map(|number| format!("#{number}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(match (view.row.status, impact.affected_children_count) {
+            (TenetStatus::Proposed, 1) => {
+                format!("1 child tenet moves under this one and will need review ({children})")
+            }
+            (TenetStatus::Proposed, n) => {
+                format!("{n} child tenets move under this one and will need review ({children})")
+            }
+            (_, 1) => format!("1 child tenet will need review ({children})"),
+            (_, n) => format!("{n} child tenets will need review ({children})"),
+        });
+    }
+    (!parts.is_empty()).then(|| format!("If approved: {}", parts.join("; ")))
+}
+
+fn render_place(view: &TenetView, out: &mut String) {
+    let place = &view.tree.place;
+    let tenets = build_project_tenets_uri(&view.project_key);
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(placement_line(view).unwrap_or_else(|| {
+        format!("Unfiled: under no parent and not a Root ({tenets}?parent=unfiled)")
+    }));
+    if !view.tree.children.is_empty() {
+        let shown: Vec<String> = view
+            .tree
+            .children
+            .iter()
+            .take(PLACE_CHILDREN_SHOWN)
+            .map(|child| {
+                format!(
+                    "  - {}: {}",
+                    tenet_link(child.number, &child.uri),
+                    child.statement
+                )
+            })
+            .collect();
+        let mut block = format!(
+            "Children ({}):\n{}",
+            view.tree.children.len(),
+            shown.join("\n")
+        );
+        if view.tree.children.len() > PLACE_CHILDREN_SHOWN {
+            block.push_str(&format!(
+                "\n  - all of them: {tenets}?parent={}",
+                view.row.number
+            ));
+        }
+        lines.push(block);
+    }
+    if place.descendant_count > view.tree.children.len()
+        || place.contradicted_count > 0
+        || place.review_needed_count > 0
+    {
+        lines.push(format!(
+            "Subtree: {} below · {} contradicted · {} need review",
+            place.descendant_count, place.contradicted_count, place.review_needed_count
+        ));
+    }
+    lines.extend(governs_line(place));
+    if !place.boundary_with.is_empty() {
+        for link in &place.boundary_with {
+            lines.push(format!(
+                "Balances {}: {}{}",
+                tenet_link(link.number, &link.uri),
+                link.statement,
+                link.note
+                    .as_deref()
+                    .map(|note| format!(" — {note}"))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    if let Some(line) = review_line(place) {
+        lines.push(format!(
+            "{line}. Clear it with `{{reviewed:true}}`, an amendment, `{{parent:N}}`, or a successor"
+        ));
+    }
+    lines.extend(cascade_line(view));
+    out.push_str("## Place\n\n");
+    for line in lines {
+        out.push_str(&format!("- {line}\n"));
+    }
+    out.push('\n');
 }
 
 pub(crate) async fn read_collection(
@@ -144,7 +333,17 @@ pub(crate) async fn collection_page(
     for param in params {
         if !matches!(
             param.key.as_str(),
-            "status" | "thread" | "slug" | "search" | "offset" | "limit" | "format"
+            "status"
+                | "thread"
+                | "slug"
+                | "search"
+                | "offset"
+                | "limit"
+                | "format"
+                | "parent"
+                | "governs"
+                | "needs_review"
+                | "view"
         ) {
             return Err(format!("Unsupported tenets query parameter: {}", param.key));
         }
@@ -167,8 +366,51 @@ pub(crate) async fn collection_page(
             .parse::<usize>()
             .map_err(|_| "tenets offset must be a whole number".to_string())?,
     };
-    let selection = cairn_core::tenets::status_filter(value(params, "status"))?;
+    let parent = value(params, "parent").map(TreeParent::parse).transpose()?;
+    let tree_view = match value(params, "view") {
+        None => false,
+        Some("tree") => true,
+        Some(other) => return Err(format!("tenets view must be tree, not {other}")),
+    };
     let project_id = project_id(db, project_key).await?;
+    if tree_view {
+        if let Some(param) = params.iter().find(|param| {
+            !matches!(
+                param.key.as_str(),
+                "view" | "parent" | "offset" | "limit" | "format"
+            )
+        }) {
+            return Err(format!(
+                "view=tree takes parent, offset, limit and format, not {}",
+                param.key
+            ));
+        }
+        let parent = parent.unwrap_or(TreeParent::Root);
+        let tree = cairn_core::tenets::tree(db, &project_id, parent, offset, limit).await?;
+        let body = if json {
+            serde_json::to_string(&tree).map_err(|error| error.to_string())?
+        } else {
+            render_tree(project_key, parent, &tree)
+        };
+        return Ok(RecordPage {
+            body,
+            noun: "tenets",
+            offset,
+            limit,
+            shown: tree.nodes.len(),
+            total: Some(tree.total),
+            more: false,
+            prelude_lines: None,
+            unit_ends: None,
+            continue_at: None,
+        });
+    }
+    let needs_review = match value(params, "needs_review") {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(other) => return Err(format!("needs_review must be true or false, not {other}")),
+    };
+    let selection = cairn_core::tenets::status_filter(value(params, "status"))?;
     let thread_id = match value(params, "thread") {
         None => None,
         Some(name) => Some(
@@ -180,6 +422,9 @@ pub(crate) async fn collection_page(
         thread_id,
         slug: value(params, "slug").map(str::to_string),
         search: value(params, "search").map(str::to_string),
+        parent,
+        governs: value(params, "governs").map(str::to_string),
+        needs_review,
         offset,
         limit,
         ..selection
@@ -224,6 +469,52 @@ pub(crate) async fn collection_page(
         ));
     }
     Ok(page(out, Some(unit_ends)))
+}
+
+fn render_tree(project_key: &str, parent: TreeParent, tree: &TenetTree) -> String {
+    let tenets = build_project_tenets_uri(project_key);
+    let heading = match parent {
+        TreeParent::Root => "Roots".to_string(),
+        TreeParent::Unfiled => "Unfiled".to_string(),
+        TreeParent::Tenet(number) => format!("Under #{number}"),
+    };
+    let mut out = format!(
+        "# Tenet tree · {heading}\n\n{} Roots · {} unfiled ({} contradicted, {} need review) · Roots: {tenets}?view=tree · unfiled: {tenets}?view=tree&parent=unfiled · a tenet's children: {tenets}?view=tree&parent=N\n\n",
+        tree.root_count,
+        tree.unfiled_count,
+        tree.unfiled_contradicted_count,
+        tree.unfiled_review_needed_count
+    );
+    if tree.nodes.is_empty() {
+        out.push_str(match parent {
+            TreeParent::Root => "No tenet is a Root yet.\n",
+            _ => "No tenets here.\n",
+        });
+        return out;
+    }
+    for node in &tree.nodes {
+        let mut health = Vec::new();
+        if node.place.descendant_count > 0 {
+            health.push(format!("{} below", node.place.descendant_count));
+        }
+        if node.place.contradicted_count > 0 {
+            health.push(format!("{} contradicted", node.place.contradicted_count));
+        }
+        if node.place.review_needed_count > 0 {
+            health.push(format!("{} need review", node.place.review_needed_count));
+        }
+        out.push_str(&format!(
+            "- {}: {}{}\n",
+            tenet_link(node.number, &node.uri),
+            node.statement,
+            if health.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", health.join(" · "))
+            }
+        ));
+    }
+    out
 }
 
 pub(crate) fn awaiting(pending: i64) -> String {
@@ -558,8 +849,13 @@ fn render_entity(view: &TenetView) -> String {
         out.push_str(&format!("## Rationale\n\n{rationale}\n\n"));
     }
     if let Some(rewording) = &view.rewording {
+        let root = match rewording.proposed_root {
+            Some(true) => "- Root: it would become a Root\n",
+            Some(false) => "- Root: it would no longer be a Root, and would be unfiled\n",
+            None => "",
+        };
         out.push_str(&format!(
-            "## Rewording awaiting the operator\n\nRevision {} by {}, {}. The approved wording stays in force until the operator answers.\n\n- In force: {}\n- Proposed: {}\n- Reason: {}\n\n",
+            "## Rewording awaiting the operator\n\nRevision {} by {}, {}. The approved wording and place stay in force until the operator answers.\n\n- In force: {}\n- Proposed: {}\n{root}- Reason: {}\n\n",
             rewording.revision,
             rewording.by,
             cairn_core::internal::clock::age(rewording.at),
@@ -568,6 +864,7 @@ fn render_entity(view: &TenetView) -> String {
             rewording.reason.as_deref().map(one_line).unwrap_or_default()
         ));
     }
+    render_place(view, &mut out);
     render_amendments(view, &mut out);
     out.push_str("## Verdict\n\n");
     if let Some(line) = verdict_line(view) {

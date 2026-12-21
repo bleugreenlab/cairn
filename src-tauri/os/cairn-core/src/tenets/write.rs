@@ -7,6 +7,7 @@ use super::revisions::{
     statement_unchanged_since_conn, withdraw_rewording_of_number_conn, NewRevision, RevisionState,
     AMEND_KEYS,
 };
+use super::structure::Structure;
 use super::{
     emit_changed, AnswerSource, TenetOrigin, TenetRow, TenetStatus, Verdict, MAX_RATIONALE_CHARS,
     MAX_STATEMENT_CHARS, OVER_LENGTH_REFUSAL, RATIONALE_OVER_LENGTH_REFUSAL,
@@ -154,6 +155,7 @@ pub async fn insert_conn(
             author: &proposer,
             now: tenet.now,
             adopted_revision: None,
+            proposed_root: None,
         },
     )
     .await?;
@@ -271,7 +273,8 @@ async fn mark_superseded_conn(
     for &number in numbers {
         withdraw_rewording_of_number_conn(conn, project_id, number, now).await?;
         conn.execute(
-            "UPDATE tenets SET status = 'superseded', updated_at = ?1
+            "UPDATE tenets SET status = 'superseded', updated_at = ?1,
+                    needs_subtree_review_at = NULL, subtree_review_cause_tenet_id = NULL
              WHERE project_id = ?2 AND number = ?3 AND status = 'approved'",
             params![now, project_id, number],
         )
@@ -303,6 +306,18 @@ pub async fn propose(
     proposer: &Proposer,
     proposal: Proposal,
 ) -> Result<TenetRow, String> {
+    propose_structured(db, emitter, now, proposer, proposal, Structure::default()).await
+}
+
+pub async fn propose_structured(
+    db: &LocalDb,
+    emitter: &dyn EventEmitter,
+    now: i64,
+    proposer: &Proposer,
+    proposal: Proposal,
+    structure: Structure,
+) -> Result<TenetRow, String> {
+    let structure = std::sync::Arc::new(structure);
     let Validated {
         statement,
         rationale,
@@ -329,13 +344,34 @@ pub async fn propose(
     let outcome = db
         .write(|conn| {
             let new = new.clone();
+            let structure = structure.clone();
             Box::pin(async move {
                 let refusals =
                     supersede_refusals_conn(conn, &new.project_id, &new.supersedes).await?;
                 if !refusals.is_empty() {
                     return Ok(Err(refusals.join("; ")));
                 }
-                let (_, number) = insert_conn(conn, &new).await?;
+                let resolved = match super::structure::resolve_for_proposal_conn(
+                    conn,
+                    &new.project_id,
+                    &structure,
+                )
+                .await?
+                {
+                    Ok(resolved) => resolved,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let (id, number) = insert_conn(conn, &new).await?;
+                super::structure::apply_to_proposal_conn(
+                    conn,
+                    &id,
+                    &new.project_id,
+                    &new.proposing_thread_id,
+                    &structure,
+                    &resolved,
+                    new.now,
+                )
+                .await?;
                 Ok(row_conn(conn, &new.project_id, number)
                     .await?
                     .ok_or_else(|| "the proposed tenet was not found after insert".to_string()))
@@ -450,6 +486,7 @@ pub struct Answered {
     pub superseded: Vec<i64>,
     pub wake: Option<String>,
     pub rewording: Option<i64>,
+    pub cascade_wakes: Vec<String>,
 }
 
 pub async fn answer(
@@ -580,6 +617,10 @@ pub async fn answer(
                 let tenet = row_conn(conn, &project_id, number)
                     .await?
                     .ok_or_else(|| DbError::Row(not_found(number)))?;
+                let cascade_wakes = cascade_superseded_conn(conn, &project_id, &tenet, &superseded, now).await?;
+                let tenet = row_conn(conn, &project_id, number)
+                    .await?
+                    .ok_or_else(|| DbError::Row(not_found(number)))?;
                 let delivered =
                     super::verdict::deliver_conn(conn, &tenet, &superseded, now).await?;
                 Ok(Ok((
@@ -588,6 +629,7 @@ pub async fn answer(
                         superseded,
                         wake: delivered.wake,
                         rewording: None,
+                        cascade_wakes,
                     },
                     delivered.comments,
                 )))
@@ -607,6 +649,27 @@ pub async fn answer(
     }
     notify_gate_evidence_changed();
     Ok(outcome)
+}
+
+async fn cascade_superseded_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    project_id: &str,
+    successor: &TenetRow,
+    superseded: &[i64],
+    now: i64,
+) -> DbResult<Vec<String>> {
+    if superseded.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cascades =
+        super::cascade::on_superseded_conn(conn, project_id, successor, superseded, now).await?;
+    super::cascade::wake_conn(
+        conn,
+        project_id,
+        super::cascade::Trigger::Superseded { successor },
+        &cascades,
+    )
+    .await
 }
 
 struct RewordingAnswer<'a> {
@@ -665,17 +728,19 @@ async fn answer_rewording_conn(
     if approved {
         let mut rows = conn
             .query(
-                "SELECT reason, thread_id, author_principal_json FROM tenet_revisions WHERE id = ?1",
+                "SELECT reason, thread_id, author_principal_json, proposed_root
+                   FROM tenet_revisions WHERE id = ?1",
                 params![id.as_str()],
             )
             .await?;
-        let (reason, thread_id, author) = match rows.next().await? {
+        let (reason, thread_id, author, proposed_root) = match rows.next().await? {
             Some(found) => (
                 found.opt_text(0)?,
                 found
                     .opt_text(1)?
                     .unwrap_or_else(|| row.proposing_thread_id.clone()),
                 found.opt_text(2)?.unwrap_or_default(),
+                found.opt_i64(3)?.map(|root| root != 0),
             ),
             None => return Err(DbError::Row(format!("tenet revision {id} vanished"))),
         };
@@ -701,6 +766,7 @@ async fn answer_rewording_conn(
                 author: &author,
                 now: answer.now,
                 adopted_revision: Some(awaiting),
+                proposed_root: None,
             },
         )
         .await?;
@@ -709,6 +775,10 @@ async fn answer_rewording_conn(
             params![proposed.as_str(), adopting, answer.now, row.id.as_str()],
         )
         .await?;
+        if let Some(root) = proposed_root.filter(|root| *root != row.structure.is_root) {
+            super::structure::set_root_conn(conn, &row.id, root, Some(&thread_id), answer.now)
+                .await?;
+        }
         if let Some(key) = cairn_core_base::storage::query_opt_text_conn(
             conn,
             "SELECT key FROM projects WHERE id = ?1",
@@ -732,6 +802,18 @@ async fn answer_rewording_conn(
     let tenet = row_conn(conn, &row.project_id, number)
         .await?
         .ok_or_else(|| DbError::Row(not_found(number)))?;
+    let cascade_wakes = if approved && proposed != previous {
+        let cascades = super::cascade::on_reworded_conn(conn, &tenet, answer.now).await?;
+        super::cascade::wake_conn(
+            conn,
+            &row.project_id,
+            super::cascade::Trigger::Reworded { revision: awaiting },
+            &cascades,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
     let delivered = super::verdict::deliver_rewording_conn(
         conn,
         &tenet,
@@ -751,6 +833,7 @@ async fn answer_rewording_conn(
         superseded: Vec::new(),
         wake: delivered.wake,
         rewording: Some(awaiting),
+        cascade_wakes,
     }))
 }
 
@@ -763,6 +846,21 @@ pub async fn add_supersedes(
     numbers: &[i64],
     principal: &PrincipalRef,
 ) -> Result<TenetRow, String> {
+    add_supersedes_waking(db, emitter, now, project_id, number, numbers, principal)
+        .await
+        .map(|(tenet, _)| tenet)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn add_supersedes_waking(
+    db: &LocalDb,
+    emitter: &dyn EventEmitter,
+    now: i64,
+    project_id: &str,
+    number: i64,
+    numbers: &[i64],
+    principal: &PrincipalRef,
+) -> Result<(TenetRow, Vec<String>), String> {
     AnswerSource::for_answerer(principal)?;
     let added_by = encode(principal).map_err(|error| error.to_string())?;
     let numbers = normalized(numbers);
@@ -808,8 +906,10 @@ pub async fn add_supersedes(
                     .await?;
                 }
                 mark_superseded_conn(conn, &project_id, &numbers, now).await?;
+                let wakes = cascade_superseded_conn(conn, &project_id, &row, &numbers, now).await?;
                 Ok(row_conn(conn, &project_id, number)
                     .await?
+                    .map(|tenet| (tenet, wakes))
                     .ok_or_else(|| not_found(number)))
             })
         })
@@ -851,7 +951,26 @@ pub(crate) async fn release_deleted_thread_conn(
             held.join(", ")
         )));
     }
-    for table in ["tenet_supersessions", "tenet_revisions"] {
+    conn.execute(
+        "UPDATE tenets SET placed_by_thread_id = NULL WHERE placed_by_thread_id = ?1",
+        params![thread_id],
+    )
+    .await?;
+    conn.execute(
+        "UPDATE tenet_revisions SET thread_id = NULL
+          WHERE thread_id = ?1
+            AND tenet_id NOT IN (SELECT id FROM tenets WHERE proposing_thread_id = ?1)",
+        params![thread_id],
+    )
+    .await?;
+    conn.execute(
+        "DELETE FROM tenet_boundaries
+          WHERE tenet_a_id IN (SELECT id FROM tenets WHERE proposing_thread_id = ?1)
+             OR tenet_b_id IN (SELECT id FROM tenets WHERE proposing_thread_id = ?1)",
+        params![thread_id],
+    )
+    .await?;
+    for table in ["tenet_supersessions", "tenet_revisions", "tenet_governs"] {
         conn.execute(
             &format!(
                 "DELETE FROM {table}

@@ -1,11 +1,16 @@
+mod cascade;
 pub mod evidence;
 mod policy;
 mod read;
 mod revisions;
 mod ruling_import;
+mod structure;
+mod tree;
 mod verdict;
 mod write;
 
+#[cfg(test)]
+mod structure_tests;
 #[cfg(test)]
 mod tests;
 
@@ -281,9 +286,18 @@ pub use revisions::{
     RevisionState, TenetRevision, AMEND_KEYS, MAX_REASON_CHARS,
 };
 pub use ruling_import::{import_database, import_thread_rulings, ImportReport, ProjectImport};
+pub use structure::{
+    governs_matches, has_structure_keys, parse_structure, restructure, Boundary, Governs,
+    GovernsKind, Restructure, Restructured, RowStructure, Structure, STRUCTURE_KEYS,
+};
+pub use tree::{
+    tree, AncestorRef, BoundaryLink, CascadeImpact, Placement, SubtreeReview, TenetNode,
+    TenetPlace, TenetRef, TenetTree, TenetTreeFields, TreeParent,
+};
 pub(crate) use verdict::ensure_decision_comment;
 pub use write::{
-    add_supersedes, answer, propose, withdraw, Answer, Answered, Proposal, Proposer, Withdrawal,
+    add_supersedes, add_supersedes_waking, answer, propose, propose_structured, withdraw, Answer,
+    Answered, Proposal, Proposer, Withdrawal,
 };
 pub use write::{allocate_number_conn, insert_conn, NewTenet};
 pub(crate) use write::{release_deleted_thread_conn, ReleasedTenets};
@@ -526,6 +540,20 @@ pub struct TenetRow {
     pub proposer: PrincipalRef,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(skip)]
+    pub structure: RowStructure,
+}
+
+pub fn rouse(orch: &crate::orchestrator::Orchestrator, sessions: &[String]) {
+    for session in sessions {
+        if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(
+            orch,
+            session,
+            crate::messages::queued::DeliveryUrgency::Steer,
+        ) {
+            tracing::warn!(%error, "a tenet change is queued for {session}, but rousing it failed");
+        }
+    }
 }
 
 pub async fn answer_and_wake(
@@ -553,6 +581,7 @@ pub async fn answer_and_wake(
             tracing::warn!(%error, "tenet #{number}'s verdict is queued, but rousing its thread failed");
         }
     }
+    rouse(orch, &answered.cascade_wakes);
     Ok(answered)
 }
 

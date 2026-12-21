@@ -168,6 +168,8 @@ pub(super) const COPY_ORDER: &[TableCopySpec] = &[
     spec("tenets", "project_id = ?1"),
     spec("tenet_supersessions", "project_id = ?1"),
     spec("tenet_revisions", "project_id = ?1"),
+    spec("tenet_governs", "project_id = ?1"),
+    spec("tenet_boundaries", "project_id = ?1"),
     spec("tenet_ruling_imports", "project_id = ?1"),
     spec("tenet_evidence_events", "project_id = ?1"),
     spec("tenet_evidence", "project_id = ?1"),
@@ -585,6 +587,7 @@ async fn sweep_project_rows(
     conn.execute("UPDATE turns SET predecessor_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1) OR run_id IN (SELECT id FROM runs WHERE project_id = ?1)", (project_id,)).await?;
     conn.execute("UPDATE sessions SET replaced_by_id = NULL, parent_session_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1)", (project_id,)).await?;
     conn.execute("UPDATE artifacts SET parent_version_id = NULL WHERE job_id IN (SELECT id FROM jobs WHERE project_id = ?1)", (project_id,)).await?;
+    conn.execute("UPDATE tenets SET parent_tenet_id = NULL, subtree_review_cause_tenet_id = NULL, placed_by_thread_id = NULL WHERE project_id = ?1", (project_id,)).await?;
     for spec in COPY_ORDER.iter().rev() {
         // WHY: thread_intent refuses direct deletion while its thread lives; the thread's cascade removes it.
         if matches!(spec.table, "projects" | "labels" | "thread_intent") {
@@ -763,6 +766,13 @@ pub(super) mod tests {
               VALUES ('thread-delete', 0, 1);
             INSERT INTO tenets(id, project_id, number, proposing_thread_id, statement, status, origin, proposer_principal_json, created_at, updated_at)
               VALUES ('tenet-delete', 'project-delete', 1, 'thread-delete', 'q', 'proposed', 'standing', '{"kind":"agent","node":"cairn://p/delete/thread-delete","run_id":null}', 1, 1);
+            INSERT INTO tenets(id, project_id, number, proposing_thread_id, statement, status, origin, proposer_principal_json, created_at, updated_at, parent_tenet_id, placed_at, placed_by_thread_id, needs_subtree_review_at, subtree_review_cause_tenet_id)
+              VALUES ('tenet-delete-child', 'project-delete', 2, 'thread-delete', 'c', 'proposed', 'standing', '{"kind":"agent","node":"cairn://p/delete/thread-delete","run_id":null}', 1, 1, 'tenet-delete', 1, 'thread-delete', 1, 'tenet-delete');
+            UPDATE tenets SET parent_tenet_id = 'tenet-delete-child' WHERE id = 'tenet-delete';
+            INSERT INTO tenet_governs(tenet_id, project_id, kind, target, position)
+              VALUES ('tenet-delete', 'project-delete', 'crate', 'cairn-core', 0);
+            INSERT INTO tenet_boundaries(tenet_a_id, tenet_b_id, project_id, created_at)
+              VALUES ('tenet-delete', 'tenet-delete-child', 'project-delete', 1);
             INSERT INTO tenet_ruling_imports(thread_id, project_id, imported_at)
               VALUES ('thread-delete', 'project-delete', 1);
             INSERT INTO tenet_evidence_events(id, project_id, source_uri, source_kind, dedupe_key, owner_device_id, text, created_at)

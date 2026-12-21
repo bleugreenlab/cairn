@@ -1316,6 +1316,29 @@ struct SessionDbContext {
     /// `(home, jurisdiction)` in prompt order: each top-level thread, then its
     /// child threads.
     available_threads: Vec<(cairn_uri::ThreadHome, Option<String>)>,
+    project_roots: Vec<(i64, String)>,
+}
+
+const PROJECT_ROOTS_SHOWN: usize = 30;
+
+pub(crate) fn build_project_roots_section(
+    project_key: &str,
+    roots: &[(i64, String)],
+) -> Option<String> {
+    if roots.is_empty() {
+        return None;
+    }
+    let tenets = cairn_uri::build_project_tenets_uri(project_key);
+    let mut out = format!(
+        "## Project Roots\n\nThe approved Root tenets: the top of this project's tenet tree. Each one's place, children and rationale: {tenets}/<n>.\n\n"
+    );
+    for (number, statement) in roots.iter().take(PROJECT_ROOTS_SHOWN) {
+        out.push_str(&format!("- #{number} {statement}\n"));
+    }
+    if roots.len() > PROJECT_ROOTS_SHOWN {
+        out.push_str(&format!("\nEvery Root: {tenets}?parent=root\n"));
+    }
+    Some(out)
 }
 
 fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbContext, String> {
@@ -1426,7 +1449,23 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                     }
                 }
 
+                let mut project_roots = Vec::new();
+                if let Some(project_id) = project_id.as_deref() {
+                    let mut root_rows = conn
+                        .query(
+                            "SELECT number, statement FROM tenets
+                              WHERE project_id = ?1 AND is_root = 1 AND status = 'approved'
+                              ORDER BY number LIMIT ?2",
+                            (project_id, (PROJECT_ROOTS_SHOWN + 1) as i64),
+                        )
+                        .await?;
+                    while let Some(root_row) = root_rows.next().await? {
+                        project_roots.push((root_row.i64(0)?, root_row.text(1)?));
+                    }
+                }
+
                 Ok(SessionDbContext {
+                    project_roots,
                     home_uri,
                     run_issue_id,
                     project_id,
@@ -4105,6 +4144,16 @@ pub(crate) fn start_agent_session(
                 }
             }
 
+            if let Some(section) = project_key
+                .as_deref()
+                .and_then(|key| build_project_roots_section(key, &db_context.project_roots))
+            {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&section);
+            }
+
             // Only locally configured server identity belongs in the trusted
             // prompt. Remote tool metadata is discovered through MCP resource
             // reads, never through the catalog store during prompt assembly.
@@ -4903,6 +4952,23 @@ mod tests {
         assert_eq!(annotated.matches(line).count(), 1);
         assert_eq!(annotated.replace(&format!("- {line}\n"), ""), unannotated);
         assert!(!unannotated.contains("9542"));
+    }
+
+    #[test]
+    fn project_roots_section_lists_roots_compactly_and_is_absent_without_any() {
+        assert_eq!(build_project_roots_section("cairn", &[]), None);
+        let few = build_project_roots_section(
+            "cairn",
+            &[(1555, "Agents organize; the operator approves.".into())],
+        )
+        .unwrap();
+        assert!(few.starts_with("## Project Roots\n"));
+        assert!(few.contains("- #1555 Agents organize; the operator approves.\n"));
+        assert!(!few.contains("?parent=root"));
+        let many: Vec<(i64, String)> = (1..=31).map(|n| (n, format!("Rule {n}."))).collect();
+        let capped = build_project_roots_section("cairn", &many).unwrap();
+        assert_eq!(capped.matches("\n- #").count(), 30);
+        assert!(capped.contains("cairn://p/cairn/tenets?parent=root"));
     }
 
     #[test]

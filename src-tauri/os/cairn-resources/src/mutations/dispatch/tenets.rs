@@ -15,9 +15,145 @@ const PATCH_KEYS: &[&str] = &[
     "reason",
     "verdict",
     "comment",
+    "parent",
+    "root",
+    "governs",
+    "boundary_with",
+    "reviewed",
 ];
 
-const AMEND_KEYS: &[&str] = &["statement", "rationale", "addition", "reason"];
+const AMEND_KEYS: &[&str] = &["statement", "rationale", "addition"];
+
+fn structure(
+    index: usize,
+    item: &ChangeItem,
+    project: &str,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<cairn_core::tenets::Structure> {
+    cairn_core::tenets::parse_structure(payload, project, "payload.")
+        .map_err(|error| build_failure(index, item, error))
+}
+
+fn structure_note(payload: &serde_json::Value) -> Option<String> {
+    let named: serde_json::Map<String, serde_json::Value> = cairn_core::tenets::STRUCTURE_KEYS
+        .iter()
+        .filter_map(|key| {
+            payload
+                .get(*key)
+                .map(|value| (key.to_string(), value.clone()))
+        })
+        .collect();
+    (!named.is_empty()).then(|| serde_json::Value::Object(named).to_string())
+}
+
+fn placement_summary(structure: &cairn_core::tenets::Structure) -> String {
+    let mut parts = Vec::new();
+    match (structure.parent, structure.root) {
+        (Some(Some(parent)), _) => parts.push(format!("filed under #{parent}")),
+        (_, Some(true)) => parts.push("proposed as a Root".to_string()),
+        _ => {}
+    }
+    if let Some(governs) = structure.governs.as_ref().filter(|list| !list.is_empty()) {
+        parts.push(format!(
+            "governs {}",
+            governs
+                .iter()
+                .map(cairn_core::tenets::Governs::label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if let Some(list) = structure
+        .boundary_with
+        .as_ref()
+        .filter(|list| !list.is_empty())
+    {
+        parts.push(format!(
+            "balances {}",
+            list.iter()
+                .map(|boundary| format!("#{}", boundary.number))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" It is {}.", parts.join("; "))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn place(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    project: &str,
+    key: &str,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<String> {
+    let structure = structure(index, item, project, payload)?;
+    let reviewed = match payload.get("reviewed") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Bool(true)) => true,
+        Some(_) => {
+            return Err(build_failure(
+                index,
+                item,
+                "payload.reviewed must be true: the tenet still holds after its parent changed",
+            ))
+        }
+    };
+    let reason = match payload.get("reason") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(reason)) => Some(reason.clone()),
+        Some(_) => {
+            return Err(build_failure(
+                index,
+                item,
+                "payload.reason must be a string",
+            ))
+        }
+    };
+    if dry_run {
+        return Ok(format!(
+            "Would place or annotate tenet {}/{key}",
+            build_project_tenets_uri(project)
+        ));
+    }
+    let (proposer, db, project_id) = proposer(orch, request, project, index, item).await?;
+    let number = tenet_number(&db, &project_id, key, index, item).await?;
+    let done = cairn_core::tenets::restructure(
+        &db,
+        orch.services.emitter.as_ref(),
+        orch.services.clock.now(),
+        &project_id,
+        number,
+        &proposer.thread_id,
+        &proposer.principal,
+        cairn_core::tenets::Restructure {
+            structure,
+            reviewed,
+            reason,
+        },
+    )
+    .await
+    .map_err(|error| build_failure(index, item, error))?;
+    let uri = cairn_core::tenets::tenet_uri(project, number);
+    let mut parts = Vec::new();
+    if !done.applied.is_empty() {
+        parts.push(format!("Tenet {uri}: {}", done.applied.join("; ")));
+    }
+    if let Some((revision, root)) = done.awaiting_root {
+        parts.push(format!(
+            "Asked the operator to {} tenet {uri} (revision {revision}); its place stands until he answers",
+            if root { "make a Root of" } else { "retire as a Root" }
+        ));
+    }
+    Ok(format!("{}.", parts.join(". ")))
+}
 
 async fn proposer(
     orch: &Orchestrator,
@@ -366,6 +502,7 @@ async fn proposal_to_parent(
     project: &str,
     line: &super::threads::ReportingLine,
     proposal: &Proposal,
+    placement: Option<String>,
     applied_data: &mut Option<serde_json::Value>,
 ) -> ResourceMutationResult<String> {
     let tenets = build_project_tenets_uri(project);
@@ -391,6 +528,9 @@ async fn proposal_to_parent(
             .collect();
         message.push_str(&format!("\n\nSupersedes: {}", named.join(", ")));
     }
+    if let Some(placement) = placement {
+        message.push_str(&format!("\n\nPlacement and annotations: {placement}"));
+    }
     let uri = line
         .send_to_parent(orch, request, &message)
         .await
@@ -415,6 +555,7 @@ pub(super) async fn dispatch(
         (CairnResource::ProjectTenets { project }, ChangeMode::Append) => {
             let payload = append_payload(index, item)?;
             let proposal = proposal(index, item, payload)?;
+            let structure = structure(index, item, project, payload)?;
             if let Some(line) = super::threads::child_reporting_line(orch, request)
                 .await
                 .map_err(|error| build_failure(index, item, error))?
@@ -428,6 +569,7 @@ pub(super) async fn dispatch(
                     project,
                     &line,
                     &proposal,
+                    structure_note(payload),
                     applied_data,
                 )
                 .await
@@ -436,20 +578,22 @@ pub(super) async fn dispatch(
             if dry_run {
                 format!("Would propose tenet: {}", proposal.statement.trim())
             } else {
+                let placed = placement_summary(&structure);
                 let (proposer, db, _) = proposer(orch, request, project, index, item).await?;
-                let tenet = cairn_core::tenets::propose(
+                let tenet = cairn_core::tenets::propose_structured(
                     &db,
                     orch.services.emitter.as_ref(),
                     orch.services.clock.now(),
                     &proposer,
                     proposal,
+                    structure,
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
                 let uri = cairn_core::tenets::tenet_uri(project, tenet.number);
                 *applied_data = Some(serde_json::json!({ "tenet": uri }));
                 format!(
-                    "Proposed tenet {uri}: it awaits the operator's verdict. A pending proposal blocks only what it gates."
+                    "Proposed tenet {uri}: it awaits the operator's verdict. A pending proposal blocks only what it gates.{placed}"
                 )
             }
         }
@@ -461,18 +605,27 @@ pub(super) async fn dispatch(
             if payload.get("verdict").is_some() {
                 return Err(build_failure(index, item, verdict_refusal(project, key)));
             }
-            let amends = AMEND_KEYS.iter().any(|key| payload.get(*key).is_some());
+            let places = cairn_core::tenets::has_structure_keys(payload)
+                || payload.get("reviewed").is_some();
+            let amends = AMEND_KEYS.iter().any(|key| payload.get(*key).is_some())
+                || (!places && payload.get("reason").is_some());
             let acts = ["withdraw", "dismiss"]
                 .into_iter()
                 .filter(|act| payload.get(*act).is_some())
                 .count()
-                + usize::from(amends);
+                + usize::from(amends)
+                + usize::from(places);
             if acts > 1 {
                 return Err(build_failure(
                     index,
                     item,
-                    "withdraw, dismiss, and an amendment are separate acts; send each in its own patch",
+                    "withdraw, dismiss, an amendment, and placement (`parent`, `root`, `governs`, `boundary_with`, `reviewed`) are separate acts; send each in its own patch",
                 ));
+            }
+            if places {
+                let summary =
+                    place(orch, request, index, item, dry_run, project, key, payload).await?;
+                return Ok(Some(summary));
             }
             if amends {
                 let summary =

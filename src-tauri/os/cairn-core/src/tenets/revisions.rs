@@ -75,6 +75,7 @@ pub struct TenetRevision {
     pub answered_at: Option<i64>,
     pub closed_at: Option<i64>,
     pub adopted_revision: Option<i64>,
+    pub proposed_root: Option<bool>,
 }
 
 impl TenetRevision {
@@ -118,6 +119,7 @@ pub(super) struct NewRevision<'a> {
     pub author: &'a str,
     pub now: i64,
     pub adopted_revision: Option<i64>,
+    pub proposed_root: Option<bool>,
 }
 
 pub(super) async fn insert_revision_conn(
@@ -127,8 +129,9 @@ pub(super) async fn insert_revision_conn(
     let id = revision_id(new.tenet_id, new.revision);
     conn.execute(
         "INSERT INTO tenet_revisions (id, tenet_id, project_id, revision, statement, rationale,
-             reason, state, thread_id, author_principal_json, created_at, adopted_revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             reason, state, thread_id, author_principal_json, created_at, adopted_revision,
+             proposed_root)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             id.as_str(),
             new.tenet_id,
@@ -141,7 +144,8 @@ pub(super) async fn insert_revision_conn(
             new.thread_id,
             new.author,
             new.now,
-            new.adopted_revision
+            new.adopted_revision,
+            new.proposed_root.map(i64::from)
         ],
     )
     .await?;
@@ -445,6 +449,10 @@ pub async fn amend(
                     }
                 }
                 let awaiting = awaiting_conn(conn, &row.id).await?;
+                let carried_root = match awaiting {
+                    Some(_) => super::structure::carry_awaiting_root_conn(conn, &row.id).await?,
+                    None => None,
+                };
                 let mut statement_changed = statement != row.statement;
                 if awaiting
                     .as_ref()
@@ -515,6 +523,7 @@ pub async fn amend(
                             author: &author,
                             now,
                             adopted_revision: None,
+                            proposed_root: None,
                         },
                     )
                     .await?;
@@ -559,6 +568,7 @@ pub async fn amend(
                             author: &author,
                             now,
                             adopted_revision: None,
+                            proposed_root: carried_root,
                         },
                     )
                     .await?;
@@ -588,6 +598,7 @@ pub async fn amend(
                     .await?;
                     amended.awaiting = Some(revision);
                 }
+                super::structure::clear_review_conn(conn, &row.id).await?;
                 Ok(Ok(amended))
             })
         })
@@ -609,7 +620,8 @@ pub(super) async fn revisions_by_tenet(
         let sql = format!(
             "SELECT tenet_id, revision, state, statement, rationale, reason, thread_id,
                     created_at, verdict, comment, answered_by_json, answer_source,
-                    answered_at, closed_at, adopted_revision, answer_appearance_json
+                    answered_at, closed_at, adopted_revision, answer_appearance_json,
+                    proposed_root
                FROM tenet_revisions WHERE tenet_id IN ({})
               ORDER BY tenet_id, revision",
             cairn_db::sql::placeholders(chunk.len())
@@ -651,6 +663,7 @@ pub(super) async fn revisions_by_tenet(
                         answered_at: row.opt_i64(12)?,
                         closed_at: row.opt_i64(13)?,
                         adopted_revision: row.opt_i64(14)?,
+                        proposed_root: row.opt_i64(16)?.map(|root| root != 0),
                     },
                 ))
             })

@@ -559,6 +559,8 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("tenet_evidence", "tenet_evidence_events"),
     owned("tenet_supersessions", "tenets"),
     owned("tenet_revisions", "tenets"),
+    owned("tenet_governs", "tenets"),
+    owned("tenet_boundaries", "tenets"),
     keep("comments", AUTHORED),
     keep("messages", AUTHORED).budget(256),
     keep("posts", AUTHORED),

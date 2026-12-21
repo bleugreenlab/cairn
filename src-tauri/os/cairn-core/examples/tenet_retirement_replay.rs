@@ -131,6 +131,7 @@ fn view(project_key: &str, tenet: FixtureTenet) -> TenetView {
             .expect("an agent principal"),
             created_at: 0,
             updated_at: 0,
+            structure: Default::default(),
         },
         uri: cairn_core::tenets::tenet_uri(project_key, tenet.number),
         project_key: project_key.to_string(),
@@ -145,6 +146,7 @@ fn view(project_key: &str, tenet: FixtureTenet) -> TenetView {
         rewording: None,
         evidence: Vec::new(),
         thread_your_calls: 0,
+        tree: Default::default(),
     }
 }
 

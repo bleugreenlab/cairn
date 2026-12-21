@@ -269,6 +269,16 @@ async fn message_proposer_conn(
     body: &str,
     key: &str,
 ) -> DbResult<Option<String>> {
+    message_thread_conn(conn, &tenet.proposing_thread_id, uri, body, key).await
+}
+
+pub(super) async fn message_thread_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    thread_id: &str,
+    uri: &str,
+    body: &str,
+    key: &str,
+) -> DbResult<Option<String>> {
     let message_id = message_id(key);
     if cairn_core_base::storage::query_opt_text_conn(
         conn,
@@ -280,17 +290,16 @@ async fn message_proposer_conn(
     {
         return Ok(None);
     }
-    let active = crate::threads::thread_status_conn(conn, &tenet.proposing_thread_id)
+    let active = crate::threads::thread_status_conn(conn, thread_id)
         .await?
         .is_some_and(|status| status.is_active());
     if !active {
         log::info!(
-            "tenet {uri} was answered, but its proposing thread is closed; the verdict waits on the tenet"
+            "tenet {uri} changed, but the thread to tell is closed; the change waits on the tenet"
         );
         return Ok(None);
     }
-    let session =
-        crate::threads::ensure_thread_session_conn(conn, &tenet.proposing_thread_id, None).await?;
+    let session = crate::threads::ensure_thread_session_conn(conn, thread_id, None).await?;
     let Some(run) = cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
@@ -299,7 +308,7 @@ async fn message_proposer_conn(
     .await?
     else {
         log::warn!(
-            "tenet {uri} was answered, but its proposing thread's session has no run to address; the verdict waits on the tenet"
+            "tenet {uri} changed, but the thread's session has no run to address; the change waits on the tenet"
         );
         return Ok(None);
     };
