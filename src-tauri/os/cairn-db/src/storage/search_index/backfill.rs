@@ -38,6 +38,16 @@ fn source(name: &str) -> Option<Source> {
             op: "resync",
         },
         "messages-v1" => upsert("messages", "id", None, "messages", "message"),
+        "messages-sender-identity-v1" => upsert(
+            "messages",
+            "id",
+            Some(
+                "sender_appearance_json IS NOT NULL OR (sender_run_id IS NOT NULL AND \
+                 (sender_name IN ('operator', 'external') OR sender_name LIKE 'operator via %'))",
+            ),
+            "messages",
+            "message",
+        ),
         "artifacts-v2" => upsert(
             "artifacts",
             "id",

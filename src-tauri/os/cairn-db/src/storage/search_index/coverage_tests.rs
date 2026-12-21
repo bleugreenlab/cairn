@@ -93,6 +93,70 @@ async fn seed_messages(db: &LocalDb) {
     .unwrap();
 }
 
+async fn seed_sender_identities(db: &LocalDb) {
+    db.execute_script(
+        r#"INSERT INTO messages(id, channel_type, channel_id, sender_run_id, sender_name, content,
+                              created_at, sender_appearance_json, sender_label)
+           VALUES ('m-remote', 'thread', 'th-d', NULL, 'mitch via Tablet', 'bilimbi remote',
+                   1796000010,
+                   '{"principal":{"kind":"machine","device_id":"desk"},"transport":"remote_client"}',
+                   'mitch via Tablet'),
+                  ('m-spoof', 'thread', 'th-d', 'run-a', 'operator via spoof', 'bilimbi spoof',
+                   1796000011, NULL, NULL),
+                  ('m-client', 'thread', 'th-d', NULL, 'cairn://models/clients/c1', 'bilimbi client',
+                   1796000012,
+                   '{"principal":{"kind":"external","provider":"cairn","namespace":"client","id":"c1"}}',
+                   'operator'),
+                  ('m-broken', 'thread', 'th-d', NULL, 'operator', 'bilimbi broken', 1796000013,
+                   'not json', NULL),
+                  ('m-channel', 'thread', 'th-d', NULL, 'operator via imessage', 'bilimbi channel',
+                   1796000014, NULL, NULL),
+                  ('m-notice', 'thread', 'th-d', 'run-a', 'system', 'bilimbi notice', 1796000015,
+                   NULL, NULL);"#,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_message_role_follows_the_sender_identity_not_its_label() {
+    let fixture = fixture().await;
+    seed_sender_identities(&fixture.db).await;
+    fixture.index.apply_pending(&fixture.db).await.unwrap();
+    let role = |role: &str| SearchFilters {
+        role: Some(role.to_string()),
+        ..kind("message")
+    };
+    let index = &fixture.index;
+    assert_eq!(
+        ids(index, "bilimbi", role("operator")),
+        ["m-channel", "m-remote"]
+    );
+    assert_eq!(
+        ids(index, "bilimbi", role("agent")),
+        ["m-broken", "m-client", "m-spoof"]
+    );
+    assert_eq!(ids(index, "bilimbi", role("system")), ["m-notice"]);
+
+    fixture
+        .db
+        .execute_script(
+            "UPDATE search_outbox SET status = 'applied';
+             UPDATE search_backfills SET completed_at = 1;
+             UPDATE search_backfills
+                SET completed_at = NULL, cursor_rowid = 0, enqueued = 0, started_at = NULL,
+                    upper_rowid = (SELECT max(rowid) FROM messages)
+              WHERE name = 'messages-sender-identity-v1';",
+        )
+        .await
+        .unwrap();
+    let step = backfill::enqueue_step(&fixture.db).await.unwrap().unwrap();
+    assert_eq!(
+        (step.name.as_str(), step.queued),
+        ("messages-sender-identity-v1", 4)
+    );
+}
+
 #[tokio::test]
 async fn messages_are_found_from_every_party_and_address_themselves() {
     let fixture = fixture().await;

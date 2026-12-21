@@ -2973,6 +2973,12 @@ macro_rules! messages_select {
                 CASE
                     WHEN m.sender_name IN ('system', 'main cadence', 'default-branch watch')
                       OR m.sender_name LIKE 'route:%' THEN 'system'
+                    WHEN m.sender_run_id IS NOT NULL THEN 'agent'
+                    WHEN m.sender_appearance_json IS NOT NULL THEN
+                        CASE WHEN (CASE WHEN json_valid(m.sender_appearance_json)
+                                        THEN json_extract(m.sender_appearance_json, '$.principal.kind')
+                                   END) IN ('human', 'machine')
+                             THEN 'operator' ELSE 'agent' END
                     WHEN m.sender_name IN ('operator', 'external')
                       OR m.sender_name LIKE 'operator via %' THEN 'operator'
                     ELSE 'agent'
