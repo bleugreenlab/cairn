@@ -934,7 +934,7 @@ impl OrchestratorBuilder {
             embed_caches: Arc::new(embed::EmbedCaches::default()),
             inference_availability: Arc::default(),
             embed_space: Arc::new(SpaceState::default()),
-            semantic_search: std::sync::OnceLock::new(),
+            semantic_search: Arc::new(SemanticSearch::new()),
             search_records: Arc::default(),
             anon_device_manager,
             account_manager: self.account_manager,
@@ -1946,7 +1946,7 @@ pub struct Orchestrator {
     /// See `embeddings::space`.
     embed_space: Arc<SpaceState>,
     /// Search's semantic lane: the resident copy of the span vectors it scans.
-    semantic_search: std::sync::OnceLock<Arc<SemanticSearch>>,
+    semantic_search: Arc<SemanticSearch>,
     /// Kept searches: the id minter and each run's recent search results.
     search_records: Arc<crate::search::SearchRecords>,
 
@@ -3130,8 +3130,7 @@ impl Orchestrator {
     /// vectors exist and the query embeds, and search degrades to the text
     /// index whenever it does not.
     pub fn semantic_search(&self) -> &Arc<SemanticSearch> {
-        self.semantic_search
-            .get_or_init(|| Arc::new(SemanticSearch::new()))
+        &self.semantic_search
     }
 
     /// Kept searches: the id a search is minted under, and the results each
@@ -5575,6 +5574,20 @@ mod tests {
             rebuilds + 1,
             "the listener must drive one fresh admission snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn clones_taken_before_first_use_share_one_semantic_search() {
+        let services = Arc::new(TestServicesBuilder::new().build());
+        let orch = OrchestratorBuilder::new(
+            test_db().await,
+            services,
+            tempfile::tempdir().unwrap().keep(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        let clone = orch.clone();
+        assert!(Arc::ptr_eq(orch.semantic_search(), clone.semantic_search()));
     }
 
     #[tokio::test]
