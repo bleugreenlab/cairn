@@ -83,6 +83,32 @@ mod codex_goal_admission_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_turn_never_starts_on_a_settled_run() {
+        let db = seeded_db().await;
+        db.execute_script(
+            "UPDATE runs SET status='exited' WHERE id='r';
+             UPDATE turns SET state='complete' WHERE id='t0';
+             INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
+               VALUES('late','s','j',2,'pending','initial',2,2);",
+        )
+        .await
+        .unwrap();
+        let orch = test_orchestrator(db.clone());
+        let refusal = start_turn(&orch, "late", "r").unwrap_err();
+        assert!(
+            refusal.contains(cairn_workflow_core::turn::RUN_SETTLED),
+            "{refusal}"
+        );
+        assert_eq!(
+            db.query_opt_text("SELECT state FROM turns WHERE id='late'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("pending")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn replaying_a_provider_turn_against_another_run_names_the_marker_field() {
         let db = seeded_db().await;
         let orch = test_orchestrator(db.clone());
@@ -2009,14 +2035,29 @@ pub fn start_turn(orch: &Orchestrator, turn_id: &str, run_id: &str) -> Result<()
                         let current = row.text(0)?;
                         let session_id = row.text(1)?;
                         let job_id = row.opt_text(2)?;
+                        drop(rows);
                         let from: TurnState = current.parse().map_err(|_| {
                             db_internal(format!("unparseable current state: {}", current))
                         })?;
-                        if from != TurnState::Pending {
-                            return Err(db_internal(format!(
-                                "turn {} can only start from pending, got {}",
-                                turn_id, from
-                            )));
+                        let run = cairn_core_base::storage::query_opt_text_conn(
+                            conn,
+                            "SELECT status FROM runs WHERE id = ?1",
+                            (run_id.as_str(),),
+                        )
+                        .await?;
+                        match cairn_workflow_core::turn::start_on(&from, run.as_deref()) {
+                            Ok(()) => {}
+                            Err(cairn_workflow_core::turn::NOT_PENDING) => {
+                                return Err(db_internal(format!(
+                                    "turn {} can only start from pending, got {}",
+                                    turn_id, from
+                                )));
+                            }
+                            Err(reason) => {
+                                return Err(db_internal(format!(
+                                    "turn {turn_id} cannot start on run {run_id}: {reason}"
+                                )));
+                            }
                         }
                         let now = chrono::Utc::now().timestamp() as i32;
                         conn.execute(

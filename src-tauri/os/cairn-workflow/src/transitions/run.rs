@@ -44,23 +44,15 @@ pub async fn settle_run(
                         (run_id.as_str(),),
                     )
                     .await?;
-                let current_str = match rows.next().await? {
+                let current = match rows.next().await? {
                     Some(row) => row.opt_text(0)?,
                     None => None,
                 };
-                let Some(current_str) = current_str else {
-                    return Ok(Err(("unknown".to_string(), "run not found".to_string())));
+                let from = match cairn_workflow_core::run::run_settlement(current.as_deref(), &to)
+                {
+                    Ok(from) => from,
+                    Err(refusal) => return Ok(Err((refusal.from, refusal.reason))),
                 };
-                let Ok(from) = current_str.parse::<RunStatus>() else {
-                    let reason = format!("unparseable current status: {current_str}");
-                    return Ok(Err((current_str, reason)));
-                };
-                if !run_transition_allowed(&from, &to) {
-                    return Ok(Err((
-                        from.to_string(),
-                        "transition not allowed".to_string(),
-                    )));
-                }
 
                 let now = chrono::Utc::now().timestamp();
                 let mut admission_withdrawn = false;
@@ -139,17 +131,6 @@ pub async fn set_exit_reason(db: &LocalDb, run_id: &str, reason: &str) -> Result
     })
     .await
     .map_err(|e| format!("Failed to set exit_reason on run: {e}"))
-}
-
-fn run_transition_allowed(from: &RunStatus, to: &RunStatus) -> bool {
-    matches!(
-        (from, to),
-        (RunStatus::Starting, RunStatus::Live)
-            | (RunStatus::Starting, RunStatus::Exited)
-            | (RunStatus::Starting, RunStatus::Crashed)
-            | (RunStatus::Live, RunStatus::Exited)
-            | (RunStatus::Live, RunStatus::Crashed)
-    )
 }
 
 #[cfg(test)]

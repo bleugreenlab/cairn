@@ -3,7 +3,7 @@
 //! but the job".
 //!
 //! The answer is derived at read time from the sweep's own rule
-//! (`cairn_workflow::transitions::projection::blocked_on_missing_output`),
+//! (`cairn_workflow_core::job::blocked_on_missing_output`),
 //! through the same facts the sweep derives the job's status from
 //! (`cairn_workflow::advancement::recompute::missing_output_conn`). Nothing is
 //! stored, so the mark can never drift from the status, and a job that was

@@ -970,8 +970,24 @@ async fn start_turn_for_run(
         return Err(DbError::Row(format!("Turn not found: {}", turn_id)));
     };
     let state: TurnState = row.text(0)?.parse().map_err(DbError::Row)?;
+    drop(rows);
     if state != TurnState::Pending {
         return Ok(false);
+    }
+    let run = cairn_core_base::storage::query_opt_text_conn(
+        conn,
+        "SELECT status FROM runs WHERE id = ?1",
+        (run_id,),
+    )
+    .await?;
+    match cairn_workflow_core::turn::start_on(&state, run.as_deref()) {
+        Ok(()) => {}
+        Err(cairn_workflow_core::turn::RUN_SETTLED) => return Ok(false),
+        Err(reason) => {
+            return Err(DbError::internal(format!(
+                "turn {turn_id} cannot start on run {run_id}: {reason}"
+            )));
+        }
     }
 
     let now = chrono::Utc::now().timestamp() as i32;

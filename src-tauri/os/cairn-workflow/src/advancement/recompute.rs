@@ -1,11 +1,11 @@
 use super::*;
 use crate::models::{RecipeNode, RecipeNodeType, TurnState};
 use crate::transitions::outcome::{recompute_execution_status_conn, recompute_issue_status_conn};
-use crate::transitions::projection::{
-    blocked_on_missing_output, derive_job_status, settle_for_terminal_issue, CheckpointGate,
-    JobFacts, Resolution,
-};
 use cairn_db::storage::StatementCache;
+use cairn_workflow_core::job::{
+    blocked_on_missing_output, derive_job_status, frees_capacity, projection_reachable,
+    settle_for_terminal_issue, CheckpointGate, JobFacts, Resolution,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
@@ -1050,28 +1050,8 @@ pub async fn write_job_status(
     Ok(())
 }
 
-pub(crate) fn frees_capacity(from: &JobStatus, to: &JobStatus) -> bool {
-    let working = |status: &JobStatus| matches!(status, JobStatus::Pending | JobStatus::Running);
-    (working(from) && !working(to)) || (!from.is_terminal() && to.is_terminal())
-}
-
 pub fn check_reachable(from: &JobStatus, to: &JobStatus, job_id: &str) {
-    use JobStatus::*;
-    let reachable = matches!(
-        (from, to),
-        (Pending, Running | Blocked | Failed | Complete | Idle)
-            | (Running, Complete | Failed | Blocked | Pending | Idle)
-            | (Blocked, Complete | Failed | Pending | Running | Idle)
-            | (Complete, Running | Pending)
-            | (Failed, Running | Pending)
-            | (Idle, Running | Pending | Complete | Failed | Blocked)
-            | (Pending | Running | Blocked | Idle, Cancelled)
-            | (
-                Cancelled,
-                Pending | Running | Blocked | Idle | Complete | Failed
-            )
-    );
-    if !reachable {
+    if !projection_reachable(from, to) {
         log::warn!("job-status projection: unexpected transition {from} -> {to} for {job_id}");
     }
 }

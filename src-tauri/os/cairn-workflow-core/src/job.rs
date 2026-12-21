@@ -1,4 +1,4 @@
-use crate::models::JobStatus;
+use cairn_domain::JobStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckpointGate {
@@ -114,6 +114,53 @@ pub fn settle_for_terminal_issue(derived: JobStatus) -> JobStatus {
         JobStatus::Complete | JobStatus::Failed => derived,
         _ => JobStatus::Cancelled,
     }
+}
+
+pub fn valid_job_transition(from: &JobStatus, to: &JobStatus) -> bool {
+    matches!(
+        (from, to),
+        (JobStatus::Pending, JobStatus::Running)
+            | (JobStatus::Running, JobStatus::Pending)
+            | (JobStatus::Blocked, JobStatus::Pending)
+            | (JobStatus::Blocked, JobStatus::Running)
+            | (JobStatus::Complete, JobStatus::Running)
+            | (JobStatus::Complete, JobStatus::Pending)
+            | (JobStatus::Failed, JobStatus::Running)
+            | (JobStatus::Failed, JobStatus::Pending)
+            | (JobStatus::Idle, JobStatus::Running)
+            | (JobStatus::Idle, JobStatus::Pending)
+    )
+}
+
+pub fn projection_reachable(from: &JobStatus, to: &JobStatus) -> bool {
+    use JobStatus::*;
+    matches!(
+        (from, to),
+        (Pending, Running | Blocked | Failed | Complete | Idle)
+            | (Running, Complete | Failed | Blocked | Pending | Idle)
+            | (Blocked, Complete | Failed | Pending | Running | Idle)
+            | (Complete, Running | Pending)
+            | (Failed, Running | Pending)
+            | (Idle, Running | Pending | Complete | Failed | Blocked)
+            | (Pending | Running | Blocked | Idle, Cancelled)
+            | (
+                Cancelled,
+                Pending | Running | Blocked | Idle | Complete | Failed
+            )
+    )
+}
+
+pub fn frees_capacity(from: &JobStatus, to: &JobStatus) -> bool {
+    let working = |status: &JobStatus| matches!(status, JobStatus::Pending | JobStatus::Running);
+    (working(from) && !working(to)) || (!from.is_terminal() && to.is_terminal())
+}
+
+pub fn can_activate(from: &JobStatus) -> bool {
+    *from == JobStatus::Pending
+}
+
+pub fn job_ready(supply_held: bool, head_cut: bool, issue_terminal: bool, dag_ready: bool) -> bool {
+    !supply_held && !head_cut && !issue_terminal && dag_ready
 }
 
 #[cfg(test)]

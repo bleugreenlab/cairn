@@ -1930,6 +1930,7 @@ extraInputs:
   rust:verification-specs:
   - src-tauri/verification-specs/tests/**
   - src-tauri/os/cairn-merge-queue-core/**
+  - src-tauri/os/cairn-workflow-core/**
   - src-tauri/os/cairn-common/**
   - src-tauri/os/cairn-uri/**
   - src-tauri/os/cairn-sandbox/**

@@ -1,10 +1,36 @@
 use super::*;
 use cairn_db::storage::StatementCache;
+use cairn_workflow_core::job::job_ready;
+use cairn_workflow_core::readiness::{
+    classify_dependency, impossible_nodes, node_requirements, propagation_candidates, Dependency,
+    DependencyFacts, EdgeView, NodeView, Readiness, Requirement,
+};
 
-async fn condition_edge_satisfied_conn(
+fn edge_views(edges: &[DbRecipeEdge]) -> Vec<EdgeView<'_>> {
+    edges
+        .iter()
+        .map(|edge| EdgeView {
+            source: &edge.source_node_id,
+            target: &edge.target_node_id,
+            edge_type: &edge.edge_type,
+            source_handle: &edge.source_handle,
+            target_handle: &edge.target_handle,
+        })
+        .collect()
+}
+
+fn node_view<'a>(node_map: &HashMap<&str, &'a DbRecipeNode>, id: &str) -> Option<NodeView<'a>> {
+    node_map.get(id).map(|node| NodeView {
+        kind: &node.node_type,
+        config: node.config.as_deref(),
+    })
+}
+
+async fn condition_routed_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
-    edge: &DbRecipeEdge,
+    source: &str,
+    port: &str,
 ) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -13,14 +39,11 @@ async fn condition_edge_satisfied_conn(
              WHERE execution_id = ?1 AND recipe_node_id = ?2 AND outcome = 'routed'
              ORDER BY evaluated_at DESC, rowid DESC
              LIMIT 1",
-            params![execution_id, edge.source_node_id.as_str()],
+            params![execution_id, source],
         )
         .await?;
     let result_port = crate::storage::next_text(&mut rows, 0).await?;
-    Ok(result_port
-        .as_deref()
-        .map(|port| edge.source_handle == port)
-        .unwrap_or(false))
+    Ok(result_port.as_deref() == Some(port))
 }
 
 pub async fn is_action_node_ready_with_snapshot_conn(
@@ -47,168 +70,82 @@ pub(super) async fn is_action_node_ready_with(
     all_edges: &[DbRecipeEdge],
     node_map: &HashMap<&str, &DbRecipeNode>,
 ) -> DbResult<bool> {
-    let conn = cache.connection();
-    let incoming_edges: Vec<&DbRecipeEdge> = all_edges
-        .iter()
-        .filter(|edge| edge.target_node_id == node_id && edge.edge_type == "control")
-        .collect();
-
-    if incoming_edges.is_empty() {
-        let trigger_edge_count = all_edges
-            .iter()
-            .filter(|edge| edge.target_node_id == node_id)
-            .filter(|edge| {
-                node_map
-                    .get(edge.source_node_id.as_str())
-                    .map(|node| node.node_type == "trigger")
-                    .unwrap_or(false)
-            })
-            .count();
-        return Ok(trigger_edge_count > 0);
-    }
-
-    for edge in incoming_edges {
-        if edge.target_handle == "continue" {
-            continue;
-        }
-
-        let source_node_type = node_map
-            .get(edge.source_node_id.as_str())
-            .map(|node| node.node_type.as_str());
-
-        match source_node_type {
-            Some("trigger") => continue,
-            Some("action") => {
-                let completed = cache
-                    .first(
-                        "SELECT 1
-                         FROM action_runs
-                         WHERE execution_id = ?1
-                           AND recipe_node_id = ?2
-                           AND status = 'complete'
-                         LIMIT 1",
-                        params![execution_id, edge.source_node_id.as_str()],
-                    )
-                    .await?;
-                if completed.is_none() {
-                    return Ok(false);
-                }
-            }
-            Some("condition") | Some("decision") => {
-                if !condition_edge_satisfied_conn(conn, execution_id, edge).await? {
-                    return Ok(false);
-                }
-            }
-            Some("agent") if edge.source_handle == crate::models::PUBLISH_HANDLE => {
-                if !publication_requested(cache, execution_id, edge, node_map).await? {
-                    return Ok(false);
-                }
-            }
-            Some("artifact") if edge.source_handle == "submitted" => {
-                let Some(name) = node_map
-                    .get(edge.source_node_id.as_str())
-                    .and_then(|node| node.config.as_deref())
-                    .and_then(|config| serde_json::from_str::<serde_json::Value>(config).ok())
-                    .and_then(|config| config.get("name")?.as_str().map(str::to_owned))
-                else {
-                    return Ok(false);
-                };
-                let Some(producer) = all_edges.iter().find(|source| {
-                    source.target_node_id == edge.source_node_id
-                        && source.edge_type == "context"
-                        && source.source_handle == "context-out"
-                }) else {
-                    return Ok(false);
-                };
-                let Some(job) = crate::db_records::load_live_job_by_execution_node(
-                    cache,
-                    execution_id,
-                    &producer.source_node_id,
-                )
-                .await?
-                else {
-                    return Ok(false);
-                };
-                if cache
-                    .first(
-                        "SELECT 1 FROM artifacts WHERE job_id = ?1 AND output_name = ?2 LIMIT 1",
-                        params![job.id.as_str(), name.as_str()],
-                    )
-                    .await?
-                    .is_none()
-                {
-                    return Ok(false);
-                }
-            }
-            Some("pr") => {
-                if !crate::ports::pr_node_port_fired_conn(
-                    conn,
-                    execution_id,
-                    &edge.source_node_id,
-                    &edge.source_handle,
-                )
-                .await?
-                {
-                    return Ok(false);
-                }
-            }
-            _ => {
-                let source_job = crate::db_records::load_live_job_by_execution_node(
-                    cache,
-                    execution_id,
-                    &edge.source_node_id,
-                )
-                .await?;
-                match source_job {
-                    Some(job) if job.status == "complete" => continue,
-                    _ => return Ok(false),
-                }
-            }
+    let edges = edge_views(all_edges);
+    let requirements = match node_requirements(node_id, &edges, |id| node_view(node_map, id)) {
+        Readiness::Ready => return Ok(true),
+        Readiness::NotReady => return Ok(false),
+        Readiness::Requires(requirements) => requirements,
+    };
+    for requirement in &requirements {
+        if !requirement_met(cache, execution_id, requirement).await? {
+            return Ok(false);
         }
     }
-
     Ok(true)
 }
 
-async fn publication_requested(
+async fn requirement_met(
     cache: &StatementCache<'_>,
     execution_id: &str,
-    edge: &DbRecipeEdge,
-    node_map: &HashMap<&str, &DbRecipeNode>,
+    requirement: &Requirement<'_>,
 ) -> DbResult<bool> {
-    let Some(name) = node_map
-        .get(edge.target_node_id.as_str())
-        .and_then(|node| publication_input_name(node))
-    else {
-        return Ok(false);
-    };
-    let Some(job) = crate::db_records::load_live_job_by_execution_node(
-        cache,
-        execution_id,
-        &edge.source_node_id,
-    )
-    .await?
-    else {
-        return Ok(false);
-    };
-    Ok(cache
-        .first(
-            "SELECT 1 FROM artifacts INDEXED BY idx_artifacts_job_review
-             WHERE job_id = ?1 AND output_name = ?2 AND confirmed = 1
-             LIMIT 1",
-            params![job.id.as_str(), name.as_str()],
-        )
-        .await?
-        .is_some())
-}
-
-fn publication_input_name(node: &DbRecipeNode) -> Option<String> {
-    let config: serde_json::Value = serde_json::from_str(node.config.as_deref()?).ok()?;
-    config
-        .get("inputSchema")?
-        .get("name")?
-        .as_str()
-        .map(str::to_string)
+    let conn = cache.connection();
+    match requirement {
+        Requirement::ActionComplete { source } => Ok(cache
+            .first(
+                "SELECT 1
+                 FROM action_runs
+                 WHERE execution_id = ?1
+                   AND recipe_node_id = ?2
+                   AND status = 'complete'
+                 LIMIT 1",
+                params![execution_id, *source],
+            )
+            .await?
+            .is_some()),
+        Requirement::ConditionRouted { source, port } => {
+            condition_routed_conn(conn, execution_id, source, port).await
+        }
+        Requirement::PublicationConfirmed { source, input } => {
+            let Some(job) =
+                crate::db_records::load_live_job_by_execution_node(cache, execution_id, source)
+                    .await?
+            else {
+                return Ok(false);
+            };
+            Ok(cache
+                .first(
+                    "SELECT 1 FROM artifacts INDEXED BY idx_artifacts_job_review
+                     WHERE job_id = ?1 AND output_name = ?2 AND confirmed = 1
+                     LIMIT 1",
+                    params![job.id.as_str(), input.as_str()],
+                )
+                .await?
+                .is_some())
+        }
+        Requirement::ArtifactSubmitted { producer, name } => {
+            let Some(job) =
+                crate::db_records::load_live_job_by_execution_node(cache, execution_id, producer)
+                    .await?
+            else {
+                return Ok(false);
+            };
+            Ok(cache
+                .first(
+                    "SELECT 1 FROM artifacts WHERE job_id = ?1 AND output_name = ?2 LIMIT 1",
+                    params![job.id.as_str(), name.as_str()],
+                )
+                .await?
+                .is_some())
+        }
+        Requirement::PrPortFired { source, port } => {
+            crate::ports::pr_node_port_fired_conn(conn, execution_id, source, port).await
+        }
+        Requirement::JobComplete { source } => Ok(matches!(
+            crate::db_records::load_live_job_by_execution_node(cache, execution_id, source).await?,
+            Some(job) if job.status == "complete"
+        )),
+    }
 }
 
 pub(super) struct DependencyFailureAnalysis {
@@ -325,28 +262,27 @@ async fn dependency_failure_analysis(
         } else {
             false
         };
-        let own_failure = !work_stopped
-            && (completed_work_failed
-                || turn.work_state == Some(crate::models::TurnState::Failed)
-                || (turn.work_state.is_none()
-                    && !run_stopped
-                    && matches!(run_status.as_deref(), Some("failed" | "crashed"))));
-        if work_stopped
-            || matches!(
-                turn.work_state,
-                Some(crate::models::TurnState::Interrupted | crate::models::TurnState::Cancelled)
-            )
-            || turn.work_live(active_run)
-            || (!own_failure
-                && (job.status == "complete"
-                    || turn.work_state == Some(crate::models::TurnState::Complete)))
-        {
-            protected.insert(node_id);
-        } else if own_failure {
-            failed.insert(node_id.clone());
-            if job.status != "failed" {
-                unprojected_failures.insert(node_id);
+        let dependency = classify_dependency(&DependencyFacts {
+            work_stopped,
+            completed_work_failed,
+            work_state: turn.work_state.clone(),
+            run_status: run_status.as_deref(),
+            run_stopped,
+            work_live: turn.work_live(active_run),
+            job_complete: job.status == "complete",
+            job_failed_projected: job.status == "failed",
+        });
+        match dependency {
+            Dependency::Protected => {
+                protected.insert(node_id);
             }
+            Dependency::Failed { unprojected } => {
+                failed.insert(node_id.clone());
+                if unprojected {
+                    unprojected_failures.insert(node_id);
+                }
+            }
+            Dependency::Neutral => {}
         }
     }
 
@@ -387,23 +323,12 @@ async fn dependency_failure_analysis(
         }
     }
 
-    let mut outgoing: HashMap<String, Vec<String>> = HashMap::new();
-    for edge in edges
-        .iter()
-        .filter(|edge| edge.edge_type == "control" && edge.target_handle != "continue")
-    {
-        if protected.contains(&edge.target_node_id) {
-            continue;
-        }
-        let failed_job_source = failed.contains(&edge.source_node_id)
-            && !protected.contains(&edge.source_node_id)
-            && !matches!(
-                node_map
-                    .get(edge.source_node_id.as_str())
-                    .map(|n| n.node_type.as_str()),
-                Some("action" | "pr" | "condition" | "decision" | "trigger")
-            );
-        if failed_job_source
+    let views = edge_views(&edges);
+    let node = |id: &str| node_view(&node_map, id);
+    let mut blocked = HashSet::new();
+    for candidate in propagation_candidates(&views, &failed, &protected, node) {
+        let edge = &edges[candidate.index];
+        if candidate.failed_source
             || !is_action_node_ready_with(
                 cache,
                 execution_id,
@@ -413,31 +338,10 @@ async fn dependency_failure_analysis(
             )
             .await?
         {
-            outgoing
-                .entry(edge.source_node_id.clone())
-                .or_default()
-                .push(edge.target_node_id.clone());
+            blocked.insert(candidate.index);
         }
     }
-    failed.retain(|id| !protected.contains(id) && node_map.contains_key(id.as_str()));
-    let mut queue: VecDeque<String> = failed.iter().cloned().collect();
-    let mut visited = failed.clone();
-    let mut impossible = HashSet::new();
-    while let Some(source) = queue.pop_front() {
-        if let Some(targets) = outgoing.get(&source) {
-            for target in targets {
-                if !node_map.contains_key(target.as_str()) {
-                    continue;
-                }
-                if !failed.contains(target) {
-                    impossible.insert(target.clone());
-                }
-                if visited.insert(target.clone()) {
-                    queue.push_back(target.clone());
-                }
-            }
-        }
-    }
+    let (impossible, failed) = impossible_nodes(failed, &protected, &views, node, &blocked);
     Ok(DependencyFailureAnalysis {
         impossible_nodes: impossible,
         has_unprojected_failure: failed.iter().any(|id| unprojected_failures.contains(id)),
@@ -448,10 +352,12 @@ pub async fn is_job_ready_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job: &DbJob,
 ) -> DbResult<bool> {
-    if job_supply_held_conn(conn, &job.id).await? || job_head_cut_conn(conn, &job.id).await? {
-        return Ok(false);
-    }
-    is_job_dag_ready_conn(conn, job).await
+    let supply_held = job_supply_held_conn(conn, &job.id).await?;
+    let head_cut = !supply_held && job_head_cut_conn(conn, &job.id).await?;
+    let admitted = !supply_held && !head_cut;
+    let issue_terminal = admitted && job_issue_terminal_conn(conn, job).await?;
+    let dag_ready = admitted && !issue_terminal && job_node_ready_conn(conn, job).await?;
+    Ok(job_ready(supply_held, head_cut, issue_terminal, dag_ready))
 }
 
 const REFUSED_LINKS: usize = 64;
@@ -515,11 +421,25 @@ pub async fn is_job_dag_ready_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job: &DbJob,
 ) -> DbResult<bool> {
-    if let Some(issue_id) = job.issue_id.as_deref() {
-        if super::recompute::issue_is_terminal_conn(conn, issue_id).await? {
-            return Ok(false);
-        }
+    let issue_terminal = job_issue_terminal_conn(conn, job).await?;
+    let dag_ready = !issue_terminal && job_node_ready_conn(conn, job).await?;
+    Ok(job_ready(false, false, issue_terminal, dag_ready))
+}
+
+async fn job_issue_terminal_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job: &DbJob,
+) -> DbResult<bool> {
+    match job.issue_id.as_deref() {
+        Some(issue_id) => super::recompute::issue_is_terminal_conn(conn, issue_id).await,
+        None => Ok(false),
     }
+}
+
+async fn job_node_ready_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    job: &DbJob,
+) -> DbResult<bool> {
     let Some(node_id) = job.recipe_node_id.as_deref() else {
         return Ok(true);
     };
@@ -535,13 +455,8 @@ pub async fn is_job_dag_ready_conn(
         .map(|node| (node.id.as_str(), node))
         .collect();
 
-    if !is_action_node_ready_with_snapshot_conn(conn, execution_id, node_id, &all_edges, &node_map)
-        .await?
-    {
-        return Ok(false);
-    }
-
-    Ok(true)
+    is_action_node_ready_with_snapshot_conn(conn, execution_id, node_id, &all_edges, &node_map)
+        .await
 }
 
 pub async fn has_ready_pending_job_conn(

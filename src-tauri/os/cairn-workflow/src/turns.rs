@@ -515,32 +515,44 @@ async fn create_turn_conn(
     conn: &cairn_db::storage::TrackedConnection,
     new_turn: &NewTurnData,
 ) -> DbResult<Turn> {
-    if let Some(job_id) = new_turn.job_id.as_deref() {
-        let active_count = count_conn(
+    let active = match new_turn.job_id.as_deref() {
+        Some(job_id) => count_conn(
             conn,
             "SELECT COUNT(*)
              FROM turns
              WHERE job_id = ?1 AND state IN ('pending', 'running')",
             job_id,
         )
-        .await?;
-        if active_count > 0 {
+        .await?
+        .try_into()
+        .unwrap_or(usize::MAX),
+        None => 0,
+    };
+    let successors = match new_turn.predecessor_id.as_deref() {
+        Some(predecessor_id) => Some(
+            count_conn(
+                conn,
+                "SELECT COUNT(*) FROM turns WHERE predecessor_id = ?1",
+                predecessor_id,
+            )
+            .await?
+            .try_into()
+            .unwrap_or(usize::MAX),
+        ),
+        None => None,
+    };
+    match cairn_workflow_core::turn::create(active, successors) {
+        Ok(()) => {}
+        Err(cairn_workflow_core::turn::CreateRefusal::ActiveTurn) => {
             return Err(DbError::internal(format!(
-                "Job {job_id} already has an active turn (pending or running)"
+                "Job {} already has an active turn (pending or running)",
+                new_turn.job_id.as_deref().unwrap_or_default()
             )));
         }
-    }
-
-    if let Some(predecessor_id) = new_turn.predecessor_id.as_deref() {
-        let successor_count = count_conn(
-            conn,
-            "SELECT COUNT(*) FROM turns WHERE predecessor_id = ?1",
-            predecessor_id,
-        )
-        .await?;
-        if successor_count > 0 {
+        Err(_) => {
             return Err(DbError::internal(format!(
-                "Turn {predecessor_id} already has a successor"
+                "Turn {} already has a successor",
+                new_turn.predecessor_id.as_deref().unwrap_or_default()
             )));
         }
     }
@@ -614,7 +626,7 @@ async fn create_successor_turn_conn(
         .await?
         .ok_or_else(|| DbError::Row(format!("Predecessor turn not found: {predecessor_id}")))?;
 
-    if !predecessor.state.is_terminal() {
+    if cairn_workflow_core::turn::successor_of(&predecessor.state).is_err() {
         return Err(DbError::internal(format!(
             "Predecessor turn {predecessor_id} is in non-terminal state {:?}",
             predecessor.state

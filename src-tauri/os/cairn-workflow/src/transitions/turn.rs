@@ -2,8 +2,37 @@ use crate::models::{TurnEndReason, TurnState, TurnYieldReason};
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_platform::services::emitter::EventEmitter;
+use cairn_workflow_core::turn::{self, Settle};
 
 use super::TransitionError;
+
+#[derive(Clone)]
+enum Transition {
+    Start {
+        run_id: String,
+    },
+    Outcome {
+        outcome: TurnState,
+        end_reason: Option<TurnEndReason>,
+    },
+    Yield {
+        reason: TurnYieldReason,
+    },
+    Interrupt {
+        end_reason: Option<TurnEndReason>,
+    },
+}
+
+impl Transition {
+    fn target(&self) -> TurnState {
+        match self {
+            Transition::Start { .. } => TurnState::Running,
+            Transition::Outcome { outcome, .. } => outcome.clone(),
+            Transition::Yield { .. } => TurnState::Yielded,
+            Transition::Interrupt { .. } => TurnState::Interrupted,
+        }
+    }
+}
 
 pub async fn start_turn(
     db: &LocalDb,
@@ -11,45 +40,8 @@ pub async fn start_turn(
     run_id: &str,
     emitter: &dyn EventEmitter,
 ) -> Result<(), TransitionError> {
-    let from = load_turn_state(db, turn_id, "running").await?;
-    if from != TurnState::Pending {
-        return Err(turn_error(
-            turn_id,
-            &from,
-            &TurnState::Running,
-            "can only start a pending turn",
-        ));
-    }
-
-    let turn_id = turn_id.to_string();
     let run_id = run_id.to_string();
-    db.write(|conn| {
-        let turn_id = turn_id.clone();
-        let run_id = run_id.clone();
-        Box::pin(async move {
-            let now = chrono::Utc::now().timestamp();
-            conn.execute(
-                "UPDATE turns
-                 SET state = 'running', run_id = ?1, started_at = ?2, updated_at = ?3
-                 WHERE id = ?4",
-                params![run_id.as_str(), now, now, turn_id.as_str()],
-            )
-            .await?;
-            let _ = cairn_db::stored_status::jobs::set_head_turn_at(
-                conn,
-                &turn_id,
-                cairn_db::stored_status::jobs::HeadTurn::Running,
-                now,
-            )
-            .await?;
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|error| turn_db_error(&turn_id, "pending", "running", error))?;
-
-    emit_turn_update(db, &turn_id, emitter).await;
-    Ok(())
+    apply_transition(db, turn_id, Transition::Start { run_id }, emitter).await
 }
 
 pub async fn apply_turn_outcome(
@@ -59,53 +51,20 @@ pub async fn apply_turn_outcome(
     end_reason: Option<TurnEndReason>,
     emitter: &dyn EventEmitter,
 ) -> Result<(), TransitionError> {
-    if !matches!(
-        outcome,
-        TurnState::Complete | TurnState::Failed | TurnState::Cancelled
-    ) {
+    if !turn::outcome_accepted(&outcome) {
         return Err(TransitionError {
             entity: "turn",
             id: turn_id.to_string(),
             from: "unknown".to_string(),
             to: outcome.to_string(),
-            reason: "apply_turn_outcome only accepts Complete, Failed, or Cancelled".to_string(),
+            reason: turn::OUTCOME_ONLY.to_string(),
         });
     }
-
-    let from = load_turn_state(db, turn_id, &outcome.to_string()).await?;
-    if from == outcome {
-        return Ok(());
-    }
-    if from.is_terminal()
-        && !matches!(
-            (&from, &outcome),
-            (TurnState::Yielded, TurnState::Cancelled)
-        )
-    {
-        return Err(turn_error(
-            turn_id,
-            &from,
-            &outcome,
-            "turn already terminal",
-        ));
-    }
-    match (&from, &outcome) {
-        (TurnState::Running, _) => {}
-        (TurnState::Pending, TurnState::Failed | TurnState::Cancelled) => {}
-        (TurnState::Yielded, TurnState::Cancelled) => {}
-        _ => {
-            return Err(turn_error(
-                turn_id,
-                &from,
-                &outcome,
-                "transition not allowed",
-            ));
-        }
-    }
-
-    update_terminal_turn(db, turn_id, outcome.clone(), None, end_reason).await?;
-    emit_turn_update(db, turn_id, emitter).await;
-    Ok(())
+    let transition = Transition::Outcome {
+        outcome,
+        end_reason,
+    };
+    apply_transition(db, turn_id, transition, emitter).await
 }
 
 pub async fn yield_turn(
@@ -114,19 +73,7 @@ pub async fn yield_turn(
     reason: TurnYieldReason,
     emitter: &dyn EventEmitter,
 ) -> Result<(), TransitionError> {
-    let from = load_turn_state(db, turn_id, "yielded").await?;
-    if from != TurnState::Running {
-        return Err(turn_error(
-            turn_id,
-            &from,
-            &TurnState::Yielded,
-            "can only yield a running turn",
-        ));
-    }
-
-    update_terminal_turn(db, turn_id, TurnState::Yielded, Some(reason), None).await?;
-    emit_turn_update(db, turn_id, emitter).await;
-    Ok(())
+    apply_transition(db, turn_id, Transition::Yield { reason }, emitter).await
 }
 
 // WHY: runs in the caller's transaction so whatever owns the wait commits together
@@ -170,133 +117,131 @@ pub async fn interrupt_turn(
     end_reason: Option<TurnEndReason>,
     emitter: &dyn EventEmitter,
 ) -> Result<(), TransitionError> {
-    let from = load_turn_state(db, turn_id, "interrupted").await?;
-    if from == TurnState::Interrupted {
-        return Ok(());
-    }
-    if from.is_terminal() {
-        return Err(turn_error(
-            turn_id,
-            &from,
-            &TurnState::Interrupted,
-            "turn already terminal",
-        ));
-    }
-    if from != TurnState::Running {
-        return Err(turn_error(
-            turn_id,
-            &from,
-            &TurnState::Interrupted,
-            "can only interrupt a running turn",
-        ));
-    }
-
-    update_terminal_turn(db, turn_id, TurnState::Interrupted, None, end_reason).await?;
-    emit_turn_update(db, turn_id, emitter).await;
-    Ok(())
+    apply_transition(db, turn_id, Transition::Interrupt { end_reason }, emitter).await
 }
 
-async fn load_turn_state(
+async fn apply_transition(
     db: &LocalDb,
     turn_id: &str,
-    target: &str,
-) -> Result<TurnState, TransitionError> {
+    transition: Transition,
+    emitter: &dyn EventEmitter,
+) -> Result<(), TransitionError> {
+    let target = transition.target();
     let turn_id_owned = turn_id.to_string();
-    let current = db
-        .read(|conn| {
+    let outcome = db
+        .write(|conn| {
+            let turn_id = turn_id_owned.clone();
+            let transition = transition.clone();
+            let target = target.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
                         "SELECT state FROM turns WHERE id = ?1 LIMIT 1",
-                        (turn_id_owned.as_str(),),
+                        (turn_id.as_str(),),
                     )
                     .await?;
-                let row = rows
-                    .next()
-                    .await?
-                    .ok_or_else(|| DbError::internal(format!("turn not found: {turn_id_owned}")))?;
-                row.text(0)
+                let Some(row) = rows.next().await? else {
+                    return Ok(Err((
+                        "unknown".to_string(),
+                        format!("turn not found: {turn_id}"),
+                    )));
+                };
+                let current = row.text(0)?;
+                drop(rows);
+                let Ok(from) = current.parse::<TurnState>() else {
+                    let reason = format!("unparseable current state: {current}");
+                    return Ok(Err((current, reason)));
+                };
+                let decision = match &transition {
+                    Transition::Start { run_id } => {
+                        let run = crate::storage::query_opt_text_conn(
+                            conn,
+                            "SELECT status FROM runs WHERE id = ?1",
+                            (run_id.as_str(),),
+                        )
+                        .await?;
+                        turn::start_on(&from, run.as_deref()).map(|()| Settle::Apply)
+                    }
+                    Transition::Outcome { outcome, .. } => turn::outcome(&from, outcome),
+                    Transition::Yield { .. } => turn::yield_from(&from).map(|()| Settle::Apply),
+                    Transition::Interrupt { .. } => turn::interrupt(&from),
+                };
+                match decision {
+                    Err(reason) => return Ok(Err((from.to_string(), reason.to_string()))),
+                    Ok(Settle::AlreadyThere) => return Ok(Ok(false)),
+                    Ok(Settle::Apply) => {}
+                }
+
+                let now = chrono::Utc::now().timestamp();
+                let (yield_reason, end_reason) = match transition {
+                    Transition::Start { run_id } => {
+                        conn.execute(
+                            "UPDATE turns
+                             SET state = 'running', run_id = ?1, started_at = ?2, updated_at = ?3
+                             WHERE id = ?4",
+                            params![run_id.as_str(), now, now, turn_id.as_str()],
+                        )
+                        .await?;
+                        let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+                            conn,
+                            &turn_id,
+                            cairn_db::stored_status::jobs::HeadTurn::Running,
+                            now,
+                        )
+                        .await?;
+                        return Ok(Ok(true));
+                    }
+                    Transition::Outcome { end_reason, .. }
+                    | Transition::Interrupt { end_reason } => (None, end_reason),
+                    Transition::Yield { reason } => (Some(reason), None),
+                };
+                conn.execute(
+                    "UPDATE turns
+                     SET state = ?1, yield_reason = ?2, end_reason = ?3, ended_at = ?4, updated_at = ?5
+                     WHERE id = ?6",
+                    params![
+                        target.to_string(),
+                        yield_reason.map(|value| value.to_string()),
+                        end_reason.map(|value| value.to_string()),
+                        now,
+                        now,
+                        turn_id.as_str()
+                    ],
+                )
+                .await?;
+                {
+                    use cairn_db::stored_status::notifications as stored;
+                    let _ =
+                        stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator)
+                            .await?;
+                }
+                let _ = cairn_db::stored_status::jobs::set_head_turn_at(
+                    conn,
+                    &turn_id,
+                    cairn_db::stored_status::jobs::HeadTurn::Idle,
+                    now,
+                )
+                .await?;
+                conn.on_commit(cairn_db::admission_hint::evidence_changed);
+                Ok(Ok(true))
             })
         })
         .await
-        .map_err(|error| TransitionError {
+        .map_err(|error| turn_db_error(turn_id, "unknown", &target.to_string(), error))?;
+    match outcome {
+        Err((from, reason)) => Err(TransitionError {
             entity: "turn",
             id: turn_id.to_string(),
-            from: "unknown".to_string(),
+            from,
             to: target.to_string(),
-            reason: error.to_string(),
-        })?;
-
-    current.parse().map_err(|_| TransitionError {
-        entity: "turn",
-        id: turn_id.to_string(),
-        from: current.clone(),
-        to: target.to_string(),
-        reason: format!("unparseable current state: {}", current),
-    })
-}
-
-async fn update_terminal_turn(
-    db: &LocalDb,
-    turn_id: &str,
-    state: TurnState,
-    reason: Option<TurnYieldReason>,
-    end_reason: Option<TurnEndReason>,
-) -> Result<(), TransitionError> {
-    let turn_id_owned = turn_id.to_string();
-    db.write(|conn| {
-        let turn_id = turn_id_owned.clone();
-        let state = state.clone();
-        let reason = reason.clone();
-        let end_reason = end_reason.clone();
-        Box::pin(async move {
-            let now = chrono::Utc::now().timestamp();
-            conn.execute(
-                "UPDATE turns
-                 SET state = ?1, yield_reason = ?2, end_reason = ?3, ended_at = ?4, updated_at = ?5
-                 WHERE id = ?6",
-                params![
-                    state.to_string(),
-                    reason.map(|value| value.to_string()),
-                    end_reason.map(|value| value.to_string()),
-                    now,
-                    now,
-                    turn_id.as_str()
-                ],
-            )
-            .await?;
-            {
-                use cairn_db::stored_status::notifications as stored;
-                let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator)
-                    .await?;
+            reason,
+        }),
+        Ok(changed) => {
+            if changed {
+                emit_turn_update(db, turn_id, emitter).await;
             }
-            let _ = cairn_db::stored_status::jobs::set_head_turn_at(
-                conn,
-                &turn_id,
-                cairn_db::stored_status::jobs::HeadTurn::Idle,
-                now,
-            )
-            .await?;
-            conn.on_commit(cairn_db::admission_hint::evidence_changed);
             Ok(())
-        })
-    })
-    .await
-    .map_err(|error| turn_db_error(turn_id, "unknown", &state.to_string(), error))
-}
-
-fn turn_error(
-    turn_id: &str,
-    from: &TurnState,
-    to: &TurnState,
-    reason: impl Into<String>,
-) -> TransitionError {
-    TransitionError {
-        entity: "turn",
-        id: turn_id.to_string(),
-        from: from.to_string(),
-        to: to.to_string(),
-        reason: reason.into(),
+        }
     }
 }
 
@@ -456,5 +401,59 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sent_on_this_thread(), before + 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_settlers_end_a_turn_exactly_once() {
+        use std::sync::Arc;
+        for round in 0..8 {
+            let db = Arc::new(
+                LocalDb::open_migrated_for_test(
+                    tempfile::tempdir()
+                        .unwrap()
+                        .keep()
+                        .join(format!("turn-race-{round}.db")),
+                )
+                .await
+                .unwrap(),
+            );
+            db.execute(
+                "INSERT INTO turns(id,session_id,sequence,state,start_reason,created_at,updated_at)
+                 VALUES('turn-1','s',1,'running','initial',1,1)",
+                (),
+            )
+            .await
+            .unwrap();
+            let emitter = Arc::new(CapturingEmitter::new());
+            let complete = tokio::spawn({
+                let (db, emitter) = (db.clone(), emitter.clone());
+                async move {
+                    apply_turn_outcome(&db, "turn-1", TurnState::Complete, None, &*emitter).await
+                }
+            });
+            let interrupt = tokio::spawn({
+                let (db, emitter) = (db.clone(), emitter.clone());
+                async move { interrupt_turn(&db, "turn-1", None, &*emitter).await }
+            });
+            let (complete, interrupt) = tokio::join!(complete, interrupt);
+            let (complete, interrupt) = (complete.unwrap(), interrupt.unwrap());
+            assert_ne!(
+                complete.is_ok(),
+                interrupt.is_ok(),
+                "round {round}: {complete:?} {interrupt:?}"
+            );
+            let state = db
+                .query_opt_text("SELECT state FROM turns WHERE id = 'turn-1'", ())
+                .await
+                .unwrap()
+                .unwrap();
+            let refused = complete
+                .as_ref()
+                .err()
+                .or(interrupt.as_ref().err())
+                .unwrap();
+            assert_eq!(refused.from, state, "round {round}");
+            assert_eq!(refused.reason, turn::ALREADY_TERMINAL);
+        }
     }
 }

@@ -2,6 +2,7 @@ use crate::models::JobStatus;
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_platform::services::emitter::EventEmitter;
+use cairn_workflow_core::job::valid_job_transition;
 
 pub use crate::models::ExecutionStatus;
 
@@ -192,22 +193,6 @@ async fn issue_id_for_execution_conn(
         )
         .await?;
     crate::storage::next_opt_text(&mut rows, 0).await
-}
-
-fn valid_job_transition(from: &JobStatus, to: &JobStatus) -> bool {
-    matches!(
-        (from, to),
-        (JobStatus::Pending, JobStatus::Running)
-            | (JobStatus::Running, JobStatus::Pending)
-            | (JobStatus::Blocked, JobStatus::Pending)
-            | (JobStatus::Blocked, JobStatus::Running)
-            | (JobStatus::Complete, JobStatus::Running)
-            | (JobStatus::Complete, JobStatus::Pending)
-            | (JobStatus::Failed, JobStatus::Running)
-            | (JobStatus::Failed, JobStatus::Pending)
-            | (JobStatus::Idle, JobStatus::Running)
-            | (JobStatus::Idle, JobStatus::Pending)
-    )
 }
 
 #[cfg(test)]

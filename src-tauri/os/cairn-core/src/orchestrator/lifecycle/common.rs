@@ -1,6 +1,7 @@
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, DbError};
+use cairn_workflow_core::turn::{self, Settle};
 
 fn transition_error(
     entity: &'static str,
@@ -44,16 +45,13 @@ pub(super) fn settle_turn_outcome(
     end_reason: Option<TurnEndReason>,
     failure_owner: FailureOwner,
 ) -> Result<serde_json::Value, String> {
-    if !matches!(
-        outcome,
-        TurnState::Complete | TurnState::Failed | TurnState::Cancelled
-    ) {
+    if !turn::outcome_accepted(&outcome) {
         return Err(transition_error(
             "turn",
             turn_id,
             "unknown",
             outcome.to_string(),
-            "apply_turn_outcome only accepts Complete, Failed, or Cancelled",
+            turn::OUTCOME_ONLY,
         ));
     }
 
@@ -101,35 +99,25 @@ pub(super) fn settle_turn_outcome(
                     })?;
 
                     let outcome: TurnState = outcome_str.parse().map_err(db_internal)?;
-                    if from == outcome {
-                        return Ok(());
-                    }
-                    if from.is_terminal()
-                        && !matches!(
-                            (&from, &outcome),
-                            (TurnState::Yielded, TurnState::Cancelled)
-                        )
-                    {
-                        return Err(db_internal(transition_error(
-                            "turn",
-                            &turn_id,
-                            from.to_string(),
-                            outcome.to_string(),
-                            "turn already terminal",
-                        )));
-                    }
-
-                    match (&from, &outcome) {
-                        (TurnState::Running, _) => {}
-                        (TurnState::Pending, TurnState::Failed | TurnState::Cancelled) => {}
-                        (TurnState::Yielded, TurnState::Cancelled) => {}
-                        _ => {
+                    match turn::outcome(&from, &outcome) {
+                        Ok(Settle::AlreadyThere) => return Ok(()),
+                        Ok(Settle::Apply) => {}
+                        Err(turn::TRANSITION_NOT_ALLOWED) => {
                             return Err(db_internal(transition_error(
                                 "turn",
                                 &turn_id,
                                 from.to_string(),
                                 outcome.to_string(),
                                 format!("invalid transition: {:?} -> {:?}", from, outcome),
+                            )));
+                        }
+                        Err(reason) => {
+                            return Err(db_internal(transition_error(
+                                "turn",
+                                &turn_id,
+                                from.to_string(),
+                                outcome.to_string(),
+                                reason,
                             )));
                         }
                     }
@@ -239,26 +227,18 @@ pub(super) fn settle_turn_interruption(
                         ))
                     })?;
 
-                    if from == TurnState::Interrupted {
-                        return Ok(());
-                    }
-                    if from.is_terminal() {
-                        return Err(db_internal(transition_error(
-                            "turn",
-                            &turn_id,
-                            from.to_string(),
-                            "interrupted",
-                            "turn already terminal",
-                        )));
-                    }
-                    if from != TurnState::Running {
-                        return Err(db_internal(transition_error(
-                            "turn",
-                            &turn_id,
-                            from.to_string(),
-                            "interrupted",
-                            "can only interrupt a running turn",
-                        )));
+                    match turn::interrupt(&from) {
+                        Ok(Settle::AlreadyThere) => return Ok(()),
+                        Ok(Settle::Apply) => {}
+                        Err(reason) => {
+                            return Err(db_internal(transition_error(
+                                "turn",
+                                &turn_id,
+                                from.to_string(),
+                                "interrupted",
+                                reason,
+                            )));
+                        }
                     }
 
                     let now = chrono::Utc::now().timestamp();

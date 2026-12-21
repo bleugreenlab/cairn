@@ -1,6 +1,10 @@
 use crate::models::{IssueAttention, IssueProgress, IssueStatus};
 use crate::storage::{DbError, DbResult, RowExt};
+use cairn_db::storage::QueryConn as _;
 use cairn_db::turso::params;
+use cairn_workflow_core::execution::{
+    after_review, derive_execution_status, CompletionStamp, Derivation, ExecutionFacts,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatusWrite {
@@ -64,12 +68,6 @@ pub async fn repair_false_completion(db: &crate::storage::LocalDb) -> DbResult<u
     .await
 }
 
-enum CompletionStamp {
-    Keep,
-    Stamp,
-    Clear,
-}
-
 pub async fn recompute_execution_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -92,6 +90,7 @@ async fn write_execution_status_conn(
     fence: bool,
 ) -> DbResult<()> {
     let (status, stamp) = derive_execution_status_conn(conn, execution_id).await?;
+    let status = status.to_string();
     let (set, changed) = match stamp {
         CompletionStamp::Keep => ("status = ?2", "status IS NOT ?2"),
         CompletionStamp::Stamp => (
@@ -115,10 +114,10 @@ async fn write_execution_status_conn(
     let now = chrono::Utc::now().timestamp();
     match stamp {
         CompletionStamp::Stamp => {
-            conn.execute(sql, params![execution_id, status, now])
+            conn.execute(sql, params![execution_id, status.as_str(), now])
                 .await?
         }
-        _ => conn.execute(sql, (execution_id, status)).await?,
+        _ => conn.execute(sql, (execution_id, status.as_str())).await?,
     };
     Ok(())
 }
@@ -249,149 +248,76 @@ async fn execution_review_pending_conn(
     Ok(dual && (verdict_head.is_none() || verdict_head != current.opt_text(1)?))
 }
 
-async fn derive_execution_status_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    execution_id: &str,
-) -> DbResult<(&'static str, CompletionStamp)> {
-    use CompletionStamp::{Clear, Keep, Stamp};
-    if count(
-        conn,
-        "SELECT COUNT(*) FROM executions WHERE id = ?1 AND lifecycle = 'withdrawn'",
-        execution_id,
-    )
-    .await?
-        > 0
-    {
-        return Ok(("withdrawn", Keep));
-    }
-
-    let runless_superseded = count(
-        conn,
-        "SELECT COUNT(*) FROM executions e
+const EXECUTION_FACTS_SQL: &str = concat!(
+    "SELECT
+       (SELECT COUNT(*) FROM executions WHERE id = ?1 AND lifecycle = 'withdrawn'),
+       (SELECT COUNT(*) FROM executions e
          WHERE e.id = ?1 AND e.lifecycle = 'superseded'
            AND NOT EXISTS (SELECT 1 FROM jobs j JOIN runs r ON r.job_id = j.id
                            WHERE j.execution_id = e.id)
-           AND NOT EXISTS (SELECT 1 FROM action_runs a WHERE a.execution_id = e.id)",
-        execution_id,
-    )
-    .await?;
-    if runless_superseded > 0 {
-        return Ok(("superseded", Keep));
-    }
+           AND NOT EXISTS (SELECT 1 FROM action_runs a WHERE a.execution_id = e.id)),
+       (SELECT COUNT(*) FROM execution_gates
+         WHERE execution_id = ?1
+           AND (SELECT released_at FROM executions WHERE id = ?1) IS NULL),
+       (SELECT COUNT(*) FROM jobs
+         WHERE execution_id = ?1 AND status NOT IN ('complete', 'failed', 'cancelled')),
+       (SELECT COUNT(*) FROM action_runs
+         WHERE execution_id = ?1 AND status NOT IN ('complete', 'failed')),
+       (SELECT COUNT(*) FROM condition_evaluations ce
+          JOIN executions e ON e.id = ce.execution_id
+         WHERE ce.execution_id = ?1 AND ",
+    cairn_db::live_execution_sql!(),
+    " AND ",
+    cairn_db::still_blocked_condition_sql!(),
+    "),
+       (SELECT COUNT(*) FROM jobs j
+         WHERE j.execution_id = ?1 AND j.status = 'failed' AND NOT ",
+    cairn_db::delegated_task_job_sql!(),
+    "),
+       (SELECT COUNT(*) FROM action_runs WHERE execution_id = ?1 AND status = 'failed'),
+       (SELECT COUNT(*) FROM jobs j JOIN runs r ON r.job_id = j.id WHERE j.execution_id = ?1)
+         + (SELECT COUNT(*) FROM action_runs WHERE execution_id = ?1 AND status = 'complete'),
+       (SELECT COUNT(*) FROM jobs WHERE execution_id = ?1 AND status = 'cancelled')
+         + (SELECT COUNT(*) FROM executions e JOIN issues i ON i.id = e.issue_id
+             WHERE e.id = ?1 AND (i.closed_at IS NOT NULL OR i.merged_at IS NOT NULL
+                                  OR i.done_at IS NOT NULL))"
+);
 
-    let held_gates = count(
-        conn,
-        "
-        SELECT COUNT(*)
-        FROM execution_gates
-        WHERE execution_id = ?1
-          AND (SELECT released_at FROM executions WHERE id = ?1) IS NULL
-        ",
-        execution_id,
-    )
-    .await?;
-
-    if held_gates > 0 {
-        return Ok(("held", Keep));
-    }
-
-    let non_terminal_jobs = count(
-        conn,
-        "
-        SELECT COUNT(*)
-        FROM jobs
-        WHERE execution_id = ?1 AND status NOT IN ('complete', 'failed', 'cancelled')
-        ",
-        execution_id,
-    )
-    .await?;
-
-    if non_terminal_jobs > 0 {
-        return Ok(("running", Keep));
-    }
-
-    let non_terminal_actions = count(
-        conn,
-        "
-        SELECT COUNT(*)
-        FROM action_runs
-        WHERE execution_id = ?1 AND status NOT IN ('complete', 'failed')
-        ",
-        execution_id,
-    )
-    .await?;
-
-    if non_terminal_actions > 0 {
-        return Ok(("running", Keep));
-    }
-
-    let blocked_conditions = count(
-        conn,
-        concat!(
-            "SELECT COUNT(*)
-             FROM condition_evaluations ce
-             JOIN executions e ON e.id = ce.execution_id
-             WHERE ce.execution_id = ?1 AND ",
-            cairn_db::live_execution_sql!(),
-            " AND ",
-            cairn_db::still_blocked_condition_sql!()
-        ),
-        execution_id,
-    )
-    .await?;
-
-    if blocked_conditions > 0 {
-        return Ok(("running", Keep));
-    }
-
-    let failed_jobs = count(
-        conn,
-        concat!(
-            "SELECT COUNT(*) FROM jobs j WHERE j.execution_id = ?1 AND j.status = 'failed' AND NOT ",
-            cairn_db::delegated_task_job_sql!()
-        ),
-        execution_id,
-    )
-    .await?;
-    let failed_actions = count(
-        conn,
-        "SELECT COUNT(*) FROM action_runs WHERE execution_id = ?1 AND status = 'failed'",
-        execution_id,
-    )
-    .await?;
-
-    if failed_jobs > 0 || failed_actions > 0 {
-        Ok(("failed", Stamp))
-    } else if execution_review_pending_conn(conn, execution_id).await? {
-        Ok(("running", Clear))
-    } else if count(
-        conn,
-        "SELECT (SELECT COUNT(*) FROM jobs j JOIN runs r ON r.job_id = j.id
-                 WHERE j.execution_id = ?1)
-              + (SELECT COUNT(*) FROM action_runs WHERE execution_id = ?1 AND status = 'complete')",
-        execution_id,
-    )
-    .await?
-        == 0
-    {
-        let cancelled = count(
-            conn,
-            "SELECT (SELECT COUNT(*) FROM jobs WHERE execution_id = ?1 AND status = 'cancelled')
-                  + (SELECT COUNT(*) FROM executions e JOIN issues i ON i.id = e.issue_id
-                     WHERE e.id = ?1 AND (i.closed_at IS NOT NULL OR i.merged_at IS NOT NULL
-                                          OR i.done_at IS NOT NULL))",
-            execution_id,
-        )
+async fn execution_facts_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<ExecutionFacts> {
+    let row = conn
+        .query_first_row(EXECUTION_FACTS_SQL, (execution_id,))
         .await?
-            > 0;
-        Ok(if cancelled {
-            ("cancelled", Stamp)
-        } else {
-            ("running", Clear)
-        })
-    } else {
-        Ok(("complete", Stamp))
-    }
+        .ok_or_else(|| DbError::internal("missing execution facts row"))?;
+    let count = |index| -> DbResult<u64> { Ok(u64::try_from(row.i64(index)?).unwrap_or(0)) };
+    Ok(ExecutionFacts {
+        withdrawn: count(0)? > 0,
+        runless_superseded: count(1)? > 0,
+        held_gates: count(2)?,
+        unsettled_jobs: count(3)?,
+        unsettled_actions: count(4)?,
+        blocked_conditions: count(5)?,
+        failed_jobs: count(6)?,
+        failed_actions: count(7)?,
+        worked: count(8)?,
+        cancelled: count(9)? > 0,
+    })
+}
+
+async fn derive_execution_status_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<(crate::models::ExecutionStatus, CompletionStamp)> {
+    let facts = execution_facts_conn(conn, execution_id).await?;
+    Ok(match derive_execution_status(&facts) {
+        Derivation::Decided(status, stamp) => (status, stamp),
+        Derivation::AwaitReview => after_review(
+            &facts,
+            execution_review_pending_conn(conn, execution_id).await?,
+        ),
+    })
 }
 
 pub async fn recompute_job_owner_attention_conn(

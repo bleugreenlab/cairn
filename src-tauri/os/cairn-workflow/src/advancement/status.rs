@@ -20,7 +20,7 @@ pub async fn transition_job_to_running_conn(
         .status
         .parse()
         .map_err(|e| db_internal(format!("Invalid job status for {}: {e}", job.id)))?;
-    if from != JobStatus::Pending {
+    if !cairn_workflow_core::job::can_activate(&from) {
         return Err(db_internal(format!(
             "Invalid job transition for {}: {from} -> running",
             job.id
