@@ -809,6 +809,44 @@ mod doors {
             error.contains("Graph overrides cannot edit a declarative execution preset"),
             "{error}"
         );
+        let error = failure(
+            &write(
+                &env,
+                "cairn://p/prj/1/executions",
+                "append",
+                json!({"recipe": "build", "overrides": {"agents": {"build": {"prompt": "be brief"}}}}),
+            )
+            .await,
+        );
+        assert!(
+            error.contains("Graph overrides cannot edit a declarative execution preset"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declarative_preset_takes_a_model_allotment() {
+        let env = preset_env("resolution-allotted-preset.db").await;
+        summary(
+            &write(
+                &env,
+                "cairn://p/prj/1/executions",
+                "append",
+                json!({"recipe": "build", "overrides": {"agents": {"build": {"models": ["lg"]}}}}),
+            )
+            .await,
+        );
+        let snapshot = text(
+            &env,
+            "SELECT e.snapshot FROM executions e JOIN issues i ON i.id = e.issue_id WHERE i.number = 1",
+        )
+        .await;
+        let snapshot: cairn_core::models::ExecutionSnapshot =
+            serde_json::from_str(&snapshot).unwrap();
+        assert!(snapshot.is_declarative());
+        let build = &snapshot.agents["build"];
+        assert_eq!(serde_json::to_value(&build.models).unwrap(), json!(["lg"]));
+        assert!(build.selection.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread")]

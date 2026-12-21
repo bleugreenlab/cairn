@@ -913,6 +913,9 @@ async fn compose_launch_snapshot(
         }
         Some(LaunchCustomization::Snapshot(overrides)) => Some(overrides),
         Some(LaunchCustomization::Deltas(deltas)) => {
+            if snapshot.is_declarative() && deltas.edits_structure() {
+                return Err(cairn_domain::DECLARATIVE_GRAPH_EDIT_REFUSAL.into());
+            }
             let resolve_agent =
                 |agent_id: &str| -> Result<Option<crate::models::AgentSnapshot>, String> {
                     match config_agents::get_agent(&roots, agent_id) {
@@ -925,55 +928,43 @@ async fn compose_launch_snapshot(
         }
     };
 
-    // Apply overrides if provided
     if let Some(overrides) = overrides {
-        let edits_graph = overrides.recipe.is_some()
-            || overrides
-                .agents
-                .as_ref()
-                .is_some_and(|agents| !agents.is_empty());
-        if edits_graph
-            && snapshot.provenance.as_ref().is_some_and(|provenance| {
-                matches!(
-                    provenance.resolved,
-                    cairn_domain::ResolvedExecution::Declarative { .. }
-                )
-            })
-        {
-            return Err("Graph overrides cannot edit a declarative execution preset".into());
-        }
-        if let Some(recipe_override) = overrides.recipe {
-            snapshot.recipe = recipe_override;
-        }
-        if let Some(agents_override) = overrides.agents {
-            // Composer output is stored verbatim: a pin with its extras, or an
-            // allotment the node selects within at launch.
-            for (agent_id, agent_snapshot) in agents_override {
-                snapshot.agents.insert(agent_id, agent_snapshot);
+        if snapshot.is_declarative() {
+            overrides.apply_within_declarative(&mut snapshot)?;
+        } else {
+            if let Some(recipe_override) = overrides.recipe {
+                snapshot.recipe = recipe_override;
             }
-        }
+            if let Some(agents_override) = overrides.agents {
+                // Composer output is stored verbatim: a pin with its extras, or an
+                // allotment the node selects within at launch.
+                for (agent_id, agent_snapshot) in agents_override {
+                    snapshot.agents.insert(agent_id, agent_snapshot);
+                }
+            }
 
-        // Load any new agents referenced by the overridden recipe that aren't in the snapshot
-        let new_agent_ids: Vec<String> = snapshot
-            .recipe
-            .nodes
-            .iter()
-            .filter(|n| n.node_type == RecipeNodeType::Agent)
-            .filter_map(|n| {
-                n.agent_config
-                    .as_ref()
-                    .and_then(|cfg| cfg.agent_config_id.clone())
-            })
-            .filter(|id| !snapshot.agents.contains_key(id))
-            .collect();
+            // Load any new agents referenced by the overridden recipe that aren't in the snapshot
+            let new_agent_ids: Vec<String> = snapshot
+                .recipe
+                .nodes
+                .iter()
+                .filter(|n| n.node_type == RecipeNodeType::Agent)
+                .filter_map(|n| {
+                    n.agent_config
+                        .as_ref()
+                        .and_then(|cfg| cfg.agent_config_id.clone())
+                })
+                .filter(|id| !snapshot.agents.contains_key(id))
+                .collect();
 
-        if !new_agent_ids.is_empty() {
-            // Load each new agent
-            for agent_id in new_agent_ids {
-                if let Ok(Some(file_agent)) = config_agents::get_agent(&roots, &agent_id) {
-                    snapshot
-                        .agents
-                        .insert(agent_id.clone(), file_agent.snapshot());
+            if !new_agent_ids.is_empty() {
+                // Load each new agent
+                for agent_id in new_agent_ids {
+                    if let Ok(Some(file_agent)) = config_agents::get_agent(&roots, &agent_id) {
+                        snapshot
+                            .agents
+                            .insert(agent_id.clone(), file_agent.snapshot());
+                    }
                 }
             }
         }

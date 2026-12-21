@@ -27,6 +27,8 @@ const AGENT_PATCH_KEYS: &[&str] = &[
     "description",
 ];
 
+const AGENT_DEFINITION_KEYS: &[&str] = &["prompt", "skills", "description"];
+
 #[derive(Debug, Clone, Default)]
 pub struct LaunchDeltas {
     without: Vec<String>,
@@ -131,6 +133,17 @@ impl LaunchDeltas {
 
     pub fn is_empty(&self) -> bool {
         self.without.is_empty() && self.nodes.is_empty() && self.agents.is_empty()
+    }
+
+    pub fn edits_structure(&self) -> bool {
+        !self.without.is_empty()
+            || !self.nodes.is_empty()
+            || self.agents.iter().any(|merge| {
+                merge
+                    .patch
+                    .keys()
+                    .any(|key| AGENT_DEFINITION_KEYS.contains(&key.as_str()))
+            })
     }
 
     pub fn compile(
@@ -832,6 +845,115 @@ mod tests {
         for retired in ["tier", "model"] {
             compile(&snapshot, json!({"agents": {"build": {retired: "lg"}}})).unwrap_err();
         }
+    }
+
+    fn reminted(recipe: &RecipeSnapshot) -> RecipeSnapshot {
+        let mut recipe = recipe.clone();
+        let ids: HashMap<String, String> = recipe
+            .nodes
+            .iter()
+            .map(|node| (node.id.clone(), uuid::Uuid::new_v4().to_string()))
+            .collect();
+        for node in &mut recipe.nodes {
+            node.id = ids[&node.id].clone();
+            node.parent_id = node.parent_id.as_ref().map(|parent| ids[parent].clone());
+        }
+        for edge in &mut recipe.edges {
+            edge.id = uuid::Uuid::new_v4().to_string();
+            edge.source_node_id = ids[&edge.source_node_id].clone();
+            edge.target_node_id = ids[&edge.target_node_id].clone();
+        }
+        recipe.edges.reverse();
+        recipe
+    }
+
+    #[test]
+    fn a_declarative_snapshot_takes_allotments_and_pins_on_a_reminted_graph() {
+        let mut snapshot = snapshot_from_yaml(BUILD_YAML);
+        let mut edited = reminted(&snapshot.recipe);
+        let builder = edited
+            .nodes
+            .iter_mut()
+            .find(|node| node_agent_id(node) == Some("build"))
+            .unwrap();
+        builder.agent_config.as_mut().unwrap().models =
+            Some(vec![crate::allotment::AllotmentEntry::Pool("lg".into())]);
+        builder.position.x += 40.0;
+        let mut pin = snapshot.agents["pr-review"].clone();
+        pin.prompt = "the composer's copy of the agent file".into();
+        pin.selection = Some(ModelSelection::new("inference", Model::new("qwen3-coder")));
+        let compiled_ids: Vec<String> =
+            snapshot.recipe.nodes.iter().map(|n| n.id.clone()).collect();
+
+        SnapshotOverrides {
+            recipe: Some(edited),
+            agents: Some(HashMap::from([("pr-review".to_string(), pin)])),
+        }
+        .apply_within_declarative(&mut snapshot)
+        .unwrap();
+
+        let ids: Vec<String> = snapshot.recipe.nodes.iter().map(|n| n.id.clone()).collect();
+        assert_eq!(ids, compiled_ids, "the compiled graph is kept");
+        let builder = node_named(&snapshot.recipe, "Builder").unwrap();
+        assert_eq!(
+            builder.agent_config.as_ref().unwrap().models,
+            Some(vec![crate::allotment::AllotmentEntry::Pool("lg".into())])
+        );
+        let review = &snapshot.agents["pr-review"];
+        assert_eq!(review.selection.as_ref().unwrap().backend, "inference");
+        assert_eq!(review.prompt, "prompt for pr-review");
+    }
+
+    #[test]
+    fn a_declarative_snapshot_refuses_structural_edits() {
+        let snapshot = snapshot_from_yaml(BUILD_YAML);
+        let refused = |overrides: SnapshotOverrides| {
+            assert_eq!(
+                overrides.apply_within_declarative(&mut snapshot.clone()),
+                Err(crate::DECLARATIVE_GRAPH_EDIT_REFUSAL.to_string())
+            );
+        };
+        refused(compile(&snapshot, json!({"without": ["pr"]})).unwrap());
+        refused(
+            compile(
+                &snapshot,
+                json!({"nodes": {"review": {"agent": "coordinator"}}}),
+            )
+            .unwrap(),
+        );
+        let mut rewired = reminted(&snapshot.recipe);
+        rewired.edges[0].target_handle = "elsewhere".into();
+        refused(SnapshotOverrides {
+            recipe: Some(rewired),
+            agents: None,
+        });
+        let mut renamed = snapshot.recipe.clone();
+        renamed.nodes[1].name = "Architect".into();
+        refused(SnapshotOverrides {
+            recipe: Some(renamed),
+            agents: None,
+        });
+        refused(SnapshotOverrides {
+            recipe: None,
+            agents: Some(HashMap::from([(
+                "coordinator".to_string(),
+                agent_snapshot("coordinator", Model::OPUS),
+            )])),
+        });
+    }
+
+    #[test]
+    fn only_agent_definition_patches_edit_structure() {
+        let parse = |deltas: Value| LaunchDeltas::parse(&deltas).unwrap().edits_structure();
+        assert!(!parse(
+            json!({"agents": {"build": {"models": ["lg"], "extras": {}}}})
+        ));
+        assert!(parse(json!({"agents": {"build": {"prompt": "be brief"}}})));
+        assert!(parse(json!({"agents": {"build": {"skills": []}}})));
+        assert!(parse(json!({"without": ["review"]})));
+        assert!(parse(
+            json!({"nodes": {"builder": {"agent": "coordinator"}}})
+        ));
     }
 
     #[test]

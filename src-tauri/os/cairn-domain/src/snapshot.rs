@@ -349,6 +349,115 @@ pub fn merge_agent_patch(
         .map_err(|e| format!("Invalid agent snapshot after merge: {e}"))
 }
 
+pub const DECLARATIVE_GRAPH_EDIT_REFUSAL: &str =
+    "Graph overrides cannot edit a declarative execution preset";
+
+impl SnapshotOverrides {
+    pub fn apply_within_declarative(self, snapshot: &mut ExecutionSnapshot) -> Result<(), String> {
+        if let Some(recipe) = self.recipe {
+            let allotments = node_allotments_on_same_graph(&snapshot.recipe, &recipe)
+                .ok_or(DECLARATIVE_GRAPH_EDIT_REFUSAL)?;
+            for (node, models) in snapshot.recipe.nodes.iter_mut().zip(allotments) {
+                if let Some(config) = node.agent_config.as_mut() {
+                    config.models = models;
+                }
+            }
+        }
+        for (agent_id, pin) in self.agents.unwrap_or_default() {
+            let agent = snapshot
+                .agents
+                .get_mut(&agent_id)
+                .ok_or(DECLARATIVE_GRAPH_EDIT_REFUSAL)?;
+            agent.models = pin.models;
+            agent.selection = pin.selection;
+            agent.extras = pin.extras;
+            agent.fence = pin.fence.or(agent.fence);
+            agent.provider_account = pin.provider_account.or(agent.provider_account.take());
+        }
+        Ok(())
+    }
+}
+
+fn node_allotments_on_same_graph(
+    compiled: &RecipeSnapshot,
+    edited: &RecipeSnapshot,
+) -> Option<Vec<Option<Vec<AllotmentEntry>>>> {
+    if compiled.nodes.len() != edited.nodes.len() || compiled.edges.len() != edited.edges.len() {
+        return None;
+    }
+    // WHY: the launch composer's recipe comes from an earlier compile, and every
+    // compile mints fresh node and edge ids, so nodes pair by position.
+    let ids: HashMap<String, String> = edited
+        .nodes
+        .iter()
+        .zip(&compiled.nodes)
+        .map(|(edited, compiled)| (edited.id.clone(), compiled.id.clone()))
+        .collect();
+    for (edited, compiled) in edited.nodes.iter().zip(&compiled.nodes) {
+        if node_shape(edited, &ids)? != node_shape(compiled, &HashMap::new())? {
+            return None;
+        }
+    }
+    let mut unmatched: Vec<&RecipeEdge> = compiled.edges.iter().collect();
+    for edge in &edited.edges {
+        let source = ids.get(&edge.source_node_id)?;
+        let target = ids.get(&edge.target_node_id)?;
+        let found = unmatched.iter().position(|wire| {
+            wire.edge_type == edge.edge_type
+                && &wire.source_node_id == source
+                && wire.source_handle == edge.source_handle
+                && &wire.target_node_id == target
+                && wire.target_handle == edge.target_handle
+        })?;
+        unmatched.swap_remove(found);
+    }
+    Some(
+        edited
+            .nodes
+            .iter()
+            .map(|node| {
+                node.agent_config
+                    .as_ref()
+                    .and_then(|config| config.models.clone())
+            })
+            .collect(),
+    )
+}
+
+fn node_shape(node: &RecipeNode, ids: &HashMap<String, String>) -> Option<serde_json::Value> {
+    let mut shape = serde_json::to_value(node).ok()?;
+    let fields = shape.as_object_mut()?;
+    fields.remove("id");
+    fields.remove("position");
+    if let Some(config) = fields
+        .get_mut("agentConfig")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        config.remove("models");
+    }
+    remap_node_ids(&mut shape, ids);
+    Some(shape)
+}
+
+fn remap_node_ids(value: &mut serde_json::Value, ids: &HashMap<String, String>) {
+    match value {
+        serde_json::Value::String(text) => {
+            if let Some(mapped) = ids.get(text.as_str()) {
+                *text = mapped.clone();
+            }
+        }
+        serde_json::Value::Array(items) => {
+            items.iter_mut().for_each(|item| remap_node_ids(item, ids));
+        }
+        serde_json::Value::Object(fields) => {
+            fields
+                .values_mut()
+                .for_each(|field| remap_node_ids(field, ids));
+        }
+        _ => {}
+    }
+}
+
 impl ExecutionSnapshot {
     pub fn new(
         recipe: RecipeSnapshot,
@@ -375,12 +484,17 @@ impl ExecutionSnapshot {
         }
     }
 
+    pub fn is_declarative(&self) -> bool {
+        self.provenance.as_ref().is_some_and(|provenance| {
+            matches!(
+                provenance.resolved,
+                crate::ResolvedExecution::Declarative { .. }
+            )
+        })
+    }
+
     pub fn declarative_owner(&self) -> Option<&str> {
-        let provenance = self.provenance.as_ref()?;
-        if !matches!(
-            provenance.resolved,
-            crate::ResolvedExecution::Declarative { .. }
-        ) {
+        if !self.is_declarative() {
             return None;
         }
         let trigger = self

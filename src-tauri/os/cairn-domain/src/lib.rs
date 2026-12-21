@@ -140,7 +140,8 @@ pub use snapshot::{
     DelegatedOwnershipScope, DelegatedSessionMode, DelegatedSessionStrategy, DelegatedStatus,
     DelegatedWorkPacket, DelegationOrigin, ExecutionSnapshot, ForkSource, PinnedSkillPackage,
     RecipeSnapshot, SkillPrompt, SkillSnapshot, SnapshotOverrides, TaskSkillSelection,
-    TriggerContext, UpstreamCut, SKILL_PROMPT_KEY, SKILL_PROMPT_SHA256_KEY,
+    TriggerContext, UpstreamCut, DECLARATIVE_GRAPH_EDIT_REFUSAL, SKILL_PROMPT_KEY,
+    SKILL_PROMPT_SHA256_KEY,
 };
 
 pub use launch_deltas::{LaunchCustomization, LaunchDeltas};
