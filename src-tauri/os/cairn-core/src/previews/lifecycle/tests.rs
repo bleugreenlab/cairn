@@ -5,6 +5,70 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::services::RealGitClient;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 
+#[tokio::test]
+async fn readiness_timeout_preserves_runner_boot_evidence() {
+    const BOOT: &str = r#"{"status":"starting","boot":{"phase":"openingDatabase"}}"#;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let app = axum::Router::new().route(
+        "/api/health",
+        axum::routing::get(|| async { (axum::http::StatusCode::SERVICE_UNAVAILABLE, BOOT) }),
+    );
+    let server = cairn_common::task::spawn(async move { axum::serve(listener, app).await });
+    let exits = Arc::new(StdMutex::new(Vec::new()));
+
+    let failure = wait_for_readiness(
+        port,
+        &exits,
+        RUNNER_KEY,
+        Attribution::Branch,
+        Duration::from_millis(600),
+    )
+    .await
+    .unwrap_err();
+    server.abort();
+
+    assert_eq!(failure.attribution, Attribution::Cairn);
+    assert!(failure.summary.contains("503"));
+    assert!(failure.summary.contains("Boot phase openingDatabase"));
+    assert!(failure.summary.contains("seconds before timeout"));
+    assert!(failure.summary.contains("cause is unknown"));
+    assert!(failure.sections.iter().any(|section| section.body == BOOT));
+}
+
+#[tokio::test]
+async fn readiness_reports_vite_exit_during_runner_probe() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let exits = Arc::new(StdMutex::new(Vec::new()));
+    let observed_exits = exits.clone();
+    let app = axum::Router::new().route(
+        "/api/health",
+        axum::routing::get(move || async move {
+            observed_exits
+                .lock()
+                .unwrap()
+                .extend([(VITE_KEY.into(), Some(1)), (RUNNER_KEY.into(), Some(2))]);
+            axum::http::StatusCode::OK
+        }),
+    );
+    let server = cairn_common::task::spawn(async move { axum::serve(listener, app).await });
+
+    let failure = wait_for_readiness(
+        port,
+        &exits,
+        RUNNER_KEY,
+        Attribution::Cairn,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err();
+    server.abort();
+
+    assert_eq!(failure.attribution, Attribution::Branch);
+    assert!(failure.summary.starts_with("Vite exited with code 1"));
+}
+
 fn origin(kind: RunnerKind, port: u16) -> LiveOrigin {
     LiveOrigin {
         kind,
@@ -1030,9 +1094,9 @@ async fn preview_readiness_exit_summary_uses_only_known_status() {
     for (code, expected) in [
         (
             Some(1),
-            "Vite exited with code 1 before it answered on port 47101.",
+            "Vite exited with code 1 during preview startup on port 47101.",
         ),
-        (None, "Vite exited before it answered on port 47101."),
+        (None, "Vite exited during preview startup on port 47101."),
     ] {
         let exits = Arc::new(StdMutex::new(vec![(VITE_KEY.into(), code)]));
         let failure = wait_for(47101, &exits, VITE_KEY, Attribution::Branch)

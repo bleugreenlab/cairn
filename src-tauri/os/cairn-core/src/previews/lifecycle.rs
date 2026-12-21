@@ -1620,8 +1620,11 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
     };
     wait_for(runner_port, &exits, RUNNER_KEY, runner_attribution).await?;
     let runner_ready_ms = runner_started.elapsed().as_millis() as u64;
-    wait_for(vite_port, &exits, VITE_KEY, Attribution::Branch).await?;
+    wait_for(vite_port, &exits, VITE_KEY, runner_attribution).await?;
     warm_dependency_optimizer(vite_port).await;
+    if let Some(failure) = preview_exit(&exits, runner_attribution, (VITE_KEY, vite_port)) {
+        return Err(failure);
+    }
     let vite_ready_ms = vite_started.elapsed().as_millis() as u64;
     update_live(id, |live| {
         live.timings.vite_ready_ms = Some(vite_ready_ms);
@@ -2744,7 +2747,9 @@ fn process_result(
                 .unwrap_or_default();
             (
                 Attribution::Cairn,
-                format!("{failed}: {executor_id} had no room for it within {duration}{reason}. Restart the preview when {executor_id} is less busy."),
+                format!(
+                    "{failed}: {executor_id} had no room for it within {duration}{reason}. Restart the preview when {executor_id} is less busy."
+                ),
                 header,
                 diagnostic,
             )
@@ -3037,18 +3042,61 @@ fn batch_outcome(outcome: CellOutcome) -> BatchOutcome {
     }
 }
 
+fn preview_exit(
+    exits: &Exits,
+    runner_attribution: Attribution,
+    (probed_key, probed_port): (&str, u16),
+) -> Option<Failure> {
+    let exits = exits.lock().unwrap();
+    let (key, code) = exits
+        .iter()
+        .find(|(key, _)| key == RUNNER_KEY || key == VITE_KEY)?;
+    let (name, attribution) = if key == VITE_KEY {
+        ("Vite", Attribution::Branch)
+    } else {
+        ("The preview runner", runner_attribution)
+    };
+    let status = code.map_or_else(String::new, |code| format!(" with code {code}"));
+    let port = if key == probed_key {
+        format!(" on port {probed_port}")
+    } else {
+        String::new()
+    };
+    Some(Failure::new(
+        attribution,
+        format!("{name} exited{status} during preview startup{port}."),
+    ))
+}
+
 async fn wait_for(
     port: u16,
     exits: &Exits,
     key: &str,
-    attribution: Attribution,
+    runner_attribution: Attribution,
 ) -> Result<(), Failure> {
-    let (name, url) = if key == VITE_KEY {
-        ("Vite", format!("http://localhost:{port}/"))
+    wait_for_readiness(port, exits, key, runner_attribution, READY_TIMEOUT).await
+}
+
+async fn wait_for_readiness(
+    port: u16,
+    exits: &Exits,
+    key: &str,
+    runner_attribution: Attribution,
+    timeout: Duration,
+) -> Result<(), Failure> {
+    let (name, url, timeout_attribution, attribution_detail) = if key == VITE_KEY {
+        (
+            "Vite",
+            format!("http://localhost:{port}/"),
+            Attribution::Branch,
+            "",
+        )
     } else {
         (
             "The preview runner",
             format!("http://127.0.0.1:{port}/api/health"),
+            Attribution::Cairn,
+            " The cause is unknown.",
         )
     };
     let client = cairn_tls::client_builder()
@@ -3056,62 +3104,105 @@ async fn wait_for(
         .no_proxy()
         .build()
         .map_err(|error| cairn_failure(format!("building a readiness client: {error}")))?;
-    let deadline = Instant::now() + READY_TIMEOUT;
+    let deadline = Instant::now() + timeout;
+    let mut last_response = None::<(reqwest::StatusCode, String, Option<String>, Instant)>;
     loop {
-        if let Some((_, code)) = exits
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(process, _)| process == key)
-        {
-            let status = code.map_or_else(String::new, |code| format!(" with code {code}"));
-            return Err(Failure::new(
-                attribution,
-                format!("{name} exited{status} before it answered on port {port}."),
-            ));
+        if let Some(failure) = preview_exit(exits, runner_attribution, (key, port)) {
+            return Err(failure);
         }
-        if let Ok(mut response) = client.get(url.as_str()).send().await {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let waited = timeout.as_secs_f64();
+            let failure = match last_response {
+                Some((status, body, phase, since)) => {
+                    let observed = since.elapsed().as_secs_f64();
+                    let evidence = match phase {
+                        Some(phase) => format!(
+                            "Boot phase {phase} was first observed {observed:.1} seconds before timeout."
+                        ),
+                        None => format!(
+                            "That response was first observed {observed:.1} seconds before timeout."
+                        ),
+                    };
+                    let mut failure = Failure::new(
+                        timeout_attribution,
+                        format!(
+                            "{name} did not become ready on port {port} within {waited:.1} seconds.{attribution_detail} Last HTTP status: {status}. {evidence}"
+                        ),
+                    );
+                    failure.add_section("last readiness response", &body);
+                    failure
+                }
+                None => Failure::new(
+                    timeout_attribution,
+                    format!(
+                        "{name} did not answer on port {port} within {waited:.1} seconds.{attribution_detail}"
+                    ),
+                ),
+            };
+            return Err(failure);
+        }
+        if let Ok(mut response) = client
+            .get(&url)
+            .timeout(remaining.min(Duration::from_secs(5)))
+            .send()
+            .await
+        {
             let status = response.status();
-            if key == VITE_KEY {
-                if status.is_success() {
-                    return Ok(());
-                }
-            } else {
-                let mut bytes = Vec::new();
-                const MAX_BODY_BYTES: usize = 4096;
-                while let Ok(Some(chunk)) = response.chunk().await {
-                    if chunk.len() > MAX_BODY_BYTES - bytes.len() {
-                        bytes.clear();
-                        break;
+            if key == VITE_KEY && status.is_success() {
+                return preview_exit(exits, runner_attribution, (key, port)).map_or(Ok(()), Err);
+            }
+            let now = Instant::now();
+            let mut bytes = Vec::new();
+            const MAX_BODY_BYTES: usize = 4096;
+            while bytes.len() < MAX_BODY_BYTES {
+                let Ok(Some(chunk)) = response.chunk().await else {
+                    break;
+                };
+                bytes.extend_from_slice(&chunk[..chunk.len().min(MAX_BODY_BYTES - bytes.len())]);
+            }
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            let health = serde_json::from_str::<serde_json::Value>(&body).ok();
+            if let Some(failure) = preview_exit(exits, runner_attribution, (key, port)) {
+                return Err(failure);
+            }
+            if key == RUNNER_KEY {
+                match health.as_ref().and_then(|json| json["status"].as_str()) {
+                    Some("ok" | "unregistered") if status.is_success() => return Ok(()),
+                    Some("db_error") => {
+                        let detail = health
+                            .as_ref()
+                            .and_then(|json| json["detail"].as_str())
+                            .unwrap_or("The runner did not report a cause.");
+                        return Err(cairn_failure(format!(
+                            "The preview runner failed to initialize its database (db_error): {detail}"
+                        )));
                     }
-                    bytes.extend_from_slice(&chunk);
-                }
-                if let Ok(health) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    match health["status"].as_str() {
-                        Some("ok" | "unregistered") if status.is_success() => return Ok(()),
-                        Some("db_error") => {
-                            let detail = health["detail"]
-                                .as_str()
-                                .unwrap_or("The runner did not report a cause.");
-                            return Err(cairn_failure(format!(
-                                "The preview runner failed to initialize its database (db_error): {detail}"
-                            )));
-                        }
-                        _ => {}
-                    }
+                    _ => {}
                 }
             }
+            let phase = health
+                .as_ref()
+                .and_then(|json| json.pointer("/boot/phase"))
+                .and_then(|value| value.as_str())
+                .map(str::to_owned);
+            let since = last_response
+                .as_ref()
+                .filter(|(previous_status, previous_body, previous_phase, _)| {
+                    *previous_status == status
+                        && *previous_phase == phase
+                        && (phase.is_some() || *previous_body == body)
+                })
+                .map_or(now, |(_, _, _, since)| *since);
+            last_response = Some((status, body, phase, since));
         }
-        if Instant::now() >= deadline {
-            return Err(Failure::new(
-                attribution,
-                format!(
-                    "{name} did not answer on port {port} within {} seconds.",
-                    READY_TIMEOUT.as_secs()
-                ),
-            ));
+        if let Some(failure) = preview_exit(exits, runner_attribution, (key, port)) {
+            return Err(failure);
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(
+            Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
     }
 }
 
