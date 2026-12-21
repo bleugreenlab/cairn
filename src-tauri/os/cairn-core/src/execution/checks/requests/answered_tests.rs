@@ -500,13 +500,3 @@ async fn a_request_no_machine_takes_tells_its_filer_once() {
         "a parked filer is told by its wait"
     );
 }
-
-#[test]
-fn only_a_filter_of_the_whole_suite_is_answered_by_a_whole_suite_green() {
-    use crate::execution::lint_baseline::whole_suite_green_answers_related;
-    assert!(whole_suite_green_answers_related("rust-tests"));
-    assert!(whole_suite_green_answers_related("frontend-tests"));
-    for other in ["rust-lint", "lint", "typecheck", "unit"] {
-        assert!(!whole_suite_green_answers_related(other), "{other}");
-    }
-}

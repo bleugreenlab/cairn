@@ -923,7 +923,7 @@ pub fn import_git_with_remote_authority(
     record_origin_observation_marker(store_dir, branch)
 }
 
-fn origin_authority_file(store_dir: &Path) -> PathBuf {
+pub(crate) fn origin_authority_file(store_dir: &Path) -> PathBuf {
     store_dir
         .join(".jj")
         .join("cairn-origin-authoritative-branches")
@@ -933,12 +933,12 @@ fn origin_observed_file(store_dir: &Path) -> PathBuf {
     store_dir.join(".jj").join("cairn-origin-observed-branches")
 }
 
+pub(crate) fn branch_file_entries(body: &str) -> impl Iterator<Item = &str> {
+    body.lines().map(str::trim).filter(|line| !line.is_empty())
+}
+
 fn read_branch_file(path: &Path) -> std::collections::BTreeSet<String> {
-    std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+    branch_file_entries(&std::fs::read_to_string(path).unwrap_or_default())
         .map(ToOwned::to_owned)
         .collect()
 }
@@ -961,8 +961,11 @@ fn open_backing_git(store_dir: &Path) -> Result<Option<gix::Repository>, String>
     }
     let git_dir = super::maintenance::store_git_dir(store_dir)
         .ok_or_else(|| format!("no backing checkout for {}", store_dir.display()))?;
-    gix::open_opts(&git_dir, gix::open::Options::isolated())
-        .map(Some)
+    open_isolated_git(&git_dir).map(Some)
+}
+
+fn open_isolated_git(git_dir: &Path) -> Result<gix::Repository, String> {
+    gix::open_opts(git_dir, gix::open::Options::isolated())
         .map_err(|error| format!("open backing git repo {}: {error}", git_dir.display()))
 }
 
@@ -970,10 +973,17 @@ pub(crate) fn backing_has_origin(store_dir: &Path) -> Result<bool, String> {
     let Some(repo) = open_backing_git(store_dir)? else {
         return Ok(false);
     };
-    Ok(repo
-        .remote_names()
+    Ok(git_has_origin(&repo))
+}
+
+pub(crate) fn git_dir_has_origin(git_dir: &Path) -> Result<bool, String> {
+    open_isolated_git(git_dir).map(|repo| git_has_origin(&repo))
+}
+
+fn git_has_origin(repo: &gix::Repository) -> bool {
+    repo.remote_names()
         .iter()
-        .any(|name| name.as_ref() == "origin"))
+        .any(|name| name.as_ref() == "origin")
 }
 
 pub fn has_recorded_origin_observation(store_dir: &Path, branch: &str) -> bool {

@@ -1108,6 +1108,21 @@ async fn drive_inner(
         .clone()
         .or_else(|| request.item.recording_plan.clone())
         .ok_or("missing write recording plan")?;
+    if c.final_recording.is_some() {
+        cairn_db::storage::merge_queue::write_check_request_change(
+            &db,
+            "UPDATE check_requests SET commit_sha=?2,tree_hash=?3,input_hash=?4
+              WHERE id=?1 AND outcome_json IS NULL AND observation_id IS NULL",
+            cairn_db::turso::params![
+                id,
+                recording.evaluated_commit.as_str(),
+                recording.tree_hash.as_str(),
+                recording.input_hash.as_str(),
+            ],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         &recording.evaluated_commit,
         recording.governing_revision.clone(),

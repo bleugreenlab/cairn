@@ -3897,7 +3897,10 @@ async fn attach_manual_check_observation_conn(
            AND (outcome_json IS NULL OR
                 (observation_id IS NULL AND commit_sha=?4 AND tree_hash=?5 AND input_hash=?6))
            AND (observation_id IS NULL OR observation_id=?3)
-           AND EXISTS (SELECT 1 FROM check_result_observations WHERE project_id=?1 AND id=?3)",
+           AND (input_hash IS NULL OR input_hash=?6)
+           AND EXISTS (SELECT 1 FROM check_result_observations
+                        WHERE project_id=?1 AND id=?3 AND input_hash=?6
+                          AND check_name=check_requests.suite)",
         params![
             project_id,
             handle,

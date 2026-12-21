@@ -1228,7 +1228,10 @@ pub(crate) fn driving_for_test(id: &str) -> bool {
 enum Drive {
     Planned(Option<Box<super::PlannedCheckRequest>>),
     Fresh(Option<ManualCheckRevision>),
-    Adopt(Box<cairn_core_base::storage::check_lane_adoptions::Claim>),
+    Adopt(
+        Box<cairn_core_base::storage::check_lane_adoptions::Claim>,
+        usize,
+    ),
     MergeQueue,
 }
 
@@ -1258,8 +1261,8 @@ fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
             Drive::Fresh(revision) => {
                 off_frame(|| drive_fresh(&task_orch, db, &task_id, revision)).await
             }
-            Drive::Adopt(claim) => {
-                off_frame(|| drive_adopted(&task_orch, db, &task_id, *claim)).await
+            Drive::Adopt(claim, item_index) => {
+                off_frame(|| drive_adopted(&task_orch, db, &task_id, *claim, item_index)).await
             }
             Drive::MergeQueue => off_frame(|| merge_queue::drive(&task_orch, db, &task_id)).await,
         }
@@ -1478,7 +1481,6 @@ async fn drive_fresh(
                 check_request: Some(super::ManualCheckRequestRow {
                     id,
                     number: row.number,
-                    answer_from_record: !row.retry && row.cadence.as_deref() == Some("requested"),
                 }),
                 seat,
             },
@@ -1502,6 +1504,7 @@ async fn drive_adopted(
     db: Arc<LocalDb>,
     id: &str,
     claim: cairn_core_base::storage::check_lane_adoptions::Claim,
+    item_index: usize,
 ) {
     let Some(row) = load_for_drive(&db, id).await else {
         return;
@@ -1512,7 +1515,7 @@ async fn drive_adopted(
     let lane_db = request_db(orch, &claim.project_id)
         .await
         .unwrap_or_else(|_| db.clone());
-    let result = super::execute_adopted_check_item(orch, lane_db, &claim, 0).await;
+    let result = super::execute_adopted_check_item(orch, lane_db, &claim, item_index).await;
     let mut delivered = false;
     let answer = match result {
         Ok(result) => {
@@ -1809,7 +1812,20 @@ pub async fn settle(
     row: &CheckRequestRow,
     answer: CheckRequestAnswer,
 ) {
-    settle_row(orch, db, row, answer).await;
+    let rejected = match &answer {
+        CheckRequestAnswer::Complete { result } => result.observation_id.as_ref().map(|id| {
+            format!(
+                "Observation {id} (input hash {}) did not match the request’s sealed input",
+                result.input_hash
+            )
+        }),
+        _ => None,
+    };
+    if !settle_row(orch, db, row, answer).await {
+        if let Some(evidence) = rejected {
+            settle_row(orch, db, row, CheckRequestAnswer::Lost { evidence }).await;
+        }
+    }
     if row.merge_queue.is_some() {
         orch.fleet.note_merge_queue_room_changed();
     }
@@ -1820,7 +1836,7 @@ async fn settle_row(
     db: &LocalDb,
     row: &CheckRequestRow,
     answer: CheckRequestAnswer,
-) {
+) -> bool {
     let answer = if let Some(reason) = &row.queued_replacement_reason {
         CheckRequestAnswer::Cancelled {
             reason: reason.clone(),
@@ -1864,10 +1880,16 @@ async fn settle_row(
                         format!(
                             "UPDATE check_requests SET state=?2,outcome_json=?3,evidence=?4,open_key=NULL,
                                 context_json={},
-                                observation_id=COALESCE(observation_id,
-                                    (SELECT id FROM check_result_observations WHERE project_id=?6 AND id=?5)),
+                                observation_id=(
+                                    SELECT o.id FROM check_result_observations o
+                                     WHERE o.project_id=?6 AND o.id=COALESCE(?5,check_requests.observation_id)
+                                       AND o.check_name=check_requests.suite AND o.input_hash=check_requests.input_hash),
                                 waiting_to_learn=NULL,state_since_ms=?7,updated_ms=?7
-                              WHERE id=?1 AND state IN {OPEN_STATES}",
+                              WHERE id=?1 AND state IN {OPEN_STATES}
+                                AND (?5 IS NULL OR EXISTS (
+                                    SELECT 1 FROM check_result_observations o
+                                     WHERE o.project_id=?6 AND o.id=?5 AND o.check_name=check_requests.suite
+                                       AND o.input_hash=check_requests.input_hash))",
                             planned::SETTLED_CONTEXT,
                         ),
                         cairn_db::turso::params![
@@ -1894,12 +1916,13 @@ async fn settle_row(
                         )
                         .await?;
                     }
-                    Ok(())
+                    Ok(settled > 0)
                 })
             })
             .await;
         match written {
-            Ok(_) => break,
+            Ok(true) => break,
+            Ok(false) => return false,
             Err(error) => {
                 log::error!(
                     "check request {} could not record its {state} answer (attempt {}): {error}",
@@ -1914,6 +1937,7 @@ async fn settle_row(
     SETTLED.send_modify(|generation| *generation += 1);
     super::handoff::on_settled(orch, row, &answer).await;
     delivery::announce(orch, db, row, &answer, requester_parked).await;
+    true
 }
 
 fn fleet_cancelled(answer: &CheckRequestAnswer) -> Option<String> {
@@ -2392,8 +2416,52 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
         .flatten(),
         None => None,
     };
+    let claim = if let Some(claim) = claim {
+        let expected = db
+            .query_opt_text(
+                "SELECT input_hash FROM check_requests WHERE id=?1",
+                (row.id.clone(),),
+            )
+            .await;
+        let item_index = claim
+            .check_names
+            .iter()
+            .position(|suite| suite == &row.suite);
+        let lane_hash = item_index.and_then(|index| claim.input_hashes.get(index));
+        match expected {
+            Ok(expected) => match item_index {
+                Some(index)
+                    if claim.project_id == row.project_id
+                        && expected.is_some()
+                        && expected.as_ref() == lane_hash =>
+                {
+                    Some((claim, index))
+                }
+                _ => {
+                    let evidence = format!(
+                        "Cannot adopt check lane {}: request input hash {}, lane input hash {}",
+                        claim.request_id,
+                        expected.as_deref().unwrap_or("unresolved"),
+                        lane_hash.map(String::as_str).unwrap_or("unavailable"),
+                    );
+                    log::warn!("check request {}: {evidence}", row.id);
+                    settle(orch, db, &row, CheckRequestAnswer::Lost { evidence }).await;
+                    return;
+                }
+            },
+            Err(error) => {
+                log::warn!(
+                    "check request {}: could not verify adoption input: {error}",
+                    row.id
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
     match claim {
-        Some(claim)
+        Some((claim, item_index))
             if matches!(
                 claim.state.as_str(),
                 "running" | "awaiting_adoption" | "joined"
@@ -2430,10 +2498,10 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
                 orch,
                 db.clone(),
                 row.id.clone(),
-                Drive::Adopt(Box::new(claim)),
+                Drive::Adopt(Box::new(claim), item_index),
             );
         }
-        Some(claim) if claim.state == "lost" => {
+        Some((claim, _)) if claim.state == "lost" => {
             let evidence = claim
                 .evidence
                 .clone()
@@ -2441,7 +2509,7 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
             let evidence = lost_evidence(&claim, &evidence);
             settle(orch, db, &row, CheckRequestAnswer::Lost { evidence }).await;
         }
-        Some(claim) if claim.state == "cancelled" => {
+        Some((claim, _)) if claim.state == "cancelled" => {
             let reason = claim
                 .evidence
                 .clone()
@@ -2615,22 +2683,6 @@ pub fn verdict_words(answer: &CheckRequestAnswer) -> String {
                 } else {
                     format!("no verdict ({}): {}", no_verdict.kind, no_verdict.cause)
                 }
-            } else if result.disposition == super::RECORDED_DISPOSITION && result.passed {
-                format!(
-                    "answered from the record: {} passed the whole suite at this tree in {reference}, not a run of this request's selection, so nothing was placed. {RUN_AFRESH}",
-                    result.check_name,
-                )
-            } else if result.disposition == super::RECORDED_DISPOSITION {
-                let selection = result
-                    .selection
-                    .as_deref()
-                    .map(|selection| format!(" ({selection})"))
-                    .unwrap_or_default();
-                format!(
-                    "answered from the record: {} already failed at {}{selection} in {reference}, so nothing was placed. {RUN_AFRESH}",
-                    result.check_name,
-                    result.commit_sha.get(..12).unwrap_or(&result.commit_sha),
-                )
             } else {
                 let how = match &result.selection {
                     Some(selection) => format!("{}; {selection}", result.disposition),

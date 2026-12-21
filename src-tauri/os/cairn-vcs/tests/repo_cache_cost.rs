@@ -59,13 +59,13 @@ fn settings() -> UserSettings {
 
 fn build_store(path: &Path) -> String {
     futures::executor::block_on(async {
-        let (_, mut repo) = Workspace::init_internal_git(&settings(), path)
+        let (_, mut repo) = Workspace::init_colocated_git(&settings(), path)
             .await
             .unwrap();
         let root = repo.store().root_commit_id().clone();
         let tree = repo.store().get_commit(&root).unwrap().tree();
         let mut parent = root;
-        let mut first = None;
+        let mut first: Option<jj_lib::backend::CommitId> = None;
         for transaction in 0..TRANSACTIONS {
             let mut tx = repo.start_transaction();
             for n in 0..COMMITS_PER_TRANSACTION {
@@ -77,16 +77,26 @@ fn build_store(path: &Path) -> String {
                     .await
                     .unwrap();
                 parent = commit.id().clone();
-                first.get_or_insert_with(|| parent.hex());
+                first.get_or_insert_with(|| parent.clone());
             }
             tx.repo_mut()
                 .set_local_bookmark_target(RefName::new("main"), RefTarget::normal(parent.clone()));
+            if transaction == TRANSACTIONS - 1 {
+                tx.repo_mut().set_remote_bookmark(
+                    RefName::new("main")
+                        .to_remote_symbol(jj_lib::ref_name::RemoteName::new("origin")),
+                    jj_lib::op_store::RemoteRef {
+                        target: RefTarget::normal(first.clone().unwrap()),
+                        state: jj_lib::op_store::RemoteRefState::Tracked,
+                    },
+                );
+            }
             repo = tx
                 .commit(format!("transaction {transaction}"))
                 .await
                 .unwrap();
         }
-        first.unwrap()
+        first.unwrap().hex()
     })
 }
 
@@ -171,6 +181,45 @@ fn a_warm_read_allocates_a_fiftieth_of_a_cold_one() {
         let warm = measure(WARM_CALLS, false, store, read);
         rows.push((name, cold, warm));
     }
+
+    let resolve_main = || {
+        runtime
+            .block_on(cairn_vcs::resolve_coordinate(store, "main"))
+            .unwrap()
+    };
+    let local = resolve_main();
+    assert_ne!(local, first);
+    let config_path = cairn_vcs::jj::store_git_dir(store).unwrap().join("config");
+    let original = std::fs::read_to_string(&config_path).unwrap();
+    let config = |remote: &str| {
+        std::fs::write(
+            &config_path,
+            format!("{original}\n[remote \"{remote}\"]\n    url = ../upstream\n"),
+        )
+        .unwrap();
+    };
+    let marker = store
+        .join(".jj")
+        .join("cairn-origin-authoritative-branches");
+    config("origin");
+    assert_eq!(resolve_main(), local);
+    std::fs::write(&marker, "main\n").unwrap();
+    assert_eq!(resolve_main(), first);
+    std::fs::write(&marker, "none\n").unwrap();
+    assert_eq!(resolve_main(), local);
+    std::fs::write(&marker, "main\n").unwrap();
+    config("backup");
+    assert_eq!(resolve_main(), local);
+    config("origin");
+    assert_eq!(resolve_main(), first);
+
+    let resolve_origin = || assert_eq!(resolve_main(), first);
+    let cold = measure(COLD_CALLS, true, store, resolve_origin);
+    resolve_origin();
+    let warm = measure(WARM_CALLS, false, store, resolve_origin);
+    rows.push(("resolve_coordinate (origin authority)", cold, warm));
+    std::fs::remove_file(marker).unwrap();
+    assert_eq!(resolve_main(), local);
 
     println!(
         "\n{} commits in {TRANSACTIONS} operations; the head's index chain has {segments} segments",

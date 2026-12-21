@@ -273,7 +273,31 @@ pub(crate) struct CachedStore {
     pack_dir: Option<PathBuf>,
     identity: StoreIdentity,
     settled: futures::lock::Mutex<Option<Settled>>,
+    origin: Mutex<Option<(OriginConfig, bool)>>,
     last_used: AtomicU64,
+}
+
+#[derive(PartialEq, Eq)]
+struct OriginConfig {
+    git_dir: PathBuf,
+    config: Vec<u8>,
+    worktree_config: Option<Vec<u8>>,
+}
+
+impl OriginConfig {
+    fn read(git_dir: PathBuf) -> std::io::Result<Self> {
+        let config = std::fs::read(git_dir.join("config"))?;
+        let worktree_config = match std::fs::read(git_dir.join("config.worktree")) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            git_dir,
+            config,
+            worktree_config,
+        })
+    }
 }
 
 struct Settled {
@@ -308,12 +332,43 @@ impl CachedStore {
             pack_dir,
             identity,
             settled: futures::lock::Mutex::new(None),
+            origin: Mutex::new(None),
             last_used: AtomicU64::new(now),
         })
     }
 
     pub(crate) fn repo_path(&self) -> &Path {
         &self.repo_path
+    }
+
+    pub(crate) fn is_origin_authoritative(&self, workspace: &Path, branch: &str) -> bool {
+        use crate::jj;
+        let Ok(body) = std::fs::read_to_string(jj::origin_authority_file(workspace)) else {
+            return false;
+        };
+        if !jj::branch_file_entries(&body).any(|entry| entry == branch) {
+            return false;
+        }
+        let Some(git_dir) = jj::store_git_dir(workspace) else {
+            return false;
+        };
+        let mut cached = self.origin.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(config) = OriginConfig::read(git_dir) else {
+            return false;
+        };
+        if let Some((previous, has_origin)) = cached.as_ref() {
+            if previous == &config {
+                return *has_origin;
+            }
+        }
+        *cached = None;
+        let Ok(has_origin) = jj::git_dir_has_origin(&config.git_dir) else {
+            return false;
+        };
+        if OriginConfig::read(config.git_dir.clone()).is_ok_and(|after| after == config) {
+            *cached = Some((config, has_origin));
+        }
+        has_origin
     }
 
     pub(crate) fn loader(&self) -> &RepoLoader {

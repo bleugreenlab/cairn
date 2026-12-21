@@ -1291,7 +1291,6 @@ impl ManualSeat<'_> {
 pub(crate) struct ManualCheckRequestRow<'a> {
     pub id: &'a str,
     pub number: u64,
-    pub answer_from_record: bool,
 }
 
 pub(super) async fn record_request_resolution(
@@ -1418,7 +1417,6 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     })
     .await?;
     let (seat, judged_seat) = seat.resolve(orch, &contract.context.commit_sha).await;
-    let answer_from_record = check_request.is_some_and(|request| request.answer_from_record);
     let check_request = check_request.map(|request| request.id);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
         .await
@@ -1435,20 +1433,6 @@ pub(crate) async fn run_manual_configured_check_with_progress(
             contract.placement.selector.as_ref(),
         )
         .is_some();
-        if answer_from_record && !retry && !unknown_pin {
-            if let Some(result) =
-                off_frame(|| recorded_red_at_commit(orch, db.clone(), &contract)).await
-            {
-                note_recorded_disposition(&db, handle, &contract.context.project_id).await;
-                return Ok(result);
-            }
-            if let Some(result) =
-                off_frame(|| recorded_whole_suite_green_at_tree(orch, db.clone(), &contract)).await
-            {
-                note_recorded_disposition(&db, handle, &contract.context.project_id).await;
-                return Ok(result);
-            }
-        }
         if !unknown_pin {
             super::requests::note_at_resolution(orch, &db, handle).await;
         }
@@ -1518,259 +1502,6 @@ fn request_pin_refused_result(
     result.placement_note = contract.placement.note;
     result.capture = contract.capture;
     result
-}
-
-pub(crate) const RECORDED_DISPOSITION: &str = "recorded";
-
-async fn recorded_red_at_commit(
-    orch: &Orchestrator,
-    db: Arc<LocalDb>,
-    contract: &CheckContractSnapshot,
-) -> Option<ManualConfiguredCheckResult> {
-    if matches!(
-        contract.governing_revision,
-        ConfigRevision::WorkspaceCommit { .. }
-    ) {
-        return None;
-    }
-    let (project, commit, suite) = (
-        contract.context.project_id.clone(),
-        contract.context.commit_sha.clone(),
-        contract.plan.name.clone(),
-    );
-    let platforms = contract.placement.verdict_platforms.clone();
-    let lane = format!("{suite} at {commit}");
-    let found = db
-        .read(|conn| {
-            let (project, commit, suite, platforms) = (
-                project.clone(),
-                commit.clone(),
-                suite.clone(),
-                platforms.clone(),
-            );
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        format!(
-                            "SELECT {RECORDED_ANSWER_COLUMNS} FROM check_result_observations
-                              WHERE project_id=?1 AND commit_sha=?2 AND check_name=?3
-                                AND complete=1 AND failure_kind IS NULL AND number IS NOT NULL
-                              ORDER BY ran_at DESC, number DESC LIMIT 32"
-                        ),
-                        cairn_db::turso::params![project.as_str(), commit.as_str(), suite.as_str()],
-                    )
-                    .await?;
-                while let Some(row) = rows.next().await? {
-                    let platform = row.opt_text(13)?;
-                    if !platforms.is_empty()
-                        && !platform
-                            .as_ref()
-                            .is_some_and(|platform| platforms.contains(platform))
-                    {
-                        continue;
-                    }
-                    if row.text(8)? != "failed" {
-                        return Ok(None);
-                    }
-                    return recorded_outcome(&row, &suite, platform).map(Some);
-                }
-                Ok(None)
-            })
-        })
-        .await
-        .map_err(|error| log::warn!("recorded verdicts of {lane} unreadable, so it runs: {error}"))
-        .ok()
-        .flatten()?;
-    answer_from_record(orch, contract, found)
-}
-
-const RECORDED_ANSWER_COLUMNS: &str =
-    "id,number,tree_hash,input_hash,environment_fingerprint,reusable,ran_at,
-     exit_code,verdict,verdict_result_json,output_tail,duration_ms,
-     executor_id,verdict_platform,toolchain_fingerprint";
-
-fn recorded_outcome(
-    row: &cairn_db::turso::Row,
-    suite: &str,
-    platform: Option<String>,
-) -> cairn_core_base::storage::DbResult<(
-    CheckOutcome,
-    String,
-    String,
-    crate::execution::cache::ObservationMachine,
-)> {
-    let parsed = row
-        .opt_text(9)?
-        .and_then(|json| serde_json::from_str::<ParsedCheckResult>(&json).ok());
-    let executor_id = row.opt_text(12)?;
-    let outcome = CheckOutcome {
-        left_running: None,
-        consumer_guard: None,
-        cancelled: None,
-        name: suite.to_string(),
-        passed: row.text(8)? == "passed",
-        exit_code: Some(row.i64(7)? as i32),
-        failure_kind: None,
-        parsed,
-        output_tail: row.text(10)?,
-        cached: false,
-        duration_ms: row.i64(11)?,
-        suppressed_after: None,
-        recorded: Some(cairn_domain::RecordedCheckObservation {
-            id: row.text(0)?,
-            number: u64::try_from(row.i64(1)?).unwrap_or_default(),
-            ran_at: row.i64(6)?,
-            environment_fingerprint: row.text(4)?,
-            executor_id: executor_id.clone(),
-            reusable: row.i64(5)? != 0,
-        }),
-        not_recorded: None,
-    };
-    let machine = crate::execution::cache::ObservationMachine {
-        executor_id,
-        verdict_platform: platform,
-        toolchain_fingerprint: row.opt_text(14)?,
-    };
-    Ok((outcome, row.text(2)?, row.text(3)?, machine))
-}
-
-fn answer_from_record(
-    orch: &Orchestrator,
-    contract: &CheckContractSnapshot,
-    (outcome, tree_hash, input_hash, machine): (
-        CheckOutcome,
-        String,
-        String,
-        crate::execution::cache::ObservationMachine,
-    ),
-) -> Option<ManualConfiguredCheckResult> {
-    let mut result = manual_configured_check_result(
-        &contract.plan.name,
-        &contract.context.project_key,
-        contract.context.commit_sha.clone(),
-        tree_hash,
-        input_hash,
-        Some(contract.plan.command.as_str()),
-        outcome,
-    );
-    if result.no_verdict.is_some() {
-        return None;
-    }
-    let instruments = contract
-        .plan
-        .verdict_runtime
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect::<Vec<_>>();
-    enrich_manual_check_result(
-        orch,
-        &mut result,
-        Some(machine),
-        &contract.placement,
-        &instruments,
-    );
-    if result.placement_unmet.is_some() {
-        return None;
-    }
-    result.disposition = RECORDED_DISPOSITION.to_string();
-    result.capture = contract.capture.clone();
-    Some(result)
-}
-
-async fn recorded_whole_suite_green_at_tree(
-    orch: &Orchestrator,
-    db: Arc<LocalDb>,
-    contract: &CheckContractSnapshot,
-) -> Option<ManualConfiguredCheckResult> {
-    if !matches!(contract.governing_revision, ConfigRevision::InTreeCommit(_))
-        || !contract.plan.allows_key_reuse()
-        || contract.related.is_none()
-        || !crate::execution::lint_baseline::whole_suite_green_answers_related(&contract.plan.name)
-    {
-        return None;
-    }
-    let (project, tree, suite) = (
-        contract.context.project_id.clone(),
-        contract.context.tree_hash.clone(),
-        contract.plan.name.clone(),
-    );
-    let semantics = cairn_checkenv::check_semantics_identity().to_string();
-    let environment = super::planning::effective_verdict_environment_hash(&contract.plan, &[]);
-    let platforms = contract.placement.verdict_platforms.clone();
-    let lane = format!("{suite} at tree {tree}");
-    let found = db
-        .read(|conn| {
-            let (project, tree, suite, semantics, environment, platforms) = (
-                project.clone(),
-                tree.clone(),
-                suite.clone(),
-                semantics.clone(),
-                environment.clone(),
-                platforms.clone(),
-            );
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        format!(
-                            "SELECT {RECORDED_ANSWER_COLUMNS} FROM check_result_observations
-                              WHERE project_id=?1 AND tree_hash=?2 AND check_name=?3
-                                AND complete=1 AND reusable=1 AND failure_kind IS NULL
-                                AND number IS NOT NULL AND selection='full' AND verdict='passed'
-                                AND deferred_count=0 AND config_source='in_tree'
-                                AND check_semantics_id=?4 AND verdict_environment_hash=?5
-                              ORDER BY ran_at DESC, number DESC LIMIT 32"
-                        ),
-                        cairn_db::turso::params![
-                            project.as_str(),
-                            tree.as_str(),
-                            suite.as_str(),
-                            semantics.as_str(),
-                            environment.as_str()
-                        ],
-                    )
-                    .await?;
-                while let Some(row) = rows.next().await? {
-                    let platform = row.opt_text(13)?;
-                    if !platforms.is_empty()
-                        && !platform
-                            .as_ref()
-                            .is_some_and(|platform| platforms.contains(platform))
-                    {
-                        continue;
-                    }
-                    let executed = row
-                        .opt_text(9)?
-                        .and_then(|json| serde_json::from_str::<ParsedCheckResult>(&json).ok())
-                        .is_some_and(|parsed| parsed.passed > 0);
-                    if !executed {
-                        continue;
-                    }
-                    return recorded_outcome(&row, &suite, platform).map(Some);
-                }
-                Ok(None)
-            })
-        })
-        .await
-        .map_err(|error| {
-            log::warn!("recorded whole-suite verdicts of {lane} unreadable, so it runs: {error}")
-        })
-        .ok()
-        .flatten()?;
-    answer_from_record(orch, contract, found)
-}
-
-async fn note_recorded_disposition(db: &LocalDb, handle: &str, project_id: &str) {
-    if let Err(error) = cairn_db::storage::merge_queue::write_check_request_change(
-        db,
-        "UPDATE check_requests SET disposition=?3 WHERE project_id=?1 AND id=?2",
-        cairn_db::turso::params![project_id, handle, RECORDED_DISPOSITION],
-    )
-    .await
-    {
-        log::warn!(
-            "check request {handle} was answered from the ledger but could not say so: {error}"
-        );
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -2452,6 +2183,7 @@ pub(crate) async fn recover_manual_check_result(
                     o.executor_id,o.verdict_platform,o.toolchain_fingerprint
                FROM check_requests h
                JOIN check_result_observations o ON o.project_id=h.project_id
+                AND o.check_name=h.suite AND o.input_hash=h.input_hash
                 AND o.id=COALESCE(h.observation_id, (
                     SELECT p.id FROM check_result_observations p
                      WHERE p.project_id=h.project_id AND p.publication_id=h.publication_id

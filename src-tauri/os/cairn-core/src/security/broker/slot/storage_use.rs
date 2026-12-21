@@ -1,33 +1,3 @@
-//! A storage backend's use of its secret slot, journaled per operation rather
-//! than per signed request (`docs/secret-redaction.md`, "Object storage
-//! signs; it does not hold keys").
-//!
-//! A [`StorageUse`] is one operation's signer: a purpose from the closed
-//! [`StorageUsePurpose`] set and the principal that caused it. Its first
-//! request runs the journaled admission before anything is signed, writing
-//! the operation's opening row (a windowed purpose) or its one act row (a
-//! per-act purpose); if that row cannot be written, nothing is signed. That
-//! admission pins the grant and generation it found. Every later request is
-//! checked against the pin, unjournaled, with the origin, bucket and region
-//! checks before it, and signed with credentials borrowed for the call. The
-//! opening is serialized: when it is refused, the session ends inside the same
-//! serialized step, so requests queued behind it journal nothing more.
-//!
-//! A windowed purpose counts its uses into windows, each closed at
-//! [`WindowPolicy::max_age`] or [`WindowPolicy::max_uses`]. A closed window,
-//! a final window and a refusal row are handed, under the window lock, to the
-//! session's own writer task, which appends them in order. Cancelling the
-//! request that closed a window (a drain stopping its workers) cannot lose it,
-//! and [`StorageUse::finish`] waits for the writer to drain. A crash loses at
-//! most the counts not yet appended, never the fact the operation ran.
-//!
-//! A session that loses its pin ends and is never reused: `Superseded` when a
-//! different grant or generation admits the slot now (a rotation), `Refused`
-//! (with one refusal row) when nothing does. A scoped operation fails closed
-//! and the next one opens anew; the process-lifetime [`ArchiveSigner`] opens a
-//! fresh session itself, a fresh journaled decision, after the old session's
-//! rows are written. Its two sessions share one [`RefusalGate`], so the
-//! archive journals at most one refusal per window however it is refused.
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -49,29 +19,22 @@ use tokio::sync::{mpsc, oneshot};
 use super::{presigned, refusal, Admitted, Asking, Pin, Refused, SlotS3Binding, SlotUseError};
 use cairn_core_base::storage::LocalDb;
 
-/// The per-request log target: purpose, operation and request class, never a
-/// URL, key, header or credential. Logs are not permanent; the journal is.
 const LOG_TARGET: &str = "cairn::storage_use";
 
-/// Who caused a storage operation, and which operation it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageCause {
     pub principal: AuthorityPrincipal,
     pub operation: Option<OperationRef>,
-    /// How an invoker verifiably appeared, for an act someone asked for.
     pub appearance: Option<AppearanceSnapshot>,
 }
 
 impl StorageCause {
-    /// Work this installation's orchestrator does on its own (the archive,
-    /// the drain, a scheduled backup), as the installation's machine.
     pub fn orchestrator(device_id: &str) -> Self {
         Self::invoked(PrincipalRef::Machine {
             device_id: device_id.trim().to_string(),
         })
     }
 
-    /// An act the verified invoker `actor` caused.
     pub fn invoked(actor: PrincipalRef) -> Self {
         Self {
             principal: AuthorityPrincipal {
@@ -83,7 +46,6 @@ impl StorageCause {
         }
     }
 
-    /// An act the verified invoker `actor` caused, appearing as `appearance`.
     pub fn invoked_as(actor: PrincipalRef, appearance: AppearanceSnapshot) -> Self {
         Self {
             appearance: Some(appearance),
@@ -97,9 +59,6 @@ impl StorageCause {
     }
 }
 
-/// When a window closes: at `max_age` after its first use, or at `max_uses`,
-/// whichever comes first. An idle session looks for an aged window every
-/// `idle_check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowPolicy {
     pub max_age: Duration,
@@ -119,7 +78,6 @@ impl WindowPolicy {
     }
 }
 
-/// Milliseconds since the epoch; injectable so tests can move time.
 pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 pub(crate) fn wall_clock() -> Clock {
@@ -130,8 +88,6 @@ fn label(purpose: StorageUsePurpose) -> String {
     format!("storage_backend {}", purpose.as_str())
 }
 
-/// When a refused signer may journal its next refusal: once, then at most
-/// once per window while it stays refused. Shared by the archive's sessions.
 pub(crate) struct RefusalGate {
     max_age_ms: i64,
     at: Mutex<Option<i64>>,
@@ -145,7 +101,6 @@ impl RefusalGate {
         })
     }
 
-    /// Whether a refusal row is due at `now`; claims it when it is.
     fn due(&self, now: i64) -> bool {
         let mut at = locked(&self.at);
         match *at {
@@ -157,15 +112,12 @@ impl RefusalGate {
         }
     }
 
-    /// A grant admits the slot again: the next refusal is due at once.
     fn clear(&self) {
         *locked(&self.at) = None;
     }
 }
 
 impl SlotS3Binding {
-    /// A session signing for `purpose` on behalf of `cause`, journaled per
-    /// operation under [`WindowPolicy::PRODUCTION`].
     pub fn session(
         self: &Arc<Self>,
         purpose: StorageUsePurpose,
@@ -222,8 +174,6 @@ impl SlotS3Binding {
     }
 }
 
-/// What a session journals under, owned so its writer can outlive any one
-/// request.
 #[derive(Clone)]
 struct Journal {
     db: Arc<LocalDb>,
@@ -307,7 +257,6 @@ impl Journal {
     }
 }
 
-/// One row for a session's writer, in the order the session decided it.
 enum Row {
     Window {
         request: AuthorityRequest,
@@ -318,13 +267,9 @@ enum Row {
         request: AuthorityRequest,
         at: i64,
     },
-    /// Answered once every row sent before it is appended.
     Flush(oneshot::Sender<()>),
 }
 
-/// The session's writer: a task that appends its rows in order, owned by no
-/// request, so cancelling a request never drops a row it decided. It ends
-/// once the session is gone and its last row is written.
 fn spawn_writer(journal: Journal) -> Option<mpsc::UnboundedSender<Row>> {
     tokio::runtime::Handle::try_current().ok()?;
     let (rows, mut pending) = mpsc::unbounded_channel();
@@ -336,23 +281,18 @@ fn spawn_writer(journal: Journal) -> Option<mpsc::UnboundedSender<Row>> {
     Some(rows)
 }
 
-/// The open window's counts, and the session's end once it has one.
 #[derive(Default)]
 struct Window {
-    /// The window's first use; `None` while it has none.
     start: Option<i64>,
     last: i64,
     uses: u64,
     keys: BTreeSet<String>,
     bytes: u64,
-    /// The last window's sequence number; the next is one more.
     seq: u64,
     ended: Option<SlotUseEnded>,
 }
 
 impl Window {
-    /// Close the open window, numbering it before the lock is released so
-    /// concurrent closes never share a number.
     fn take(&mut self, now: i64, ended: Option<SlotUseEnded>) -> Closed {
         self.seq += 1;
         let end = if self.uses > 0 { self.last } else { now };
@@ -368,7 +308,6 @@ impl Window {
     }
 }
 
-/// A closed window, ready to append.
 struct Closed {
     seq: u64,
     start: i64,
@@ -398,44 +337,36 @@ impl Closed {
     }
 }
 
-/// What a session's journaled opening admitted.
 #[derive(Clone)]
 struct Opened {
     pin: Pin,
     request: AuthorityRequest,
 }
 
-/// Why a session did not sign: the signer's own error, or that the session
-/// has ended and must not be used again.
 pub(crate) enum Failure {
     Signer(SignerError),
     Ended(SlotUseEnded),
 }
 
-/// Why the opening did not open: the store could not answer (retryable), or
-/// the session ended.
 #[derive(Clone)]
 enum OpenFailure {
     Unavailable(String),
     Ended(SlotUseEnded),
 }
 
-/// The one opening of a session, shared by every request waiting on it. It
-/// runs as its own task, so no request's cancellation abandons or repeats it.
+// WHY: the opening runs as its own task, so a cancelled request neither
+// abandons nor repeats it.
 type Opening = futures_util::future::Shared<
     futures_util::future::BoxFuture<'static, Result<Opened, OpenFailure>>,
 >;
 
-/// A pause point a test holds a transition at.
 #[cfg(test)]
 type Barrier = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[cfg(test)]
 #[derive(Default)]
 struct Barriers {
-    /// After the opening's row is written, before its pin is recorded.
     open: Mutex<Option<Barrier>>,
-    /// After a request is signed, before it is counted and released.
     count: Mutex<Option<Barrier>>,
 }
 
@@ -447,29 +378,22 @@ async fn pass(barrier: Option<Barrier>) {
     }
 }
 
-/// One storage operation's signer. See the module docs.
 pub struct StorageUse {
     binding: Arc<SlotS3Binding>,
     journal: Journal,
     writer: Option<mpsc::UnboundedSender<Row>>,
     policy: WindowPolicy,
     clock: Clock,
-    /// The archive's shared refusal limit; `None` for a scoped operation,
-    /// which journals its one refusal itself.
     gate: Option<Arc<RefusalGate>>,
-    /// The pin the opening admitted, recorded under the window lock.
     open: Arc<std::sync::OnceLock<Opened>>,
     opening: Mutex<Option<Opening>>,
     window: Arc<Mutex<Window>>,
     requests: AtomicU64,
-    /// Uses counted into windows, for tests that check none is lost.
     counted: AtomicU64,
     #[cfg(test)]
     barriers: Barriers,
 }
 
-/// What the opening task owns: everything it journals and records, so it
-/// finishes the same way whoever is still waiting for it.
 struct OpeningTask {
     binding: Arc<SlotS3Binding>,
     journal: Journal,
@@ -483,10 +407,6 @@ struct OpeningTask {
 }
 
 impl OpeningTask {
-    /// The journaled opening (or the per-act row): a gated (archive) session
-    /// first asks, journaling only a due refusal. On success the pin is
-    /// recorded under the window lock; a session that ended while this ran
-    /// gets its final window here, since `end` saw no pin to close one under.
     async fn run(self) -> Result<Opened, OpenFailure> {
         let purpose = label(self.journal.purpose);
         if let Some(ended) = locked(&self.window).ended {
@@ -566,8 +486,8 @@ impl OpeningTask {
     }
 }
 
-/// Hand `row` to a session's writer, called with the window lock held so
-/// rows reach the journal in the order they were decided.
+// WHY: callers hold the window lock, so rows reach the journal in the order
+// they were decided.
 fn send_row(writer: &Option<mpsc::UnboundedSender<Row>>, journal: &Journal, row: Row) {
     match writer {
         Some(writer) if writer.send(row).is_ok() => {}
@@ -589,7 +509,6 @@ impl StorageUse {
         &self.journal.operation_id
     }
 
-    /// How many uses this session counted into its windows.
     #[cfg(test)]
     pub(crate) fn counted(&self) -> u64 {
         self.counted.load(Ordering::SeqCst)
@@ -607,25 +526,19 @@ impl StorageUse {
         locked(&self.window)
     }
 
-    /// Why the session ended, once it has.
     pub fn ended(&self) -> Option<SlotUseEnded> {
         self.lock().ended
     }
 
-    /// Hand `row` to the writer. Called with the window lock held, so rows
-    /// reach the journal in the order they were decided.
     fn send(&self, row: Row) {
         send_row(&self.writer, &self.journal, row);
     }
 
-    /// Hold this session's opening after its row is written, before its pin
-    /// is recorded: returns when it got there, and what releases it.
     #[cfg(test)]
     pub(crate) fn hold_opening(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         Self::hold(&self.barriers.open)
     }
 
-    /// Hold this session's next signed request before it is counted.
     #[cfg(test)]
     pub(crate) fn hold_count(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         Self::hold(&self.barriers.count)
@@ -649,7 +562,6 @@ impl StorageUse {
         }
     }
 
-    /// Wait until every row decided so far is appended.
     pub(crate) async fn flush(&self) {
         let (done, written) = oneshot::channel();
         if self
@@ -661,7 +573,6 @@ impl StorageUse {
         }
     }
 
-    /// Sign one request, or say why not.
     pub(crate) async fn sign_inner(
         &self,
         request: &SignableS3Request,
@@ -681,8 +592,6 @@ impl StorageUse {
             Err(SlotUseError::StoreUnavailable(reason)) => {
                 return Err(Failure::Signer(SignerError::Unavailable(reason)))
             }
-            // The slot moved past the pinned generation between the check
-            // and the unseal.
             Err(SlotUseError::Refused(_)) => return Err(self.lost_pin(&*backend).await),
         };
         let signed = binding
@@ -698,9 +607,6 @@ impl StorageUse {
         }
         let key = binding.object_key(&request.url);
         let class = request_class(&request.method, &request.url, key.is_some());
-        // Counting and releasing the headers are one step against `end`: a
-        // signed request either lands in a window (or under the act) or is
-        // refused, never returned uncounted.
         if !self.release(key, request.payload_len) {
             return Err(Failure::Ended(
                 self.ended().unwrap_or(SlotUseEnded::Refused),
@@ -717,9 +623,6 @@ impl StorageUse {
         Ok(signed)
     }
 
-    /// The opening: the shared one in flight, or a new one when none is.
-    /// A store that could not answer leaves no opening behind, so the next
-    /// request asks again; a refusal ends the session for every waiter.
     async fn opened(&self) -> Result<Opened, Failure> {
         if let Some(opened) = self.open.get() {
             return Ok(opened.clone());
@@ -772,8 +675,6 @@ impl StorageUse {
         .shared()
     }
 
-    /// The admission for one request: the operation's journaled opening
-    /// (shared, run once), then the unjournaled check against its pin.
     async fn admitted(&self, backend: &dyn SecretBackend) -> Result<Admitted, Failure> {
         let opened = self.opened().await?;
         match self
@@ -789,10 +690,6 @@ impl StorageUse {
         }
     }
 
-    /// The pinned grant no longer admits this session. End it `Superseded`
-    /// when another grant or generation admits the slot now, else `Refused`
-    /// with one refusal row (through the gate, for the archive); either way
-    /// the open window is appended as final.
     async fn lost_pin(&self, backend: &dyn SecretBackend) -> Failure {
         let Some(opened) = self.open.get() else {
             self.end(SlotUseEnded::Refused, false);
@@ -803,8 +700,8 @@ impl StorageUse {
             .admit_use(backend, Asking::Probe, &self.label())
             .await
         {
-            // The same grant admits it again: a refusal that did not hold.
-            // Only this request is refused.
+            // WHY: the same grant admits it again, so the refusal did not hold and only
+            // this request is refused.
             Ok(admitted) if admitted.pin() == opened.pin => return Failure::Signer(self.denied()),
             Ok(_) => SlotUseEnded::Superseded,
             Err(Refused::Unavailable(reason)) => {
@@ -822,9 +719,6 @@ impl StorageUse {
         Failure::Ended(ended)
     }
 
-    /// End the session, handing its final window (an opened windowed
-    /// session) and, when asked, its refusal to the writer, in that order.
-    /// `false` when it had already ended.
     fn end(&self, ended: SlotUseEnded, journal_refusal: bool) -> bool {
         let now = (self.clock)();
         let mut window = self.lock();
@@ -848,18 +742,15 @@ impl StorageUse {
         true
     }
 
-    /// Release one signed request: refused (`false`) if the session has
-    /// ended, else counted into the open window (a windowed purpose), closing
-    /// the window first when it has aged out and after when it is full.
     fn release(&self, key: Option<String>, bytes: u64) -> bool {
         let max_age = self.policy.max_age_ms();
         let mut window = self.lock();
         if window.ended.is_some() {
             return false;
         }
-        // Read under the lock and never behind the last use: a time read
-        // before a racing release would end the window before it starts,
-        // and the journal refuses such a row.
+        // WHY: read under the lock and never behind the last use; a time read before
+        // a racing release would end the window before it starts, and the journal
+        // refuses that row.
         let now = (self.clock)().max(window.last);
         if !self.journal.purpose.coalesced() {
             return true;
@@ -883,7 +774,6 @@ impl StorageUse {
         true
     }
 
-    /// Close the open window if it has uses and has aged out.
     fn close_aged(&self) {
         let now = (self.clock)();
         let mut window = self.lock();
@@ -898,19 +788,15 @@ impl StorageUse {
         }
     }
 
-    /// The operation is done: append the last window as final (even when it
-    /// is empty), end the session, and wait until its rows are written. A
-    /// session that never opened writes nothing; one whose opening is still
-    /// in flight gets its final window when the opening lands.
     pub async fn finish(&self) {
         self.finish_with(SlotUseEnded::Finished).await
     }
 
     pub(crate) async fn finish_with(&self, ended: SlotUseEnded) {
         let ended_now = self.end(ended, false);
-        // An opening already under way may have written its row without yet
-        // recording its pin; it queues the final window when it lands, so wait
-        // for it before draining the writer.
+        // WHY: an opening under way may have written its row without recording its
+        // pin; it queues the final window when it lands, so wait for it before
+        // draining the writer.
         let opening = locked(&self.opening).clone();
         if let Some(opening) = opening {
             let _ = opening.await;
@@ -927,10 +813,6 @@ impl StorageUse {
         }
     }
 
-    /// Presign one object URL for `recipient`: its own act, journaled as one
-    /// row naming the recipient before the URL exists. The recipient is
-    /// checked before the slot is read; only a session opened for
-    /// [`StorageUsePurpose::Presign`] presigns.
     pub async fn presign(
         &self,
         request: &PresignS3Request,
@@ -942,8 +824,6 @@ impl StorageUse {
         if self.journal.purpose != StorageUsePurpose::Presign {
             return Err(SignerError::InvalidRequest("presign is its own purpose"));
         }
-        // A lifetime or method the helper would refuse is refused before
-        // the slot is touched.
         let ttl = request.ttl;
         if ttl.subsec_nanos() != 0 || ttl.is_zero() || ttl > cairn_storage::signing::MAX_PRESIGN_TTL
         {
@@ -955,7 +835,6 @@ impl StorageUse {
         ) {
             return Err(SignerError::InvalidRequest("presign method"));
         }
-        // A URL already dead when signed could not be held for scrubbing.
         if request
             .signing_time
             .checked_add(ttl)
@@ -990,7 +869,6 @@ impl StorageUse {
         let url = binding.with_credentials(&values, |credentials| {
             cairn_storage::signing::presign_url_with(credentials, request)
         })?;
-        // Only a URL whose signature is held for scrubbing is returned.
         presigned::hold(&binding.scope, &binding.name, &url)?;
         Ok(url)
     }
@@ -1003,7 +881,6 @@ fn signer_error(error: SlotUseError) -> SignerError {
     }
 }
 
-/// What kind of S3 request this is, for the log: never its URL or key.
 fn request_class(method: &reqwest::Method, url: &url::Url, names_object: bool) -> &'static str {
     let has = |name: &str| url.query_pairs().any(|(key, _)| key == name);
     match *method {
@@ -1021,9 +898,6 @@ fn request_class(method: &reqwest::Method, url: &url::Url, names_object: bool) -
 }
 
 impl Drop for StorageUse {
-    /// Hand the open window to the writer as final, `Dropped`; the writer
-    /// appends it after everything before it. Without a runtime there is no
-    /// writer, and the window's counts are lost.
     fn drop(&mut self) {
         self.end(SlotUseEnded::Dropped, false);
     }
@@ -1043,16 +917,11 @@ impl S3RequestSigner for StorageUse {
             })
     }
 
-    /// Refused: a presigned URL is handed to someone, so it is presigned only
-    /// through [`StorageUse::presign`], which names them.
     async fn presign_url(&self, _: &PresignS3Request) -> Result<PresignedUrl, SignerError> {
         Err(SignerError::InvalidRequest("presign names a recipient"))
     }
 }
 
-/// Close a windowed session's aged window while it is idle, so a quiet
-/// operation still journals within about `max_age` of its last use. An empty
-/// window is never closed here. Exits when the session ends or is gone.
 fn spawn_idle_close(session: &Arc<StorageUse>) {
     if tokio::runtime::Handle::try_current().is_err() {
         return;
@@ -1076,17 +945,6 @@ fn spawn_idle_close(session: &Arc<StorageUse>) {
     });
 }
 
-/// The signer of the process-lifetime archive backend: GET and HEAD under
-/// one `archive_read` session, everything else under one `archive_write`
-/// session, each caused by the orchestrator.
-///
-/// A session that ends is never reused. When one ends `Superseded`, the next
-/// request waits for its rows, then opens a fresh session (a new operation id
-/// and a new journaled opening, pinning the grant that admits the slot now).
-/// When one ends `Refused`, each request asks again without journaling, and
-/// one refusal row is journaled per [`WindowPolicy::max_age`] while the slot
-/// stays refused, across both sessions; once a grant admits it, the next
-/// request opens a fresh session.
 pub struct ArchiveSigner {
     binding: Arc<SlotS3Binding>,
     cause: StorageCause,
@@ -1095,8 +953,6 @@ pub struct ArchiveSigner {
     gate: Arc<RefusalGate>,
     read: Mutex<Arc<StorageUse>>,
     write: Mutex<Arc<StorageUse>>,
-    /// Set at shutdown, before either session is finished; a replacement
-    /// checks it under its slot's lock, so none is installed afterwards.
     shut: std::sync::atomic::AtomicBool,
 }
 
@@ -1137,16 +993,13 @@ impl ArchiveSigner {
         &self.binding
     }
 
-    /// Who the orchestrator's own storage work is attributed to.
     pub fn cause(&self) -> &StorageCause {
         &self.cause
     }
 
-    /// End both sessions at shutdown, appending their last windows. Nothing
-    /// signs through this signer afterwards.
     pub async fn finish(&self) {
-        // Admission closes, and both sessions end, before anything is
-        // awaited: if the caller stops waiting, nothing signs afterwards.
+        // WHY: admission closes and both sessions end before anything is awaited,
+        // so a caller that stops waiting leaves nothing signing.
         self.shut.store(true, Ordering::SeqCst);
         let sessions: Vec<_> = [&self.read, &self.write]
             .into_iter()
@@ -1161,7 +1014,6 @@ impl ArchiveSigner {
         }
     }
 
-    /// The current read session, for a test to hold its opening.
     #[cfg(test)]
     pub(crate) fn read_session(&self) -> Arc<StorageUse> {
         locked(&self.read).clone()
@@ -1175,9 +1027,6 @@ impl ArchiveSigner {
         }
     }
 
-    /// Replace `ended` with a fresh session, unless another request already
-    /// did; either way, the session now in place. `None` once shutdown has
-    /// begun: nothing new opens after it.
     fn replace(
         &self,
         slot: &Mutex<Arc<StorageUse>>,
@@ -1256,7 +1105,6 @@ impl S3RequestSigner for ArchiveSigner {
             }
             SlotUseEnded::Finished | SlotUseEnded::Shutdown => return Err(session.denied()),
         }
-        // The ended session's rows land before the new opening.
         session.flush().await;
         let Some(fresh) = self.replace(slot, &session, purpose) else {
             return Err(session.denied());

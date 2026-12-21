@@ -857,7 +857,7 @@ fn lane_consumer(
         consumer: "write".into(),
         consumer_ref: consumer_ref.into(),
         state: state.into(),
-        observation_id: Some("source".into()),
+        observation_id: Some("write-source".into()),
         evidence: None,
         updated_ms: 2,
     }
@@ -869,9 +869,26 @@ async fn recorded_verifier(orch: &Orchestrator, key: &str) -> String {
     checkpoint(db, &id, "returned", &returned()).await.unwrap();
     checkpoint(db, &id, "terminal", &terminal()).await.unwrap();
     checkpoint(db, &id, "recorded", &true).await.unwrap();
-    db.execute(
-        "UPDATE check_requests SET observation_id='source' WHERE id=?1",
-        (id.clone(),),
+    db.execute_script(
+        "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+             environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
+             ran_at,duration_ms,cadence,output_tail)
+         SELECT 'write-source',project_id,commit_sha,tree_hash,'fix',input_hash,
+             environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
+             ran_at,duration_ms,cadence,output_tail
+           FROM check_result_observations WHERE id='source';",
+    )
+    .await
+    .unwrap();
+    crate::execution::cache::attach_manual_check_observation(
+        db,
+        "p",
+        &id,
+        "write-source",
+        "commit",
+        "tree",
+        "input",
+        "fresh",
     )
     .await
     .unwrap();
@@ -914,7 +931,7 @@ async fn a_request_whose_lane_consumer_is_already_terminal_is_driven_once() {
         .unwrap()
         .unwrap();
     assert!(!row.is_open());
-    assert_eq!(row.observation_id.as_deref(), Some("source"));
+    assert_eq!(row.observation_id.as_deref(), Some("write-source"));
 }
 
 #[tokio::test]
@@ -990,7 +1007,7 @@ async fn a_result_recorded_without_its_lane_identity_still_reaches_its_consumer(
     drive_to_completion(&orch, &id).await;
     let consumer = consumer_of(&orch, &id).await;
     assert_eq!(consumer.state, "delivered");
-    assert_eq!(consumer.observation_id.as_deref(), Some("source"));
+    assert_eq!(consumer.observation_id.as_deref(), Some("write-source"));
     assert_eq!(claim_state(&orch).await, "recorded");
     let c = context(&orch.db.local, &id).await.unwrap().unwrap();
     assert_eq!(c.delivery_refused, None);

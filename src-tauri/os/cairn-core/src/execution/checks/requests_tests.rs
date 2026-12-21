@@ -2955,29 +2955,12 @@ async fn an_ending_requester_leaves_no_settle_wake_behind() {
     assert!(settle_notices(&orch).await.is_empty(), "nothing was told");
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Recorded {
-    Red,
-    RedWithRetry,
-    InfrastructureStop,
-}
-
 #[test]
 #[serial_test::serial(jj)]
-fn a_recorded_red_at_the_exact_commit_answers_a_request_unless_retried_or_infrastructure() {
-    for recorded in [
-        Recorded::Red,
-        Recorded::RedWithRetry,
-        Recorded::InfrastructureStop,
-    ] {
-        request_against_recorded(recorded);
-    }
-}
-
-fn request_against_recorded(recorded: Recorded) {
+fn exact_and_managed_requests_never_share_a_different_input_hash() {
     use crate::execution::checks::write_check_stack_headroom::commit;
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core_base::jj::tests::{init_project, jj_bin};
+    use cairn_core_base::jj::tests::{git, init_project, jj_bin};
     let Some(bin) = jj_bin() else {
         return;
     };
@@ -2985,14 +2968,17 @@ fn request_against_recorded(recorded: Recorded) {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
     init_project(&repo);
-    let head = commit(
+    let main = commit(
         &repo,
         &[(
             ".cairn/config.yaml",
-            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+            "checks:\n  unit:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    when: review\n",
         )],
         "declare unit",
     );
+    git(&repo, &["checkout", "-q", "-b", "agent/requester"]);
+    let head = commit(&repo, &[("shared.rs", "change")], "change");
+    git(&repo, &["checkout", "-q", "main"]);
     crate::stack_headroom::within_budget("check request against the record", move || async move {
         let config_dir = home.path().to_path_buf();
         let local = Arc::new(
@@ -3000,24 +2986,14 @@ fn request_against_recorded(recorded: Recorded) {
                 .await
                 .unwrap(),
         );
-        let failure_kind = match recorded {
-            Recorded::InfrastructureStop => "'infrastructure'",
-            Recorded::Red | Recorded::RedWithRetry => "NULL",
-        };
         local
             .execute_script(format!(
                 "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('ws','w',1,1);
                  INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
                    VALUES('p','ws','P','proj','{}','main',1,1);
                  INSERT INTO jobs(id,project_id,branch,status,created_at,updated_at)
-                   VALUES('j','p','agent/requester','running',1,1);
-                 INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
-                     environment_fingerprint,exit_code,verdict,failure_kind,complete,reusable,parser_version,
-                     result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,selection)
-                   VALUES('turn-end-red','p','{head}','tree','unit','filtered-selection-key','env',1,'failed',
-                     {failure_kind},1,1,1,1,1000,10,'review','unit failed','{}','filtered');",
+                   VALUES('j','p','agent/requester','running',1,1);",
                 repo.to_string_lossy(),
-                crate::execution::check_identity::gating_platform(),
             ))
             .await
             .unwrap();
@@ -3035,13 +3011,37 @@ fn request_against_recorded(recorded: Recorded) {
         .fixture_compute_budgets()
         .jj_binary_path(bin.clone())
         .build();
+        let exact = super::super::manual::resolve_manual_check_contract_snapshot(
+            &orch,
+            "j",
+            "unit",
+            super::super::manual::classify_manual_check_revision(&orch, "j", &head)
+                .await
+                .unwrap(),
+            None,
+            None,
+            RequestedSelection::Related,
+        )
+        .await
+        .unwrap();
+        let input_hash = &exact.context.input_hash;
+        local
+            .execute_script(format!(
+                "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                     environment_fingerprint,exit_code,verdict,failure_kind,complete,reusable,parser_version,
+                     result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,selection)
+                   VALUES('turn-end-red','p','{head}','tree','unit','{input_hash}','env',1,'failed',
+                     NULL,1,1,1,1,1000,10,'review','unit failed','{}','filtered');",
+                crate::execution::check_identity::gating_platform(),
+            ))
+            .await
+            .unwrap();
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
         orch.fleet.attach_announced_executor(sender);
-        let mut request = spec("unit", Some("main"));
-        request.retry = recorded == Recorded::RedWithRetry;
+        let mut request = spec("unit", Some("agent/requester"));
+        request.selection = RequestedSelection::Full;
         let filed = file_check_request(&orch, request).await.unwrap();
-
-        if recorded != Recorded::Red {
+        {
             tokio::time::timeout(std::time::Duration::from_secs(120), async {
                 loop {
                     if let Some(ExecutorMessage::Offer { .. }) = machine.recv().await {
@@ -3050,277 +3050,97 @@ fn request_against_recorded(recorded: Recorded) {
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("{recorded:?}: the request runs the suite afresh"));
+            .unwrap_or_else(|_| panic!("the managed request runs the suite afresh"));
             let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-            assert!(open.is_open(), "{recorded:?}: {:?}", open.evidence);
-            assert!(open.observation_id.is_none(), "{recorded:?}");
-            return;
-        }
+            assert!(open.is_open(), "{:?}", open.evidence);
+            assert!(open.observation_id.is_none());
+            {
+                let (hash, context) = local
+                    .query_one(
+                        "SELECT input_hash, context_json FROM check_requests WHERE id=?1",
+                        (filed.id.clone(),),
+                        |row| Ok((row.text(0)?, row.text(1)?)),
+                    )
+                    .await
+                    .unwrap();
+                assert_ne!(hash, exact.context.input_hash);
+                assert!(exact.capture.unwrap().base_commit.is_none());
+                let context: serde_json::Value = serde_json::from_str(&context).unwrap();
+                assert_eq!(
+                    context["capture"]["baseCommit"].as_str(),
+                    Some(main.as_str())
+                );
+                assert_eq!(open.commit_sha.as_deref(), Some(head.as_str()));
 
-        tokio::time::timeout(std::time::Duration::from_secs(120), async {
-            loop {
-                let mut settled = subscribe_settlements();
-                let row = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-                if !row.is_open() {
-                    return;
-                }
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_millis(500), settled.changed())
-                        .await;
-            }
-        })
-        .await
-        .expect("the request settles from the record");
-        let answered = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-        assert_eq!(answered.state, "recorded", "{:?}", answered.evidence);
-        assert_eq!(answered.commit_sha.as_deref(), Some(head.as_str()));
-        assert_eq!(answered.observation_id.as_deref(), Some("turn-end-red"));
-        assert!(answered.request_id.is_none(), "nothing was submitted");
-        while let Ok(Some(frame)) =
-            tokio::time::timeout(std::time::Duration::from_millis(500), machine.recv()).await
-        {
-            assert!(
-                !matches!(frame, ExecutorMessage::Offer { .. }),
-                "nothing is placed for a request the record answers"
-            );
-        }
-        let answer = request_answer(&orch, local.clone(), &answered)
-            .await
-            .unwrap();
-        let words = verdict_words(&answer);
-        assert!(
-            words.starts_with("answered from the record: unit already failed"),
-            "{words}"
-        );
-        assert!(
-            words.contains("cairn://p/proj/check-observations/"),
-            "{words}"
-        );
-        assert!(words.contains("retry:true"), "{words}");
-        assert_eq!(
-            local
-                .query_one(
-                    "SELECT COUNT(*) FROM check_result_observations WHERE check_name='unit'",
-                    (),
-                    |row| row.i64(0),
+                let mut exact_request = spec("unit", Some(&head));
+                exact_request.retry = true;
+                let exact_filed = file_check_request(&orch, exact_request).await.unwrap();
+                assert!(!exact_filed.joined);
+                assert_ne!(exact_filed.id, filed.id);
+                let queued_identity = |id: String| {
+                    let local = local.clone();
+                    async move {
+                        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                            loop {
+                                let row = local.query_one(
+                                    "SELECT input_hash,publication_id,observation_id FROM check_requests WHERE id=?1",
+                                    (id.clone(),),
+                                    |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+                                ).await.unwrap();
+                                assert!(row.2.is_none());
+                                if let (Some(hash), Some(publication)) = (row.0, row.1) {
+                                    return (hash, publication);
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        }).await.expect("the overlapping request registers a publication")
+                    }
+                };
+                let (exact_identity, managed_identity) = tokio::join!(
+                    queued_identity(exact_filed.id.clone()),
+                    queued_identity(filed.id.clone())
+                );
+                assert_eq!(exact_identity.0, exact.context.input_hash);
+                assert_eq!(managed_identity.0, hash);
+                assert_ne!(exact_identity.1, managed_identity.1);
+
+                crate::execution::cache::attach_manual_check_observation(
+                    &local,
+                    "p",
+                    &exact_filed.id,
+                    "turn-end-red",
+                    &head,
+                    &exact.context.tree_hash,
+                    &exact_identity.0,
+                    "recorded",
                 )
                 .await
-                .unwrap(),
-            1,
-            "no new observation"
-        );
+                .unwrap();
+                let exact_row = row(&orch, &exact_filed.id).await;
+                let exact_answer = request_answer(&orch, local.clone(), &exact_row)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(&exact_answer, CheckRequestAnswer::Complete { result }
+                    if result.observation_id.as_deref() == Some("turn-end-red"))
+                );
+                assert!(!settle_row(&orch, &local, &open, exact_answer.clone()).await);
+                let managed_row = row(&orch, &filed.id).await;
+                assert!(managed_row.is_open());
+                conclude(&orch, &local, &filed.id, managed_row, exact_answer.clone()).await;
+                let managed_row = row(&orch, &filed.id).await;
+                assert!(!managed_row.is_open());
+                assert!(managed_row.observation_id.is_none());
+                assert!(managed_row.evidence.unwrap().contains("did not match"));
+                settle(&orch, &local, &exact_row, exact_answer).await;
+                assert_eq!(row(&orch, &exact_filed.id).await.state, "recorded");
+            }
+        }
     });
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WholeSuite {
-    Green,
-    Deferred,
-    NoTests,
-    OutsideTheList,
 }
 
 #[test]
 #[serial_test::serial(jj)]
-fn a_whole_suite_green_at_the_tree_answers_a_related_request() {
-    for recorded in [
-        WholeSuite::Green,
-        WholeSuite::Deferred,
-        WholeSuite::NoTests,
-        WholeSuite::OutsideTheList,
-    ] {
-        related_request_against_whole_suite(recorded);
-    }
-}
-
-fn related_request_against_whole_suite(recorded: WholeSuite) {
-    use crate::execution::checks::write_check_stack_headroom::commit;
-    use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core_base::jj::tests::{git, init_project, jj_bin};
-    let Some(bin) = jj_bin() else {
-        return;
-    };
-    let home = tempfile::tempdir().unwrap();
-    let project = tempfile::tempdir().unwrap();
-    let repo = project.path().to_path_buf();
-    init_project(&repo);
-    commit(
-        &repo,
-        &[(
-            ".cairn/config.yaml",
-            "checks:\n  rust-tests:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    executor: {requiredToolchains: [bun]}\n    when: review\n  unit:\n    command: echo {changedFiles}\n    fullCommand: echo all\n    executor: {requiredToolchains: [bun]}\n    when: review\n",
-        )],
-        "declare the suites",
-    );
-    git(&repo, &["checkout", "-q", "-b", "agent/requester"]);
-    let head = commit(&repo, &[("shared.rs", "changed\n")], "change");
-    git(&repo, &["checkout", "-q", "main"]);
-    let suite = match recorded {
-        WholeSuite::OutsideTheList => "unit",
-        _ => "rust-tests",
-    };
-    crate::stack_headroom::within_budget(
-        "related request against a whole-suite green",
-        move || async move {
-            let config_dir = home.path().to_path_buf();
-            let local = Arc::new(
-                cairn_core_base::storage::LocalDb::open_migrated_for_test(
-                    config_dir.join("checks.db"),
-                )
-                .await
-                .unwrap(),
-            );
-            local
-                .execute_script(format!(
-                    "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('ws','w',1,1);
-                     INSERT INTO projects(id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
-                       VALUES('p','ws','P','proj','{}','main',1,1);
-                     INSERT INTO jobs(id,project_id,branch,status,created_at,updated_at)
-                       VALUES('j','p','agent/requester','running',1,1);",
-                    repo.to_string_lossy(),
-                ))
-                .await
-                .unwrap();
-            crate::projects::library_trust::trust_for_test(&local, "p").await;
-            let search = Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
-                    .unwrap(),
-            );
-            let orch = Orchestrator::builder(
-                Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-                Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
-                config_dir.clone(),
-                crate::surface_testing::surface_ports(),
-            )
-            .fixture_compute_budgets()
-            .jj_binary_path(bin.clone())
-            .build();
-            let contract = super::super::manual::resolve_manual_check_contract_snapshot(
-                &orch,
-                "j",
-                suite,
-                super::super::classify_manual_check_revision(&orch, "j", &head)
-                    .await
-                    .unwrap(),
-                None,
-                None,
-                RequestedSelection::Related,
-            )
-            .await
-            .unwrap();
-            assert!(
-                contract.related.is_some(),
-                "the request runs a related selection"
-            );
-            let tree = contract.context.tree_hash.clone();
-            let environment =
-                super::super::planning::effective_verdict_environment_hash(&contract.plan, &[]);
-            let (passed, deferred) = match recorded {
-                WholeSuite::NoTests => (0, 0),
-                WholeSuite::Deferred => (9, 3),
-                _ => (9, 0),
-            };
-            local
-                .execute_script(format!(
-                    "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
-                         environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,
-                         result_schema_version,ran_at,duration_ms,cadence,output_tail,verdict_platform,selection,
-                         deferred_count,runner_build_id,check_semantics_id,verdict_environment_hash,config_source,defined_by_commit_sha,verdict_result_json)
-                       VALUES('main-full','p','main-commit','{tree}','{suite}','whole-suite-key','env',0,'passed',
-                         1,1,1,1,1000,10,'main','all passed','{}','full',{deferred},'{}','{}','{environment}','in_tree','main-commit',
-                         '{{\"parser\":\"nextest\",\"complete\":true,\"selection\":\"full\",\"passed\":{passed},\"failed\":0,\"skipped\":0,\"failures\":[]}}');",
-                    crate::execution::check_identity::gating_platform(),
-                    "source-v1:another-build",
-                    cairn_checkenv::check_semantics_identity(),
-                ))
-                .await
-                .unwrap();
-            let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
-            let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
-            orch.fleet
-                .announce_room_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, generation);
-            let filed = file_check_request(&orch, spec(suite, Some(&head)))
-                .await
-                .unwrap();
-
-            if recorded != WholeSuite::Green {
-                tokio::time::timeout(std::time::Duration::from_secs(120), async {
-                    loop {
-                        if let Some(ExecutorMessage::Offer { .. }) = machine.recv().await {
-                            return;
-                        }
-                    }
-                })
-                .await
-                .unwrap_or_else(|_| panic!("{recorded:?}: the request runs its selection afresh"));
-                let open = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-                assert!(open.is_open(), "{recorded:?}: {:?}", open.evidence);
-                assert!(open.observation_id.is_none(), "{recorded:?}");
-                let (key, reuse_environment) = local
-                    .query_one(
-                        "SELECT input_hash, reuse_environment_hash FROM check_requests WHERE id=?1",
-                        (filed.id.clone(),),
-                        |row| Ok((row.opt_text(0)?, row.opt_text(1)?)),
-                    )
-                    .await
-                    .unwrap();
-                assert!(key.is_some(), "{recorded:?}: resolved");
-                assert_eq!(
-                    reuse_environment.as_deref(),
-                    Some(environment.as_str()),
-                    "{recorded:?}"
-                );
-                return;
-            }
-
-            tokio::time::timeout(std::time::Duration::from_secs(120), async {
-                loop {
-                    let mut settled = subscribe_settlements();
-                    let row = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-                    if !row.is_open() {
-                        return;
-                    }
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(500),
-                        settled.changed(),
-                    )
-                    .await;
-                }
-            })
-            .await
-            .expect("the request settles from the whole-suite record");
-            let answered = load_request(&local, "p", &filed.id).await.unwrap().unwrap();
-            assert_eq!(answered.state, "recorded", "{:?}", answered.evidence);
-            assert_eq!(answered.observation_id.as_deref(), Some("main-full"));
-            assert!(answered.request_id.is_none(), "nothing was submitted");
-            while let Ok(Some(frame)) =
-                tokio::time::timeout(std::time::Duration::from_millis(500), machine.recv()).await
-            {
-                assert!(
-                    !matches!(frame, ExecutorMessage::Offer { .. }),
-                    "nothing is placed for a request the whole suite answers"
-                );
-            }
-            let answer = request_answer(&orch, local.clone(), &answered)
-                .await
-                .unwrap();
-            let words = verdict_words(&answer);
-            assert!(
-                words.starts_with(
-                    "answered from the record: rust-tests passed the whole suite at this tree"
-                ),
-                "{words}"
-            );
-            assert!(
-                words.contains("not a run of this request's selection"),
-                "{words}"
-            );
-            assert!(words.contains("retry:true"), "{words}");
-        },
-    );
-}
-
-#[test]
 fn newer_own_head_filing_withdraws_an_unclaimed_offer() {
     use cairn_common::executor_protocol::ExecutorMessage;
     let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {

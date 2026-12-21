@@ -1388,7 +1388,11 @@ async fn resolve_coordinate_inner(
                 });
         }
     }
-    let coordinate = jj::store_base_revision(repository_path, coordinate);
+    let coordinate = if cached.is_origin_authoritative(repository_path, coordinate) {
+        std::borrow::Cow::Owned(format!("{coordinate}@origin"))
+    } else {
+        std::borrow::Cow::Borrowed(coordinate)
+    };
     let settled = cached.settled_view(repository_path).await?;
     if let Some(answer) = resolve_from_view(&settled.view, &coordinate) {
         return answer.map(|id| id.hex());

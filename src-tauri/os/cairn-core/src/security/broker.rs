@@ -1,79 +1,3 @@
-//! The credential broker: the one place a stored credential becomes plaintext.
-//!
-//! # Why a broker rather than an accessor
-//!
-//! Before this module, any code that wanted a configured MCP token called the
-//! keychain accessor directly and got a `String`. A `String` is `Debug`, it is
-//! `Serialize`, it is `Clone`, and nothing about it says "this is a credential".
-//! That is how resolved credentials ended up expanded into a config struct that
-//! was then serialized into a durable database row, and how an environment-
-//! resolved token reached an external server without ever being registered for
-//! scrubbing.
-//!
-//! Everything credential-shaped now goes through here, and the broker does three
-//! things no accessor can:
-//!
-//! 1. **It registers before it returns.** A value is a scrub target from the
-//!    instant it exists, so there is no window in which plaintext is live and
-//!    unprotected.
-//! 2. **It hands back a carrier, not a `String`.** [`BrokeredSecret`] and
-//!    [`BrokeredMcpConfig`] have no `Debug`, no `Display`, no `serde`, and no
-//!    `Clone`. A resolved credential cannot be logged or persisted by accident;
-//!    reaching the plaintext takes a named call at the injection point.
-//! 3. **It names the authority being exercised.** Every resolution mints a
-//!    CAIRN-3803 [`AuthorityScope`] from the *resolved target*, never from
-//!    caller-supplied text, and always at [`AuthorityAction::Run`].
-//!
-//! # Use is not reveal
-//!
-//! Credential use and credential reveal are distinct authorities, and here that
-//! distinction is structural rather than documentary: every scope this module
-//! mints carries [`AuthorityAction::Run`], and there is no entry point that
-//! mints [`AuthorityAction::Read`]. "Read the value" is not a request the broker
-//! knows how to answer, so no policy change or grant can turn one into a reveal.
-//!
-//! `purpose` is audit metadata. It is recorded with the resolution and is never
-//! consulted to decide anything.
-//!
-//! # The declared-secret signal
-//!
-//! `${VAR}` interpolation in an MCP server config reaches `command`, `args`,
-//! `url`, and `headers` as well as `env`, so the process-environment fallback
-//! routinely resolves ordinary configuration — `args: ["${HOME}/Documents"]`
-//! resolves a home directory, which clears the registry's length and variety
-//! thresholds comfortably.
-//!
-//! Registering that would be worse than leaving it unscrubbed. A registered
-//! value makes every model-authored write mentioning it *refused* at the
-//! inbound crossing, behind a deliberately generic refusal the agent cannot
-//! diagnose and will retry into. Over-redaction costs a mangled string;
-//! over-registration costs the agent's ability to write.
-//!
-//! So the broker does not guess from the bytes. It asks whether the value was
-//! *declared* to be a credential, and there are exactly two ways to declare one:
-//!
-//! - **By storage.** A value in the OS keychain's secret namespace is there
-//!   because a human typed it into a secret field. Choosing that store is the
-//!   declaration, and it is never second-guessed: a stored secret is protected
-//!   whatever its bytes happen to look like.
-//!
-//!   The keychain has a second, explicitly non-credential namespace, written
-//!   only by the pack setup affordance for a variable its pack declared
-//!   `kind: path` (see [`crate::config::secrets::set_config_value`]). A
-//!   Dock-launched app can read no other store, so a pack server's executable
-//!   path has to live in the keychain too — but registering the user's own
-//!   install directory would refuse every model-authored write that mentions
-//!   it. The namespace carries that distinction durably, so it means the same
-//!   thing on every read rather than depending on what the filesystem says at
-//!   the moment of the read.
-//! - **By configuration.** A server's `secrets:` list names the `${VAR}`s that
-//!   carry credentials. This is what brings an environment-resolved token —
-//!   a developer's exported `LINEAR_API_KEY` — back under the registry, which a
-//!   better length heuristic could never do.
-//!
-//! An undeclared environment value resolves and expands exactly as before, and
-//! is not registered.
-
 use std::collections::HashMap;
 
 use cairn_common::authorization::{AuthorityAction, AuthorityPlace, AuthorityScope, ToolKind};
@@ -84,103 +8,72 @@ use crate::config::mcp_servers::McpServerConfig;
 use super::registry::registry;
 use super::secret::{BrokeredSecret, SecretCategory, SecretId, SecretMaterial};
 
-/// The workspace every brokered credential is scoped to.
-///
-/// Cairn is single-workspace today; the constant is the same one the
-/// authorization normalizers use, so a brokered scope and an approved grant
-/// speak about the same place.
 fn workspace_id() -> String {
     crate::authorization::WORKSPACE_ID.to_string()
 }
 
-/// Whether a reference names a credential, and therefore whether the resolved
-/// value becomes a scrub target. See the module docs on the declared-secret
-/// signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Declared {
-    /// A credential. Registered for scrubbing before it is returned.
     Secret,
-    /// Ordinary configuration that happens to be interpolated — a path, a host,
-    /// a flag. Resolved and expanded, never registered.
     Configuration,
 }
 
-/// Which store holds a credential, and under what key.
-///
-/// Non-secret by construction: every field names a location, never a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
-    /// A `${VAR}` referenced by a configured MCP server, resolved from the
-    /// keychain and then the process environment.
     McpVar {
-        /// The scoped credential key (`linear`, `project/{path}/linear`).
         credential_key: String,
         var: String,
     },
-    /// The OAuth access token for a configured MCP server.
-    McpOAuth { credential_key: String },
-    /// A channel token (Discord, Telegram), stored at `{provider}/{var}`.
-    WebProvider { provider: String, var: String },
-    /// A credential a pack declares for its own providers, stored under
-    /// [`crate::config::secrets::pack_credential_key`].
+    McpOAuth {
+        credential_key: String,
+    },
+    WebProvider {
+        provider: String,
+        var: String,
+    },
     PackCredential {
         pack: String,
         credential: String,
         var: String,
     },
-    /// The access token of a pack's `oauth` credential, held in the OAuth
-    /// store at [`crate::web_providers::oauth::account`].
-    PackOAuth { pack: String, credential: String },
-    /// The GitHub App's RSA private key. Cairn signs with it and never sends
-    /// it: see [`github`].
-    GitHubApp { app_id: i64 },
-    /// A GitHub App installation access token — what the signature buys, and
-    /// what actually travels to GitHub.
-    GitHubInstallation { installation_id: i64 },
-    /// A model backend's API key or OAuth token, by provider and account.
+    PackOAuth {
+        pack: String,
+        credential: String,
+    },
+    GitHubApp {
+        app_id: i64,
+    },
+    GitHubInstallation {
+        installation_id: i64,
+    },
     ModelBackend {
         provider: String,
         account_id: String,
     },
-    /// This desktop's own account credential for the Cairn API.
     AccountDevice,
-    /// A bearer the orchestrator minted for one run's agent to present to its
-    /// streamable-HTTP MCP endpoint (`callback::run_bearer`). `serial` distinguishes
-    /// the bearers of one run, so each registers its own scrubbing identity.
     RunMcpBearer {
         run_id: String,
         node_uri: String,
         serial: u64,
     },
-    /// The bearer a pooled Codex app-server's `cairn-cmd` presents: scoped to
-    /// that one server's calls, each attributed to its own run by the MCP
-    /// endpoint (`callback::run_bearer::bind_request_to_pool_thread`).
-    CodexPoolMcpBearer { server_id: String, serial: u64 },
-    /// One field of a secret slot the operator supplied on a `secret_slot`
-    /// card, resolved by [`slot`] for the consumer its grant binds. Named by
-    /// the slot's scope and name rather than its store reference: a first
-    /// supply registers its values before the store has minted one.
+    CodexPoolMcpBearer {
+        server_id: String,
+        serial: u64,
+    },
+    // WHY: named by scope and name, not by store reference, because a first
+    // supply registers its values before the store has minted one.
     SecretSlot {
-        /// The scope's key: `ws` or `project:<id>`.
         scope: String,
         name: String,
         field: String,
     },
 }
 
-/// The provider name every GitHub credential is scoped under.
 const GITHUB_PROVIDER: &str = "github";
 
-/// The provider name Cairn's own cloud credentials are scoped under.
 const CAIRN_CLOUD_PROVIDER: &str = "cairn-cloud";
 
 impl CredentialSource {
-    /// The place and action this resolution exercises.
-    ///
-    /// Derived from the resolved target rather than supplied by the caller: a
-    /// scope a caller can name is a scope a caller can widen. The action is
-    /// always [`AuthorityAction::Run`] — see the module docs on use versus
-    /// reveal.
     pub fn scope(&self) -> AuthorityScope {
         let place = match self {
             Self::McpVar { credential_key, .. } | Self::McpOAuth { credential_key } => {
@@ -220,19 +113,16 @@ impl CredentialSource {
                 provider: CAIRN_CLOUD_PROVIDER.to_string(),
                 account_id: "device".to_string(),
             },
-            // A run bearer acts as its run's node and nothing wider.
             Self::RunMcpBearer { node_uri, .. } => AuthorityPlace::Resource {
                 canonical_uri: node_uri.clone(),
             },
-            // A pool bearer may act as any run with a call on its server, so
-            // the place it names is the bound on that: the workspace. The
-            // endpoint narrows each request to one call's run.
+            // WHY: a pool bearer may act as any run with a call on its server, so it is
+            // bounded at the workspace; the MCP endpoint narrows each request to one run.
             Self::CodexPoolMcpBearer { .. } => AuthorityPlace::Workspace {
                 workspace_id: workspace_id(),
             },
-            // A slot's authority is the grant at its own `SecretSlot` place,
-            // which `slot` adjudicates on every use. Here the scope is only
-            // registration provenance, and nothing leases a slot.
+            // WHY: a slot's authority is its own `SecretSlot` grant, which `slot` checks
+            // on every use; this scope is only registration provenance.
             Self::SecretSlot { .. } => AuthorityPlace::Workspace {
                 workspace_id: workspace_id(),
             },
@@ -240,8 +130,6 @@ impl CredentialSource {
         AuthorityScope::new(place, AuthorityAction::Run)
     }
 
-    /// Stable non-secret identity for the registry and detection reports. Names
-    /// the producer, never the value.
     pub(super) fn secret_id(&self) -> SecretId {
         SecretId::new(match self {
             Self::McpVar {
@@ -295,68 +183,28 @@ impl CredentialSource {
     }
 }
 
-/// An MCP server configuration with every `${VAR}` resolved.
-///
-/// The reason this is a distinct type rather than an `McpServerConfig` is that
-/// `McpServerConfig` is `Debug`, `Serialize`, and `Clone` — it is the *authored*
-/// configuration type, and it has to be all three to live in `settings.yaml`.
-/// An expanded config carries resolved credentials in `env`, `headers`, `url`,
-/// and `args`, so wearing those impls is what let one get serialized into a
-/// durable continuation row.
-///
-/// This carrier has none of them. It cannot be persisted, cloned into a
-/// long-lived struct, or formatted; it can only be handed to a transport.
 pub struct BrokeredMcpConfig {
     resolved: McpServerConfig,
 }
 
 impl BrokeredMcpConfig {
-    /// The resolved configuration, for handing to an MCP transport.
-    ///
-    /// The deliberate exposure, and the one place an expanded config regains
-    /// `Debug`/`Serialize`. The borrow is for connecting; storing it, logging
-    /// it, or serializing it puts resolved credentials somewhere durable.
     pub fn resolved_for_connect(&self) -> &McpServerConfig {
         &self.resolved
     }
 
-    /// The transport name (`stdio`, `http`, `sse`).
-    ///
-    /// Narrowly exposed because it is structurally an enum, not a value a
-    /// credential can hide in, and rendering "which transport is this server"
-    /// should not require handing out the whole resolved config.
     pub fn transport(&self) -> &str {
         &self.resolved.transport
     }
 }
 
-/// Where a resolved MCP variable came from. Decides the declared-secret signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
-    /// A value the operator typed into the settings UI's secret field on the way
-    /// to storing it. Declared by the act of typing it there.
     Override,
-    /// The OS keychain's secret namespace. Declared by the choice of store.
     Keychain,
-    /// The OS keychain's declared-configuration namespace, written only by the
-    /// pack setup affordance for a variable its pack declared `kind: path`.
-    /// Not a credential, by the same choice of store.
     KeychainConfig,
-    /// The process environment. Declared only if the server config says so.
     Environment,
 }
 
-/// Register a resolved credential and record the authority it was resolved
-/// under. Returns the non-secret identity the value is registered under.
-///
-/// The single registration path. Every store-backed resolver in this module
-/// funnels through it, and so does [`super::lease`] when it issues a lease, so
-/// "was this registered before it was returned?" has one answer instead of one
-/// per call site.
-///
-/// A refusal is returned rather than swallowed, so each caller decides what an
-/// unprotected credential means for it: most still use it and log the refusal
-/// ([`Unregistered::logged`]); a secret slot's supply refuses to store it.
 pub(super) fn register(
     source: &CredentialSource,
     declared: Declared,
@@ -373,10 +221,6 @@ pub(super) fn register(
         AuthorityAction::Run,
         "the broker resolves credentials for use; reveal is not an authority it can mint"
     );
-    // Provenance is the audit record: the CAIRN-3803 scope shorthand plus the
-    // caller's stated purpose. Both are non-secret, and the purpose is carried
-    // for an operator reading the inventory, never consulted to decide
-    // anything.
     let provenance = format!("{} ({purpose})", scope.shorthand());
     match registry().register(
         secret_id.clone(),
@@ -385,11 +229,6 @@ pub(super) fn register(
         SecretMaterial::from_string(value),
     ) {
         Ok(guard) => {
-            // Held for the life of the process. A credential can appear in
-            // observed output at any later moment — an MCP server may echo it
-            // in a result long after the call that resolved it — so releasing
-            // on scope exit would unregister while output carrying the value is
-            // still in flight.
             guard.retain_for_process();
             Ok(secret_id)
         }
@@ -400,17 +239,12 @@ pub(super) fn register(
     }
 }
 
-/// A registration the registry refused (a value too short or too repetitive to
-/// scrub for safely): observed output is not protected against it.
 pub(super) struct Unregistered {
     pub id: SecretId,
     pub error: String,
 }
 
 impl Unregistered {
-    /// Log the refusal and carry on with the id, for a caller that uses the
-    /// credential whether or not it could be registered. Loud and non-secret,
-    /// because an operator needs to know observed output is not covered.
     pub(super) fn logged(self) -> SecretId {
         log::warn!(
             "credential {} not registered for scrubbing: {}",
@@ -421,20 +255,10 @@ impl Unregistered {
     }
 }
 
-/// Read one MCP `${VAR}` from the OS keychain.
-///
-/// The only caller of the keychain accessor in the codebase; a source-structure
-/// test keeps it that way, because a second caller is a second place a
-/// credential becomes an unregistered `String`.
 fn keychain(credential_key: &str, var: &str) -> Result<Option<String>, String> {
     crate::config::secrets::get_secret(credential_key, var)
 }
 
-/// Read one MCP `${VAR}` from the keychain's declared-configuration namespace.
-///
-/// Separate from [`keychain`] because the namespace a value was written to IS
-/// its declaration — see [`crate::config::secrets::set_config_value`] for why
-/// that has to be durable rather than sniffed from the value.
 fn keychain_config(credential_key: &str, var: &str) -> Result<Option<String>, String> {
     crate::config::secrets::get_config_value(credential_key, var)
 }
@@ -459,8 +283,6 @@ fn mcp_values() -> &'static std::sync::Mutex<McpValueCache> {
     CACHE.get_or_init(Default::default)
 }
 
-/// Invalidates before and after a mutation, including one that fails part way.
-/// The odd epoch also prevents a racing reader from caching an intermediate value.
 pub(crate) struct McpValueMutation<'a>(&'a str);
 
 fn advance_mcp_epoch(server: &str) {
@@ -495,7 +317,6 @@ fn cached_mcp_value(server: &str, var: &str) -> Result<McpValue, String> {
         }
         *cache.epochs.get(server).unwrap_or(&0)
     };
-    // Only absence permits the next store. Errors are never cached here.
     let value = match keychain(server, var)? {
         Some(value) => Some((value, Origin::Keychain)),
         None => match keychain_config(server, var)? {
@@ -506,7 +327,8 @@ fn cached_mcp_value(server: &str, var: &str) -> Result<McpValue, String> {
         },
     };
     let mut cache = mcp_values().lock().unwrap_or_else(|e| e.into_inner());
-    if epoch % 2 == 0 && *cache.epochs.get(server).unwrap_or(&0) == epoch {
+    let mutation_in_flight = epoch % 2 == 1;
+    if !mutation_in_flight && *cache.epochs.get(server).unwrap_or(&0) == epoch {
         cache.values.insert(
             key,
             CachedMcpValue {
@@ -520,13 +342,6 @@ fn cached_mcp_value(server: &str, var: &str) -> Result<McpValue, String> {
     Ok(value)
 }
 
-/// Resolve one `${VAR}` for a configured MCP server: settings-UI override, then
-/// the OS keychain, then the process environment.
-///
-/// This is the single resolution chain. Connect-time expansion, the readiness
-/// probe, and the settings-save connection test all reach a `${VAR}` through
-/// here, so there is one definition of what a reference resolves to and one
-/// place that decides whether the result is registered.
 fn resolve_mcp_var(
     credential_key: &str,
     authored: &McpServerConfig,
@@ -534,8 +349,6 @@ fn resolve_mcp_var(
     var: &str,
     purpose: &str,
 ) -> Result<Option<String>, String> {
-    // A slot reference resolves only through `slot`, under its grant; it never
-    // reaches an override, the keychain's MCP namespace or the environment.
     if slot::parse_reference(var).is_some() {
         return Err(format!(
             "`${{{var}}}` is a secret slot and resolves only under its grant"
@@ -563,28 +376,12 @@ fn resolve_mcp_var(
     Ok(Some(value))
 }
 
-/// Expand a configured MCP server's `${VAR}` references for connecting.
-///
-/// `overrides` carries values the operator typed in the settings UI but has not
-/// stored yet, so a connection test exercises what is about to be saved. Pass an
-/// empty map everywhere else.
-///
-/// `purpose` is audit metadata: it is recorded with the registration and is
-/// never security input.
-///
-/// A `${slot:<name>/<field>}` reference resolves through [`slot`] under the
-/// grant its supply minted, before anything else is read; a refused slot
-/// refuses the whole server and never falls back to the environment.
 pub async fn mcp_server(
     credential_key: &str,
     authored: &McpServerConfig,
     overrides: &HashMap<String, String>,
     purpose: &str,
 ) -> Result<BrokeredMcpConfig, String> {
-    // A declaration that names nothing protects nothing, and the operator has no
-    // way to tell: the whole value of the field is their belief that the
-    // credential is scrubbed. A typo in `secrets:` would otherwise parse, save,
-    // fingerprint, and silently do nothing.
     let referenced = authored.referenced_vars();
     for declared in &authored.secrets {
         if !referenced.contains(declared) {
@@ -610,8 +407,6 @@ pub async fn mcp_server(
     Ok(BrokeredMcpConfig { resolved })
 }
 
-/// Whether the secret namespace contains this key, without config/env fallback.
-/// A status probe still registers material it reads, and retains unavailability.
 pub fn mcp_secret_is_set(credential_key: &str, var: &str) -> Result<bool, String> {
     let Some(value) = keychain(credential_key, var)? else {
         return Ok(false);
@@ -625,13 +420,6 @@ pub fn mcp_secret_is_set(credential_key: &str, var: &str) -> Result<bool, String
     Ok(true)
 }
 
-/// Whether `var` resolves to a non-empty value for this server.
-///
-/// The readiness probe. It resolves through the same chain as connecting, so a
-/// server reported ready is a server whose credentials actually resolve — and a
-/// value materialized here is registered on the same terms as one materialized
-/// at connect. A `${slot:...}` reference is not a variable: its readiness is
-/// [`slot::mcp_readiness`].
 pub fn mcp_var_is_set(
     credential_key: &str,
     authored: &McpServerConfig,
@@ -652,18 +440,6 @@ pub fn mcp_var_is_set(
     .is_some_and(|value| !value.trim().is_empty()))
 }
 
-/// A currently-valid OAuth access token for a configured MCP server, refreshing
-/// it when the stored one has expired.
-///
-/// The token is registered before it is returned, which matters more here than
-/// for a static `${VAR}`: an OAuth bearer is attached to every request to a
-/// server Cairn does not control, and a server that echoes its own
-/// `Authorization` header back in an error body would otherwise put a live token
-/// straight into a tool result.
-///
-/// `presented_to` is the server URL the token will be sent to; a stored token
-/// whose resource does not cover it is refused rather than returned (see
-/// [`crate::security::mcp_oauth::store::get_valid_access_token`]).
 pub async fn mcp_oauth_token(
     credential_key: &str,
     presented_to: &str,
@@ -685,12 +461,6 @@ pub async fn mcp_oauth_token(
     Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
 }
 
-/// A credential a pack declares, for that pack's provider to send.
-///
-/// Registered before it is returned, so the value is a scrub target before it
-/// is put in a header: a provider that quotes a rejected key in its error body
-/// would otherwise hand it straight to the agent reading the result. Returns
-/// `None` when nothing is stored or the stored value is blank.
 pub fn pack_credential(
     pack: &str,
     credential: &str,
@@ -711,10 +481,6 @@ pub fn pack_credential(
     Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
 }
 
-/// The access token of a pack's `oauth` credential, refreshed when the store
-/// holds a refresh token. Registered before it is returned, so a provider that
-/// echoes its `Authorization` header in an error body cannot hand a live token
-/// to the agent reading the result. `None` when not authorized.
 pub async fn pack_oauth_token(
     pack: &str,
     credential: &str,
@@ -735,23 +501,13 @@ pub async fn pack_oauth_token(
     Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
 }
 
-/// What [`adopt_legacy_key`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LegacyKeyAdoption {
-    /// No legacy value was stored; nothing changed.
     Absent,
-    /// The legacy value now lives in the pack account and the old entry is gone.
     Moved,
-    /// The pack account already held a value; the old entry was deleted.
     Superseded,
 }
 
-/// Move a key stored under a compiled provider's account (`{owner}/{var}`) to
-/// the pack credential account, deleting the old entry once the new one holds
-/// a value. One stored truth: after this, nothing reads the old account.
-///
-/// The value is moved keychain to keychain inside the broker and never
-/// returned, which is why this lives here rather than with its caller.
 pub(crate) fn adopt_legacy_key(
     owner: &str,
     pack: &str,
@@ -775,11 +531,6 @@ pub(crate) fn adopt_legacy_key(
     Ok(outcome)
 }
 
-/// A channel token (Discord, Telegram) stored at `{provider}/{var}`.
-///
-/// Returns `None` when no token is stored or the stored value is blank, which
-/// is the "not configured" case rather than a failure. Web-service providers
-/// read [`pack_credential`] or [`pack_oauth_token`] instead.
 pub fn web_provider_key(
     provider: &str,
     var: &str,
@@ -798,33 +549,6 @@ pub fn web_provider_key(
     Ok(Some(BrokeredSecret::registered(value, source.secret_id())))
 }
 
-/// GitHub App authentication, performed by the broker rather than handed out.
-///
-/// # The operation the broker performs
-///
-/// GitHub App authentication is a two-step exchange, and the two steps have
-/// very different blast radii. The RSA private key authenticates Cairn *as the
-/// application*: one signature mints a token for any repository the app is
-/// installed on, it does not expire, and revoking it means generating a new key
-/// on the app. The installation token it buys is scoped to one installation and
-/// expires in an hour.
-///
-/// Before this module both steps ran in the caller's hands: `get_credentials_
-/// for_owner` returned a struct with the private key in a `String` field, every
-/// GitHub API function took it by reference, and model-callable handlers were
-/// among the callers. The exchange has moved in here, so the key is read,
-/// signed with, and dropped without crossing this module's boundary. A caller
-/// gets a [`HeaderMap`] — the operation's result — and there is no entry point
-/// that returns the key or the token as a `String`.
-///
-/// # What replaced the token cache
-///
-/// The old code kept installation tokens in a process-global `HashMap` with no
-/// revocation: signing out of GitHub left every minted token live in memory
-/// until it expired on its own. Tokens are now leases
-/// ([`crate::security::lease`]), which is the same cache with a deadline, an
-/// audience, and a revocation — so [`revoke_all`] is a thing disconnect can
-/// call and mean.
 pub mod github {
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
     use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT};
@@ -840,17 +564,11 @@ pub mod github {
     pub const API_BASE: &str = "https://api.github.com";
     const API_HOST: &str = "api.github.com";
 
-    /// How long an app JWT is signed for. GitHub caps this at ten minutes.
+    // WHY: GitHub refuses an app JWT that lives longer than ten minutes.
     const APP_JWT_LIFETIME_SECONDS: i64 = 10 * 60;
 
-    /// Re-mint a lease this long before it expires, so a credential is never
-    /// first found to be stale by the provider rejecting it.
     const REFRESH_MARGIN_SECONDS: i64 = 300;
 
-    /// The one audience any GitHub credential may be presented to.
-    ///
-    /// Used to *mint* a lease. Presenting one derives its audience from the URL
-    /// of the request being sent instead — see [`authenticated_headers`].
     fn audience() -> LeaseAudience {
         LeaseAudience::https(API_HOST)
     }
@@ -859,7 +577,6 @@ pub mod github {
         chrono::Utc::now().timestamp()
     }
 
-    /// The non-credential headers every GitHub request carries.
     fn base_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -874,18 +591,6 @@ pub mod github {
         headers
     }
 
-    /// Attach a leased bearer to the headers for a request addressed to `url`.
-    ///
-    /// The deliberate exposure, and the only one in this module: a lease's
-    /// plaintext becomes a header value and nothing else.
-    ///
-    /// The audience comes from the URL rather than from [`audience`], and that
-    /// is the whole point of the function. Presenting to a constant the same
-    /// module supplies is a check that cannot fail; presenting to the host the
-    /// request will actually be sent to is a check that can. A lease minted for
-    /// `api.github.com` is refused for a request addressed anywhere else, and
-    /// refused for a plain-`http` URL, which would put the bearer on the wire
-    /// in cleartext.
     fn authenticated_headers(lease: &CredentialLease, url: &str) -> Result<HeaderMap, String> {
         let parsed =
             reqwest::Url::parse(url).map_err(|error| format!("unusable GitHub URL: {error}"))?;
@@ -901,10 +606,7 @@ pub mod github {
 
         let presented = lease
             .present(&LeaseAudience::https(host))
-            .map_err(|denied| {
-                // Non-secret: names the lease, both audiences, and the deadline.
-                format!("GitHub credential unusable: {denied}")
-            })?;
+            .map_err(|denied| format!("GitHub credential unusable: {denied}"))?;
         let mut headers = base_headers();
         headers.insert(
             AUTHORIZATION,
@@ -914,63 +616,8 @@ pub mod github {
         Ok(headers)
     }
 
-    /// How many redirects the broker will follow before giving up.
-    ///
-    /// Small on purpose. GitHub's own redirects are a single hop — a renamed
-    /// repository, or a log download pointing at storage — so a longer chain is
-    /// a loop or a server misbehaving, not a case worth serving.
     const MAX_REDIRECTS: usize = 5;
 
-    /// Send one authenticated request, deciding every redirect explicitly.
-    ///
-    /// Credential and destination are bound in a single call: the URL a request
-    /// is sent to is the same URL whose host unlocked the lease.
-    ///
-    /// This is why the authorities below expose request methods rather than a
-    /// `headers()` accessor. A `HeaderMap` handed back to a caller is a bearer
-    /// that has *already* passed its audience check and can then be attached to
-    /// any URL at all — which makes the check a formality and the audience a
-    /// comment. Nothing in this module returns one.
-    ///
-    /// # Why redirects are handled here
-    ///
-    /// A redirect is the same hole from the other side. The transport does not
-    /// follow them (see [`cairn_core_base::services::RealHttpClient`]) precisely because
-    /// following one is the decision to resend a credential to a URL that
-    /// nothing checked — an audience validated against the URL a caller named
-    /// means nothing if the transport then repeats the request somewhere else.
-    /// So the decision is made here, under one rule: **a credential is attached
-    /// only to a URL that has just passed [`authenticated_headers`]**, the first
-    /// hop and every later one alike.
-    ///
-    /// Three behaviours follow from that rule:
-    ///
-    /// - A redirect that stays on GitHub over HTTPS is revalidated and followed
-    ///   with the credential. This is how a renamed repository still resolves.
-    /// - A redirect that leaves GitHub is followed *without* the credential, and
-    ///   once dropped it is never re-attached, even if a later hop points back
-    ///   at GitHub. This is what makes workflow log downloads work: GitHub
-    ///   answers `/logs` with a redirect to blob storage carrying its own signed
-    ///   token, and sending a GitHub bearer there would hand a storage provider
-    ///   an installation credential.
-    /// - A redirect to plain `http` is refused outright. That is the case a
-    ///   library's own stripping misses, because the usual test compares host
-    ///   and port and a downgrade changes neither.
-    ///
-    /// Only a GET is followed. A redirected write would either replay its body
-    /// against a server that did not accept the first one or silently degrade to
-    /// a GET, and neither is a thing to do quietly with a mutation.
-    ///
-    /// # The target is itself a capability
-    ///
-    /// The URL a provider redirects to can carry its authorization in its query
-    /// string — GitHub's log download points at blob storage with a `?sig=`
-    /// token that is the whole credential for that object. So the current
-    /// destination is held as a [`RedirectTarget`] rather than a `String` for
-    /// the whole loop, including the caller's own first URL. Keeping one type
-    /// throughout means there is no point in this function where a bare URL is
-    /// sitting in scope waiting to be interpolated into a message, which is how
-    /// the leak would come back.
     async fn send(
         http: &dyn HttpClient,
         lease: &CredentialLease,
@@ -979,7 +626,6 @@ pub mod github {
         body: serde_json::Value,
     ) -> Result<HttpResponse, String> {
         let mut current = RedirectTarget::new(url);
-        // Goes false when a hop leaves GitHub, and never goes back.
         let mut credentialed = true;
 
         for _ in 0..=MAX_REDIRECTS {
@@ -996,11 +642,6 @@ pub mod github {
                 HttpMethod::Patch => http.patch(url, body.clone(), headers).await,
                 HttpMethod::Delete => http.delete(url, headers).await,
             };
-            // The one place GitHub API calls are made, so the one place an
-            // unreachable forge is told apart from an answer. Any response,
-            // whatever its status, is GitHub answering. A transport failure is
-            // the forge being unreachable only for the network's own kinds; a
-            // TLS or proxy failure stays the error it is, for a person.
             let response = match sent {
                 Ok(response) => {
                     if credentialed {
@@ -1016,8 +657,6 @@ pub mod github {
                         .flatten();
                     return Err(match unreachable {
                         Some(unreachable) => {
-                            // The raw chain can hold a URL; it is logged,
-                            // never put in a reply.
                             log::warn!("GitHub request failed in transport: {}", error.detail);
                             crate::github::reachability::note_unreachable(&unreachable);
                             unreachable.sentence()
@@ -1065,10 +704,6 @@ pub mod github {
         iss: i64,
     }
 
-    /// Authority to act as the GitHub App itself.
-    ///
-    /// Carries a lease over a signed JWT, never the key that signed it. No
-    /// `Debug`, no `serde`, no `Clone` beyond what the lease itself allows.
     pub struct AppAuthority {
         app_id: i64,
         jwt: CredentialLease,
@@ -1079,7 +714,6 @@ pub mod github {
             self.app_id
         }
 
-        /// Send a GET authenticated as the app.
         pub async fn get(&self, http: &dyn HttpClient, url: &str) -> Result<HttpResponse, String> {
             send(
                 http,
@@ -1091,7 +725,6 @@ pub mod github {
             .await
         }
 
-        /// Send a PATCH authenticated as the app.
         pub async fn patch(
             &self,
             http: &dyn HttpClient,
@@ -1101,7 +734,6 @@ pub mod github {
             send(http, &self.jwt, HttpMethod::Patch, url, body).await
         }
 
-        /// Send a DELETE authenticated as the app.
         pub async fn delete(
             &self,
             http: &dyn HttpClient,
@@ -1118,11 +750,6 @@ pub mod github {
         }
     }
 
-    /// Sign an app JWT and lease it.
-    ///
-    /// Split from [`app_authority`] so the signing step is reachable in tests
-    /// with a fixture key: the store read is what the source-structure ban
-    /// keeps in this module, and it lives in the caller.
     pub(crate) fn app_authority_from_key(
         app_id: i64,
         private_key: &str,
@@ -1136,8 +763,8 @@ pub mod github {
         }
 
         let claims = JwtClaims {
-            // GitHub rejects a JWT whose `iat` is in its future; back-date to
-            // absorb clock skew between this machine and theirs.
+            // WHY: GitHub rejects a JWT whose `iat` is in its future, so back-date it
+            // to absorb clock skew.
             iat: issued - 60,
             exp: expires_at,
             iss: app_id,
@@ -1159,15 +786,10 @@ pub mod github {
         Ok(AppAuthority { app_id, jwt })
     }
 
-    /// Authenticate as the GitHub App.
-    ///
-    /// Reads the stored signing key, signs, and drops it. The key does not
-    /// leave this function.
     pub async fn app_authority(db: &LocalDb) -> Result<AppAuthority, String> {
         let (app_id, private_key) = crate::github::credentials::app_signing_key(db).await?;
-        // Registered as well as signed with: the key never travels, but a
-        // provider that echoed it into an error body would otherwise put it
-        // straight into observed output.
+        // WHY: the key never travels, but registering it keeps a provider's echo
+        // of it out of observed output.
         super::register(
             &CredentialSource::GitHubApp { app_id },
             super::Declared::Secret,
@@ -1178,11 +800,6 @@ pub mod github {
         app_authority_from_key(app_id, &private_key)
     }
 
-    /// Authority to act as one GitHub App installation.
-    ///
-    /// Carries the app's signed JWT, never the key that signed it, and mints
-    /// the installation token from that signature on demand. Two leases deep,
-    /// and the store-held credential is behind both.
     pub struct InstallationAuthority {
         app: AppAuthority,
         installation_id: i64,
@@ -1197,13 +814,11 @@ pub mod github {
             self.app.app_id
         }
 
-        /// Send a GET authenticated as this installation.
         pub async fn get(&self, http: &dyn HttpClient, url: &str) -> Result<HttpResponse, String> {
             self.send(http, HttpMethod::Get, url, serde_json::Value::Null)
                 .await
         }
 
-        /// Send a POST authenticated as this installation.
         pub async fn post(
             &self,
             http: &dyn HttpClient,
@@ -1213,7 +828,6 @@ pub mod github {
             self.send(http, HttpMethod::Post, url, body).await
         }
 
-        /// Send a PUT authenticated as this installation.
         pub async fn put(
             &self,
             http: &dyn HttpClient,
@@ -1223,7 +837,6 @@ pub mod github {
             self.send(http, HttpMethod::Put, url, body).await
         }
 
-        /// Send a PATCH authenticated as this installation.
         pub async fn patch(
             &self,
             http: &dyn HttpClient,
@@ -1233,7 +846,6 @@ pub mod github {
             self.send(http, HttpMethod::Patch, url, body).await
         }
 
-        /// Send a DELETE authenticated as this installation.
         pub async fn delete(
             &self,
             http: &dyn HttpClient,
@@ -1243,7 +855,6 @@ pub mod github {
                 .await
         }
 
-        /// Mint or reuse the installation's token lease, then send.
         async fn send(
             &self,
             http: &dyn HttpClient,
@@ -1284,10 +895,8 @@ pub mod github {
                 ));
             }
             let minted: InstallationTokenResponse = response.json()?;
-            // A token whose expiry we cannot read is a token we cannot lease
-            // honestly. Treating an unparseable deadline as "expires now" would
-            // refuse it immediately, and as "never" would defeat the lease, so
-            // fall back to GitHub's documented one-hour lifetime.
+            // WHY: an unreadable expiry falls back to GitHub's documented one-hour
+            // token lifetime; `now` would refuse the token and `never` would defeat the lease.
             let expires_at = chrono::DateTime::parse_from_rfc3339(&minted.expires_at)
                 .map(|at| at.timestamp())
                 .unwrap_or_else(|_| now() + 3600);
@@ -1310,8 +919,6 @@ pub mod github {
         expires_at: String,
     }
 
-    /// Authority for the installation covering `owner`, falling back to the
-    /// default installation.
     pub async fn installation_authority(
         db: &LocalDb,
         owner: &str,
@@ -1325,12 +932,6 @@ pub mod github {
         })
     }
 
-    /// An installation authority built from a signing key already in hand.
-    ///
-    /// Exists so tests can exercise GitHub request handling against a mock
-    /// transport with a fixture key and no credential store. Production always
-    /// arrives through [`installation_authority`], which reads the stored key
-    /// and drops it.
     #[cfg(test)]
     pub(crate) fn installation_authority_from_key(
         app_id: i64,
@@ -1343,50 +944,15 @@ pub mod github {
         })
     }
 
-    /// Revoke every live lease presentable to GitHub. Returns how many.
-    ///
-    /// What disconnecting the GitHub App should mean: not just that the stored
-    /// key is gone, but that every token already minted from it stops working
-    /// in this process, whoever is holding one.
     pub fn revoke_all() -> usize {
         leases().revoke_audience(&audience())
     }
 
-    /// Revoke live leases derived from one installation. Returns how many.
     pub fn revoke_installation(installation_id: i64) -> usize {
         leases().revoke_source(&CredentialSource::GitHubInstallation { installation_id })
     }
 }
 
-/// Secret slots: credentials the operator supplied on a `secret_slot` card,
-/// usable only by the consumer the supply bound them to.
-///
-/// # Where a slot lives
-///
-/// In the sealed secret store, as one store slot at [`locator`]: family
-/// `operator`, the slot's scope, its name as the owner, and the fixed field
-/// [`STORE_FIELD`], with every field the card named sealed into its one value.
-/// The store mints the slot's reference and owns its only generation; the grant
-/// the supply minted binds that reference and that generation.
-///
-/// # The binding is checked at every use
-///
-/// A use reads the slot's metadata from the store first. A locked or unreadable
-/// store answers every caller with the store's own reason, before any grant is
-/// read, so that answer says nothing about grants. The use's facts are then
-/// built from the call site itself (which entry point is running and, for an
-/// MCP server, its configuration identity now; where the request is going; the
-/// generation the store holds) and [`crate::authorization::slot_use`] decides
-/// whether the standing grant the supply minted covers exactly that. Only an
-/// allowed use unseals, and only at the generation it was allowed for. Past the
-/// store's availability, a refused use returns one fixed sentence whatever the
-/// cause, so the refusal is no oracle; the journal records the real cause.
-///
-/// # Where the grant store comes from
-///
-/// Resolution happens in MCP expansion, which has no database in hand, so the
-/// runner installs its private database here once at start ([`install`]).
-/// Without it, every slot reference is refused rather than resolved.
 pub mod slot {
     use std::collections::BTreeMap;
     use std::sync::{Arc, OnceLock};
@@ -1410,17 +976,10 @@ pub mod slot {
 
     static AUTHORITY: OnceLock<Arc<LocalDb>> = OnceLock::new();
 
-    /// How long [`register_stored`] waits for the store to open beside
-    /// startup before giving up on registering ahead of first use.
     const STORE_OPEN_POLL: std::time::Duration = std::time::Duration::from_millis(500);
 
-    /// The field every slot's store locator names. A slot's own fields are
-    /// sealed together inside its one value, so the locator needs no field of
-    /// its own.
     pub const STORE_FIELD: &str = "value";
 
-    /// Give the broker the database its slot grants live in. Called once at
-    /// runner start; a second call is ignored.
     pub fn install(db: Arc<LocalDb>) {
         let _ = AUTHORITY.set(db);
     }
@@ -1429,15 +988,12 @@ pub mod slot {
         AUTHORITY.get().cloned()
     }
 
-    /// The one sentence every refused use returns, whatever its cause.
     pub fn refusal(name: &str) -> String {
         format!(
             "This consumer cannot use secret slot {name}. File a secret_slot request naming this consumer and audience; the operator decides."
         )
     }
 
-    /// The answer when the store cannot answer at all: its own reason. Given
-    /// before any grant is read, so every caller gets the same one.
     fn unavailable(name: &str, error: &Unavailable) -> String {
         log::warn!("secret slot {name} refused: the secret store is unavailable: {error}");
         unavailable_reason(name, error)
@@ -1447,8 +1003,6 @@ pub mod slot {
         format!("The secret store cannot answer for secret slot {name}: {error}")
     }
 
-    /// Where a slot sits in the secret store. One slot per (scope, name), which
-    /// the `secret_slots` table's unique index matches.
     pub fn locator(scope: &SlotScope, name: &str) -> Result<Locator, String> {
         let scope = match scope {
             SlotScope::Workspace => cairn_secret_store::Scope::Workspace,
@@ -1460,7 +1014,6 @@ pub mod slot {
         Locator::new(Family::Operator, scope, name, STORE_FIELD).map_err(|error| error.to_string())
     }
 
-    /// One `${slot:...}` reference in an MCP configuration.
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
     pub struct SlotReference {
         pub project: bool,
@@ -1468,9 +1021,6 @@ pub mod slot {
         pub field: String,
     }
 
-    /// Parse a `${VAR}` name as a slot reference: `slot:<name>/<field>` or
-    /// `slot:project/<name>/<field>`. `None` for a variable that is not one;
-    /// `Some(Err)` for one that is malformed.
     pub fn parse_reference(var: &str) -> Option<Result<SlotReference, String>> {
         let rest = var.strip_prefix("slot:")?;
         let (project, rest) = match rest.strip_prefix("project/") {
@@ -1494,10 +1044,6 @@ pub mod slot {
         })
     }
 
-    /// The consumer an MCP server is when it uses a slot: its credential key
-    /// and the identity of its authored configuration. The identity hashes the
-    /// `${slot:...}` text as written, so rotation never changes it, while any
-    /// edit to the server does.
     pub fn mcp_consumer(credential_key: &str, authored: &McpServerConfig) -> SlotConsumer {
         SlotConsumer::McpServer {
             canonical_name: credential_key.to_string(),
@@ -1511,8 +1057,6 @@ pub mod slot {
         }
     }
 
-    /// Where an MCP server sends what it is given: a remote server's URL
-    /// origin, or no audience for a local process.
     pub fn mcp_audience(authored: &McpServerConfig) -> Result<Option<HttpOrigin>, String> {
         if authored.transport == "stdio" {
             return Ok(None);
@@ -1524,7 +1068,6 @@ pub mod slot {
         HttpOrigin::of_url(url).map(Some)
     }
 
-    /// A slot's resolved fields, each registered before it was returned.
     pub struct SlotValues {
         values: BTreeMap<String, BrokeredSecret>,
     }
@@ -1543,9 +1086,6 @@ pub mod slot {
         }
     }
 
-    /// Register a value the operator is supplying, before it is stored. A
-    /// value the registry refuses is refused here, so it is never stored
-    /// unprotected.
     pub(crate) fn register_supplied(
         scope: &SlotScope,
         name: &str,
@@ -1562,10 +1102,6 @@ pub mod slot {
         .map_err(|refused| refused.error)
     }
 
-    /// Store a slot's fields in one write. The store creates the slot (a fresh
-    /// reference at generation 1) or rotates it (the same reference, the next
-    /// generation); the metadata it returns carries both. A locked or
-    /// unavailable store refuses with its own reason.
     pub(crate) fn store_fields(
         scope: &SlotScope,
         name: &str,
@@ -1574,7 +1110,7 @@ pub mod slot {
         provenance: Provenance,
         fields: &[(String, Zeroizing<String>)],
     ) -> Result<SlotMeta, String> {
-        // Another card for this slot now replaces a stored value.
+        // WHY: an open secret_slot card for this slot now reads as replacing a stored value.
         crate::operator_requests::republish::signal(
             crate::operator_requests::republish::FactsInput::SecretSlots,
         );
@@ -1595,15 +1131,10 @@ pub mod slot {
             .map_err(|error| error.to_string())
     }
 
-    /// A slot's metadata, from the store alone: no plaintext, no grant. `None`
-    /// when the store holds no slot at its locator.
     pub(crate) fn stored(scope: &SlotScope, name: &str) -> Result<Option<SlotMeta>, String> {
         store::lookup(&locator(scope, name)?).map_err(|error| error.to_string())
     }
 
-    /// Resolve `fields` of the slot `name` in `scope` for `consumer`, sending
-    /// to `audience`. Refused unless the slot's standing grant binds exactly
-    /// this consumer, audience and the generation the store holds now.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve(
         db: &Arc<LocalDb>,
@@ -1632,13 +1163,9 @@ pub mod slot {
         .map_err(|error| error.to_string())
     }
 
-    /// Why a use of a slot resolved nothing. Its text is what the caller is
-    /// told: the one [`refusal`] sentence, or the store's own reason.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum SlotUseError {
-        /// This consumer may not use the slot, whatever the cause.
         Refused(String),
-        /// The store could not answer: the same for every caller.
         StoreUnavailable(String),
     }
 
@@ -1650,72 +1177,47 @@ pub mod slot {
         }
     }
 
-    /// Which consumer and audience [`admit`] asks about.
     pub(crate) enum Bound {
-        /// This consumer, sending to this audience: a use, or a probe of one.
         To {
             consumer: SlotConsumer,
             audience: Option<HttpOrigin>,
         },
-        /// Whatever the slot's last supply bound: whether the slot is filled.
         Recorded,
     }
 
-    /// Whether [`admit`] is answering an actual use, which is journaled, a use
-    /// under a grant already journaled ([`Pin`]), or a probe that uses
-    /// nothing.
     #[derive(Clone, Copy)]
     pub(crate) enum Asking<'a> {
         Probe,
-        /// Admitted only by the same grant at the same generation as `Pin`,
-        /// whose decision an operation's opening row already journaled. Not
-        /// journaled again.
         Pinned(&'a Pin),
         Use {
             principal: &'a AuthorityPrincipal,
             record: Option<&'a SlotUseRecord>,
         },
-        /// A probe that journals the decision only when it refuses: what a
-        /// refused storage session asks when its refusal row is due, so a
-        /// grant found live writes no allowed row ahead of the opening that
-        /// will use it.
         RefusalOnly {
             principal: &'a AuthorityPrincipal,
             record: &'a SlotUseRecord,
         },
     }
 
-    /// The grant and generation an operation's journaled opening admitted.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct Pin {
         pub grant_id: String,
         pub generation: u64,
     }
 
-    /// Why [`admit`] did not admit.
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) enum Refused {
-        /// The store could not answer: its own reason, the same for every
-        /// caller, given before any grant is read.
         Unavailable(String),
-        /// The store holds no slot at its locator.
         Absent,
-        /// The store holds it and this consumer may not use it: the one
-        /// [`refusal`] sentence, never which check failed.
         Denied(String),
     }
 
-    /// A slot admitted for a consumer: the store's metadata for the generation
-    /// the grant binds, the slot's row, and the binding admitted.
     pub(crate) struct Admitted {
         pub meta: SlotMeta,
         pub row: secret_slots::SecretSlotRow,
         pub consumer: SlotConsumer,
         pub audience: Option<HttpOrigin>,
-        /// The grant that admitted the use.
         pub grant_id: String,
-        /// The request the grant was checked against, which a use's later
-        /// journal rows repeat.
         pub request: AuthorityRequest,
     }
 
@@ -1728,13 +1230,6 @@ pub mod slot {
         }
     }
 
-    /// The one definition of "this consumer may use this slot", shared by the
-    /// use path, readiness and the card's "filled" fact. In order: the
-    /// store's metadata (a store that cannot answer answers alike for every
-    /// caller), the slot's row and the reference it records, the fields, and
-    /// a live standing grant binding exactly this consumer, audience and the
-    /// generation the store holds now. It reads metadata only and never
-    /// unseals.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn admit(
         backend: &dyn SecretBackend,
@@ -1771,9 +1266,6 @@ pub mod slot {
             .await
             .map_err(|e| deny(format!("slot row unreadable: {e}")))?
             .ok_or_else(|| deny("never supplied".into()))?;
-        // A supply that wrote the store but died before its transaction leaves
-        // the store ahead of every grant, so the slot is refused until it is
-        // supplied again.
         if meta.slot_ref.as_str() != row.slot_ref {
             return Err(deny(
                 "the store holds no slot under the supplied reference".into(),
@@ -1806,9 +1298,8 @@ pub mod slot {
             audience: audience.clone(),
             generation: meta.generation,
         });
-        // The journal writes are boxed: every secret-slot use in the app awaits
-        // this function, and held inline their futures enlarge each caller's
-        // enough to overflow the stack of deep callers.
+        // WHY: boxed because every slot use awaits `admit`, and holding the journal
+        // futures inline grows each caller's future enough to overflow deep stacks.
         let decision = match asking {
             Asking::Use { principal, record } => {
                 Box::pin(crate::authorization::slot_use(
@@ -1864,7 +1355,6 @@ pub mod slot {
         })
     }
 
-    /// The consumer and audience the grant a slot's last supply minted binds.
     async fn recorded_binding(
         db: &LocalDb,
         grant_id: &str,
@@ -1886,13 +1376,10 @@ pub mod slot {
             .ok_or_else(|| "the slot's grant binds no consumer".to_string())
     }
 
-    /// Why the sealed store cannot answer now, or `None` when it can.
     pub(crate) fn store_unavailable() -> Option<String> {
         crate::security::secret_store::unavailable()
     }
 
-    /// The slot `name` in `scope` as its last supply bound it, when that
-    /// binding is admitted now. `Err` only when the store cannot answer.
     pub(crate) async fn filled(
         db: &Arc<LocalDb>,
         scope: &SlotScope,
@@ -1917,13 +1404,6 @@ pub mod slot {
         }
     }
 
-    /// [`resolve`] against a given store: [`admit`], journaled, and only then
-    /// the unseal, refused if the slot has moved past the generation
-    /// authorized.
-    ///
-    /// `fields` must all be declared by the slot, or the use is refused;
-    /// each of `optional` is resolved too when the slot declares it, and is
-    /// otherwise simply absent from the values.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_in(
         backend: &dyn SecretBackend,
@@ -1959,7 +1439,6 @@ pub mod slot {
         unseal(backend, scope, name, fields, optional, &admitted, purpose)
     }
 
-    /// [`admit`]'s refusal as a use's error.
     pub(crate) fn use_error(name: &str, purpose: &str, refused: Refused) -> SlotUseError {
         match refused {
             Refused::Unavailable(reason) => SlotUseError::StoreUnavailable(reason),
@@ -1971,9 +1450,6 @@ pub mod slot {
         }
     }
 
-    /// Unseal `fields` (and each of `optional` the slot declares) of the
-    /// generation `admitted` authorized, refused if the slot has moved past
-    /// it. Only an admitted use reaches this.
     pub(crate) fn unseal(
         backend: &dyn SecretBackend,
         scope: &SlotScope,
@@ -1998,8 +1474,8 @@ pub mod slot {
             )
             .map(String::as_str)
             .collect();
-        // Only an admitted caller reaches the unseal, so a store failure here
-        // (a value that needs entering again) may carry the store's reason.
+        // WHY: only an admitted caller reaches this unseal, so a store failure here
+        // may carry the store's reason without becoming an oracle.
         match store::resolve_with(
             backend,
             &meta.slot_ref,
@@ -2028,9 +1504,6 @@ pub mod slot {
     const S3_SECRET_KEY: &str = "secretAccessKey";
     const S3_SESSION_TOKEN: &str = "sessionToken";
 
-    /// Which secret store a binding resolves through: the process's, looked
-    /// up on every call because it opens beside startup, or (in tests) a
-    /// given one.
     pub(crate) enum StoreSource {
         Global,
         #[cfg(test)]
@@ -2047,15 +1520,6 @@ pub mod slot {
         }
     }
 
-    /// The secret slot a storage backend signs with, bound to the one origin
-    /// `target` sends to.
-    ///
-    /// Nothing is looked up, granted or unsealed here, and the binding signs
-    /// nothing itself: it has no [`cairn_storage::signing::S3RequestSigner`]
-    /// impl. Signing happens through a [`storage_use::StorageUse`] the binding
-    /// opens for one purpose and cause, so no request is signed without the
-    /// purpose it is journaled under. There is no other source of keys: no
-    /// environment, no file, no fallback.
     pub async fn s3_binding(
         db: Arc<LocalDb>,
         credentials: &cairn_config::storage::CredentialSlotRef,
@@ -2090,8 +1554,6 @@ pub mod slot {
         })
     }
 
-    /// The project a storage configuration names, by id or by key, as the
-    /// slot's scope records it (the id).
     async fn project_id(db: &LocalDb, project: &str) -> Result<String, String> {
         db.query_opt(
             "SELECT id FROM projects WHERE id=?1 OR lower(key)=?1 LIMIT 1".to_string(),
@@ -2103,8 +1565,6 @@ pub mod slot {
         .ok_or_else(|| format!("storage credentials name project {project}, which is not known"))
     }
 
-    /// [`s3_binding`]'s binding. Holds no credential: only where the slot is,
-    /// and the origin, region and bucket it may sign for.
     pub struct SlotS3Binding {
         db: Arc<LocalDb>,
         scope: SlotScope,
@@ -2117,14 +1577,10 @@ pub mod slot {
     }
 
     impl SlotS3Binding {
-        /// The slot's name.
         pub fn name(&self) -> &str {
             &self.name
         }
 
-        /// The object key `url`'s path names in the configured bucket
-        /// (still percent-encoded, `""` for the bucket itself), or `None`
-        /// when the path is in another bucket.
         fn key_in<'a>(&self, url: &'a url::Url) -> Option<&'a str> {
             let path = url.path();
             if self.path_style {
@@ -2138,19 +1594,12 @@ pub mod slot {
             }
         }
 
-        /// The object `url` names, decoded, or `None` for a bucket-level
-        /// request.
         fn object_key(&self, url: &url::Url) -> Option<String> {
             self.key_in(url)
                 .filter(|key| !key.is_empty())
                 .map(percent_decoded)
         }
 
-        /// Why `url` is outside what this binding may sign for, if it is: on
-        /// a path-style endpoint another bucket shares the origin, so the
-        /// path must sit in the configured bucket. A presigned URL is a
-        /// bearer credential, so it must also name exactly one object, with
-        /// no query (a bucket listing or subresource is never presigned).
         fn out_of_bounds(&self, url: &url::Url, presign: bool) -> Option<&'static str> {
             let Some(key) = self.key_in(url) else {
                 return Some("the request is for another bucket");
@@ -2164,9 +1613,6 @@ pub mod slot {
             None
         }
 
-        /// Refuse a request to any origin or region but the bound one, and
-        /// one outside the bucket, before the store, the grant or the
-        /// database is read.
         fn check_target(
             &self,
             url: &url::Url,
@@ -2180,8 +1626,8 @@ pub mod slot {
                 log::warn!("secret slot {name} refused for {purpose}: {cause}");
                 return Err(SignerError::Denied(refusal(name)));
             }
-            // `of_url`'s error quotes the URL, which can name an object key,
-            // so only the origin is ever logged.
+            // WHY: `of_url`'s error quotes the URL, which can name an object key, so only
+            // the origin is logged.
             let Ok(origin) = HttpOrigin::of_url(url.as_str()) else {
                 log::warn!(
                     "secret slot {name} refused for {purpose}: the request has no http(s) origin"
@@ -2210,7 +1656,6 @@ pub mod slot {
             })
         }
 
-        /// [`admit`] for this binding's consumer and origin.
         async fn admit_use(
             &self,
             backend: &dyn SecretBackend,
@@ -2233,7 +1678,6 @@ pub mod slot {
             .await
         }
 
-        /// [`unseal`] of the keys for the generation `admitted` authorized.
         fn unseal_keys(
             &self,
             backend: &dyn SecretBackend,
@@ -2251,7 +1695,6 @@ pub mod slot {
             )
         }
 
-        /// Run `sign` with credentials borrowed from `values` for the call.
         fn with_credentials<T>(
             &self,
             values: &SlotValues,
@@ -2273,8 +1716,6 @@ pub mod slot {
         }
     }
 
-    /// A URL path segment with its `%XX` escapes decoded. Object keys are
-    /// percent-encoded exactly once on the wire.
     fn percent_decoded(encoded: &str) -> String {
         let bytes = encoded.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
@@ -2297,13 +1738,6 @@ pub mod slot {
 
     pub mod storage_use;
 
-    /// Presigned URLs stay scrubbed for as long as they authorize anything.
-    ///
-    /// A URL is a bearer credential only through its `X-Amz-Signature`, so
-    /// that (64 lowercase hex characters, which survive percent-encoding,
-    /// reordering and quoting) is what is registered, not the whole URL. Each
-    /// is held until its expiry plus a clock-skew grace, then released, so
-    /// the held set stays bounded by the URLs still alive.
     pub(crate) mod presigned {
         use std::sync::Mutex;
         use std::time::{Duration, SystemTime};
@@ -2314,8 +1748,6 @@ pub mod slot {
         use crate::security::registry::{registry, SecretGuard};
         use crate::security::{SecretCategory, SecretId, SecretMaterial};
 
-        /// How long past its expiry a URL stays scrubbed: a server whose
-        /// clock runs behind still honours it for that long.
         pub(crate) const GRACE: Duration = Duration::from_secs(60);
 
         static HELD: Mutex<Vec<(SystemTime, SecretGuard<'static>)>> = Mutex::new(Vec::new());
@@ -2324,10 +1756,6 @@ pub mod slot {
             SecretId::new(format!("s3-presigned:{}/{name}", scope.key()))
         }
 
-        /// Register `url`'s signature until it is dead, pruning the dead.
-        /// Fails closed: a URL that is already expired, carries no signature,
-        /// or whose signature the registry refuses is an error, and the
-        /// caller drops it rather than hand out an unprotected bearer URL.
         pub(super) fn hold(
             scope: &SlotScope,
             name: &str,
@@ -2371,7 +1799,6 @@ pub mod slot {
             Ok(())
         }
 
-        /// Release every signature whose URL (with its grace) is dead at `now`.
         pub(crate) fn prune(now: SystemTime) {
             HELD.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2379,8 +1806,6 @@ pub mod slot {
         }
     }
 
-    /// The project a project-scoped MCP server's credential key names, by its
-    /// repository path.
     async fn project_of(db: &LocalDb, credential_key: &str) -> Result<String, String> {
         let path = credential_key
             .strip_prefix("project/")
@@ -2397,9 +1822,6 @@ pub mod slot {
         .ok_or_else(|| "the project of this MCP server is not known".to_string())
     }
 
-    /// One slot an MCP configuration references, placed: its scope and name,
-    /// the audience the server sends to, and each `(variable, field)` naming
-    /// one of its fields.
     struct McpSlot {
         scope: SlotScope,
         name: String,
@@ -2413,11 +1835,6 @@ pub mod slot {
         }
     }
 
-    /// Every slot an MCP configuration references, placed for its use, with
-    /// the grant store they are checked against. `None` when it references
-    /// none, so a configuration without slots never reaches the grant store.
-    /// `Err` is the slot (or the malformed reference) and the refusal a use of
-    /// them gets before any slot is read.
     async fn mcp_slots(
         db: Option<&Arc<LocalDb>>,
         credential_key: &str,
@@ -2465,8 +1882,6 @@ pub mod slot {
         Ok(Some((db.clone(), slots)))
     }
 
-    /// Resolve every `${slot:...}` an MCP configuration references, by its
-    /// variable name. Empty when it references none.
     pub(super) async fn resolve_mcp(
         credential_key: &str,
         authored: &McpServerConfig,
@@ -2500,17 +1915,6 @@ pub mod slot {
         Ok(out)
     }
 
-    /// What an MCP server's slot references mean for its readiness: the
-    /// variables of slots the store does not hold (missing, like any unset
-    /// variable), or why it cannot connect: the store's own reason when the
-    /// store cannot answer, else the one refusal sentence for a slot it holds
-    /// that [`admit`] refuses this server. It asks exactly what the connect
-    /// will, through the same rule, and never unseals.
-    ///
-    /// Synchronous because readiness is: it crosses the one sync-to-async
-    /// database bridge and reads the slot's row and grants fresh on every
-    /// call. Nothing is cached, so a revoked grant or a replaced slot is seen
-    /// by the next reading.
     pub fn mcp_readiness(
         credential_key: &str,
         authored: &McpServerConfig,
@@ -2518,7 +1922,6 @@ pub mod slot {
         readiness_in(store::backend(), authority(), credential_key, authored)
     }
 
-    /// [`mcp_readiness`] against a given store and grant store.
     pub(crate) fn readiness_in(
         backend: Result<Arc<dyn SecretBackend>, Unavailable>,
         db: Option<Arc<LocalDb>>,
@@ -2589,10 +1992,6 @@ pub mod slot {
         Ok(missing)
     }
 
-    /// Register every stored slot's values, so output that echoes one is
-    /// scrubbed before any consumer has used it in this process. Registration
-    /// is not use: no grant is consulted and nothing is returned. The store
-    /// opens beside startup, so this waits for it (the caller bounds the wait).
     pub async fn register_stored(db: &LocalDb) -> usize {
         let rows = match secret_slots::list_slots(db, crate::authorization::WORKSPACE_ID).await {
             Ok(rows) => rows,
@@ -2636,18 +2035,9 @@ pub mod slot {
     }
 }
 
-/// This desktop's own account credentials.
 pub mod account {
     use super::{register, CredentialSource, Declared, Unregistered};
 
-    /// Register this device's account credential.
-    ///
-    /// Registration rather than a lease, and the difference is where the
-    /// revocation already lives: the JWT is re-read from the private database
-    /// at every use, so signing out — which deletes the row — already stops it
-    /// being handed out. What was missing was scrubbing. The device JWT is the
-    /// credential behind every authenticated call this desktop makes, and until
-    /// now it could appear verbatim in observed output.
     pub fn device_credential(value: &str) {
         register(
             &CredentialSource::AccountDevice,
@@ -2659,58 +2049,19 @@ pub mod account {
     }
 }
 
-/// Model backend credentials, leased to the agent process that reads them.
-///
-/// # The case the broker cannot make disappear
-///
-/// Everywhere else in this module the goal is that plaintext never leaves: the
-/// broker signs, or performs the call, and hands back a result. That is not
-/// available here. The Claude and Codex CLIs read their credential out of their
-/// own process environment, and no amount of brokering changes what a program
-/// Cairn did not write expects to find in `ANTHROPIC_API_KEY`. Once the value is
-/// in that environment the consuming process holds it, and the blast radius is
-/// whatever that process can reach.
-///
-/// So this module does not claim to remove the exposure. It does two things
-/// that were not being done at all:
-///
-/// 1. **Registers before injecting.** Until now a backend key reached the agent
-///    environment without ever becoming a scrub target, so an agent that ran
-///    `env` — or a CLI that echoed its configuration into an error — put the
-///    operator's own API key straight into the transcript. Registration closes
-///    that, and it is the larger of the two wins.
-/// 2. **Records the exposure as a lease.** An injection that used to be
-///    invisible now appears in the lease inventory with an audience naming the
-///    process role and a deadline. An operator can see that the exposure exists
-///    and when it was made.
-///
-/// The deadline here bounds *re-issuance*, not the consuming process's
-/// possession: expiry means Cairn re-reads the identity store rather than
-/// handing out the same cached value, so a rotated key propagates within the
-/// window. It does not reach into a running agent and take anything back, and
-/// nothing in this module pretends otherwise.
 pub mod backend {
     use crate::security::lease::{leases, LeaseTerms};
     use cairn_common::security::LeaseAudience;
 
     use super::{CredentialSource, Declared};
 
-    /// The process role a Claude agent's credential is leased to.
     pub const CLAUDE_ROLE: &str = "claude-agent";
-    /// The process role a Codex agent's credential is leased to.
     pub const CODEX_ROLE: &str = "codex-agent";
 
-    /// How long a backend credential lease is reused before the identity store
-    /// is read again. Short enough that a rotated key propagates within the
-    /// hour, long enough that a busy runner is not re-reading per spawn.
+    // WHY: short enough that a rotated key propagates within the hour, long
+    // enough that a busy runner does not re-read the identity store per spawn.
     const LEASE_SECONDS: i64 = 3600;
 
-    /// Register a model backend credential and lease it to the agent process
-    /// about to read it, returning the value for that process's environment.
-    ///
-    /// `provider` and `account_id` name the account in the audit record;
-    /// neither is a secret. `role` is the process audience, and presenting to
-    /// anything else is refused.
     pub fn agent_credential(
         provider: &str,
         account_id: &str,
@@ -2737,28 +2088,16 @@ pub mod backend {
             ),
         };
 
-        // The deliberate exposure, and the reason this function returns a
-        // `String` where the rest of the broker refuses to: an environment
-        // variable is a string, and this is the boundary where that becomes
-        // true.
         let presented = lease
             .present(&audience)
             .map_err(|denied| format!("backend credential unusable: {denied}"))?;
         Ok(presented.expose().to_string())
     }
 
-    /// Revoke every backend credential leased to one process role.
     pub fn revoke_role(role: &str) -> usize {
         leases().revoke_audience(&LeaseAudience::process(role))
     }
 
-    /// Register a credential that is injected without a lease.
-    ///
-    /// For a credential whose delivery Cairn does not control well enough to
-    /// lease — one written into a file a CLI reads, rather than handed over at
-    /// a call site. Registration still applies, so the value is scrubbed from
-    /// observed output even where the lease's audience check has nothing to
-    /// bind to.
     pub fn register_injected(provider: &str, account_id: &str, value: &str) {
         super::register(
             &CredentialSource::ModelBackend {
@@ -2773,17 +2112,6 @@ pub mod backend {
     }
 }
 
-/// The secret store, brokered.
-///
-/// Metadata (`presence`, `lookup`, group generations) needs no plaintext and
-/// registers nothing. A value leaves the store only through [`resolve`], which
-/// unseals with this process's one [`BrokerKey`] and registers what it unseals
-/// before returning it. [`put`] registers an incoming secret before sealing
-/// it, so a value is a scrub target from the moment Cairn holds it.
-///
-/// Nothing here is reachable from an agent's tool call: the writers are
-/// desktop mutation routes, Cairn's own minting and refresh code, and the
-/// migrator. A structural test keeps `store::put` out of tool dispatch.
 pub mod store {
     use std::collections::BTreeMap;
     use std::sync::{Arc, OnceLock};
@@ -2796,8 +2124,6 @@ pub mod store {
     use super::{register, CredentialSource, Declared, Unregistered};
     use crate::security::BrokeredSecret;
 
-    /// This process's capability to unseal. The only construction in the
-    /// workspace; see `cairn_secret_store::BrokerKey`.
     fn broker_key() -> &'static BrokerKey {
         static KEY: OnceLock<BrokerKey> = OnceLock::new();
         KEY.get_or_init(BrokerKey::new)
@@ -2827,8 +2153,6 @@ pub mod store {
         backend()?.group_generation(group)
     }
 
-    /// Create or rotate a slot, bumping each named witness group in the same
-    /// write. `source` names the credential for registration.
     pub fn put(
         source: &CredentialSource,
         write: SlotWrite,
@@ -2837,8 +2161,6 @@ pub mod store {
         put_fields(&|_| source.clone(), write, groups)
     }
 
-    /// [`put`] for a slot whose fields are separate credentials: each field
-    /// registers under `source_of(field)` before it is sealed.
     pub fn put_fields(
         source_of: &dyn Fn(&str) -> CredentialSource,
         write: SlotWrite,
@@ -2851,23 +2173,17 @@ pub mod store {
         backend()?.delete(locator, groups)
     }
 
-    /// What a read of a slot's fields found.
     pub enum SlotFields {
-        /// No slot has this reference.
         Absent,
-        /// The slot holds another generation than the one asked for. Nothing
-        /// was registered or returned.
-        Moved { generation: u64 },
-        /// The requested fields the slot holds, each registered, with the
-        /// generation they belong to.
+        Moved {
+            generation: u64,
+        },
         Resolved {
             generation: u64,
             values: BTreeMap<String, BrokeredSecret>,
         },
     }
 
-    /// One field of a slot, registered under `source` before it is returned.
-    /// An unavailable store is an error, never an absent value.
     pub fn resolve(
         source: &CredentialSource,
         slot: &SecretRef,
@@ -2877,10 +2193,6 @@ pub mod store {
         resolve_one(&*backend()?, source, slot, field, purpose)
     }
 
-    /// Several fields of one slot from a single unseal, so every value belongs
-    /// to the one generation returned. Each registers under `source_of(field)`
-    /// before anything is returned. With `generation`, a slot at any other
-    /// generation is [`SlotFields::Moved`] and nothing is registered.
     pub fn resolve_fields(
         slot: &SecretRef,
         fields: &[&str],
@@ -2927,8 +2239,6 @@ pub mod store {
         )
     }
 
-    /// The one unseal-and-register path: every plaintext the store gives up
-    /// passes through here.
     pub(super) fn resolve_with(
         backend: &dyn SecretBackend,
         slot: &SecretRef,
@@ -2963,8 +2273,6 @@ pub mod store {
         })
     }
 
-    /// The broker as the provider-account resolver for the crates below
-    /// `cairn-core`. Installed at startup by `security::secret_store::start`.
     pub struct BrokerAccountSecrets;
 
     impl cairn_models::accounts::AccountSecrets for BrokerAccountSecrets {
@@ -3252,7 +2560,6 @@ mod tests {
         secrets(server, var, "cache-first-token").unwrap();
         assert_eq!(resolve().as_deref(), Some("cache-first-token"));
         let service = format!("computer.cairn.mcp.{}", cairn_common::paths::env_str());
-        // An external edit is invisible only until the process-local TTL.
         keyring::Entry::new(&service, &format!("{server}/{var}"))
             .unwrap()
             .set_password("external-second-token")
@@ -3262,7 +2569,6 @@ mod tests {
             let mut cache = mcp_values().lock().unwrap();
             let entry = cache.values.get_mut(&(server.into(), var.into())).unwrap();
             assert!(entry.expires <= std::time::Instant::now() + MCP_VALUE_TTL);
-            // Advance this entry past its deadline without a wall-clock sleep.
             entry.expires = std::time::Instant::now();
         }
         assert_eq!(resolve().as_deref(), Some("external-second-token"));
@@ -3276,8 +2582,6 @@ mod tests {
         assert_eq!(resolve(), None);
     }
 
-    /// The gap CAIRN-3822 deliberately left open: an environment-resolved
-    /// credential the config declares is now a scrub target.
     #[test]
     fn a_declared_environment_value_is_registered() {
         use_mock_keychain();
@@ -3297,15 +2601,12 @@ mod tests {
             .contains(value));
     }
 
-    /// And the reason that signal has to be declared rather than inferred: an
-    /// undeclared environment value is ordinary configuration, and registering
-    /// it would make every model-authored write mentioning it refused.
     #[test]
     fn an_undeclared_environment_value_resolves_without_being_registered() {
         use_mock_keychain();
         let (server, var) = ("broker-plain-server", "CAIRN_TEST_UNDECLARED_PATH");
         let value = "/Users/somebody/Documents";
-        // SAFETY: as above.
+        // SAFETY: a process-unique variable name, set once and never removed.
         unsafe { std::env::set_var(var, value) };
 
         let resolved = resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test");
@@ -3320,16 +2621,6 @@ mod tests {
         );
     }
 
-    /// A value the pack setup affordance stored is configuration, and stays
-    /// configuration across the whole life of the thing it points at.
-    ///
-    /// This is the case that rules out inferring the distinction from the
-    /// filesystem. Registration is process-lifetime and cannot be undone, so a
-    /// single resolution taken while the file was absent would pin the user's
-    /// install path as a scrub target for the rest of the process — refusing
-    /// every model-authored write that mentions it — and it would never recover
-    /// when the file came back. The declaration lives in the namespace the
-    /// value was written to, so none of these moments differ.
     #[test]
     fn a_declared_configuration_value_is_never_registered_whatever_the_disk_says() {
         use_mock_keychain();
@@ -3342,12 +2633,9 @@ mod tests {
 
         let resolve = || resolve_mcp_var(server, &authored(&[]), &HashMap::new(), var, "test");
 
-        // Configured before the binary is installed — an ordinary order of
-        // events, and the one that used to poison the value permanently.
         assert_eq!(resolve().unwrap().as_deref(), Some(value.as_str()));
         assert!(!is_registered(&id), "absent target: still not a credential");
 
-        // Installed.
         std::fs::write(&executable, b"#!/bin/sh\n").unwrap();
         assert_eq!(resolve().unwrap().as_deref(), Some(value.as_str()));
         assert!(
@@ -3355,7 +2643,6 @@ mod tests {
             "present target: still not a credential"
         );
 
-        // Gone mid-upgrade, then back.
         std::fs::remove_file(&executable).unwrap();
         assert_eq!(resolve().unwrap().as_deref(), Some(value.as_str()));
         assert!(
@@ -3370,11 +2657,6 @@ mod tests {
         );
     }
 
-    /// The other half of that invariant: a value in the ordinary secret store
-    /// is protected whatever its bytes look like. A token that happens to name
-    /// a real file, or a credential that is literally a path, is still a
-    /// credential — the user put it in the secret field, and nothing about the
-    /// value gets to overrule that.
     #[test]
     fn a_stored_secret_is_protected_even_when_it_looks_like_a_path() {
         use_mock_keychain();
@@ -3392,10 +2674,6 @@ mod tests {
         );
     }
 
-    /// The secret namespace is read first, so a leftover credential can never
-    /// be silently downgraded by a later configuration write under the same
-    /// name. (`store_pack_mcp_value` clears the other side on write; this is
-    /// the belt to that suspenders.)
     #[test]
     fn a_secret_wins_over_a_configuration_value_of_the_same_name() {
         use_mock_keychain();
@@ -3408,10 +2686,6 @@ mod tests {
         assert!(is_registered(&format!("mcp-server:{server}:{var}")));
     }
 
-    /// The stored value, an override, then the stored value again from the
-    /// cache all register under one id. Every one of them was handed to a
-    /// server that may echo it later, so none may stop being scrubbed when a
-    /// different value registers under the same id.
     #[test]
     fn an_override_and_a_cache_hit_keep_every_resolved_value_scrubbed() {
         use_mock_keychain();
@@ -3437,8 +2711,6 @@ mod tests {
         assert!(!echoed.contains(typed), "override value leaked: {echoed}");
     }
 
-    /// A pack credential is registered before it is returned, and blank means
-    /// unset rather than an empty key in a header.
     #[test]
     fn a_pack_credential_is_scrubbed_before_use_and_blank_is_unset() {
         use_mock_keychain();
@@ -3466,8 +2738,6 @@ mod tests {
         assert!(!scrubbed.contains(value), "{scrubbed}");
     }
 
-    /// A pack OAuth token is registered for scrubbing the moment it is read,
-    /// before any provider can echo it back.
     #[tokio::test]
     async fn a_pack_oauth_token_is_scrubbed_before_use() {
         use_mock_keychain();
@@ -3509,8 +2779,6 @@ mod tests {
         assert!(!scrubbed.contains(token), "{scrubbed}");
     }
 
-    /// The legacy account is emptied once the pack account holds the value, and
-    /// a value already in the pack account is never overwritten.
     #[test]
     fn a_legacy_provider_key_moves_once_and_never_overwrites() {
         use_mock_keychain();
@@ -3540,8 +2808,6 @@ mod tests {
         assert_eq!(kept.expose(), "old-Ka82");
     }
 
-    /// The scope names the server the credential actually belongs to, so an
-    /// audit record cannot attribute one server's token to another.
     #[test]
     fn the_scope_names_the_resolved_target() {
         let source = CredentialSource::McpVar {
@@ -3555,9 +2821,6 @@ mod tests {
         );
     }
 
-    /// Each producer gets its own registry identity, so a detection report can
-    /// say which credential leaked. Two producers sharing an id would make one
-    /// registration silently replace the other's stored forms.
     #[test]
     fn every_credential_source_has_its_own_identity() {
         let sources = [
@@ -3599,12 +2862,6 @@ mod tests {
 
         const TEST_KEY: &str = include_str!("../../tests/fixtures/test_rsa_key.pem");
 
-        /// Assert that nothing addressed outside `https://api.github.com`
-        /// carried a credential.
-        ///
-        /// The shared assertion for every redirect test below, because the
-        /// property under test is always the same one: a request that did not
-        /// pass the audience check must not be an authenticated request.
         fn assert_no_credential_left_github(http: &MockHttpClient) {
             for request in http.requests() {
                 if request.url.starts_with("https://api.github.com") {
@@ -3619,10 +2876,6 @@ mod tests {
             }
         }
 
-        /// The signed JWT is leased, and the lease is a scrub target — so an
-        /// app signature echoed back by a provider does not reach observed
-        /// output. Signing inside the broker is what keeps the RSA key from
-        /// ever being the thing a caller holds.
         #[test]
         fn a_signed_app_jwt_is_leased_and_scrubbed() {
             let app = github::app_authority_from_key(918_273, TEST_KEY).unwrap();
@@ -3646,15 +2899,6 @@ mod tests {
             assert!(!sanitizer.text(&format!("echoed {jwt}")).contains(&jwt));
         }
 
-        /// A redirect that leaves GitHub is followed *without* the credential.
-        ///
-        /// This is the workflow-log shape, and the reason the redirect handling
-        /// exists at all: GitHub answers `/logs` with a redirect to blob
-        /// storage that carries its own signed token. Before the transport
-        /// stopped following redirects, this hop was taken by reqwest with
-        /// whatever headers it had been handed, and whether the installation
-        /// bearer went along was decided by a dependency's heuristic rather
-        /// than by anything in this repository.
         #[tokio::test]
         async fn a_redirect_off_github_is_followed_without_the_credential() {
             let http = MockHttpClient::new()
@@ -3679,7 +2923,6 @@ mod tests {
                 .await
                 .expect("the redirect is followed to storage");
 
-            // The redirect was followed, so the caller still gets its logs.
             assert_eq!(response.status, 200);
             assert_eq!(response.body, b"log bytes");
 
@@ -3696,20 +2939,6 @@ mod tests {
             assert_no_credential_left_github(&http);
         }
 
-        /// A redirect target's signed query never reaches observed output.
-        ///
-        /// The second half of the redirect problem, and the subtler half. The
-        /// bearer is not the only credential in play once a hop leaves GitHub:
-        /// the *target itself* carries one, because storage providers sign a
-        /// URL's query and that signature is the entire authorization for the
-        /// object. Dropping the `Authorization` header and then printing the
-        /// URL would trade one credential for another.
-        ///
-        /// The chain here redirects to itself so the hop limit is exhausted,
-        /// which is the path that formats the current destination into an
-        /// error. The sentinel must appear in neither that error nor the
-        /// `Debug` of the response that carried it — `{:?}` on a response is at
-        /// least as likely a route into a log as a hand-written message.
         #[tokio::test]
         async fn a_redirect_targets_signature_never_reaches_an_error() {
             const SENTINEL: &str = "s1gnatur3-that-must-not-appear";
@@ -3720,8 +2949,6 @@ mod tests {
                     "api.github.com/repos/o/r/actions/runs/7/logs",
                     HttpResponse::redirect(302, &signed),
                 )
-                // Storage redirects to itself, so the loop runs out of hops
-                // while its destination is the signed URL.
                 .respond_to("storage.example.com", HttpResponse::redirect(302, &signed));
 
             let app = github::app_authority_from_key(515_155, TEST_KEY).unwrap();
@@ -3744,9 +2971,6 @@ mod tests {
                 "the host is still named, so the error says where: {error}"
             );
 
-            // The same value must not escape through the response it arrived
-            // on, which is why `RedirectTarget` overrides `Debug` rather than
-            // deriving it.
             let carrier = format!("{:?}", HttpResponse::redirect(302, &signed));
             assert!(
                 !carrier.contains(SENTINEL),
@@ -3756,12 +2980,6 @@ mod tests {
             assert_no_credential_left_github(&http);
         }
 
-        /// A same-host downgrade to plain `http` is refused.
-        ///
-        /// The case a library's own header-stripping misses: the usual test for
-        /// "is this redirect cross-origin" compares host and port, and a
-        /// downgrade changes neither, so the bearer would have gone out in
-        /// cleartext to the same host it was minted for.
         #[tokio::test]
         async fn a_redirect_downgrading_to_plain_http_is_refused() {
             let http = MockHttpClient::new().respond_to(
@@ -3788,10 +3006,6 @@ mod tests {
             assert_no_credential_left_github(&http);
         }
 
-        /// A redirect that stays on GitHub over HTTPS is revalidated and
-        /// followed with the credential, so a renamed repository still
-        /// resolves. Refusing every redirect would be safe and would also
-        /// silently break this.
         #[tokio::test]
         async fn a_redirect_within_github_is_revalidated_and_followed() {
             let http = MockHttpClient::new()
@@ -3820,8 +3034,6 @@ mod tests {
             );
         }
 
-        /// A redirected write is refused rather than replayed or quietly
-        /// degraded to a GET.
         #[tokio::test]
         async fn a_redirect_on_a_write_is_refused() {
             let http = MockHttpClient::new().respond_to(
@@ -3843,11 +3055,6 @@ mod tests {
             assert_eq!(http.requests().len(), 1, "the redirect is not followed");
         }
 
-        /// The audience check has to be a real check, which means the host it
-        /// compares against comes from the request being sent rather than from
-        /// a constant the same module supplies. A request addressed anywhere
-        /// but GitHub is refused *before* it goes out, and the mock transport
-        /// proves the refusal happened first by never being called.
         #[tokio::test]
         async fn an_authority_refuses_a_request_addressed_elsewhere() {
             let app = github::app_authority_from_key(424_242, TEST_KEY).unwrap();
@@ -3866,8 +3073,6 @@ mod tests {
             );
         }
 
-        /// A GitHub URL over plain `http` would put the bearer on the wire in
-        /// cleartext. Refused for the same reason and in the same place.
         #[tokio::test]
         async fn an_authority_refuses_to_authenticate_over_plain_http() {
             use cairn_core_base::services::testing::MockHttpClient;
@@ -3884,8 +3089,6 @@ mod tests {
             assert!(error.contains("refusing to send"), "{error}");
         }
 
-        /// An invalid key fails at the signing step, inside the broker, rather
-        /// than travelling to a call site as a `String` that fails later.
         #[test]
         fn an_unusable_signing_key_fails_in_the_broker() {
             let Err(_) = github::app_authority_from_key(1, "not a pem") else {
@@ -3893,8 +3096,6 @@ mod tests {
             };
         }
 
-        /// What "remove this installation" has to mean inside the process:
-        /// a token minted earlier stops working, not just the stored key.
         #[test]
         fn revoking_an_installation_stops_a_token_already_minted() {
             let installation_id = 5_150;
@@ -3919,9 +3120,6 @@ mod tests {
         }
     }
 
-    /// Compile-time proof that a brokered credential cannot be formatted,
-    /// serialized, or cloned into an un-zeroized copy. Mirrors the probes on
-    /// `SecretMaterial`; see `security::secret` for how they work.
     mod no_leaking_impls {
         macro_rules! absence_probe {
             ($module:ident, $target:ty, $bound:path, $test:ident, $message:literal) => {

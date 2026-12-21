@@ -597,7 +597,10 @@ async fn settle_from_record(
             &db,
             "UPDATE check_requests SET observation_id=?2, disposition='cached', updated_ms=?3
               WHERE id=?1 AND state IN ('accepted','queued') AND observation_id IS NULL
-                AND cancel_requested_by IS NULL AND queued_replacement_reason IS NULL",
+                AND cancel_requested_by IS NULL AND queued_replacement_reason IS NULL
+                AND EXISTS (SELECT 1 FROM check_result_observations o
+                  WHERE o.id=?2 AND o.project_id=check_requests.project_id
+                    AND o.check_name=check_requests.suite AND o.input_hash=check_requests.input_hash)",
             cairn_db::turso::params![id, observation_id, now_ms()],
         )
         .await
@@ -644,7 +647,7 @@ async fn settle_from_record(
     }
     match request_answer(orch, db.clone(), &current).await {
         Ok(answer @ CheckRequestAnswer::Complete { .. }) => {
-            settle(orch, db, &current, answer).await
+            let _ = settle_row(orch, db, &current, answer).await;
         }
         Ok(_) => {}
         Err(error) => log::warn!(
