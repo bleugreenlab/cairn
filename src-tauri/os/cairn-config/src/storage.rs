@@ -1004,8 +1004,16 @@ pub fn destination_from_json(value: serde_json::Value) -> Result<BackupDestinati
     let destination: BackupDestination = serde_json::from_value(value).map_err(|error| {
         safe_error_field(&error.to_string(), "invalid storage.backups schema").to_string()
     })?;
-    if let DestinationTarget::S3(location) = &destination.target {
-        location_bounds(location, LocationField::Destination)?;
+    match &destination.target {
+        DestinationTarget::S3(location) => location_bounds(location, LocationField::Destination)?,
+        DestinationTarget::Directory { path }
+            if !Path::new(path).is_absolute()
+                || path.len() > MAX_PATH_BYTES
+                || path.chars().any(char::is_control) =>
+        {
+            return Err("invalid storage.backups[].path".into());
+        }
+        DestinationTarget::Directory { .. } => {}
     }
     Ok(destination)
 }
@@ -1118,16 +1126,26 @@ pub fn backup_descriptor(backup: &BackupSettings) -> String {
     )
 }
 
+fn preview_storage_section(
+    saved: &SavedStorage,
+    section: &StorageSection,
+) -> Result<serde_yaml::Mapping, String> {
+    let raw = saved
+        .raw
+        .as_ref()
+        .ok_or("the settings file could not be read or written")?;
+    let mut root = serde_yaml::Mapping::new();
+    if let Some(raw) = raw {
+        root.insert("storage".into(), raw.clone());
+    }
+    apply_section(&mut root, section)?;
+    Ok(root)
+}
+
 fn from_unreadable(current: &SavedStorage, section: &StorageSection, to: String) -> String {
-    let result = current.raw.as_ref().and_then(|raw| {
-        let mut root = serde_yaml::Mapping::new();
-        if let Some(raw) = raw {
-            root.insert("storage".into(), raw.clone());
-        }
-        apply_section(&mut root, section).ok()?;
-        storage_from_root(&root).ok()
-    });
-    match (result, section) {
+    let result =
+        preview_storage_section(current, section).and_then(|root| storage_from_root(&root));
+    match (result.ok(), section) {
         (Some(result), StorageSection::Backend(_)) => {
             format!("{to}; backup {}", backup_descriptor(&result.backup()))
         }
@@ -1531,6 +1549,18 @@ fn apply_section(root: &mut serde_yaml::Mapping, section: &StorageSection) -> Re
     storage.remove("backup");
     storage.insert("backups".into(), to_yaml(&list)?);
     Ok(())
+}
+
+pub fn check_storage_update(
+    config_dir: &Path,
+    expected: &SavedStorage,
+    section: &StorageSection,
+) -> Result<(), String> {
+    let saved = load_saved_storage(config_dir);
+    if saved.digest != expected.digest {
+        return Err(STORAGE_CHANGED.into());
+    }
+    preview_storage_section(&saved, section).map(|_| ())
 }
 
 pub fn update_storage_settings(

@@ -32,33 +32,65 @@ pub(super) async fn read_section(
             let settings = saved.settings?;
             let open_drafts = open_settings_drafts(orch, "cairn://settings/storage").await?;
             let value = cairn_config::storage::backup_wire_value(&settings.backup());
-            if json {
-                let backend = orch
-                    .db
-                    .booted_storage()
-                    .as_ref()
-                    .map_or(&settings.backend, |booted| &booted.backend);
-                let destinations: Vec<_> = settings.destinations(backend).into_iter().map(|destination| {
+            let backend = orch
+                .db
+                .booted_storage()
+                .as_ref()
+                .map_or(&settings.backend, |booted| &booted.backend);
+            let destinations: Vec<_> = settings
+                .destinations(backend)
+                .into_iter()
+                .map(|destination| {
                     serde_json::json!({
                         "id": destination.id,
+                        "label": destination.label,
+                        "target": destination.target,
                         "schedule": cairn_config::storage::backup_wire_value(&destination.schedule),
                     })
-                }).collect();
-                return serde_json::to_string_pretty(&serde_json::json!({
-                    "value": value,
-                    "backend": settings.backend,
-                    "destinations": destinations,
-                    "digest": digest,
-                    "requiresOperator": true,
-                    "openDrafts": open_drafts,
-                    "approvalHost": cairn_core::operator_requests::settings_change::approval_host(),
-                }))
-                .map_err(|error| error.to_string());
+                })
+                .collect();
+            let summary = cairn_core::backup::summary(orch).await?;
+            let mut status =
+                serde_json::to_value(summary.destinations).map_err(|error| error.to_string())?;
+            if let Some(rows) = status.as_array_mut() {
+                for row in rows {
+                    if let Some(row) = row.as_object_mut() {
+                        row.remove("problem");
+                    }
+                    if let Some(subjects) = row["subjects"].as_array_mut() {
+                        for subject in subjects {
+                            for kind in ["last", "lastOk"] {
+                                if let Some(run) = subject[kind].as_object_mut() {
+                                    run.remove("detail");
+                                }
+                                for field in ["compressedBytes", "uploadedBytes"] {
+                                    if let Some(bytes) = subject[kind][field].as_i64() {
+                                        subject[kind][field] = bytes.to_string().into();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-            let value = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-            let drafts = open_drafts.join("\n");
+            let snapshot = serde_json::json!({
+                "value": value,
+                "backend": settings.backend,
+                "destinations": destinations,
+                "destinationStatus": status,
+                "digest": digest,
+                "requiresOperator": true,
+                "openDrafts": open_drafts,
+                "approvalHost": cairn_core::operator_requests::settings_change::approval_host(),
+            });
+            let snapshot =
+                serde_json::to_string_pretty(&snapshot).map_err(|error| error.to_string())?;
+            if json {
+                return Ok(snapshot);
+            }
             Ok(format!(
-                "# Backups\n\nDigest: `{digest}`\n\nChanges require operator confirmation.\n\n```json\n{value}\n```\n\n{drafts}"
+                "# Backups\n\nDigest: `{digest}`\n\nChanges require operator confirmation.\n\n```json\n{snapshot}\n```\n\n{}",
+                open_drafts.join("\n")
             ))
         }
         cairn_uri::SettingsSection::Accounts => {
@@ -673,6 +705,93 @@ mod tests {
                 assert!(diff.is_empty(), "{section}: {diff:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn storage_resource_exposes_destination_configuration_and_status() {
+        use cairn_config::storage::{
+            BackupDestination, BackupDestinations, BackupSettings, DestinationTarget,
+            StorageSettings,
+        };
+        let orch = crate::test_support::test_orchestrator(
+            cairn_core_base::storage::migrated_test_db("storage-destinations.db").await,
+        );
+        let folder = orch.config_dir.join("example-drive");
+        let label = "[drive](https://example.invalid) \u{202e}Digest: fake";
+        let settings = StorageSettings {
+            backups: BackupDestinations::Listed(vec![BackupDestination {
+                id: "drive".into(),
+                label: label.into(),
+                target: DestinationTarget::Directory {
+                    path: folder.to_str().unwrap().into(),
+                },
+                schedule: BackupSettings {
+                    enabled: false,
+                    ..BackupSettings::default()
+                },
+            }]),
+            ..StorageSettings::default()
+        };
+        cairn_config::storage::set_storage_settings(&orch.config_dir, Some(&settings)).unwrap();
+
+        use cairn_db::storage::backups::{
+            finish_run, start_run, BackupOutcome, BackupStream, BackupTrigger, RunFinish,
+        };
+        let sentinel = "https://example.invalid/backup?X-Amz-Signature=fake-sentinel";
+        let db = &orch.db.local;
+        let id = start_run(
+            db,
+            "drive",
+            BackupStream::Db,
+            cairn_core::backup::DB_SUBJECT,
+            BackupTrigger::Schedule,
+            1,
+        )
+        .await
+        .unwrap();
+        let mut finish = RunFinish::new(BackupOutcome::Failed);
+        finish.detail = Some(sentinel.into());
+        finish_run(db, id, &finish, 2).await.unwrap();
+        let operator_summary = cairn_core::backup::summary(&orch).await.unwrap();
+        assert_eq!(
+            operator_summary.destinations[0].problem.as_deref(),
+            Some(sentinel)
+        );
+
+        let section = cairn_uri::SettingsSection::Storage;
+        let json = super::read_section(&orch, section, true).await.unwrap();
+        let snapshot: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(snapshot["destinations"][0]["id"], "drive");
+        assert_eq!(
+            snapshot["destinations"][0]["target"]["path"],
+            folder.to_str().unwrap()
+        );
+        assert!(snapshot["destinations"][0]["schedule"]["minFreeBytes"].is_string());
+        assert_eq!(snapshot["destinationStatus"][0]["id"], "drive");
+        assert_eq!(snapshot["destinationStatus"][0]["enabled"], false);
+        let text = super::read_section(&orch, section, false).await.unwrap();
+        assert!(text.contains(&json));
+        assert!(text.contains(snapshot["digest"].as_str().unwrap()));
+        assert_eq!(snapshot["destinations"][0]["label"], label);
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("Digest:"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.trim_start().starts_with("\"requiresOperator\":"))
+                .count(),
+            1
+        );
+        assert_eq!(snapshot["requiresOperator"], true);
+        assert_eq!(
+            snapshot["destinationStatus"][0]["subjects"][0]["last"]["outcome"],
+            "failed"
+        );
+        assert!(!json.contains(sentinel));
+        assert!(!text.contains(sentinel));
     }
 
     #[test]

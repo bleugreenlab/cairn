@@ -277,12 +277,13 @@ pub(crate) const SETTINGS_SECTION_CONTRACT: ResourceContract = ResourceContract 
         mode: ChangeMode::Patch,
         required: &[KeySpec::new("value", KeyType::Any, "Proposed section value")],
         optional: &[
+            KeySpec::new("fromDigest", KeyType::Str, "Digest from the storage read, required to propose one typed value.destination upsert or value.destinationRemove ID"),
             KeySpec::new("rationale", KeyType::Str, "Why the change is proposed"),
             KeySpec::new("wait", KeyType::Bool, "Wait for the operator's decision (default true)"),
         ],
         authority: Authority::Anyone,
         label: "change or propose a settings section",
-        example: "write({changes:[{target:\"cairn://settings/storage\",mode:\"patch\",payload:{value:{enabled:true,db:{interval:\"24h\",compact:true},jj:{interval:\"24h\"},retention:{hourly:24,daily:7,weekly:4,minimum:3},minFreeBytes:\"21474836480\"},rationale:\"Back up daily\"}}]})",
+        example: "write({changes:[{target:\"cairn://settings/storage\",mode:\"patch\",payload:{fromDigest:\"<digest from read>\",value:{destination:{id:\"offsite\",label:\"Offsite\",target:{kind:\"directory\",path:\"/Volumes/Backup/Cairn\"},enabled:true,db:{interval:\"1d\",compact:true},jj:{interval:\"1d\"},retention:{hourly:24,daily:7,weekly:4,minimum:3},minFreeBytes:\"21474836480\"}}}}]})",
     }],
 };
 

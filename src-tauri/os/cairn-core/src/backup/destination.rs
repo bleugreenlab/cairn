@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use cairn_config::storage::{BackupDestination, DestinationTarget};
 use cairn_core_base::storage::RowExt;
 
-use super::restore::{overlaps, resolved};
+use super::restore::overlaps;
 use super::JobContext;
 use crate::orchestrator::Orchestrator;
 
@@ -35,8 +35,9 @@ fn stall_if_asked(path: &str) {
     }
 }
 
-async fn off_the_runtime<T: Send + 'static>(
+pub(crate) async fn off_the_runtime<T: Send + 'static>(
     path: &str,
+    label: Option<&str>,
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     #[cfg(test)]
@@ -47,13 +48,21 @@ async fn off_the_runtime<T: Send + 'static>(
             work()
         }
     };
-    match tokio::time::timeout(PROBE_TIMEOUT, tokio::task::spawn_blocking(work)).await {
+    let mut worker = tokio::task::spawn_blocking(work);
+    match tokio::time::timeout(PROBE_TIMEOUT, &mut worker).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => Err(format!(
-            "{path} did not answer within {} s (is the drive or share stalled?)",
-            PROBE_TIMEOUT.as_secs()
-        )),
+        Err(_) => {
+            worker.abort();
+            let reason = format!(
+                "{path} did not answer within {} s (is the drive or share stalled?)",
+                PROBE_TIMEOUT.as_secs()
+            );
+            Err(match label {
+                Some(label) => not_connected(label, &reason),
+                None => reason,
+            })
+        }
     }
 }
 
@@ -143,15 +152,24 @@ pub fn canonical(path: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-pub(crate) async fn live_roots(orch: &Orchestrator) -> Vec<PathBuf> {
+pub(crate) async fn live_roots(orch: &Orchestrator) -> Result<Vec<PathBuf>, String> {
     let mut roots = vec![
         orch.config_dir.clone(),
+        cairn_common::scratch::scratch_root(),
         cairn_config::settings::load_archive_settings(&orch.config_dir).root(&orch.config_dir),
     ];
     if let Some(dir) = orch.db.local.path().parent() {
         roots.push(dir.to_path_buf());
     }
-    if let Ok(repos) = orch
+    roots.extend(
+        crate::config::settings::load_fleet(&cairn_common::paths::cairn_home())
+            .colocated_build_root
+            .map(|root| root.path),
+    );
+    let templates = cairn_config::settings::build_service_templates(&orch.config_dir, None);
+    roots.push(templates.worktrees);
+    roots.push(templates.build_root.join("build-slots"));
+    let repos = orch
         .db
         .local
         .query_all(
@@ -160,10 +178,38 @@ pub(crate) async fn live_roots(orch: &Orchestrator) -> Vec<PathBuf> {
             |row| row.text(0),
         )
         .await
-    {
-        roots.extend(repos.into_iter().map(PathBuf::from));
+        .map_err(|error| format!("Could not read protected checkout roots: {error}"))?;
+    roots.extend(repos.into_iter().map(PathBuf::from));
+    let projects = orch
+        .db
+        .local
+        .query_all("SELECT id FROM projects WHERE repo_path != ''", (), |row| {
+            row.text(0)
+        })
+        .await
+        .map_err(|error| format!("Could not read protected reference roots: {error}"))?;
+    for project in projects {
+        let source = crate::config::project_source_context::ProjectSourceContext::load(
+            &orch.db.local,
+            &project,
+        )
+        .await
+        .map_err(|error| {
+            format!("Could not read protected reference roots for project {project}: {error}")
+        })?;
+        let settings =
+            cairn_config::project_settings::load_project_settings_in_force(&source.source());
+        roots.extend(
+            settings
+                .references
+                .into_iter()
+                .flatten()
+                .filter_map(|reference| {
+                    crate::references::configured_reference_path(&orch.config_dir, &reference)
+                }),
+        );
     }
-    roots
+    Ok(roots)
 }
 
 fn folder(destination: &BackupDestination) -> Option<&str> {
@@ -173,17 +219,43 @@ fn folder(destination: &BackupDestination) -> Option<&str> {
     }
 }
 
-fn live_refusal(root: &Path, live: &[PathBuf]) -> Option<String> {
-    let target = resolved(root);
-    live.iter()
-        .find(|live| overlaps(&target, &resolved(live)))
-        .map(|live| {
+fn resolve_protected_root(path: &Path) -> std::io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(root) => Ok(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match path.symlink_metadata() {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                    match (path.parent(), path.file_name()) {
+                        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                            Ok(resolve_protected_root(parent)?.join(name))
+                        }
+                        _ => Err(error),
+                    }
+                }
+                _ => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn check_live_roots(root: &Path, live: &[PathBuf]) -> Result<(), String> {
+    for path in live {
+        let resolved = resolve_protected_root(path).map_err(|error| {
             format!(
+                "Could not resolve protected root {}: {error}",
+                path.display()
+            )
+        })?;
+        if overlaps(root, &resolved) {
+            return Err(format!(
                 "{} overlaps {}, which Cairn is using; choose another folder",
                 root.display(),
-                live.display()
-            )
-        })
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 // WHY: another destination's saved folder is already canonical (a save keeps
@@ -210,10 +282,11 @@ pub async fn checked_new_folder(
     path: &str,
     others: &[BackupDestination],
 ) -> Result<PathBuf, String> {
-    let (owned, live) = (path.to_string(), live_roots(orch).await);
-    let root = off_the_runtime(path, move || {
+    let (owned, live) = (path.to_string(), live_roots(orch).await?);
+    let root = off_the_runtime(path, None, move || {
         let root = canonical(&owned)?;
-        live_refusal(&root, &live).map_or(Ok(root), Err)
+        check_live_roots(&root, &live)?;
+        Ok(root)
     })
     .await?;
     destination_refusal(&root, id, others).map_or(Ok(root), Err)
@@ -226,19 +299,26 @@ pub async fn destination_root(
     access: Access,
 ) -> Result<PathBuf, String> {
     let path = folder(destination).ok_or("not a folder destination")?;
-    let (owned, live) = (path.to_string(), live_roots(orch).await);
-    let (root, marker) = off_the_runtime(path, move || {
-        let root = canonical(&owned)?;
+    let owned = path.to_string();
+    let live = match access {
+        Access::Read => None,
+        Access::Write => Some(live_roots(orch).await?),
+    };
+    let label = destination.label.clone();
+    let (root, marker) = off_the_runtime(path, Some(&destination.label), move || {
+        let root = canonical(&owned).map_err(|reason| not_connected(&label, &reason))?;
         if root != Path::new(&owned) {
             return Err(format!(
                 "{owned} now resolves to {}; save the destination again to use it",
                 root.display()
             ));
         }
-        if let Some(refused) = live_refusal(&root, &live) {
-            return Err(refused);
-        }
-        let marker = (access == Access::Write).then(|| read_marker(&root));
+        let marker = if let Some(live) = live {
+            check_live_roots(&root, &live)?;
+            Some(read_marker(&root))
+        } else {
+            None
+        };
         Ok((root, marker))
     })
     .await?;
@@ -254,8 +334,14 @@ pub async fn destination_root(
                     destination.id
                 ))
             }
-            Marker::Absent | Marker::Unreadable => {
-                return Err(format!("{MARKER} is missing from {path}"))
+            Marker::Absent => {
+                return Err(not_connected(
+                    &destination.label,
+                    &format!("{MARKER} is missing from {path}"),
+                ));
+            }
+            Marker::Unreadable => {
+                return Err(format!("{MARKER} is unreadable in {path}"));
             }
         }
     }
@@ -268,7 +354,7 @@ pub(crate) async fn room_for(ctx: &JobContext, bytes: u64) -> Result<(), String>
     };
     let needed = bytes.saturating_add(ctx.settings.min_free_bytes);
     let at = PathBuf::from(path);
-    let space = off_the_runtime(path, move || {
+    let space = off_the_runtime(path, Some(&ctx.destination.label), move || {
         cairn_common::volume::space(&at).map_err(|error| error.to_string())
     })
     .await?;
@@ -280,4 +366,24 @@ pub(crate) async fn room_for(ctx: &JobContext, bytes: u64) -> Result<(), String>
          minFreeBytes)",
         space.free_bytes, ctx.destination.label
     ))
+}
+
+#[cfg(test)]
+mod protected_roots_tests {
+    use super::*;
+
+    #[test]
+    fn protected_paths_refuse_overlap_in_both_directions() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let protected = parent.join("checkout");
+        let inside = protected.join("backup");
+        let sibling = parent.join("other");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let live = [protected];
+        assert!(check_live_roots(&inside, &live).is_err());
+        assert!(check_live_roots(&parent, &live).is_err());
+        assert!(check_live_roots(&sibling, &live).is_ok());
+    }
 }

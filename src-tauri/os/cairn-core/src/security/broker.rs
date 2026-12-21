@@ -1577,6 +1577,17 @@ pub mod slot {
     }
 
     impl SlotS3Binding {
+        pub(crate) async fn validate_destination_slot(&self) -> Result<(), String> {
+            let backend = self.backend().map_err(|error| error.to_string())?;
+            self.admit_use(&*backend, Asking::Probe, "backup destination settings")
+                .await
+                .map(|_| ())
+                .map_err(|error| match error {
+                    Refused::Unavailable(reason) => reason,
+                    Refused::Absent | Refused::Denied(_) => refusal(&self.name),
+                })
+        }
+
         pub fn name(&self) -> &str {
             &self.name
         }

@@ -2268,7 +2268,7 @@ approvedCommands:
         type: releaseVersion
         current: {path: package.json, jsonKey: version}
     action: {publish: {kind: desktopRelease, version: "{version}"}}
- rehearse-release:
+  rehearse-release:
     label: Rehearse Cairn's release
     consequence: >-
       Builds and signs Cairn {version} at its tag or accepted bump on the macOS and Linux

@@ -75,18 +75,19 @@ pub fn save_reference_description(
     save_contents(config_dir, &contents)
 }
 
-fn resolve_reference_path(config_dir: &Path, reference: &ProjectReference) -> Option<PathBuf> {
-    let path = if reference.git.is_some() {
-        get_references_dir(config_dir).join(&reference.name)
+pub(crate) fn configured_reference_path(
+    config_dir: &Path,
+    reference: &ProjectReference,
+) -> Option<PathBuf> {
+    if reference.git.is_some() {
+        Some(get_references_dir(config_dir).join(&reference.name))
     } else {
-        expand_tilde(reference.path.as_deref()?)
-    };
-
-    if path.exists() {
-        Some(path)
-    } else {
-        None
+        reference.path.as_deref().map(expand_tilde)
     }
+}
+
+fn resolve_reference_path(config_dir: &Path, reference: &ProjectReference) -> Option<PathBuf> {
+    configured_reference_path(config_dir, reference).filter(|path| path.exists())
 }
 
 pub fn clone_reference(config_dir: &Path, reference: &ProjectReference) -> Result<PathBuf, String> {

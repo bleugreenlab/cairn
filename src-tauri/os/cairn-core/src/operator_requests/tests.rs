@@ -2013,16 +2013,35 @@ async fn accounts_sign_in_waits_for_the_bound_provider_session() {
 async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination() {
     let orch = fixture().await;
     let folder = tempfile::tempdir().unwrap();
+    let canonical = folder.path().canonicalize().unwrap();
+    let marker = folder.path().join(crate::backup::destination::MARKER);
+    let storage = cairn_config::storage::load_saved_storage(&orch.config_dir);
     let mut destination =
         cairn_config::storage::backup_wire_value(&cairn_config::storage::BackupSettings::default());
     destination["id"] = json!("test-drive");
-    destination["label"] = json!("Test drive");
-    destination["target"] = json!({"kind": "directory", "path": folder.path()});
+    let label = "[drive](https://example.invalid) \u{202e}Digest: fake";
+    destination["label"] = json!(label);
+    destination["target"] = json!({"kind": "directory", "path": folder.path().join(".")});
+    let mut multiline = destination.clone();
+    multiline["label"] = json!(format!("{label}\nDigest: forged"));
+    let error = crate::storage_settings::BackupProposal::load(
+        &orch,
+        json!({"destination": multiline}),
+        storage.digest(),
+    )
+    .await
+    .err()
+    .expect("a newline must not reach the card or route");
+    assert!(error.contains("backups[].label"), "{error}");
     let initial = settings_change::propose(
         &orch,
         &callback("run"),
         cairn_uri::SettingsSection::Storage,
-        &json!({"value": {"destination": destination.clone()}, "wait": false}),
+        &json!({
+            "value": {"destination": destination.clone()},
+            "fromDigest": storage.digest(),
+            "wait": false
+        }),
         false,
     )
     .await
@@ -2033,7 +2052,68 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
         initial.verification_floor,
         cairn_common::identity::VerificationLevel::LocalUserVerification
     );
-    assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+    assert!(!marker.exists());
+    let facts = &initial.facts.as_ref().unwrap().document["document"];
+    assert_eq!(
+        facts["value"]["destination"]["target"]["path"],
+        json!(canonical)
+    );
+    assert!(facts["summary"]
+        .as_str()
+        .unwrap()
+        .contains(&cairn_config::storage::descriptor_value(
+            canonical.to_str().unwrap()
+        )));
+    let summary = facts["summary"].as_str().unwrap();
+    assert!(summary.contains(&format!(
+        "\"{}\"",
+        cairn_config::storage::descriptor_value(label)
+    )));
+    assert!(!summary.contains(label));
+    let mut forged: cairn_common::requests::SettingsChangeFacts =
+        serde_json::from_value(facts.clone()).unwrap();
+    forged.summary = "Only a label change".into();
+    assert!(
+        crate::storage_settings::BackupProposal::from_facts(&orch, &forged)
+            .await
+            .is_err()
+    );
+    let proposer = facts["proposer"].clone();
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, &callback("run"))
+        .await
+        .unwrap();
+    let agent_appearance = agent.appearance(1).unwrap();
+    assert_eq!(proposer, json!(agent_appearance.0));
+    for ((principal, appearance), reason) in [
+        (agent_appearance, "proven operator attribution"),
+        (phone_operator(), "only be confirmed on the Cairn desktop"),
+    ] {
+        let refusal = accept(
+            &orch,
+            &initial.id,
+            initial.revision,
+            initial.facts.as_ref().unwrap().version,
+            &principal,
+            &appearance,
+        )
+        .await
+        .unwrap_err();
+        assert!(refusal.contains(reason), "{refusal}");
+    }
+    let (principal, appearance) = local_operator();
+    assert!(accept(
+        &orch,
+        summary,
+        initial.revision,
+        initial.facts.as_ref().unwrap().version,
+        &principal,
+        &appearance,
+    )
+    .await
+    .is_err());
+    let unchanged = require_request(&orch, &initial.id).await.unwrap();
+    assert_eq!(unchanged.state, RequestState::Open);
+    assert!(unchanged.attempts.is_empty());
     let (credential_principal, credential_appearance) = operator();
     let refusal = accept(
         &orch,
@@ -2071,7 +2151,7 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
     .await
     .unwrap();
     assert!(matches!(attempt, AcceptOutcome::Changed { .. }));
-    assert!(std::fs::read_dir(folder.path()).unwrap().next().is_none());
+    assert!(!marker.exists());
     let approved = accepted(
         accept(
             &orch,
@@ -2084,6 +2164,7 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
         .await,
     )
     .unwrap();
+    assert!(!marker.exists());
     dispatch_accepted(&orch, &approved.attempts[0].authorization_event_id)
         .await
         .unwrap();
@@ -2097,11 +2178,127 @@ async fn a_folder_backup_draft_saves_only_the_revised_and_verified_destination()
         .unwrap();
     let destinations = saved.destinations(&saved.backend);
     assert_eq!(destinations.len(), 1);
+    assert!(marker.is_file());
+    assert!(matches!(&destinations[0].target,
+        cairn_config::storage::DestinationTarget::Directory { path } if std::path::Path::new(path) == canonical));
+    let (actor_json, proposer_json, edited) = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT actor_principal_json, proposer_principal_json, edited_by_operator
+         FROM storage_settings_events WHERE destination_id = 'test-drive'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&actor_json).unwrap(),
+        json!(principal)
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&proposer_json).unwrap(),
+        proposer
+    );
+    assert_ne!(proposer, json!(principal));
+    assert_eq!(edited, 1);
+    for statement in [
+        "UPDATE storage_settings_events SET proposer_principal_json = '{}' WHERE destination_id = 'test-drive'",
+        "UPDATE storage_settings_events SET edited_by_operator = 0 WHERE destination_id = 'test-drive'",
+    ] {
+        let error = orch.db.local.execute(statement, ()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("storage settings events are immutable once settled"),
+            "{error}"
+        );
+    }
     assert_eq!(destinations[0].id, "test-drive");
     assert_eq!(
         cairn_config::storage::backup_wire_value(&destinations[0].schedule)["db"]["interval"],
         json!("2d")
     );
+
+    use cairn_common::identity::VerificationLevel;
+    use cairn_common::operator_act::StorageBackupDestinationAct as Act;
+    let current = cairn_config::storage::load_saved_storage(&orch.config_dir);
+    let wire = serde_json::to_value(&destinations[0]).unwrap();
+    for (pointer, reduced_value) in [
+        ("/enabled", json!(false)),
+        ("/db/interval", json!("3d")),
+        ("/retention/daily", json!(1)),
+        ("/minFreeBytes", json!("42949672960")),
+    ] {
+        let mut candidate = wire.clone();
+        *candidate.pointer_mut(pointer).unwrap() = reduced_value;
+        let draft = crate::storage_settings::BackupProposal::load(
+            &orch,
+            json!({"destination": candidate}),
+            current.digest(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(draft.act_type(), Some(Act::Reduce.into()), "{pointer}");
+        assert_eq!(draft.floor(), VerificationLevel::LocalUserVerification);
+    }
+    let mut renamed = wire;
+    renamed["label"] = json!("Renamed drive");
+    let plain = crate::storage_settings::BackupProposal::load(
+        &orch,
+        json!({"destination": renamed}),
+        current.digest(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plain.act_type(), None);
+    assert_eq!(plain.floor(), VerificationLevel::OperatorCredential);
+    let removal = crate::storage_settings::BackupProposal::load(
+        &orch,
+        json!({"destinationRemove": "test-drive"}),
+        current.digest(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removal.act_type(), Some(Act::Remove.into()));
+    assert_eq!(removal.floor(), VerificationLevel::LocalUserVerification);
+    let snapshot = folder.path().join("stored-snapshot");
+    std::fs::write(&snapshot, b"snapshot").unwrap();
+    let removal = settings_change::propose(
+        &orch,
+        &callback("run"),
+        cairn_uri::SettingsSection::Storage,
+        &json!({
+            "value": { "destinationRemove": "test-drive" },
+            "fromDigest": current.digest(),
+            "wait": false
+        }),
+        false,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .request;
+    let approved = accepted(
+        accept(
+            &orch,
+            &removal.id,
+            removal.revision,
+            removal.facts.as_ref().unwrap().version,
+            &principal,
+            &appearance,
+        )
+        .await,
+    )
+    .unwrap();
+    dispatch_accepted(&orch, &approved.attempts[0].authorization_event_id)
+        .await
+        .unwrap();
+    let saved = cairn_config::storage::load_saved_storage(&orch.config_dir)
+        .settings
+        .unwrap();
+    assert!(saved.destinations(&saved.backend).is_empty());
+    assert_eq!(std::fs::read(snapshot).unwrap(), b"snapshot");
+    assert!(marker.is_file());
 }
 
 #[tokio::test]
@@ -10217,6 +10414,45 @@ mod secret_slot_supply {
         }
         let refused = from_settings(&orch, "capped", AUDIENCE).await.unwrap_err();
         assert_eq!(refused, "No free credential name for capped");
+    }
+
+    #[tokio::test]
+    async fn a_destination_draft_refuses_a_slot_bound_to_another_origin() {
+        let orch = installed().await;
+        let name = "s3.bound";
+        let slot = file_slot(&orch, name, false).await;
+        supply(&orch, &slot.request, SECRET).await.unwrap();
+        let saved = cairn_config::storage::load_saved_storage(&orch.config_dir);
+        let mut destination = cairn_config::storage::backup_wire_value(
+            &cairn_config::storage::BackupSettings::default(),
+        );
+        destination["id"] = json!("offsite");
+        destination["label"] = json!("Offsite");
+        destination["target"] = json!({
+            "kind": "s3", "endpoint": "http://other.lan:9000", "bucket": "cairn",
+            "region": "us-east-1", "pathStyle": true, "credentials": { "slot": name }
+        });
+        let refused = super::settings_change::propose(
+            &orch,
+            &callback("run"),
+            cairn_uri::SettingsSection::Storage,
+            &json!({
+                "value": { "destination": destination },
+                "fromDigest": saved.digest(),
+                "wait": false
+            }),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            refused.contains("cannot use secret slot s3.bound"),
+            "{refused}"
+        );
+        assert_eq!(
+            cairn_config::storage::load_saved_storage(&orch.config_dir).digest(),
+            saved.digest()
+        );
     }
 
     #[tokio::test]

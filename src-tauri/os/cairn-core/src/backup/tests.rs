@@ -1346,7 +1346,7 @@ async fn a_folder_destination_opens_only_where_it_was_chosen() {
     );
 
     let home = folder_destination("home", &root.join("search"));
-    assert!(refused(destination_root(&orch, &home, &[], Access::Read).await).contains("overlaps"));
+    assert!(refused(destination_root(&orch, &home, &[], Access::Write).await).contains("overlaps"));
 
     let nested = folder_destination("nested", &real.join("sub"));
     assert!(refused(
@@ -1367,6 +1367,39 @@ async fn a_folder_destination_opens_only_where_it_was_chosen() {
                 .contains("now resolves to")
         );
     }
+}
+
+#[tokio::test]
+async fn broken_project_configuration_blocks_folder_writes_but_not_reads() {
+    let (orch, _) = booted_orchestrator().await;
+    let folder = tempfile::tempdir().unwrap();
+    let dest = folder_destination("existing", folder.path());
+    orch.db
+        .local
+        .execute(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, repository_id,
+                context, docs_enabled, default_branch, next_issue_number, created_at,
+                updated_at, is_workspace, config_source)
+             VALUES ('broken', 'default', 'broken', 'broken', ' ', 'broken', '', 1,
+                     'main', 1, 0, 0, 0, 'in_tree')",
+            (),
+        )
+        .await
+        .unwrap();
+
+    let root = destination::destination_root(&orch, &dest, &[], destination::Access::Read)
+        .await
+        .unwrap();
+    assert_eq!(root, folder_path(&dest));
+    let save_error = destination::checked_new_folder(&orch, "new", root.to_str().unwrap(), &[])
+        .await
+        .unwrap_err();
+    assert!(save_error.contains("reference roots for project broken"));
+    assert!(save_error.contains("no checkout registered"));
+    let write_error = destination::destination_root(&orch, &dest, &[], destination::Access::Write)
+        .await
+        .unwrap_err();
+    assert_eq!(write_error, save_error);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

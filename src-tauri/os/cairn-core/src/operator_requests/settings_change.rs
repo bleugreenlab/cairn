@@ -975,9 +975,9 @@ fn filing_payload(payload: &Value) -> Result<(Value, Option<String>, bool), Stri
         .ok_or("Expected a settings draft object")?;
     if object
         .keys()
-        .any(|key| !matches!(key.as_str(), "value" | "rationale" | "wait"))
+        .any(|key| !matches!(key.as_str(), "value" | "rationale" | "wait" | "fromDigest"))
     {
-        return Err("A settings draft accepts only value, rationale, and wait".into());
+        return Err("A settings draft accepts only value, rationale, wait, and fromDigest".into());
     }
     let rationale = object
         .get("rationale")
@@ -1021,6 +1021,28 @@ pub async fn propose_against(
         refuse_accounts_auth_value(payload)?;
     }
     let (value, rationale, wait) = filing_payload(payload)?;
+    let supplied_digest = payload
+        .get("fromDigest")
+        .map(|digest| {
+            digest
+                .as_str()
+                .filter(|digest| !digest.is_empty())
+                .ok_or("fromDigest must be the digest from the settings read")
+        })
+        .transpose()?;
+    if from_digest
+        .zip(supplied_digest)
+        .is_some_and(|(expected, supplied)| expected != supplied)
+    {
+        return Err("The supplied settings digest differs from the workspace revision".into());
+    }
+    let destination_edit = section == SettingsSection::Storage
+        && (value.get("destination").is_some() || value.get("destinationRemove").is_some());
+    if destination_edit && supplied_digest.is_none() {
+        return Err("Read cairn://settings/storage and supply its digest as fromDigest".into());
+    }
+    let from_digest = supplied_digest.or(from_digest);
+
     let origin = super::origin(orch, request).await?;
     let facts = proposed_facts(
         orch,
@@ -1099,14 +1121,14 @@ pub async fn revise(
     if prior.section == SettingsSection::Accounts {
         refuse_accounts_auth_value(&value)?;
     }
-    let destination_id = |draft: &serde_json::Value| {
-        draft
-            .pointer("/destination/id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
+    let destination_identity = |draft: &serde_json::Value| {
+        (
+            draft.pointer("/destination/id").cloned(),
+            draft.get("destinationRemove").cloned(),
+        )
     };
     if prior.section == SettingsSection::Storage
-        && destination_id(&prior.value) != destination_id(&value)
+        && destination_identity(&prior.value) != destination_identity(&value)
     {
         return Err("A revised Backups draft must keep the same destination".into());
     }
@@ -1292,8 +1314,8 @@ impl RequestConsumer for SettingsChangeConsumer {
                 .apply(orch)
                 .await;
             }
-            let proposal =
-                BackupProposal::from_facts(orch, &draft(acceptance.target.as_deref())?).await?;
+            let facts = draft(acceptance.target.as_deref())?;
+            let proposal = BackupProposal::from_facts(orch, &facts).await?;
             let act_type = proposal.act_type();
             storage_settings::apply(
                 orch,
@@ -1302,6 +1324,7 @@ impl RequestConsumer for SettingsChangeConsumer {
                 proposal.destination.as_ref(),
                 acceptance.appearance.clone(),
                 act_type,
+                Some(&facts),
             )
             .await
         }

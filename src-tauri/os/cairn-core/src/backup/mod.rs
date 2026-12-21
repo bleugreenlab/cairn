@@ -133,9 +133,7 @@ impl JobContext {
                 } else {
                     destination::Access::Read
                 };
-                let root = destination::destination_root(orch, destination, others, access)
-                    .await
-                    .map_err(|reason| destination::not_connected(&destination.label, &reason))?;
+                let root = destination::destination_root(orch, destination, others, access).await?;
                 let backend = Arc::new(cairn_storage::file::FileBackend::confined(root));
                 Self::with_backend(orch, backend, destination, cancel).await
             }

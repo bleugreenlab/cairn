@@ -59,6 +59,21 @@ impl BackupProposal {
                 destination: Some(destination),
             });
         }
+        if let Some(id) = value.get("destinationRemove") {
+            if value.as_object().is_none_or(|object| object.len() != 1) {
+                return Err("A removal draft accepts only the destinationRemove field".into());
+            }
+            let id = id
+                .as_str()
+                .ok_or("destinationRemove must be a destination ID")?;
+            let (destination, _) = classify_destination_removal(orch, &current, id)?;
+            return Ok(Self {
+                current,
+                next: StorageSection::RemoveDestination(id.into()),
+                edit: destination.storage_edit(),
+                destination: Some(destination),
+            });
+        }
         let next = StorageSection::from_json("backup", value)?;
         let edit = next.edit_against(&current)?;
         Ok(Self {
@@ -88,6 +103,10 @@ impl BackupProposal {
                     .unwrap_or_else(|| format!("Change backup schedule for {}", next.label));
                 (serde_json::json!({"destination": value}), summary)
             }
+            (StorageSection::RemoveDestination(id), Some(destination)) => (
+                serde_json::json!({"destinationRemove": id}),
+                destination_summary(destination).ok_or("Missing destination removal summary")?,
+            ),
             _ => return Err("A Backups proposal must contain a schedule or destination".into()),
         };
         Ok(cairn_common::requests::SettingsChangeFacts {
@@ -140,6 +159,25 @@ impl BackupProposal {
     }
 }
 
+pub fn classify_destination_removal(
+    orch: &crate::internal::orchestrator::Orchestrator,
+    current: &config::SavedStorage,
+    id: &str,
+) -> Result<(DestinationEdit, Option<BackupDestination>), String> {
+    let booted = &orch.db.booted_storage().as_ref().map_err(|_| {
+        "The storage settings this process started with are invalid; restart Cairn before changing backup destinations"
+    })?.backend;
+    let edit = config::destination_remove_edit(current, booted, id)?;
+    let previous = current
+        .settings
+        .as_ref()
+        .map(|settings| settings.destinations(booted))
+        .unwrap_or_default()
+        .into_iter()
+        .find(|known| known.id == id);
+    Ok((edit, previous))
+}
+
 // WHY: a folder a save adds or moves to is canonicalized here, before the
 // floor is decided, so the `to` the operator signs names the exact path the
 // settings keep; an existing folder whose path is unchanged is never touched,
@@ -175,22 +213,34 @@ pub async fn classify_destination(
         let path = folder(&next).expect("a folder destination").to_string();
         let canonical =
             crate::backup::destination::checked_new_folder(orch, &next.id, &path, &known).await?;
-        if let crate::backup::destination::Marker::Names { destination } =
-            crate::backup::destination::read_marker(&canonical)
-        {
-            if destination != next.id {
-                return Err(format!(
-                    "{} already holds backups for the destination {destination}; choose \
-                     another folder",
-                    canonical.display()
-                ));
-            }
-        }
+        use crate::backup::destination::{off_the_runtime, read_marker, Marker};
+        let root = canonical.clone();
+        let id = next.id.clone();
+        off_the_runtime(&path, None, move || match read_marker(&root) {
+            Marker::Names { destination } if destination != id => Err(format!(
+                "{} already holds backups for the destination {destination}; choose another folder",
+                root.display()
+            )),
+            Marker::Unreadable => Err(format!(
+                "{} has an unreadable backup destination marker; choose another folder",
+                root.display()
+            )),
+            Marker::Absent | Marker::Names { .. } => Ok(()),
+        })
+        .await?;
         next.target = DestinationTarget::Directory {
-            path: canonical.to_string_lossy().into_owned(),
+            path: canonical
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "The canonical folder path is not valid UTF-8")?,
         };
         next.normalize()?;
         edit = config::destination_edit(current, booted, &next)?;
+    }
+    if let DestinationTarget::S3(location) = &next.target {
+        let (binding, _) =
+            crate::object_storage::location_binding(orch.db.local.clone(), location).await?;
+        binding.validate_destination_slot().await?;
     }
     Ok((edit, next, previous))
 }
@@ -252,27 +302,52 @@ fn folder(destination: &BackupDestination) -> Option<&str> {
     }
 }
 
-fn mark_new_folder(
-    next: &StorageSection,
+async fn write_settings(
+    config_dir: &std::path::Path,
+    current: &config::SavedStorage,
+    next: StorageSection,
     edit: Option<&DestinationEdit>,
     verified: bool,
+    write_marker: impl FnOnce(&std::path::Path, &str) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
-    let (Some(edit), StorageSection::Destination(next)) = (edit, next) else {
-        return Ok(());
+    use crate::backup::destination::{canonical, off_the_runtime, PROBE_TIMEOUT};
+
+    let new_folder = match (edit, &next) {
+        (Some(edit), StorageSection::Destination(destination))
+            if matches!(
+                edit.kind,
+                DestinationEditKind::Add | DestinationEditKind::Retarget
+            ) =>
+        {
+            folder(destination).map(|path| (path, destination))
+        }
+        _ => None,
     };
-    let Some(path) = folder(next) else {
-        return Ok(());
-    };
-    if !matches!(
-        edit.kind,
-        DestinationEditKind::Add | DestinationEditKind::Retarget
-    ) {
-        return Ok(());
+    if let Some((path, destination)) = new_folder {
+        if !verified {
+            return Err("a new backup folder is marked only by a verified save".into());
+        }
+        config::check_storage_update(config_dir, current, &next)?;
+        let signed_path = path.to_owned();
+        let id = destination.id.clone();
+        let deadline = std::time::Instant::now() + PROBE_TIMEOUT;
+        off_the_runtime(path, Some(&destination.label), move || {
+            let root = canonical(&signed_path)?;
+            if root != std::path::Path::new(&signed_path) {
+                return Err(format!(
+                    "{signed_path} no longer resolves to the verified folder"
+                ));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "{signed_path} did not resolve before the marker deadline"
+                ));
+            }
+            write_marker(&root, &id)
+        })
+        .await?;
     }
-    if !verified {
-        return Err("a new backup folder is marked only by a verified save".into());
-    }
-    crate::backup::destination::write_marker(std::path::Path::new(path), &next.id)
+    config::update_storage_settings(config_dir, current, next)
 }
 
 pub async fn apply(
@@ -282,6 +357,7 @@ pub async fn apply(
     destination: Option<&DestinationEdit>,
     appearance: AppearanceSnapshot,
     act_type: Option<OperatorActType>,
+    draft: Option<&cairn_common::requests::SettingsChangeFacts>,
 ) -> Result<(), String> {
     let verified = act_type.is_some();
     let edit = match destination {
@@ -302,13 +378,22 @@ pub async fn apply(
             from: edit.from,
             to: edit.to,
             actor: appearance.principal().clone(),
+            proposer: draft.map(|facts| facts.proposer.clone()),
+            edited_by_operator: draft.is_some_and(|facts| facts.edited_by_operator),
             appearance,
             installation_id: orch.anon_device_manager.device_id(),
         },
     )
     .await?;
-    let written = mark_new_folder(&next, destination, verified)
-        .and_then(|()| config::update_storage_settings(&orch.config_dir, current, next));
+    let written = write_settings(
+        &orch.config_dir,
+        current,
+        next,
+        destination,
+        verified,
+        crate::backup::destination::write_marker,
+    )
+    .await;
     let outcome = if written.is_ok() {
         Outcome::Applied
     } else {
@@ -390,6 +475,8 @@ pub struct StorageSettingsEvent {
     pub from: String,
     pub to: String,
     pub actor: PrincipalRef,
+    pub proposer: Option<PrincipalRef>,
+    pub edited_by_operator: bool,
     pub appearance: AppearanceSnapshot,
     pub installation_id: String,
 }
@@ -430,6 +517,13 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
     let section = event.section.as_str();
     let raised = i64::from(event.raised);
     let now = chrono::Utc::now().timestamp_millis();
+    let proposer = event
+        .proposer
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let edited_by_operator = i64::from(event.edited_by_operator);
     let (from, to, installation) = (event.from, event.to, event.installation_id);
     db.write(move |conn| {
         let (from, to, installation, level, method, actor, appearance, destination_id) = (
@@ -442,14 +536,16 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
             appearance.clone(),
             destination_id.clone(),
         );
+        let proposer = proposer.clone();
         Box::pin(async move {
             let mut rows = conn
                 .query(
                     "INSERT INTO storage_settings_events (
                         section, act_type, raised, from_descriptor, to_descriptor,
                         verification_level, verification_method, actor_principal_json,
-                        appearance_snapshot_json, installation_id, created_at, destination_id
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                        appearance_snapshot_json, installation_id, created_at, destination_id,
+                        proposer_principal_json, edited_by_operator
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                      RETURNING id",
                     params![
                         section,
@@ -464,6 +560,8 @@ pub async fn record(db: &LocalDb, event: StorageSettingsEvent) -> Result<i64, St
                         installation.as_str(),
                         now,
                         destination_id.as_deref(),
+                        proposer.as_deref(),
+                        edited_by_operator,
                     ],
                 )
                 .await?;
@@ -508,6 +606,146 @@ mod tests {
         Address, AppearanceEvidence, AppearanceTransport, CredentialRef, VerificationMethod,
         VerificationRecord, VerificationStatus, VerificationStrength,
     };
+
+    #[tokio::test]
+    async fn stalled_verified_marker_does_not_lock_settings_and_cannot_commit_stale_storage() {
+        use crate::backup::destination::{read_marker, write_marker, Marker, PROBE_TIMEOUT};
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let current = config::load_saved_storage(dir.path());
+        let destination = config::destination_from_json(serde_json::json!({
+            "id": "test",
+            "label": "Test",
+            "target": {"kind": "directory", "path": root.to_str().unwrap()}
+        }))
+        .unwrap();
+        let edit = config::destination_edit(
+            &current,
+            &config::StorageBackendSettings::Local,
+            &destination,
+        )
+        .unwrap();
+        assert_eq!(edit.kind, DestinationEditKind::Add);
+        let next = StorageSection::Destination(destination);
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, stalled) = std::sync::mpsc::channel();
+        let config_dir = dir.path().to_owned();
+        let save = write_settings(
+            dir.path(),
+            &current,
+            next.clone(),
+            Some(&edit),
+            true,
+            move |root, id| {
+                entered.send(()).unwrap();
+                stalled
+                    .recv_timeout(PROBE_TIMEOUT)
+                    .map_err(|error| error.to_string())?;
+                write_marker(root, id)
+            },
+        );
+        let competing = async move {
+            let result = tokio::time::timeout(PROBE_TIMEOUT, async {
+                waiting.await.unwrap();
+                tokio::task::spawn_blocking(move || {
+                    cairn_config::settings::mutate_workspace_settings(
+                        &config_dir,
+                        "test: unrelated settings edit",
+                        |settings| {
+                            settings.insert("markerStallTest".into(), true.into());
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    config::set_storage_settings(
+                        &config_dir,
+                        Some(&config::StorageSettings::default()),
+                    )
+                    .unwrap();
+                    std::fs::read(cairn_config::settings::get_settings_path(&config_dir)).unwrap()
+                })
+                .await
+                .unwrap()
+            })
+            .await;
+            if result.is_ok() {
+                let _ = release.send(());
+            }
+            result
+        };
+        let (saved, competing_bytes) = tokio::join!(save, competing);
+        let competing_bytes =
+            competing_bytes.expect("settings writes finished while marker was stalled");
+        assert_eq!(saved.unwrap_err(), config::STORAGE_CHANGED);
+        assert_eq!(
+            read_marker(&root),
+            Marker::Names {
+                destination: "test".into()
+            }
+        );
+        assert_eq!(
+            write_settings(dir.path(), &current, next, Some(&edit), true, |_, _| {
+                panic!("a known-stale save must not reach the marker worker")
+            })
+            .await
+            .unwrap_err(),
+            config::STORAGE_CHANGED
+        );
+        assert_eq!(
+            std::fs::read(cairn_config::settings::get_settings_path(dir.path())).unwrap(),
+            competing_bytes
+        );
+    }
+
+    #[test]
+    fn folder_and_s3_retargets_require_local_user_verification() {
+        use serde_json::json;
+
+        let directory = |path: &str| json!({"kind": "directory", "path": path});
+        let s3 = |endpoint: &str, bucket: &str| {
+            json!({
+                "kind": "s3", "endpoint": endpoint, "bucket": bucket,
+                "region": "us-east-1", "pathStyle": true, "credentials": {"slot": "s3.test"}
+            })
+        };
+        let endpoint = "https://s3.example.com";
+        for (before, after) in [
+            (directory("/Volumes/old"), directory("/Volumes/new")),
+            (s3(endpoint, "old"), s3(endpoint, "new")),
+            (s3(endpoint, "old"), s3("https://other.example.com", "old")),
+        ] {
+            let destination = |target| {
+                config::destination_from_json(
+                    json!({"id": "test", "label": "Test", "target": target}),
+                )
+                .unwrap()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            config::set_storage_settings(
+                dir.path(),
+                Some(&config::StorageSettings {
+                    backups: config::BackupDestinations::Listed(vec![destination(before)]),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let current = config::load_saved_storage(dir.path());
+            let next = destination(after);
+            let edit =
+                config::destination_edit(&current, &config::StorageBackendSettings::Local, &next)
+                    .unwrap();
+            assert_eq!(edit.kind, DestinationEditKind::Retarget);
+            let proposal = BackupProposal {
+                current,
+                next: StorageSection::Destination(next),
+                edit: edit.storage_edit(),
+                destination: Some(edit),
+            };
+            assert_eq!(proposal.floor(), VerificationLevel::LocalUserVerification);
+        }
+    }
 
     async fn db() -> LocalDb {
         let dir = tempfile::tempdir().unwrap();
@@ -557,6 +795,8 @@ mod tests {
             from: "local".into(),
             to: "local".into(),
             actor,
+            proposer: None,
+            edited_by_operator: false,
             appearance,
             installation_id: "device-1".into(),
         }
@@ -586,6 +826,21 @@ mod tests {
         };
         assert!(record(&db, other).await.is_err());
 
+        let invalid = db
+            .execute(
+                "INSERT INTO storage_settings_events (
+                    section, raised, from_descriptor, to_descriptor, verification_level,
+                    actor_principal_json, appearance_snapshot_json, installation_id, created_at,
+                    proposer_principal_json, edited_by_operator
+                 ) SELECT section, raised, from_descriptor, to_descriptor, verification_level,
+                    actor_principal_json, appearance_snapshot_json, installation_id, created_at,
+                    NULL, 1 FROM storage_settings_events WHERE id = ?1",
+                params![id],
+            )
+            .await
+            .unwrap_err();
+        assert!(invalid.to_string().contains("CHECK"), "{invalid}");
+
         settle(&db, id, Outcome::Applied).await.unwrap();
         assert!(settle(&db, id, Outcome::Aborted).await.is_err());
         for sql in [
@@ -597,12 +852,18 @@ mod tests {
         }
         let open = record(&db, event(false, None)).await.unwrap();
         assert!(open > id, "ids follow journal order");
-        // The nullable act and method cannot be filled in while settling.
+        // An open row may change only its outcome when it settles.
         for sql in [
             "UPDATE storage_settings_events SET act_type = 'storage.backend.set', \
              outcome = 'applied' WHERE id = ?1",
             "UPDATE storage_settings_events SET verification_method = 'device_owner_authentication', \
              outcome = 'applied' WHERE id = ?1",
+            "UPDATE storage_settings_events SET actor_principal_json = '{}', \
+             outcome = 'applied' WHERE id = ?1",
+            "UPDATE storage_settings_events SET proposer_principal_json = '{}', \
+             outcome = 'applied' WHERE id = ?1",
+            "UPDATE storage_settings_events SET proposer_principal_json = '{}', \
+             edited_by_operator = 1, outcome = 'applied' WHERE id = ?1",
         ] {
             assert!(db.execute(sql, params![open]).await.is_err(), "{sql}");
         }
