@@ -1484,5 +1484,6 @@ mod identifier_repair;
 mod merge_queue_batch;
 mod merge_queue_driver;
 mod operator_save_tests;
+mod pin_bump_base;
 mod request_landing;
 mod upstream_sync;
