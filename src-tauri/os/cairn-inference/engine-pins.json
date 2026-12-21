@@ -43,15 +43,15 @@
       "program": "mlx_lm.server"
     },
     "omlx-metal": {
-      "reason": "Upstream oMLX 0.8.7 CPython 3.12 wheel, pinned to GitHub's asset digest with PyPI dependencies resolved at the pin's cutoff. This 0.8.6 hotfix reduces NemoChonk memory use on long prompts in hot-cache-only mode and maps reasoning_effort to the levels NemoChonk supports. It retains 0.8.6's oQh v2 weights, shared prefill and faster DFlash and DeepSeek V4.1 DSpark decoding, but does not carry the tuned branch's V41_* controls.",
+      "reason": "Upstream oMLX 0.8.8 CPython 3.12 wheel, pinned to GitHub's asset digest with PyPI dependencies resolved at the pin's cutoff. A short follow-up to 0.8.7: faster Mistral 5 NemoChonk decode (Lightning MTP shared by concurrent requests, about 30 GB less memory for NemoChonk Flash), faster Muse Glimmer prefill and DFlash decode, per-request LoRA adapter switching on one loaded model, and bug fixes, among them answers keeping literal <s>/<pad> text and streamed requests releasing their model lease on disconnect. Serve flags, OMLX_* variables, /health, model settings version 4 and the 5 s shutdown cap are unchanged from 0.8.7; it does not carry the tuned branch's V41_* controls.",
       "artifact": {
-        "url": "https://github.com/jundot/omlx/releases/download/v0.8.7/omlx-0.8.7-cp312-cp312-macosx_15_0_universal2.whl",
-        "version": "0.8.7",
-        "sha256": "f00d4d61cf995a8061d133d40c0ccc5e19b9ed0ebf36522d0ef053ee1f4be58c",
+        "url": "https://github.com/jundot/omlx/releases/download/v0.8.8/omlx-0.8.8-cp312-cp312-macosx_15_0_universal2.whl",
+        "version": "0.8.8",
+        "sha256": "93dad182762a12e8a756d4c28f3a04929bbc722c925b129d799f432b7f1b2d48",
         "packaging": {
           "kind": "wheel",
           "python": "3.12",
-          "resolvedBefore": "2026-12-18T17:48:54Z"
+          "resolvedBefore": "2026-12-21T16:47:28Z"
         }
       },
       "program": "omlx"
