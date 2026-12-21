@@ -138,6 +138,7 @@ pub(crate) async fn resolve_automatic_check_project_caches(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_requested_check_project_caches(
     orch: &Orchestrator,
     db: &cairn_core_base::storage::LocalDb,

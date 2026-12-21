@@ -12751,6 +12751,10 @@ pub struct LearnedResourceEstimate {
 /// retained Result. The runner alone records a recovery deadline and decides
 /// how to settle the request; older executors send the same evidence and
 /// receive the same acknowledgement after a durable result report.
+///
+/// No protocol bump: the project cache helpers in the executor take Clippy's
+/// lint allowances and an equivalent `inspect_err`. Nothing they send or
+/// accept changes, so an older runner sees the same messages.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 217;
 
 #[cfg(test)]
