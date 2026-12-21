@@ -36,31 +36,6 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// In-process materialization of the exact settled check planner projection.
-///
-/// The generation is the cache's correctness key: every mutation of a job's
-/// logical head/tree, live base, contract, results, runtime attempt, or lifecycle
-/// advances it. The shared [`GenerationCache`] closes the
-/// invalidation-during-compute race: a reader whose miss finishes after an
-/// invalidation retries against the new generation instead of returning stale
-/// work.
-///
-/// Three things are layered on top of the primitive here: a job-to-project map,
-/// so a check result recorded for a project can invalidate every job of that
-/// project without the caller having to enumerate them; a memo of the checks
-/// contract each governing revision declares for a code commit; and a memo of
-/// the keys each range's verdict lookup is formed with ([`RangeKeys`]).
-///
-/// The two memos are the immutable layer under the projection, not a second
-/// projection cache: they hold pure functions of commits, governing revisions
-/// and toolchain pins, so they need no invalidation, and they never hold a
-/// verdict. An invalidation of the projection re-reads verdicts against the
-/// remembered keys instead of re-deriving the keys from the repository.
-///
-/// While a wave is in flight the same cache serves the live projection through
-/// [`LIVE_CHECK_POLL_WINDOW`], so every observer of one job shares one
-/// computation per window. Submission and settlement of a wave advance the
-/// job's generation, which is what keeps one cache correct across the switch.
 pub(crate) struct NodeCheckStatusCache {
     cache: GenerationCache<Vec<NodeCheckStatus>>,
     projects: Mutex<HashMap<String, String>>,
@@ -68,25 +43,16 @@ pub(crate) struct NodeCheckStatusCache {
     ranges: Arc<RangeMemo>,
     settled_projection_reads: AtomicU64,
     live_window_reads: AtomicU64,
-    /// [`platform_gaps_at`] per (repository, head, base): a pure function of
-    /// two immutable commits and the contract the head declares.
     platform_gaps: Arc<Mutex<PlatformGapMemo>>,
-    /// The ranges each job's lanes were projected over, so its platform gaps
-    /// describe the range its lanes do.
     projected_ranges: Mutex<HashMap<String, ProjectedRanges>>,
 }
 
-/// A job's projected ranges: the base each head was measured from, and the
-/// range its live projection last read. Keyed by head, because a resolution
-/// reads the merged head and then, for lanes without a verdict there, an older
-/// wave's head; one slot per job would let the second overwrite the first.
 #[derive(Default)]
 struct ProjectedRanges {
     by_head: HashMap<String, String>,
     live: Option<(String, String)>,
 }
 
-/// How many heads a job's [`ProjectedRanges`] keeps.
 const PROJECTED_HEADS: usize = 16;
 
 type PlatformGapMemo =
@@ -104,7 +70,6 @@ impl NodeCheckStatusCache {
         f(ranges.entry(job_id.to_string()).or_default())
     }
 
-    /// `head` was projected measured from `base`.
     fn remember_projected_range(&self, job_id: &str, head: &str, base: &str) {
         self.with_job_ranges(job_id, |ranges| {
             if ranges.by_head.len() >= PROJECTED_HEADS && !ranges.by_head.contains_key(head) {
@@ -114,14 +79,12 @@ impl NodeCheckStatusCache {
         });
     }
 
-    /// The node's live projection read `head` from `base`.
     fn remember_live_range(&self, job_id: &str, head: &str, base: &str) {
         self.with_job_ranges(job_id, |ranges| {
             ranges.live = Some((head.to_string(), base.to_string()));
         });
     }
 
-    /// The range projected at `head`, or the live projection's range.
     pub(crate) fn projected_range(
         &self,
         job_id: &str,
@@ -142,27 +105,10 @@ impl NodeCheckStatusCache {
     }
 }
 
-/// How long one live projection serves every observer of a job while a check
-/// wave runs.
-///
-/// A running lane's verdicts and output tail move continuously and nothing
-/// announces each move, so the live projection cannot be fenced by invalidation
-/// alone. One second matches the 1 Hz tail poll the surfaces run, so each
-/// observer still sees a new tail every tick, now from one computation per job
-/// however many panes, windows, or query keys are watching it.
 const LIVE_CHECK_POLL_WINDOW: Duration = Duration::from_secs(1);
 
-/// How many commits' contracts the memo holds before it starts over. A job's
-/// head moves a commit at a time, so this is many jobs' worth of heads. The
-/// range memo shares the bound: it holds one entry per open job per head and
-/// base it has been read at, and a clear costs each open job one derivation.
 const CONTRACT_MEMO_LIMIT: usize = 256;
 
-/// Which range a projection's keys were derived for. The contract, and with it
-/// the Workspace policy, is determined by the governing revision and the head;
-/// the platform and keyed toolchain identities are process constants; the
-/// expected toolchain is read from the checkout's pins, so it is part of the
-/// key rather than assumed.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RangeKey {
     logical_repository: std::path::PathBuf,
@@ -172,16 +118,6 @@ struct RangeKey {
     expected_toolchain: String,
 }
 
-/// The coordinates a range's current verdicts are looked up by: its head tree,
-/// each check's input hash, which checks apply, and whether the Workspace
-/// runner refuses the tree.
-///
-/// Every one is a pure function of immutable inputs. A lint lane's key folds
-/// whether it is judged against a distinct base, never the base's recorded
-/// finding set, which a later lint result can supply: that set is read when
-/// the lane's rows are judged, on every computation. Rows are never remembered
-/// here. Current evidence still comes only from the canonical current-input
-/// lookup, which runs against these coordinates on every computation.
 #[derive(Debug)]
 struct RangeKeys {
     tree_hash: Option<String>,
@@ -190,18 +126,10 @@ struct RangeKeys {
     earlier_builds: Vec<BuildInputHashes>,
     applicable_names: Option<HashSet<String>>,
     runner_refusal: Option<String>,
-    /// The range's base keyed for each subtracting check
-    /// ([`HeadVerdictKeys::base_lint`]).
     base_lint: Option<crate::execution::lint_baseline::ReaderBaseKeys>,
-    /// The paths the range changes, repo-relative, which tell an unverified
-    /// lint lane's findings in the branch's diff from the rest. `None` when
-    /// the range has no base or its changes were unreadable.
     changed_paths: Option<Arc<BTreeSet<String>>>,
 }
 
-/// Range keys by range, under the contract memo's discipline: no
-/// invalidation, and a derivation that a failed read degraded is never
-/// remembered.
 #[derive(Default)]
 struct RangeMemo(Mutex<HashMap<RangeKey, Arc<RangeKeys>>>);
 
@@ -221,15 +149,8 @@ impl RangeMemo {
     }
 }
 
-/// A status computation slower than this logs where its time went.
 const SLOW_STATUS_LOG_THRESHOLD: Duration = Duration::from_secs(1);
 
-/// What one recorded check exit establishes about the tree it ran on.
-///
-/// The single answer to "is this green verified?": the `/checks` board, the
-/// manual check reply, the channel state card, and the `pinBump` merge
-/// precondition all classify through [`verdict_evidence`], so a lane can never
-/// count as passed on one surface and unverified on another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerdictEvidence {
     Failed,
@@ -237,20 +158,14 @@ pub enum VerdictEvidence {
     Unverified(UnverifiedReason),
 }
 
-/// Why a successful exit vouches for nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnverifiedReason {
-    /// The lint never ran to completion (nothing selected, cargo missing,
-    /// clippy died without a verdict).
     IncompleteLint,
     EmptySelection,
     AllSkipped(usize),
     IncompleteEnumeration,
     NoTestsRan,
     NoStructuredResult,
-    /// The run disowned its own green in its structured result: it ran in an
-    /// environment it judged unfit to answer for the change (a Bun other than
-    /// the pinned one). Carries the run's own wording.
     Declared(String),
 }
 
@@ -270,11 +185,6 @@ impl std::fmt::Display for UnverifiedReason {
     }
 }
 
-/// Classify a recorded exit. Exit zero establishes only that nothing
-/// contradicted the command: a test runner that ran nothing, an incomplete
-/// enumeration, or no canonical artifact at all establishes no verified green,
-/// and neither does a run whose own result declares it unverified. A non-test
-/// parse (tsc, a complete lint) vouches for itself.
 pub fn verdict_evidence(passed: bool, parsed: Option<&ParsedCheckResult>) -> VerdictEvidence {
     verdict_evidence_from_facts(
         passed,
@@ -282,8 +192,6 @@ pub fn verdict_evidence(passed: bool, parsed: Option<&ParsedCheckResult>) -> Ver
     )
 }
 
-/// [`verdict_evidence`] over only the fields it reads, for a reader that
-/// projected them from storage instead of parsing the whole result.
 pub fn verdict_evidence_from_facts(
     passed: bool,
     parsed: Option<&VerdictFacts<'_>>,
@@ -291,12 +199,6 @@ pub fn verdict_evidence_from_facts(
     verdict_evidence_with_expectation(passed, parsed, None)
 }
 
-/// [`verdict_evidence`] for a reader that knows whether the lane's command owes
-/// a test enumeration (`Some(is_test_runner_command(command))`), or `None` when
-/// it does not know the command. Only a known non-enumerating command can rely
-/// on its exit status alone, so a script check's parse-less green is its
-/// verdict while a test runner's or an unknown command's is not. Structured
-/// results retain authority, including incomplete or disowned greens.
 pub(crate) fn verdict_evidence_with_expectation(
     passed: bool,
     parsed: Option<&VerdictFacts<'_>>,
@@ -333,7 +235,6 @@ pub(crate) fn verdict_evidence_with_expectation(
     VerdictEvidence::Unverified(reason)
 }
 
-/// The word a row's verdict leads with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VerdictState {
@@ -361,7 +262,6 @@ impl VerdictEvidence {
         }
     }
 
-    /// Why an unverified verdict is none, in the run's words when declared.
     pub(crate) fn reason(&self) -> Option<String> {
         match self {
             Self::Unverified(reason) => Some(reason.to_string()),
@@ -369,9 +269,6 @@ impl VerdictEvidence {
         }
     }
 
-    /// The only text for a row's verdict, on every surface that shows one:
-    /// `passed`, `failed`, or `unverified — <reason>`, a run's declared
-    /// reason in its own words.
     pub(crate) fn words(&self) -> String {
         match self {
             Self::Unverified(reason) => format!("unverified \u{2014} {reason}"),
@@ -380,9 +277,6 @@ impl VerdictEvidence {
     }
 }
 
-/// [`verdict_evidence`] of one stored row, as a lane reads it: a green with
-/// no structured result is the command's exit code, which counts as a verdict
-/// exactly as [`row_existence`] counts it `Complete`.
 pub(crate) fn entry_evidence(row: &CheckResultCacheEntry) -> VerdictEvidence {
     let parsed = row
         .target_results_json
@@ -396,12 +290,6 @@ pub(crate) fn entry_evidence(row: &CheckResultCacheEntry) -> VerdictEvidence {
     }
 }
 
-/// One recorded row of `check_name` as the verdict it gives a reader whose
-/// head's merge base is `reader`: a lint row judged against a base's finding
-/// set as recorded now ([`crate::execution::lint_baseline::judge_recorded_row_conn`]),
-/// then classified. The one row verdict every surface holding a row reads, so
-/// no two of them can name one row differently. `None` when the row no longer
-/// answers its lane. Computed on read and never written back.
 pub(crate) async fn judged_row_verdict_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -427,9 +315,6 @@ pub(crate) async fn judged_row_verdict_conn(
     }))
 }
 
-/// What a reader with no head knows of one recorded observation: enough to
-/// find the row that projects it, or to stand in for that row once retention
-/// replaced it.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordedObservation<'a> {
     pub observation_id: &'a str,
@@ -438,12 +323,7 @@ pub struct RecordedObservation<'a> {
     pub input_hash: &'a str,
     pub exit_code: i32,
     pub failure_kind: Option<&'a str>,
-    /// The stored compact result (`verdict_result_json`), which carries the
-    /// run's own declaration but no finding set.
     pub verdict_result: Option<&'a ParsedCheckResult>,
-    /// The platform the run executed on, standing for the check's verdict
-    /// platforms when its base's set is looked up: a reader of one
-    /// observation resolves no configuration.
     pub verdict_platform: Option<&'a str>,
     pub workspace: bool,
 }
@@ -469,29 +349,17 @@ impl<'a> From<&'a crate::execution::cache::CheckResultObservationProjection>
     }
 }
 
-/// One observation's verdict as every surface names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservationVerdict {
     pub state: VerdictState,
-    /// [`VerdictEvidence::words`].
     pub words: String,
-    /// Why an `unverified` verdict is none, without the leading word.
     pub reason: Option<String>,
-    /// What the run itself recorded, when the verdict judged now differs from
-    /// it (a lint row whose base's set landed after it ran).
     pub recorded: Option<String>,
-    /// A lint row's judged report: its header and the findings it names.
     pub report: Vec<String>,
 }
 
-/// The most report lines an observation's verdict carries.
 const OBSERVATION_REPORT_LINES: usize = 40;
 
-/// One observation's verdict, judged against its own base: the row that
-/// projects it when the cache still holds one (only it carries a lint
-/// result's finding sets), otherwise the observation's own stored result. The
-/// run's declaration is read from its structured result, never from the
-/// observation's `verdict` column, which records the exit.
 pub async fn observation_verdict_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -577,9 +445,6 @@ pub async fn observation_verdict_conn(
     })
 }
 
-/// The verdict of each observation named by where it sits in its job's ledger
-/// (job, check, `ran_at`), judged as [`observation_verdict_conn`] judges one,
-/// in one read. `None` for one the ledger does not hold.
 pub async fn job_observation_verdicts(
     db: &LocalDb,
     observations: Vec<(String, String, i64)>,
@@ -604,9 +469,6 @@ pub async fn job_observation_verdicts(
     .map_err(|error| format!("Failed to judge the observations' verdicts: {error}"))
 }
 
-/// The verdict of observation `observation_id` in `project_id`, judged as
-/// [`observation_verdict_conn`] judges it; `None` when the ledger does not
-/// hold it.
 pub async fn observation_verdict_by_id(
     db: &LocalDb,
     project_id: &str,
@@ -622,7 +484,6 @@ pub async fn observation_verdict_by_id(
     .map_err(|error| format!("Failed to judge the observation's verdict: {error}"))
 }
 
-/// The verdict of the first observation `filter` selects.
 async fn stored_observation_verdict_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     filter: &str,
@@ -670,20 +531,15 @@ async fn stored_observation_verdict_conn(
     ))
 }
 
-/// One check's newest row in a project and its verdict, judged against the
-/// row's own base: what the desktop project checks list shows.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LatestCheckVerdict {
     #[serde(flatten)]
     pub entry: CheckResultCacheEntry,
     pub state: VerdictState,
-    /// Why the row is no verdict, in the run's own words when it declared it.
     pub reason: Option<String>,
 }
 
-/// [`crate::execution::cache::list_latest_check_results_for_project`], each
-/// row with its judged verdict.
 pub fn list_latest_check_verdicts_for_project(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -738,8 +594,6 @@ pub fn list_latest_check_verdicts_for_project(
     })
 }
 
-/// An observation's verdict as its run declared it, judged against nothing:
-/// the answer when the store cannot be read to judge it.
 pub fn declared_observation_verdict(
     project_id: &str,
     observation: RecordedObservation<'_>,
@@ -759,7 +613,6 @@ pub fn declared_observation_verdict(
     }
 }
 
-/// [`observation_verdict_conn`] on its own read.
 pub fn observation_verdict(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -830,57 +683,20 @@ pub fn check_state_from_facts(passed: bool, parsed: Option<&VerdictFacts<'_>>) -
     }
 }
 
-/// Whether an applicable lane holds a verdict, and what it holds instead when
-/// it does not.
-///
-/// A different question from [`VerdictEvidence`], which asks whether a GREEN is
-/// verified. Here a red is as complete as a green: the question is whether the
-/// head was judged at all, not how it came out. A result with no structured
-/// output is the command's exit code, which counts as a verdict (a script
-/// check, or a runner whose output Cairn does not parse); for a test runner
-/// that is an interim until its output is parsed or it writes a result file.
-/// A green whose own structured result says nothing
-/// was selected, or that the run was cut short, is not a verdict. Any recorded
-/// failure kind is a run that ended without a verdict, except a selection that
-/// matched nothing, which is an empty one.
-///
-/// Emptiness splits in two. A static check whose result says its selection was
-/// empty (a lint whose cone holds no crate the change touched) had no
-/// selectable work: not a verdict and never a green (cairn/5325), but not a
-/// missing answer either, because there was nothing in its domain to judge. A test
-/// runner's empty selection over a change its impact matched is the cairn/5325
-/// defect (impact names files the selection maps to no test), and stays
-/// `Empty`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneExistence {
-    /// A red, or a green its own output does not contradict.
     Complete,
-    /// No row at this head, and no wave in flight that would produce one.
     Absent,
-    /// No row yet, but a wave has queued (`running: false`) or started it.
     Pending { running: bool },
-    /// The last run at this head ended without a verdict: the substrate
-    /// failed, the run was killed, or the failure could not be classified.
-    /// `kind` is the stored failure kind.
     Died { kind: String },
-    /// Cairn stopped running the check after this many consecutive
-    /// infrastructure failures.
     Breaker { after: i64 },
-    /// A test runner selected nothing to judge for a change its impact matched.
     Empty,
-    /// The run started judging and did not finish.
     Incomplete(UnverifiedReason),
-    /// The run finished green and disowned it: its own result declared that
-    /// it ran where it could not vouch for the change (always
-    /// [`UnverifiedReason::Declared`]).
     Unverified(UnverifiedReason),
-    /// A static check found nothing in its domain in this change: not
-    /// applicable by content.
     NoSelectableWork,
 }
 
 impl LaneExistence {
-    /// The one word every surface names this state by.
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Complete => "complete",
@@ -896,15 +712,10 @@ impl LaneExistence {
         }
     }
 
-    /// Whether this state answers the lane from the change's own content: a
-    /// verdict, or a static check with nothing in its domain. Every other state
-    /// is an attempt that ended without an answer, and such an attempt never
-    /// displaces an answer recorded for the same inputs ([`select_lane_row`]).
     pub fn answers_the_lane(&self) -> bool {
         matches!(self, Self::Complete | Self::NoSelectableWork)
     }
 
-    /// The state in a few words, carrying its cause where it has one.
     pub fn describe(&self) -> String {
         match self {
             Self::Died { kind } => format!("died: {}", kind.replace('_', " ")),
@@ -919,9 +730,6 @@ impl LaneExistence {
     }
 }
 
-/// [`LaneExistence`] of one recorded row: whether it exited zero, its stored
-/// failure kind, the infrastructure streak when the breaker tripped on it, and
-/// its structured result's facts.
 pub fn row_existence(
     passed: bool,
     failure_kind: Option<&str>,
@@ -963,8 +771,6 @@ pub fn row_existence(
     }
 }
 
-/// [`LaneExistence`] of one stored row: the classification every reader that
-/// chooses a lane's row, or renders one, consults.
 pub(crate) fn entry_existence(row: &CheckResultCacheEntry) -> LaneExistence {
     let parsed = row
         .target_results_json
@@ -982,23 +788,11 @@ pub(crate) fn entry_existence(row: &CheckResultCacheEntry) -> LaneExistence {
     )
 }
 
-/// The row a lane is shown by, and the newer attempt it outranked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaneRow {
     pub(crate) row: CheckResultCacheEntry,
-    /// A newer attempt at the same inputs that ended without a verdict, kept
-    /// so a surface can say it happened without letting it stand for the lane.
-    /// It is the latest such attempt (the first to arrive among equally new
-    /// ones), and only one recorded strictly after the answer it sits beside.
     pub(crate) newer_attempt: Option<CheckResultCacheEntry>,
-    /// The lane breaker holding this review lane, when its newest
-    /// infrastructure failure belongs to a tripped group
-    /// ([`crate::execution::lane_breaker::held_lane_conn`]). A held lane is
-    /// rendered as held, never as its last colour.
     pub(crate) held: Option<crate::execution::cache::SuppressedCheck>,
-    /// The runner build that recorded `row`, when it is an earlier build's
-    /// answer at this head standing for a lane this build has not answered
-    /// ([`crate::execution::cache::list_check_results_for_inputs_conn`]).
     pub(crate) earlier_build: Option<String>,
 }
 
@@ -1013,22 +807,6 @@ impl From<CheckResultCacheEntry> for LaneRow {
     }
 }
 
-/// The row that represents one lane, chosen from every row recorded for it at
-/// one set of inputs (one input hash), which arrive newest first.
-///
-/// Answer quality outranks recency. A row that answers the lane
-/// ([`LaneExistence::answers_the_lane`]) is shown over any row that does not,
-/// however much newer: a run that could not fetch the commit, was killed, or
-/// selected nothing says nothing about inputs another run already judged, so it
-/// must not turn a recorded pass red, or a red into silence. Within one class
-/// the newest row wins, and arrival order breaks ties. Only when no row answers
-/// does the newest attempt stand alone, rendered as itself. An unknown
-/// executor pin is an exception: until a newer answer is recorded, a past
-/// verdict must not stand in for the currently invalid placement contract.
-/// Only a configured `executor.name` records that row; a request's own unknown
-/// name is refused at filing and answered without one
-/// (`check_placement::unknown_request_pin`), so a one-off typo cannot hide the
-/// lane's verdict.
 pub(crate) fn select_lane_row(
     rows: impl IntoIterator<Item = CheckResultCacheEntry>,
 ) -> Option<LaneRow> {
@@ -1076,8 +854,6 @@ pub(crate) fn select_lane_row(
     })
 }
 
-/// The sentence a lane answered by an earlier runner build's row carries: the
-/// verdict is this head's, and this build will not reuse it.
 pub(crate) fn earlier_build_note(lane: &LaneRow) -> Option<String> {
     let build = lane.earlier_build.as_deref()?;
     Some(format!(
@@ -1086,8 +862,6 @@ pub(crate) fn earlier_build_note(lane: &LaneRow) -> Option<String> {
     ))
 }
 
-/// The sentence a lane carries beside its answer when a newer attempt at the
-/// same inputs ended without one.
 pub(crate) fn newer_attempt_note(lane: &LaneRow) -> Option<String> {
     let attempt = lane.newer_attempt.as_ref()?;
     let answer = match entry_existence(&lane.row) {
@@ -1103,21 +877,10 @@ pub(crate) fn newer_attempt_note(lane: &LaneRow) -> Option<String> {
     ))
 }
 
-/// [`LaneExistence`] of one lane of the node projection, or `None` when the
-/// lane has nothing to say about the head: the impact gate excluded it, it runs
-/// only against a merge result at landing, or this build cannot run it.
-///
-/// A lane with no row is `Pending` only while a wave of its own cadence is in
-/// flight; with nothing in flight, nothing is coming, and it is `Absent`.
-/// Where one `gate` lane stands for a submitted head.
 pub enum GateLane {
-    /// Passed at this head, or does not apply to it.
     Clear,
-    /// A real failure: a red verdict, not a run that ended without one.
     Failed,
-    /// Passed only at an earlier head of this branch.
     PassedEarlier,
-    /// No verdict at this head, and why.
     NoVerdict(String),
 }
 
@@ -1131,11 +894,6 @@ pub fn gate_lane(lane: &NodeCheckStatus) -> GateLane {
     }
 }
 
-/// Why each gate lane does not clear a submitted head: a red verdict, a pass
-/// only at an earlier head, or no verdict yet. An agent lands, or checks into
-/// the merge queue, a submission-gated change only once every gate lane passed
-/// at the head it submitted, so all three refuse there, where readiness only
-/// notes the last two.
 pub fn submitted_gate_refusals(lanes: &[NodeCheckStatus], head: &str) -> Vec<String> {
     let head = &head[..head.len().min(12)];
     lanes
@@ -1229,16 +987,6 @@ impl NodeCheckStatusCache {
         );
     }
 
-    /// The checks contract that governs `commit` under the project's selected
-    /// source, with the typed revision and sealed Workspace policy it was read at.
-    ///
-    /// One source acquisition decides the governing revision: the commit itself
-    /// for InTree, the store HEAD captured now for Workspace. The contract is
-    /// then read at exactly that revision, never re-resolved against a later
-    /// HEAD. The memo is keyed by revision and code commit together, because a
-    /// Workspace publication changes the contract at unchanged code. Both halves
-    /// are immutable, so the memo needs no invalidation. A read that fails is
-    /// not remembered.
     async fn contract_at_commit(
         &self,
         db: &LocalDb,
@@ -1303,7 +1051,6 @@ impl NodeCheckStatusCache {
         Some(contract)
     }
 
-    /// Every range whose keys are remembered.
     #[cfg(test)]
     fn remembered_ranges(&self) -> Vec<Arc<RangeKeys>> {
         self.ranges.0.lock().unwrap().values().cloned().collect()
@@ -1359,7 +1106,6 @@ impl NodeCheckStatusCache {
     }
 }
 
-/// Which cadences have a wave in flight for a job.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WaveCadence {
     review: bool,
@@ -1378,7 +1124,6 @@ impl WaveCadence {
         self.review || self.write
     }
 
-    /// Whether a wave that would run a lane of cadence `when` is in flight.
     pub(crate) fn covers(self, when: &str) -> bool {
         (self.review && when == CheckWhen::Review.as_str())
             || (self.write && when == CheckWhen::Write.as_str())
@@ -1402,8 +1147,6 @@ impl WaveCadence {
     }
 }
 
-/// A lane with nothing but its identity and state, for tests that build the
-/// projection's output directly.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn test_status(name: &str, policy: &str, when: &str, state: NodeCheckState) -> NodeCheckStatus {
     NodeCheckStatus {
@@ -1442,15 +1185,10 @@ pub fn test_status(name: &str, policy: &str, when: &str, state: NodeCheckState) 
     }
 }
 
-/// Wall-clock time per phase of one status computation, logged when the whole
-/// computation is slow, so a slow poll in the profiler can be attributed to
-/// the step that cost it.
 struct PhaseClock {
     started: Instant,
     lap_started: Instant,
     phases: Vec<(&'static str, Duration)>,
-    /// What the computation was about (head, base, memo outcome), printed
-    /// before the phases.
     tags: Vec<(&'static str, String)>,
 }
 
@@ -1469,15 +1207,12 @@ impl PhaseClock {
         self.tags.push((key, value.into()));
     }
 
-    /// Close the phase that began at the previous lap.
     fn lap(&mut self, phase: &'static str) {
         let now = Instant::now();
         self.phases.push((phase, now - self.lap_started));
         self.lap_started = now;
     }
 
-    /// Record a phase measured inside another, such as a step of a blocking
-    /// task, without moving the lap boundary.
     fn record(&mut self, phase: &'static str, elapsed: Duration) {
         self.phases.push((phase, elapsed));
     }
@@ -1511,19 +1246,10 @@ impl PhaseClock {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeCheckStatus {
-    /// Stable owner used to join this lane to the canonical build-fabric row.
     pub(crate) job_id: String,
-    /// The live fabric request for this lane, while one has been submitted.
     pub(crate) request_id: Option<String>,
-    /// The immutable observation the lane's verdict row projects, when it has
-    /// one: the evidence a citation of this lane names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
-    /// That observation's citation in the form its own page prints,
-    /// `[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/269246)`.
-    /// Every lane line that reports the verdict ends with it
-    /// ([`NodeCheckStatus::citation_suffix`]); filled by [`cite_observations`]
-    /// once the projection is read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) citation: Option<String>,
     pub name: String,
@@ -1536,83 +1262,34 @@ pub struct NodeCheckStatus {
     pub passed: Option<usize>,
     pub failed: Option<usize>,
     pub skipped: Option<usize>,
-    /// Tests a fast-tier lane terminated at its per-test budget. Never part of
-    /// `passed`; rendered beside it so a fast green is never a bare one.
     pub(crate) deferred: Option<usize>,
-    /// Structured runner coverage metadata. Absence means the command supplied no
-    /// canonical evidence that its successful exit verified anything.
     pub parser: Option<String>,
     pub complete: Option<bool>,
     pub selection: Option<String>,
-    /// Files that failed as a whole without any test in them failing — a vitest
-    /// file that could not be COLLECTED. Such a file runs no test, so folding it
-    /// into `failed` renders "0 of 881 failed": a red check pointing at nothing.
-    /// `None` for legacy rows and runners with no separate collection phase.
     pub(crate) suite_failures: Option<usize>,
     pub failure_names: Vec<String>,
-    /// Why the lane's plan audit did not judge the run, when it did not. The
-    /// lane's own verdict stands; this says the audit half has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) plan_audit_note: Option<String>,
     pub output_tail: Option<String>,
-    /// Terminal classification of a FAILING check, so a surface renders the real
-    /// death or evidence domain rather than an opaque red. `None` for a pass, an
-    /// ordinary non-zero exit, and legacy rows.
     pub failure_kind: Option<String>,
-    /// When set, Cairn has STOPPED executing this check for these inputs after
-    /// this many consecutive infrastructure failures. The row it is rendered from
-    /// is the last real attempt, so without this a suppressed check would read as
-    /// an ordinary infrastructure red that is still being retried.
     pub(crate) suppressed_after: Option<i64>,
-    /// The public name of the machine whose run is this lane's verdict (the
-    /// source machine, for a reused one), so a mis-placed lane is visible
-    /// without reading its log.
     pub(crate) executor: Option<String>,
-    /// Set when the lane's verdict was recorded against an earlier head of this
-    /// branch than the node's current one: a head the branch was replayed off
-    /// by a base advance that kept its own patch. The verdict is about the same
-    /// change, on the base that head was on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_on: Option<VerifiedHead>,
-    /// A sentence every surface shows beside the lane: why an
-    /// [`NodeCheckState::Unsupported`] lane does not run, or that a newer
-    /// attempt at this lane's inputs ended without a verdict and the answer
-    /// shown is the one recorded before it ([`newer_attempt_note`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) notice: Option<String>,
-    /// The run's own reason for disowning its green
-    /// ([`ParsedCheckResult::unverified`]), worded as every surface shows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub declared_unverified: Option<String>,
-    /// What this lane of an in-flight review wave is doing, read from the
-    /// wave's own status board. `None` outside a running wave, and once the
-    /// lane holds a verdict.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) progress: Option<LaneProgress>,
-    /// A failing test lane's failures read against main at the branch's base:
-    /// which are red on main there, which are the branch's, and which no main
-    /// row observed ([`crate::execution::checks_base`]). `None` for any other
-    /// lane, and for one the ledger could not answer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) base_attribution: Option<BaseAttribution>,
-    /// The lane result's evidence accounting
-    /// ([`crate::execution::check_evidence::reconcile_evidence`]): what it
-    /// started, finished, handed off and ingested, and the one class naming
-    /// its gap. `None` for a lane with no result yet. This projection reads no
-    /// stored rows, so `persisted` is absent here; the observation read
-    /// reconciles against the store.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) evidence: Option<EvidenceReconciliation>,
-    /// An unverified lint lane's recorded tree findings, the branch's diff
-    /// first ([`crate::execution::lint_baseline::unattributed_findings`]).
-    /// `None` for every other lane, including a lint lane judged against a
-    /// base set.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) lint_findings: Option<crate::execution::lint_baseline::UnattributedLintFindings>,
 }
 
-/// [`reconcile_evidence`] of one lane row, where the lane's command says
-/// whether it owes a test enumeration (`None` when the command is unknown).
 pub(crate) fn row_evidence(
     row: &CheckResultCacheEntry,
     parsed: Option<&ParsedCheckResult>,
@@ -1623,8 +1300,6 @@ pub(crate) fn row_evidence(
         failure_kind: row.failure_kind.as_deref(),
         expects_enumeration,
         persisted: None,
-        // Reuse attribution marks a row recorded at another tree; the row
-        // carries no source observation of its own to cite beyond that tree.
         reused_from: (row.cached == Some(true)).then(|| {
             format!(
                 "the execution recorded for identical inputs at tree {}",
@@ -1635,15 +1310,6 @@ pub(crate) fn row_evidence(
     })
 }
 
-/// Where one member of a running review wave stands. Members run in order
-/// within each placement group; independent groups can run concurrently.
-/// Completed members await recording, and queued members wait only for their
-/// own group's runner. A member whose
-/// question another request was already answering is `shared`: that
-/// execution's reports go to its own leader, not this wave.
-///
-/// Times rather than ages, so a cached projection stays true; surfaces render
-/// the age when they show it ([`LaneProgress::describe`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase", tag = "phase")]
 pub(crate) enum LaneProgress {
@@ -1668,7 +1334,6 @@ pub(crate) enum LaneProgress {
 }
 
 impl LaneProgress {
-    /// Whether the lane has left the queue.
     fn is_started(&self) -> bool {
         match self {
             Self::Queued { .. } => false,
@@ -1677,7 +1342,6 @@ impl LaneProgress {
         }
     }
 
-    /// The lane's line, at `now_unix_ms`.
     pub(crate) fn describe(&self, now_unix_ms: u64) -> String {
         match self {
             Self::Running {
@@ -1715,13 +1379,6 @@ impl LaneProgress {
         }
     }
 
-    /// [`Self::describe`] cut to what a reader acts on: the state, how long the
-    /// lane has been in it, and the reason the placement account leads with,
-    /// in at most [`LANE_SUMMARY_CHARS`] characters. Only a dispatching lane
-    /// carries a placement account; every other progress reads as described. Request and attempt ids,
-    /// the parked-since clock and refusals the fleet has since superseded are
-    /// left to the full account, which a surface rendering this must say where
-    /// to read.
     pub(crate) fn summary(&self, now_unix_ms: u64) -> String {
         let Self::Dispatching {
             dispatch_phase,
@@ -1752,8 +1409,6 @@ impl LaneProgress {
             } else {
                 format!("{reason}; {clause}")
             };
-            // A clause that would overrun is left out whole; only a first
-            // clause too long to fit alone is cut mid-sentence.
             if joined.chars().count() > budget.saturating_sub(3) {
                 reason = if reason.is_empty() {
                     clip_summary(clause, budget)
@@ -1764,17 +1419,10 @@ impl LaneProgress {
             }
             reason = joined;
         }
-        // A head too long to leave the reason any room still keeps the bound.
         clip_summary(&format!("{head}: {reason}"), LANE_SUMMARY_CHARS)
     }
 }
 
-/// The current reasons in a placement account (the sentence the check
-/// board's `describe_queued_hold` writes for a queued request), one clause
-/// each, in the account's order: who declined and why, who was not offered it
-/// and why, who is away. The request and attempt ids, the parked-since clock,
-/// and refusals the fleet has since superseded are left out, since none of
-/// them is a reason the request is waiting now.
 pub(crate) fn placement_reason_clauses(account: &str) -> Vec<&str> {
     account
         .split("; ")
@@ -1793,7 +1441,6 @@ pub(crate) fn placement_reason_clauses(account: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The most characters [`LaneProgress::summary`] spends on one lane.
 pub(crate) const LANE_SUMMARY_CHARS: usize = 300;
 
 fn clip_summary(text: &str, limit: usize) -> String {
@@ -1804,8 +1451,6 @@ fn clip_summary(text: &str, limit: usize) -> String {
     format!("{}\u{2026}", kept.trim_end())
 }
 
-/// A review lane's progress from its wave's board, or `None` when the board
-/// has no entry for it.
 pub(crate) fn wave_lane_progress(
     board: &[CheckStatusEntry],
     name: &str,
@@ -1816,8 +1461,6 @@ pub(crate) fn wave_lane_progress(
         "running" => LaneProgress::Running {
             since_unix_ms: entry.since_unix_ms,
         },
-        // A terminal board state means the engine has recorded the lane and
-        // its row is about to be read; until then it reads as finished.
         "finished" | "passed" | "failed" | "unverified" => LaneProgress::Finished {
             since_unix_ms: entry.since_unix_ms,
             annotation: (entry.state == "finished")
@@ -1836,8 +1479,6 @@ pub(crate) fn wave_lane_progress(
     })
 }
 
-/// Resolve membership before interpreting a board: raw entry order is not a
-/// placement boundary.
 pub(crate) fn grouped_lane_progress(
     board: &crate::execution::checks::CheckStatusBoard,
     name: &str,
@@ -1866,8 +1507,6 @@ pub(crate) fn grouped_lane_progress(
 
 use cairn_core_base::duration::human_duration;
 
-/// The head, and the fork point it was on, that a lane's verdict was recorded
-/// against when that head is not the node's current one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedHead {
@@ -1879,15 +1518,11 @@ pub struct VerifiedHead {
 #[serde(rename_all = "camelCase")]
 pub enum NodeCheckState {
     Passed,
-    /// The command did not fail, but supplied no evidence that anything ran.
     Unverified,
     Failed,
     Running,
     Pending,
     NotApplicable,
-    /// Declared by the contract, but in terms this build does not understand,
-    /// so it never runs here. Not a verdict, and not "does not apply": it
-    /// would apply on a newer build.
     Unsupported,
 }
 
@@ -1898,7 +1533,6 @@ impl NodeCheckStatus {
 }
 
 impl NodeCheckState {
-    /// The final account of a lane, shared by retired pages and settled waits.
     pub(crate) fn settled_label(self) -> &'static str {
         match self {
             Self::Passed => "passed",
@@ -1912,14 +1546,12 @@ impl NodeCheckState {
     }
 }
 
-/// The lanes for the checks a contract declares that this build cannot run.
 fn unsupported_lanes<'a>(
     job_id: &str,
     unsupported: &'a BTreeMap<String, UnsupportedCheck>,
 ) -> impl Iterator<Item = NodeCheckStatus> + 'a {
     let job_id = job_id.to_string();
     unsupported.iter().map(move |(name, check)| {
-        // As declared, which may itself be the word this build lacks.
         let declared = |field: &str, default: &str| {
             check
                 .declared
@@ -1965,7 +1597,6 @@ fn unsupported_lanes<'a>(
     })
 }
 
-/// `statuses` with the contract's unsupported lanes among them, in name order.
 fn with_unsupported_lanes(
     mut statuses: Vec<NodeCheckStatus>,
     job_id: &str,
@@ -1992,20 +1623,13 @@ pub async fn node_check_statuses(
     }
 }
 
-/// What [`landing_check_read`] answers: the node's lanes, the base-conflict
-/// diagnostic at its head, and the head itself, from one resolution of the
-/// source and base coordinates.
 #[derive(Debug, Clone)]
 pub struct LandingCheckRead {
     pub statuses: Option<Vec<NodeCheckStatus>>,
     pub base_conflict: Option<String>,
-    /// The source branch and its head, when the head could be resolved.
     pub head: Option<(String, String)>,
 }
 
-/// [`node_check_statuses`] and [`current_base_conflict`] together, resolving
-/// the source and base coordinates once for both. Landing readiness needs all
-/// three answers per call, and each separate read opens the store again.
 pub async fn landing_check_read(orch: &Orchestrator, job_id: &str) -> LandingCheckRead {
     let conflict = base_conflict_read(orch, job_id).await;
     let base_conflict = conflict.as_ref().and_then(|read| read.diagnostic.clone());
@@ -2024,17 +1648,11 @@ pub async fn landing_check_read(orch: &Orchestrator, job_id: &str) -> LandingChe
     }
 }
 
-/// A node's lanes before the current base conflict is applied.
 enum RecordedStatuses {
-    /// Read at the retired node's last recorded head; a live conflict does not
-    /// apply to it.
     Retired(Vec<NodeCheckStatus>),
     Live(Vec<NodeCheckStatus>),
 }
 
-/// A refused check/run capture records evidence without moving the head or
-/// advancing the status cache's generation, so the conflict is applied outside
-/// the cached projection.
 fn without_conflicting_verdicts(
     mut statuses: Vec<NodeCheckStatus>,
     diagnostic: Option<&str>,
@@ -2053,9 +1671,6 @@ async fn recorded_node_check_statuses(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Option<RecordedStatuses> {
-    // Retirement changes the coordinate being answered: the live branch may
-    // already be gone, and its cached applicability is not evidence about the
-    // last recorded head. Both the page and wait must read that head directly.
     if let Some(retired) = node_retirement(orch, job_id).await {
         let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
             .await
@@ -2065,10 +1680,6 @@ async fn recorded_node_check_statuses(
         cite_observations(&db, &coords, &mut statuses).await;
         return Some(RecordedStatuses::Retired(statuses));
     }
-    // Both branches go through one cache. While a wave runs, its lanes move
-    // with nothing to announce each move, so the live branch is bounded by age
-    // rather than fenced by invalidation; either way every concurrent observer
-    // of the job joins one computation.
     let live = WaveCadence::of(orch, job_id).any();
     orch.node_check_status_cache.record_read_branch(live);
     let compute = || compute_node_check_statuses(orch, job_id);
@@ -2088,16 +1699,12 @@ pub async fn current_base_conflict(orch: &Orchestrator, job_id: &str) -> Option<
     base_conflict_read(orch, job_id).await?.diagnostic
 }
 
-/// The source head and the base-conflict diagnostic recorded at it against
-/// the current base.
 struct BaseConflictRead {
     branch: String,
     head: String,
     diagnostic: Option<String>,
 }
 
-/// `None` when the job's coordinates or its source head cannot be read; a
-/// base that cannot be named or resolved is no recorded conflict.
 async fn base_conflict_read(orch: &Orchestrator, job_id: &str) -> Option<BaseConflictRead> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -2122,7 +1729,6 @@ async fn base_conflict_read(orch: &Orchestrator, job_id: &str) -> Option<BaseCon
         &orch.config_dir,
         Path::new(&coords.repository_path),
     );
-    // All DB reads above have released their connections before store work.
     let head = cairn_vcs::resolve_coordinate(&store, &coords.branch)
         .await
         .ok()?;
@@ -2174,8 +1780,6 @@ async fn base_conflict_read(orch: &Orchestrator, job_id: &str) -> Option<BaseCon
 }
 
 fn clear_conflicting_verdict(status: &mut NodeCheckStatus, diagnostic: &str) {
-    // Pending is the lane's existing no-verdict state. The preparation outcome
-    // names why; neither an old verdict nor an infrastructure failure represents it.
     status.state = NodeCheckState::Pending;
     status.request_id = None;
     status.observation_id = None;
@@ -2210,10 +1814,6 @@ async fn compute_node_check_statuses(
     job_id: &str,
 ) -> Option<Vec<NodeCheckStatus>> {
     let mut clock = PhaseClock::start();
-    // Route to the database that owns this job (team replica or private DB); the
-    // job coordinates and cached check results for a team node live in its
-    // replica. A closed replica yields no statuses rather than a wrong read
-    // against the private DB.
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
@@ -2223,10 +1823,6 @@ async fn compute_node_check_statuses(
     orch.node_check_status_cache
         .bind_project(job_id, &coords.project_id);
     let cadence = WaveCadence::of(orch, job_id);
-    // A resolved node's branch is retired, or about to be, so neither of the
-    // branches below can resolve its head. Its lanes are answered from the last
-    // plan a wave recorded instead. An unreadable answer falls through to them,
-    // which fail the same transient way they always have.
     let retired = retired_node_in(&db, job_id)
         .await
         .map_err(|error| log::debug!("node {job_id} retirement unreadable: {error}"))
@@ -2299,8 +1895,6 @@ fn append_notice(status: &mut NodeCheckStatus, message: &str) {
     notice.push_str(message);
 }
 
-/// Whether a wave for `job_id` ever recorded a plan. An unreadable record
-/// counts as one: it is still a wave the node had.
 pub(crate) async fn has_recorded_wave(orch: &Orchestrator, job_id: &str) -> bool {
     let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return false;
@@ -2308,13 +1902,6 @@ pub(crate) async fn has_recorded_wave(orch: &Orchestrator, job_id: &str) -> bool
     !matches!(latest_recorded_wave_plan(&db, job_id).await, Ok(None))
 }
 
-/// The projection while a wave is in flight.
-///
-/// While a published plan's head and live fork still match the wave, read its
-/// captured inputs. With no plan published, or with the head or fork moved or
-/// unknown, the lanes come from the settled projection, which reads only
-/// verdicts recorded at the current head's keys; keeping a wave alive never
-/// promotes its original verdict to a new coordinate.
 async fn live_statuses(
     orch: &Orchestrator,
     job_id: &str,
@@ -2324,11 +1911,6 @@ async fn live_statuses(
     clock: &mut PhaseClock,
 ) -> Option<Vec<NodeCheckStatus>> {
     let Some(status) = orch.turn_end_check_runtime_status(job_id) else {
-        // No plan is published: planning is still running, only the write
-        // cadence is in flight, or the wave is releasing its slot. The
-        // canonical current-input lookup answers each lane with the verdict
-        // recorded at this head's keys, and a lane without one stays pending
-        // under `cadence`.
         return settled_statuses(orch, job_id, db, coords, cadence, clock).await;
     };
     let plan = &status.plan;
@@ -2346,10 +1928,6 @@ async fn live_statuses(
         .as_ref()
         .is_some_and(|range| range.tip == plan.head && range.base == plan.base)
     {
-        // Keeping a wave alive preserves its captured evidence, not permission
-        // to answer the current lanes with that evidence. The fork can change
-        // without the head moving when the integration target acquires part of
-        // this branch. Only the canonical current-input lookup can prove reuse.
         return settled_statuses(orch, job_id, db, coords, cadence, clock).await;
     }
     if plan.checks.is_empty() {
@@ -2391,10 +1969,6 @@ async fn live_statuses(
     Some(with_unsupported_lanes(statuses, job_id, &plan.unsupported))
 }
 
-/// The verdict rows that answer a plan's lanes: each check's row at the plan's
-/// tree, or the reusable verdict for its input hash. A pure database read, which
-/// is what lets both the live and the retired projection serve it without
-/// touching the repository.
 async fn plan_verdict_rows(
     db: &Arc<LocalDb>,
     project_id: &str,
@@ -2410,12 +1984,8 @@ async fn plan_verdict_rows(
         commit_sha: plan.head.clone(),
         base_commit: Some(plan.base.clone()),
         base_lint: plan.base_lint.clone(),
-        // A plan records its own build's keys and no tree to derive another
-        // build's from; the rows it reads are the ones that build wrote.
         earlier_builds: Vec::new(),
         expected_toolchain: plan.expected_toolchain.clone(),
-        // A plan recorded without provenance predates Workspace execution, so
-        // its own head declared the contract it planned.
         governing_revision: plan
             .governing_revision
             .clone()
@@ -2439,15 +2009,9 @@ async fn plan_verdict_rows(
     .unwrap_or_default()
 }
 
-/// A node whose issue has resolved. Its branch is retired, or is about to be,
-/// and nothing will move its lanes again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RetiredNode {
-    /// The issue's terminal status: `merged` or `closed`.
     pub(crate) outcome: String,
-    /// The last plan a review wave recorded for this node. Its head is the last
-    /// one the node's lanes were planned against, which for a merged node is the
-    /// head the merge was judged on. `None` when no wave ever recorded one.
     pub(crate) plan: Option<Arc<WavePlan>>,
 }
 
@@ -2457,13 +2021,6 @@ impl RetiredNode {
     }
 }
 
-/// Whether `job_id` belongs to a resolved issue, and if so the last plan its
-/// lanes were recorded against.
-///
-/// Retirement is read from the issue rather than inferred from an unresolvable
-/// branch: a branch that fails to resolve is just as often a busy repository,
-/// and answering that from a recorded plan would show a live node stale lanes.
-/// A job with no branch of its own never had lanes, and is never retired.
 pub(crate) async fn retired_node_in(
     db: &LocalDb,
     job_id: &str,
@@ -2500,7 +2057,6 @@ pub(crate) async fn retired_node_in(
     Ok(Some(RetiredNode { outcome, plan }))
 }
 
-/// [`retired_node_in`] against the database that owns the job.
 pub(crate) async fn node_retirement(orch: &Orchestrator, job_id: &str) -> Option<RetiredNode> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -2512,17 +2068,6 @@ pub(crate) async fn node_retirement(orch: &Orchestrator, job_id: &str) -> Option
         .flatten()
 }
 
-/// The projection for a retired node: the lanes its last recorded plan owed
-/// ([`recorded_lanes`]), each with the verdict recorded for it, keyed exactly
-/// as the live projection keys them, so a wave that was still running at the
-/// merge and recorded afterwards is shown too.
-///
-/// It reports only what was recorded. Nothing is measured again: the branch
-/// is gone, and a measurement taken now runs today's selection over the old
-/// head, which owes lanes no wave of the node's ever planned. So no lane reads
-/// as not applicable, and one with no verdict reads as exactly that. `None`
-/// when no wave ever recorded a plan, which callers tell apart from an
-/// unreadable node through [`node_retirement`].
 async fn retired_statuses(
     orch: &Orchestrator,
     job_id: &str,
@@ -2562,17 +2107,6 @@ async fn retired_statuses(
     Some(with_unsupported_lanes(statuses, job_id, &plan.unsupported))
 }
 
-/// The lanes recorded for a retired node: each `write` or `review` check its
-/// last plan selected for the head's change, and any `write`, `main` or
-/// `handoff` check with a verdict recorded at the head (`rows`, read by the
-/// plan's input hashes), whether the plan selected it or not.
-///
-/// A write lane runs after each commit, outside the review wave's plan, so its
-/// verdict at the head is a recorded fact the plan may not mention: a plan
-/// recorded before plans listed every cadence names only the review lanes it
-/// ran. An unselected lane with nothing recorded is not listed at all. The
-/// plan's whole declared contract is not the lane list: it names every check
-/// the head configured, most of which the change never selected.
 fn recorded_lanes(
     plan: &WavePlan,
     rows: &HashMap<String, LaneRow>,
@@ -2588,13 +2122,6 @@ fn recorded_lanes(
         .collect()
 }
 
-/// The checks that apply to a change: the impact and scope selection, over
-/// every configured check whatever its cadence. Under Workspace configuration
-/// every check is reconsidered, as the cadences reconsider it, because a
-/// published configuration change is an input no code diff shows.
-///
-/// A branch lane applies to its trigger; with `main`, a check also applies
-/// where the change moves its key (`mainImpact`), as main's cadence runs it.
 fn applicable_check_names(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
@@ -2623,9 +2150,6 @@ fn applicable_check_names(
         .collect()
 }
 
-/// The checks a job's `head` declares, and which of them apply to its change
-/// from the job's live fork point (`None` when that fork point or the change
-/// is unreadable). `None` overall when the contract at `head` is unreadable.
 pub(crate) async fn declared_and_applicable_at(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2662,10 +2186,6 @@ pub(crate) async fn declared_and_applicable_at(
     Some((contract.contract.checks.clone(), applicable))
 }
 
-/// Which of the checks `head` declares apply to its change from `base`, as
-/// [`statuses_at_range`] decides it, read from the store by commit so it still
-/// answers once the node's branch has retired. `None` when the contract, either
-/// commit, or the change between them is unreadable.
 pub(crate) async fn applicable_names_at(
     orch: &Orchestrator,
     coords: &JobCoords,
@@ -2726,7 +2246,6 @@ pub(crate) async fn applicable_names_at(
     .ok()?
 }
 
-/// A head's files read through the store, each read once.
 struct CommitSources<'a> {
     reader: &'a cairn_core_base::jj::ObjectReader,
     head: &'a str,
@@ -2751,12 +2270,6 @@ impl cairn_cfg_gates::ReadSource for CommitSources<'_> {
     }
 }
 
-/// The platform gaps of `head`'s change from `base`
-/// ([`crate::execution::platform_gaps`]), each with the main lanes that apply
-/// to its files as [`applicable_names_at`] decides applicability. Read from
-/// the store by commit and remembered per range, since both commits are
-/// immutable. Empty, and not remembered, when anything is unreadable: a gap
-/// is a courtesy, never a reason to delay the notice it rides in.
 pub(crate) async fn platform_gaps_at(
     orch: &Orchestrator,
     coords: &JobCoords,
@@ -2827,8 +2340,6 @@ pub(crate) async fn platform_gaps_at(
             head: &head,
             read: Default::default(),
         };
-        // An integration test's directory is listed only when a change lies
-        // under one, from one listing of the head's tree.
         let listing = std::cell::OnceCell::new();
         let list = |dir: &str| -> Vec<String> {
             let entries = listing.get_or_init(|| {
@@ -2865,7 +2376,6 @@ pub(crate) async fn platform_gaps_at(
                         deletions: 0,
                     })
                     .collect();
-                // A gap names the main lanes that answer a file.
                 applicable_check_names(checks, &inputs, &changed, &project_root, workspace, true)
             });
         log::debug!(
@@ -2874,8 +2384,6 @@ pub(crate) async fn platform_gaps_at(
             sources.read.borrow().len(),
             started.elapsed()
         );
-        // Remembered here, not by the awaiting caller: a caller that stops
-        // waiting at its bound still leaves the answer for the next read.
         let mut memo = memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if memo.len() >= CONTRACT_MEMO_LIMIT {
             memo.clear();
@@ -2889,10 +2397,6 @@ pub(crate) async fn platform_gaps_at(
     gaps.unwrap_or_default()
 }
 
-/// [`platform_gaps_at`] for a job, over the range
-/// [`crate::execution::platform_gaps::job_range`] chooses: the range its
-/// lanes were planned or projected for, never one resolved again from the
-/// live branch.
 pub(crate) async fn platform_gaps_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -2923,10 +2427,6 @@ pub(crate) async fn platform_gaps_for_job(
     }
 }
 
-/// The exact settled projection: what applies to this head and which verdict
-/// answers each check, resolved against the same sealed tree the runners key by.
-/// It is computed once per generation, so its VCS work is paid once per
-/// change rather than once per poll.
 async fn settled_statuses(
     orch: &Orchestrator,
     job_id: &str,
@@ -2935,8 +2435,6 @@ async fn settled_statuses(
     cadence: WaveCadence,
     clock: &mut PhaseClock,
 ) -> Option<Vec<NodeCheckStatus>> {
-    // Inspection never initializes or imports a store. Symbolic resolution
-    // refuses a split operation log instead of settling it through the CLI.
     let logical_repository = cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         Path::new(&coords.repository_path),
@@ -2945,9 +2443,6 @@ async fn settled_statuses(
         .await
         .ok()?;
     clock.lap("logical_head");
-    // The same live fork point the review cadence gates on. Reading the
-    // recorded `jobs.base_commit` here would show a node checks that its own
-    // suite never planned, because that row does not follow a base advance.
     let live_range = cairn_core_base::diff::live_job_branch_range(
         db,
         job_id,
@@ -2962,14 +2457,6 @@ async fn settled_statuses(
     .flatten();
     clock.lap("live_range");
     let base = live_range.map(|range| range.base);
-    // A head the target already contains has no change left to measure. A
-    // fast-forward landing leaves the branch on the head it judged, which is
-    // measured from the base it was judged against. A squash landing re-points
-    // the branch onto the commit it landed before the issue resolves; measured
-    // there, every impact-gated lane would read as not applicable and the
-    // reused verdicts as a pass. The lanes are then the ones the node's last
-    // wave planned, at the head it planned them for, which is what the retired
-    // projection answers once the resolution is recorded.
     if base.as_deref() == Some(logical_head.as_str()) {
         if let Some(judged) = judged_base_at(db, job_id, coords, &logical_head).await {
             orch.node_check_status_cache
@@ -3024,18 +2511,6 @@ async fn settled_statuses(
     .await
 }
 
-/// The lanes as they stood at `head`, a head the node's branch may already
-/// have left.
-///
-/// A pull request's resolution is recorded after its merge has landed, and a
-/// landing can move the node's branch onto the commit it landed, which the
-/// target already contains. Projecting that branch measures an empty change
-/// against a tree nobody judged: every impact-gated lane reads as not
-/// applicable, and every verdict keyed to the judged tree is missed. This
-/// projects the judged head itself, measured from [`judged_base_at`] or, with
-/// neither a wave nor a preparation recorded at that head, from its fork point
-/// on the target. A head the target already contains with no recorded base has
-/// no change left to measure, and then no lane is declared not applicable.
 pub async fn node_check_statuses_at_head(
     orch: &Orchestrator,
     job_id: &str,
@@ -3088,12 +2563,6 @@ pub async fn node_check_statuses_at_head(
     Some(statuses)
 }
 
-/// The base `head` was judged against: the one its review wave planned from,
-/// or else the one the accepted preparation that produced it installed. A
-/// head a check request carried has no wave, and its requests sealed their
-/// keys and applicability against that preparation's base. The live fork
-/// point cannot stand in once a landing puts the head inside its target,
-/// where it is the head itself.
 pub(crate) async fn judged_base_at(
     db: &LocalDb,
     job_id: &str,
@@ -3121,7 +2590,6 @@ pub(crate) async fn judged_base_at(
     .flatten()
 }
 
-/// The newest plan a review wave recorded for `head`.
 async fn recorded_wave_plan_at(db: &LocalDb, job_id: &str, head: &str) -> Option<WavePlan> {
     let plan_json = db
         .query_opt(
@@ -3139,10 +2607,6 @@ async fn recorded_wave_plan_at(db: &LocalDb, job_id: &str, head: &str) -> Option
         .ok()
 }
 
-/// The settled projection of one explicit range: `head`, measured from
-/// `base`. A `None` base decides no lane's applicability. `wave` is the review
-/// wave in flight at `head`, whose requests and board say which lanes it has
-/// started.
 #[allow(clippy::too_many_arguments)]
 async fn statuses_at_range(
     orch: &Orchestrator,
@@ -3164,10 +2628,6 @@ async fn statuses_at_range(
     }
     let live_base = base.clone();
     let handoff_head = logical_head.clone();
-    // The status a node renders must be the suite its own cadences plan, so the
-    // contract comes from the node's logical head — the same commit the cadences
-    // read it from. Reading the project checkout here would show a node checks
-    // that its own suite never selected (CAIRN-3333).
     let contract = orch
         .node_check_status_cache
         .contract_at_commit(
@@ -3183,10 +2643,6 @@ async fn statuses_at_range(
         return Some(unsupported_lanes(job_id, &contract.contract.unsupported).collect());
     }
 
-    // Status resolution waits on jj, cargo metadata, and the synchronous cache
-    // bridge. Routing and config loading above stay async; the complete status
-    // snapshot below belongs on the blocking pool so rendering `/checks` cannot
-    // park a runtime worker.
     let status_db = db.clone();
     let status_job_id = job_id.to_string();
     let status_project_id = coords.project_id.clone();
@@ -3198,8 +2654,6 @@ async fn statuses_at_range(
     let (rows_by_name, applicable_names, runner_refusal, changed_paths, phases, range) =
         tokio::task::spawn_blocking(move || {
             let mut phases = Vec::new();
-            // What a wave planned at this checkout would expect, so the
-            // projection borrows exactly the verdicts the wave would.
             let expected_toolchain = timed(&mut phases, "blocking.toolchain", || {
                 cairn_checkenv::expected_toolchain_identity_in(&project_root)
             });
@@ -3252,9 +2706,6 @@ async fn statuses_at_range(
                     (keys, "miss")
                 }
             };
-            // An unreadable coordinate or lookup is not permission to use the
-            // job's history: those rows may judge different inputs in either
-            // direction. Historical observations remain available in the ledger.
             let rows = match (&keys.tree_hash, &keys.runner_refusal) {
                 (Some(tree_hash), None) => timed(&mut phases, "blocking.head_verdicts", || {
                     current_verdict_rows(
@@ -3348,7 +2799,6 @@ async fn statuses_at_range(
     ))
 }
 
-/// Run one step of a blocking computation, recording how long it took.
 fn timed<T>(
     phases: &mut Vec<(&'static str, Duration)>,
     phase: &'static str,
@@ -3360,8 +2810,6 @@ fn timed<T>(
     value
 }
 
-/// What one range's keys are derived from, the store pinned to an operation
-/// that indexes both of its commits.
 #[derive(Clone, Copy)]
 struct RangeSource<'a> {
     jj: &'a cairn_core_base::jj::JjEnv,
@@ -3374,18 +2822,11 @@ struct RangeSource<'a> {
     project_id: &'a str,
 }
 
-/// A range's keys, and whether every read they came from succeeded, so they
-/// are facts about the range rather than about this attempt.
 struct DerivedRange {
     keys: RangeKeys,
     complete: bool,
 }
 
-/// Derive a range's verdict-lookup keys from the repository, timing each step.
-///
-/// The projection must answer both "does this check apply" and "which verdict
-/// answers it" exactly as the runners do, so it resolves each check's inputs
-/// against the same sealed tree they key by, once.
 fn derive_range_keys(
     source: RangeSource<'_>,
     phases: &mut Vec<(&'static str, Duration)>,
@@ -3402,8 +2843,6 @@ fn derive_range_keys(
     } = source;
     let checks = &contract.contract.checks;
     let extra_inputs = &contract.contract.extra_inputs;
-    // Workspace always lists the tree: runner support is verified against the
-    // evaluated code, as the cadences verify it.
     let workspace = contract.workspace_policy.is_some();
     let needs_entries = workspace || any_check_declares_inputs(checks.values());
     let entries = timed(phases, "blocking.tree_entries", || {
@@ -3414,9 +2853,6 @@ fn derive_range_keys(
     let tree_blobs = TreeBlobs { jj, repository };
     let blobs = crate::execution::inputs::WitnessedBlobs::new(&tree_blobs);
     let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
-    // A tree whose runner cannot consume the sealed declarations is refused
-    // by every Workspace cadence, so no verdict may be shown as answering its
-    // lanes, borrowed or otherwise.
     let runner_refusal = timed(phases, "blocking.runner_support", || {
         workspace
             .then(|| {
@@ -3445,9 +2881,6 @@ fn derive_range_keys(
                 .ok()
         })
     });
-    // A base-relative check is keyed by the change it was measured against,
-    // so the projection asks with the same change the runners planned with;
-    // without one it can name no such verdict.
     let needs_base_entries = checks
         .keys()
         .any(|name| crate::execution::checks::needs_executor_base_content(name));
@@ -3463,9 +2896,6 @@ fn derive_range_keys(
             )
         })
     });
-    // A base-subtracting check is keyed by whether it is judged against a
-    // distinct base, as the runners key it; the base's set is read when its
-    // rows are judged, not here.
     let lint = timed(phases, "blocking.lint_baseline", || {
         use crate::execution::lint_baseline::{
             lint_baseline_keys, BaselineGoverning, LintBaselineSource,
@@ -3512,9 +2942,6 @@ fn derive_range_keys(
             basis,
             semantics,
         );
-        // Workspace lanes are keyed by the sealed effective policy and runner
-        // declarations the review wave keys them by; the store revision itself
-        // is deliberately not part of the key.
         if let Some(policy) = &contract.workspace_policy {
             for (name, hash) in &mut input_hashes {
                 *hash = crate::execution::check_identity::workspace_input_hash(
@@ -3548,9 +2975,6 @@ fn derive_range_keys(
         }
         hashes
     });
-    // A rebuild that changes check semantics re-keys every check, so the
-    // head's own evaluations an earlier build recorded are found under the
-    // keys that build made.
     let earlier_builds = timed(phases, "blocking.earlier_builds", || {
         match (&head_tree, &runner_refusal) {
             (Some(tree_hash), None) => {
@@ -3593,10 +3017,6 @@ fn derive_range_keys(
     }
 }
 
-/// The keys each earlier check-semantics identity that recorded a verdict at
-/// `tree_hash` made for a head's checks, newest first. `hashes_under` is the
-/// derivation the current build's keys come from, asked under another
-/// identity, so an earlier key differs from the current one in that alone.
 pub(crate) fn earlier_semantics_keys(
     db: &Arc<LocalDb>,
     project_id: &str,
@@ -3618,8 +3038,6 @@ pub(crate) fn earlier_semantics_keys(
     .collect())
 }
 
-/// Current evidence has one authority. Missing coordinates or a failed lookup
-/// yield no rows, never the job's historical last result or an equal-patch row.
 fn current_verdict_rows(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -3641,27 +3059,15 @@ fn rows_by_name(rows: Vec<LaneRow>) -> HashMap<String, LaneRow> {
         .collect()
 }
 
-/// What answered each lane: its verdict row by check name, and, for a verdict
-/// carried from an earlier head, the head it was recorded on.
 #[derive(Default)]
 struct LaneVerdicts {
     rows: HashMap<String, LaneRow>,
     verified_on: HashMap<String, VerifiedHead>,
     attributions: HashMap<String, BaseAttribution>,
-    /// The handoff lanes the job filed, for a projection of its live head;
-    /// `None` for a retired node, whose rowless handoff lane is simply not
-    /// applicable.
     handoff: Option<crate::execution::checks::handoff::HandoffLanes>,
-    /// The paths the projected range changes ([`RangeKeys::changed_paths`]);
-    /// `None` for a projection that did not derive its range.
     changed_paths: Option<Arc<BTreeSet<String>>>,
 }
 
-/// One status row per configured check, in name order, from what the branch
-/// resolved: the verdicts that answered its lanes, which checks apply (`None`
-/// when that could not be decided), the fabric request each lane was
-/// submitted as, and the running review wave's board, once it has published
-/// one.
 #[allow(clippy::too_many_arguments)]
 async fn project_compile_holds(
     db: &LocalDb,
@@ -3680,8 +3086,6 @@ async fn project_compile_holds(
         else {
             continue;
         };
-        // A hold replaces the inherited cache answer, not work actually
-        // running or a newer independent verdict on this tree.
         if status.state == NodeCheckState::Running
             || status.failure_kind.as_deref()
                 == Some(CheckFailureKind::UnknownExecutorName.as_str())
@@ -3754,13 +3158,6 @@ fn assemble_statuses(
         .map(|name| {
             let check = checks.get(&name).expect("name came from checks map");
 
-            // A review check does not apply when the impact gate excluded it
-            // from this tree's plan; it will never run, so it is neither
-            // running nor pending. No branch wave runs a main-only check, so
-            // without a row it is not applicable here either, and says why.
-            // Nor does any wave run a handoff check: without a row it says
-            // when it runs, or which head it last ran on, and like a main-only
-            // lane it neither holds a wait open nor counts as missing.
             let main_only = check.when == CheckWhen::Main;
             let impact_excluded = applicable_names.is_some_and(|names| !names.contains(&name));
             let handoff_notice = (check.when == CheckWhen::Handoff && !impact_excluded)
@@ -3776,9 +3173,6 @@ fn assemble_statuses(
                 .flatten();
             let not_applicable = main_only || check.when == CheckWhen::Handoff || impact_excluded;
 
-            // `LaneEvidence::Recorded` outranks everything below, and this
-            // returns before the `started` probe so a lane that already holds
-            // a verdict never pays for a filesystem check it cannot use.
             if let Some(lane) = rows_by_name.get(&name) {
                 let row = &lane.row;
                 let mut status = status_from_row(
@@ -3801,8 +3195,6 @@ fn assemble_statuses(
                     .collect();
                 status.notice = (!notes.is_empty()).then(|| notes.join("; "));
                 if let Some(held) = &lane.held {
-                    // Held, not red: the breaker's count is the lane's
-                    // suppression, and its sentence says what releases it.
                     status.suppressed_after = Some(held.streak());
                     status.notice = Some(format!(
                         "Not run: {}.",
@@ -3812,12 +3204,6 @@ fn assemble_statuses(
                 return status;
             }
 
-            // Every lane is its own request. The board supplies that request's
-            // state, so a sibling's runner or dispatch report cannot become its
-            // blocker or machine. A review lane reads the turn's board; a write
-            // lane reads the newest write wave in flight that plans it. Before
-            // its board is published every lane is pending, never `running`:
-            // a wave in flight says nothing about whether a machine has a lane.
             let write_board = (cadence.write && check.when == CheckWhen::Write && !not_applicable)
                 .then(|| orch.write_wave_boards.lane(job_id, &name))
                 .flatten();
@@ -3833,7 +3219,6 @@ fn assemble_statuses(
             let state = match lane_evidence(false, not_applicable, started) {
                 LaneEvidence::NotApplicable => NodeCheckState::NotApplicable,
                 LaneEvidence::Running => NodeCheckState::Running,
-                // `Recorded` is unreachable here: the row arm returned above.
                 LaneEvidence::Recorded | LaneEvidence::Pending => NodeCheckState::Pending,
             };
 
@@ -3886,7 +3271,6 @@ fn assemble_statuses(
         .collect()
 }
 
-/// What a main-only lane with no verdict on this head says in place of one.
 pub(crate) fn main_only_notice(name: &str) -> String {
     format!(
         "main cadence only: runs on the default branch after merges; \
@@ -3895,9 +3279,6 @@ pub(crate) fn main_only_notice(name: &str) -> String {
     )
 }
 
-/// The one line a settled resume gives every main-only lane that has no
-/// verdict on this head: their names, then the remedy [`main_only_notice`]
-/// gives each lane on its own, said once for all of them.
 pub(crate) fn main_only_rollup(names: &[&str]) -> String {
     format!(
         "main cadence only ({}): {} \u{2014} these run on the default branch after merges; \
@@ -3908,9 +3289,6 @@ pub(crate) fn main_only_rollup(names: &[&str]) -> String {
     )
 }
 
-// Review logs are retained across waves and replaced only when a placement
-// group completes. Until a current observation exists, the job/member path can
-// still belong to an earlier wave; only write checks stream into it live.
 fn unrecorded_output_tail(
     when: CheckWhen,
     started: bool,
@@ -3923,16 +3301,6 @@ fn unrecorded_output_tail(
     }
 }
 
-/// Mark every row reached from another tree as `cached`.
-///
-/// A row from another tree reaches a head only as the verdict reuse would serve
-/// for the check's input hash ([`head_verdicts`]). That verdict is true of this
-/// head — the check's inputs are byte-identical — but it was not produced here,
-/// and the surface
-/// must say so: a reused verdict that rendered as fresh would tell a reader the
-/// head was exercised when it was not. The stored flag cannot say this on its
-/// own, because the source row of a reuse is a fresh write (`cached = 0`) and the
-/// reuse itself records only a commit alias.
 fn attribute_reuse(mut rows: Vec<LaneRow>, head_tree_hash: &str) -> Vec<LaneRow> {
     for lane in &mut rows {
         if lane.row.tree_hash != head_tree_hash {
@@ -3942,36 +3310,11 @@ fn attribute_reuse(mut rows: Vec<LaneRow>, head_tree_hash: &str) -> Vec<LaneRow>
     rows
 }
 
-/// What a lane knows about one check, in the order the answers outrank each
-/// other.
-///
-/// The one ordering decision worth stating is `Recorded` over `NotApplicable`.
-/// It matters in exactly one situation: a check the impact gate would NOT have
-/// selected for this node's diff, whose verdict some other evaluation of the
-/// IDENTICAL tree already recorded. A whole-tree default-branch attestation is
-/// the case that actually happens — it plans over the entire tree, so it records
-/// verdicts for checks no particular diff would select.
-///
-/// The verdict wins. `NotApplicable` asserts that a check will never run and has
-/// nothing to say about this head, and that is simply false once evidence keyed
-/// to this head exists. Lanes are read by the check's input hash at this head,
-/// so such a verdict is true of this head by construction: same inputs, same
-/// result. The impact gate decides what to RUN; it does not decide what is true.
-///
-/// The consequence is deliberate and should not surprise a reader of `/checks`:
-/// a lane can carry a real verdict — including a red — for a check this node's
-/// own change would not have selected, and a settle-wait will report it. That is
-/// a fact about the tree the node is sitting on, which is the question a lane
-/// answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaneEvidence {
-    /// A verdict recorded against this node's sealed tree.
     Recorded,
-    /// The impact gate excluded this check from the tree's plan.
     NotApplicable,
-    /// A wave has started this check and it has not returned.
     Running,
-    /// Selected, with nothing back yet.
     Pending,
 }
 
@@ -4010,9 +3353,6 @@ fn status_from_row(
         .as_ref()
         .map(|p| p.failures.iter().map(|f| f.name.clone()).collect())
         .unwrap_or_default();
-    // A timeout has no failing tests to name; surface the tests still running
-    // when it was killed (nextest SLOW lines) so the wake detail answers "what
-    // was it doing when it died?".
     if failure_kind == Some(CheckFailureKind::TimedOut) && failure_names.is_empty() {
         failure_names = extract_running_tests(&row.output_tail);
     }
@@ -4025,8 +3365,6 @@ fn status_from_row(
         ))
         .filter(|s| !s.trim().is_empty())
     };
-    // A lane never offered to placement holds no verdict either way, so it reads
-    // as unverified rather than as a red, and it has no run to time.
     let attempted_nothing = failure_kind.is_some_and(CheckFailureKind::attempted_nothing);
     let expects_enumeration = command.map(crate::execution::check_parsers::is_test_runner_command);
     let evidence = row_evidence(row, parsed.as_ref(), expects_enumeration);
@@ -4106,7 +3444,6 @@ fn status_from_row(
     }
 }
 
-/// The fast-tier label for a lane whose stored parse declared `selection: fast`.
 fn status_fast_tier_label(status: &NodeCheckStatus) -> Option<String> {
     (status.selection.as_deref() == Some(crate::execution::check_parsers::FAST_TIER_SELECTION))
         .then(|| {
@@ -4134,8 +3471,6 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
     if status.is_compile_held() {
         return status.notice.clone();
     }
-    // Checked ahead of suppression: a head row that was bounded earlier and is
-    // now not attempted at all says the newer, more useful thing.
     if status.failure_kind.as_deref() == Some(CheckFailureKind::UnknownExecutorName.as_str()) {
         return Some(annotation_with_notice(
             configuration_warning(status.output_tail.as_deref()).to_string(),
@@ -4154,9 +3489,6 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
             status,
         ));
     }
-    // A suppressed check produced no verdict at this tree — Cairn declined to run
-    // it. Every arm below describes a verdict, so saying any of them here would
-    // dress the absence of a result up as one.
     if status.suppressed_after.is_some() {
         return Some(annotation_with_notice("suppressed".to_string(), status));
     }
@@ -4196,8 +3528,6 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
             parts.push(format!("unverified — {reason}"));
         }
         NodeCheckState::Passed => {
-            // Only a test runner's tallies are test counts. A lint or typecheck
-            // parse carries zeros there, which would read as "no tests matched".
             let test_counts = match (status.parser.as_deref(), status.passed, status.failed) {
                 (Some(parser), Some(passed), Some(failed)) if is_test_runner_parser(parser) => {
                     Some((passed, failed))
@@ -4205,16 +3535,9 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
                 _ => None,
             };
             if let Some(label) = status_fast_tier_label(status) {
-                // A fast-tier green covers the change's own tests and every
-                // test that fit the budget, never the whole suite; its label
-                // says so in place of the bare test count.
                 parts.push(label);
             } else if let Some((passed, failed)) = test_counts {
                 let total = passed + failed;
-                // Mirrors `execution::checks::summary_annotation`: a skipped test
-                // never disappears into a green, and a suite that skipped itself
-                // entirely reads differently from one whose selector matched
-                // nothing (CAIRN-3164).
                 let skipped = status.skipped.unwrap_or(0);
                 match (total, skipped) {
                     (0, 0) => parts.push("no tests matched the change".to_string()),
@@ -4243,7 +3566,6 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
             ) {
                 parts.push(annotation);
             }
-            // A red fast-tier lane still names what it did not judge.
             if let Some(label) = status_fast_tier_label(status) {
                 parts.push(label);
             }
@@ -4276,10 +3598,6 @@ pub(crate) fn format_status_annotation(status: &NodeCheckStatus) -> Option<Strin
     }
 }
 
-/// An unverified lane's words after its name, as every lane line prints them.
-/// [`format_status_annotation`] already leads an unverified lane's annotation
-/// with `unverified — `, so that is said once; an annotation that does not
-/// (a compile-held or suppressed lane's notice) gains the prefix.
 pub(crate) fn unverified_words(annotation: Option<&str>) -> String {
     match annotation {
         Some(annotation) if annotation.starts_with("unverified") => annotation.to_string(),
@@ -4293,9 +3611,6 @@ fn short_commit(commit: &str) -> &str {
 }
 
 impl NodeCheckStatus {
-    /// ` <citation>` for a lane line to end with, or nothing for a lane whose
-    /// verdict has no observation (not applicable, main cadence only, still
-    /// running, or an infrastructure row).
     pub(crate) fn citation_suffix(&self) -> String {
         self.citation
             .as_deref()
@@ -4304,8 +3619,6 @@ impl NodeCheckStatus {
     }
 }
 
-/// An observation's citation, in the form its own page prints:
-/// `[rust-tests@060f1aee6d16](cairn://p/cairn/check-observations/269246)`.
 pub(crate) fn observation_citation(
     project_key: &str,
     check_name: &str,
@@ -4319,13 +3632,10 @@ pub(crate) fn observation_citation(
     )
 }
 
-/// The citation columns of `n` listed observations of a project (`?1`), the
-/// ids bound one per placeholder so each is one seek on the unique `id` index.
-/// Read through `json_each`, Turso walks the project's whole ledger through
-/// `(project_id, number)` instead, which on 221k observations held the runtime
-/// for tens of seconds per call.
-/// `+project_id` keeps the planner off `idx_check_result_observations_number`,
-/// which it otherwise prefers to the `id` key and walks the project's ledger.
+// WHY: through `json_each` or a bare `project_id` filter, Turso walks the
+// project's whole ledger by `(project_id, number)` (tens of seconds at 221k
+// observations); one placeholder per id and `+project_id` keep each id a seek on
+// the unique `id` index.
 fn observation_citations_sql(n: usize) -> String {
     format!(
         "SELECT id, check_name, commit_sha, number FROM check_result_observations
@@ -4334,10 +3644,6 @@ fn observation_citations_sql(n: usize) -> String {
     )
 }
 
-/// Each named observation's citation, by observation id. An id the project's
-/// ledger does not hold (or holds without a number) is absent, and an
-/// unreadable ledger answers with none: a lane line without its citation is
-/// still a true line.
 pub(crate) async fn observation_citations(
     db: &LocalDb,
     project_id: &str,
@@ -4376,8 +3682,6 @@ pub(crate) async fn observation_citations(
     .unwrap_or_default()
 }
 
-/// Fill each lane's [`NodeCheckStatus::citation`] from the observation its
-/// verdict projects, in one read.
 async fn cite_observations(db: &LocalDb, coords: &JobCoords, statuses: &mut [NodeCheckStatus]) {
     let ids = statuses
         .iter()
@@ -4392,8 +3696,6 @@ async fn cite_observations(db: &LocalDb, coords: &JobCoords, statuses: &mut [Nod
     }
 }
 
-/// The line a not-placeable lane renders as: the fleet's first sentence of why,
-/// and when it will run. The machine inventory after it stays in the stored row.
 fn not_placeable_annotation(output_tail: Option<&str>) -> String {
     let why = output_tail
         .and_then(|tail| tail.split(". ").next())
@@ -4403,9 +3705,6 @@ fn not_placeable_annotation(output_tail: Option<&str>) -> String {
     format!("not placeable — {why}; runs when a machine that satisfies it attaches")
 }
 
-/// The line a lane renders as while the project's config does not load in
-/// this build. Why it does not load is in the stored row, and in the refusal
-/// every batch in the project gets.
 const UNREADABLE_CONFIG_ANNOTATION: &str =
     "not run — this build cannot read the project's .cairn/config.yaml; runs once it loads";
 
@@ -4427,42 +3726,10 @@ fn row_attempted_nothing(row: &CheckResultCacheEntry) -> bool {
         .is_some_and(CheckFailureKind::attempted_nothing)
 }
 
-/// Failing lanes, and lanes without a verdict, that get their own detail line in
-/// a wake body before the rest are rolled up by name. A wake is read at the top
-/// of a resume prompt: it names the reds and stops, and `/checks` holds the
-/// complete listing.
 const WAKE_DETAILED_FAILURES: usize = 4;
-/// Trailing chars of a failing lane's output kept when the lane named no failing
-/// test. Without it such a lane — a compiler, a linter, a build — would say only
-/// that it failed, which is the thing this body exists to stop doing.
 const WAKE_EXCERPT_CHARS: usize = 600;
-/// Check names listed in a wake's green roll-up before it collapses to a count.
 const WAKE_ROLLUP_NAMES: usize = 12;
 
-/// The body a delivered `turn-checks:` attention push carries: the verdicts
-/// themselves, so a woken agent reads WHAT failed instead of a pointer to where
-/// the answer lives. `None` when no wave has recorded a plan for this job
-/// ([`latest_recorded_wave_plan`]), the job has no branch, or the plan's head
-/// holds nothing to report, which leaves the caller its reference-only line.
-///
-/// It speaks about the head the newest recorded wave plan judged, with that
-/// head's verdicts read by [`plan_verdict_rows`], the same read the live and
-/// retired `/checks` projections answer their lanes with. A row any job on the
-/// branch recorded at the head's tree counts (a sub-agent's write-cadence lane,
-/// a check request), and so does the verdict reuse would serve for a check's
-/// input hash; a row this job recorded on another tree never does. A check the
-/// plan selected with no verdict at the head is reported as without one
-/// ([`head_wake_lanes`]). Every `turn-checks:` push is written by a wave after
-/// it recorded its plan, so that plan is the one the push is about.
-///
-/// Deliberately NOT [`node_check_statuses`]. That resolves the live tree hash,
-/// the base fork point and the whole impact plan (jj, plus `cargo metadata` for
-/// target expansion) — seconds of work on a busy repository, taken while resume
-/// assembly holds the launch lock. The recorded plan already carries the head,
-/// its tree, every check's input hash and what applies, so the wake pays a few
-/// indexed queries and no VCS work. When the branch has moved since the wave
-/// planned, the wake still speaks about the head that wave judged; the URI in
-/// the wake header is the live surface.
 pub(crate) async fn check_wake_body(orch: &Orchestrator, job_id: &str) -> Option<String> {
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -4502,11 +3769,6 @@ pub(crate) async fn check_wake_body(orch: &Orchestrator, job_id: &str) -> Option
     )
 }
 
-/// The review lanes of `plan`'s head that main's compile break holds, each
-/// with its hold line, taken out of `lanes` and `unanswered` so a wake names
-/// the hold instead of an inherited row or a bare missing verdict. A row
-/// recorded at or after the hold answers its lane, as on `/checks`
-/// ([`project_compile_holds`]).
 async fn wake_compile_holds(
     db: &LocalDb,
     job_id: &str,
@@ -4549,13 +3811,6 @@ async fn wake_compile_holds(
     held
 }
 
-/// The lanes a wake reports for `plan`'s head, decided as the live projection
-/// ([`assemble_statuses`]) decides them from the same rows: every check the
-/// plan declares that holds a row at the head, whether or not the change
-/// selected it (a recorded verdict outranks the impact gate, [`LaneEvidence`]),
-/// and, by name, every review or write check the plan selected that holds
-/// none. A selected check with no row has no verdict at this head, whatever
-/// another tree recorded for it.
 fn head_wake_lanes(plan: &WavePlan, rows: Vec<LaneRow>) -> (Vec<LaneRow>, Vec<String>) {
     let lanes: Vec<LaneRow> = rows
         .into_iter()
@@ -4575,9 +3830,6 @@ fn head_wake_lanes(plan: &WavePlan, rows: Vec<LaneRow>) -> (Vec<LaneRow>, Vec<St
     (lanes, unanswered)
 }
 
-/// The base attribution of every failing test lane a wake reports, against
-/// the base its wave planned on. Empty when no lane is a test runner's red,
-/// which costs one pass over the rows already read.
 async fn wake_attributions(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4600,25 +3852,13 @@ async fn wake_attributions(
     .await
 }
 
-/// The lanes the newest settled wave for a job planned and Cairn cancelled
-/// before they produced a verdict, as that wave recorded them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WaveCancellations {
     pub(crate) lanes: Vec<crate::execution::checks_turn_end::CancelledLane>,
-    /// When the wave settled, in unix ms. A row recorded after it answers its
-    /// lane, at whatever inputs.
     pub(crate) settled_at: i64,
-    /// Whether the runner's stop cut the wave short, so the next boot re-runs
-    /// it rather than the next wave for the tree.
     pub(crate) by_restart: bool,
 }
 
-/// The cancellations of the newest wave that answered for its head or says
-/// why it could not: one that `completed` (and so cancelled nothing) or one
-/// that recorded cancelled lanes. A wave still running, or one withdrawn
-/// before its lanes ran, says nothing about lanes an earlier wave left without
-/// a verdict, so it is passed over; a newer completed wave clears them.
-/// `None` when the newest such wave cancelled nothing.
 async fn latest_wave_cancellations(
     db: &LocalDb,
     job_id: &str,
@@ -4654,11 +3894,6 @@ async fn latest_wave_cancellations(
     }))
 }
 
-/// The newest plan a wave for `job_id` recorded. A row whose `plan_json` has
-/// no head is not a plan: a wave whose best-effort plan record failed and
-/// that then recorded a durability error holds only `durabilityErrors`
-/// there, and it must not hide the plan an earlier wave did record.
-/// [`retired_node_in`] selects its plan by the same rule.
 async fn latest_recorded_wave_plan(
     db: &LocalDb,
     job_id: &str,
@@ -4681,34 +3916,6 @@ async fn latest_recorded_wave_plan(
         .map_err(|error| error.to_string())
 }
 
-/// Pure renderer for [`check_wake_body`], so the shape a wake speaks in is
-/// unit-tested without a database.
-///
-/// Every lane lands in exactly one bucket by [`entry_existence`], the same
-/// classification the turn-end checks section and the merge gate use: a
-/// verdict is passing or failing, and a lane that ended without one (killed,
-/// suppressed, an empty selection, a substrate failure) is listed as itself
-/// and counted in neither. The headline's failing count is therefore only ever
-/// reds about the change, and the passing list only ever greens that judged it.
-///
-/// `unanswered` names the selected lanes with no row at the head. Each is
-/// listed as having no verdict recorded there and counted without a verdict,
-/// so "all N passing" means every lane the head owes holds a passing verdict.
-///
-/// A red test lane in `attributions` whose every failure the exact base
-/// accounts for (red there too, or intermittent on main) is red, and listed,
-/// but not counted as failing. One with any failure that passed at base, that
-/// a stale row or no row answered, is counted as failing.
-///
-/// A check in `unsupported` is listed by its notice, exactly as `/checks` lists
-/// it, and whatever row it last recorded is set aside: that row is about a tree
-/// before the head, and the head has no verdict for it, red or green.
-///
-/// A lane the newest settled wave records as `cancelled` is the same case: a
-/// cancellation writes no row, so the lane's newest row is an earlier tree's.
-/// Unless a row has answered it since (one at the inputs the wave planned, or
-/// one recorded after the wave settled), the lane is listed as cancelled and
-/// counted without a verdict, and its earlier row is set aside.
 pub(crate) fn format_check_wake_body(
     lanes: &[LaneRow],
     unanswered: &[String],
@@ -4767,8 +3974,6 @@ pub(crate) fn format_check_wake_body(
     let mut configuration_warnings = Vec::new();
     for lane in &lanes {
         let row = &lane.row;
-        // Never offered to placement: listed by why, apart from every bucket
-        // that counts a run.
         if row_attempted_nothing(row) {
             if row_kind_is(row, CheckFailureKind::UnknownExecutorName) {
                 configuration_warnings.push(row);
@@ -4842,7 +4047,6 @@ pub(crate) fn format_check_wake_body(
             "Project checks on this node: {failed} of {judged} failing, {silent} without a verdict.\n"
         ),
     };
-    // Charged reds first: the lanes the headline counts.
     let reds: Vec<&CheckResultCacheEntry> = failing.iter().chain(&uncharged).copied().collect();
     for row in reds.iter().take(WAKE_DETAILED_FAILURES) {
         out.push_str(&format!(
@@ -4952,9 +4156,6 @@ pub(crate) fn format_check_wake_body(
     Some(out)
 }
 
-/// Why a stored result's plan audit did not judge its run, when it did not. A
-/// wake reads every lane's row, and a Rust lane's result is large, so one that
-/// cannot say so is not parsed.
 fn plan_audit_not_evaluated(target_results_json: Option<&str>) -> Option<String> {
     let json = target_results_json.filter(|json| json.contains("\"not-evaluated\""))?;
     serde_json::from_str::<ParsedCheckResult>(json)
@@ -4962,9 +4163,6 @@ fn plan_audit_not_evaluated(target_results_json: Option<&str>) -> Option<String>
         .plan_audit_not_evaluated()
 }
 
-/// What a lane that ended without a verdict says for itself in a wake body:
-/// what kept it from judging the change. Never a verdict sentence, which would
-/// send the reader after a failure the change did not cause.
 fn wake_no_verdict_detail(row: &CheckResultCacheEntry, existence: &LaneExistence) -> String {
     match existence {
         LaneExistence::Breaker { after } => {
@@ -4992,11 +4190,6 @@ fn wake_no_verdict_detail(row: &CheckResultCacheEntry, existence: &LaneExistence
     }
 }
 
-/// What one failing lane, or one that died, says for itself in a wake body: the
-/// sentence for how it ended, then the concrete failures — named tests when the
-/// runner named them, and the tail of the output when it did not. Named tests
-/// with an `attribution` are listed by bucket under a tally of how many are the
-/// branch's.
 fn wake_failure_detail(
     row: &CheckResultCacheEntry,
     attribution: Option<&BaseAttribution>,
@@ -5026,11 +4219,6 @@ fn wake_failure_detail(
     )
     .unwrap_or_else(|| format!("exit {}", row.exit_code));
 
-    // Named failures ARE the answer to "what broke", and a timeout has already
-    // spent its names on the still-running list. A check's own report follows
-    // the names, since it carries the verdict headers and pre-existing count the
-    // names alone do not. The output tail is the fallback for a lane that named
-    // nothing at all.
     let named = kind != Some(CheckFailureKind::TimedOut) && !names.is_empty();
     let header = match attribution.filter(|_| named) {
         Some(attribution) => {
@@ -5066,16 +4254,6 @@ fn wake_failure_detail(
     format!("{header}\n{indented}")
 }
 
-/// The sentence a FAILING lane renders as, written from recorded facts alone.
-///
-/// Shared by the `/checks` lane annotation and the attention wake body so a red
-/// is described the same way wherever it is read: the wake that rouses the author
-/// and the listing they open next must not disagree about what happened.
-/// `None` when the row carries neither a classified death nor a test tally — the
-/// caller then says what it can (an exit code) rather than inventing a verdict.
-///
-/// `names` are the failing test names, or — for a timeout, which has none — the
-/// tests still running when the check was killed.
 pub(crate) fn failed_annotation(
     failure_kind: Option<CheckFailureKind>,
     duration_ms: Option<i64>,
@@ -5085,9 +4263,6 @@ pub(crate) fn failed_annotation(
     names: &[String],
 ) -> Option<String> {
     if let Some(kind) = failure_kind {
-        // A classified death renders AS itself ("timed out after 30m",
-        // "failed to spawn"), never a bare "N of M failed" the agent
-        // would chase into tests that never failed.
         let mut s = if kind == CheckFailureKind::RunnerError {
             match passed.unwrap_or(0) {
                 0 => "test runner failed before reporting tests".to_string(),
@@ -5109,9 +4284,6 @@ pub(crate) fn failed_annotation(
     let (Some(failed), Some(passed)) = (failed, passed) else {
         return None;
     };
-    // Mirrors `execution::checks::summary_annotation`: a file that failed to
-    // collect ran no test, so it is counted as itself rather than folded into an
-    // assertion tally that would read "0 of 881 failed".
     let suites = suite_failures.unwrap_or(0);
     let mut segments = Vec::new();
     let audit = names
@@ -5137,7 +4309,6 @@ pub(crate) fn failed_annotation(
     Some(segments.join(", "))
 }
 
-/// Comma-join check or test names, capped so a wide fan-out doesn't flood a line.
 pub(crate) fn join_capped(names: &[String], max: usize) -> String {
     let shown: Vec<&str> = names.iter().take(max).map(String::as_str).collect();
     let more = names.len().saturating_sub(shown.len());
@@ -5206,7 +4377,6 @@ mod kani_proofs {
                 ["full", "filtered", "empty", "unknown"][usize::from(selection)],
             ),
             complete: kani::any(),
-            // Widen before production sums the counts; overflow is outside this domain.
             passed: usize::from(kani::any::<u16>()),
             failed: usize::from(kani::any::<u16>()),
             skipped: usize::from(kani::any::<u16>()),
@@ -5253,7 +4423,6 @@ mod kani_proofs {
         );
     }
 
-    // Run explicitly by harness name, never as the positive verification command.
     #[kani::proof]
     #[kani::unwind(64)]
     fn exit_zero_alone_is_verified_negative_control() {
@@ -5271,9 +4440,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    /// A lane's citation is read from its project's own ledger: an observation
-    /// another project numbered, or one never numbered, is cited nowhere. The
-    /// read seeks each listed id rather than walking the project's ledger.
     #[tokio::test]
     async fn citations_name_each_numbered_observation_of_the_project_only() {
         let db = cairn_core_base::storage::migrated_test_db("citations.db").await;
@@ -5304,7 +4470,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // Only an insert that bypasses the numbering trigger leaves a NULL number.
         db.execute_script(format!(
             "DROP TRIGGER check_result_observations_number;
              {COLUMNS} ('unnumbered','p','060f1aee6d1690b4a17493abe12558ad51027309','t','rust-tests','i','e',0,'passed',1,1,1,1,1,1,'review','');"
@@ -5422,10 +4587,6 @@ mod tests {
         assert_eq!(json["notice"], serde_json::Value::String(notice));
     }
 
-    /// A wave records its plan as JSON, and both the live and the retired
-    /// projection list the plan's unsupported checks. The recorded form must
-    /// keep each declared entry, which the lane reads `when` and `policy` from,
-    /// and a plan recorded before the field existed must still read.
     #[test]
     fn a_recorded_wave_plan_keeps_the_checks_this_build_cannot_run() {
         let mut older = crate::models::CheckVocabulary::this_build();
@@ -5464,9 +4625,6 @@ mod tests {
         assert!(before_the_field.unsupported.is_empty());
     }
 
-    /// Every observer polling a running wave at once shares one computation:
-    /// the fleet overlay, the PR view, and each window's own query key all
-    /// resolve to the same job, which is where the fan-out is cut.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_live_polls_for_one_job_compute_once() {
         let cache = Arc::new(NodeCheckStatusCache::default());
@@ -5496,8 +4654,6 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Settlement advances the generation, so the next read, live or not,
-        // never serves the live value.
         cache.invalidate("job", "check-settlement");
         cache
             .get_or_compute("job", || {
@@ -5608,9 +4764,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 5);
     }
 
-    /// A lane shown by a verdict row names the observation that row projects,
-    /// so a record of the lane can cite its evidence; an infrastructure row
-    /// names none.
     #[test]
     fn a_lane_names_the_observation_its_verdict_row_projects() {
         let mut row = verdict_row("rust-tests", false);
@@ -5738,13 +4891,11 @@ mod tests {
         .unwrap()
     }
 
-    /// A wake body over rows that each answer their own lane.
     fn wake(rows: impl IntoIterator<Item = CheckResultCacheEntry>) -> Option<String> {
         let lanes: Vec<LaneRow> = rows.into_iter().map(LaneRow::from).collect();
         format_check_wake_body(&lanes, &[], &[], &BTreeMap::new(), &HashMap::new(), None)
     }
 
-    /// A row that ended without a verdict, recorded `ran_at` after the epoch.
     fn died_row(name: &str, kind: CheckFailureKind, ran_at: i64) -> CheckResultCacheEntry {
         CheckResultCacheEntry {
             source_observation_id: None,
@@ -5757,9 +4908,6 @@ mod tests {
         }
     }
 
-    /// The ruling on cairn/4650: for one lane at one set of inputs, an answer
-    /// outranks any attempt that produced none, in either order of arrival, and
-    /// the attempt is kept beside it only when it came after.
     #[test]
     fn a_verdict_outranks_a_newer_attempt_without_one_in_either_order() {
         let pass = CheckResultCacheEntry {
@@ -5810,10 +4958,6 @@ mod tests {
         assert_eq!(lane.row, newer_pass, "between answers, the newer wins");
     }
 
-    /// Ties and repeated attempts under the same ruling: arrival order breaks a
-    /// tie in either class, the attempt reported beside an answer is the latest
-    /// one, and an attempt recorded at the answer's own instant did not come
-    /// after it.
     #[test]
     fn ties_go_to_the_first_arrival_and_only_a_strictly_newer_attempt_is_kept() {
         let at = |row: CheckResultCacheEntry, ran_at: i64| CheckResultCacheEntry {
@@ -5861,8 +5005,6 @@ mod tests {
         );
     }
 
-    /// A compiler or linter names no test, so without its output tail the lane
-    /// would say only that it failed — the pointer-shaped wake this replaced.
     #[test]
     fn a_lane_that_named_no_failure_carries_its_output_tail() {
         let mut failing = verdict_row("typecheck", false);
@@ -5877,8 +5019,6 @@ mod tests {
         );
     }
 
-    /// Green rides along passively, so it costs no turn — but it still says what
-    /// it covered rather than sending the reader to a resource.
     #[test]
     fn a_clean_run_says_so_in_one_line() {
         wake([verdict_row("lint", true), verdict_row("api", true)]).unwrap();
@@ -5889,7 +5029,6 @@ mod tests {
         );
     }
 
-    /// The one classification every surface shares, case by case.
     #[test]
     fn verdict_evidence_classifies_each_shape_of_exit() {
         let nextest = |passed: usize, skipped: usize, complete: bool, selection: &str| {
@@ -5972,8 +5111,6 @@ mod tests {
         );
     }
 
-    /// The node projection classifies through the same function as the
-    /// observation read, reads no stored rows, and says when it is reused.
     #[test]
     fn a_lane_row_carries_the_shared_evidence_classification() {
         let mut row = verdict_row("rust-tests", true);
@@ -6203,10 +5340,6 @@ mod tests {
         );
     }
 
-    /// The cairn/4820 shape: a passing rust-lint row once rendered
-    /// `[unverified] unverified — no structured coverage result` because it had
-    /// no parse. With a complete result it is a plain pass, and its zero test
-    /// tallies never read as "no tests matched".
     #[test]
     fn a_complete_rust_lint_pass_reads_as_a_pass() {
         let (state, annotation) = annotate(&rust_lint_row(true, true, &[]));
@@ -6214,8 +5347,6 @@ mod tests {
         assert_eq!(annotation, "1.0s");
     }
 
-    /// tsc's `complete: false` means "not a test enumeration", so a passing
-    /// typecheck stays verified, and its pass reads as a duration.
     #[test]
     fn a_passing_typecheck_stays_verified_and_reads_as_its_duration() {
         let mut row = verdict_row("typecheck", true);
@@ -6230,8 +5361,6 @@ mod tests {
 
     const LINT_REPORT: &str = "❌ clippy: 1 finding(s) in files your diff changed (lint every file you touch)\n  b.rs:2  clippy::needless_clone  redundant clone\n  ℹ 15 finding(s) in files your diff did not change (not gating)\n❌ rustfmt: formatting drift in 1 file(s) — run `bun run fmt` to fix.\n  a.rs:1";
 
-    /// A rust-lint red whose stored excerpt is `lead` (a classification, or
-    /// nothing), the report, then compile chatter, as the lane composes it.
     fn rust_lint_red_with_report(lead: &str) -> CheckResultCacheEntry {
         let mut row = rust_lint_row(
             false,
@@ -6248,8 +5377,6 @@ mod tests {
         row
     }
 
-    /// Every renderer shows the lint's own verdict headers and pre-existing
-    /// count, not just the failure names, and none of the chatter after it.
     #[test]
     fn a_rust_lint_red_renders_its_report_on_checks_and_the_wake() {
         let row = rust_lint_red_with_report("");
@@ -6266,8 +5393,6 @@ mod tests {
         assert_eq!(status.output_tail.as_deref(), Some(LINT_REPORT));
     }
 
-    /// A classified rust-lint death keeps its classification and evidence ahead
-    /// of the report, as the stored excerpt orders them.
     #[test]
     fn a_classified_rust_lint_red_keeps_its_evidence_ahead_of_the_report() {
         let lead = "sccache corruption\nEvidence:\nmemory map must have a non-zero length\n\n";
@@ -6291,9 +5416,6 @@ mod tests {
         assert!(!excerpt.contains("Final output:"), "{excerpt}");
     }
 
-    /// A verdict reached from another tree is reused, never fresh, on the head
-    /// that renders it, green or red. The death-vs-lie seam depends on this:
-    /// a reused verdict that read as fresh would claim the head was exercised.
     #[test]
     fn a_verdict_from_another_tree_renders_cached_and_one_from_this_tree_does_not() {
         let mut foreign_green = verdict_row("rust-lint", true);
@@ -6318,7 +5440,6 @@ mod tests {
         );
     }
 
-    /// The counter is what makes a row suppressed, and only at or past the bound.
     #[test]
     fn a_row_becomes_suppressed_only_at_the_bound() {
         let mut row = CheckResultCacheEntry {
@@ -6432,8 +5553,6 @@ mod tests {
                 idle,
                 Some(LaneExistence::Complete),
             ),
-            // A script check's green carries no structured result: its exit
-            // code is the verdict.
             (
                 lane("migrations", NodeCheckState::Unverified),
                 idle,
@@ -6478,8 +5597,6 @@ mod tests {
                     UnverifiedReason::IncompleteEnumeration,
                 )),
             ),
-            // A static check whose cone held nothing the change touched had no
-            // selectable work; one that stopped before measuring decided nothing.
             (
                 rust_lint("empty", false),
                 idle,
@@ -6503,7 +5620,6 @@ mod tests {
         }
     }
 
-    /// A write-cadence wave in flight does not make a review lane pending.
     #[test]
     fn only_a_wave_of_the_lanes_own_cadence_makes_it_pending() {
         assert_eq!(
@@ -6557,7 +5673,6 @@ pub(crate) mod complete_input_projection_tests {
             }
         }
 
-        /// The keys check-semantics identity `build` makes for `head` at `tree`.
         fn hashes_under(
             &self,
             tree: &TreeFixture,
@@ -6578,8 +5693,6 @@ pub(crate) mod complete_input_projection_tests {
             )
         }
 
-        /// The key `build` makes for this fixture's check at `head` on
-        /// `platform` under `toolchain`.
         fn key_under(
             &self,
             tree: &TreeFixture,
@@ -6753,11 +5866,6 @@ pub(crate) mod complete_input_projection_tests {
         assert!(!snapshot.statuses[0].is_compile_held());
     }
 
-    /// A handoff suite with no verdict at the head says when it runs before
-    /// the node hands off, and after a base-advance replay moves the head on,
-    /// which head it last ran on and what it said there. Neither reads as
-    /// pending, absent, running or passed, so neither holds a checks wait
-    /// open or counts as a missing verdict, even while a review wave runs.
     #[tokio::test]
     async fn a_rowless_handoff_lane_renders_as_runs_at_handoff_or_not_checked_since() {
         use crate::execution::checks::handoff::{HandoffLanes, HandoffStanding};
@@ -6816,10 +5924,6 @@ pub(crate) mod complete_input_projection_tests {
         });
     }
 
-    /// cairn/4971's write half. A write wave in flight no longer makes every
-    /// applicable write lane `running`: each lane reads its own request,
-    /// queued with its hold cause while a machine has not taken it, running
-    /// with its machine once one has, and pending before its wave publishes.
     #[tokio::test]
     async fn a_write_lane_reads_its_own_request_not_the_cadence() {
         use crate::execution::checks::{CheckPhaseStatus, CheckStatusBoard};
@@ -6935,8 +6039,6 @@ pub(crate) mod complete_input_projection_tests {
         );
     }
 
-    /// No branch wave runs a main-only check, so with no row on the head its
-    /// lane must neither hold a wait open nor read as a missing verdict.
     #[tokio::test]
     async fn a_main_only_lane_without_a_row_reads_as_main_only() {
         let mut f = Fixture::new("compile").await;
@@ -6975,9 +6077,6 @@ pub(crate) mod complete_input_projection_tests {
         }
     }
 
-    // Both trees contain the identical branch-authored 0292 file. Only the
-    // base's migration directory changes: filling a gap repairs a red; adding
-    // another 0292 invalidates a green.
     #[tokio::test]
     async fn base_directory_moves_invalidate_both_old_red_and_old_green_for_gates_and_waits() {
         for passed in [false, true] {
@@ -7050,12 +6149,6 @@ pub(crate) mod complete_input_projection_tests {
         }
     }
 
-    /// Cairn rebuilt itself after a head's lane recorded a verdict (cairn/9097).
-    /// Every key names the build that made it, so this build's key no longer
-    /// finds it. Asked again under the key the earlier build made, the head's
-    /// own verdict answers the lane, red or green, and names that build. That
-    /// build's rows from another tree, platform or toolchain do not match, and
-    /// a verdict this build would reuse outranks the earlier one.
     #[tokio::test]
     async fn a_verdict_an_earlier_build_recorded_at_the_head_answers_it_after_a_rebuild() {
         use crate::execution::checks::{check_platform_identity, check_toolchain_identity};
@@ -7071,8 +6164,6 @@ pub(crate) mod complete_input_projection_tests {
                 f.observe_recorded(at, passed, id, "review", earlier);
             }
         };
-        // A row from an earlier check-semantics identity, and a legacy row
-        // that carries only the runner build id its key was made with.
         for (passed, legacy) in [(true, false), (false, false), (true, true), (false, true)] {
             let earlier = if legacy {
                 "source-v1:earlier-build"
@@ -7229,8 +6320,6 @@ pub(crate) mod complete_input_projection_tests {
             let original = f.keys(&original_tree, "original", against(&authored));
             let current = f.keys(&current_tree, "current", against(&authored));
             assert_eq!(original.input_hashes, current.input_hashes);
-            // This is old hot-index history, not an immutable observation: no
-            // definition, environment, or source-observation provenance exists.
             f.db.execute(
                 "INSERT INTO check_result_cache
                    (project_id,tree_hash,input_hash,check_name,exit_code,passed,
@@ -7321,13 +6410,6 @@ pub(crate) mod complete_input_projection_tests {
         }
     }
 
-    /// A node whose newest review wave planned head `commit-b` (tree
-    /// `tree-b`) for three selected lanes, with `typecheck` and `lint` passing
-    /// there from this job, and the keys of an earlier head on `tree-a`.
-    ///
-    /// The issue has resolved, so `/checks` answers from the recorded plan
-    /// without a checkout; the live projection answers a planned head through
-    /// the same verdict read.
     async fn wake_head_fixture(
         passing: &[&str],
     ) -> (Fixture, OwnedHeadVerdictKeys, OwnedHeadVerdictKeys) {
@@ -7397,8 +6479,6 @@ pub(crate) mod complete_input_projection_tests {
         (f, older, head)
     }
 
-    /// Records `name`'s verdict at `keys`, then files the row under `job_id`
-    /// at `ran_at`.
     async fn record_as(
         f: &mut Fixture,
         name: &str,
@@ -7423,9 +6503,6 @@ pub(crate) mod complete_input_projection_tests {
         .unwrap();
     }
 
-    /// The wake body, after asserting that its headline counts what `/checks`
-    /// shows for the same node: passing lanes, failing lanes, and every other
-    /// lane as without a verdict.
     async fn wake_agreeing_with_checks(f: &Fixture) -> String {
         let wake = check_wake_body(&f.orch, "job-a")
             .await
@@ -7452,9 +6529,6 @@ pub(crate) mod complete_input_projection_tests {
         wake
     }
 
-    /// A review lane main's compile break holds at the head is listed with its
-    /// hold line, the line `/checks` shows, and counted without a verdict as
-    /// `/checks` counts it, never as passing or as a bare missing verdict.
     #[tokio::test]
     async fn a_wake_names_a_held_lane_by_its_hold_line() {
         use crate::execution::checks_base_compile::store::{
@@ -7502,10 +6576,6 @@ pub(crate) mod complete_input_projection_tests {
         );
     }
 
-    /// Sink #923. This job's newest `rust-fmt` row is a pass on an earlier
-    /// tree; at the head, only a sibling job on the branch (a sub-agent's
-    /// write cadence) ran it, and it failed. The wake reports the head's red,
-    /// as `/checks` does, not the job's stale green.
     #[tokio::test]
     async fn a_wake_reports_a_sibling_jobs_red_at_the_head_over_this_jobs_newer_green_elsewhere() {
         let (mut f, older, head) = wake_head_fixture(&["typecheck", "lint"]).await;
@@ -7521,8 +6591,6 @@ pub(crate) mod complete_input_projection_tests {
         assert!(wake.contains("\u{2717} rust-fmt"), "{wake}");
     }
 
-    /// A selected lane whose only row is on another tree has no verdict at
-    /// the head. The wake says so rather than borrowing that tree's green.
     #[tokio::test]
     async fn a_lane_with_no_row_at_the_head_is_without_a_verdict_not_its_other_trees_green() {
         let (mut f, older, _head) = wake_head_fixture(&["typecheck", "lint"]).await;
@@ -7543,11 +6611,6 @@ pub(crate) mod complete_input_projection_tests {
         assert!(wake.contains("\u{2713} passing: lint, typecheck"), "{wake}");
     }
 
-    /// A newer wave whose best-effort plan record failed, and which then
-    /// recorded a durability error, leaves an attempt row whose `plan_json`
-    /// holds only `durabilityErrors`. That row is no plan, so the wake still
-    /// inlines the newest plan that has a head instead of falling back to the
-    /// pointer, and agrees with `/checks` about it.
     #[tokio::test]
     async fn a_newer_waves_durability_errors_without_a_plan_leave_the_wake_on_the_recorded_plan() {
         let (mut f, _older, head) = wake_head_fixture(&["typecheck", "lint"]).await;
@@ -7588,10 +6651,6 @@ mod moved_wave_projection_tests {
     use super::*;
 
     use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
-
-    // Use real store bookmarks and the live/settled selector. A completed
-    // captured result answers current consumers only through complete-input
-    // identity, never merely through an equal patch or its source head.
 
     #[tokio::test]
     async fn exact_base_conflict_hides_a_cached_green_but_coordinate_mismatches_do_not() {
@@ -7643,7 +6702,6 @@ mod moved_wave_projection_tests {
         f.observe(&keys, true, "green-before-conflict");
         let green = node_check_statuses(&f.orch, "job-a").await.unwrap();
         assert_eq!(green[0].state, NodeCheckState::Passed);
-        // Landing readiness's one-pass read answers what the two reads do.
         let read = landing_check_read(&f.orch, "job-a").await;
         assert_eq!(read.statuses.unwrap()[0].state, NodeCheckState::Passed);
         assert_eq!(read.base_conflict, None);
@@ -7670,7 +6728,6 @@ mod moved_wave_projection_tests {
                     .unwrap(),
                 head
             );
-            // No generation invalidation: the green projection is already cached.
             let blocked = node_check_statuses(&f.orch, "job-a").await.unwrap();
             let status = &blocked[0];
             assert_eq!(status.state, NodeCheckState::Pending);
@@ -7747,12 +6804,6 @@ mod moved_wave_projection_tests {
         assert!(rows[0].row.passed);
     }
 
-    /// cairn/9551. A node waits on its own lanes from inside the turn it parks.
-    /// With nothing in flight and a lane owed a verdict, the wait is refused,
-    /// since only that turn's end arms the lane's wave. While a wave is in
-    /// flight it arms, and it resolves when the wave lands, though the node's
-    /// own turn still reads as running (which holds any other waiter open).
-    /// With every verdict in hand and nothing in flight, it answers at once.
     #[tokio::test]
     async fn an_own_checks_wait_follows_its_wave_through_its_own_open_turn() {
         use crate::execution::checks_settlement::{ChecksTarget, Settlement};
@@ -7790,7 +6841,6 @@ mod moved_wave_projection_tests {
         .await
         .unwrap();
         crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
-        // The node is mid-turn: its head turn is running.
         f.db.execute_script(
             "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
                VALUES('issue-a','project-a',1,'I','active',1,1);
@@ -7851,7 +6901,6 @@ mod moved_wave_projection_tests {
         f.orch.end_write_checks("job-a");
         f.orch
             .invalidate_node_check_status("job-a", "test-own-wait");
-        // Any other waiter is still held open by the node's running turn.
         let live =
             crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
                 .await
@@ -7879,10 +6928,6 @@ mod moved_wave_projection_tests {
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer["verdict"], "passed", "{answer}");
 
-        // A task of a task the node spawned, waiting on the node's lanes
-        // (journal 1498). While the node runs, or is self-suspended on
-        // anything but that task, its turn holds them open as for anyone; once
-        // it is parked on the task, the lanes on record are the answer.
         use crate::execution::checks_settlement::node_checks_settlement_for_waiter;
         f.db.execute_script(
             "INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,parent_job_id,created_at,updated_at)
@@ -8087,8 +7132,6 @@ mod moved_wave_projection_tests {
         assert_ne!(judged.tree_hash, carried.tree_hash);
         f.observe_at_cadence(&judged, true, "write-pass", "write");
         for (passed, id) in [(true, "manual-pass"), (false, "manual-fail")] {
-            // Like the original carry, it overwrites the content-keyed row
-            // but answers no reuse lookup under the head's runtime.
             let expected = std::mem::replace(&mut f.tools, "rustc=foreign;bun=foreign".into());
             f.observe_at_cadence(&carried, passed, id, "manual");
             f.tools = expected;
@@ -8146,8 +7189,6 @@ mod moved_wave_projection_tests {
         );
         assert_eq!(snapshot["unverified"], serde_json::json!(["validate"]));
 
-        // The runner that planned the key is not necessarily the machine that
-        // executed it. A same-key run on an excluded platform cannot answer.
         f.observation_platform = "plan9".into();
         f.observe_at_cadence(&judged, true, "foreign-platform-pass", "write");
         for cache_present in [true, false] {
@@ -8165,11 +7206,6 @@ mod moved_wave_projection_tests {
         }
     }
 
-    /// cairn/8266, the squash-merge case of cairn/8067. A wave planned and ran
-    /// lanes at head A; the landing squashed A onto the target as B and
-    /// re-pointed the node's branch onto B; the issue has not resolved yet. A
-    /// waiter reading the node in that window must see A's lanes: the one with
-    /// no verdict is owed one, not excluded, and the node has not passed.
     #[tokio::test]
     async fn a_waiter_reads_the_planned_head_after_a_squash_landing_moved_the_branch() {
         let Some(bin) = jj_bin() else { return };
@@ -8278,8 +7314,6 @@ mod moved_wave_projection_tests {
         f.name = "lint-a".into();
         f.observe(&judged, true, "lint-a-pass");
 
-        // The squash lands as a new commit on the target, and the node's
-        // branch is re-pointed onto it.
         git(&repo, &["checkout", "-q", "main"]);
         git(&repo, &["merge", "-q", "--squash", "review-branch"]);
         git(&repo, &["commit", "-qm", "squash of the judged change"]);
@@ -8334,12 +7368,6 @@ mod moved_wave_projection_tests {
         );
     }
 
-    /// A head a check request carried has no wave; its requests recorded a red
-    /// and a green under the base the carry prepared it onto. A fast-forward
-    /// landing then puts the head inside its target, where its fork point is
-    /// the head itself. The page, the settlement and the merge snapshot read
-    /// both verdicts and the lane the change does not touch the same way, from
-    /// the base the preparation recorded.
     #[tokio::test]
     async fn a_request_carried_heads_verdicts_survive_a_fast_forward_landing() {
         let Some(bin) = jj_bin() else { return };
@@ -8663,12 +7691,6 @@ mod moved_wave_projection_tests {
         );
     }
 
-    /// cairn/8465. A merged node's reading lists the lanes its last wave
-    /// planned, each with what was recorded for it, and nothing else: not a
-    /// lane its head declared that the change never selected, and not one the
-    /// project configured after the merge. The project config here later gains
-    /// a lane and loses the one that passed; neither moves the reading, on the
-    /// page or in the settled wake.
     #[tokio::test]
     async fn a_retired_reading_lists_only_the_lanes_its_last_wave_planned() {
         let Some(bin) = jj_bin() else { return };
@@ -8725,7 +7747,6 @@ mod moved_wave_projection_tests {
         let store =
             cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let judged = captured_keys(&f, &jj, &store, &head, &base);
-        // The head declares four lanes; the change selected two of them.
         let plan = WavePlan {
             changed_paths: None,
             base_lint: None,
@@ -8749,12 +7770,9 @@ mod moved_wave_projection_tests {
         .await
         .unwrap();
         f.observe(&judged, true, "rust-lint-pass");
-        // A write wave after the last commit recorded a red for a lane the
-        // review plan never selected.
         f.name = "docs-fmt".into();
         f.observe(&judged, false, "docs-fmt-fail");
 
-        // After the merge the project drops the lane that passed and adds one.
         git(&repo, &["checkout", "-q", "main"]);
         std::fs::write(
             repo.join(".cairn/config.yaml"),
@@ -8763,7 +7781,6 @@ mod moved_wave_projection_tests {
         .unwrap();
         git(&repo, &["commit", "-qam", "later config"]);
 
-        // A cached live projection must not answer a retired head's lanes.
         let mut stale = test_status(
             "rust-fmt",
             "advisory",
@@ -8839,9 +7856,6 @@ mod moved_wave_projection_tests {
         }
     }
 
-    /// A base-relative check, so the projection lists the tree and diffs the
-    /// range, and two base-subtracting ones, so it keys a lint baseline per
-    /// lane.
     const RANGE_CONFIG: &str = "checks:\n  migrations:\n    command: bun run check:migrations\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: gate\n    baseRelative: true\n    impact: [src-tauri/**]\n  lint:\n    command: bun run check:lint\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n    impact: [src/**]\n  rust-lint:\n    command: bun run check:rust\n    executor: {requiredToolchains: [bun]}\n    when: review\n    policy: advisory\n    impact: [src-tauri/**]\n";
 
     struct RangeFixture {
@@ -8853,9 +7867,6 @@ mod moved_wave_projection_tests {
         base: String,
     }
 
-    /// A running node on `review-branch`, one commit past its fork from
-    /// `main`. Without `config_on_base` only the branch declares the checks,
-    /// so the base's lint key names an absence.
     async fn range_fixture(config_on_base: bool) -> Option<RangeFixture> {
         let bin = jj_bin()?;
         let mut f = Fixture::new("migrations").await;
@@ -8916,9 +7927,6 @@ mod moved_wave_projection_tests {
         })
     }
 
-    /// The project-wide fan-out invalidates every job's projection whenever
-    /// any check result lands. An unchanged range must answer those
-    /// recomputations from its remembered keys, with no repository read.
     #[tokio::test]
     async fn an_unchanged_range_derives_its_keys_once_across_invalidations() {
         let Some(RangeFixture { f, store, .. }) = range_fixture(true).await else {
@@ -8939,8 +7947,6 @@ mod moved_wave_projection_tests {
         }
     }
 
-    /// The keys are remembered, the verdicts are not: a result recorded at an
-    /// unchanged range shows on the next computation without a derivation.
     #[tokio::test]
     async fn a_new_verdict_at_an_unchanged_range_shows_without_rederiving() {
         let Some(RangeFixture {
@@ -8973,10 +7979,6 @@ mod moved_wave_projection_tests {
         assert_eq!(cairn_core_base::jj::repository_reads(&store), reads);
     }
 
-    /// A wave holds the node before its plan is published, or while it
-    /// releases its slot after its lanes settled. A verdict already recorded
-    /// at the head's keys answers its lane throughout; the merge gate reads
-    /// this projection, so a pending lane here would refuse a ready landing.
     #[tokio::test]
     async fn a_recorded_verdict_shows_while_a_wave_holds_the_node_without_a_plan() {
         for turn_end in [false, true] {
@@ -9027,11 +8029,6 @@ mod moved_wave_projection_tests {
         }
     }
 
-    /// A moved head re-derives its keys, once. A base lint finding set
-    /// recorded after a lane ran does not: a lint lane's key folds whether it
-    /// is judged against a base, never the set (cairn/9077). The lane is
-    /// judged against the set on the next read instead, so it changes state
-    /// without a rerun and without a repository read.
     #[tokio::test]
     async fn a_landed_base_set_rejudges_lint_lanes_and_only_a_moved_head_rederives() {
         let Some(RangeFixture {
@@ -9062,9 +8059,6 @@ mod moved_wave_projection_tests {
         let [first] = cache.remembered_ranges().try_into().unwrap();
         let tree = first.tree_hash.clone().unwrap();
 
-        // Each lint lane ran before its base's set was recorded: it recorded
-        // its tree's two findings, one in a file the branch changes, and no
-        // verdict.
         let lanes = [
             (
                 "lint",
@@ -9133,9 +8127,6 @@ mod moved_wave_projection_tests {
         }
         let (unjudged, reads) = read().await;
         assert_eq!(reads, warm);
-        // Unjudged, each lane lists its tree, the finding in the branch's
-        // changed file first: jj's changed paths and the fingerprints' paths
-        // are the same repo-relative strings.
         for (name, ..) in lanes {
             assert_eq!(state(&unjudged, name), NodeCheckState::Unverified, "{name}");
             let findings = lane(&unjudged, name).lint_findings.expect(name);
@@ -9152,8 +8143,6 @@ mod moved_wave_projection_tests {
             assert!(!findings.shown[1].in_branch_diff, "{name}");
         }
 
-        // The bases land: lint's holds both of the lane's findings, rust-lint's
-        // only the one in the changed file.
         for (name, parser, finding, in_diff) in lanes {
             let set: &[&str] = if name == "lint" {
                 &[finding, in_diff]
@@ -9192,9 +8181,6 @@ mod moved_wave_projection_tests {
             "verdict-on-head",
             "a newly judged lint result does not need a promoted repair"
         );
-        // Judging derives the lane's verdict at read time; the recorded rows
-        // stay the runs' own evidence, so the next base set judges the
-        // measurement again rather than a judgment.
         for (name, ..) in lanes {
             let stored: (i64, String) =
                 f.db.query_one(
@@ -9216,7 +8202,6 @@ mod moved_wave_projection_tests {
         let [kept] = cache.remembered_ranges().try_into().unwrap();
         assert_eq!(kept.input_hashes, first.input_hashes, "and moves no key");
 
-        // The branch moves.
         std::fs::write(
             repo.join("src-tauri/turso_migrations/0291_shared.sql"),
             "moved\n",
@@ -9235,10 +8220,6 @@ mod moved_wave_projection_tests {
         assert_eq!(read().await.1, moved, "and only once");
     }
 
-    /// While a wave is in flight `/checks` reads lanes from the wave's plan,
-    /// not the derived range: a lint lane that finished unverified before its
-    /// siblings still lists the branch's own finding first, from the changed
-    /// paths the plan recorded, with no repository read of its own.
     #[tokio::test]
     async fn a_running_waves_finished_lint_lane_tags_its_branch_diff_findings() {
         let Some(RangeFixture {
@@ -9258,8 +8239,6 @@ mod moved_wave_projection_tests {
             .remembered_ranges()
             .try_into()
             .unwrap();
-        // A path the fixture branch does not change, so only the plan's
-        // record can tag it: a fallback to the derived range would not.
         let in_diff = "src-tauri/z.rs";
         let plan = Arc::new(WavePlan {
             head: head.clone(),
@@ -9324,9 +8303,6 @@ mod moved_wave_projection_tests {
         drop(slot);
     }
 
-    /// A derivation that names an absence which could be a failed read is
-    /// answered but never remembered: here the base declares no checks
-    /// contract, so its lint key cannot be formed.
     #[tokio::test]
     async fn an_incomplete_derivation_is_not_remembered() {
         let Some(RangeFixture { f, store, .. }) = range_fixture(false).await else {
@@ -9382,8 +8358,6 @@ mod capture_provenance_tests {
         }
     }
 
-    /// The capture survives its record exactly, so a forensic read of
-    /// `plan_json` sees what the wave captured.
     #[test]
     fn recorded_capture_round_trips() {
         let plan = plan();
@@ -9397,9 +8371,6 @@ mod capture_provenance_tests {
 mod projected_range_tests {
     use super::NodeCheckStatusCache;
 
-    /// A resolution reads the merged head, then an older wave's head for the
-    /// lanes without a verdict there; the second read must not cost the first
-    /// its range, and neither replaces the live projection's.
     #[test]
     fn an_older_waves_read_keeps_the_merged_heads_range_and_the_live_one() {
         let cache = NodeCheckStatusCache::default();
@@ -9418,7 +8389,6 @@ mod projected_range_tests {
             cache.projected_range("job", None),
             Some(("live".to_string(), "base".to_string()))
         );
-        // A head no projection read, such as one a landing created, has none.
         assert_eq!(cache.projected_range("job", Some("landed")), None);
         assert_eq!(cache.projected_range("other", None), None);
     }

@@ -17,14 +17,9 @@ use thiserror::Error;
 use tokio::sync::{mpsc, Mutex};
 
 const ONE_SHOT_KEY: &str = "service-one-shot";
-/// What a one-shot calls itself while it is live. It is short and generic on
-/// purpose: the lease runs whatever command the service asks of it, so the only
-/// honest thing this process can claim is that it is one.
 pub const ONE_SHOT_ROLE: &str = "command";
 pub const ACQUIRE_WAIT: Duration = Duration::from_secs(30);
 const RENEW_INTERVAL: Duration = Duration::from_secs(30);
-/// How often a lease waiting on its machine checks whether the machine has
-/// outlasted the lease grace. Only an outage's first report depends on it.
 const LOSS_CHECK_INTERVAL: Duration = if cfg!(any(test, feature = "test-utils")) {
     Duration::from_millis(20)
 } else {
@@ -39,20 +34,10 @@ pub enum ServicePlacementError {
     Unavailable(String),
     #[error("service process operation failed: {0}")]
     Operation(String),
-    /// The runner could not route the operation to the executor holding the
-    /// residency. Unlike `Operation`, it says nothing about the process the
-    /// operation was for.
     #[error("service process could not be routed to its executor: {0}")]
     Unroutable(String),
-    /// The fleet would not grant the residency for a reason about the fleet:
-    /// no executor attached, none satisfying the selector, or none with room.
-    /// Like `Unroutable`, it says nothing about the service it was for.
     #[error("service residency was not granted: {0}")]
     Ungranted(String),
-    /// The executor holding the residency would not admit the start for a
-    /// reason about its machine: the pipe-health floor, or the storage guard
-    /// refusing or stopping the process's preparation. No service process
-    /// started, so like `Unroutable` it says nothing about the service.
     #[error("service process was not admitted by its executor: {0}")]
     Unadmitted(String),
     #[error("service process `{process_key}` did not exit within {timeout:?}")]
@@ -75,8 +60,6 @@ pub struct OneShotOutput {
 pub enum ServicePlacementHealth {
     Ready,
     ExecutorOffline,
-    /// A start found the residency gone: its executor no longer holds it, or
-    /// no executor routes it at all. The next start reacquires.
     ResidencyGone,
     ProcessDown {
         process_key: String,
@@ -89,14 +72,6 @@ pub struct ResidentSubscription {
     events: mpsc::UnboundedReceiver<ResidentProcessEvent>,
 }
 
-/// What a placed process is started as: the command, and the environment the
-/// executor builds around it.
-///
-/// [`ResidentLaunch::command`] is the shape every helper process a lease ran
-/// before project services had: scratch cwd, no environment, no assets, and
-/// unconfined, because those helpers are Cairn's own binaries. A project
-/// service is the one caller that sets the rest, and it always asks for
-/// [`ProcessSandboxMode::Confined`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidentLaunch {
     pub program: String,
@@ -106,10 +81,7 @@ pub struct ResidentLaunch {
     pub runtime_packages: Vec<ResidentRuntimeAsset>,
     pub sandbox_mode: ProcessSandboxMode,
     pub cwd_root: ResidentProcessCwdRoot,
-    /// The relay a process on another machine calls this runner through.
     pub relay: Option<cairn_common::executor_protocol::ResidentRelayGrant>,
-    /// `Lines` only for a process whose stdout is a newline-delimited JSON
-    /// protocol; see [`ResidentStreamFraming`].
     pub stdout_framing: ResidentStreamFraming,
 }
 
@@ -118,8 +90,6 @@ impl ResidentLaunch {
         Self::with_mode(program, args, ProcessSandboxMode::Unconfined)
     }
 
-    /// [`Self::command`] under `sandbox_mode`: a machine-service override
-    /// asks for the operator credential floor.
     pub fn with_mode(
         program: impl Into<String>,
         args: Vec<String>,
@@ -159,13 +129,6 @@ impl ResidentLaunch {
     }
 }
 
-/// Where one process key's events go, and which start they belong to.
-///
-/// Generation zero means the start is still in flight: the executor has not
-/// named the generation yet, so everything at that key is forwarded and
-/// [`ResidentSubscription`] drops whatever turns out not to be this start's.
-/// A process that exits before its own start call returns is the case this
-/// exists for.
 struct ProcessRoute {
     generation: u64,
     events: mpsc::UnboundedSender<ResidentProcessEvent>,
@@ -174,9 +137,6 @@ struct ProcessRoute {
 type ProcessRoutes = Arc<StdMutex<HashMap<String, ProcessRoute>>>;
 
 impl ResidentSubscription {
-    /// The next event of this start, or `None` once its stream is closed —
-    /// including when the lease reacquires its residency, because a process
-    /// started under the old fence is not running under the new one.
     pub async fn recv(&mut self) -> Option<ResidentProcessEvent> {
         while let Some(event) = self.events.recv().await {
             if event.process_generation == self.process_generation {
@@ -187,41 +147,18 @@ impl ResidentSubscription {
     }
 }
 
-/// Who a placed service is: the stable id its residency and storage keys are
-/// built from, and the words a person reads when one of its processes shows up
-/// in a running list.
-///
-/// These are two different things and the pair keeps them from being confused
-/// for one another. `id` is addressing; `label` is identity. A panel handed the
-/// id has nothing to call the work but "ambient" (CAIRN-3435).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceIdentity<'a> {
     pub id: &'a str,
     pub label: &'a str,
 }
 
-/// Everything a placed service residency is, minus the right to keep it alive.
-///
-/// Renewal holds this and never the handle below, and the split is not
-/// bookkeeping. Recovery legitimately waits forever for a machine that may never
-/// come back, so a renewal task that held the lease across that wait would be
-/// its last owner for the whole outage — precisely the window in which an
-/// abandoned lease must stop contending for its holder rather than keep
-/// reacquiring on behalf of a caller that is gone.
 pub struct LeaseCore {
     ports: Arc<dyn LeaseResidency>,
     fence: Arc<RwLock<ResidencyFence>>,
     acquire_request: ResidencyAcquireRequest,
-    /// The selector names a machine (`name`) or only a kind of machine. A
-    /// pinned lease waits out an outage for that one machine; an unpinned one
-    /// is re-placed by the fleet and may come back somewhere else.
     pinned_executor: Option<String>,
-    /// Whether the owner's process spawns fenced, so every acquisition of
-    /// this residency, first or recovered, is placed only where a fence can
-    /// be applied.
     fenced_spawn: bool,
-    /// Where the residency is placed now. Unpinned leases learn this after
-    /// each acquisition, so it is state rather than configuration.
     executor_name: StdMutex<String>,
     service_label: String,
     one_shot: Mutex<()>,
@@ -231,35 +168,18 @@ pub struct LeaseCore {
     health: Arc<StdMutex<ServicePlacementHealth>>,
     routes: ProcessRoutes,
     legacy_drains: StdMutex<HashMap<String, u64>>,
-    /// The executor last reported lost under this lease.
     machine_lost: tokio::sync::watch::Sender<Option<String>>,
-    /// Whether the current outage has been reported, so a machine that stays
-    /// away is one report however long recovery takes.
     loss_reported: AtomicBool,
-    /// Keeps [`subscribe_lease_events`] registered for exactly the lease's life.
     _events: Box<dyn ResidentSubscriptionGuard>,
 }
 
-/// An owner's handle on a placed service residency.
-///
-/// Lifetime is the whole meaning of this type. Dropping the last handle ends the
-/// residency's renewal; every other capability is reached through [`LeaseCore`].
 pub struct ServiceLease {
     core: Arc<LeaseCore>,
 }
 
 impl Drop for ServiceLease {
-    /// Raise the same signal an explicit release raises.
-    ///
-    /// A lease nobody holds must stop renewing, and a renewal task parked in
-    /// recovery has to be woken to notice — [`wait_for_recovery_or_release`]
-    /// already races that park against this notification, so an orphaned lease
-    /// and a released one leave by one path rather than two.
-    ///
-    /// What `Drop` cannot do is hand the cell back, because that is an await.
-    /// The executor reclaims it under the death policy the lease was acquired
-    /// with, which is the mechanism that already covers a runner exiting without
-    /// releasing.
+    // WHY: Drop cannot await a release; the executor reclaims the cell under
+    // the lease's death policy, as it does when a runner exits unreleased.
     fn drop(&mut self) {
         self.core.released.store(true, Ordering::Release);
         self.core.release_notify.notify_waiters();
@@ -274,8 +194,6 @@ impl std::ops::Deref for ServiceLease {
     }
 }
 
-/// The selector for a service pinned to one machine by its public name, which
-/// is how every helper service that predates project services is placed.
 pub fn named_executor(executor_name: &str) -> ExecutorSelector {
     ExecutorSelector {
         name: Some(executor_name.to_string()),
@@ -292,8 +210,6 @@ pub async fn acquire_service_lease(
     fenced_spawn: bool,
 ) -> Result<ServiceLease, ServicePlacementError> {
     validate_service_identity(service)?;
-    // An empty selector lets the fleet choose; anything else must be a
-    // selector the protocol accepts.
     if !selector.is_empty() {
         selector
             .validate()
@@ -334,8 +250,6 @@ pub async fn acquire_service_lease(
     })
 }
 
-/// The machine a residency landed on, as a person would name it. A pinned
-/// lease already knows; an unpinned one asks the fleet's residency route.
 fn placed_executor_name(
     ports: &dyn LeaseResidency,
     fence: &ResidencyFence,
@@ -351,26 +265,13 @@ fn placed_executor_name(
         .unwrap_or_else(|| "an unnamed executor".to_string())
 }
 
-/// Install the lease's single subscription on the fleet's resident-process
-/// event stream.
-///
-/// One per lease, not one per process start: every resident event on the
-/// machine is dispatched through every subscriber, and a service's one-shots
-/// (a health check a minute is fourteen hundred a day) each want only the
-/// routing the lease already does. The lease holds the returned subscription,
-/// so it unregisters when the lease's core is dropped.
-///
-/// The fence is read through the lease's own handle rather than copied, because
-/// a lease that reacquired after an executor bounce holds a different fence than
-/// the one it started with. A captured copy would match nothing afterwards, and
-/// a resident watch fed by it would park in silence rather than fail. The
-/// handles are weak because the lease's core owns the subscription, so a strong
-/// one would be a cycle.
 fn subscribe_lease_events(
     ports: &dyn LeaseResidency,
     fence: &Arc<RwLock<ResidencyFence>>,
     routes: &ProcessRoutes,
 ) -> Box<dyn ResidentSubscriptionGuard> {
+    // WHY: weak because the lease core owns this subscription, and read through
+    // the handle because recovery replaces the fence.
     let fence = Arc::downgrade(fence);
     let routes = Arc::downgrade(routes);
     ports.subscribe(Box::new(move |event| {
@@ -421,20 +322,9 @@ pub fn service_acquire_request(
 }
 
 impl ServiceLease {
-    /// Keep this lease's residency alive for as long as an owner holds it.
-    ///
-    /// The task is handed the core and never a handle, so it cannot become the
-    /// lease's last owner. A renewal loop that cloned the lease kept it alive
-    /// forever, and because a service holder is a single name, an orphan did not
-    /// merely linger: it recovered by reacquiring a holder someone else now
-    /// owned, whose own loop recovered by reacquiring in turn. Orphans
-    /// accumulated into a herd that filled the executor's admission queue with
-    /// `AgentInteractive` residency traffic which never settled (CAIRN-4205).
-    ///
-    /// Dropping the last handle therefore stops renewal from two directions at
-    /// once: the `released` flag this loop checks before every step, and the
-    /// notification that wakes it out of an otherwise unbounded recovery wait.
     pub fn spawn_renewal(&self) {
+        // WHY: the task holds the core, never a handle, so an orphaned lease
+        // stops renewing instead of reacquiring a holder someone else now owns.
         let core = Arc::clone(&self.core);
         cairn_common::task::spawn(async move {
             let mut interval = tokio::time::interval(RENEW_INTERVAL);
@@ -475,7 +365,6 @@ impl LeaseCore {
         self.executor_name.lock().unwrap().clone()
     }
 
-    /// The executor the residency is on now, by id, as the fleet routes it.
     pub fn executor_id(&self) -> Option<String> {
         self.ports.route_executor(&self.current_fence().holder)
     }
@@ -495,10 +384,6 @@ impl LeaseCore {
         self.fence.read().unwrap().clone()
     }
 
-    /// Told the executor each time one is reported lost under this lease: the
-    /// runner's own judgement, past the lease grace, that a machine has stopped
-    /// answering. Nothing on the machine can say this, least of all when it is
-    /// powered off. A receiver hears only reports made after it subscribed.
     pub fn machine_lost_signal(&self) -> tokio::sync::watch::Receiver<Option<String>> {
         self.machine_lost.subscribe()
     }
@@ -510,9 +395,6 @@ impl LeaseCore {
         }
     }
 
-    /// Run `work`, reporting `machine` lost if it outlasts the grace meanwhile.
-    /// A lease parked for a named machine can wait out a whole outage here, and
-    /// nothing else would speak for it until the machine came back.
     async fn reporting_loss<T>(
         &self,
         machine: Option<&str>,
@@ -545,9 +427,6 @@ impl LeaseCore {
         if matches!(self.health(), ServicePlacementHealth::Ready) {
             return Ok(self.current_fence());
         }
-        // Only a pinned lease has one machine worth waiting for. An unpinned
-        // one asks the fleet again at once, and the renewal loop's interval
-        // paces the retries while no machine fits.
         let machine = self.executor_id();
         if let Some(pinned) = self.pinned_executor.as_deref() {
             let ready = wait_for_recovery_or_release(
@@ -566,9 +445,7 @@ impl LeaseCore {
         request.waiting_since_unix_ms = now;
         request.wait_horizon_unix_ms = now.saturating_add(ACQUIRE_WAIT.as_millis() as u64);
         let acquired = self.ports.acquire(request, self.fenced_spawn, true).await;
-        // An eviction is the fleet acting on the same grace, and may beat the
-        // periodic check to it. Reported whether or not a machine was then
-        // found, and before the routes drop below, so the owner hears about the
+        // WHY: reported before the routes drop below, so the owner hears of the
         // loss ahead of the process's end.
         if let (Some(machine), true) = (
             machine.as_deref(),
@@ -586,33 +463,14 @@ impl LeaseCore {
         *self.executor_name.lock().unwrap() =
             placed_executor_name(self.ports.as_ref(), &fence, self.pinned_executor.as_deref());
         *self.fence.write().unwrap() = fence.clone();
-        // Nothing routed under the old fence survives it. A readmitted cell
-        // keeps only its processes' executor-lost exits, which reach their
-        // subscribers whenever a later snapshot happens to re-send them; a
-        // fresh cell has a new incarnation no old event will ever match, so a
-        // subscriber left routed would park forever. Dropping the routes ends
-        // every subscription now, and its owner restarts on the new fence. A
-        // start that triggered this recovery routes its process only after
-        // recovery returns, so it is not swept here.
+        // WHY: no event under the new fence matches an old route, so a
+        // subscriber left routed would park forever.
         drop(std::mem::take(&mut *self.routes.lock().unwrap()));
         *self.health.lock().unwrap() = ServicePlacementHealth::Ready;
         self.loss_reported.store(false, Ordering::Release);
         Ok(fence)
     }
 
-    /// Move this lease off a home that will not start `launch`, before
-    /// anything is bound to where it runs.
-    ///
-    /// A lease is acquired once and reused for every start while its machine
-    /// answers, so a home an operator drained, or one that cannot fence a
-    /// fenced launch, would refuse every restart for as long as the lease
-    /// lived. Re-acquiring is what evicts such a home and places the
-    /// environment elsewhere, or refuses naming why nothing can take it. A
-    /// lease held to a named machine stays and waits for that machine, and so
-    /// does one with a process still routed, which the move would orphan.
-    ///
-    /// Anything bound to a machine, such as a relay grant, is minted only
-    /// after this, from [`Self::executor_id`].
     pub async fn settle_home(&self, launch: &ResidentLaunch) -> Result<(), ServicePlacementError> {
         if self.pinned_executor.is_some() || !self.routes.lock().unwrap().is_empty() {
             return Ok(());
@@ -646,11 +504,8 @@ impl LeaseCore {
         timeout: Duration,
     ) -> Result<OneShotOutput, ServicePlacementError> {
         let _single_flight = self.one_shot.lock().await;
-        // The bound covers placement as well as output. `start_process` can park
-        // indefinitely waiting for an executor that never returns, and it does so
-        // holding the single-flight slot — one wedged command would otherwise
-        // take every later command on this lease down with it, silently and
-        // permanently.
+        // WHY: the timeout covers placement too; start_process can park on an
+        // absent executor while holding the single-flight slot.
         let attempt = async {
             let mut subscription = self
                 .start_process(
@@ -707,8 +562,6 @@ impl LeaseCore {
         match tokio::time::timeout(timeout, attempt).await {
             Ok(result) => result,
             Err(_) => {
-                // Bounded too: a stop that talks to the same unreachable executor
-                // must not reintroduce the hang the timeout just escaped.
                 let _ = tokio::time::timeout(timeout, self.stop_resident(ONE_SHOT_KEY)).await;
                 Err(ServicePlacementError::Timeout {
                     process_key: ONE_SHOT_KEY.into(),
@@ -718,9 +571,6 @@ impl LeaseCore {
         }
     }
 
-    /// Starts a long-lived process under this lease. `role` is what the process
-    /// does in words — "watch" — which is what a running list shows; `key` is
-    /// the lease-internal handle it is stopped and restarted by.
     pub async fn start_resident(
         &self,
         key: &str,
@@ -749,11 +599,6 @@ impl LeaseCore {
         self.settle_home(launch).await?;
         match self.start_once(key, role, launch).await {
             Ok(subscription) => Ok(subscription),
-            // The fence names an environment that is gone, so every start
-            // under it is refused the same way until renewal happens to fail
-            // and recover. Recover now, through the same acquisition renewal
-            // uses, and start once more on the new fence. A refusal that only
-            // says the machine is not answering is not this, and is returned.
             Err(StartRefusal {
                 residency_gone: true,
                 error,
@@ -778,9 +623,8 @@ impl LeaseCore {
         let fence = self.current_fence();
         let process_key = key.to_string();
         let (sender, receiver) = mpsc::unbounded_channel();
-        // Routed before the start is asked for, so a process that exits before
-        // the executor answers still has its output and its exit waiting in the
-        // subscription rather than dropped on the floor.
+        // WHY: routed before the start is asked for, so a process that exits
+        // before the executor answers keeps its output and exit.
         self.routes.lock().unwrap().insert(
             process_key.clone(),
             ProcessRoute {
@@ -1011,19 +855,11 @@ impl LeaseCore {
     }
 }
 
-/// A start the executor or the route table refused, and whether the refusal
-/// says the lease's residency is gone rather than unreachable.
 struct StartRefusal {
     error: ServicePlacementError,
     residency_gone: bool,
 }
 
-/// What a lease refuses before it places anything.
-///
-/// A service that cannot name itself places processes nobody can attribute, and
-/// the panel's only recourse is to call the work ambient (CAIRN-3435). Refusing
-/// at the declaration fails loudly — the service does not start, and says why —
-/// where the alternative fails silently on an operator's screen.
 fn validate_service_identity(service: ServiceIdentity<'_>) -> Result<(), ServicePlacementError> {
     if service.id.trim().is_empty() {
         return Err(ServicePlacementError::InvalidRequest(
@@ -1039,8 +875,6 @@ fn validate_service_identity(service: ServiceIdentity<'_>) -> Result<(), Service
     Ok(())
 }
 
-/// The same rule one level down: a key addresses a process, a role names it,
-/// and a resident needs both.
 fn validate_resident_process(key: &str, role: &str) -> Result<(), ServicePlacementError> {
     if key.is_empty() || key == ONE_SHOT_KEY {
         return Err(ServicePlacementError::InvalidRequest(format!(
@@ -1086,10 +920,6 @@ fn process_generation(
                     "executor returned no state for process `{process_key}`"
                 ))
             }),
-        // The storage guard's refusal arrives typed `Process`, carrying its
-        // evidence as a storage-failure outcome: the volume could not be
-        // accounted for or is below its floor, so preparation never reached
-        // the service's process. The outcome, not the kind, says whose it is.
         ResidencyResult::Failed {
             diagnostic,
             cell_outcome: Some(outcome),
@@ -1106,12 +936,6 @@ fn process_generation(
             ResidencyFailureKind::NotFound => {
                 Err(ServicePlacementError::Unavailable(diagnostic.clone()))
             }
-            // The substrate's refusal, not the process's: the runner could not
-            // route the start to the environment's cell (its machine is not
-            // answering, no longer reports it, has not been granted it, or no
-            // route exists), and its diagnostic names which. A service
-            // schedule retries a start refused this way instead of counting it
-            // as the service's failure.
             ResidencyFailureKind::Unavailable => {
                 Err(ServicePlacementError::Unroutable(diagnostic.clone()))
             }
@@ -1123,13 +947,6 @@ fn process_generation(
     }
 }
 
-/// A refused acquisition as the error a lease reports, decided on the
-/// executor's typed kind. A refusal made before any process exists judges the
-/// service only when it is the service's declaration being refused; the
-/// fleet's own refusals are `Ungranted`, so a service schedule retries them
-/// as it retries an `Unroutable` start. cairn/5754 refines `Unavailable` into
-/// a snapshot lagging its grant versus a route whose executor is gone; key the
-/// substrate's refusals on the kinds it lands.
 fn acquire_refusal(refusal: PlacementRefusal) -> ServicePlacementError {
     let PlacementRefusal {
         kind, diagnostic, ..
@@ -1194,9 +1011,6 @@ impl ServiceLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// A lease is where a placed process gets its identity, so a service that
-    /// declares none is refused here rather than reaching a panel that can only
-    /// call it ambient (CAIRN-3435).
     #[test]
     fn a_service_that_cannot_name_itself_is_refused_a_lease() {
         assert!(validate_service_identity(ServiceIdentity {
@@ -1215,9 +1029,6 @@ mod tests {
         })
         .is_err());
     }
-    /// A start the runner could not route, or the executor would not admit,
-    /// is the substrate's refusal and says so in its variant; a refusal about
-    /// the process stays an `Operation`.
     #[test]
     fn an_unroutable_start_is_its_own_refusal() {
         let refused = |kind| ResidencyResult::Failed {
@@ -1243,7 +1054,6 @@ mod tests {
             Err(ServicePlacementError::Unavailable(_))
         ));
 
-        // The storage guard refusing preparation, as the executor reports it.
         let diagnostic = "resident storage guard refused preparation: GuardEvidence { reason: AccountingUnavailable }";
         let guarded = ResidencyResult::Failed {
             kind: ResidencyFailureKind::Process,
@@ -1269,7 +1079,6 @@ mod tests {
         assert!(validate_resident_process("imsg-watch", "watch").is_ok());
         assert!(validate_resident_process("imsg-watch", " ").is_err());
         assert!(validate_resident_process("", "watch").is_err());
-        // The one-shot key is the lease's own; a caller may not take it.
         assert!(validate_resident_process(ONE_SHOT_KEY, "watch").is_err());
     }
     #[test]

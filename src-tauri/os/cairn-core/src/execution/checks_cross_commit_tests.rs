@@ -1,4 +1,3 @@
-//! A content-identical later commit can publish first without becoming the physical source.
 use super::adoption_tests::{
     assert_no_release, batch_item, boot, claim, observe_retry, result, HeldConflict,
 };
@@ -253,8 +252,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
             break;
         }
     }
-    // Only cadence consumers have a boot adopter in this build. Admit a real
-    // third consumer rather than pretending manual-only work survives shutdown.
     let raw_cadence = if crash {
         let key = cairn_fleet::purpose::PurposeKey::main_cadence("p", "smoke", "linux");
         let mut cadence = claim("running", "main_cadence");
@@ -334,7 +331,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
              WHEN NEW.state='recorded' BEGIN UPDATE fixture_conflict SET n = n + 1 WHERE id = 4; END;"
         ).await.unwrap();
     }
-    // Held for the rest of the test: B's delivery keeps failing, as it did.
     let mut _abort_hold = None;
     if abort_consumer {
         _abort_hold = Some(HeldConflict::hold(&db, 5).await);
@@ -432,8 +428,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
             let before = claims::waiters(&db, REQUEST, ATTEMPT).await.unwrap();
             assert_eq!(before.len(), 2);
             assert!(before.iter().all(|w| w.state == "recorded"));
-            // This is ordinary caller cancellation, not runner shutdown. The
-            // guard must withdraw just B without cancelling the shared result.
             live_b.abort();
             assert!(live_b.await.unwrap_err().is_cancelled());
             tokio::time::timeout(std::time::Duration::from_secs(20), async {
@@ -525,8 +519,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
     }
     assert_projection(&db, &a, &b, &tree_b, &input, &handles).await;
     assert_no_release(&mut frames);
-    // Stopping the runner before killing consumers preserves durable ownership;
-    // ordinary consumer cancellation is deliberately not a runner crash.
     orch.fleet.begin_runner_shutdown();
     live_b.abort();
     assert!(live_b.await.unwrap_err().is_cancelled());
@@ -591,8 +583,6 @@ async fn cross_commit(crash: bool, abort_consumer: bool) {
         0,
         "the result stays retained until each check request has its observation"
     );
-    // A reloaded request's driver delivers its own waiter; these rows have
-    // none, so they are delivered here exactly as `drive_adopted` does.
     let identity = (REQUEST.to_string(), ATTEMPT.to_string());
     let observation = format!("remote-check:{REQUEST}:{ATTEMPT}:smoke");
     for handle in &handles {

@@ -33,133 +33,60 @@ use tokio::sync::mpsc;
 pub struct ExecutorConnectionState {
     pub identity: ExecutorIdentity,
     pub host_memory_history: Arc<Mutex<host_memory::History>>,
-    /// Shared for the reason `snapshot` is: every placement pass copies the
-    /// connection table, and each copy would otherwise clone every machine's
-    /// capabilities and scratch replicas.
     pub advertisement: Arc<ExecutorAdvertisement>,
     pub windows_sample_received_at: Option<crate::publishers::WindowsEvidenceReceipt>,
     pub windows_probe_received_at: Option<crate::publishers::WindowsEvidenceReceipt>,
     pub windows_probe_watermark: u64,
     pub windows_sample_boot_id: Option<String>,
     pub windows_sample_watermark: u64,
-    /// The warm roots this link's Hello carried, moved by each change frame
-    /// since. Shared for the reason `advertisement` is.
     pub warm_roots: Arc<warm_roots::WarmRootSet>,
-    /// Whether this runner has asked the executor for its whole warm-root
-    /// inventory and not yet had it, so a run of deltas against a base it
-    /// does not hold asks once rather than once per delta.
     pub warm_roots_resync_requested: bool,
     pub object_link: Arc<ObjectLink>,
     pub generation: u64,
     pub sender: mpsc::UnboundedSender<ExecutorMessage>,
-    /// Shared rather than owned so a placement pass can copy the connection
-    /// table under its lock by bumping refcounts. A snapshot runs to hundreds
-    /// of KB, and the transport's ingest path waits on that same lock.
     pub snapshot: Arc<FleetSnapshot>,
-    /// Exact session account, before runner-facing identity normalization.
     pub posted_account: Option<Arc<FleetSnapshot>>,
-    /// Account publications this link has delivered, including health-only
-    /// repetitions of the exact session account. An executor holds at most one
-    /// outbound snapshot, superseded rather than queued, so the second one
-    /// received after any moment was built after that moment: this count is
-    /// how a reader proves an advertisement is causally fresh.
+    // WHY: an executor holds one outbound snapshot, superseded rather than
+    // queued, so the second received after a moment was built after it.
     pub snapshots_received: u64,
     pub dev_inventory_sweep_claimed: bool,
-    /// Grants observed on this connection's ordered stream, kept through
-    /// completion-only accounts until the attempt is fully absent.
     pub witnessed_grants: HashSet<RequestIdentity>,
     pub last_progress_unix_ms: u64,
     pub health: Arc<ExecutorSubstrateReport>,
-    /// Whether this executor publishes [`MachineSample`]s. Once it has, no
-    /// write of `health` moves a machine reading backwards: a snapshot or beat
-    /// built by a refresh pass that waited on pool state carries readings older
-    /// than the samples that arrived while it waited. An executor that has
-    /// never sent one has its health replaced exactly as it posts it.
     pub publishes_machine_samples: bool,
-    /// What the executor's latest sample said its running work is using,
-    /// joined onto the rows of `snapshot` whenever the snapshot is read rather
-    /// than written into it, which would clone the whole snapshot every sample.
     pub live_usage: load::LiveUsageIndex,
     pub batch_progress: batch_progress::BatchProgressIndex,
     pub executor_build_id: Option<String>,
     pub last_update: Option<UpdateReport>,
-    /// The protocol version this generation's Hello spoke, which the runner
-    /// accepted from its supported range. Every gate for an older executor
-    /// reads it: placement through `PeerProtocol::supports`, and the rollout
-    /// to choose the frame that sends an older executor to update.
     pub peer_protocol: cairn_common::executor_protocol::PeerProtocol,
     pub colocated: bool,
-    /// Whether the runner is holding this machine drained. Stamped from the
-    /// durable set when the connection is made and whenever a drain is written,
-    /// so the placement gate reads one field on the candidate rather than
-    /// reaching for fleet state it would have to lock separately.
     pub drained: bool,
     pub drain_blockers: Vec<cairn_common::executor_protocol::DrainBlocker>,
     pub drain_state: cairn_common::executor_protocol::ExecutorDrainState,
-    /// The whole-machine lease standing on this machine, stamped with the
-    /// drain state and under the same lock, for the reason `drained` is.
     pub lease: Option<Arc<LeaseView>>,
     pub work_policy: Option<WorkPolicyRequest>,
     pub capacity_reservation: crate::drain_projection::CapacityReservation,
     pub capacity_revision: u64,
-    /// Whether the self-update rollout is emptying this machine so it can be
-    /// replaced. Stamped by every rollout pass and on attach, for the reason
-    /// `drained` is, and cleared by the pass that ends its turn.
     pub update_hold: bool,
-    /// What an operator holds this machine to be for. Stamped from
-    /// [`Fleet::machine_roles`] on attach and whenever the roles are
-    /// re-adopted, for the same reason `drained` is.
     pub machine_role: MachineRole,
-    /// The publication kinds a publisher was enrolled for, stamped from
-    /// [`Fleet::publish_kinds`] on attach and on every adoption, as the role
-    /// is. Read by placement only for a `publishOnly` machine.
     pub publish_kinds: Vec<cairn_common::executor_protocol::PublicationKind>,
-    /// The models placement holds resident on this machine, stamped from
-    /// [`Fleet::model_residents`] on attach and by every model pass that
-    /// changes them, so placement weighs their room under the table lock.
     pub model_residents: Vec<MachineModelResident>,
-    /// Projects this machine recorded as unpreparable (a setup command not
-    /// found), by project id. Stamped from [`Fleet::preparation_refusals`] on
-    /// attach, keeping only refusals recorded against the environment this
-    /// connection advertises, so placement reads one field on the candidate.
     pub preparation_refusals: HashMap<String, preparation::PreparationRefusal>,
-    /// This link's reader and ingest stamps, written by the transport and
-    /// judged here. See [`link_clock`] for why the judge's own presence is
-    /// part of the evidence.
     pub link_clock: Arc<link_clock::LinkClock>,
-    /// Whether this link is passed over for leaving an offer unanswered, and
-    /// until when. Per link: a new generation starts without one, and any
-    /// `Claim` or `Decline` on this one clears it.
     pub offer_silence: Option<crate::eligibility::OfferSilence>,
-    /// `Claim`s and `Decline`s this link has delivered. An offer timeout reads
-    /// it before expiring the offer and charges a miss only if it has not
-    /// moved, so an answer that arrives just after the expiry still counts.
     pub offer_answers: u64,
-    /// The entry out as this link's one probe after a cooldown ran out, taken
-    /// when its offer is sent and released when that offer's wait ends. While
-    /// it is out, placement passes the machine over for other movable work.
     pub offer_probe: Option<String>,
-    /// The network path this connection took, when the runner's executor
-    /// listener accepted it.
     pub link_path: Option<cairn_common::executor_protocol::ExecutorLinkPath>,
-    /// The room this link last announced (cairn/7303), as shown on its page.
-    /// The dispatcher holds its own copy, less what it has assigned since.
-    /// `None` until the link announces.
     pub room: Option<Arc<cairn_common::executor_protocol::RoomAnnouncement>>,
 }
 
 impl ExecutorConnectionState {
-    /// The work this connection posted, with what each running command and
-    /// resident process is using joined on from its latest sample.
     pub fn occupancy(&self) -> FleetSnapshot {
         let mut snapshot = (*self.snapshot).clone();
         self.live_usage.join_onto(&mut snapshot);
         snapshot
     }
 
-    /// `health` as this connection should hold it in place of what it holds
-    /// now: carrying forward every machine reading a sample already brought
-    /// that is newer than the one `health` measured.
     pub fn carry_sampled_readings(
         &self,
         mut health: ExecutorSubstrateReport,
@@ -170,11 +97,6 @@ impl ExecutorConnectionState {
         health
     }
 }
-/// Derived rather than stored on the connection so one rule decides it
-/// everywhere: the runner's own executor answers to the reserved name, and every
-/// enrolled machine answers to the normalization of the label it advertises. An
-/// advertisement whose label normalizes to nothing falls back to its identity,
-/// so a machine always has an address rather than vanishing from the fleet.
 pub fn executor_public_name(entry: &ExecutorConnectionState) -> String {
     if entry.colocated {
         return LOCAL_EXECUTOR_NAME.to_string();
@@ -184,12 +106,8 @@ pub fn executor_public_name(entry: &ExecutorConnectionState) -> String {
         .unwrap_or_else(|| entry.identity.executor_id.clone())
 }
 
-/// Past this, waiting for or holding the connection table, or persisting the
-/// residency routes, is logged.
 const SLOW_CONNECTION_LOCK: Duration = Duration::from_millis(100);
 
-/// The connection table, held. Logs on release if it was held past
-/// [`SLOW_CONNECTION_LOCK`].
 pub struct ConnectionsGuard<'a> {
     guard: Option<MutexGuard<'a, HashMap<String, ExecutorConnectionState>>>,
     wait: Duration,
@@ -226,8 +144,6 @@ impl Drop for ConnectionsGuard<'_> {
     }
 }
 
-/// Log a section that took longer than [`SLOW_CONNECTION_LOCK`], rate-limited
-/// per section and caller.
 pub fn note_slow_section(section: &str, caller: &std::panic::Location<'_>, elapsed: Duration) {
     if elapsed < SLOW_CONNECTION_LOCK {
         return;
@@ -256,26 +172,8 @@ pub struct ConnectionTable {
 }
 
 impl ConnectionTable {
-    /// The executor connection table, recovered if an earlier holder panicked.
-    ///
-    /// Every write to it is a single step: an entry is inserted or removed
-    /// whole, or its fields are overwritten together from one executor report
-    /// with nothing that can fail between the first write and the last. A
-    /// panic while the table is held therefore leaves no half-applied state,
-    /// and the next report from each executor overwrites whatever it
-    /// observed. Propagating the poison instead turns one request's panic into
-    /// a panic in every later placement, every fleet read, and every
-    /// executor's snapshot apply, which closes its link; and a destructor that
-    /// reaches the table while a poisoned acquisition is unwinding aborts the
-    /// process outright. Keep new critical sections single-step, or this
-    /// recovery stops being sound.
-    /// The connection table, timed.
-    ///
-    /// The transport's ingest path takes this lock for every beat and snapshot,
-    /// so a caller that waits long for it, or holds it long, is a candidate for
-    /// why a link's ingest fell behind. Both are logged past
-    /// [`SLOW_CONNECTION_LOCK`] with the caller's location, at most once a
-    /// minute per location with a count of the rest.
+    // WHY: poison is recovered because every critical section on the table is
+    // a single step that cannot leave half-applied state; keep it that way.
     #[track_caller]
     pub fn lock(&self) -> ConnectionsGuard<'_> {
         let caller = std::panic::Location::caller();
@@ -313,15 +211,6 @@ impl ConnectionTable {
     }
 }
 
-/// Whether this connection's peer has been silent past `bound_ms`, counting
-/// only time the runner was listening.
-///
-/// THE staleness rule. Placement's candidate filter, residency dispatch and
-/// routing, claimed-attempt accounting, colocated remediation, the executor
-/// status every page shows, and removal all judge a link by it, so none of
-/// them can decide a machine is answering that another has already given up
-/// on, and none can charge a peer with silence the runner was not there to
-/// hear. See [`link_clock`] for the rule itself.
 pub fn judge_link(
     entry: &ExecutorConnectionState,
     now_unix_ms: u64,
@@ -351,8 +240,8 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     ) -> Option<AdvertisementChanges> {
         let mut connections = self.connections.lock();
         let entry = connections.get_mut(executor_id)?;
-        // The runner can rename the enrolled executor without changing its
-        // local executor.json label.
+        // WHY: display_name is not compared: the runner can rename an enrolled
+        // executor without changing its local executor.json label.
         if entry.generation != generation
             || advertisement.identity.executor_id != entry.identity.executor_id
             || advertisement.identity.device_id != entry.identity.device_id
@@ -366,9 +255,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         }
         let scratches_changed = advertisement.node_scratches != entry.advertisement.node_scratches;
         let replicas = scratches_changed.then(|| advertisement.node_scratches.clone());
-        // A run-request card prints the credential floor this measures, and
-        // is unavailable while the link is stale: a beat that brings a stale
-        // link back on the same connection is the only event that says so.
         let containment_changed =
             advertisement.capabilities.containment != entry.advertisement.capabilities.containment;
         let receipt = crate::publishers::WindowsEvidenceReceipt {
@@ -436,13 +322,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         })
     }
 
-    /// Move a connection's warm roots by one change its executor sent.
-    ///
-    /// A delta against a base this runner does not hold leaves the set as it
-    /// was. That costs placement precision and nothing else: the roots are
-    /// hints, the executor re-verifies a commit before it trusts it, and a
-    /// fetch negotiates its own haves. The runner asks for the whole
-    /// inventory once, and not again until the answer arrives.
     pub fn apply_warm_roots(
         &self,
         executor_id: &str,
@@ -516,9 +395,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
             generation,
             health.machine.process.clone(),
         );
-        // The beat's own sample is newer than the pass its health came from
-        // whenever that pass is waiting on pool state, which is exactly when
-        // the difference matters.
         if let Some(sample) = &machine {
             health.adopt_newer_readings(sample);
         }
@@ -542,7 +418,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         })
     }
 
-    /// Every machine's recent load, for a surface opening onto the fleet.
     pub fn fleet_load(&self) -> load::FleetLoad {
         self.load_rings
             .lock()
@@ -552,10 +427,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
             .collect()
     }
 
-    /// Take a machine sample from the executor's current link: adopt its
-    /// readings, its work's live usage, and its point on the machine's ring,
-    /// and answer the event that tells live surfaces. `None` for a frame from a
-    /// link that has since been replaced, which describes nothing current.
     pub fn record_machine_sample(
         &self,
         executor_id: &str,
@@ -583,10 +454,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         })
     }
 
-    /// Hold the room an executor announced (cairn/7303): shown on its page,
-    /// and handed to the dispatcher, which walks the entries that may run
-    /// there. A frame from a replaced link, or one no newer than the room
-    /// already held, changes nothing.
     pub fn record_room(
         &self,
         executor_id: &str,
@@ -619,20 +486,8 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         apply(&connections, room);
     }
 
-    /// Adopt a machine sample into this connection's posted health.
-    ///
-    /// Only the readings in it move. Cells, queues, reservations, and the rest
-    /// of the posted health stay as the last snapshot or beat left them, and
-    /// may be minutes older; the executor page already says so when they are.
-    /// An ungrouped sample never wakes placement: instantaneous room arrives
-    /// in the executor's own announcement. Configured shared-host samples also
-    /// refresh member fit and the runner-owned commitment budget.
-    ///
-    /// Link progress is deliberately not stamped. The beat stamps it, and what
-    /// reads it judges whether the machine is accounting for its work, which a
-    /// CPU reading says nothing about.
-    ///
-    /// Answers whether the sample came from the executor's current link.
+    // WHY: link progress is deliberately not stamped here; the beat owns it,
+    // and a CPU reading says nothing about whether work is accounted for.
     pub fn apply_machine_sample(
         &self,
         executor_id: &str,
@@ -665,27 +520,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     }
 }
 
-/// Why one machine cannot structurally take this work, or `None` if it could.
-///
-/// The filters that are facts rather than judgement: a closed link, a pin that
-/// points elsewhere, a project this machine does not serve, a selector it does
-/// not satisfy, a platform whose answer this request does not count,
-/// conservative work on a machine that is not the home, or a repository that
-/// cannot be recreated from objects. Ranking never reaches a machine this
-/// rejects.
-///
-/// Verdict-platform trust is a filter here rather than a ranking key, and that
-/// is the point: it decides eligibility, so no amount of idleness, cache warmth,
-/// or predicted time-to-verdict can outweigh it downstream.
-///
-/// This is THE eligibility relation. Anything that needs to know where work
-/// could go asks here rather than approximating with a subset of these clauses
-/// — a forecast that checked only the selector would happily read a machine that
-/// does not serve the project.
-///
-/// The room a model resident holds is not judged here but where the work's
-/// resolved demand is known ([`model_room_rejection`]), after every clause
-/// below, so a machine refused for it is otherwise able to take the work.
 pub fn candidate_rejection(
     entry: &ExecutorConnectionState,
     scope: PlacementScope<'_>,
@@ -797,15 +631,6 @@ impl SurveyMachine for ExecutorConnectionState {
     }
 }
 
-/// Why `entry` cannot take work needing `demand` of memory because of the
-/// room its model residents hold, or `None`. A measured demand is weighed
-/// against the machine's measured room. Work whose memory was never measured
-/// (no reservation, an `Unmeasured` guess, or zero bytes) fails closed
-/// against a loading model's reserved room (tenet 302) and runs beside a
-/// healthy one; its refusal is marked `demand_unmeasured`, which is never
-/// grounds for eviction, so a guess never displaces a model (tenet 1337). A
-/// residency pin is exempt, as it is from a drain: work whose environment
-/// lives here finishes here.
 pub fn model_room_rejection(
     entry: &ExecutorConnectionState,
     demand: Option<&ResourceReservation>,
@@ -827,8 +652,6 @@ pub fn model_room_rejection(
     crate::model_room::resident_misfit(available, demand, &entry.model_residents, gpu_allocated)
 }
 
-/// Whether this machine's holds refuse the work. A machine marked drained with
-/// no recorded blocker refuses everything, as the strictest reading.
 pub fn entry_refuses(entry: &ExecutorConnectionState, resident: bool) -> bool {
     entry.drained
         && (entry.drain_blockers.is_empty()
@@ -843,7 +666,7 @@ pub fn drain_rejection(entry: &ExecutorConnectionState) -> PlacementRejectionRea
         && records.iter().all(|record| matches!(&record.owner,
             ExecutorDrainOwner::Runtime { context } if context.kind == ExecutorRuntimeDrainKind::SelfUpdate))
     {
-        // The bound is the rollout's fact, filled where placement can read it.
+        // WHY: the rollout fills the bound where placement reads it.
         PlacementRejectionReason::UpdatePending {
             returns_by_unix_ms: None,
         }
@@ -852,7 +675,6 @@ pub fn drain_rejection(entry: &ExecutorConnectionState) -> PlacementRejectionRea
     }
 }
 
-/// Why this machine's lease keeps the work off it, or `None`.
 pub fn lease_rejection(
     entry: &ExecutorConnectionState,
     class: PlacementWorkClass,
@@ -881,7 +703,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
             .map_err(|_| "executor connection is closed".to_string())
     }
 
-    /// The public address of an attached executor, by internal identity.
     pub fn executor_public_name(&self, executor_id: &str) -> Option<String> {
         self.connections
             .lock()
@@ -889,9 +710,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
             .map(executor_public_name)
     }
 
-    /// What to call an executor in text a person or an agent reads, whether or
-    /// not it is still connected. A lost environment has to name the machine it
-    /// was on, and that machine is by definition not connected.
     pub fn executor_name_for_text(&self, executor_id: &str) -> String {
         if let Some(name) = self.executor_public_name(executor_id) {
             return name;
@@ -908,8 +726,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     }
 }
 
-/// The peer's silence past the placement liveness bound, or `None` when it is
-/// fresh or the runner was not listening.
 pub fn link_silence_ms(entry: &ExecutorConnectionState, now_unix_ms: u64) -> Option<u64> {
     match judge_link(entry, now_unix_ms, EXECUTOR_PROGRESS_FRESHNESS_MS) {
         link_clock::LinkJudgement::PeerSilent { silence_ms } => Some(silence_ms),
@@ -1701,8 +1517,6 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         let now = unix_time_ms();
         let hold = {
             let mut supervision = self.colocated_supervision.lock().unwrap();
-            // The same holder keeps the moment it was first found, so the
-            // rendering reads how long it has been in the way.
             let hold = match &supervision.generation_hold {
                 Some(prior) if prior.holder_pid == hold.holder_pid => {
                     cairn_common::executor_protocol::ColocatedGenerationHold {

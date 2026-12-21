@@ -1,36 +1,3 @@
-//! Deterministic evidence-lifecycle schedules for one review wave's results.
-//!
-//! The production boundary under test is [`ReviewGroupRecorder`], the
-//! `on_group_complete` callback the turn-end coordinator hands to placement. A
-//! complete placement-group result enters it, real classification
-//! (`run_planned_checks_selected`) decides each member's verdict, and three
-//! separate named steps persist it: the immutable observation, the member's
-//! log file, and any durability fault. Every schedule here drives that
-//! recorder against a real migrated database file and reads every effect back
-//! through a second database handle; a restart reopens the same file under a
-//! new orchestrator and runs the startup reconciliation. The only test-owned
-//! code in the path is the [`Boundary`] wrapped around the three steps, which
-//! holds, fails, loses the response to, or crashes a step at an explicit event
-//! the schedule releases. No step waits on elapsed time.
-//!
-//! Results arrive the way placement delivers them: each carries its fleet
-//! request identity (`PublicationCoordination::for_request`), which is what
-//! gives a re-delivered result the same observation id, and a member its
-//! executor stopped arrives through the fleet's own conversion
-//! (`check_result_from_cell_outcome`).
-//!
-//! The contract oracle ("Contract oracle" below) is written from the evidence
-//! contract, not from the recorder: it reads schedule facts, the boundary's
-//! record of what it injected, durable storage, log files, visible faults and
-//! the acknowledgment the recorder publishes. Safety is checked after every
-//! action; conditional progress only once every held write has been released.
-//!
-//! Out of reach of this seam: the coordinator's cancellation `select!` and
-//! fleet transport, and a log write held inside the job's log-generation lock
-//! (see [`Abstract::check`]). docs/formal-verification.md, "Generated
-//! evidence-lifecycle schedules", describes the bounds, the campaign and how
-//! to replay a counterexample.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -46,31 +13,21 @@ use crate::execution::cache::{
 const JOB: &str = "j-1";
 const PROJECT: &str = "p";
 const MEMBERS: [&str; 3] = ["alpha", "beta", "gamma"];
-/// Two placement groups: one single-member group and one group of two, so a
-/// group can be partly recorded when it stops.
 const GROUPS: [&[usize]; 2] = [&[0], &[1, 2]];
 const HEADS: [&str; 3] = ["head-0", "head-1", "head-2"];
 const MAX_ACTIONS: usize = 12;
 const MAX_RESTARTS: usize = 1;
 const MAX_SUPERSEDES: usize = HEADS.len() - 1;
 const MAX_HOLDS_PER_BOOT: usize = 2;
-/// A deadlock guard, never an oracle: every wait is for an explicit event.
 const SETTLE_DEADLINE: Duration = Duration::from_secs(60);
 const PROCESS_STOPPED: &str = "the process stopped before this write";
-/// Contract properties production is known to violate, each with the issue
-/// that owns the repair. A hit is recorded and reported, never silently
-/// relaxed; the fixed schedules assert each is still observed, so a repair
-/// turns them red until its entry is removed here.
 const KNOWN_OPEN: &[(&str, &str)] = &[("duplicate-idempotent-non-verdict", "cairn/6885")];
-
-// ---- Schedules ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Kind {
     Pass,
     Red,
-    /// The executor stopped the command (a silent tree), whatever it exited with.
     Stopped,
 }
 
@@ -95,7 +52,6 @@ impl Step {
 enum Directive {
     Fail,
     Hold,
-    /// The write commits and its caller is told it failed.
     LostResponse,
 }
 
@@ -109,48 +65,33 @@ enum Resolution {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase")]
 enum Action {
-    /// A complete result for one placement group of the live wave.
     Deliver {
         group: usize,
         kinds: Vec<Kind>,
     },
-    /// The same result again, with the same request identity: the `of`-th
-    /// delivery this wave received.
     Duplicate {
         of: usize,
     },
-    /// The next write of this step for this member meets the directive.
     Arm {
         step: Step,
         member: usize,
         directive: Directive,
     },
-    /// Release the oldest held write; nothing when nothing is held.
     Release {
         resolution: Resolution,
     },
     Cancel,
-    /// Cancel the live wave, if any, and start the next, at a new head when
-    /// `advance`.
     Supersede {
         advance: bool,
     },
-    /// The process stops: every held write and every later write of this
-    /// process has no effect. The next process reopens the same database.
     Restart,
 }
 
-/// A historical defect, injected through the persistence boundary, never
-/// through a production switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Defect {
     None,
-    /// Before cairn/6083 the review log write discarded its error
-    /// (`let _ = std::fs::write(..)`).
     SwallowLogErrors,
-    /// The measurement is recorded against the branch's current head instead
-    /// of the head its wave sealed (cairn/6091's wrong-head control).
     WrongHead,
 }
 
@@ -161,9 +102,6 @@ struct AbsWave {
     deliveries: usize,
 }
 
-/// The schedule's own state, enough to decide which actions are valid. The
-/// generator only proposes valid actions; [`validate`] refuses an invalid
-/// schedule (a hand-edited replay, a shrink candidate) by name.
 #[derive(Clone)]
 struct Abstract {
     actions: usize,
@@ -237,9 +175,6 @@ impl Abstract {
                     return Err(format!("the plan has no member {member}"));
                 }
                 match (step, directive) {
-                    // The log write runs inside the job's log-generation lock
-                    // (`with_current_review_log_generation`), so holding it
-                    // would also hold a successor wave's registration.
                     (Step::Log, Directive::Hold) => {
                         return Err("a log write can fail but not be held: it runs inside the \
                                     job's log-generation lock"
@@ -322,8 +257,6 @@ fn validate(actions: &[Action]) -> Result<(), String> {
     Ok(())
 }
 
-// ---- Persistence boundary ----
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effect {
     Wrote,
@@ -332,7 +265,6 @@ enum Effect {
     Crashed,
 }
 
-/// What one write met, in the order writes happened.
 #[derive(Clone, Debug)]
 struct Applied {
     boot: usize,
@@ -367,10 +299,6 @@ struct BoundaryState {
     next_ticket: u64,
 }
 
-/// The reusable test seam: wraps [`ReviewPersistenceSteps`] so a schedule can
-/// fail, hold, or lose the response to one named write, release a held write
-/// as an explicit event, or stop the whole process at a step boundary. One per
-/// process; writes of a stopped process have no effect.
 struct Boundary {
     boot: usize,
     defect: Defect,
@@ -415,8 +343,6 @@ impl Boundary {
         true
     }
 
-    /// Stop the process. Returns the observation writes it held: results that
-    /// had been received but had not committed.
     fn crash(&self) -> Vec<String> {
         let mut state = self.lock();
         state.crashed = true;
@@ -450,10 +376,6 @@ impl Boundary {
                 });
                 let _ = self.progress.send(());
                 drop(state);
-                // The writers are synchronous and run on runtime workers. Like
-                // `run_db_blocking`, a hold must hand this worker's queued
-                // tasks to another thread first, or a held write strands
-                // whatever was scheduled behind it.
                 cairn_platform::runtime_regions::hand_off_and_block(|| {
                     self.wait_for_release(ticket)
                 })
@@ -479,7 +401,6 @@ impl Boundary {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
             if waited.timed_out() {
-                // An abandoned schedule: stop rather than pin a thread.
                 state.crashed = true;
                 state.held.retain(|held| held.ticket != ticket);
             }
@@ -626,8 +547,6 @@ impl Boundary {
     }
 }
 
-// ---- Driver over the production recorder ----
-
 fn input_hash(member: &str, head: &str) -> String {
     format!("input-{member}@{head}")
 }
@@ -722,9 +641,6 @@ fn group_results(
         .collect()
 }
 
-/// Search plays no part in this lifecycle, and building a tantivy index is
-/// the costliest part of an orchestrator fixture, so every schedule and every
-/// restart in one test process shares one.
 fn shared_search_index() -> Arc<cairn_core_base::storage::SearchIndex> {
     static INDEX: std::sync::OnceLock<(
         tempfile::TempDir,
@@ -799,7 +715,6 @@ struct Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
-        // An abandoned schedule must not pin a runtime thread in a held write.
         self.process.boundary.crash();
     }
 }
@@ -1019,9 +934,6 @@ impl Harness {
         Ok(())
     }
 
-    /// Wait until every delivery has either finished or is parked at a held
-    /// write. Holds are the only way a delivery can stop moving, so this
-    /// returns at an explicit event, never after an elapsed interval.
     async fn settle(&mut self) -> Result<(), Violation> {
         let deadline = Instant::now() + SETTLE_DEADLINE;
         loop {
@@ -1294,7 +1206,6 @@ impl Harness {
         self.check_safety().await.map(|_| ())
     }
 
-    /// Release every held write, then check safety and conditional progress.
     async fn finish(&mut self, actions: usize) -> Result<Snapshot, Violation> {
         self.action.store(actions, Ordering::SeqCst);
         self.drain().await?;
@@ -1303,13 +1214,6 @@ impl Harness {
         Ok(snapshot)
     }
 }
-
-// ---- Contract oracle ----
-//
-// Written from the evidence contract (cairn/6091's properties, cairn/6083
-// requirement 7), over facts the schedule knows and effects read back from
-// storage. It never consults the recorder's reasoning, only the
-// acknowledgment the recorder publishes.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
@@ -1329,16 +1233,12 @@ struct Ack {
 struct Snapshot {
     rows: BTreeMap<String, Row>,
     logs: BTreeMap<String, Option<String>>,
-    /// Visible to the running process: board, orchestrator memory or storage.
     faults: BTreeSet<(String, String)>,
-    /// Durable on an attempt row, so they outlive the process.
     stored_faults: BTreeSet<(String, String)>,
     acks: Vec<Ack>,
-    /// What the next wave at these inputs would reuse instead of running.
     reusable: BTreeMap<(String, String), Reused>,
 }
 
-/// A verdict reuse would answer with: a pass or a red, and its source row.
 struct Reused {
     passed: bool,
     source: String,
@@ -1346,7 +1246,6 @@ struct Reused {
 
 struct WaveFact {
     head: String,
-    /// Its recorder still answers: the wave belongs to the running process.
     answering: bool,
 }
 
@@ -1379,7 +1278,6 @@ impl Violation {
     }
 }
 
-/// A delivered result's stable identity: its fleet request and the member.
 fn measurement_id(request: &(String, String), member: &str) -> String {
     format!("remote-check:{}:{}:{member}", request.0, request.1)
 }
@@ -1418,8 +1316,6 @@ fn contract_safety(
             Err(violation)
         }
     };
-    // Durable evidence never disappears or changes: not on cancel, supersede
-    // or restart.
     for (id, row) in seen {
         if snapshot.rows.get(id) != Some(row) {
             return Err(Violation::new(
@@ -1428,7 +1324,6 @@ fn contract_safety(
             ));
         }
     }
-    // Every row stays attached to the head and input it measured.
     for (id, row) in &snapshot.rows {
         match measured(&row.input) {
             Some((member, head)) if row.check == member && row.commit == head => {}
@@ -1443,8 +1338,6 @@ fn contract_safety(
             }
         }
     }
-    // Only a completed exit-zero measurement is a pass; a stopped one is a
-    // non-verdict whatever it exited with.
     let kinds = delivered_kinds(facts);
     for (id, row) in &snapshot.rows {
         let passed = row.verdict == "passed" && row.failure_kind.is_none();
@@ -1486,9 +1379,6 @@ fn contract_safety(
             ));
         }
     }
-    // Reuse answers only from a durable genuine verdict at the same inputs: a
-    // reused pass from a delivered pass, a reused red from a delivered red,
-    // and a stopped member never.
     for ((member, head), reused) in &snapshot.reusable {
         let source = snapshot.rows.get(&reused.source);
         let backed = source.is_some_and(|row| {
@@ -1508,7 +1398,6 @@ fn contract_safety(
             ));
         }
     }
-    // A repeated delivery of one measurement creates no second row.
     let mut requests: BTreeMap<(String, String), BTreeSet<&(String, String)>> = BTreeMap::new();
     for delivery in &facts.deliveries {
         for &member in GROUPS[delivery.group] {
@@ -1521,8 +1410,6 @@ fn contract_safety(
                 .insert(&delivery.request);
         }
     }
-    // Verdicts and non-verdicts are counted apart: a stopped member's
-    // duplicate is the known-open cairn/6885.
     let mut rows_per_measurement: BTreeMap<(String, String, bool), usize> = BTreeMap::new();
     for row in snapshot.rows.values() {
         *rows_per_measurement
@@ -1548,8 +1435,6 @@ fn contract_safety(
             ))?;
         }
     }
-    // An acknowledgment that a result is recorded names a durable row at the
-    // wave's own coordinates.
     for ack in &snapshot.acks {
         let Some(id) = &ack.observation else {
             continue;
@@ -1572,7 +1457,6 @@ fn contract_safety(
             }
         }
     }
-    // A write this process failed is a visible fact naming its member and step.
     for applied in &facts.ledger {
         if applied.boot == facts.process
             && matches!(applied.effect, Effect::Failed | Effect::LostResponse)
@@ -1593,8 +1477,6 @@ fn contract_safety(
             ));
         }
     }
-    // A member's log is the last bytes written for it, never removed or
-    // replaced by anything else.
     for (member, actual) in &snapshot.logs {
         let expected = facts
             .ledger
@@ -1616,9 +1498,6 @@ fn contract_safety(
     Ok(())
 }
 
-/// Progress is conditional: only a write that met no injected failure and no
-/// stop is promised to land. Under a permanent failure the contract is the
-/// visible fault (safety), never eventual persistence.
 fn contract_progress(facts: &Facts, snapshot: &Snapshot) -> Result<(), Violation> {
     for (index, wave) in facts.waves.iter().enumerate() {
         if !wave.answering {
@@ -1672,9 +1551,6 @@ fn contract_progress(facts: &Facts, snapshot: &Snapshot) -> Result<(), Violation
                     ),
                 ));
             }
-            // Newer evidence at identical inputs replaces older, so the pass
-            // is promised to reuse only while it is the latest genuine verdict
-            // committed for this member at this head.
             let kinds = delivered_kinds(facts);
             let latest_genuine = facts
                 .ledger
@@ -1719,8 +1595,6 @@ fn contract_progress(facts: &Facts, snapshot: &Snapshot) -> Result<(), Violation
     Ok(())
 }
 
-/// Completion is reachable: some wave of the running process holds a durable,
-/// acknowledged row for every member.
 fn completed(facts: &Facts, snapshot: &Snapshot) -> bool {
     facts.waves.iter().enumerate().any(|(index, wave)| {
         wave.answering
@@ -1737,11 +1611,7 @@ fn completed(facts: &Facts, snapshot: &Snapshot) -> bool {
     })
 }
 
-// ---- Runs, shrinking, replay ----
-
 struct Trial {
-    /// The action index the violation surfaced at; `actions.len()` when it
-    /// surfaced only once every held write was released.
     violation: Option<(usize, Violation)>,
     restart_lost: usize,
     known_open: Vec<String>,
@@ -1785,24 +1655,18 @@ async fn run_schedule(actions: &[Action], defect: Defect) -> (Trial, Option<Snap
     run_actions(defect, move |_, _| remaining.next()).await
 }
 
-// ---- Tests ----
-
 enum Witness {
     Completed,
     RowAt(&'static str, &'static str),
     NoMeasurement(&'static str, &'static str),
-    /// The next wave at these inputs reuses a pass.
     Reusable(&'static str, &'static str),
-    /// The next wave at these inputs reuses a red.
     ReusedRed(&'static str, &'static str),
-    /// The next wave at these inputs reuses nothing and runs the member.
     NotReusable(&'static str, &'static str),
     Fault(&'static str, &'static str),
     StoredFault(&'static str, &'static str),
     AckNone(usize, &'static str),
     AckSome(usize, &'static str),
     RestartLost(usize),
-    /// A [`KNOWN_OPEN`] property was observed, so its repair is visible here.
     KnownOpen(&'static str),
 }
 
@@ -1998,8 +1862,6 @@ fn fixed_schedules() -> Vec<(&'static str, Vec<Action>, Vec<Witness>)> {
     ]
 }
 
-/// The two historical defects, each with the shortest schedule that exposes
-/// it, and the property that must name it.
 fn defect_controls() -> Vec<(Defect, Vec<Action>, &'static str)> {
     vec![
         (
@@ -2023,13 +1885,9 @@ fn defect_controls() -> Vec<(Defect, Vec<Action>, &'static str)> {
     ]
 }
 
-/// Each schedule owns its database file and orchestrator, so they run side by
-/// side; a held write pins one runtime thread, hence the worker count.
 #[tokio::test(flavor = "multi_thread", worker_threads = 10)]
 async fn review_lifecycle_fixed_schedules_hold_the_evidence_contract() {
     let started = Instant::now();
-    // One process-wide setup (the migrated template, the shared search
-    // index) is paid once, before the schedules are timed against each other.
     drop(Harness::new(Defect::None).await);
     let setup = started.elapsed();
     let mut runs = tokio::task::JoinSet::new();

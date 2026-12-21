@@ -1,76 +1,3 @@
-//! The main cadence: a whole-suite verdict on the default branch after every
-//! merge, announced to a project thread.
-//!
-//! A check opts in with `mainCadence: { platforms, notify }` in the
-//! `.cairn/config.yaml` of the tip being attested. Each declared platform is one
-//! **lane**. After every observed advance of the default branch, every lane runs
-//! its check's whole-suite command on the new tip through the same producer as
-//! `cairn check run`, and the result is posted to the `notify` thread: totals,
-//! the tests that turned red or green since the lane's previous complete row,
-//! and the merges between the two rows.
-//!
-//! What a lane's verdict is made of follows from the command it runs
-//! ([`LaneVerdict`]). A test runner's verdict is its per-test enumeration. Any
-//! other command (a typecheck, a build) has its exit as its verdict, and its
-//! message names the move between the two rows' verdicts and quotes a red
-//! one's output. Such a lane runs in a minute or two after nearly every merge,
-//! so a green that follows a green is recorded but wakes no one.
-//!
-//! Scheduling is coalesced per lane and never preemptive. A whole-suite run
-//! takes most of an hour while merges land every few minutes, so a newer tip
-//! never cancels the run in flight; it queues at most one more run of that
-//! lane, on the newest tip an arm resolved. Lanes never wait for each other: a
-//! lane parked for hours on one platform does not hold back another platform's
-//! next row, and a lane's own re-arm runs only that lane. The runner arms every
-//! project at boot ([`arm_at_boot`]), and a heartbeat re-arms every project on
-//! a fixed interval, so a tip that never got a complete row is retried. The
-//! heartbeat's pass is a bout like any other: a lane that has gone quiet is
-//! counted in it passively, and a lane the heartbeat cannot run while main has
-//! held uncovered landings for over [`OVERDUE_MS`] is news in it.
-//!
-//! Remote main-cadence lanes survive a restart through durable grant claims.
-//! Boot reserves each old lane before arming its single successor, rebuilds the
-//! original contract, and binds the old attempt to the existing recorder.
-//! Colocated lanes still read **cancelled by restart** and are re-armed at boot.
-//!
-//! A lane that does not produce a complete verdict is announced louder than any
-//! red, with its cause class: **death** (the lane died: placement, capacity,
-//! infrastructure, a stalled or killed run, a compile the host ended by signal
-//! or by a storage error) or **no-verdict** (the lane ran to an exit but its result
-//! is not a verdict: a test target that did not compile, zero tests, an
-//! incomplete enumeration, a run that selected nothing). Under a post-merge
-//! detection regime, a silent detector is the dangerous case.
-//!
-//! Every attempt is recorded (its row, its overview line); only news wakes the
-//! `notify` thread ([`observe`], [`CadenceSlots::wake`]). A complete row is news
-//! when it moved something since its own host's previous row, is the first on
-//! its host or the lane's baseline ([`row_movement`]), or is the first row after
-//! a non-verdict. A non-verdict is news when it is not the one the lane last
-//! announced. An unchanged one (a hold waiting on the same debt, a suppression
-//! of the same inputs, a retried refusal whose only change is how stale its
-//! evidence is) is not, and a standing hold re-announces once per
-//! [`SILENCE_BOUND_MS`] as still held.
-//!
-//! The thread hears its lanes a **bout** at a time ([`bouts`]): every lane a
-//! pass arms for a tip reports into one message, told when the lanes settle or
-//! at the bout's cap, listing only what changed and counting the rest. It wakes
-//! the thread when anything in it is news, and is delivered passively when
-//! nothing is. Incident filing is not held for the bout. Each wake costs the
-//! thread a turn, and a channel that repeats itself trains its reader to skim
-//! the notice that differs.
-//!
-//! Store identity: cadence observations record `cadence = 'main'` and
-//! `job_id = 'main:{project_id}'`. A row is measured against the newest such
-//! observation for the same check and `verdict_platform` that classifies as
-//! complete and ran on the **same executor**: two hosts of one platform differ
-//! by provisioning and load as well as by tree, so a diff across hosts reports
-//! the hosts as movement. Only when the executor has no complete row does the
-//! platform's newest row stand in, and the message says so (see [`Comparison`]).
-//! A lookup that fails, or that reads a full window of candidates without
-//! finding one, leaves the history unknown, not absent: the message says the
-//! comparison could not be read, keeps the row's measured verdict, and claims
-//! no movement and no merge list.
-
 pub(crate) mod backstop;
 mod bouts;
 pub mod config_publication;
@@ -110,48 +37,15 @@ use cairn_core_base::storage::{
     LocalDb, RowExt,
 };
 
-/// A burst of merges settles into one pass.
 const SETTLE_WINDOW: Duration = Duration::from_secs(10);
-/// How long a boot pass waits before its first lane: the runner's boot grace.
-/// A restart closes every executor link, and placement refuses a lane outright
-/// when no machine for its platform is attached and none is known to be
-/// restoring, so a pass that started sooner would announce a death for a
-/// machine that was only reconnecting.
 const BOOT_SETTLE_WINDOW: Duration = Duration::from_secs(60);
-/// How often every project is re-armed without a merge.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(6 * 60 * 60);
-/// How often a standing hold re-announces itself as still held, and the least
-/// time between two extra filing notices for a project.
 const SILENCE_BOUND_MS: i64 = 60 * 60 * 1000;
-/// How long main may have held a landing that a lane's newest complete row does
-/// not cover before a heartbeat that cannot run the lane calls it overdue.
-///
-/// Only a heartbeat asks, and only of a lane it deferred (every machine that
-/// could run it drained by the operator or leased), because that is the one way a lane
-/// stays uncovered without its bout hearing of it: a run that yields still
-/// runs, and a death or no-verdict rides its bout as news. A routine lane
-/// covers a landing within its run plus its yield (the slowest, a whole-suite
-/// Linux `rust-tests` run of about 27 minutes, after up to
-/// [`MAIN_CADENCE_YIELD_MS`]), and its bout is told by
-/// [`bouts::BOUT_CAP_MS`]. An hour is past all of that, so a landing older than
-/// it is one the lane has missed, not one it is on its way to; a drain shorter
-/// than an hour at the tick is not news. [`HEARTBEAT`] is the ceiling: a lane
-/// uncovered for a whole interval is told at the next tick whatever the bound.
 const OVERDUE_MS: i64 = 60 * 60 * 1000;
-/// The name cadence messages are sent under.
 const SENDER: &str = crate::messages::reporters::MAIN_CADENCE.name;
 const REPORTER_URI: &str = crate::messages::reporters::MAIN_CADENCE.uri;
-/// How long a lane yields freed room to other waiting work after the oldest
-/// landing its tip is the first complete row for (tenet 1502). The landing's
-/// instant is its commit's committer time, which the commit itself carries,
-/// so a superseding run on a newer tip inherits the same clock and a runner
-/// restart does not reset it.
 const MAIN_CADENCE_YIELD_MS: u64 = 5 * 60_000;
-/// The longest a lane yields after its newest complete row finished. With a
-/// whole-suite Linux run of about 27 minutes, it keeps at least one complete
-/// row an hour however busy branch review is.
 const MAIN_CADENCE_ROW_FLOOR_MS: u64 = 30 * 60_000;
-/// How far back a bracket walk reads before it calls itself truncated.
 const BRACKET_SCAN: usize = 400;
 const MAX_GROUPS: usize = 15;
 const MAX_IDS_PER_GROUP: usize = 10;
@@ -159,7 +53,6 @@ const MAX_GREEN: usize = 40;
 const MAX_BRACKET: usize = 60;
 const MAX_CAUSE_CHARS: usize = 1_500;
 
-/// The `job_id` every cadence observation records.
 pub(crate) fn cadence_owner(project_id: &str) -> String {
     format!("main:{project_id}")
 }
@@ -168,41 +61,16 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-// ---------------------------------------------------------------------------
-// Scheduling
-// ---------------------------------------------------------------------------
-
-/// Why a pass was armed. Ordered by strength: a queued pass keeps the
-/// strongest reason any of the requests it absorbed carried.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Trigger {
-    /// The persisted [`backstop::BACKSTOP_INTERVAL`] pass. The weakest reason,
-    /// so any ordinary trigger it is absorbed with keeps its own reporting;
-    /// what it owes travels separately as [`Reason::independent`].
     ScheduledBackstop,
-    /// The fixed-interval re-arm. Only this trigger tells a quiet lane or an
-    /// overdue one into its bout.
     Heartbeat,
-    /// The launch-time repair edge.
     Startup,
-    /// A lane refused because its question owed a displaced answer's death,
-    /// and that debt has now settled. Without this a settled debt would leave
-    /// main unobserved until the next merge or heartbeat.
     DebtSettled,
-    /// An observed advance of the default branch.
     Merge,
-    /// A published Workspace preparation or checks change, even at unchanged code.
     ConfigChanged,
 }
 
-/// What an arm or a lane run owes: the strongest ordinary [`Trigger`] it
-/// absorbed, and whether any absorbed request was the backstop.
-///
-/// An independent pass reads coverage only from complete whole-suite runs
-/// armed on main itself ([`coverage_filter`]), never defers on a merge-queue
-/// receipt, and never reuses a configuration-only answer. The bit is kept apart
-/// from the trigger so that a merge or heartbeat coalesced with the backstop
-/// still reports as itself and still owes the backstop's coverage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reason {
     pub(crate) trigger: Trigger,
@@ -210,7 +78,6 @@ pub(crate) struct Reason {
 }
 
 impl Reason {
-    /// The reason of one arm or run that absorbed both.
     fn join(self, other: Reason) -> Reason {
         Reason {
             trigger: self.trigger.max(other.trigger),
@@ -228,16 +95,11 @@ impl From<Trigger> for Reason {
     }
 }
 
-/// A lane within a project: its check and platform.
 type LaneKey = (String, String);
 
-/// Which of a tip's lanes an arm runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LaneScope {
-    /// Every lane the tip declares: a merge, a launch, the heartbeat.
     All,
-    /// Only these lanes. A lane's own re-arm names only itself, so one
-    /// platform's settled debt never re-runs another platform's lane.
     Only(BTreeSet<LaneKey>),
 }
 
@@ -246,7 +108,6 @@ impl LaneScope {
         LaneScope::Only(BTreeSet::from([lane.key()]))
     }
 
-    /// The scope of one arm that absorbed both requests.
     fn union(self, other: LaneScope) -> LaneScope {
         match (self, other) {
             (LaneScope::Only(mut lanes), LaneScope::Only(more)) => {
@@ -265,8 +126,6 @@ impl LaneScope {
     }
 }
 
-/// The tip an arm resolved, which its lanes attest. Plain data, so a busy
-/// lane's queued successor carries the newest tip any arm resolved for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tip {
     project_id: String,
@@ -300,20 +159,16 @@ impl Tip {
     }
 }
 
-/// A project's arm: settling, refreshing origin, and resolving the tip and
-/// its lanes. It ends as soon as the lanes are handed to their slots.
 struct Arming {
     branch: String,
     armed_at_unix_ms: i64,
     queued: Option<(Reason, LaneScope)>,
 }
 
-/// One lane's run in flight, and at most one successor.
 struct LaneRun {
     adopted: Option<AdoptedLane>,
     governing_revision: Option<ConfigRevision>,
     commit: String,
-    /// Whether the running evaluation owes independent coverage.
     independent: bool,
     armed_at_unix_ms: i64,
     queued: Option<(Reason, Tip)>,
@@ -327,25 +182,17 @@ pub(crate) struct AdoptedLane {
     pub(crate) awaiting_report: bool,
 }
 
-/// A lane pass the runner's own restart cancelled: recorded as the runner
-/// stops, read back at boot, and cited by the pass that re-arms the lane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interruption {
     pub(crate) check: String,
     pub(crate) platform: String,
-    /// The tip the cancelled pass was attesting.
     pub(crate) commit: String,
     pub(crate) stopped_at_unix_ms: i64,
-    /// The machine the pass ran on, when it is known.
     pub(crate) executor_id: Option<String>,
-    /// The restart that cancelled the pass, when a boot recorded it. A stop
-    /// cannot know the build it stops for, so it leaves this to the boot that
-    /// reads the interruption back ([`restart_streaks::record`]).
     pub(crate) cancelled_by: Option<restart_streaks::RestartStamp>,
 }
 
 impl Interruption {
-    /// The lane and what happened to it, as a clause.
     pub fn describe(&self) -> String {
         format!(
             "{} on {}, whose pass on `{}` the runner restart at {} cancelled",
@@ -357,16 +204,10 @@ impl Interruption {
     }
 }
 
-/// The cadence work armed for a project right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InFlight {
-    /// The arm still resolving the tip, if one is: its branch and when it was
-    /// armed.
     pub resolving: Option<(String, i64)>,
-    /// Each lane's run, in lane order.
     pub lanes: Vec<LaneInFlight>,
-    /// The lanes whose passes the last restart cancelled and which the armed
-    /// work re-arms, until each lane reports.
     pub rearming: Vec<Interruption>,
 }
 
@@ -374,59 +215,35 @@ pub struct InFlight {
 pub struct LaneInFlight {
     pub check: String,
     pub platform: String,
-    /// The tip the running attempt attests.
     pub commit: String,
     pub armed_at_unix_ms: i64,
-    /// Whether a successor on a newer tip is owed when it ends.
     pub queued: bool,
     pub(crate) adopted: Option<AdoptedLane>,
 }
 
-/// What a lane last reported, kept so the project overview names every lane's
-/// standing answer after its run has ended. A short lane (a typecheck) is in
-/// flight for a minute or two after each merge and is otherwise only this.
-/// Held in memory: the boot pass reports every lane again within minutes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneOutcome {
     pub(crate) check: String,
     pub(crate) platform: String,
-    /// The tip the attempt attested, when the pass resolved one.
     pub(crate) tip: Option<String>,
-    /// The verdict as a clause: `passed`, `failed (exit 2)`, `78 failed`,
-    /// `did not complete (death)`.
     pub(crate) summary: String,
-    /// The row that answers, when there is one: its citation and commit, which
-    /// differs from the tip when an earlier row already covers the tip's inputs.
     pub(crate) row: Option<(String, String)>,
     pub(crate) at_unix_ms: i64,
 }
 
-/// A lane's announced non-verdict, held so that an unchanged repeat (a retry of
-/// the same refusal, a re-resolution of the same suppression) is recorded
-/// without waking the lane's thread again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Standing {
-    /// See [`observe`].
     identity: String,
-    /// Whether it re-announces once per [`SILENCE_BOUND_MS`] while it stands. A
-    /// suppression does not: it re-reports only when it lifts or its inputs
-    /// change.
     reminds: bool,
-    /// When it was first announced.
     since_ms: i64,
-    /// When it last woke the thread.
     woke_ms: i64,
 }
 
-/// What an attempt was attempting, beyond its verdict: the inputs it would
-/// have answered, once the contract resolved, and whether Cairn declined to
-/// run them because the lane is suppressed.
 #[derive(Clone, Debug)]
 struct Attempted {
     inputs: Option<String>,
     suppressed: bool,
     event_id: String,
-    /// The live subscriber remains owned through reporting and durable delivery.
     consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
 }
 
@@ -441,31 +258,20 @@ impl Default for Attempted {
     }
 }
 
-/// An attempt as the announce step weighs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Observed {
-    /// A complete row, and whether it moved anything: see [`row_movement`].
     Row { moved: bool },
-    /// An attempt without a verdict, by identity: see [`observe`].
     Unobserved { identity: String, reminds: bool },
-    /// An attempt Cairn cancelled on purpose: see [`CadenceVerdict::Withdrawn`].
     Withdrawn,
 }
 
-/// What the announce step makes of an attempt's report: whether it is news to
-/// the thread, in its bout or on its own. The row and the overview line are
-/// recorded whichever it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wake {
-    /// The report carries a change.
     Announce,
-    /// Post that the non-verdict first announced at `since_ms` still stands.
     StillHeld { since_ms: i64 },
-    /// Post nothing: the attempt is identical to the one before it.
     Quiet,
 }
 
-/// One line of the project overview's Main cadence section.
 pub fn render_outcome_line(outcome: &LaneOutcome, now_ms: i64) -> String {
     let tip = outcome.tip.as_deref().map_or_else(
         || "an unresolved tip".to_string(),
@@ -491,48 +297,24 @@ pub fn render_outcome_line(outcome: &LaneOutcome, now_ms: i64) -> String {
     line
 }
 
-/// The cadence slots: per project, one arm in flight and at most one queued;
-/// per lane, one run in flight and at most one queued.
 #[derive(Default)]
 pub(crate) struct CadenceSlots {
     arming: HashMap<String, Arming>,
     lanes: HashMap<(String, LaneKey), LaneRun>,
-    /// Questions a refused lane is waiting on to settle, so a lane refused by
-    /// every pass against one debt gets one waiter, not one per pass.
     debts: HashSet<cairn_fleet::purpose::PurposeKey>,
-    /// Per project, the tip whose checks contract could not be read: one
-    /// outcome per tip, announced once and not read again until the tip moves.
     unreadable_contracts: HashMap<String, String>,
-    /// Projects whose store could not resolve the default head: reported
-    /// loudly once, and not again until it resolves or the runner restarts.
     unreadable_stores: HashSet<String>,
-    /// Per project, the lanes the last restart cancelled that no pass has
-    /// reported on since; see [`arm_at_boot`].
     interrupted: HashMap<String, Vec<Interruption>>,
-    /// Each lane's last report, for the project overview.
     outcomes: HashMap<(String, LaneKey), LaneOutcome>,
-    /// Each lane's restart streak, mirrored from its durable row so the
-    /// project and executor pages render it without a read; see
-    /// [`restart_streaks`].
     restart_streaks: HashMap<(String, LaneKey), restart_streaks::RestartStreak>,
-    /// Each lane's standing non-verdict: the last it announced, until a
-    /// complete row ends it. In memory like `outcomes`, so after a restart a
-    /// lane's first non-verdict announces again.
     standing: HashMap<(String, LaneKey), Standing>,
-    /// Extra filing notices share a project bound across its hosts and lanes.
     filing_notices: HashMap<String, i64>,
-    /// Each notify thread's open bout: see [`bouts`].
     bouts: bouts::Bouts,
-    /// Whether the startup default-advance catch-up has observed origin. Until
-    /// it has, a pass must not fetch; see [`run_pass`].
     origin_observed: bool,
-    /// The backstop's scheduling loop, once its deadline is stored; see
-    /// [`backstop::wired`].
     backstop: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl CadenceSlots {
-    /// Reserve the old attempt before startup can offer this lane a new tip.
     fn adopt(&mut self, claim: &Claim, item_index: usize, boot_at: i64) -> bool {
         if cadence_claim_check(claim, item_index).is_err() {
             return false;
@@ -578,8 +360,6 @@ impl CadenceSlots {
         true
     }
 
-    /// Claim the one waiter for `key`'s settlement. `false` when one is
-    /// already waiting.
     fn watch_debt(&mut self, key: &cairn_fleet::purpose::PurposeKey) -> bool {
         self.debts.insert(key.clone())
     }
@@ -588,8 +368,6 @@ impl CadenceSlots {
         self.debts.remove(key);
     }
 
-    /// Whether `commit`'s contract is still to be read: `false` once that
-    /// exact tip's was found unreadable.
     fn contract_owed(&self, project_id: &str, commit: &str) -> bool {
         self.unreadable_contracts
             .get(project_id)
@@ -605,20 +383,14 @@ impl CadenceSlots {
         }
     }
 
-    /// Record that `project_id`'s store could not resolve its default head.
-    /// `true` on the first such pass since it last resolved.
     fn store_unreadable(&mut self, project_id: &str) -> bool {
         self.unreadable_stores.insert(project_id.to_string())
     }
 
-    /// Record that `project_id`'s store resolved its default head. `true` when
-    /// it had been reported unreadable.
     fn store_resolved(&mut self, project_id: &str) -> bool {
         self.unreadable_stores.remove(project_id)
     }
 
-    /// Hold `interruption` for the next pass to cite. A lane holds one: a later
-    /// cancel replaces an earlier one nothing cited.
     fn interrupted(&mut self, project_id: &str, interruption: Interruption) {
         let lanes = self.interrupted.entry(project_id.to_string()).or_default();
         lanes.retain(|held| {
@@ -627,7 +399,6 @@ impl CadenceSlots {
         lanes.push(interruption);
     }
 
-    /// Take the restart citation `lane` holds, once.
     fn take_interruption(&mut self, project_id: &str, lane: &CadenceLane) -> Option<Interruption> {
         let lanes = self.interrupted.get_mut(project_id)?;
         let index = lanes
@@ -640,8 +411,6 @@ impl CadenceSlots {
         Some(taken)
     }
 
-    /// Drop the restart citations of lanes the tip no longer declares: no lane
-    /// will report on them, so they would otherwise be re-armed forever.
     fn forget_undeclared_interruptions(&mut self, project_id: &str, declared: &[CadenceLane]) {
         let Some(lanes) = self.interrupted.get_mut(project_id) else {
             return;
@@ -669,7 +438,6 @@ impl CadenceSlots {
             .get(&(project_id.to_string(), lane.key()))
     }
 
-    /// `project_id`'s restart streaks, in lane order.
     fn restart_streaks(&self, project_id: &str) -> Vec<restart_streaks::RestartStreak> {
         let mut streaks: Vec<_> = self
             .restart_streaks
@@ -681,14 +449,11 @@ impl CadenceSlots {
         streaks
     }
 
-    /// Record what a lane last reported, replacing its earlier report.
     fn settled(&mut self, project_id: &str, outcome: LaneOutcome) {
         let key = (outcome.check.clone(), outcome.platform.clone());
         self.outcomes.insert((project_id.to_string(), key), outcome);
     }
 
-    /// Drop the last reports of lanes the tip no longer declares, so the
-    /// overview never lists a lane that will not report again.
     fn forget_undeclared_outcomes(&mut self, project_id: &str, declared: &[CadenceLane]) {
         let kept = |(project, (check, platform)): &(String, LaneKey)| {
             project != project_id
@@ -700,15 +465,6 @@ impl CadenceSlots {
         self.standing.retain(|key, _| kept(key));
     }
 
-    /// What the announce step makes of `observed` on `lane`. A complete row is
-    /// news when it moved something ([`row_movement`]), and when it is the
-    /// first row after a standing non-verdict, which it ends; otherwise it is
-    /// quiet, however long after its predecessor it ran. A non-verdict is news
-    /// when it is not the one standing, and becomes the one standing; while it
-    /// stands unchanged it is news again only once per [`SILENCE_BOUND_MS`],
-    /// and only if it reminds. A withdrawal is never news and leaves whatever
-    /// stands untouched: it neither ends a standing non-verdict nor replaces
-    /// it, so the same non-verdict after it is still the one standing.
     fn wake(&mut self, project_id: &str, lane: &CadenceLane, observed: Observed, now: i64) -> Wake {
         let key = (project_id.to_string(), lane.key());
         match observed {
@@ -748,8 +504,6 @@ impl CadenceSlots {
         }
     }
 
-    /// A complete row already answers `lane`'s inputs, so whatever non-verdict
-    /// stood on it no longer does.
     fn answered(&mut self, project_id: &str, lane: &CadenceLane) {
         self.standing.remove(&(project_id.to_string(), lane.key()));
     }
@@ -765,9 +519,6 @@ impl CadenceSlots {
         outcomes
     }
 
-    /// Ask for an arm. Returns `true` when the caller must start one;
-    /// otherwise the request was folded into the single queued successor,
-    /// which runs every lane either request named.
     fn request(
         &mut self,
         project_id: &str,
@@ -801,8 +552,6 @@ impl CadenceSlots {
         }
     }
 
-    /// An arm ended. Returns the queued successor's trigger and scope, keeping
-    /// the slot held for it, or releases the slot when nothing queued.
     fn finish(&mut self, project_id: &str, now: i64) -> Option<(Reason, LaneScope)> {
         let arming = self.arming.get_mut(project_id)?;
         match arming.queued.take() {
@@ -817,17 +566,6 @@ impl CadenceSlots {
         }
     }
 
-    /// Offer `tip` to `lane`. Returns `true` when the caller must start the
-    /// lane's run; otherwise the lane is busy and `tip` becomes its one queued
-    /// successor, replacing an older queued tip. Another lane's run never
-    /// enters into it. Either way the lane is armed into its thread's bout,
-    /// which a busy lane's queued run keeps open.
-    ///
-    /// A Workspace offer of the tip and revision the lane already holds adds
-    /// nothing, unless it owes independent coverage that no evaluation of that
-    /// tip owes yet: a queued one is upgraded in place, and a running ordinary
-    /// one gets an independent successor, since what an ordinary evaluation
-    /// finds covered is no proof of independent coverage.
     fn offer(
         &mut self,
         lane: &CadenceLane,
@@ -844,9 +582,6 @@ impl CadenceSlots {
             if let Some(run) = self.lanes.get_mut(&key) {
                 match run.queued.as_mut() {
                     Some((queued, queued_tip)) if queued_tip == tip => {
-                        // Two ordinary offers keep the queued reason; one
-                        // that owes independent coverage joins, so neither
-                        // the obligation nor the ordinary trigger is lost.
                         if queued.independent || reason.independent {
                             *queued = queued.join(reason);
                         }
@@ -890,17 +625,11 @@ impl CadenceSlots {
         }
     }
 
-    /// The bouts of `project_id` ready to tell their threads: see
-    /// [`bouts::Bouts::due`]. An arm resolving a newer tip holds them, since
-    /// its lanes join them.
     fn due_bouts(&mut self, project_id: &str, now: i64) -> Vec<bouts::Telling> {
         let arming = self.arming.contains_key(project_id);
         self.bouts.due(project_id, arming, now)
     }
 
-    /// A lane's run ended. Returns its queued successor, keeping the slot held
-    /// for it, or releases the slot when nothing queued, which settles the
-    /// lane in its bout.
     fn lane_finished(
         &mut self,
         project_id: &str,
@@ -957,10 +686,6 @@ impl CadenceSlots {
     }
 }
 
-/// The cadence work armed for `project_id` right now, if any: an arm resolving
-/// the tip, each lane's run, and the restart-cancelled passes they re-arm.
-/// While a lane runs the store holds no row of its for the new tip, so this is
-/// what tells "pending" from "never ran" (CAIRN-3823).
 pub fn in_flight(orch: &Orchestrator, project_id: &str) -> Option<InFlight> {
     let mut flight = orch.main_cadence.lock().unwrap().in_flight(project_id)?;
     for lane in &mut flight.lanes {
@@ -977,7 +702,6 @@ pub fn in_flight(orch: &Orchestrator, project_id: &str) -> Option<InFlight> {
     Some(flight)
 }
 
-/// The same debt clause appears on the project overview and the machine page.
 pub fn render_adopted_lane(lane: &LaneInFlight) -> Option<String> {
     let adopted = lane.adopted.as_ref()?;
     let status = if adopted.awaiting_report {
@@ -1008,8 +732,6 @@ pub fn render_adopted_lane(lane: &LaneInFlight) -> Option<String> {
     ))
 }
 
-/// Each restart streak `project_id` holds, as its incident line, in lane
-/// order: what the project overview's Main cadence section lists.
 pub fn restart_streak_lines(orch: &Orchestrator, project_id: &str) -> Vec<String> {
     let streaks = orch
         .main_cadence
@@ -1024,8 +746,6 @@ pub fn restart_streak_lines(orch: &Orchestrator, project_id: &str) -> Vec<String
         .collect()
 }
 
-/// The restart streaks whose cancelled passes ran on `executor_id`, for that
-/// machine's page: the same lines the project overview lists.
 pub fn render_machine_restart_streaks(orch: &Orchestrator, executor_id: &str) -> String {
     let mut streaks: Vec<_> = orch
         .main_cadence
@@ -1087,15 +807,10 @@ pub fn render_machine_adoptions(orch: &Orchestrator, machine: &str) -> String {
     }
 }
 
-/// Each lane's last report for `project_id` since this runner started, in lane
-/// order.
 pub fn last_outcomes(orch: &Orchestrator, project_id: &str) -> Vec<LaneOutcome> {
     orch.main_cadence.lock().unwrap().outcomes(project_id)
 }
 
-/// Arm every lane for the project's default branch. Calling this on every
-/// observed advance is intended: requests coalesce into the running arm's one
-/// queued successor, and each lane folds the tip into its own.
 pub(crate) fn spawn(
     orch: &Orchestrator,
     project_id: String,
@@ -1141,8 +856,6 @@ fn arm(
                 SETTLE_WINDOW
             };
             tokio::time::sleep(settle).await;
-            // Supervised, so a panicking arm still releases the slot and is
-            // announced rather than holding the project's cadence forever.
             let pass = cairn_common::task::spawn({
                 let orch = orch.clone();
                 let project_id = project_id.clone();
@@ -1186,19 +899,15 @@ fn arm(
                 None => break,
             }
         }
-        // The arm no longer holds back a bout whose lanes all settled.
         deliver_bouts(&orch, &project_id).await;
     });
 }
 
-/// Run `lane` on `tip`, then on each successor queued for it while it ran.
 fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, reason: Reason) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
         let (mut tip, mut reason) = (tip, reason);
         loop {
-            // Supervised, so a panicking run still releases the lane's slot
-            // and is announced rather than holding the lane forever.
             let run = cairn_common::task::spawn({
                 let orch = orch.clone();
                 let tip = tip.clone();
@@ -1233,18 +942,12 @@ fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, reason: Reason) 
     });
 }
 
-/// Arm every local project's cadence: the launch-time repair edge, and each
-/// heartbeat tick.
 pub(crate) async fn spawn_all_current(orch: &Orchestrator, reason: impl Into<Reason>) {
     if let Err(error) = arm_all_current(orch, reason.into()).await {
         log::warn!("main cadence project scan failed: {error}");
     }
 }
 
-/// [`spawn_all_current`], answering whether every database's projects were
-/// enumerated and handed to their arms. A Workspace project whose published
-/// configuration moved is armed as [`Trigger::ConfigChanged`], keeping what
-/// `reason` owes.
 async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), String> {
     let mut failures = Vec::new();
     for db in orch.db.all_dbs().await {
@@ -1276,9 +979,6 @@ async fn arm_all_current(orch: &Orchestrator, reason: Reason) -> Result<(), Stri
                                         log::error!(
                                             "Workspace cadence reconciliation failed for {project_id}: {error}"
                                         );
-                                        // The normal pass strictly reloads selected HEAD and
-                                        // announces failure. No cursor is consumed and no
-                                        // last-good configuration becomes an execution source.
                                         reason
                                     }
                                 }
@@ -1334,8 +1034,6 @@ fn verify_adoption_inputs(claim: &Claim, index: usize, rebuilt: &str) -> Result<
     }
 }
 
-/// The decision must commit before any Cancel or held-result acknowledgement.
-/// Store failures leave the debt intact and retry; they are not evidence of loss.
 async fn lose_adoption(orch: &Orchestrator, claim: &Claim, checks: &[String], cause: &str) {
     loop {
         match try_lose_adoption(orch, claim, checks, cause).await {
@@ -1358,18 +1056,13 @@ fn adoption_interruptions(claim: &Claim, checks: &[String]) -> Vec<Interruption>
             check: check.clone(),
             platform: claim.platform.clone(),
             commit: claim.commit_sha.clone(),
-            // The durable timestamp is stable across abrupt-stop resends.
             stopped_at_unix_ms: claim.stopped_at_ms.unwrap_or(claim.updated_ms),
             executor_id: Some(claim.executor_id.clone()),
-            // An adoption is lost in the boot after the restart that left it
-            // to be adopted, so that boot is the restart that cost the pass.
             cancelled_by: restart_streaks::RestartStamp::current(),
         })
         .collect()
 }
 
-/// Persist cadence repair before fleet loss makes the claim terminal or releases
-/// its binding. Boot must find the repair even if its open-claim scan runs later.
 pub(crate) async fn record_adoption_interruptions(
     db: &LocalDb,
     claim: &Claim,
@@ -1377,17 +1070,11 @@ pub(crate) async fn record_adoption_interruptions(
 ) -> Result<(), String> {
     for interruption in adoption_interruptions(claim, checks) {
         record_interruption(db, &claim.project_id, &interruption).await?;
-        // Counted here, at the loss's own settlement edge, since a loss after
-        // the boot's scan reaches no boot transfer; the citation that follows
-        // may be consumed by a report before any boot reads it. Idempotent,
-        // so the boot that does read it back counts it once.
         restart_streaks::record(db, None, &claim.project_id, &interruption, None, now_ms()).await?;
     }
     Ok(())
 }
 
-/// One settlement attempt, also used by the serial unbound-result dispatcher.
-/// A store failure must yield to its retry queue, not block unrelated results.
 pub(crate) async fn try_lose_adoption(
     orch: &Orchestrator,
     claim: &Claim,
@@ -1592,8 +1279,6 @@ fn finish_adoption_slots(orch: &Orchestrator, claim: &Claim, indices: &[usize]) 
     }
 }
 
-/// One physical recorder per item, then fan out the resulting observations to
-/// cadence consumers. Manual/review siblings retain their original sealed plans.
 pub(crate) async fn adopt_check_batch(orch: &Orchestrator, claim: &Claim, waiters: Vec<Waiter>) {
     let indices = match cadence_waiter_indices(claim, &waiters) {
         Ok(indices) => indices,
@@ -1780,8 +1465,6 @@ async fn record_adopted_batch(
                 .into_iter()
                 .find(|waiter| !confirmed.contains(&waiter.consumer_ref));
             let Some(waiter) = pending else { break };
-            // Re-read after every failed delivery: a concurrent withdrawal is
-            // terminal evidence, not a reason to retry an obsolete receipt.
             match orch
                 .fleet
                 .deliver_check_waiter(&waiter, &observations[index])
@@ -1791,9 +1474,6 @@ async fn record_adopted_batch(
                     confirmed.insert(waiter.consumer_ref);
                 }
                 Err(error) => {
-                    // The receipt may already be delivered while the physical
-                    // claim write failed. Only successful API completion proves
-                    // its finalization edge ran; retry delivered receipts too.
                     log::error!(
                         "could not durably deliver adopted cadence waiter {}: {error}; retaining the debt and retrying",
                         waiter.consumer_ref
@@ -1853,8 +1533,6 @@ async fn adopt_at_boot(orch: &Orchestrator) {
                         .iter()
                         .map(|index| claim.check_names[*index].clone())
                         .collect();
-                    // A recovered store read cannot undo the fleet's boot Cancel
-                    // decision or manufacture ownership of that physical grant.
                     lose_adoption(
                         orch,
                         &claim,
@@ -1880,15 +1558,12 @@ async fn adopt_at_boot(orch: &Orchestrator) {
             }
         }
     }
-    // Reserve every old lane before any batch or startup arm can race it.
     for (claim, waiters) in batches {
         let orch = orch.clone();
         cairn_common::task::spawn(async move {
             adopt_check_batch(&orch, &claim, waiters).await;
         });
     }
-    // Retention owns no open claims. Schedule it only after their lanes are
-    // reserved, and don't hold up the startup arms waiting for it.
     let db = orch.db.local.clone();
     cairn_common::task::spawn(async move {
         if let Err(error) = check_lane_adoptions::prune(&db).await {
@@ -1897,17 +1572,6 @@ async fn adopt_at_boot(orch: &Orchestrator) {
     });
 }
 
-/// The boot repair edge: arm every project at once, then start the heartbeat
-/// and the persisted backstop ([`backstop::start`]).
-///
-/// Runs as the runner comes up, not behind its gated maintenance. Behind it,
-/// the arm waited on the startup default-advance catch-up, which rebases every
-/// in-flight branch and took 11.6 minutes after the 10-28 restart: for that
-/// whole window main had no pass in flight or queued, and the pass the restart
-/// cancelled had no successor (cairn/5441). Arming is idempotent: requests
-/// during a pass fold into its one queued successor, and a lane whose inputs a
-/// complete row already covers is not re-run. A hand baseline already running
-/// on the same inputs is joined by the fleet's coalescing, not run twice.
 pub(crate) async fn arm_at_boot(orch: &Orchestrator) {
     adopt_at_boot(orch).await;
     let interrupted = match read_interruptions(&orch.db.local).await {
@@ -1919,8 +1583,6 @@ pub(crate) async fn arm_at_boot(orch: &Orchestrator) {
             Vec::new()
         }
     };
-    // Counted before any lane re-arms, so a lane's first report sees the
-    // streak this boot added to.
     let streaks = restart_streaks::at_boot(orch, &interrupted).await;
     {
         let mut slots = orch.main_cadence.lock().unwrap();
@@ -1940,18 +1602,11 @@ pub(crate) async fn arm_at_boot(orch: &Orchestrator) {
     backstop::start(orch).await;
 }
 
-/// The startup default-advance catch-up has observed origin and reconciled any
-/// advance that landed while the runner was down. From here a pass may fetch,
-/// and every project is armed again for the tip the catch-up saw: a pass
-/// already armed takes it as its queued successor, which finds its lanes
-/// covered unless the tip moved.
 pub(crate) async fn origin_observed(orch: &Orchestrator) {
     orch.main_cadence.lock().unwrap().origin_observed = true;
     spawn_all_current(orch, Trigger::Startup).await;
 }
 
-/// Re-arm every project every [`HEARTBEAT`]. The first tick waits a full
-/// interval: boot already armed every project.
 pub(crate) fn spawn_heartbeat(orch: &Orchestrator) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
@@ -1965,20 +1620,9 @@ pub(crate) fn spawn_heartbeat(orch: &Orchestrator) {
     });
 }
 
-// ---------------------------------------------------------------------------
-// Lanes
-// ---------------------------------------------------------------------------
-
-/// What a lane's verdict is made of, decided by the whole-suite command it
-/// runs: the same test-runner rule the observation store applies when it
-/// records whether a row is complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LaneVerdict {
-    /// A test runner. The per-test enumeration is the verdict, and a run that
-    /// reports no test is not one (rulings 695/706).
     PerTest,
-    /// Any other command: a typecheck, a build, a compile. Its exit is the
-    /// verdict, once its result vouches for having measured something.
     Exit,
 }
 
@@ -2000,7 +1644,6 @@ impl LaneVerdict {
     }
 }
 
-/// One check on one platform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CadenceLane {
     pub(crate) check: String,
@@ -2015,7 +1658,6 @@ impl CadenceLane {
     }
 }
 
-/// Every lane a checks contract declares, in a stable order.
 fn cadence_lanes(checks: &HashMap<String, CheckCommand>) -> Vec<CadenceLane> {
     let mut lanes: Vec<CadenceLane> = checks
         .iter()
@@ -2050,7 +1692,6 @@ struct PassContext<'a> {
     governing_revision: &'a ConfigRevision,
     cache_capture: Option<&'a crate::execution::checks::CheckCapture>,
     trigger: Trigger,
-    /// See [`Reason::independent`].
     independent: bool,
 }
 
@@ -2063,7 +1704,6 @@ impl PassContext<'_> {
     }
 }
 
-/// Why a pass failed, and how loudly the runner logs it.
 #[derive(Debug, PartialEq)]
 struct PassFailure {
     cause: String,
@@ -2079,9 +1719,6 @@ impl From<String> for PassFailure {
     }
 }
 
-/// Whether the project checkout declares any cadence lane in `scope`. This is
-/// only the gate for whether a pass has anything to do; once the head
-/// resolves, the tip's contract decides which lanes run.
 fn checkout_declares_lanes(
     source: &crate::config::project_source::ProjectConfigSource<'_>,
     scope: &LaneScope,
@@ -2093,21 +1730,10 @@ fn checkout_declares_lanes(
     })
 }
 
-/// A pass with nothing to attest: the checkout declares no lane and there is no
-/// store whose tip could declare one. Such a pass touches neither the database,
-/// origin, nor the store.
 fn nothing_to_attest(checkout_declares: bool, repository: &Path) -> bool {
     !checkout_declares && !repository.exists()
 }
 
-/// The default head a pass attests, or `None` when there is nothing to attest.
-///
-/// A checkout that declares no lane can lag a tip that does, so its existing
-/// store is still read and the tip's contract answers; but a store that cannot
-/// resolve is then nothing to do, not a failure. For a checkout that declares
-/// lanes, an unresolvable head fails the pass at ERROR on the first pass since
-/// the store last resolved and at DEBUG after, and a store that resolves again
-/// says so once.
 async fn pass_head<F, Fut, T, E>(
     slots: &std::sync::Mutex<CadenceSlots>,
     project_id: &str,
@@ -2166,8 +1792,6 @@ async fn run_pass(
         project_id,
     )
     .await?;
-    // Workspace discovery reads this pinned snapshot, never planted checkout
-    // configuration. The contract loader retains the global execution gate.
     let workspace_revision =
         context
             .workspace
@@ -2194,9 +1818,6 @@ async fn run_pass(
     if nothing_to_attest(checkout_declares, &repository) {
         if let Some(ConfigRevision::WorkspaceCommit { sha, .. }) = &workspace_revision {
             if matches!(scope, LaneScope::All) {
-                // No code store is created for an empty cadence. A committed
-                // checkout default can still establish the initial code/config
-                // transition baseline without running a lane.
                 let reader = orch.clone();
                 let root = repo_root.clone();
                 let coordinate = format!("refs/heads/{default_branch}^{{commit}}");
@@ -2224,15 +1845,7 @@ async fn run_pass(
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    // Until the startup catch-up has observed origin, a fetch here would move
-    // `<branch>@origin` under it. The catch-up reads that ref before and after
-    // its own fetch to find an advance that landed while the runner was down,
-    // and would read the moved ref as no advance, leaving every in-flight
-    // branch on the old base. So an early pass attests the store's current
-    // head, and the catch-up re-arms the cadence once it has looked.
     let may_fetch = orch.main_cadence.lock().unwrap().origin_observed;
-    // A stale store attests a stale tip, which its row names honestly; a pass
-    // that gave up here would attest nothing at all.
     if !may_fetch {
         log::info!(
             "main cadence for project {project_id}: the startup catch-up has not observed origin yet; attesting the store's current {default_branch} without fetching"
@@ -2244,8 +1857,6 @@ async fn run_pass(
             "main cadence for project {project_id}: {error}; attesting the store's current {default_branch}"
         );
     }
-    // Refresh above is the guarded writer. Capturing an existing coordinate
-    // below must neither create a missing store nor reconcile a split log.
     let Some(captured) = pass_head(
         &orch.main_cadence,
         project_id,
@@ -2270,7 +1881,6 @@ async fn run_pass(
     let commit = captured.commit_id;
     let governing_revision =
         workspace_revision.unwrap_or_else(|| ConfigRevision::InTreeCommit(commit.clone()));
-    // A bad Workspace revision must not suppress a later fix at unchanged code.
     let question = match &governing_revision {
         ConfigRevision::WorkspaceCommit { sha, .. } => format!("{commit}:{sha}"),
         _ => commit.clone(),
@@ -2316,8 +1926,6 @@ async fn run_pass(
         if matches!(scope, LaneScope::All) {
             let expected: Vec<_> = lanes.iter().map(|lane| lane.key()).collect();
             config_publication::prepare_lanes(&db, project_id, sha, &commit, &expected).await?;
-            // Settled publication bookkeeping is no proof of independent
-            // coverage: an independent pass still evaluates every lane.
             if config_publication::settle(orch, &db, project_id).await? && !reason.independent {
                 return Ok(());
             }
@@ -2333,9 +1941,6 @@ async fn run_pass(
         governing_revision,
         cache_capture,
     };
-    // Each lane runs on its own slot, so the arm ends here: a lane still
-    // running from an earlier tip takes this one as its queued successor and
-    // holds back no other lane.
     let now = now_ms();
     for lane in lanes {
         let start = orch
@@ -2350,14 +1955,6 @@ async fn run_pass(
     Ok(())
 }
 
-/// The lanes `commit`'s checks contract declares, read through `load`.
-///
-/// A commit with no `.cairn/config.yaml`, or one that declares no checks, has
-/// no lanes: that is an answer, and it is silent. A contract that cannot be
-/// read is one outcome per tip: the first pass on the tip fails with the
-/// diagnostic, which is announced, and every later pass on that tip skips the
-/// read until the tip moves, rather than failing again on every observed
-/// advance.
 async fn tip_lanes<F, Fut>(
     slots: &std::sync::Mutex<CadenceSlots>,
     project_id: &str,
@@ -2401,8 +1998,6 @@ where
     }
 }
 
-/// Refresh origin and reconcile the canonical bookmark, so the pass attests
-/// the real tip rather than whatever the store last saw.
 async fn refresh_default_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -2460,8 +2055,6 @@ async fn refresh_default_branch(
         Some(default_branch),
     )
     .map_err(|error| format!("store init failed: {error}"))?;
-    // The reconcile imports (which may move any bookmark) and then moves the
-    // default: admit its writer, and bracket the import for every other.
     guard
         .branch_write_permit(
             &db,
@@ -2505,9 +2098,7 @@ pub(crate) async fn project_key(db: &LocalDb, project_id: &str) -> Result<String
 }
 
 enum LaneAttempt {
-    /// No run was offered; retry when capacity attaches or is undrained.
     Deferred,
-    /// A complete cadence row already answers this lane for these inputs.
     Covered(CadenceRow),
     Verdict(CadenceVerdict, Attempted),
 }
@@ -2531,8 +2122,6 @@ async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, reason: Re
     run_resolved_lane(orch, db, context, lane, contract).await;
 }
 
-/// The report boundary after immutable contract resolution. Coverage is read
-/// before capacity: an already-recorded run may still owe its incident filing.
 async fn run_resolved_lane(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2562,8 +2151,6 @@ async fn run_resolved_lane(
         LaneAttempt::Deferred => unreachable!("deferred lanes do not report"),
         LaneAttempt::Covered(row) => {
             restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
-            // The observation may have committed immediately before a crash or
-            // a failed issue write. Coverage must not skip that filing retry.
             replay_covered_incidents(orch, &db, context, lane, &row).await;
             let rearmed = {
                 let mut slots = orch.main_cadence.lock().unwrap();
@@ -2607,12 +2194,6 @@ async fn run_resolved_lane(
     }
 }
 
-/// A complete row already covering the tip answers the lane: it retires the
-/// cancel the lane's re-arm cites and ends the lane's restart streak, as
-/// surely as a row the lane just recorded. The cancel is counted first when
-/// it can be, so the clearing names every cancel; when it cannot, it is
-/// retired all the same, since a queued cancel the next boot transferred
-/// would start the streak this row just ended over again.
 async fn answer_by_covering_row(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2768,13 +2349,6 @@ async fn report_live_lane(
     }
 }
 
-/// If this lane died because its question still owes a displaced answer's
-/// death, arm this lane again the moment that debt settles. Only this lane:
-/// another platform's lane is not re-run because this one's debt settled.
-///
-/// The wait has no bound of its own: it lasts as long as the evidence takes,
-/// and settling is the only thing that ends it. One waiter per question, so a
-/// lane refused by many passes against one debt is re-armed once.
 fn rearm_on_debt_settlement(orch: &Orchestrator, context: &PassContext<'_>, lane: &CadenceLane) {
     let key = cairn_fleet::purpose::PurposeKey::main_cadence(
         context.project_id,
@@ -2840,7 +2414,6 @@ async fn resolve_lane_contract(
         Some(context.governing_revision),
         &lane.check,
         Some(&placement),
-        // Main's row is the whole suite: the baseline every branch reads against.
         cairn_fleet::check_declaration::RequestedSelection::Full,
     )
     .await?;
@@ -2859,12 +2432,6 @@ async fn resolve_lane_contract(
     Ok(contract)
 }
 
-/// When a main-cadence lane stops yielding freed room to other waiting work
-/// and takes it first (tenet 1502): [`MAIN_CADENCE_YIELD_MS`] after the oldest
-/// landing no complete row covers, and never later than
-/// [`MAIN_CADENCE_ROW_FLOOR_MS`] after the newest complete row finished. A
-/// lane with no complete row stands at once. Taking the oldest uncovered
-/// landing is what keeps a burst of merges from resetting the clock.
 fn standing_from(
     uncovered_since_unix_ms: Option<u64>,
     newest_complete_at_unix_ms: Option<u64>,
@@ -2879,10 +2446,6 @@ fn standing_from(
         .min(newest.saturating_add(MAIN_CADENCE_ROW_FLOOR_MS))
 }
 
-/// [`standing_from`] for `lane` at `context.commit`, read from stored rows and
-/// the commits main landed since the newest of them. A read that fails stands
-/// the lane sooner, never later: no row stands it at once, and an unreadable
-/// landing time counts from now.
 #[allow(clippy::too_many_arguments)]
 async fn lane_standing_from(
     orch: &Orchestrator,
@@ -2938,14 +2501,6 @@ async fn lane_standing_from(
     )
 }
 
-/// The committer time, in unix milliseconds, of each landing on main after
-/// `covered` up to `tip`: the tip advances a row at `covered` does not
-/// observe, newest first.
-///
-/// Only main's first-parent chain counts, the trees main actually held (as
-/// [`first_parent_ancestry`] reads them). A merge's second-parent commits
-/// were written on a branch, often long before they landed, so counting
-/// them would stand a lane the moment such a merge lands.
 fn landings_since(
     jj: &cairn_core_base::jj::JjEnv,
     repository: &Path,
@@ -2969,7 +2524,6 @@ fn landings_since(
     Ok(landing_times(&output).collect())
 }
 
-/// Committer times in unix seconds, one per line, as unix milliseconds.
 fn landing_times(output: &str) -> impl Iterator<Item = u64> + '_ {
     output
         .lines()
@@ -3002,8 +2556,6 @@ async fn accepted_cadence_observations(
         .map_err(|error| error.to_string())
 }
 
-/// One admission rule for coverage, config-only reuse, and durable settlement.
-/// Target provenance narrows eligible sources; an alias never grants authority.
 #[derive(Clone, Copy)]
 enum WorkspaceEvidence {
     Reuse,
@@ -3056,12 +2608,6 @@ async fn workspace_complete_row(
     .await
 }
 
-/// The coverage `context`'s pass accepts. An independent pass
-/// ([`Reason::independent`]) admits only complete whole-suite runs armed on
-/// main itself: no promotion, no manual, review or write row on main's chain,
-/// and no row a cadence waiter adopted from another producer's grant. Every
-/// other narrowing (input key, configuration, Workspace provenance) is the
-/// ordinary pass's.
 fn coverage_filter<'a>(context: &PassContext<'_>, filter: RowFilter<'a>) -> RowFilter<'a> {
     if !context.independent {
         return filter;
@@ -3074,8 +2620,6 @@ fn coverage_filter<'a>(context: &PassContext<'_>, filter: RowFilter<'a>) -> RowF
     }
 }
 
-/// Coverage follows effective inputs, not the store commit containing them.
-/// Persist the evaluated coordinate without rewriting the source verdict's provenance.
 async fn record_workspace_coverage(
     db: &Arc<LocalDb>,
     context: &PassContext<'_>,
@@ -3141,8 +2685,6 @@ async fn attempt_lane(
         ..Default::default()
     };
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
-    // A complete row on any executor of the platform covers these inputs:
-    // physical execution can have served a manual/review and cadence waiter.
     let adopted = accepted_cadence_observations(orch, context.project_id, lane).await.unwrap_or_else(|error| {
         log::warn!("could not read cadence waiter coverage: {error}; using ordinary whole-suite rows only");
         Vec::new()
@@ -3185,8 +2727,6 @@ async fn attempt_lane(
                 context,
                 RowFilter {
                     input_hash: Some(&contract.context.input_hash),
-                    // Own-head observations still count, but a non-keyable lane
-                    // cannot borrow main coverage from another commit.
                     commit: (!contract.cadence_inputs_reusable()).then_some(context.commit),
                     main_chain: Some(&chain),
                     adopted_observations: Some(&adopted),
@@ -3233,10 +2773,6 @@ async fn attempt_lane(
             }
         }
     };
-    // The merge queue's filtered batch run checked this landing: the merge's
-    // whole-suite run waits for a later trigger. A receipt is never coverage,
-    // and an unreadable one runs the lane. An independent pass never defers,
-    // even when the merge it absorbed would have.
     if !unknown_pin && context.trigger == Trigger::Merge && !context.independent {
         match cairn_db::storage::check_promotions::filtered_receipt_on(
             &db,
@@ -3266,10 +2802,7 @@ async fn attempt_lane(
     if !unknown_pin && contract.cadence_deferred(&orch.fleet) {
         return LaneAttempt::Deferred;
     }
-    // A deliberate deferral is silent; an actual run announces before it waits.
     restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
-    // A failed coverage read stands the lane at once: failure falls toward
-    // observation, never toward yielding.
     let standing_from_unix_ms = if coverage_read {
         lane_standing_from(
             orch,
@@ -3286,9 +2819,6 @@ async fn attempt_lane(
         cairn_fleet::unix_time_ms()
     };
     let short = short_commit(context.commit);
-    // Configuration publication may reuse an unchanged sealed projection; ordinary
-    // detector passes still require a fresh answer. Never consult live source state.
-    // An independent pass always runs fresh.
     let retry = context.independent
         || !contract.cadence_inputs_reusable()
         || !config_publication::config_only_reuse(
@@ -3393,10 +2923,6 @@ async fn attempt_lane(
     ) {
         return attempt(withdrawn, false);
     }
-    // A run without a verdict can still have recorded its row, and recording a
-    // main row enqueued an `observation:` incident source in the same
-    // transaction. The death keeps that row, so the report files and
-    // acknowledges that one source instead of a second, row-less one.
     let death = result.no_verdict.as_ref().map(|no_verdict| {
         (
             format!("{}: {}", no_verdict.kind, no_verdict.cause),
@@ -3522,7 +3048,6 @@ async fn try_report_lane(
         let orch = orch.clone();
         let project = project_id.to_string();
         cairn_common::task::spawn(async move {
-            // Failures are logged; the next evidence edge rechecks.
             let _ = crate::execution::checks_base_compile::recheck_compile_holds(
                 &orch,
                 Some(&project),
@@ -3532,8 +3057,6 @@ async fn try_report_lane(
         });
     }
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
-    // Without the chain (a pass that failed before resolving the tip, or an
-    // unreadable log), only the cadence's own rows can be placed on main.
     let chain = match (repository, commit) {
         (Some(repository), Some(commit)) => main_chain(orch, repository, commit)
             .map_err(|error| {
@@ -3569,8 +3092,6 @@ async fn try_report_lane(
         }
         _ => Bracket::default(),
     };
-    // A withdrawal is not the pass a re-arm owes: the restart's citation stays
-    // held for the next report that judges something, and counts nowhere yet.
     let rearmed = match verdict {
         CadenceVerdict::Withdrawn { .. } => None,
         _ => orch
@@ -3591,10 +3112,6 @@ async fn try_report_lane(
             platform: lane.platform.clone(),
             commit: commit.to_string(),
             stopped_at_unix_ms: *stopped_at_unix_ms,
-            // A remote lane the stop reached is held for adoption and reports
-            // `AwaitingAdoption` instead (cairn/6581), so a cancelled pass was
-            // the colocated executor's, which ends with the runner (tenet
-            // 316), or had not been placed at all.
             executor_id: Some(crate::fleet::COLOCATED_EXECUTOR_ID.to_string()),
             cancelled_by: None,
         };
@@ -3606,14 +3123,10 @@ async fn try_report_lane(
             );
         }
     }
-    // A complete row is the one thing that ends a restart streak: a death or
-    // a non-verdict leaves the lane as unobserved as a cancel does.
     let cleared = match &verdict {
         CadenceVerdict::Complete(_) => restart_streaks::clear_lane(orch, project_id, lane).await,
         _ => None,
     };
-    // Only a boot re-arm's report speaks for the streak: it is the report
-    // that succeeds the restart which last added to it.
     let streak = rearmed.as_ref().and_then(|_| {
         orch.main_cadence
             .lock()
@@ -3644,14 +3157,9 @@ async fn try_report_lane(
         event_key.map(|key| (key, captured_at)),
     )
     .await;
-    // This row may be the second host or the newer tree that decides reds an
-    // earlier row on the lane holds for corroboration.
     filing_note
         .push_str(&incident_sources::revisit_held(orch, db, project_id, lane, event_key).await);
     let mut content = format!("{}{filing_note}", render_report(&report));
-    // A re-armed lane's report carries its streak. Past one cancel the
-    // streak's rise was already announced as the lane started
-    // (`restart_streaks::announce_rise`), so the report no longer forces itself.
     let escalated = streak
         .as_ref()
         .is_some_and(|streak| streak.cancels.len() >= 2);
@@ -3716,14 +3224,7 @@ async fn try_report_lane(
         .lock()
         .unwrap()
         .wake(project_id, lane, observed, now);
-    // A boot re-arm cites the pass the restart cancelled, which only its own
-    // report names. Once the lane's streak has run past one cancel, the
-    // escalation posted as the lane started is that citation: the report then
-    // posts only when it is news of its own, and a pass cancelled yet again
-    // posts nothing, since the next boot counts it and announces the rise.
     let filing_news = filing_notice_due(orch, project_id, &filing_note, now);
-    // A lane a pass armed reports into its thread's bout, which is told once
-    // its lanes settle. Incident filing is not held for it.
     let batched =
         orch.main_cadence
             .lock()
@@ -3732,7 +3233,6 @@ async fn try_report_lane(
             .is_armed(project_id, &lane.notify, &lane.key());
     let message = match (filing_news, batched, escalated) {
         (true, _, _) => Some(content.clone()),
-        // A withdrawal judged nothing, so it is never news of its own.
         (false, _, _) if matches!(verdict, CadenceVerdict::Withdrawn { .. }) => None,
         (false, true, _) => None,
         (false, false, true) => match (&verdict, wake) {
@@ -3745,7 +3245,6 @@ async fn try_report_lane(
         (false, false, false) => match wake {
             Wake::Announce => Some(content.clone()),
             Wake::StillHeld { since_ms } => Some(render_still_held(&report, since_ms)),
-            // A streak's end is news even on a row that is otherwise not.
             Wake::Quiet => cleared_line.clone(),
         },
     };
@@ -3769,8 +3268,6 @@ async fn try_report_lane(
         }
     };
     if let Err(error) = delivered {
-        // An attempted send is not an announcement. A retry must not turn a
-        // failed Announce into Quiet, or discard the interruption it should cite.
         {
             let mut slots = orch.main_cadence.lock().unwrap();
             match previous_standing {
@@ -3793,16 +3290,12 @@ async fn try_report_lane(
                 slots.interrupted(project_id, interruption);
             }
         }
-        // Nor may it lose the streak's clearing, which the retry posts.
         if let Some(cleared) = cleared {
             restart_streaks::restore(orch, cleared).await;
         }
         return Err(error);
     }
     if batched {
-        // Past one cancel, the escalation posted as the lane started stands
-        // in for the boot re-arm's citation, and a pass cancelled yet again is
-        // counted and announced by the next boot.
         let wake = match (&verdict, escalated) {
             (CadenceVerdict::Cancelled { .. }, true) => Wake::Quiet,
             _ => wake,
@@ -3893,8 +3386,6 @@ async fn retry_incident_intents(orch: &Orchestrator, db: &LocalDb) {
     }
 }
 
-/// Filing's note for a cadence notice, and whether the report's observation
-/// still holds reds for corroboration.
 async fn incident_note(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3933,8 +3424,6 @@ async fn incident_note(
         .and_then(|recorded| recorded.held_until_ms);
     if let Some((event_key, _)) = delivery {
         let acknowledged = match held_until_ms {
-            // Left unacknowledged on purpose: the source keeps the observation
-            // and comes back when a new row lands on the lane or the wait ends.
             Some(until_ms) => {
                 store::hold_source(db, project_id, event_key, (until_ms + 999) / 1000).await
             }
@@ -4047,26 +3536,11 @@ async fn replay_covered_incidents(
     }
 }
 
-/// An elapsed duration as the fleet prints one (`808815ms`, `3m34s`, `2h 5m`).
 static ELAPSED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:\d+(?:\.\d+)?(?:ms|[smhd]))+\b").unwrap());
-/// One outstanding debt's ids, as `Fleet::describe_purpose_debt` opens it.
 static DEBT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"request (\S+) attempt (\S+?),").unwrap());
 
-/// The announce step's one predicate, before the lane's standing non-verdict
-/// is consulted ([`CadenceSlots::wake`]): a complete row and what it tells its
-/// thread ([`row_moved`]), or a non-verdict and what makes it the same as
-/// another.
-///
-/// A **hold** (the fleet refused to dispatch because the lane's question still
-/// owes a displaced answer's confirmed death) is the debt it waits on: its
-/// reason and each outstanding request and attempt, whatever the tip, since
-/// only settling the debt ends it. A **suppression** is its inputs and its
-/// reason: it lifts when they change. Any other non-verdict is its inputs (the
-/// tip, when it died before resolving them) and its cause with every elapsed
-/// duration elided, since a retry of an unchanged refusal differs only in how
-/// long ago its evidence was measured. A restart cancellation is its restart.
 fn observe(
     kind: LaneVerdict,
     verdict: &CadenceVerdict,
@@ -4127,11 +3601,6 @@ fn observe(
     }
 }
 
-/// The debt a hold waits on, when `cause` is the fleet's refusal to dispatch a
-/// second answer to a question that still owes a confirmed death: the reason
-/// it was refused under, and each outstanding request and attempt. Nothing else
-/// in the refusal identifies the hold; the rest says how long ago each piece of
-/// its evidence was measured.
 fn hold_debts(cause: &str) -> Option<(&str, String)> {
     let at = cause.find(PURPOSE_OWES_DEATH)?;
     let head = &cause[..at];
@@ -4148,32 +3617,10 @@ fn hold_debts(cause: &str) -> Option<(&str, String)> {
     Some((reason, debts.join(" | ")))
 }
 
-/// Whether a complete row moved anything since its predecessor: the one
-/// decision both the lane's standing ([`observe`]) and its bout read. See
-/// [`row_movement`].
 fn row_moved(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) -> bool {
     row_movement(kind, row, comparison).moved()
 }
 
-/// What a complete row moved since its predecessor.
-///
-/// A row with no predecessor moved: a baseline, or a lane whose history could
-/// not be read. An exit lane's row moved unless it is a green after a green:
-/// its verdict is its exit, so two greens say the same thing whichever hosts
-/// ran them. A red after a red moved too, because nothing an exit row stores
-/// tells one failure behind an exit code from another: its output tail carries
-/// build paths, the crates that happened to recompile and timings, which differ
-/// between runs of one failure. A per-test row moved unless it was measured
-/// against its own host's previous row and turned nothing red or green,
-/// observed no red test for the first time, lost no test, skipped no test that
-/// was red or passed, found no new failure the host explains, and moved no plan-audit
-/// finding or state: then its failing tests and findings are exactly the
-/// previous row's. A row measured against another host's is the first on its
-/// host, which moved. A test first observed green moved nothing on its own: it
-/// is new, and a rename's move is the removal beside it.
-///
-/// A row that moved nothing is not news, however long after its predecessor
-/// it ran and whether it is green or an unchanged red: its bout counts it.
 fn row_movement(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) -> bouts::Movement {
     use bouts::Fact;
     let mut movement = bouts::Movement::default();
@@ -4226,8 +3673,6 @@ fn row_movement(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) ->
                     plural(diff.red_now_skipped)
                 ));
             }
-            // An audit that stopped or started judging moved no finding, but a
-            // row saying nothing about it would read as clean.
             if audit_state(row) != audit_state(previous) {
                 movement.moves.push(
                     match audit_state(row) {
@@ -4266,9 +3711,6 @@ fn row_movement(kind: LaneVerdict, row: &CadenceRow, comparison: &Comparison) ->
     movement
 }
 
-/// A heartbeat found `lane` answered by `covered`: it joins the heartbeat's
-/// bout as a quiet lane, unless any row of the lane is newer than
-/// [`HEARTBEAT`].
 async fn tell_quiet_lane(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4292,7 +3734,6 @@ async fn tell_quiet_lane(
         .flatten()
         .flatten()
         .unwrap_or(covered.ran_at_ms);
-    // A promoted landing is main's row too: the lane was heard then.
     let promoted = cairn_db::storage::check_promotions::newest_promoted_run(
         db,
         context.project_id,
@@ -4310,10 +3751,6 @@ async fn tell_quiet_lane(
     }
 }
 
-/// `lane`'s row in a heartbeat bout when `covered` answers its inputs: none
-/// when the lane's newest row of any kind, at `latest_ms`, is newer than
-/// [`HEARTBEAT`], since a lane heard from within the interval has nothing to
-/// say.
 fn quiet_lane_row(
     lane: &CadenceLane,
     covered: &CadenceRow,
@@ -4335,9 +3772,6 @@ fn quiet_lane_row(
     })
 }
 
-/// A heartbeat deferred `lane`: when main has held landings its newest
-/// complete row does not cover for over [`OVERDUE_MS`], the lane is overdue,
-/// and its bout says so as news.
 async fn tell_overdue_lane(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4410,10 +3844,6 @@ async fn tell_overdue_lane(
     record_heartbeat_row(orch, context.project_id, lane, row, now);
 }
 
-/// A deferred lane's overdue line, or none while it is not overdue: its newest
-/// complete row covers every landing older than [`OVERDUE_MS`]. `landings` are
-/// the committer times of main's landings since `newest`; a lane with no
-/// complete row on main's recent chain is overdue outright.
 fn overdue_line(
     newest: Option<&CadenceRow>,
     landings: &[u64],
@@ -4453,9 +3883,6 @@ fn overdue_line(
     ))
 }
 
-/// Record a heartbeat's own row for `lane` into the bout the heartbeat's pass
-/// armed it into. A heartbeat run always is: its lanes come only from an
-/// offer, which arms them.
 fn record_heartbeat_row(
     orch: &Orchestrator,
     project_id: &str,
@@ -4480,7 +3907,6 @@ fn record_heartbeat_row(
     record_into_bout(orch, project_id, lane, row, now);
 }
 
-/// Record `row` into `lane`'s bout, starting the bout's cap on its first row.
 fn record_into_bout(
     orch: &Orchestrator,
     project_id: &str,
@@ -4499,8 +3925,6 @@ fn record_into_bout(
     }
 }
 
-/// A lane run that ended without reaching its report (it panicked) still owes
-/// its lane the loudest message.
 async fn announce_lane_death(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, cause: String) {
     let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, &tip.project_id).await
     else {
@@ -4523,9 +3947,6 @@ async fn announce_lane_death(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane,
     .await;
 }
 
-/// A pass that failed before reaching its lanes still owes each lane in its
-/// scope its loudest message. The tip's contract was unreadable, so the lanes
-/// come from the project checkout's configuration.
 async fn announce_pass_failure(
     orch: &Orchestrator,
     project_id: &str,
@@ -4588,8 +4009,6 @@ async fn deliver(orch: &Orchestrator, db: &LocalDb, project_id: &str, thread: &s
     }
 }
 
-/// Tell every due bout of `project_id` to its thread: one waking message when
-/// anything in it is news, else one passive one. See [`bouts`].
 async fn deliver_bouts(orch: &Orchestrator, project_id: &str) {
     let tellings = orch
         .main_cadence
@@ -4632,7 +4051,6 @@ async fn deliver_bouts(orch: &Orchestrator, project_id: &str) {
     }
 }
 
-/// Tell `project_id`'s bouts that have not settled once their cap has passed.
 fn watch_bout_cap(orch: &Orchestrator, project_id: &str) {
     let orch = orch.clone();
     let project_id = project_id.to_string();
@@ -4642,7 +4060,6 @@ fn watch_bout_cap(orch: &Orchestrator, project_id: &str) {
     });
 }
 
-/// What `report` contributes to its lane's bout.
 fn bout_row(
     lane: &CadenceLane,
     report: &CadenceReport<'_>,
@@ -4681,8 +4098,6 @@ fn bout_row(
     }
 }
 
-/// A non-verdict as its bout lists it: its class and the first line of its
-/// cause. The lane's observation, when it recorded one, carries the rest.
 fn unobserved_line(report: &CadenceReport<'_>, wake: Wake) -> String {
     let first_line = |cause: &str| truncate(cause.lines().next().unwrap_or_default().trim(), 240);
     let line = match report.verdict {
@@ -4741,14 +4156,6 @@ async fn try_deliver(
     .map_err(|error| format!("main cadence delivery to thread {thread:?} failed: {error}"))
 }
 
-/// Deliver `content` to `thread` passively, under `key`. A passive push never
-/// rouses an idle thread: it rides into the thread's next turn. A keyed push
-/// supersedes an undelivered push of the same key in place
-/// (`cairn_attention::direct`), so a newer one replaces one the thread has not
-/// read yet. It is written only as a direct to the thread's session, not into
-/// its message channel: the observation rows are the record. A thread session
-/// that has never run has no next turn to ride along with, so nothing is
-/// written for it.
 async fn try_deliver_passive(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4810,10 +4217,6 @@ async fn try_deliver_passive(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Rows
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TestOutcome {
     Passed,
@@ -4821,18 +4224,11 @@ pub(crate) enum TestOutcome {
     Failed(Failure),
 }
 
-/// What a failed test's excerpt says, and when the test ran.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Failure {
-    /// See [`failure_signature`].
     pub(crate) signature: String,
-    /// The machine condition the excerpt names, if any: see [`host_condition`].
     pub(crate) host_condition: Option<&'static HostCondition>,
-    /// The bound the excerpt says ended the test, if one did: see
-    /// [`BOUND_ENDINGS`].
     pub(crate) ending: Option<BoundEnding>,
-    /// Where the test ran on its lane's timeline, when the row recorded its
-    /// start.
     pub(crate) span: Option<Span>,
 }
 
@@ -4851,8 +4247,6 @@ impl Failure {
     }
 }
 
-/// Where a test ran on its lane's timeline: milliseconds from the lane's
-/// origin to its start and to its end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Span {
     start_ms: i64,
@@ -4860,8 +4254,6 @@ pub(crate) struct Span {
 }
 
 impl Span {
-    /// The span a per-test row's start offset and duration describe; `None`
-    /// unless it recorded both.
     fn recorded(started_offset_ms: Option<i64>, duration_ms: Option<i64>) -> Option<Self> {
         let start_ms = started_offset_ms.filter(|start| *start >= 0)?;
         let duration_ms = duration_ms.filter(|duration| *duration >= 0)?;
@@ -4876,49 +4268,32 @@ impl Span {
     }
 }
 
-/// One whole-suite observation, read back from the store: the cadence's own
-/// attempt, or a row of any cadence it is compared with or covered by.
 #[derive(Clone, Debug)]
 pub(crate) struct CadenceRow {
     pub(crate) id: String,
-    /// Canonical citation: `cairn://p/{key}/check-observations/{handle}`.
     pub(crate) reference: String,
     pub(crate) commit: String,
     pub(crate) governing_revision: Option<ConfigRevision>,
     pub(crate) input_hash: String,
-    /// How the row was armed: `main` for the cadence's own, otherwise the
-    /// producer's cadence (`manual`, `review`, `write`).
     pub(crate) cadence: String,
     pub(crate) platform: String,
-    /// The executor identity the row recorded: what previous rows are keyed by.
     pub(crate) executor_id: Option<String>,
-    /// The executor's public name, for display.
     pub(crate) executor: Option<String>,
     pub(crate) ran_at_ms: i64,
     pub(crate) verdict_passed: bool,
     pub(crate) exit_code: i64,
     pub(crate) complete: bool,
-    /// The parsed result's selection (`full`, `empty`, `unknown`, ...), when it
-    /// recorded one.
     pub(crate) selection: Option<String>,
     pub(crate) tests: BTreeMap<String, TestOutcome>,
     pub(crate) output_tail: String,
-    /// How the store classified the run's failure, when it ended with one.
     pub(crate) failure_kind: Option<CheckFailureKind>,
-    /// The wall-clock instant a [`Span`] counts from: the executor's spawn
-    /// stamp, when the lane's timeline started there (`phase_origin =
-    /// 'executor'`). `None` when the timeline started anywhere else.
     pub(crate) lane_started_at_ms: Option<i64>,
-    /// `None` for a lane that carries no audit, such as a row recorded before
-    /// the audit existed.
     pub(crate) plan_audit: Option<RowAudit>,
 }
 
-/// A row's plan audit as stored: its state and its findings by identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RowAudit {
     pub(crate) evaluated: bool,
-    /// Why it was not evaluated.
     pub(crate) note: Option<String>,
     pub(crate) findings: BTreeMap<String, AuditFinding>,
 }
@@ -4931,7 +4306,6 @@ pub(crate) struct AuditFinding {
 }
 
 impl RowAudit {
-    /// Whether this finding holds this row red.
     pub(crate) fn gates(&self, finding: &str) -> bool {
         self.findings
             .get(finding)
@@ -4952,8 +4326,6 @@ impl CadenceRow {
             .map_or(0, |audit| audit.gating().count())
     }
 
-    /// Whether this row's nonzero exit is the plan audit's own, on a run that was
-    /// otherwise clean: a named red, not a runner that failed outside any test.
     fn exit_is_plan_audits(&self) -> bool {
         self.exit_code == i64::from(PLAN_AUDIT_EXIT_CODE) && self.audit_gating() > 0
     }
@@ -4989,12 +4361,6 @@ fn cadence_configuration_warning(
     })
 }
 
-/// A lane Cairn cancelled on purpose before it recorded anything: an
-/// operator's cancel, a job or issue ending, a newer pass taking its place
-/// ([`cairn_fleet::execution_lifetime::CancelCause::is_intentional`]). Decided from the typed
-/// cause, never the sentence. A cancel with no recorded cause, or the
-/// runner's own stop, is not one: those stay deaths for
-/// [`cancelled_by_restart`] to judge.
 fn cadence_withdrawal(
     no_verdict: Option<&crate::execution::checks::ManualCheckNoVerdict>,
     cancelled: Option<&cairn_fleet::execution_lifetime::CancelCause>,
@@ -5007,44 +4373,32 @@ fn cadence_withdrawal(
     })
 }
 
-/// What a lane's attempt amounts to.
 #[derive(Clone, Debug)]
 pub(crate) enum CadenceVerdict {
-    /// A per-test verdict on the whole suite.
     Complete(CadenceRow),
-    /// The lane ran to an exit, but its result is not a per-test verdict.
     NoVerdict {
         row: Option<CadenceRow>,
         cause: String,
     },
-    /// The lane died before producing a verdict. `row` is the observation it
-    /// left when the death shows only in that row's output (a compile the host
-    /// ended: see [`host_ended_compile`]); a lane that died before recording an
-    /// observation has none.
     Death {
         row: Option<CadenceRow>,
         cause: String,
     },
-    /// The declared executor name is unknown; no work was attempted.
-    ConfigurationWarning { cause: String },
-    /// A remote lane survived shutdown and owes its answer to the next runner.
+    ConfigurationWarning {
+        cause: String,
+    },
     AwaitingAdoption {
         machine: String,
         request_id: String,
         stopped_at_unix_ms: i64,
     },
-    /// The runner began stopping while the lane ran, and the lane ended
-    /// without a result: see [`cancelled_by_restart`].
     Cancelled {
         cause: String,
         stopped_at_unix_ms: i64,
     },
-    /// Cairn cancelled the lane on purpose before it produced a result (an
-    /// operator's cancel, a newer pass taking its place): see
-    /// [`cadence_withdrawal`]. Neither the tree nor a machine was judged and
-    /// no row was recorded, so the lane stays unobserved for the next pass to
-    /// cover; it files nothing and wakes no one.
-    Withdrawn { cause: String },
+    Withdrawn {
+        cause: String,
+    },
 }
 
 impl CadenceVerdict {
@@ -5065,9 +4419,6 @@ impl CadenceVerdict {
     }
 }
 
-/// Whether a stored row is a per-test verdict on the whole suite. A row with
-/// zero tests is never one, whatever its exit code (rulings 695/706): an empty
-/// or unknown selection is the absence of a verdict, not a green.
 fn classify_row(row: CadenceRow) -> CadenceVerdict {
     if let Some(cause) = death_cause(&row) {
         return CadenceVerdict::Death {
@@ -5103,11 +4454,6 @@ fn classify_row(row: CadenceRow) -> CadenceVerdict {
     }
 }
 
-/// Whether a stored row of an exit lane ([`LaneVerdict::Exit`]) is a verdict.
-/// Its exit is the verdict once the run's own result vouches for having
-/// measured something. A lint that selected nothing, or a run that stopped
-/// before it finished measuring, is stored as incomplete, and a green beside it
-/// is not one.
 fn classify_exit_row(row: CadenceRow) -> CadenceVerdict {
     if let Some(cause) = death_cause(&row) {
         return CadenceVerdict::Death {
@@ -5142,20 +4488,12 @@ fn classify_exit_row(row: CadenceRow) -> CadenceVerdict {
     }
 }
 
-/// Why a stored row of either lane kind is the lane's death rather than an
-/// answer about the tree, when it is one.
 fn death_cause(row: &CadenceRow) -> Option<String> {
     host_ended_compile_cause(row)
         .or_else(|| credential_fetch_cause(row))
         .or_else(|| stored_infrastructure_cause(row))
 }
 
-/// A stored row the store's own classifier recorded as an infrastructure
-/// failure, such as a lane whose spawn could not publish its process event
-/// because the runner link went down. The command never answered for the
-/// tree, whatever its exit code says. The cause quotes the tail's last line,
-/// where the store names the failing step. A row with a failing test keeps
-/// its per-test verdict, as the two tail matchers above also leave it.
 fn stored_infrastructure_cause(row: &CadenceRow) -> Option<String> {
     const EVIDENCE_CHARS: usize = 240;
     if row.failure_kind != Some(CheckFailureKind::Infrastructure)
@@ -5180,12 +4518,6 @@ fn stored_infrastructure_cause(row: &CadenceRow) -> Option<String> {
     ))
 }
 
-/// The cause a row reports when its compile was ended by the host (see
-/// [`host_ended_compile`], the predicate the store's classifier also uses):
-/// a death on the execution side of the seam, with no rustc signature to
-/// match against a build break on main. Read from the stored tail rather than
-/// the stored `failure_kind` so a row stored before the classifier knew this
-/// shape still reads as the death it was.
 fn host_ended_compile_cause(row: &CadenceRow) -> Option<String> {
     if row.verdict_passed || row.failed() > 0 || row.exit_is_plan_audits() {
         return None;
@@ -5209,9 +4541,6 @@ fn host_ended_compile_cause(row: &CadenceRow) -> Option<String> {
     })
 }
 
-/// A stored row whose run died fetching a git dependency it had no credential
-/// for, read from its tail with the same matcher the store's classifier and
-/// the executor's GitHub probe use. Such a run never reached the tree.
 fn credential_fetch_cause(row: &CadenceRow) -> Option<String> {
     if row.verdict_passed || row.failed() > 0 || row.exit_is_plan_audits() {
         return None;
@@ -5229,16 +4558,6 @@ fn credential_fetch_cause(row: &CadenceRow) -> Option<String> {
     ))
 }
 
-/// A lane that ended without a result while this runner was stopping was
-/// ended by the restart, whatever shape the ending took on the way out: the
-/// fleet answers a claim the stop interrupted as cancelled, and a pass cut
-/// short fails before its lanes. Neither judged the tree or a machine, and
-/// announcing one as a death sent readers looking for a machine fault that was
-/// a deploy. A result with a row is the tree's answer, stop or no stop.
-/// `checks::StopEnding` states the same rule for turn-end waves and check
-/// requests, over the lane outcome rather than the cadence verdict. A lane
-/// Cairn cancelled on purpose reaches here as `Withdrawn` and passes through,
-/// so an operator's cancel during a stop never reads as the restart's.
 fn cancelled_by_restart(verdict: CadenceVerdict, stopping_since: Option<u64>) -> CadenceVerdict {
     let Some(stopped_at) = stopping_since else {
         return verdict;
@@ -5253,7 +4572,6 @@ fn cancelled_by_restart(verdict: CadenceVerdict, stopping_since: Option<u64>) ->
     }
 }
 
-/// Record a lane pass the restart cancelled, for the next boot to cite.
 async fn record_interruption(
     db: &LocalDb,
     project_id: &str,
@@ -5281,14 +4599,6 @@ async fn record_interruption(
     .map_err(|error| error.to_string())
 }
 
-/// Retire a cited interruption from the queue. Every deletion outside the
-/// boot's transfer comes here, and it holds the queue's one invariant: a
-/// cancel leaves the queue only once its lane's streak has counted it. So the
-/// queued row is re-read, for the restart its boot stamped on it, and moved
-/// through [`restart_streaks::transfer`]; one that cannot be counted stays
-/// queued for the next boot. With `count` false (a complete row answered the
-/// lane, which ends the streak the cancel would have joined) it is only
-/// deleted. Returns whether the lane's streak may have changed.
 async fn acknowledge_interruption(
     db: &LocalDb,
     project_id: &str,
@@ -5344,10 +4654,6 @@ async fn acknowledge_interruption(
     false
 }
 
-/// Every recorded restart cancel, for the boot to cite. Each is removed only
-/// once the boot has counted it into its lane's streak
-/// ([`restart_streaks::transfer`]), so a failed count is retried by the next
-/// boot.
 async fn read_interruptions(db: &LocalDb) -> Result<Vec<(String, Interruption)>, String> {
     db.query_all(
         "SELECT project_id, check_name, platform, commit_sha, stopped_at, executor_id,
@@ -5377,8 +4683,6 @@ async fn read_interruptions(db: &LocalDb) -> Result<Vec<(String, Interruption)>,
     .map_err(|error| error.to_string())
 }
 
-/// What a boot does with the queue, without an orchestrator: read every
-/// interruption and move each into its streak.
 #[cfg(test)]
 async fn take_interruptions(db: &LocalDb) -> Result<Vec<(String, Interruption)>, String> {
     let interrupted = read_interruptions(db).await?;
@@ -5388,7 +4692,6 @@ async fn take_interruptions(db: &LocalDb) -> Result<Vec<(String, Interruption)>,
     Ok(interrupted)
 }
 
-/// Resolves a recorded executor identity to its public name.
 pub(crate) type ExecutorNames<'a> = &'a (dyn Fn(&str) -> String + Sync);
 
 async fn observation_revision(db: &LocalDb, id: &str) -> Result<Option<ConfigRevision>, String> {
@@ -5419,10 +4722,6 @@ fn revision_label(revision: Option<&ConfigRevision>) -> String {
     }
 }
 
-/// A promotion's source observation read as main's row at `landed`: the
-/// source's own verdict, tests, audit and witness id, with the commit and
-/// governing revision main held. Chain depth, the configuration comparison and
-/// every rendering then read the landed commit.
 async fn load_promoted_row(
     db: &LocalDb,
     project_key: &str,
@@ -5440,8 +4739,6 @@ async fn load_promoted_row(
     Ok(row)
 }
 
-/// One observation read back as a [`CadenceRow`]: its verdict, per-test
-/// outcomes (plain passes included), audit and governing revision.
 pub(crate) async fn load_row(
     db: &LocalDb,
     project_key: &str,
@@ -5556,8 +4853,6 @@ pub(crate) async fn load_row(
             (test, outcome)
         })
         .collect();
-    // The tests that plainly passed are the observation's pass set, not rows
-    // (cairn/7717): the diff needs every test the row ran, passes included.
     let passes = {
         let id = id.clone();
         db.read(move |conn| {
@@ -5598,17 +4893,12 @@ pub(crate) async fn load_row(
     })
 }
 
-/// The default head's first-parent chain, tip first: the trees main has held,
-/// back [`BRACKET_SCAN`] landings. A whole-suite row on one of these commits
-/// observed a tree main held, whoever armed it (tenet 687: a measurement is
-/// keyed to the commit it measured, not to how it was armed).
 #[derive(Debug, Default)]
 pub(crate) struct MainChain {
     depth: HashMap<String, usize>,
 }
 
 impl MainChain {
-    /// One commit per line, tip first.
     pub(crate) fn from_log(output: &str) -> Self {
         Self {
             depth: output
@@ -5621,7 +4911,6 @@ impl MainChain {
         }
     }
 
-    /// How many landings behind the tip `commit` sits; `None` off the chain.
     pub(crate) fn depth(&self, commit: &str) -> Option<usize> {
         self.depth.get(commit).copied()
     }
@@ -5630,7 +4919,6 @@ impl MainChain {
         self.depth.is_empty()
     }
 
-    /// Every commit on the chain, in no particular order.
     pub(super) fn commits(&self) -> impl Iterator<Item = &str> {
         self.depth.keys().map(String::as_str)
     }
@@ -5644,9 +4932,6 @@ fn main_chain(orch: &Orchestrator, repository: &Path, tip: &str) -> Result<MainC
     )
 }
 
-/// `tip` and its first-parent ancestors, back [`BRACKET_SCAN`] landings, tip
-/// first. Read from main's tip it is the trees main has held; read from a
-/// branch's base on main it is the trees main held at or before that base.
 pub(crate) fn first_parent_ancestry(
     jj: &cairn_core_base::jj::JjEnv,
     repository: &Path,
@@ -5670,10 +4955,6 @@ pub(crate) fn first_parent_ancestry(
     .map(|output| MainChain::from_log(&output))
 }
 
-/// Where a row sits relative to main's tip, nearest first: the tree it
-/// observed, then how recently it finished. A row's `ran_at` is its finish, so
-/// a long run armed on an older tip can finish after a short one on a newer
-/// tip; the tree decides. Without a chain, or off it, only the finish orders.
 fn tree_order(chain: Option<&MainChain>, row: &CadenceRow) -> (usize, std::cmp::Reverse<i64>) {
     (
         chain
@@ -5683,44 +4964,20 @@ fn tree_order(chain: Option<&MainChain>, row: &CadenceRow) -> (usize, std::cmp::
     )
 }
 
-/// Narrows [`latest_complete_row`]'s candidates; every field is optional.
 #[derive(Clone, Copy)]
 struct RowFilter<'a> {
-    /// Only rows recorded for this input key.
     input_hash: Option<&'a str>,
-    /// Workspace coverage admits known reusable provenance from this project.
     workspace_project: Option<&'a str>,
-    /// Require a direct observation or validated alias at this exact Workspace target.
     workspace_target: Option<(&'a str, &'a str)>,
-    /// Fresh exact-target completion may finish intent without granting reuse.
     workspace_completion: bool,
-    /// Only rows recorded on this executor.
     executor_id: Option<&'a str>,
-    /// Never this row.
     excluding: Option<&'a str>,
-    /// Only rows that observed this commit.
     commit: Option<&'a str>,
-    /// Only rows on a named executor other than this one.
     other_than_executor: Option<&'a str>,
-    /// Main's first-parent chain. A row of any cadence on it qualifies, and
-    /// the nearest tree wins. Without it only the cadence's own rows qualify,
-    /// newest finish first.
     main_chain: Option<&'a MainChain>,
-    /// Rows a durable cadence waiter accepted from a shared physical grant.
-    /// The claims live in the runner store, which may differ from this row's DB.
     adopted_observations: Option<&'a [String]>,
-    /// Only rows on `main_chain`, the cadence's own included. Set when the
-    /// chain was read from a base rather than main's tip: a cadence row off it
-    /// observed a tree main held after the base.
     chain_only: bool,
-    /// Promotions count (the default): a landed batch observation promoted to
-    /// main's ledger ([`promotion`]) is read as main's row at its landed
-    /// commit. A `merge_queue` row is never a candidate as itself, so `false`
-    /// reads only runs armed on main itself, for a backstop that must observe
-    /// main rather than what the queue saw.
     include_promoted: bool,
-    /// Only rows the main cadence itself armed: with `include_promoted` off,
-    /// what an independent pass ([`coverage_filter`]) accepts.
     main_armed_only: bool,
 }
 
@@ -5744,56 +5001,17 @@ impl Default for RowFilter<'_> {
     }
 }
 
-/// How many rows each of [`latest_complete_row`]'s reads returns, newest
-/// finish first: the cadence's own rows, and each chain commit's. A read that
-/// returns this many may have left older candidates unread.
 const CANDIDATE_SCAN: i64 = 64;
 
-/// How many [`latest_complete_row`] lookups read the database at once. Every
-/// main advance arms all declared lanes together, and each opens with this
-/// lookup; unbounded, two dozen of them at once pinned the database's pooled
-/// read threads for seconds. The gate covers only the lookup, never the run it
-/// decides on, so how many lanes run on the fleet at once is unaffected.
 const CANDIDATE_READ_CONCURRENCY: usize = 4;
 
 static CANDIDATE_READS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(CANDIDATE_READ_CONCURRENCY);
 
-/// [`CANDIDATE_SCAN`] for a chain read from a branch's base: every main row
-/// recorded since the base is newer than the rows that can answer it.
 pub(crate) const BASE_CANDIDATE_SCAN: i64 = 256;
 
-/// A per-test row observed the whole suite: a fast, filtered, or empty
-/// selection is not the suite (tenet 695), and a tiered run's deferred tests
-/// are unobserved.
 pub(crate) const PER_TEST_WHOLE_SUITE: &str = "selection = 'full' AND deferred_count = 0";
 
-/// The newest whole-suite row for `lane` that classifies as complete and
-/// passes `filter`.
-///
-/// A row qualifies when it observed the whole suite: `selection = 'full'` (a
-/// fast, filtered, or empty selection is not the suite, tenet 695), nothing
-/// deferred (a tiered run's deferred tests are unobserved), and no failure kind
-/// (an infrastructure or killed run observed nothing). Its cadence is how it
-/// was armed, not what it observed, so with a chain any cadence's row on main's
-/// first-parent chain qualifies; the cadence's own rows qualify regardless,
-/// having been armed on main's tip.
-///
-/// An exit lane's rows carry no per-test selection to prove the whole command
-/// ran, so its rows qualify by how they were armed instead: the cadence's own
-/// and manual runs, which always execute the whole-suite command, and no
-/// review or write row, which may have run a narrowed one.
-///
-/// Candidates are read by tree, not by recency: the cadence's own rows, and
-/// every row on one of the chain's commits. Agent branches' write and review
-/// rows share the table and outnumber main's by hundreds to one, so the newest
-/// rows by finish time can all be off the chain while main's own sit just
-/// behind them (cairn/6244). `Ok(None)` is a finding that no row qualifies.
-/// When a read came back full and nothing qualified, older rows went unread and
-/// nothing was found: that is an error, never `Ok(None)`.
-///
-/// At most [`CANDIDATE_READ_CONCURRENCY`] lookups run at once, across every
-/// caller.
 async fn latest_complete_row(
     db: &LocalDb,
     project_id: &str,
@@ -5811,21 +5029,12 @@ async fn latest_complete_row(
     }
 }
 
-/// What [`candidate_row`] found.
 enum Candidate {
     Found(Box<CadenceRow>),
-    /// Every candidate was read and none qualified.
     Exhausted,
-    /// None qualified, but a read returned its full bound of `scan` rows, so
-    /// older candidates went unread.
-    Saturated {
-        scan: i64,
-    },
+    Saturated { scan: i64 },
 }
 
-/// [`latest_complete_row`], with a read that filled its bound without a
-/// qualifying row typed rather than an error, for a caller that tries other
-/// lanes before concluding.
 async fn candidate_row(
     db: &LocalDb,
     project_id: &str,
@@ -5868,8 +5077,8 @@ async fn candidate_row(
         found.extend(rows);
     }
     if let Some(chain) = filter.main_chain {
-        // One seek per commit, all in one read: Turso walks the whole lane
-        // for `commit_sha IN (...)` rather than seeking each listed commit.
+        // WHY: Turso walks the whole lane for `commit_sha IN (...)` instead of
+        // seeking each commit, so each chain commit is its own equality seek.
         let sql = query.on_commit_sql();
         let reads: Vec<Vec<SqlValue>> = chain
             .commits()
@@ -5917,7 +5126,6 @@ async fn candidate_row(
         found.extend(rows);
     }
     let mut seen = HashSet::new();
-    // (id, the landed commit a promotion answers for, order)
     type Ranked = (String, Option<String>, (usize, std::cmp::Reverse<i64>));
     let mut candidates: Vec<Ranked> = found
         .into_iter()
@@ -5955,9 +5163,6 @@ async fn candidate_row(
     })
 }
 
-/// One candidate row [`latest_complete_row`] read: `commit` is the commit it
-/// answers for, which for a promotion is the landed commit, not the one the
-/// source observation ran on.
 struct Found {
     id: String,
     commit: String,
@@ -5966,13 +5171,6 @@ struct Found {
     promoted: bool,
 }
 
-/// The lane's promotions that `filter` admits, each as its source observation
-/// answering for its landed commit with main's authority: onto `filter.commit`
-/// or the Workspace target's commit when one is named, else the newest ones
-/// and those onto each chain commit. The source must pass the same narrowing
-/// as any candidate (input key, executor, Workspace provenance), except that
-/// the promotion, not the cadence, is an exit lane's whole-command authority.
-/// The flag is whether a read came back full.
 async fn promoted_candidates(
     db: &LocalDb,
     project_id: &str,
@@ -6075,12 +5273,6 @@ async fn promoted_candidates(
     Ok((found, full))
 }
 
-/// The statement [`latest_complete_row`] reads its candidates with: the lane's
-/// complete whole-suite rows that pass its filter, under one more predicate
-/// that picks the cadence's own rows, one chain commit's, or adopted ones.
-/// `idx_check_observations_main_candidates` and
-/// `idx_check_observations_commit_candidates` answer the first two by seek,
-/// newest first.
 struct CandidateRead {
     narrowing: String,
     params: Vec<cairn_db::turso::Value>,
@@ -6092,10 +5284,6 @@ impl CandidateRead {
         Self::build(project_id, lane, filter, false)
     }
 
-    /// The narrowing a promotion's source observation must pass. The promotion
-    /// is main's authority and names the commit, so neither the exit lane's
-    /// cadence clause nor a commit or Workspace-target clause applies to the
-    /// source, which ran on the batch's commit.
     fn promoted(project_id: &str, lane: &CadenceLane, filter: &RowFilter<'_>) -> Self {
         Self::build(project_id, lane, filter, true)
     }
@@ -6122,8 +5310,8 @@ impl CandidateRead {
                 format!("COALESCE(selection, '') NOT IN ('empty', 'partial', 'filtered') AND COALESCE(deferred_count, 0) = 0 AND {authority}")
             }
         };
-        // `complete = 1 AND failure_kind IS NULL` is the candidate indexes'
-        // partial predicate, spelled identically so Turso can use them.
+        // WHY: `complete = 1 AND failure_kind IS NULL` is the candidate indexes'
+        // partial predicate; Turso uses them only when it is spelled identically.
         let mut narrowing = format!(
             "project_id = ? AND check_name = ? AND verdict_platform = ?
            AND complete = 1 AND failure_kind IS NULL AND {whole_suite}"
@@ -6136,8 +5324,6 @@ impl CandidateRead {
         if lane.verdict == LaneVerdict::Exit && !promoted {
             params.extend(adopted.iter().cloned().map(SqlValue::Text));
         }
-        // A merge-queue row speaks for main only through its promotion, which
-        // carries the seal and the landed revision; never as itself.
         if !promoted {
             narrowing.push_str(&format!(" AND cadence != '{MERGE_QUEUE_CADENCE}'"));
         }
@@ -6215,8 +5401,6 @@ impl CandidateRead {
         self.select("check_result_observations", predicate)
     }
 
-    /// `id` and `ran_at` of the listed rows that pass the narrowing, unbounded:
-    /// the caller bounded the list.
     fn by_ids_sql(&self, predicate: &str) -> String {
         format!(
             "SELECT id, ran_at FROM check_result_observations WHERE {} AND {predicate}",
@@ -6224,11 +5408,9 @@ impl CandidateRead {
         )
     }
 
-    /// One chain commit's rows, bound after [`Self::params`]. The index is
-    /// named because, planning without statistics, Turso prefers the cadence
-    /// index's three-column lane prefix and sorts the lane over seeking all
-    /// four columns here. The predicate is an equality: under `INDEXED BY` an
-    /// `IN` list would scan the index instead.
+    // WHY: planning without statistics, Turso prefers the cadence index's lane
+    // prefix and sorts the lane, so the commit index is named; under
+    // `INDEXED BY` an `IN` list would scan the index, so the predicate is an equality.
     fn on_commit_sql(&self) -> String {
         self.select(
             "check_result_observations INDEXED BY idx_check_observations_commit_candidates",
@@ -6248,46 +5430,22 @@ impl CandidateRead {
     }
 }
 
-/// Why a row answers for a branch's base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum BaseMatch {
-    /// The row's own commit is the base.
     Commit,
-    /// The row is of another commit whose Git tree is the base's.
     Tree,
 }
 
-/// How many complete rows on the base's tree [`row_at_base`] reads per
-/// platform, newest first.
 pub(crate) const TREE_CANDIDATE_SCAN: i64 = 16;
 
-/// What [`row_at_base`] found for a branch's base.
 #[derive(Debug)]
 pub(crate) enum BaseRowRead {
-    /// This row answers for the base, matched this way.
     Found(Box<CadenceRow>, BaseMatch),
-    /// No row answers: every read was exhaustive.
     Absent,
-    /// No row answered, but a read on these platforms (at the base commit or
-    /// on its tree) returned its full bound of rows, none complete, so an
-    /// older run went unread. Not a finding that none exists.
     Inconclusive { platforms: Vec<String> },
 }
 
-/// The complete whole-suite row of the per-test `check` that answers for
-/// `base`, on one of `platforms`: the check's verdict trust set
-/// ([`crate::execution::check_identity::verdict_platforms`], the set reuse
-/// reads by), tried in the order given. A row whose own commit is `base`, any
-/// cadence, answers first; else, with `base_tree`, one of another commit that
-/// observed the same Git tree. Nothing else answers for a base: not the
-/// nearest older row, which observed a tree the base has since changed, and
-/// not a cached alias at the base, which names an observation of whatever
-/// tree its source ran (cairn/5883). `own_job`'s rows never answer by tree,
-/// so a branch whose tree is its base's cannot corroborate itself. An empty
-/// trust set answers nothing. A tree read that fills its bound with rows that
-/// are not complete verdicts leaves the answer [`BaseRowRead::Inconclusive`]
-/// unless another platform answers, as the commit read's saturation does.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn row_at_base(
     db: &LocalDb,
@@ -6331,9 +5489,8 @@ pub(crate) async fn row_at_base(
     }
     for platform in base_tree.map_or(&[][..], |_| platforms) {
         let tree = base_tree.unwrap_or_default();
-        // One equality per platform: Turso does not seek an `IN` list on a
-        // non-leading column. `complete = 1 AND failure_kind IS NULL` is the
-        // index's partial predicate, spelled identically so Turso can use it.
+        // WHY: Turso does not seek an `IN` list on a non-leading column, and uses
+        // the partial index only when its predicate is spelled identically.
         let candidates = db
             .query_all(
                 format!(
@@ -6377,34 +5534,14 @@ pub(crate) async fn row_at_base(
     })
 }
 
-/// How many of main's rows at or before a branch's base a failure's rate on
-/// main is read over: enough that a test failing a quarter of main's rows
-/// almost surely shows, few enough to stay inside main's recent history.
 pub(crate) const MAIN_RATE_WINDOW: usize = 10;
 
-/// How often one test failed across a window of main's rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct TestRate {
-    /// Rows in the window that failed it.
     pub(crate) red: usize,
-    /// Rows in the window that ran it (passed or failed).
     pub(crate) ran: usize,
 }
 
-/// How often each of `tests` failed on the newest [`MAIN_RATE_WINDOW`]
-/// complete whole-suite rows of the per-test `check` on `platform` whose tree
-/// is on `chain`, nearest first in [`tree_order`]. With `chain` read from a
-/// branch's base, this is main's rate for a test the base's nearest row passed:
-/// a test main fails now and then can pass on that one row by chance (tenet
-/// 703's "red on K of the last N main rows"). A row recorded on a later main
-/// tree is never in the window: it observed a tree the branch does not carry.
-///
-/// A row qualifies as [`latest_complete_row`] admits one and is a verdict as
-/// [`classify_row`] reads one: a green row ran a passing test, a red row ran a
-/// failing one. Both are checked in the query rather than by loading each row's
-/// every test, and only `tests` are read from the rows chosen, from their rows
-/// and their pass sets ([`plain_passes_among`]). A test absent from the answer
-/// was run by no row in the window.
 pub(crate) async fn rates_on_chain(
     db: &LocalDb,
     project_id: &str,
@@ -6447,7 +5584,6 @@ pub(crate) async fn rates_on_chain(
         )
         .await
         .map_err(|error| error.to_string())?;
-    // A promoted row is main's at its landed commit, wherever its source ran.
     let promoted = db
         .query_all(
             format!(
@@ -6474,11 +5610,8 @@ pub(crate) async fn rates_on_chain(
         .chain(promoted)
         .filter_map(|(id, commit)| chain.depth(&commit).map(|depth| (id, depth)))
         .collect();
-    // Nearest first, so a source both on the chain and promoted counts once,
-    // at its nearer place.
     window.sort_by_key(|(_, depth)| *depth);
     window.retain(|(id, _)| seen.insert(id.clone()));
-    // Stable, so rows on one tree keep the query's newest-finish-first order.
     window.sort_by_key(|(_, depth)| *depth);
     let window: Vec<String> = window
         .into_iter()
@@ -6526,10 +5659,6 @@ pub(crate) async fn rates_on_chain(
     Ok(rates)
 }
 
-/// Which of `tests` plainly passed in each of `observations`, all runs of
-/// `check` in `project_id`, as `(observation, test)` pairs. A plain pass is in
-/// its observation's pass set, never a `check_test_results` row (cairn/7717),
-/// so a reader asking which rows ran a test asks both.
 pub(crate) async fn plain_passes_among(
     db: &LocalDb,
     project_id: &str,
@@ -6554,59 +5683,31 @@ pub(crate) async fn plain_passes_among(
     .await
 }
 
-/// What a cadence attempt is measured against. Two hosts of one platform
-/// differ by provisioning and load as well as by tree, so the previous row is
-/// chosen by executor first, and a comparison that crosses hosts says so.
-///
-/// History that could not be read is never history that does not exist: only
-/// lookups that succeeded and found nothing make a [`Comparison::Baseline`].
 #[derive(Clone, Debug, Default)]
 pub(crate) enum Comparison {
-    /// Every lookup succeeded, and no complete row exists for the lane on any
-    /// executor.
     #[default]
     Baseline,
-    /// The previous complete row on the attempt's own executor: the diff is
-    /// tree movement. `neighbour` is another executor's complete row that ran
-    /// after `previous`, when one did: the other host's view of the window,
-    /// on whatever tree it ran. `peer` is another executor's complete row on
-    /// the attempt's own commit, the only row a test is said to differ by
-    /// host against: across trees, a merge in between explains a difference
-    /// as well as the host does (tenet 772). `unread` names the lookups for
-    /// `neighbour` and `peer` that failed: either one being unknown means
-    /// nothing separates this host from the others.
     SameExecutor {
         previous: CadenceRow,
         neighbour: Option<Box<CadenceRow>>,
         peer: Option<Box<CadenceRow>>,
         unread: Unread,
     },
-    /// The attempt's executor has no earlier complete row, so the platform's
-    /// newest (another executor's) stands in, and host differences cannot be
-    /// told from movement.
-    OtherExecutor { previous: CadenceRow },
-    /// The attempt names no executor (a death), so the platform's newest
-    /// complete row on any executor stands in.
-    AnyExecutor { previous: CadenceRow },
-    /// The lookup that chooses the compared row failed, so the lane's history
-    /// is unknown. Nothing is measured against it: no movement, no merge list,
-    /// no coverage. `known` is the platform's newest complete row, when only
-    /// this host's own lookup failed. It is cited as evidence that history
-    /// exists and is never compared with.
+    OtherExecutor {
+        previous: CadenceRow,
+    },
+    AnyExecutor {
+        previous: CadenceRow,
+    },
     Unavailable {
         cause: String,
         known: Option<Box<CadenceRow>>,
     },
 }
 
-/// The optional lookups of a same-executor comparison that failed, each with
-/// its bounded cause.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Unread {
-    /// The platform's newest row on any executor: the window's neighbour, and
-    /// how far another host's row covers main.
     pub(crate) neighbour: Option<String>,
-    /// Another executor's row on the attempt's own commit.
     pub(crate) peer: Option<String>,
 }
 
@@ -6620,8 +5721,6 @@ const SAME_HOST_LOOKUP: &str = "lookup of this host's previous complete row";
 const NEWEST_LOOKUP: &str = "lookup of the platform's newest complete row";
 const PEER_LOOKUP: &str = "lookup of another host's row on this commit";
 
-/// A failed lookup as a report states it: one line, bounded, so an error that
-/// carries a statement or a row's contents cannot flood the thread.
 fn lookup_failure(lookup: &str, error: &str) -> String {
     let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
     format!("The {lookup} failed ({})", truncate(&error, 300))
@@ -6637,20 +5736,15 @@ impl Comparison {
         }
     }
 
-    /// The newest complete row for the lane on any executor. A merge is
-    /// covered when any host's complete row sits on a tree that includes it,
-    /// so coverage ends here, not at the attempt's own host's previous row.
     fn coverage(&self) -> Option<&CadenceRow> {
         match self {
             Comparison::Baseline | Comparison::Unavailable { .. } => None,
-            // Another host's newer row may exist and was not read.
             Comparison::SameExecutor {
                 unread: Unread {
                     neighbour: Some(_), ..
                 },
                 ..
             } => None,
-            // `neighbour` is set exactly when another executor's row is newer.
             Comparison::SameExecutor {
                 previous,
                 neighbour,
@@ -6663,9 +5757,6 @@ impl Comparison {
     }
 }
 
-/// Where an attempt's merge list starts. A complete row's list spans the
-/// window its per-host diff measures; an incomplete attempt's lists what no
-/// host's complete row covers yet.
 fn bracket_base<'a>(
     verdict: &CadenceVerdict,
     comparison: &'a Comparison,
@@ -6677,10 +5768,6 @@ fn bracket_base<'a>(
     }
 }
 
-/// Choose the comparison for an attempt on `executor_id` from that executor's
-/// newest complete row, the platform's newest complete row on any executor,
-/// "newest" in [`tree_order`], and another executor's row on the attempt's
-/// own commit.
 fn select_comparison(
     executor_id: Option<&str>,
     same_executor: Option<CadenceRow>,
@@ -6712,13 +5799,6 @@ fn select_comparison(
     }
 }
 
-/// [`select_comparison`] over lookups that may have failed. A failed lookup
-/// is unknown history, never absent history. When the lookup that chooses the
-/// compared row fails, the comparison is [`Comparison::Unavailable`]: this
-/// host's own when the attempt names an executor, else the platform's newest.
-/// When only an optional lookup fails after this host's previous row was
-/// found, that row is still compared, and the lookups that failed are named in
-/// [`Unread`].
 fn resolve_comparison(
     executor_id: Option<&str>,
     same_executor: Result<Option<CadenceRow>, String>,
@@ -6769,10 +5849,6 @@ fn resolve_comparison(
     }
 }
 
-/// What `current` (the attempt's own row, when it recorded one) is measured
-/// against: whole-suite rows of any cadence on `chain`, when it is known. A
-/// lookup that fails is logged and carried into the comparison
-/// ([`resolve_comparison`]); it never reads as a lane with no history.
 async fn comparison_for(
     db: &LocalDb,
     project_id: &str,
@@ -6853,55 +5929,26 @@ async fn comparison_for(
     resolve_comparison(executor_id, same_executor, newest, peer, chain)
 }
 
-/// The line of a failure excerpt that says what went wrong: the first line of
-/// its [`incidents::assertion_signature`], which drops harness lines and the
-/// panic header (`thread '<test>' (<tid>) panicked at <file>:<line>:`, unique
-/// to every test) and masks per-run tokens such as OS thread ids, addresses
-/// and temporary paths. Tests that fail the same way share a signature, which
-/// is what lets one intermittent race that flips a dozen tests read as one
-/// group, and what lets a branch red read as the same red its base recorded.
 pub(crate) fn failure_signature(excerpt: &str) -> String {
     incidents::failure_summary(excerpt)
 }
 
-/// A failure that describes the machine a test ran on rather than the tree it
-/// tested.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct HostCondition {
-    /// The name a census gives it.
     face: &'static str,
-    /// Lowercase spellings that carry it, searched for over the whole excerpt.
     spellings: &'static [&'static str],
-    /// What the failures sharing it must span to read as the host.
     spread: Spread,
 }
 
-/// What [`HOST_CONDITION_MIN`] counts for a [`HostCondition`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spread {
-    /// Tests. An OS error names the machine wherever it lands, so two tests
-    /// in one file hitting a full disk are already the disk.
     Tests,
-    /// Test files. A time budget expiring is the machine's load only when it
-    /// expires in unrelated places: several timeouts in one file may be that
-    /// file's own hang, which is a red to look at.
     Files,
 }
 
-/// The host conditions a census recognizes. The OS errors carry Rust's
-/// `Display` and `Debug` of the error and SQLite's message. They are searched
-/// for over the whole excerpt, not the signature: a failure that wraps the
-/// error (`Custom { kind: StorageFull, error: PathError { path:
-/// "/tmp/cairn-change-project-2jgZmE", .. } }`) carries a per-test temp path
-/// on its signature line, so no two of them share a signature.
-///
-/// The timeout is vitest's (`Error: Test timed out in 5000ms.`). On a loaded
-/// host it lands in a rotating set of I/O-bound files, main's included, so the
-/// same files pass on the same host one tip earlier. The frontend runner
-/// rewrites every vitest timeout row to open with its `VITEST_TIMEOUT_EXCERPT`
-/// (`scripts/lib/structured-test-result.ts`), because vitest 4's JSON report
-/// carries a timeout only as `Error: STACK_TRACE_ERROR`; that excerpt is the
-/// second spelling, and the two must change together.
+// WHY: the vitest timeout spelling must change together with
+// `VITEST_TIMEOUT_EXCERPT` in scripts/lib/structured-test-result.ts, which
+// rewrites every vitest timeout row to open with it.
 const HOST_CONDITIONS: &[HostCondition] = &[
     HostCondition {
         face: "No space left on device",
@@ -6925,13 +5972,8 @@ const HOST_CONDITIONS: &[HostCondition] = &[
     },
 ];
 
-/// How many failures (or, for a [`Spread::Files`] condition, test files) in
-/// one row must share a host condition before they are read as a census of
-/// the host rather than as tests. One test that hit a full disk is still a
-/// red to look at; a run of them is the machine.
 const HOST_CONDITION_MIN: usize = 2;
 
-/// The host condition a failure excerpt names: see [`HOST_CONDITIONS`].
 fn host_condition(excerpt: &str) -> Option<&'static HostCondition> {
     let excerpt = excerpt.to_ascii_lowercase();
     HOST_CONDITIONS.iter().find(|condition| {
@@ -6943,7 +5985,6 @@ fn host_condition(excerpt: &str) -> Option<&'static HostCondition> {
 }
 
 impl HostCondition {
-    /// How many of the condition's [`Spread`] `tests` hold.
     fn breadth(&self, tests: &[&str]) -> usize {
         match self.spread {
             Spread::Tests => tests.len(),
@@ -6952,41 +5993,19 @@ impl HostCondition {
     }
 }
 
-/// How a bound ended a test rather than what it asserted: see
-/// [`BOUND_ENDINGS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoundEnding {
-    /// A time bound expired while the test ran.
     Timeout,
-    /// A batch the test ran was refused because no executor was there to run
-    /// it, so the test failed on the refusal in the reply it asserted on.
     Refused,
 }
 
-/// The fleet's refusal when the runner has no colocated executor to place a
-/// batch on (`fleet::NO_COLOCATED_EXECUTOR`), as a test that asserted on the
-/// batch's reply carries it.
 const REFUSED_NO_COLOCATED_EXECUTOR: &str =
     "no colocated executor is configured, enrolled, or being supervised";
 
-/// Lowercase spellings of a test ended by a bound rather than by what it
-/// asserted, each with the kind of ending it is.
-///
-/// Time bounds: nextest's slow-timeout termination as the rust-tests runner
-/// spells it (`NEXTEST_TIMEOUT_EXCERPT` in scripts/lib/structured-test-result.ts,
-/// which must change with it), vitest's timeout and the frontend runner's
-/// rewrite of it, and tokio's `Elapsed` (its `Debug`, then its `Display`) from
-/// a test's own bounded wait.
-///
-/// Refusals: [`REFUSED_NO_COLOCATED_EXECUTOR`], the fleet's placement refusal
-/// when no colocated executor exists. The ledger keeps every row's excerpt as
-/// it was recorded, so when the fleet's text changes its new spelling joins
-/// this list beside the old one rather than replacing it; a unit test fails
-/// until it does.
-///
-/// A host that stops scheduling ends every test in flight at whichever time
-/// bound each carries, and a host whose executor is gone refuses every batch
-/// in flight, so these are what [`stall_windows`] dates.
+// WHY: the nextest spelling must change together with `NEXTEST_TIMEOUT_EXCERPT`
+// in scripts/lib/structured-test-result.ts. Stored rows keep the excerpt they
+// were recorded with, so a reworded fleet refusal joins this list beside the
+// old spelling rather than replacing it.
 const BOUND_ENDINGS: &[(&str, BoundEnding)] = &[
     (
         "nextest terminated this test at its slow-timeout bound",
@@ -7000,8 +6019,6 @@ const BOUND_ENDINGS: &[(&str, BoundEnding)] = &[
     (REFUSED_NO_COLOCATED_EXECUTOR, BoundEnding::Refused),
 ];
 
-/// The bound a failure excerpt says ended the test, if one did: see
-/// [`BOUND_ENDINGS`].
 fn bound_ending(excerpt: &str) -> Option<BoundEnding> {
     let excerpt = excerpt.to_ascii_lowercase();
     BOUND_ENDINGS
@@ -7010,12 +6027,6 @@ fn bound_ending(excerpt: &str) -> Option<BoundEnding> {
         .map(|(_, ending)| *ending)
 }
 
-/// The test file a per-test id names. A vitest id is `<file> > <full name>`
-/// (and a file that failed to collect is the bare file). A nextest id is
-/// `<crate>::<binary>$<module path>::<name>`, and its module stands for its
-/// file (`cairn-core::main$turso_sync_roundtrip`): a crate's integration-test
-/// files all build into one `main` binary, so the binary would make them one
-/// file. Any other id is its own file.
 fn test_file(test: &str) -> &str {
     if let Some((file, _)) = test.split_once(" > ") {
         return file;
@@ -7029,7 +6040,6 @@ fn test_file(test: &str) -> &str {
     }
 }
 
-/// How many test files `tests` span: see [`test_file`].
 fn files(tests: &[&str]) -> usize {
     tests
         .iter()
@@ -7038,26 +6048,18 @@ fn files(tests: &[&str]) -> usize {
         .len()
 }
 
-// ---------------------------------------------------------------------------
-// Bracket
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BracketMerge {
     pub(crate) commit: String,
     pub(crate) subject: String,
     pub(crate) pr: Option<i64>,
-    /// Canonical issue URI shared by report rendering and owner resolution.
     pub(crate) issue: Option<String>,
 }
 
-/// The first-parent commits between two rows' commits, oldest first.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Bracket {
     pub(crate) merges: Vec<BracketMerge>,
-    /// The walk stopped before reaching the earlier row's commit.
     pub(crate) truncated: bool,
-    /// Why the bracket could not be read at all.
     pub(crate) unavailable: Option<String>,
 }
 
@@ -7093,10 +6095,6 @@ fn parse_log(output: &str) -> Vec<LogEntry> {
         .collect()
 }
 
-/// Walk `tip`'s first-parent chain back to `base` (exclusive) through the
-/// commits `entries` holds. Second-parent history is never entered: on main,
-/// each first-parent commit is one landing. Returns the chain oldest first and
-/// whether `base` was reached.
 fn first_parent_chain<'a>(
     entries: &'a [LogEntry],
     base: &str,
@@ -7125,7 +6123,6 @@ fn first_parent_chain<'a>(
     (chain, reached)
 }
 
-/// The pull request a squash-merge subject names with a trailing `(#N)`.
 fn subject_pr(subject: &str) -> Option<i64> {
     let start = subject.rfind("(#")?;
     let rest = &subject[start + 2..];
@@ -7133,7 +6130,6 @@ fn subject_pr(subject: &str) -> Option<i64> {
     rest[..end].parse().ok()
 }
 
-/// The first `{key}/N` issue mention in a subject, rendered as a canonical issue URI.
 fn subject_issue(subject: &str, project_key: &str) -> Option<String> {
     let key = project_key.to_ascii_lowercase();
     let lower = subject.to_ascii_lowercase();
@@ -7247,24 +6243,15 @@ async fn bracket_from_log(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Rendering
-// ---------------------------------------------------------------------------
-
 pub(crate) struct CadenceReport<'a> {
     pub(crate) check: &'a str,
     pub(crate) platform: &'a str,
-    /// What the lane's verdict is made of, which decides how a row reads.
     pub(crate) kind: LaneVerdict,
-    /// The tip the lane attempted, when it was resolved.
     pub(crate) commit: Option<&'a str>,
     pub(crate) verdict: &'a CadenceVerdict,
-    /// What the attempt is measured against.
     pub(crate) comparison: &'a Comparison,
     pub(crate) bracket: &'a Bracket,
     pub(crate) now_ms: i64,
-    /// The pass the runner's restart cancelled on this lane, when this one is
-    /// the boot re-arm that succeeds it.
     pub(crate) rearmed: Option<&'a Interruption>,
 }
 
@@ -7308,9 +6295,6 @@ fn host(row: &CadenceRow) -> &str {
     row.executor.as_deref().unwrap_or("unknown")
 }
 
-/// A compared or covering row as the message names it: how it was armed and
-/// where it ran ("the manual row on `bbs`"), so a hand-armed baseline reads
-/// apart from a cadence pass.
 fn armed(row: &CadenceRow) -> String {
     let cadence = if row.cadence == "main" {
         "cadence"
@@ -7324,8 +6308,6 @@ fn age(now_ms: i64, then_ms: i64) -> String {
     crate::clock::format_elapsed((now_ms - then_ms).max(0) / 1000)
 }
 
-/// What a row measured: a per-test lane's totals, or an exit lane's verdict and
-/// exit code.
 fn totals(row: &CadenceRow, kind: LaneVerdict) -> String {
     match kind {
         LaneVerdict::PerTest => format!(
@@ -7347,7 +6329,6 @@ fn totals(row: &CadenceRow, kind: LaneVerdict) -> String {
     }
 }
 
-/// A complete row's verdict as a headline clause.
 fn verdict_clause(row: &CadenceRow, kind: LaneVerdict) -> String {
     match kind {
         LaneVerdict::PerTest if row.failed() == 0 => format!("all {} passed", thousands(row.ran())),
@@ -7357,9 +6338,6 @@ fn verdict_clause(row: &CadenceRow, kind: LaneVerdict) -> String {
     }
 }
 
-/// A complete row's headline: the plan audit leads a red it gates, so a green
-/// test tally never fronts one, and follows the tests when it could not judge
-/// them, because their verdict stands without it.
 fn headline_clause(row: &CadenceRow, kind: LaneVerdict) -> String {
     let verdict = verdict_clause(row, kind);
     match &row.plan_audit {
@@ -7374,7 +6352,6 @@ fn headline_clause(row: &CadenceRow, kind: LaneVerdict) -> String {
     }
 }
 
-/// An attempt's outcome as the project overview's clause.
 fn outcome_summary(kind: LaneVerdict, verdict: &CadenceVerdict) -> String {
     match verdict {
         CadenceVerdict::Complete(row) => headline_clause(row, kind),
@@ -7471,7 +6448,6 @@ fn render_bracket(out: &mut String, heading: &str, bracket: &Bracket) {
     }
 }
 
-/// Tests grouped by failure signature, largest group first.
 type FailureGroups<'a> = Vec<(&'a str, Vec<&'a str>)>;
 
 fn sorted_groups<'a>(groups: BTreeMap<&'a str, Vec<&'a str>>) -> FailureGroups<'a> {
@@ -7484,41 +6460,28 @@ fn group_size(groups: &[(&str, Vec<&str>)]) -> usize {
     groups.iter().map(|(_, tests)| tests.len()).sum()
 }
 
-/// Failures in one row that share one host condition: the host's census, not
-/// tests.
 #[derive(Debug)]
 struct HostConditionGroup<'a> {
     cause: HostCause,
     tests: Vec<&'a str>,
 }
 
-/// What puts a group's failures on the machine rather than the tree.
 #[derive(Debug)]
 enum HostCause {
-    /// One error naming the machine, in every excerpt.
     Error(&'static HostCondition),
-    /// Runs that overlapped and ended at their bounds: see [`stall_windows`].
     Stall(StallWindow),
 }
 
-/// Where on the lane's timeline a stall group's tests ran.
 #[derive(Debug)]
 struct StallWindow {
-    /// The earliest start and latest end of the tests that ended at a bound,
-    /// as lane offsets.
     from_ms: i64,
     to_ms: i64,
-    /// The span every one of them was in flight through, when they shared one.
     together: Option<(i64, i64)>,
-    /// The group's first `bounded` tests ended at a bound; the rest failed some
-    /// other way while running through the window.
     bounded: usize,
-    /// How many of the `bounded` were refused rather than timed out.
     refused: usize,
 }
 
 impl HostConditionGroup<'_> {
-    /// The clause the report's headline gives the group.
     fn headline(&self) -> String {
         let count = self.tests.len();
         match &self.cause {
@@ -7535,7 +6498,6 @@ impl HostConditionGroup<'_> {
         }
     }
 
-    /// What the group's section is titled, on `row`'s timeline.
     fn title(&self, row: &CadenceRow) -> String {
         let count = self.tests.len();
         match &self.cause {
@@ -7549,7 +6511,6 @@ impl HostConditionGroup<'_> {
         }
     }
 
-    /// Why the group is the machine rather than the tree.
     fn reading(&self) -> String {
         let count = self.tests.len();
         match &self.cause {
@@ -7592,7 +6553,6 @@ impl HostConditionGroup<'_> {
         }
     }
 
-    /// Largest first, then error conditions by name before stalls by start.
     fn order(&self) -> (std::cmp::Reverse<usize>, bool, &'static str, i64) {
         let size = std::cmp::Reverse(self.tests.len());
         match &self.cause {
@@ -7602,14 +6562,6 @@ impl HostConditionGroup<'_> {
     }
 }
 
-/// The stall windows of a row: failures that ended at a bound, a time bound
-/// or a refusal ([`BOUND_ENDINGS`]), whose runs overlapped one another, in at least
-/// [`HOST_CONDITION_MIN`] test files, so the host stopped running them rather
-/// than one file hanging on itself. Each window then also holds every other
-/// failure whose run overlapped it: a test that failed its assertion after the
-/// machine froze around it carries no error naming the freeze, and its start is
-/// the only evidence that ties it to one. `taken` are the failures an error
-/// condition already holds.
 fn stall_windows<'a>(row: &'a CadenceRow, taken: &HashSet<&str>) -> Vec<HostConditionGroup<'a>> {
     let timed: Vec<(&str, &Failure, Span)> = row
         .tests
@@ -7626,8 +6578,6 @@ fn stall_windows<'a>(row: &'a CadenceRow, taken: &HashSet<&str>) -> Vec<HostCond
         .filter_map(|(test, failure, span)| failure.ending.map(|ending| (*test, *span, ending)))
         .collect();
     bounded.sort_by_key(|(test, span, _)| (span.start_ms, *test));
-    // Maximal runs of transitively overlapping spans, so two windows never
-    // overlap each other.
     let mut clusters: Vec<Vec<(&str, Span, BoundEnding)>> = Vec::new();
     let mut reach = i64::MIN;
     for (test, span, ending) in bounded {
@@ -7677,7 +6627,6 @@ fn stall_windows<'a>(row: &'a CadenceRow, taken: &HashSet<&str>) -> Vec<HostCond
     windows
 }
 
-/// A lane offset as `1h 02m 05s`, `12m 05s`, or `45s`.
 fn lane_offset(ms: i64) -> String {
     let seconds = (ms.max(0) + 500) / 1_000;
     let (hours, minutes, seconds) = (seconds / 3_600, seconds / 60 % 60, seconds % 60);
@@ -7690,8 +6639,6 @@ fn lane_offset(ms: i64) -> String {
     }
 }
 
-/// `52m 10s to 1h 03m 14s into the lane`, and the wall clock when the lane's
-/// origin is known.
 fn lane_span(from_ms: i64, to_ms: i64, origin_ms: Option<i64>) -> String {
     let mut text = format!(
         "{} to {} into the lane",
@@ -7708,7 +6655,6 @@ fn lane_span(from_ms: i64, to_ms: i64, origin_ms: Option<i64>) -> String {
     text
 }
 
-/// ` · started 52m 10s, ran 11m 04s` for a failure whose row dated it.
 fn ran_at(row: &CadenceRow, test: &str) -> String {
     match row.tests.get(test) {
         Some(TestOutcome::Failed(Failure {
@@ -7722,52 +6668,27 @@ fn ran_at(row: &CadenceRow, test: &str) -> String {
     }
 }
 
-/// How a complete row differs from the row it is compared with. A test moved
-/// only when both rows observed it: a test with no row in the compared
-/// observation (born after that row's tree, or renamed since) has no earlier
-/// state to have moved from.
 #[derive(Debug, Default)]
 struct RowDiff<'a> {
-    /// At least [`HOST_CONDITION_MIN`] failures sharing one host condition,
-    /// largest first. They are counted in no other field.
     host_conditions: Vec<HostConditionGroup<'a>>,
-    /// Red here; passed or skipped in the compared row. Against no row at all
-    /// (a baseline), every failure.
     newly_red: FailureGroups<'a>,
-    /// Passed here, red in the compared row.
     newly_green: Vec<&'a str>,
-    /// Red here, with no row in the compared observation.
     first_red: FailureGroups<'a>,
-    /// Passed here, with no row in the compared observation.
     first_green: Vec<&'a str>,
-    /// A row in the compared observation, none in this one.
     removed: Vec<&'a str>,
-    /// Red in the compared row, skipped in this one.
     red_now_skipped: usize,
-    /// Passed in the compared row, skipped in this one: it stopped covering
-    /// anything, as a removed test did.
     newly_skipped: Vec<&'a str>,
-    /// Red in both rows.
     still_red: usize,
-    /// The still-red failures of each group sharing a host condition's error
-    /// that did not read as the host. Counted in `still_red` too; these are
-    /// the ones it lists.
     shared_still_red: Vec<SharedRed<'a>>,
-    /// Plan-audit findings by the same three questions, over `failed` and
-    /// `stale` rows. Empty unless both rows evaluated their audit: a row that
-    /// judged nothing cannot have moved a finding either way.
     audit_newly_red: Vec<&'a str>,
     audit_newly_green: Vec<&'a str>,
     audit_still_red: usize,
 }
 
-/// What a row said of its audit: `None` for no audit, else whether it judged.
 fn audit_state(row: &CadenceRow) -> Option<bool> {
     row.plan_audit.as_ref().map(|audit| audit.evaluated)
 }
 
-/// Fill `diff`'s audit fields. Against no row at all (a baseline) every gating
-/// finding is newly red, as every failure is.
 fn diff_audit<'a>(
     diff: &mut RowDiff<'a>,
     current: &'a CadenceRow,
@@ -7799,18 +6720,13 @@ fn diff_audit<'a>(
     }
 }
 
-/// Failures that share one host condition's error, red at the compared row
-/// too, whose group the discriminator refused: an intermittent in the tree,
-/// listed under the error they share.
 #[derive(Debug)]
 struct SharedRed<'a> {
     condition: &'static HostCondition,
     tests: Vec<&'a str>,
-    /// The window's other host, when it failed the same tests on the same error.
     elsewhere: Option<&'a CadenceRow>,
 }
 
-/// Whether `row` failed `test` on `condition`'s error.
 fn failed_on(row: &CadenceRow, test: &str, condition: &HostCondition) -> bool {
     matches!(
         row.tests.get(test),
@@ -7821,21 +6737,6 @@ fn failed_on(row: &CadenceRow, test: &str, condition: &HostCondition) -> bool {
     )
 }
 
-/// The diff of `current` against the comparison's row, with the failures the
-/// host explains held apart.
-///
-/// Failures sharing a host condition's error read as the host only when the
-/// discriminator holds: at least [`HOST_CONDITION_MIN`] of them (by the
-/// condition's [`Spread`]) passed on this host at the compared row, and the
-/// window's other host failed none of them on the same error. Otherwise the
-/// error travels with the tree, not the machine (cairn/5888: four `database is
-/// locked` reds on fedora were red there one tip earlier and on bgsrv-mac in
-/// between), so the group's failures are ordinary reds signed by the error they
-/// share. Without a row on this host there is nothing to separate the host from
-/// the tree, and no group reads as the host; nor when the lookup for the
-/// window's other host or the same tree's peer failed, since the other host
-/// may have failed them too. Either way a failure already red at the compared
-/// row is never held under a host label: it is still red.
 fn same_configuration_for_host_inference(current: &CadenceRow, other: &CadenceRow) -> bool {
     !matches!(
         current.governing_revision,
@@ -7859,8 +6760,6 @@ fn row_diff<'a>(current: &'a CadenceRow, comparison: &'a Comparison) -> RowDiff<
         ),
         _ => (None, None, None, false),
     };
-    // A Workspace configuration change can explain host differences as well as
-    // changed code can. Never turn that into a host-only or intermittent claim.
     let compatible = |row: &&CadenceRow| same_configuration_for_host_inference(current, row);
     let others_read = others_read
         && same_host.is_none_or(|row| same_configuration_for_host_inference(current, row))
@@ -7891,7 +6790,6 @@ fn row_diff<'a>(current: &'a CadenceRow, comparison: &'a Comparison) -> RowDiff<
         }
     }
     faces.retain(|_, (condition, tests)| condition.breadth(tests) >= HOST_CONDITION_MIN);
-    // Failures signed by the error they share rather than by their own line.
     let mut shared: HashMap<&str, &'static str> = HashMap::new();
     for (condition, tests) in faces.into_values() {
         let passed_here_before: Vec<&str> = tests
@@ -7950,8 +6848,6 @@ fn row_diff<'a>(current: &'a CadenceRow, comparison: &'a Comparison) -> RowDiff<
     let mut first_red: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (test, outcome) in &current.tests {
         let test = test.as_str();
-        // `None`: nothing to compare with. `Some(None)`: the compared row has
-        // no row for this test.
         let before = previous.map(|previous| previous.tests.get(test));
         let was_red = matches!(before, Some(Some(TestOutcome::Failed(_))));
         match outcome {
@@ -7995,7 +6891,6 @@ fn row_diff<'a>(current: &'a CadenceRow, comparison: &'a Comparison) -> RowDiff<
     diff
 }
 
-/// Pass/fail of one test in a row; `None` when it was skipped or absent.
 fn passed_in(row: &CadenceRow, test: &str) -> Option<bool> {
     match row.tests.get(test)? {
         TestOutcome::Passed => Some(true),
@@ -8004,14 +6899,9 @@ fn passed_in(row: &CadenceRow, test: &str) -> Option<bool> {
     }
 }
 
-/// Tests that differ from another host's row on the same tree while agreeing
-/// with this host's previous row: a difference between the hosts, not
-/// movement in the tree.
 #[derive(Debug, Default)]
 struct HostCensus<'a> {
-    /// Red here, passed on the other host.
     red_here: Vec<&'a str>,
-    /// Passed here, red on the other host.
     green_here: Vec<&'a str>,
 }
 
@@ -8044,8 +6934,6 @@ fn host_census<'a>(
     census
 }
 
-/// The one-host tag on a red group: how many of its tests passed on another
-/// host's row on the same tree.
 fn one_host(tests: &[&str], peer: Option<&CadenceRow>) -> String {
     let Some(peer) = peer else {
         return String::new();
@@ -8111,8 +6999,6 @@ fn render_groups(out: &mut String, groups: &[(&str, Vec<&str>)], peer: Option<&C
     }
 }
 
-/// Each host-condition group: the error and the host, the discriminator, and
-/// the tests it holds.
 fn render_host_conditions(
     out: &mut String,
     row: &CadenceRow,
@@ -8175,8 +7061,6 @@ fn render_host_conditions(
     }
 }
 
-/// Each still-red group sharing a host condition's error that the
-/// discriminator refused: the error, what put it on the tree, and its tests.
 fn render_shared_reds(
     out: &mut String,
     row: &CadenceRow,
@@ -8208,7 +7092,6 @@ fn render_shared_reds(
     }
 }
 
-/// The "Compared with" line: which row the diff is against, and on which host.
 fn render_basis(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRow) {
     let (baseline, cross_host) = match report.kind {
         LaneVerdict::PerTest => (
@@ -8270,9 +7153,6 @@ fn render_basis(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRow) 
     }
 }
 
-/// The "Same tree on another host" line: the row host claims compare with,
-/// or, when no other host has run this commit, that none can be made, with
-/// the nearest other host's row placed by its commit and the merges between.
 fn render_peer(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRow, reds: usize) {
     let Comparison::SameExecutor {
         previous,
@@ -8380,8 +7260,6 @@ fn render_host_census(
     }
 }
 
-/// An exit lane's complete row: its verdict, how it moved from the compared
-/// row's, the output a red one printed, and the merges between the two rows.
 fn render_exit_complete(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRow) {
     let previous = report.comparison.previous();
     let movement = match previous {
@@ -8589,11 +7467,7 @@ fn render_complete(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRo
     }
 }
 
-/// A per-test row whose compared row could not be looked up: its verdict and
-/// its failures as measured, with no claim about how either moved.
 fn render_uncompared(out: &mut String, report: &CadenceReport<'_>, row: &CadenceRow) {
-    // Measured against no row, every failure lands in `newly_red`: here that
-    // is only the row's failures, grouped by signature, and none is called new.
     let nothing = Comparison::Baseline;
     let reds = row_diff(row, &nothing).newly_red;
     out.push_str(&format!(
@@ -8619,9 +7493,6 @@ fn render_uncompared(out: &mut String, report: &CadenceReport<'_>, row: &Cadence
     }
 }
 
-/// The audit's section of a report: every gating finding by name, however many,
-/// because the identity is what a reader acts on. Without `diff` (no compared
-/// row was read) the findings are listed with no movement.
 fn render_plan_audit(out: &mut String, row: &CadenceRow, diff: Option<&RowDiff<'_>>) {
     let Some(audit) = &row.plan_audit else {
         return;
@@ -8669,7 +7540,6 @@ fn render_plan_audit(out: &mut String, row: &CadenceRow, diff: Option<&RowDiff<'
     }
 }
 
-/// Why a lane posted no complete row.
 #[derive(Clone, Copy)]
 enum Unobserved {
     Death,
@@ -8811,7 +7681,6 @@ fn render_incomplete(
     }
 }
 
-/// The message one cadence attempt posts to its lane's thread.
 pub(crate) fn render_report(report: &CadenceReport<'_>) -> String {
     let mut out = String::new();
     match report.verdict {
@@ -8873,10 +7742,6 @@ pub(crate) fn render_report(report: &CadenceReport<'_>) -> String {
     out
 }
 
-/// What an unchanged non-verdict posts once per [`SILENCE_BOUND_MS`] while it
-/// stands: how long, since when, and its cause as it reads now. The first
-/// notice carried everything else, and the eventual complete row's bracket
-/// lists every merge that landed meanwhile.
 fn render_still_held(report: &CadenceReport<'_>, since_ms: i64) -> String {
     let (class, cause) = match report.verdict {
         CadenceVerdict::NoVerdict { cause, .. } => ("no-verdict", cause),
@@ -8909,9 +7774,6 @@ mod tests {
         COMPILE_ERROR_TAIL, DISK_FULL_TAIL, KILLED_RMCP_TAIL, MIRROR_WRITE_DENIED_TAIL,
     };
 
-    /// A lane yields five minutes from the oldest landing no row covers, or
-    /// thirty from its newest complete row, whichever comes first; with no
-    /// row it stands at once. A burst of later landings moves neither clock.
     #[test]
     fn a_cadence_lane_stands_at_the_earlier_of_its_two_budgets() {
         const MINUTE: u64 = 60_000;
@@ -8984,8 +7846,6 @@ mod tests {
         }
     }
 
-    /// `row` carrying an evaluated audit with these findings, as `(id, status)`.
-    /// A gating finding on an otherwise clean row exits as the runner would.
     fn audited(mut row: CadenceRow, findings: &[(&str, &str)]) -> CadenceRow {
         row.plan_audit = Some(RowAudit {
             evaluated: true,
@@ -9024,7 +7884,6 @@ mod tests {
         TestOutcome::Failed(Failure::from_excerpt(excerpt))
     }
 
-    /// `row` as recorded on another executor.
     fn on(executor: &str, mut row: CadenceRow) -> CadenceRow {
         row.executor_id = Some(executor.to_string());
         row.executor = Some(executor.to_string());
@@ -9068,9 +7927,6 @@ mod tests {
         )
     }
 
-    /// An audit red on a tree whose tests all passed is a complete red, through
-    /// every reader that would otherwise take "nonzero with no failing test" for
-    /// a runner that failed outside any test or a host that ended the compile.
     #[test]
     fn a_gating_audit_on_a_green_tree_is_a_complete_red() {
         let mut gating = audited(all_passed("a", HOUR), &[(WIDE, "failed")]);
@@ -9080,7 +7936,6 @@ mod tests {
         let stale = audited(all_passed("a", HOUR), &[(WIDE, "stale")]);
         assert!(matches!(classify_row(stale), CadenceVerdict::Complete(_)));
 
-        // Allowlisted and report-only rows do not gate, so they explain no red.
         let mut quiet = audited(all_passed("a", HOUR), &[(WIDE, "allowlisted")]);
         quiet.verdict_passed = false;
         quiet.exit_code = 1;
@@ -9089,8 +7944,6 @@ mod tests {
             CadenceVerdict::NoVerdict { .. }
         ));
 
-        // The audit explains only its own exit: a run that died some other way
-        // beside it is still a runner failure.
         let mut died = audited(all_passed("a", HOUR), &[(WIDE, "failed")]);
         died.exit_code = 101;
         assert!(matches!(
@@ -9118,14 +7971,10 @@ mod tests {
         assert!(diff.audit_newly_red.is_empty());
         assert!(row_moved(LaneVerdict::PerTest, &cleared, &comparison));
 
-        // The same finding still red moved nothing: its bout counts it.
         let unmoved = audited(all_passed("b", HOUR + 1), &[(WIDE, "failed")]);
         assert!(!row_moved(LaneVerdict::PerTest, &unmoved, &comparison));
     }
 
-    /// A row that judged nothing moved nothing: not green from a clean row's red,
-    /// not red for what the next row finds. Each side is still news once, so the
-    /// gap is never silent.
     #[test]
     fn a_not_evaluated_row_produces_no_movement_on_either_side() {
         let red = audited(all_passed("a", HOUR), &[(WIDE, "failed")]);
@@ -9166,7 +8015,6 @@ mod tests {
         }
     }
 
-    /// The arm resolving the tip: its branch and arming instant.
     fn resolving(slots: &CadenceSlots, project_id: &str) -> Option<(String, i64)> {
         slots
             .in_flight(project_id)
@@ -9220,8 +8068,6 @@ mod tests {
         let mut slots = CadenceSlots::default();
         assert!(slots.request("p", "main", Trigger::Startup, all(), 1));
         assert_eq!(resolving(&slots, "p"), Some(("main".to_string(), 1)));
-        // Three merges and a heartbeat while the first arm runs: no second
-        // arm starts, and exactly one successor is owed.
         assert!(!slots.request("p", "main", Trigger::Heartbeat, all(), 2));
         assert!(!slots.request("p", "main", Trigger::Merge, all(), 3));
         assert!(!slots.request("p", "main", Trigger::Merge, all(), 4));
@@ -9248,31 +8094,22 @@ mod tests {
         );
     }
 
-    /// cairn/5270: every lane of a pass used to be joined, so the next pass
-    /// (and the Linux row it would record) waited for the slowest lane, and a
-    /// macOS lane parked for its whole four-hour placement bound would have
-    /// held Linux for four hours. Each lane now holds only its own slot.
     #[test]
     fn a_busy_lane_never_delays_another_lanes_successor() {
         let (linux, macos) = (linux_lane(), macos_lane());
         let mut slots = CadenceSlots::default();
         assert!(slots.offer(&linux, &tip("p", "t1"), Trigger::Merge, 1));
         assert!(slots.offer(&macos, &tip("p", "t1"), Trigger::Merge, 1));
-        // Two more tips while both run: each lane owes one successor, on the
-        // newest tip, with the strongest reason.
         assert!(!slots.offer(&linux, &tip("p", "t2"), Trigger::Merge, 2));
         assert!(!slots.offer(&macos, &tip("p", "t2"), Trigger::Merge, 2));
         assert!(!slots.offer(&linux, &tip("p", "t3"), Trigger::Heartbeat, 3));
         assert!(!slots.offer(&macos, &tip("p", "t3"), Trigger::Heartbeat, 3));
 
-        // Linux finishes while macOS is still parked, and starts its successor
-        // at once.
         assert_eq!(
             slots.lane_finished("p", &linux, 4),
             Some((Reason::from(Trigger::Merge), tip("p", "t3")))
         );
         assert_eq!(slots.lane_finished("p", &linux, 5), None);
-        // The next merge, macOS still parked: idle Linux starts, macOS folds.
         assert!(slots.offer(&linux, &tip("p", "t4"), Trigger::Merge, 6));
         assert!(!slots.offer(&macos, &tip("p", "t4"), Trigger::Merge, 6));
         assert_eq!(
@@ -9301,7 +8138,6 @@ mod tests {
             })
         );
 
-        // macOS owes exactly one successor, on the newest tip.
         assert_eq!(
             slots.lane_finished("p", &macos, 7),
             Some((Reason::from(Trigger::Merge), tip("p", "t4")))
@@ -9313,9 +8149,6 @@ mod tests {
         );
     }
 
-    /// A lane's own re-arm (its settled debt) names only that lane, so the
-    /// macOS lane's debt never re-runs the Linux lane. A merge folded into the
-    /// same arm is what widens it to every lane.
     #[test]
     fn a_lane_rearm_runs_only_that_lane_unless_a_merge_widens_it() {
         let (linux, macos) = (linux_lane(), macos_lane());
@@ -9357,8 +8190,6 @@ mod tests {
         assert_eq!(slots.finish("p", 10), None);
     }
 
-    /// A settled debt outranks the routine re-arms, so a pass queued behind it
-    /// is not reported as a heartbeat, and yields only to a merge.
     #[test]
     fn a_settled_debt_ranks_above_routine_rearms_and_below_a_merge() {
         let mut slots = CadenceSlots::default();
@@ -9371,9 +8202,6 @@ mod tests {
         );
     }
 
-    /// The backstop's independent coverage survives coalescing with any
-    /// ordinary reason, in either arrival order and at both the arm and the
-    /// lane stage, and the coalesced pass still reports as the ordinary one.
     #[test]
     fn coalescing_keeps_the_backstop_owed_whatever_it_joins() {
         let backstop = Reason::from(Trigger::ScheduledBackstop);
@@ -9408,14 +8236,12 @@ mod tests {
                     Some((owed, successor.clone())),
                     "{ordinary:?}: lane"
                 );
-                // The successor still reads only main's own runs.
                 let context = successor.context(owed);
                 assert_eq!(context.trigger, ordinary);
                 let filter = coverage_filter(&context, RowFilter::default());
                 assert!(!filter.include_promoted && filter.main_armed_only);
             }
         }
-        // A scan that finds a Workspace publication keeps what the backstop owes.
         assert_eq!(
             backstop.join(Trigger::ConfigChanged.into()),
             Reason {
@@ -9423,7 +8249,6 @@ mod tests {
                 independent: true
             }
         );
-        // Ordinary precedence is unchanged, and owes nothing independent.
         let mut slots = CadenceSlots::default();
         assert!(slots.request("p", "main", Trigger::ScheduledBackstop, LaneScope::All, 1));
         assert!(!slots.request("p", "main", Trigger::Heartbeat, LaneScope::All, 2));
@@ -9437,8 +8262,6 @@ mod tests {
         assert!(filter.include_promoted && !filter.main_armed_only);
     }
 
-    /// A Workspace tip a lane already holds is not offered twice, unless the
-    /// offer owes independent coverage the held evaluation does not.
     #[test]
     fn a_workspace_tip_held_by_an_ordinary_evaluation_still_owes_the_backstop() {
         let lane = linux_lane();
@@ -9478,8 +8301,6 @@ mod tests {
             "an independent evaluation of the tip already owns it"
         );
 
-        // A heartbeat and the backstop on a queued tip, in either order: the
-        // successor reports as the heartbeat and owes independent coverage.
         let owed = Reason {
             trigger: Trigger::Heartbeat,
             independent: true,
@@ -9516,7 +8337,6 @@ mod tests {
         );
     }
 
-    /// One debt, one waiter, however many passes it refuses.
     #[test]
     fn a_blocked_question_gets_exactly_one_waiter() {
         let key = cairn_fleet::purpose::PurposeKey::main_cadence("p", "rust-tests", "linux");
@@ -9527,7 +8347,6 @@ mod tests {
         assert!(slots.watch_debt(&key), "a later debt gets its own waiter");
     }
 
-    /// The waiter wakes when the question's last debt settles, and not before.
     #[tokio::test]
     async fn the_debt_waiter_wakes_only_when_the_question_owes_nothing() {
         let fleet = crate::fleet::Fleet::default();
@@ -9554,10 +8373,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Performance's specimen: project `rs` logged "the checks contract at
-    /// <sha> could not be read" about every 30 minutes on an unchanged tip,
-    /// 48 lines on 10-21. Its config declares MCP servers and references and
-    /// no checks, which is no lanes, not a failure.
     #[tokio::test]
     async fn an_unreadable_contract_is_one_outcome_per_tip_and_no_checks_is_no_lanes() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9612,8 +8427,6 @@ mod tests {
         );
     }
 
-    /// A project whose checkout declares no cadence lane and has no store never
-    /// opens one, and a store it does have that cannot resolve is not a failure.
     #[tokio::test]
     async fn a_checkout_with_no_cadence_lane_is_nothing_to_attest() {
         let checkout = tempfile::tempdir().unwrap();
@@ -9643,12 +8456,6 @@ mod tests {
         );
     }
 
-    /// Testing's specimen (cairn/5441): the 15:48 rebuild cancelled the pass on
-    /// 5027f547 while merges had moved main to 7e1b2a9a, and after boot nothing
-    /// was armed. A pass binds no tip and resolves main only when it starts, so
-    /// the boot pass attests wherever main moved to. What must hold is that the
-    /// restart leaves exactly one armed pass, citing the cancelled one, however
-    /// many arms the boot, its catch-up, and the merges around them make.
     #[tokio::test]
     async fn a_pass_the_restart_cancelled_is_rearmed_exactly_once_at_boot_and_cited() {
         let temp = tempfile::tempdir().unwrap();
@@ -9657,8 +8464,6 @@ mod tests {
             .unwrap();
         let lane = linux_lane();
 
-        // Before the restart: a pass on the old tip, a merge queued behind it,
-        // and the stop ending its lane.
         let mut before = CadenceSlots::default();
         assert!(before.offer(&lane, &tip("p", "5027f5473a57a1b2"), Trigger::Merge, 1));
         assert!(!before.offer(&lane, &tip("p", "later"), Trigger::Merge, 2));
@@ -9683,10 +8488,8 @@ mod tests {
             cancelled_by: None,
         };
         record_interruption(&db, "p", &cancelled).await.unwrap();
-        // The process ends, and its slots, queued successor included, with it.
         drop(before);
 
-        // Boot: a fresh process reads back what the restart cancelled, and arms.
         let mut slots = CadenceSlots::default();
         assert!(
             slots.in_flight("p").is_none(),
@@ -9699,8 +8502,6 @@ mod tests {
             slots.request("p", "main", Trigger::Startup, LaneScope::All, 4),
             "the boot arm starts a pass"
         );
-        // The catch-up's re-arm and a merge seen during the boot pass are one
-        // queued successor, not more passes.
         assert!(!slots.request("p", "main", Trigger::Startup, LaneScope::All, 5));
         assert!(!slots.request("p", "main", Trigger::Merge, LaneScope::All, 6));
         let armed = slots
@@ -9717,7 +8518,6 @@ mod tests {
             "one boot cites a cancel, not every boot"
         );
 
-        // The lane's report on the moved tip cites the cancelled pass, once.
         slots
             .take_interruption("p", &lane)
             .expect("the lane's first report takes the citation");
@@ -9849,8 +8649,6 @@ mod tests {
         db.execute_script("DROP TRIGGER reject_cadence_delivery;")
             .await
             .unwrap();
-        // Another lane's source, in flight as this report is composed, is not
-        // a backlog the report should name.
         db.execute(
             "INSERT INTO main_incident_sources(project_id,event_key,check_name,platform,created_at)
              VALUES('p','attempt:other-lane','frontend-tests','linux',?1)",
@@ -9881,7 +8679,6 @@ mod tests {
             "failed sends are retried rather than mistaken for prior delivery"
         );
         assert!(!sent[0].contains("pending source events"), "{}", sent[0]);
-        // A genuine Quiet decision is successful and attempts no second write.
         db.execute_script(
             "CREATE TRIGGER reject_duplicate_delivery BEFORE INSERT ON messages
              WHEN NEW.sender_name='main cadence'
@@ -10088,7 +8885,6 @@ mod tests {
         check_lane_adoptions::insert_grant(&db, &claim, &[waiter])
             .await
             .unwrap();
-        // Fail the real preload query, then recover before cadence's read.
         db.execute_script(
             "ALTER TABLE check_lane_adoptions RENAME TO unavailable_check_lane_adoptions;",
         )
@@ -10145,7 +8941,6 @@ mod tests {
                     .expect("a failed write must yield, not block the serial dispatcher"),
                 Adoption::Undecided
             );
-            // The serial dispatcher can decide another identity immediately.
             let unrelated = cairn_fleet::execution_lifetime::UnboundResult {
                 request_id: "unrelated-result".into(),
                 attempt_id: "unrelated-attempt".into(),
@@ -10165,7 +8960,6 @@ mod tests {
                 frames.try_recv().unwrap(),
                 ExecutorMessage::ResultAck { request_id, .. } if request_id == "unrelated-result"
             ));
-            // A resend of the still-open claim must also yield without ACK.
             assert_eq!(adopt(&orch, result.clone()).await, Adoption::Undecided);
         } else {
             let mut boot = cairn_common::task::spawn({
@@ -10211,7 +9005,6 @@ mod tests {
                 .unwrap();
         } else {
             assert_eq!(adopt(&orch, result).await, Adoption::Unclaimed);
-            // The later boot read must not re-adopt or recreate the repair.
             adopt_at_boot(&orch).await;
         }
         let lost = check_lane_adoptions::lookup(&db, &claim.request_id, &claim.attempt_id)
@@ -10466,8 +9259,6 @@ mod tests {
                     .interrupted(&project, interruption);
             }
         } else {
-            // The batch driver's error edge must recover an already-lost claim
-            // into memory, without rewriting authoritative fleet evidence/release.
             db.execute_script(
                 "CREATE TRIGGER reject_repeated_loss BEFORE UPDATE ON check_lane_adoptions
                  BEGIN SELECT RAISE(ABORT,'already-lost claims must not be rewritten'); END;",
@@ -10668,9 +9459,6 @@ mod tests {
         );
     }
 
-    /// An operator's cancel or a newer pass superseding the lane is Cairn's own
-    /// act and judges nothing; the runner's stop, and a cancel with no cause on
-    /// record, stay deaths for the restart rule to judge.
     #[test]
     fn an_intentional_cancel_is_withdrawn_never_a_death_or_a_restart() {
         use crate::execution::checks::ManualCheckNoVerdict;
@@ -10729,8 +9517,6 @@ mod tests {
         }
     }
 
-    /// A withdrawal neither ends the non-verdict standing on its lane nor
-    /// replaces it, so the same death after it is still the one standing.
     #[test]
     fn a_withdrawal_leaves_the_standing_non_verdict_as_it_was() {
         let lane = linux_lane();
@@ -10753,8 +9539,6 @@ mod tests {
         assert!(fresh.standing.is_empty(), "a withdrawal never stands");
     }
 
-    /// An orchestrator over a cadence database whose `testing` thread the
-    /// lanes notify.
     async fn reporting_orch(root: &tempfile::TempDir) -> (Arc<LocalDb>, Orchestrator) {
         let db = Arc::new(cadence_db(root).await);
         let search = Arc::new(
@@ -10783,8 +9567,6 @@ mod tests {
         db.query_all(sql, (), |row| row.i64(0)).await.unwrap()[0]
     }
 
-    /// A withdrawn boot re-arm is not the pass the re-arm owes: its batched
-    /// row is quiet, and the restart citation stays held for the next report.
     #[tokio::test]
     async fn a_withdrawn_rearm_keeps_its_restart_citation_and_tells_no_one() {
         let root = tempfile::tempdir().unwrap();
@@ -10843,9 +9625,6 @@ mod tests {
         );
     }
 
-    /// The other side of the boundary: a restart's cancel still records its
-    /// interruption, and row-less infrastructure, capacity and suppressed
-    /// deaths still capture an incident source and file.
     #[tokio::test]
     async fn restart_cancels_and_genuine_deaths_still_report_as_before() {
         let root = tempfile::tempdir().unwrap();
@@ -10926,9 +9705,6 @@ mod tests {
         }
     }
 
-    /// An operator's cancel outside any shutdown files no incident source,
-    /// posts nothing, counts toward no restart streak, and leaves the lane
-    /// unobserved on the overview.
     #[tokio::test]
     async fn an_operator_cancel_files_nothing_and_wakes_no_one() {
         let root = tempfile::tempdir().unwrap();
@@ -11000,9 +9776,6 @@ mod tests {
         );
     }
 
-    /// Lanes report on their own slots after the arm has ended, so a citation
-    /// is dropped when the tip no longer declares its lane, not when an arm
-    /// ends: a citation for a lane still running must survive the arm.
     #[test]
     fn a_citation_for_a_lane_the_tip_no_longer_declares_is_dropped() {
         let interruption = |check: &str| Interruption {
@@ -11054,12 +9827,6 @@ mod tests {
         );
     }
 
-    /// The repository's own lanes are judged as their whole-suite commands
-    /// warrant. `bun run test:frontend` names no runner, so frontend-tests is a
-    /// per-test lane only because the parser knows the script; read as an exit
-    /// lane it would compare no tests. And its whole-suite command must be the
-    /// whole suite: the scoped form finds no changed files on main's tip and
-    /// records an empty selection, which never qualifies as main's row.
     #[test]
     fn the_repository_lanes_are_judged_by_their_whole_suite_commands() {
         let config = include_str!("../../../../../.cairn/config.yaml");
@@ -11125,12 +9892,6 @@ mod tests {
         assert!(classify_row(row("o6", "c1", 0, &[("a", failed("boom"))])).is_complete());
     }
 
-    /// Specimen cairn/5859 (799ab564, bgsrv-mac): three tests in
-    /// `mcp_run_execution` failed together when their own colocated executor
-    /// fixture never came up. Two asserted on a batch reply carrying the
-    /// fleet's refusal; the third failed its own assertion while they waited.
-    /// In one module that is the file hanging on its own fixture and stays
-    /// three reds; the same refusals in two modules are one window.
     #[test]
     fn overlapping_refusals_are_a_stall_window_only_across_files() {
         const REFUSAL: &str = r#"{"text":"This run could not execute: this job's environment could not be reached (select execution environment executor: no colocated executor is configured, enrolled, or being supervised). No commands ran.","images":[]}"#;
@@ -11146,9 +9907,6 @@ mod tests {
         assert_eq!(bound_ending(&subtask), Some(BoundEnding::Refused));
     }
 
-    /// The grouper reads the refusal in the fleet's own words. When the fleet
-    /// rewords it, the new spelling joins [`BOUND_ENDINGS`] beside the old one,
-    /// which stored rows still carry.
     #[test]
     fn the_fleets_no_colocated_executor_refusal_is_a_bound_ending() {
         assert_eq!(
@@ -11181,9 +9939,6 @@ mod tests {
         assert_eq!(test_file("src/b.test.ts"), "src/b.test.ts");
     }
 
-    /// Specimen 03d65964: bbs's no-verdict wake listed five merges as
-    /// uncovered that fedora's complete row e0f326a1 had covered 17 minutes
-    /// earlier.
     #[test]
     fn merges_not_covered_are_keyed_by_tree_across_executors() {
         let previous = row(
@@ -11236,7 +9991,6 @@ mod tests {
         );
     }
 
-    /// One observation to store; [`insert_observation`] fills the usual shape.
     struct Stored<'a> {
         id: &'a str,
         executor: &'a str,
@@ -11248,7 +10002,6 @@ mod tests {
         tests: &'a [(&'a str, &'a str)],
     }
 
-    /// A complete whole-suite row on commit `c-{id}`.
     async fn insert_observation(
         db: &LocalDb,
         id: &str,
@@ -11286,8 +10039,6 @@ mod tests {
             tests,
         } = row;
         let failure_kind = failure_kind.map_or("NULL".to_string(), |kind| format!("'{kind}'"));
-        // A failing exit with no failing test is not a verdict, so a row's
-        // verdict follows its tests; a row with no tests is a compile failure.
         let (exit_code, verdict) = if tests.is_empty() {
             (101, "failed")
         } else if tests.iter().any(|(_, status)| *status == "failed") {
@@ -11353,7 +10104,6 @@ mod tests {
         let db = cadence_db(&temp).await;
         let lane = linux_lane();
         let names = |executor: &str| format!("{executor}-host");
-        // No first-parent chain is known here, so only cadence rows qualify.
         let comparison = |current: Option<CadenceRow>| {
             let db = &db;
             let lane = &lane;
@@ -11365,17 +10115,12 @@ mod tests {
         };
         let id_of = |row: Option<&CadenceRow>| row.map(|row| row.id.clone());
 
-        // Interleaved hosts, plus rows the lookup must never pick: a complete
-        // flag with no tests (a compile failure), and a manual run that no
-        // chain places on main.
         insert_observation(&db, "b1", "bbs", 1, "main", &[("a", "failed")]).await;
         insert_observation(&db, "f1", "fedora", 2, "main", &[("a", "passed")]).await;
         insert_observation(&db, "b2", "bbs", 3, "main", &[("a", "failed")]).await;
         insert_observation(&db, "fz", "fedora", 4, "main", &[]).await;
         insert_observation(&db, "fm", "fedora", 5, "manual", &[("a", "passed")]).await;
 
-        // bbs's newest is diffed against bbs's previous; fedora's f1 ran in
-        // between, so it is the window's neighbour.
         let b2 = load("b2").await;
         assert_eq!(b2.executor.as_deref(), Some("bbs-host"));
         match comparison(Some(b2)).await {
@@ -11390,8 +10135,6 @@ mod tests {
             other => panic!("expected a same-executor comparison, got {other:?}"),
         }
 
-        // fedora's next row skips the newer bbs row and the unusable fedora
-        // rows, and keeps b2 as the neighbour.
         insert_observation(&db, "f2", "fedora", 6, "main", &[("a", "passed")]).await;
         match comparison(Some(load("f2").await)).await {
             Comparison::SameExecutor {
@@ -11405,7 +10148,6 @@ mod tests {
             other => panic!("expected a same-executor comparison, got {other:?}"),
         }
 
-        // Consecutive rows on one host: no neighbour, the pre-existing shape.
         insert_observation(&db, "f3", "fedora", 7, "main", &[("a", "passed")]).await;
         match comparison(Some(load("f3").await)).await {
             Comparison::SameExecutor {
@@ -11421,21 +10163,17 @@ mod tests {
             other => panic!("expected a same-executor comparison, got {other:?}"),
         }
 
-        // A host with no history falls back to the platform's newest row.
         insert_observation(&db, "n1", "nuc", 8, "main", &[("a", "passed")]).await;
         match comparison(Some(load("n1").await)).await {
             Comparison::OtherExecutor { previous } => assert_eq!(previous.id, "f3"),
             other => panic!("expected a cross-host fallback, got {other:?}"),
         }
 
-        // A death names no executor: the platform's newest on any executor.
         match comparison(None).await {
             Comparison::AnyExecutor { previous } => assert_eq!(previous.id, "n1"),
             other => panic!("expected the platform's newest, got {other:?}"),
         }
 
-        // Another host's row on f3's own commit is its peer; a second row on
-        // that commit from f3's own host is not.
         let passed: &[(&str, &str)] = &[("a", "passed")];
         for (id, executor, ran_at) in [("b3", "bbs", 9), ("f3r", "fedora", 10)] {
             store(
@@ -11462,18 +10200,12 @@ mod tests {
         }
     }
 
-    /// cairn/5431: a hand-armed whole-suite row on main observed main's tree,
-    /// so it covers the merges up to it and is a nearer comparison than an
-    /// older cadence row. Narrowed selections, failed runs, rows off main's
-    /// first-parent chain, and a longer run that finished later on an older
-    /// tree never take its place.
     #[tokio::test]
     async fn a_whole_suite_row_of_any_cadence_on_main_covers_and_compares() {
         let temp = tempfile::tempdir().unwrap();
         let db = cadence_db(&temp).await;
         let lane = linux_lane();
         let names = |executor: &str| executor.to_string();
-        // Main's first-parent chain, tip first.
         let chain = MainChain::from_log("tip\nx\nb\nq\na\n");
         let comparison = |current: Option<CadenceRow>, with_chain: bool| {
             let db = &db;
@@ -11493,11 +10225,8 @@ mod tests {
             tests: passed,
         };
         for row in [
-            // The cadence's last row, on A.
             shaped("cad-a", "fedora", 1, "main", "a", "full", None),
-            // `cairn check run rust-tests --branch main` on B.
             shaped("man-b", "bbs", 2, "manual", "b", "full", None),
-            // Nearer the tip than B, but none of them observed the suite.
             shaped("fast-x", "bbs", 4, "manual", "x", "fast", None),
             shaped("filtered-x", "bbs", 5, "review", "x", "filtered", None),
             shaped(
@@ -11509,16 +10238,12 @@ mod tests {
                 "full",
                 Some("infrastructure"),
             ),
-            // A whole-suite row on an agent branch never observed main.
             shaped("side", "bbs", 7, "review", "side", "full", None),
-            // A long run armed on an older tip, finishing after B's.
             shaped("man-q", "bbs", 8, "manual", "q", "full", None),
         ] {
             store(&db, row).await;
         }
 
-        // The cadence dies on the tip: B's manual row is the newest tree any
-        // complete whole-suite row observed, so the uncovered list starts at B.
         let death = CadenceVerdict::Death {
             row: None,
             cause: "no machine".into(),
@@ -11544,16 +10269,11 @@ mod tests {
             "{text}"
         );
 
-        // Without the chain nothing places a manual row on main: the
-        // cadence's own row is all that qualifies.
         match comparison(None, false).await {
             Comparison::AnyExecutor { previous } => assert_eq!(previous.id, "cad-a"),
             other => panic!("expected the cadence's own row, got {other:?}"),
         }
 
-        // A cadence row on the tip compares with its own host's nearest row
-        // of any cadence, and the other host's nearer row is the neighbour
-        // and the coverage.
         store(
             &db,
             shaped("man-f", "fedora", 3, "manual", "q", "full", None),
@@ -11595,20 +10315,15 @@ mod tests {
         );
     }
 
-    /// A test's rate on main is read over the newest ten whole-suite rows on
-    /// the base's chain: a red row after the base, a narrowed selection, and a
-    /// row older than the window are not counted.
     #[tokio::test]
     async fn a_tests_rate_on_main_reads_the_newest_rows_at_or_before_the_base() {
         let temp = tempfile::tempdir().unwrap();
         let db = cadence_db(&temp).await;
-        // c0 is the newest commit at or before the base, c11 the oldest.
         let commits: Vec<String> = (0..12).map(|depth| format!("c{depth}")).collect();
         let red: &[(&str, &str)] = &[("a", "failed"), ("z", "passed")];
         let green: &[(&str, &str)] = &[("a", "passed"), ("z", "passed")];
         for (depth, commit) in commits.iter().enumerate() {
             let id = format!("row-{depth}");
-            // Red at c1, c4 and c7 inside the window; c10 and c11 are outside it.
             let tests = if [1, 4, 7, 10, 11].contains(&depth) {
                 red
             } else {
@@ -11663,12 +10378,6 @@ mod tests {
         assert_eq!(rates.get("never-ran"), None);
     }
 
-    /// cairn/7717: the lane's history of plain-pass rows folds into pass sets,
-    /// and no reader of its rows answers differently for it: each row's tests
-    /// and counts (all `row_diff` reads), main's rate on the base's chain, and
-    /// corroboration's sightings. The fixture carries a pass, a failure, a
-    /// skip, a flaky pass, a test born at the tip, and another host's row on
-    /// the tip's commit.
     #[tokio::test]
     async fn every_reader_answers_the_same_once_plain_passes_leave_the_rows() {
         type Answers = (
@@ -11791,7 +10500,6 @@ mod tests {
                         'h-{id}','full');"
             ));
             for (test, status) in tests {
-                // A row as the writer stored every test before cairn/7717.
                 let (status, attempts, flaky, excerpt) = match *status {
                     "failed" => ("failed", 1, 0, "'boom'"),
                     "flaky" => ("passed", 2, 1, "NULL"),
@@ -11889,8 +10597,6 @@ mod tests {
         assert_eq!(failure_signature(excerpt), failure_signature(other));
     }
 
-    /// A typecheck's row, as the store records one: no per-test rows, the
-    /// result complete, the tsc parser's `unknown` selection.
     fn tsc_row(id: &str, commit: &str, ran_at_ms: i64, exit_code: i64) -> CadenceRow {
         let mut row = row(id, commit, ran_at_ms, &[]);
         row.exit_code = exit_code;
@@ -11913,9 +10619,6 @@ mod tests {
         })
     }
 
-    /// cairn/5555: a typecheck reports no test, so judged as a test runner its
-    /// every row was no verdict. Its exit is its verdict; a test runner's
-    /// zero-test row is still not one.
     #[test]
     fn an_exit_lanes_row_is_judged_by_its_exit_and_a_test_runners_is_not() {
         assert!(matches!(
@@ -11945,9 +10648,6 @@ mod tests {
             CadenceVerdict::NoVerdict { .. }
         ));
 
-        // cairn/7725: a lane that died at spawn when the runner restarted is
-        // stored complete and failed at exit -1, classified `infrastructure`.
-        // On either lane kind it is a death, never a red or a no-verdict.
         let spawn_death = || {
             let mut row = tsc_row("spawn", "c", 0, -1);
             row.failure_kind = Some(CheckFailureKind::Infrastructure);
@@ -11982,8 +10682,6 @@ mod tests {
         assert!(!text.contains("newly red"), "{text}");
     }
 
-    /// The specimen: a merge that breaks `tsc --noEmit` after a green row
-    /// posts the red, the error it printed, and the merge that broke it.
     #[test]
     fn a_newly_red_typecheck_names_its_error_and_the_merges_since_the_green() {
         let previous = tsc_row("green", "aaaaaaaaaaaaaaaaaaaa", 2 * HOUR, 0);
@@ -12036,11 +10734,6 @@ mod tests {
         row
     }
 
-    /// Specimen a08e20f0: on a tree that compiled on the same host fifteen
-    /// minutes earlier, a rust-tests row's compiler process was killed by
-    /// SIGTERM. It is a death that names the signal and the crate and still
-    /// cites its row and tail, never a testing-side "did not compile", and a
-    /// compile error about the code stays the testing side's no-verdict.
     #[test]
     fn a_compile_killed_by_a_signal_is_a_death_and_a_compile_error_stays_a_no_verdict() {
         let verdict = classify_row(compile_row("killed", KILLED_RMCP_TAIL));
@@ -12066,7 +10759,6 @@ mod tests {
             "a death that left a row is not re-read as the restart's"
         );
 
-        // An exit lane compiling the same tree (macos-compile) is not red.
         let mut check = compile_row("check", KILLED_RMCP_TAIL);
         check.selection = Some("unknown".to_string());
         assert!(matches!(
@@ -12113,9 +10805,6 @@ mod tests {
         assert!(no_verdict(""), "a bare zero-test exit stays a no-verdict");
     }
 
-    /// Specimen 6ebdcedb: a compile that failed because the host's disk was
-    /// full is the host's death, though rustc counts the OS error as its one
-    /// "previous error" and warnings beside it point at the source.
     #[test]
     fn a_compile_the_disk_refused_is_a_death_that_names_the_storage_error() {
         let verdict = classify_row(compile_row("disk", DISK_FULL_TAIL));
@@ -12141,10 +10830,6 @@ mod tests {
         ));
     }
 
-    /// cairn/6279: a compile whose output writes the operating system refused
-    /// (the external-host mirror's dep-info, outside any build slot) is a death
-    /// naming the refusal through the store's predicate, and a compile error
-    /// beside it stays the tree's.
     #[test]
     fn a_compile_whose_output_write_the_os_refused_is_a_death_that_names_the_refusal() {
         let verdict = classify_row(compile_row("denied", MIRROR_WRITE_DENIED_TAIL));
@@ -12170,9 +10855,6 @@ mod tests {
         ));
     }
 
-    /// cairn/5873: tm/230's lane, dead at cargo's fetch of a private git
-    /// dependency on a machine with no credential, is reported as a death
-    /// naming the repository, and a genuinely missing revision is not.
     #[test]
     fn a_dependency_fetch_without_a_credential_is_a_death_that_names_the_repository() {
         use crate::execution::checks::git_credential_fetch_specimens::{wrapped, TM_230_TAIL};
@@ -12245,8 +10927,6 @@ mod tests {
 
     const MINUTE: i64 = 60 * 1000;
 
-    /// cairn/5515: four wakes for one standing hold whose only change was the
-    /// `retired Nm ago` counter and, once, the tip.
     #[test]
     fn an_unchanged_hold_wakes_once_and_a_changed_one_or_a_row_wakes_again() {
         let lane = linux_lane();
@@ -12336,9 +11016,6 @@ mod tests {
         assert_eq!(row_wake(&mut slots, &same(&then)), Wake::Quiet);
     }
 
-    /// cairn/5515: four suppressions re-announced verbatim when main's lanes
-    /// were re-resolved, and a refusal re-delivered with only its staleness
-    /// counters advanced.
     #[test]
     fn an_unchanged_suppression_or_refusal_wakes_no_one() {
         let lane = linux_lane();
@@ -12391,8 +11068,6 @@ mod tests {
         );
     }
 
-    /// cairn/5515: eight skip-census rows in fifty minutes, each `0 newly red,
-    /// 0 newly green · still red: 0`.
     #[test]
     fn a_row_identical_to_its_predecessor_wakes_no_one_and_a_change_wakes() {
         let lane = linux_lane();
@@ -12447,8 +11122,6 @@ mod tests {
         );
     }
 
-    /// cairn/8447: 954 of 1,590 cadence notices in four days were a green
-    /// after a green that woke its thread only for ending an hour's silence.
     #[test]
     fn ending_a_silence_is_not_news_while_a_first_row_or_a_move_is() {
         let green = [("a", TestOutcome::Passed)];
@@ -12481,8 +11154,6 @@ mod tests {
             moved(&row("r2", "c2", late, &green), &Comparison::Baseline),
             "a baseline"
         );
-        // A rename is a removal and a first-observed green, and the removal
-        // is the move: the new name alone says only that a test is new.
         let renamed = row("r3", "c3", MINUTE, &[("b", TestOutcome::Passed)]);
         let movement = row_movement(LaneVerdict::PerTest, &renamed, &same(&before));
         assert_eq!(
@@ -12501,10 +11172,6 @@ mod tests {
         assert_eq!(wake(true), Wake::Announce);
     }
 
-    /// Acceptance (cairn/8476): a merge that supersedes the tip mid-bout rolls
-    /// the bout into the newer tip. Each busy lane queues the newer tip and
-    /// stays armed, so the thread is told once, after the last lane settles,
-    /// with both tips' merges.
     #[test]
     fn a_bout_superseded_mid_way_is_told_once_with_both_tips_merges() {
         let mut slots = CadenceSlots::default();
@@ -12540,7 +11207,6 @@ mod tests {
         slots
             .bouts
             .record("p", "testing", at(&linux, "bbs", &t1, &["m1"]), MINUTE);
-        // The next merge lands while both lanes still run t1.
         assert!(!slots.offer(&linux, &t2, Trigger::Merge, 2 * MINUTE));
         assert!(!slots.offer(&macos, &t2, Trigger::Merge, 2 * MINUTE));
         assert!(slots.lane_finished("p", &linux, 3 * MINUTE).is_some());
@@ -12576,10 +11242,6 @@ mod tests {
         assert!(slots.due_bouts("p", 41 * MINUTE).is_empty());
     }
 
-    /// An exit lane's comparison rows are its own check's whole-command rows:
-    /// the cadence's and manual runs. A review row may have run a narrowed
-    /// command, a row that selected nothing measured nothing, and another
-    /// check's rows are another question.
     #[tokio::test]
     async fn an_exit_lane_compares_with_whole_command_rows_of_its_own_check() {
         let temp = tempfile::tempdir().unwrap();
@@ -12616,8 +11278,6 @@ mod tests {
         .concat();
         db.execute_script(script).await.unwrap();
 
-        // Main's first-parent chain, tip first: the review and empty rows sit
-        // nearest the tip, and neither may stand in.
         let chain = MainChain::from_log(
             "c-partial\nc-other-check\nc-empty\nc-review-green\nc-manual-green\nc-main-green\n",
         );
@@ -12668,8 +11328,6 @@ mod tests {
         .unwrap()
         .is_none());
 
-        // This review execution also served a cadence waiter, whose durable
-        // acceptance proves it answered the whole-command question.
         let accepted = vec!["review-green".to_string(), "partial".to_string()];
         let shared = latest_complete_row(
             &db,
@@ -12692,7 +11350,6 @@ mod tests {
             "the original producer is never relabelled"
         );
 
-        // Without the chain only the cadence's own rows can be placed on main.
         let unchained = latest_complete_row(
             &db,
             "p",
@@ -12706,8 +11363,6 @@ mod tests {
         .expect("the cadence's own row qualifies");
         assert_eq!(unchained.id, "main-green");
 
-        // Accepting only the partial row still cannot promote a selected slice
-        // into a whole-command observation. All rows stay immutable.
         let accepted_partial = vec!["partial".to_string()];
         let partial = latest_complete_row(
             &db,
@@ -12726,7 +11381,6 @@ mod tests {
         .unwrap();
         assert_eq!(partial.id, "manual-green");
 
-        // None of these rows is a full per-test selection.
         let mut as_tests = typecheck_lane();
         as_tests.verdict = LaneVerdict::PerTest;
         assert!(latest_complete_row(
@@ -12745,9 +11399,6 @@ mod tests {
         .is_none());
     }
 
-    /// cairn/6244: a lookup that fails is unknown history. It never reads as a
-    /// lane with no history, never invents movement, a merge list or host
-    /// attribution, and never erases a predecessor another lookup established.
     #[test]
     fn a_failed_lookup_is_unknown_history_never_absent_history() {
         let broken =
@@ -12757,8 +11408,6 @@ mod tests {
         let current = on("sp2", all_passed("cur", HOUR + 1_000));
         let complete = CadenceVerdict::Complete(current.clone());
 
-        // The optional peer lookup fails after this host's previous row was
-        // found: that row is still the comparison.
         let compared = resolve_comparison(
             Some("sp2"),
             Ok(Some(previous.clone())),
@@ -12785,8 +11434,6 @@ mod tests {
         }
         assert!(!row_moved(LaneVerdict::PerTest, &current, &compared));
 
-        // The neighbour lookup fails: the same-host diff stands, but how far
-        // another host covers main is unknown, so no merge is listed uncovered.
         let compared = resolve_comparison(
             Some("sp2"),
             Ok(Some(previous.clone())),
@@ -12801,8 +11448,6 @@ mod tests {
         assert!(compared.coverage().is_none());
         assert!(bracket_base(&death, &compared).is_none());
 
-        // This host's own lookup fails: no comparison and the verdict as
-        // measured, with the platform's newest cited as evidence of history.
         let compared = resolve_comparison(
             Some("sp2"),
             broken(),
@@ -12817,16 +11462,12 @@ mod tests {
         assert!(bracket_base(&complete, &compared).is_none());
         assert!(row_moved(LaneVerdict::PerTest, &current, &compared));
 
-        // No row on this host, and the platform lookup fails: unknown, not a
-        // cross-host comparison and not a baseline.
         let compared = resolve_comparison(Some("sp2"), Ok(None), broken(), Ok(None), None);
         assert!(
             matches!(&compared, Comparison::Unavailable { known: None, .. }),
             "{compared:?}"
         );
 
-        // Controls: lookups that succeed and find nothing are a baseline, and a
-        // prior complete row on another host is a cross-host comparison.
         let compared = resolve_comparison(Some("sp2"), Ok(None), Ok(None), Ok(None), None);
         assert!(matches!(compared, Comparison::Baseline), "{compared:?}");
         let compared = resolve_comparison(
@@ -12842,8 +11483,6 @@ mod tests {
         );
     }
 
-    /// cairn/6244: a candidate that cannot be read fails the lookups that reach
-    /// it, and the comparison keeps what the other lookups found.
     #[tokio::test]
     async fn an_unreadable_candidate_leaves_history_unknown_and_keeps_the_predecessor() {
         let temp = tempfile::tempdir().unwrap();
@@ -12866,7 +11505,6 @@ mod tests {
         store(&db, main_row("cur", "sp2", 3, "c-cur")).await;
         let current = load_row(&db, "cairn", "cur", &names).await.unwrap();
         let compare = || comparison_for(&db, "p", "cairn", &lane, Some(&current), None, &names);
-        // A test id stored as a blob: the row is listed, then cannot be loaded.
         let unreadable = |id: &str| {
             format!(
                 "INSERT INTO check_test_results (observation_id, test_id, status)
@@ -12882,8 +11520,6 @@ mod tests {
             other => panic!("expected a same-executor comparison, got {other:?}"),
         }
 
-        // The other host's row cannot be read: the platform's newest and the
-        // same-commit peer lookups fail, and this host's previous row stands.
         db.execute_script(unreadable("peer")).await.unwrap();
         let compared = compare().await;
         match &compared {
@@ -12903,7 +11539,6 @@ mod tests {
             other => panic!("expected the predecessor kept, got {other:?}"),
         }
 
-        // This host's previous row cannot be read either: unknown history.
         db.execute_script(unreadable("prev")).await.unwrap();
         let compared = compare().await;
         assert!(
@@ -12912,12 +11547,6 @@ mod tests {
         );
     }
 
-    /// cairn/6244, the 2026-11-05 skip-census specimen: the 64 newest
-    /// whole-suite rows before sp2's cadence row were all agent-branch write
-    /// rows off main's chain, and main's own rows (sp1 three landings back, bbs
-    /// seven, sp1 twelve) sat just behind them. Read by recency, every lookup
-    /// found nothing and the report said no earlier row existed. Read by tree,
-    /// they answer.
     #[tokio::test]
     async fn main_rows_behind_a_window_of_agent_write_rows_still_answer() {
         let temp = tempfile::tempdir().unwrap();
@@ -12951,7 +11580,6 @@ mod tests {
             }
         };
 
-        // Control: lookups that succeed over an empty history are a baseline.
         assert!(matches!(
             compare(tip_row("sp2")).await,
             Comparison::Baseline
@@ -12965,8 +11593,6 @@ mod tests {
         ] {
             store(&db, row).await;
         }
-        // More write rows than one read returns, every one newer than main's
-        // rows and on an agent branch.
         for n in 0..CANDIDATE_SCAN + 6 {
             let (id, commit) = (format!("w{n}"), format!("agent-{n}"));
             let executor = if n % 2 == 0 { "sp1" } else { "sp2" };
@@ -13016,16 +11642,12 @@ mod tests {
         );
         assert!(!text.contains("No earlier complete"), "{text}");
 
-        // Control: a host with no row of its own compares across hosts with
-        // the nearest tree's prior complete main row.
         match compare(tip_row("sp3")).await {
             Comparison::OtherExecutor { previous } => assert_eq!(previous.id, "f26"),
             other => panic!("expected a cross-host comparison, got {other:?}"),
         }
     }
 
-    /// A read that came back full with no complete row among it left what lies
-    /// behind it unread: unknown, not absent.
     #[tokio::test]
     async fn a_full_window_without_a_complete_row_is_not_absence() {
         let temp = tempfile::tempdir().unwrap();
@@ -13033,7 +11655,6 @@ mod tests {
         let lane = linux_lane();
         let names = |executor: &str| executor.to_string();
         insert_observation(&db, "good", "bbs", 1, "main", &[("a", "passed")]).await;
-        // Complete-flagged rows with no tests: compile failures, never verdicts.
         for n in 0..CANDIDATE_SCAN {
             insert_observation(&db, &format!("z{n}"), "bbs", 2 + n, "main", &[]).await;
         }
@@ -13048,8 +11669,6 @@ mod tests {
         );
     }
 
-    /// Every lane arms at once on a main advance. Each lane's candidate lookup
-    /// waits for the read gate, so no more than its permits read at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn candidate_lookups_wait_for_the_read_gate() {
         let temp = tempfile::tempdir().unwrap();
@@ -13088,8 +11707,6 @@ mod tests {
         }
     }
 
-    /// Each candidate read seeks its lane by index, newest first: none reads
-    /// the project's every row through its number index, and none sorts.
     #[tokio::test]
     async fn candidate_reads_seek_the_lane() {
         use cairn_db::storage::query_plan;
@@ -13148,8 +11765,6 @@ mod tests {
         }
     }
 
-    /// A typecheck lane is in flight for a minute or two, so the overview
-    /// would list it beside rust-tests only by remembering what it reported.
     #[test]
     fn the_overview_keeps_each_declared_lanes_last_report() {
         let mut slots = CadenceSlots::default();
@@ -13188,13 +11803,6 @@ mod tests {
         assert_eq!(slots.outcomes("q").len(), 1, "projects are independent");
     }
 
-    /// cairn/6969 item 2, pinned rather than changed. A pass binds no tip, so
-    /// the boot pass after a restart attests wherever the store's default head
-    /// is now, whatever commit the cancelled pass had: testing read 747e49da
-    /// as a stale re-arm, and it was main's tip when that boot armed. A pass
-    /// over an older tip still in flight when main moves keeps its slot, and
-    /// the newer tip waits as its one queued successor (cairn/6497 comment #1,
-    /// case 1).
     #[tokio::test]
     async fn the_boot_re_arm_attests_the_current_tip_and_an_older_pass_keeps_its_slot() {
         const CANCELLED: &str = "747e49da00000000";
@@ -13226,7 +11834,6 @@ mod tests {
         slots.take_interruption("p", &lane).unwrap();
         assert_eq!(slots.lane_finished("p", &lane, 6 * HOUR), None);
 
-        // An older pass in flight when main moves keeps its slot.
         assert!(slots.offer(&lane, &tip("p", CANCELLED), Trigger::Merge, 7 * HOUR));
         assert!(!slots.offer(&lane, &tip("p", CURRENT), Trigger::Merge, 8 * HOUR));
         let running = slots.in_flight("p").unwrap();
@@ -13238,7 +11845,6 @@ mod tests {
         );
     }
 
-    /// A macOS rust-tests pass on the colocated executor that a stop cancelled.
     fn restart_cancel(commit: &str, stopped_at_unix_ms: i64) -> Interruption {
         Interruption {
             check: "rust-tests".into(),
@@ -13250,8 +11856,6 @@ mod tests {
         }
     }
 
-    /// An orchestrator over a cadence database whose `testing` thread takes
-    /// the lanes' messages.
     async fn notifying_orchestrator(root: &tempfile::TempDir) -> (Orchestrator, Arc<LocalDb>) {
         let db = Arc::new(cadence_db(root).await);
         db.execute_script(
@@ -13339,7 +11943,6 @@ mod tests {
                 "deferral wrote {table}"
             );
         }
-        // This is start_lane's unconditional completion edge, not a verdict edge.
         assert!(orch
             .main_cadence
             .lock()
@@ -13359,7 +11962,6 @@ mod tests {
             .unwrap()
             .lane_finished("p", &lane, 4);
 
-        // A recorded red still owes filing even if its machine is now drained.
         orch.fleet.publish_drain_projection(&config);
         db.execute_script(
             "INSERT INTO check_result_observations
@@ -13397,7 +11999,6 @@ mod tests {
             "coverage never submits another run"
         );
 
-        // Missing capacity is not an operator decision and must remain visible.
         let missing_root = tempfile::tempdir().unwrap();
         let (missing_orch, missing_db) = notifying_orchestrator(&missing_root).await;
         run_resolved_lane(
@@ -13424,8 +12025,6 @@ mod tests {
         );
     }
 
-    /// A green whole-suite row of `cadence` for the Windows `rust-tests`
-    /// lane, under the cadence test contract's key, observed on `commit`.
     async fn keyed_row(db: &LocalDb, id: &str, commit: &str, cadence: &str, selection: &str) {
         let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION;
         db.execute_script(format!(
@@ -13446,18 +12045,12 @@ mod tests {
         .unwrap();
     }
 
-    /// How a landing reached main, as the tests below seed it.
     #[derive(Clone, Copy, Debug)]
     enum Landing {
-        /// A merge-queue batch on another commit, promoted onto the tip.
         Promoted,
-        /// A fast-forward: the batch row itself sits on main's chain.
         PromotedFastForward,
-        /// A filtered batch run, recorded only as a receipt for the tip.
         FilteredReceipt,
-        /// A run the main cadence armed on the tip.
         MainRun,
-        /// Runs another producer recorded on the tip with the lane's key.
         Review,
         Manual,
     }
@@ -13519,9 +12112,6 @@ mod tests {
         }
     }
 
-    /// The production lane decision at `tip` for `reason`. No machine serves
-    /// the lane's platform, so a lane that runs reaches placement and is
-    /// refused there rather than executing.
     async fn decide(
         orch: &Orchestrator,
         db: &Arc<LocalDb>,
@@ -13561,8 +12151,6 @@ mod tests {
             LaneAttempt::Verdict(verdict, attempted) => {
                 assert_eq!(attempted.inputs.as_deref(), Some("inputs"), "{reason:?}");
                 assert!(!verdict.is_complete() && verdict.row().is_none());
-                // The miss reached execution as the main cadence's own
-                // whole-suite, fresh run of the lane.
                 assert_eq!(
                     dispatched,
                     vec![dispatch_tests::Dispatched {
@@ -13584,11 +12172,6 @@ mod tests {
         }
     }
 
-    /// What a merge pass finds covered by a promotion, or defers on a
-    /// filtered receipt, the backstop runs, as does a merge pass that
-    /// absorbed the backstop; another producer's row with the lane's key
-    /// cannot stand in either. A run armed on main covers every pass, so a
-    /// quiet tip is never run again.
     #[tokio::test]
     async fn an_independent_pass_runs_what_only_the_queue_or_another_producer_vouched_for() {
         use Decision::{Covered, Deferred, Ran};
@@ -13686,7 +12269,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // With peers muted by default, only this exact reference can deliver.
         cairn_attention::wakes::mute(&db, "thread-job", "peer", None, None, None, None, "agent")
             .await
             .unwrap();
@@ -13769,10 +12351,6 @@ mod tests {
         ).await.unwrap(), 1);
     }
 
-    /// cairn/8476: an armed lane's report posts nothing of its own. Its bout
-    /// is told once the lane settles: passively when nothing changed, a newer
-    /// passive bout replacing one the thread has not read, and as one waking
-    /// message listing the change when something did.
     #[tokio::test]
     async fn an_armed_lane_is_told_in_its_bout_passive_unless_something_changed() {
         let root = tempfile::tempdir().unwrap();
@@ -13832,9 +12410,6 @@ mod tests {
         };
         let start = now_ms() - 5 * HOUR;
         let late = 61 * MINUTE;
-        // Rows recorded in this database are also incident sources, whose
-        // filing notes post in full once per bound. One was just posted, so
-        // what each report posts is the row's own decision.
         orch.main_cadence
             .lock()
             .unwrap()
@@ -13921,8 +12496,6 @@ mod tests {
         );
     }
 
-    /// Acceptance (cairn/8476): a lane death files its incident as the lane
-    /// reports, never held for its bout, and the bout still names the death.
     #[tokio::test]
     async fn a_lane_death_files_at_once_and_its_bout_still_names_it() {
         let root = tempfile::tempdir().unwrap();
@@ -13945,7 +12518,6 @@ mod tests {
             .lock()
             .unwrap()
             .offer(&lane, &tip, Trigger::Merge, 1));
-        // No windows machine: the lane dies.
         run_resolved_lane(
             &orch,
             db.clone(),
@@ -13994,7 +12566,6 @@ mod tests {
             content.contains("- rust-tests · windows · `tip`: death — "),
             "{content}"
         );
-        // A death posted in full with its filing note is not news twice.
         let posted_in_full = before
             .iter()
             .any(|(content, _)| content.contains("MAIN CADENCE DID NOT COMPLETE"));
@@ -14016,14 +12587,6 @@ mod tests {
         .unwrap()
     }
 
-    /// cairn/6969, specimen 11-11: macOS main rust-tests' last complete row
-    /// ran at 19:27Z on 81656f2a; the 21:34Z rebuild a5f3bc58 cancelled the
-    /// pass on 31a23e03 and the 00:08Z rebuild a051cd41 (from b70efa60) the
-    /// pass on 747e49da. Two boots make one streak naming both restarts. The
-    /// rise to two is announced once, as the re-armed lane starts, whatever
-    /// that pass then does; a death leaves the streak standing, a pass
-    /// cancelled yet again posts nothing (the next boot counts and announces
-    /// it), and a complete row clears it.
     #[tokio::test]
     async fn restart_cancels_across_boots_are_one_streak_until_a_complete_row() {
         use restart_streaks::RestartStamp;
@@ -14033,9 +12596,6 @@ mod tests {
         let complete_at = 100 * HOUR;
         let first_stop = complete_at + 2 * HOUR + 7 * MINUTE;
         let second_stop = first_stop + 2 * HOUR + 34 * MINUTE;
-        // The lane's rows live in the project's database. Kept apart from the
-        // orchestrator's here, where a cadence row would also queue as an
-        // incident source the report would then owe a filing notice for.
         let project_root = tempfile::tempdir().unwrap();
         let project_db = cadence_db(&project_root).await;
         project_db
@@ -14099,8 +12659,6 @@ mod tests {
             vec![streak.clone()]
         );
 
-        // The second boot holds the risen streak and re-arms the lane. As the
-        // lane starts, before any verdict, the rise is announced, once.
         {
             let mut slots = orch.main_cadence.lock().unwrap();
             slots.set_restart_streak(streak.clone());
@@ -14116,7 +12674,6 @@ mod tests {
             "the rise is marked durably, so a later boot does not repeat it"
         );
 
-        // A death with no row observed nothing: the streak stands.
         try_report_lane(
             &orch,
             &db,
@@ -14141,8 +12698,6 @@ mod tests {
             .restart_streak("p", &lane)
             .is_some());
 
-        // Re-armed again and cancelled again: nothing posts now; the next boot
-        // counts the pass and announces the rise to three.
         let before = cadence_messages(&db).await.len();
         orch.main_cadence
             .lock()
@@ -14195,9 +12750,6 @@ mod tests {
             .is_none());
     }
 
-    /// A boot that cannot count an interruption keeps it queued: the next boot
-    /// counts it, still naming the restart that cancelled it, and only then is
-    /// it acknowledged.
     #[tokio::test]
     async fn a_cancel_the_boot_could_not_count_is_counted_by_the_next_boot() {
         use restart_streaks::RestartStamp;
@@ -14223,9 +12775,6 @@ mod tests {
         assert_eq!(queued.len(), 1, "the uncounted cancel stays queued");
         assert_eq!(queued[0].1.cancelled_by, Some(first_boot.clone()));
 
-        // The boot cites it all the same (its in-memory copy, unstamped), and
-        // the re-armed successor reports a non-verdict while the streak still
-        // cannot be written: the report must not retire the uncounted cancel.
         orch.main_cadence
             .lock()
             .unwrap()
@@ -14282,9 +12831,6 @@ mod tests {
         );
     }
 
-    /// A covering row ends the streak even when the cancel its re-arm cites
-    /// cannot be counted: the cancel is retired with the streak, so once the
-    /// store recovers the next boot finds nothing to start the streak again.
     #[tokio::test]
     async fn a_covering_row_retires_a_cancel_it_could_not_count() {
         let temp = tempfile::tempdir().unwrap();
@@ -14303,7 +12849,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // The boot could not count it, and cites it anyway.
         assert!(
             restart_streaks::transfer(&db, None, "p", &cancel, None, 4 * HOUR)
                 .await
@@ -14329,7 +12874,6 @@ mod tests {
         assert!(read_interruptions(&db).await.unwrap().is_empty());
         assert!(restart_streaks::load_all(&db).await.unwrap().is_empty());
 
-        // The store recovers and the runner boots again: nothing to recount.
         db.execute_script("DROP TRIGGER reject_streak;")
             .await
             .unwrap();
@@ -14337,9 +12881,6 @@ mod tests {
         assert!(restart_streaks::load_all(&db).await.unwrap().is_empty());
     }
 
-    /// An adoption lost after the boot's scan is counted at the loss itself:
-    /// its citation may be consumed by the successor's report (here a
-    /// non-verdict) before any boot reads the queue again.
     #[tokio::test]
     async fn an_adoption_lost_after_the_boot_scan_is_counted_in_its_streak() {
         let root = tempfile::tempdir().unwrap();
@@ -14402,8 +12943,6 @@ mod tests {
         );
     }
 
-    /// The incident is one line wherever it shows: the project's Main cadence
-    /// section, and the page of the machine its cancelled passes ran on only.
     #[tokio::test]
     async fn a_restart_streak_renders_on_main_cadence_and_on_its_machines_page() {
         let root = tempfile::tempdir().unwrap();
@@ -14425,9 +12964,6 @@ mod tests {
         assert!(restart_streak_lines(&orch, "q").is_empty());
     }
 
-    /// A covered lane is quiet at a heartbeat only when none of its rows is
-    /// newer than the heartbeat: a lane heard from within the interval adds
-    /// no row to the heartbeat's bout.
     #[test]
     fn a_lane_heard_within_the_heartbeat_adds_nothing_to_its_bout() {
         let lane = typecheck_lane();
@@ -14442,10 +12978,6 @@ mod tests {
         );
     }
 
-    /// Acceptance (cairn/8568): a lane the heartbeat defers is overdue once
-    /// main has held a landing its newest complete row does not cover for
-    /// [`OVERDUE_MS`], and its line names the merges, the oldest's age, and the
-    /// last attempt.
     #[test]
     fn a_deferred_lane_is_overdue_once_its_oldest_uncovered_landing_passes_the_bound() {
         let now = 10 * HOUR;
@@ -14502,9 +13034,6 @@ mod tests {
 mod pinned_check_read_tests {
     use super::*;
 
-    /// The landing clock reads when main advanced, never when a merged
-    /// branch's commits were written: a merge landing now whose second parent
-    /// is a day old starts its lane's five minutes now.
     #[test]
     #[serial_test::serial(jj)]
     fn the_landing_clock_counts_main_advances_not_a_merged_branchs_old_commits() {

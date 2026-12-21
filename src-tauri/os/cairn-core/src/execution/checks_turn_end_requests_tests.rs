@@ -1,12 +1,3 @@
-//! A turn-end review wave driven end to end against a colocated fake
-//! executor: [`run_turn_end_checks`] on a real jj-coordinated project whose
-//! head declares three `when: review` checks and has no cached verdicts.
-//!
-//! What it pins is the request shape of a wave: every missed suite is its own
-//! single-item request with its own affinity key, each suite's verdict is
-//! recorded when its own request settles (not when the slowest sibling does),
-//! and the wave's one attention delivery waits for every request.
-
 use super::*;
 use crate::fleet::{CellOutcome, CellRequest};
 use cairn_common::executor_protocol::{
@@ -25,8 +16,6 @@ const JOB: &str = "job";
 const BRANCH: &str = "agent/feature";
 const SUITES: [&str; 3] = ["alpha", "beta", "gamma"];
 const HELD: &str = "beta";
-/// A deadlock guard, never an oracle: every wait below is for an event the
-/// wave produces in milliseconds.
 const DEADLINE: Duration = Duration::from_secs(60);
 
 fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
@@ -50,8 +39,6 @@ fn review_contract() -> String {
     config
 }
 
-/// The colocated machine's answer to a one-item batch: the item ran and
-/// exited zero.
 fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOutcome {
     let toolchain = crate::execution::checks::check_toolchain_identity();
     let item = ProcessBatchItemOutcome {
@@ -131,7 +118,6 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
     }
 }
 
-/// What the machine saw of one granted request.
 #[derive(Debug)]
 struct Grant {
     suite: String,
@@ -140,7 +126,6 @@ struct Grant {
     items: usize,
 }
 
-/// Observation rows per check name.
 async fn observations(db: &LocalDb) -> BTreeMap<String, i64> {
     db.read(|conn| {
         Box::pin(async move {
@@ -162,7 +147,6 @@ async fn observations(db: &LocalDb) -> BTreeMap<String, i64> {
     .unwrap()
 }
 
-/// The turn-check attention pushes written for the job: one per delivery.
 async fn deliveries(db: &LocalDb) -> i64 {
     db.read(|conn| {
         Box::pin(async move {
@@ -180,10 +164,6 @@ async fn deliveries(db: &LocalDb) -> i64 {
     .unwrap()
 }
 
-/// Three misses become three single-suite requests; alpha and gamma are
-/// answered while beta's result is held. Each answered suite's verdict is
-/// recorded while beta is still out, and the wave delivers once, only after
-/// beta settles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_delivered_once() {
@@ -256,9 +236,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
     .jj_binary_path(bin.clone())
     .build();
 
-    // The colocated machine claims every offer and reports each grant. It
-    // answers every suite at once except beta, whose result it holds until
-    // the test releases it.
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
     orch.fleet
@@ -317,7 +294,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         held_released.await.unwrap();
         let (request, outcome) = held.expect("beta was granted");
         answer(&request, outcome);
-        // Kept open so the executor stays attached while the wave finishes.
         executor
     });
 
@@ -328,7 +304,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         .expect("the slot is free");
     let wave = cairn_common::task::spawn(run_turn_end_checks(orch.clone(), JOB.to_string(), slot));
 
-    // 1. Three misses, three separate single-item requests.
     let mut seen = Vec::new();
     for _ in SUITES {
         let grant = tokio::time::timeout(DEADLINE, grants.recv())
@@ -355,7 +330,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         "distinct requests: {seen:?}"
     );
 
-    // 2. Alpha's and gamma's verdicts land while beta's request is still out.
     let db = orch.db.local.clone();
     let answered = tokio::time::timeout(DEADLINE, async {
         loop {
@@ -373,7 +347,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
         "beta has no verdict while its result is held: {answered:?}"
     );
     assert!(!wave.is_finished(), "the wave waits for beta");
-    // 3. Nothing is delivered while a request is still out.
     assert_eq!(
         deliveries(&db).await,
         0,
@@ -409,9 +382,6 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
     assert_eq!(current.state, "completed", "{:?}", current.reason);
 }
 
-/// [`review_contract`] with `gamma` base-relative over Rust files, the shape
-/// of `rust-fmt`: its key names the changed `.rs` paths, so a wave that judged
-/// its head against a newer base would key it differently.
 fn base_relative_contract() -> String {
     let contract = review_contract().replace(
         "  gamma:\n    command: echo gamma\n    executor: {requiredToolchains: [bun]}\n    when: review\n    impact:\n      - \"**\"\n",
@@ -421,8 +391,6 @@ fn base_relative_contract() -> String {
     contract
 }
 
-/// A colocated machine that passes every lane it is granted and reports each
-/// granted suite. It stays attached for the life of the test.
 fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = orch.fleet.attach_executor_with_toolchains(sender, &["bun"]);
@@ -464,7 +432,6 @@ fn passing_machine(orch: &Orchestrator) -> mpsc::UnboundedReceiver<String> {
     grants
 }
 
-/// One turn-end wave of `job`, run to its end.
 async fn run_wave(orch: &Orchestrator, job: &str) -> String {
     let attempt = request_turn_end_attempt(orch, job).expect("persist the attempt");
     transition_turn_end_attempt(orch, job, &attempt, "claimed", None).expect("claim it");
@@ -480,8 +447,6 @@ async fn run_wave(orch: &Orchestrator, job: &str) -> String {
     attempt
 }
 
-/// What a wave recorded: the head it sealed, its lanes' input hashes, and its
-/// reason.
 async fn recorded_wave(
     db: &LocalDb,
     attempt: &str,
@@ -519,11 +484,6 @@ fn drain(grants: &mut mpsc::UnboundedReceiver<String>) -> BTreeSet<String> {
     seen
 }
 
-/// The cairn/9102 shape, end to end through the real planner. A node's wave
-/// settles; the node hands off and main advances by a change outside its
-/// patch. Its next turn-end wave declines the carry, judges the same head with
-/// the same lane input hashes, and submits nothing. A lane whose verdict a
-/// restart cut is then the only one submitted, still on that head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
@@ -559,8 +519,6 @@ async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
     ))
     .await
     .unwrap();
-    // Outside the patch, but selected by base-relative gamma: judged against
-    // this base, gamma's change set would name it and its key would move.
     let onto = h.advance_main("incoming.rs", "fn theirs() {}\n");
 
     let declined = run_wave(&h.orch, JOB).await;
@@ -581,7 +539,6 @@ async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
         "{reason}"
     );
 
-    // A restart cut beta's lane before it recorded anything at this head.
     h.db.execute_script(format!(
         "DELETE FROM check_result_observations WHERE check_name = '{HELD}';
          DELETE FROM check_result_cache WHERE check_name = '{HELD}';"

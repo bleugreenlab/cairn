@@ -1,4 +1,3 @@
-//! Compiler evidence for automatic review lanes and read-only incident advisories.
 mod advisory;
 mod evaluator;
 
@@ -21,10 +20,6 @@ const PLATFORMS: &[&str] = &["macos", "linux", "windows"];
 const COMPLETE: &str = "idx_check_observations_commit_candidates";
 const PARTIAL: &str = "idx_check_observations_partial_compile";
 
-/// An incomplete row is a candidate only for the compile record it carries,
-/// and a failure recorded with structured diagnostics but no signature is no
-/// record to the scheduler. It is left out in SQL, so it never takes a place
-/// under the query's row bound.
 const PARTIAL_CONDITION: &str = "complete = 0 AND compile_diagnostic_json IS NOT NULL
     AND NOT (json_extract(compile_diagnostic_json, '$.kind') = 'failed'
              AND json_extract(compile_diagnostic_json, '$.fingerprint') IS NULL)";
@@ -64,9 +59,6 @@ fn query(index: &str, condition: &str) -> String {
     )
 }
 
-/// A complete row promoted from the merge queue onto an ancestry commit: main's
-/// row there, admitted as a `cadence = 'main'` row is, and read at the landed
-/// commit. Its compile evidence is the source observation's own.
 fn promoted_query() -> String {
     "SELECT o.id, o.public_handle, o.verdict, o.output_tail, o.ran_at, o.compile_diagnostic_json, pm.landed_commit_sha, COALESCE(o.number, 0)
         FROM json_each(?4) AS ancestry
@@ -145,9 +137,6 @@ async fn candidates(
                                 .map(|json| serde_json::from_str(&json))
                                 .transpose()
                                 .map_err(|e| DbError::Row(e.to_string()))?;
-                            // A complete row's failure recorded with structured
-                            // diagnostics but no signature reads as the NULL it
-                            // would otherwise be: no witness, no recovery pair.
                             let evidence = evidence.filter(StoredCompileEvidence::has_signature);
                             found.push(Candidate {
                                 id: row.text(0)?,
@@ -228,10 +217,6 @@ mod tests {
         );
     }
 
-    /// A failure recorded with rustc's structured diagnostics and no text
-    /// signature is loaded exactly as a NULL column: an incomplete row is not
-    /// a candidate at all, even past the query's row bound, and a complete one
-    /// carries no evidence.
     #[tokio::test]
     async fn a_signature_less_compile_record_loads_as_null() {
         let dir = tempfile::tempdir().unwrap();

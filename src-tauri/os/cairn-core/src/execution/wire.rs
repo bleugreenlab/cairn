@@ -1,9 +1,3 @@
-//! Runner-to-executor payload construction for check execution.
-//!
-//! This module is the physical trust boundary for executor wire behavior. Check
-//! planning and cache policy stay in checks.rs; translating those plans into
-//! CellRequest and ProcessBatchItem values happens only here.
-
 use crate::config::project_settings::{CheckCommand, CheckResourceClass};
 use crate::execution::checks::{PlannedCheckBatchItem, PlannedCheckBatchRequest};
 use crate::fleet::{
@@ -15,16 +9,14 @@ use cairn_fleet::check_declaration::{
 };
 use sha2::{Digest, Sha256};
 
-// A short-lived input, built once per check and read by reference to derive a
-// key; boxing the larger variant would buy an allocation and nothing else.
+// WHY: a short-lived input read by reference to derive a key; boxing the larger
+// variant would buy an allocation and nothing else.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum CheckResourceIdentityInput {
     Configured {
         name: String,
         check: CheckCommand,
-        /// Which of the check's profiles this run is placed by. Applied to
-        /// the identity here, never hashed into its key.
         #[serde(default)]
         memory_class: MemoryClass,
     },
@@ -34,12 +26,8 @@ pub enum CheckResourceIdentityInput {
     },
 }
 
-/// The runner's hint of the class its run was placed as. Informational: the
-/// runner reports the class it actually compiled in its result, and that, not
-/// this, decides which profile the run teaches.
 pub(crate) const CHECK_MEMORY_CLASS_ENV: &str = "CAIRN_CHECK_MEMORY_CLASS";
 
-/// The placement-class hint for an item, when its check declares the split.
 fn memory_class_hint(input: &CheckResourceIdentityInput) -> Option<(String, String)> {
     match input {
         CheckResourceIdentityInput::Configured {
@@ -64,8 +52,6 @@ fn resource_identity(input: &CheckResourceIdentityInput) -> CommandResourceIdent
             let identity = CommandResourceIdentity {
                 version: cairn_common::executor_protocol::COMMAND_RESOURCE_IDENTITY_VERSION,
                 key: configured_check_resource_key(name, check),
-                // The check's name outlives any one configuration of it, so
-                // the runner learns the suite's largest process under it.
                 suite: Some(name.clone()).filter(|name| !name.is_empty()),
             };
             return match memory_class {
@@ -103,21 +89,12 @@ use cairn_common::executor_protocol::{
     ResourceReservationSource,
 };
 
-/// Elapsed time cannot evict a parked check. Requester liveness and explicit
-/// cancellation still remove abandoned or no-longer-wanted entries.
 const PARKED_CHECK_WAIT_HORIZON_UNIX_MS: u64 = u64::MAX;
 
 pub(crate) fn durable_check_request(build: impl FnOnce(u64) -> CellRequest) -> CellRequest {
     build(PARKED_CHECK_WAIT_HORIZON_UNIX_MS)
 }
 
-/// Whether a planned check batch is free for placement policy to move.
-///
-/// A pure-verdict batch is disposable and publishes a verdict from managed
-/// objects wherever it lands. A write-cadence batch mutates one shared working
-/// tree, so it and its returned delta remain tied to the colocated executor.
-/// Mobility is stated from mutation policy, never inferred from the absence of
-/// a selector; platform eligibility and mobility are independent facts.
 pub(crate) fn batch_placement_mobility(policy: &MutationPolicy) -> PlacementMobility {
     match policy {
         MutationPolicy::PureVerdict => PlacementMobility::SpillEligible,
@@ -125,8 +102,6 @@ pub(crate) fn batch_placement_mobility(policy: &MutationPolicy) -> PlacementMobi
     }
 }
 
-/// The placement class of a planned check batch: a merge-queue lane by its
-/// seat, every other batch by its priority ([`check_placement_work_class`]).
 pub(crate) fn batch_placement_work_class(
     priority: CellPriority,
     seat: &cairn_fleet::seat::CheckSeat,
@@ -173,9 +148,6 @@ pub(crate) fn build_check_batch_wire(
         .join(" · ");
     let explicit_executor_name = batch.explicit_executor_name().map(str::to_string);
     let merge_queue = batch.seat.merge_queue_cell();
-    // A batch-isolated merge-queue lane states exclusive admission within its
-    // batch's companion group: its siblings run beside it, nothing else
-    // compiles beside it.
     let stated_admission = merge_queue
         .and_then(|cell| cell.companion_group)
         .map(|group| cairn_common::executor_protocol::StatedAdmission {
@@ -221,8 +193,6 @@ pub(crate) fn build_check_batch_wire(
             resource_reservation: declared_batch_reservation(&batch.items),
             learned_estimate: None,
             scratch_sync: None,
-            // A merge-queue lane prefers the machine holding its warm cell, among
-            // the machines that fit; it never waits for it.
             pin_basis: None,
             explicit_executor_name,
             resident_executor_id: None,
@@ -272,7 +242,6 @@ pub(crate) fn build_check_batch_wire(
                 },
                 stdin: None,
                 timeout_ms: item.timeout_ms,
-                // Set by the fleet when it shapes the batch, per cadence.
                 silence_bound_ms: 0,
                 command_resource_identity: Some(resource_identity(&item.resource_identity)),
                 verdict_environment_names: item.verdict_environment_names.clone(),
@@ -334,9 +303,6 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
         pinned_executor_id: None,
         placement_mobility: batch_placement_mobility(&MutationPolicy::PureVerdict),
         verdict_platforms: input.verdict_platforms,
-        // A single review check is submitted without passing through batch
-        // reservation, so no avoid set has been computed for it. Claiming one
-        // here would be inventing a placement constraint from nothing.
         avoided_executor_ids: Vec::new(),
         sealed_workspace_check: None,
         project_requirements: Default::default(),
@@ -355,11 +321,6 @@ pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellReq
     })
 }
 
-/// Compatibility reservation for a configured check.
-///
-/// Memory and disk are resolved from measured command profiles. CPU is a
-/// compressible resource and therefore carries no admission charge, regardless
-/// of the legacy resource class value.
 pub(crate) fn declared_check_reservation(
     _resource_class: CheckResourceClass,
 ) -> ResourceReservation {
@@ -375,8 +336,6 @@ pub(crate) fn declared_check_reservation(
     }
 }
 
-/// Compatibility reservation for a batch. Resource classes no longer affect
-/// admission, so every composition has the same zero CPU charge.
 pub(crate) fn declared_batch_reservation(items: &[PlannedCheckBatchItem]) -> ResourceReservation {
     let compatibility_class = if items
         .iter()
@@ -389,10 +348,6 @@ pub(crate) fn declared_batch_reservation(items: &[PlannedCheckBatchItem]) -> Res
     declared_check_reservation(compatibility_class)
 }
 
-/// The command class of a batch is its heaviest item.
-///
-/// Classification must inspect commands rather than the display-only joined
-/// check names, which do not match the learned resource-profile patterns.
 pub(crate) fn batch_command_class(items: &[PlannedCheckBatchItem]) -> CellCommandClass {
     heaviest_command_class(
         items

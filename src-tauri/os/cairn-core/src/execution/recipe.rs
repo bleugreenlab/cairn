@@ -1,11 +1,3 @@
-//! Recipe execution tracking and management.
-//!
-//! Core DB and config operations for recipe executions — listing, creating,
-//! and managing the lifecycle of recipe execution records.
-//!
-//! Execution creation functions.
-//! Functions taking `&Orchestrator` also need config/settings access.
-
 use crate::config::library_roots;
 use crate::config::project_source_context::ProjectSourceContext;
 use cairn_common::ids;
@@ -30,8 +22,6 @@ impl SystemRecipe {
     }
 }
 
-/// `recipe_id` as `source`'s project resolves and enables it: definitions and
-/// the contextual-package policy both come from the project's selected source.
 pub(crate) fn get_selected_recipe(
     config_dir: &std::path::Path,
     source: &ProjectSourceContext,
@@ -63,8 +53,6 @@ fn select_recipe_for_launch(
     if system.is_some() {
         return Ok(file_recipe);
     }
-    // The policy names recipes by id; a pack-pinned address is checked as the
-    // recipe it resolved to.
     let id = file_recipe.recipe.id.as_str();
     let policy = library_roots::contextual_packages(Some(source));
     let selection = policy.selection(
@@ -108,42 +96,15 @@ use cairn_db::turso::params;
 use serde::Serialize;
 use std::collections::HashMap;
 
-/// What starting this execution means for the issue's canonical lineage.
-///
-/// There is deliberately **no retry variant**, which makes "automatic retry must
-/// not mint a competing execution" structural rather than a convention. The
-/// retry paths cannot reach this function at all: `continue_automatic_retry`
-/// resumes the SAME job through `continue_job_impl` with a pre-claimed turn, and
-/// `restart_node` re-runs a node inside its existing execution. Neither has an
-/// intent to pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LaunchIntent {
-    /// The issue's next attempt. Supersedes every prior canonical execution of
-    /// that issue, atomically, as part of its own insert. The operator who chose
-    /// "New execution" has already made the supersede decision; there is no
-    /// second confirmation.
     #[default]
     NewAttempt,
-    /// A declared alternative. Never canonical, never superseding, never fenced.
     ParallelAlternative,
-    /// A launch nobody chose: a `job_ended` trigger, a skill call, a webhook, a
-    /// schedule firing on an issue that already exists.
-    ///
-    /// Such a launch has no operator authority to take the issue's attempt away
-    /// from live work, so it **never supersedes**. It becomes canonical only
-    /// when nothing else is — the ordinary case of a trigger on a fresh or
-    /// finished issue — and otherwise runs as a declared parallel alternative
-    /// beside the canonical attempt, which is what it actually is.
-    ///
-    /// Inferring ownership transfer from the mere presence of an `issue_id` is
-    /// the mistake this variant exists to make unavailable: it would let an
-    /// unrelated automatic event cancel an issue's builder, its review node and
-    /// its delegated sub-tasks, with nobody having decided anything.
     AutomaticTrigger,
 }
 
 impl LaunchIntent {
-    /// Whether this launch may fence the execution that owns the issue now.
     fn supersedes(self) -> bool {
         matches!(self, LaunchIntent::NewAttempt)
     }
@@ -174,30 +135,11 @@ pub async fn create_jobs_for_execution(
     .map_err(|e| format!("Failed to create jobs for execution: {e}"))
 }
 
-/// What a launch did: the execution, and the executions it superseded.
 pub(crate) struct Launched {
     pub execution: Execution,
     pub superseded_execution_ids: Vec<String>,
 }
 
-/// Start a recipe execution, create its jobs, and kick off DAG advancement.
-///
-/// Shared start sequence for the Tauri command and the MCP executions-append
-/// handler so both go through the same path. Advancement is enqueued on the
-/// orchestrator effect queue; hosts without an effect queue (`effect_tx == None`)
-/// get the execution + jobs created and must advance the DAG themselves.
-///
-/// A launch with `after:` gates is split here. Its first half inserts the
-/// execution and its gates and STOPS: no jobs, so no admission request and no
-/// slot. The second half — job creation and the advancement tail below — is
-/// [`crate::execution::gates::sweep::release`], applied to the same row once
-/// every gate is true. The returned execution is `Held`; the caller evaluates it
-/// at once (`gates::sweep::evaluate_execution`) so a gate already true releases
-/// immediately, and the notifier poke here covers a caller that does not.
-///
-/// A launch with no `after:` gates creates its jobs at once and joins the run
-/// queue (`execution::queue`); whether those jobs run now is the queue's
-/// answer at their launch, not this function's.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_recipe_execution_and_advance(
     orch: &Orchestrator,
@@ -232,25 +174,18 @@ pub(crate) async fn start_recipe_execution_and_advance(
     .await
 }
 
-/// Which machine owns a launched execution and whose credentials its jobs
-/// resolve. The default is this machine and no initiator, as every filing
-/// but the composer's has it.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchPlacement {
-    /// The machine that should own the execution; `None` stamps this one.
     pub runner_device_id: Option<String>,
     pub initiator: Option<Initiator>,
 }
 
-/// Who captures the filing reply. Callers that evaluate gates before replying
-/// must defer capture until that evaluation is complete.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FilingCapture {
     NoReply,
     Caller,
 }
 
-/// Filing principal is recorded in the insertion transaction, before a hold can release.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_recipe_execution_and_advance_attributed(
     orch: &Orchestrator,
@@ -266,8 +201,6 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
     after: &[crate::routes::TriggerClause],
     principal: Option<crate::execution::gates::cancellation::Actor>,
     filing_capture: FilingCapture,
-    // An execution stewarding an upstream PR, under the id its `adopt`
-    // request already names, or one porting fork landings upstream.
     upstream: Option<crate::upstream_contributions::UpstreamLaunch>,
     placement: LaunchPlacement,
 ) -> Result<Launched, String> {
@@ -305,10 +238,6 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
     .await
 }
 
-/// Launch a merge-queue repair (tenet 1547) under the execution id its fix
-/// row minted, on `adopted_branch`, the checked-in branch: its top-level agent
-/// works on that branch instead of minting one, so its PR node's push updates
-/// the same pull request. It never supersedes the issue's resting attempt.
 pub(crate) async fn start_queue_fix_execution(
     orch: &Orchestrator,
     execution_id: String,
@@ -340,10 +269,6 @@ pub(crate) async fn start_queue_fix_execution(
     .await
 }
 
-/// [`start_recipe_execution_and_advance`] under an execution id the caller
-/// minted ([`ids::mint_child`] of the issue), so a record the caller keeps
-/// elsewhere can name the execution before the execution exists, and the
-/// launch of every job it creates can be checked against that record.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_inference_generate_execution(
     orch: &Orchestrator,
@@ -456,25 +381,6 @@ async fn start_and_advance(
     Ok(launched)
 }
 
-/// Start executing a recipe for an issue.
-///
-/// Creates an execution record with a snapshot of the recipe and agents captured
-/// at the current point in time. Caller is responsible for creating jobs
-/// (`create_jobs_for_execution`) and advancing the DAG.
-///
-/// Optional `customization` adjusts the graph and agents before the snapshot is
-/// frozen: a composer's finished graph, or an agent caller's delta compiled
-/// against the resolved recipe. Both arrive here as one [`SnapshotOverrides`]
-/// and take the same application path below.
-///
-/// `initiated_via` stamps attribution on the snapshot's trigger context
-/// (`Some("external")` for an authenticated external/CLI caller, `None` for the
-/// default user start). Display/audit only.
-///
-/// `branch_target` says where this execution's work lands (`None` = the recipe's
-/// first declared target, which is `new` for every recipe that doesn't say
-/// otherwise). It is resolved into node topology once, here, so every downstream
-/// derivation reads a snapshot that already has the right shape.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_recipe_execution_impl(
     orch: &Orchestrator,
@@ -484,20 +390,11 @@ pub async fn start_recipe_execution_impl(
     customization: Option<LaunchCustomization>,
     initiator: Option<Initiator>,
     initiated_via: Option<&str>,
-    // CAIRN-2629: the machine that should OWN this execution. `None` (or the local
-    // id) stamps this machine; a peer id from the runner picker stamps that peer,
-    // whose owner-side sweep then claims and runs the jobs. The picker enforces
-    // that the chosen device has a clone; core stamps the resolved id.
     runner_device_id: Option<String>,
     branch_target: Option<BranchTarget>,
     continuity: Option<Continuity>,
     trigger_type: TriggerType,
-    // CAIRN-4665: whether this launch claims the issue's current attempt. A
-    // `NewAttempt` supersedes every prior canonical execution of the issue in
-    // the same transaction that inserts this one.
     intent: LaunchIntent,
-    // Whether the invoke carried the operator's credentials: the operator is
-    // then recorded as the filing principal (`filing_principal_*`).
     filed_by_operator: bool,
 ) -> Result<Execution, String> {
     launch_recipe_execution(
@@ -527,14 +424,6 @@ pub async fn start_recipe_execution_impl(
     .map(|launched| launched.execution)
 }
 
-/// [`start_recipe_execution_impl`] with `after:` gates: `gates` are canonical
-/// predicate JSON, already validated. Non-empty gates insert the execution
-/// HELD, with its gate rows, in the same transaction as the insert — a held
-/// execution must never be observable without the gates that make it held,
-/// because with no gates and no jobs the projection derives `complete`.
-///
-/// An ungated launch joins the run queue once its insert has committed: the
-/// queue is settled here, so the caller's job creation finds it in the list.
 #[allow(clippy::too_many_arguments)]
 async fn launch_recipe_execution(
     orch: &Orchestrator,
@@ -561,8 +450,6 @@ async fn launch_recipe_execution(
     let owner_device = runner_device_id.unwrap_or_else(|| this_device.clone());
 
     let db = resolve_owning_db_for_project(orch, project_id).await?;
-    // A round of an upstream PR starts only while its filing holds the PR's
-    // reservation for this execution.
     let reservation = match &upstream {
         Some(crate::upstream_contributions::UpstreamWork::Steward(target)) => {
             Some(target.contribution_id.clone())
@@ -611,9 +498,6 @@ async fn launch_recipe_execution(
         .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
 
-    // Gates whose evidence is already in wait on nothing, so the cycle refusal
-    // must not count them. Resolved before the transaction: evidence reads route
-    // to other databases.
     let satisfied = if gates.is_empty() {
         std::collections::HashSet::new()
     } else {
@@ -622,7 +506,6 @@ async fn launch_recipe_execution(
 
     let held = !gates.is_empty();
 
-    // Phase 1: sequence, fence, cascade, and insert as one transaction.
     let exec_id = minted_id.unwrap_or_else(|| ids::mint_child(issue_id));
     let launch = insert_issue_execution_atomic(
         db.clone(),
@@ -637,12 +520,10 @@ async fn launch_recipe_execution(
             started_at: now,
             completed_at: None,
             snapshot: Some(snapshot_json),
-            // Both are assigned inside the transaction from the issue's maxima.
             seq: None,
             initiator: initiator.clone(),
             triggered_by: trigger_type.to_string(),
             runner_device_id: owner_device.clone(),
-            // Resolved inside the transaction from the issue's own lineage.
             lifecycle: crate::models::ExecutionLifecycle::Canonical,
         },
         intent,
@@ -673,10 +554,7 @@ async fn launch_recipe_execution(
     )
     .await?;
 
-    // Phase 2, after the fence has committed.
     stop_superseded_agents(orch, &launch.supersessions);
-    // A held filing does not join the list, but a gate that names an issue is
-    // demand on that issue's entry, which this settle records at once.
     if !held
         || gates
             .iter()
@@ -702,8 +580,6 @@ async fn launch_recipe_execution(
         triggered_by: trigger_type,
         runner_device_id: Some(owner_device),
         lifecycle: launch.lifecycle,
-        // An ungated launch is never held, so there is nothing to release it
-        // from; a gated one has not been released yet.
         released_at: None,
         release_override_json: None,
         gate_census: None,
@@ -718,21 +594,12 @@ async fn launch_recipe_execution(
     })
 }
 
-/// Bring the run queue up to date after `execution_id`'s filing committed, so
-/// it joins the list. The filing stands either way: a failed settle is the
-/// gate sweep's periodic settle to repair, not this write's to refuse.
 async fn settle_queue_after_filing(orch: &Orchestrator, execution_id: &str) {
     if let Err(error) = crate::execution::queue::settle(orch).await {
         log::warn!("run queue could not settle after filing execution {execution_id}: {error}");
     }
 }
 
-/// The recipe and the snapshot a launch of `recipe_id` on `issue_id` freezes:
-/// the recipe loaded and enabled for the project, the caller's customization
-/// compiled and applied, the branch target and continuity resolved, and the
-/// node constraints checked. It reads configuration and writes nothing, so a
-/// caller that must refuse before it changes anything runs exactly the checks
-/// the launch will ([`check_issue_launch`]).
 #[allow(clippy::too_many_arguments)]
 async fn compose_launch_snapshot(
     orch: &Orchestrator,
@@ -747,13 +614,9 @@ async fn compose_launch_snapshot(
     upstream: Option<crate::upstream_contributions::UpstreamKind>,
     system: Option<SystemRecipe>,
 ) -> Result<(crate::models::Recipe, ExecutionSnapshot), String> {
-    // Definitions come from the project's selected config source.
     let source = project_source_for_recipe(orch, project_id).await?;
     let roots = library_roots::roots(&orch.config_dir, Some(&source));
 
-    // Every caller resolves its recipe before it gets here: an unnamed
-    // execution create through `recipe_resolution`, the composer and the
-    // scheduler by naming one.
     let (file, customization, requested, named) = match (recipe_id, customization) {
         (id, Some(LaunchCustomization::Contract(requested))) => {
             let named = requested.preset.is_some();
@@ -888,8 +751,6 @@ async fn compose_launch_snapshot(
         }
     };
 
-    // The snapshot carries each agent's allotment, and a pin only where an
-    // operator chose one. Each node selects its model at its own launch.
     let mut snapshot = build_execution_snapshot_from_files(
         orch,
         &roots,
@@ -902,9 +763,6 @@ async fn compose_launch_snapshot(
     )?;
     snapshot.trigger_context.initiated_via = initiated_via.map(str::to_string);
     snapshot.pinned_skill_packages = pinned_skill_packages;
-    // A delta is compiled against the recipe as it just resolved, into exactly
-    // the overrides the composer would have sent. Everything below this line
-    // sees one grammar and cannot tell which door the launch came through.
     let overrides = match customization {
         None => None,
         Some(LaunchCustomization::Contract(_)) => unreachable!("contract already compiled"),
@@ -936,14 +794,11 @@ async fn compose_launch_snapshot(
                 snapshot.recipe = recipe_override;
             }
             if let Some(agents_override) = overrides.agents {
-                // Composer output is stored verbatim: a pin with its extras, or an
-                // allotment the node selects within at launch.
                 for (agent_id, agent_snapshot) in agents_override {
                     snapshot.agents.insert(agent_id, agent_snapshot);
                 }
             }
 
-            // Load any new agents referenced by the overridden recipe that aren't in the snapshot
             let new_agent_ids: Vec<String> = snapshot
                 .recipe
                 .nodes
@@ -958,7 +813,6 @@ async fn compose_launch_snapshot(
                 .collect();
 
             if !new_agent_ids.is_empty() {
-                // Load each new agent
                 for agent_id in new_agent_ids {
                     if let Ok(Some(file_agent)) = config_agents::get_agent(&roots, &agent_id) {
                         snapshot
@@ -970,27 +824,14 @@ async fn compose_launch_snapshot(
         }
     }
 
-    // Resolve the branch target LAST, so a launch-time graph edit from the
-    // composer is transformed too rather than bypassing it.
     crate::execution::branch_target::apply_branch_target(
         &mut snapshot,
         branch_target,
         &recipe.branch_targets,
     )?;
 
-    // What this execution does with committed work its predecessors left. Read
-    // at branch-mint time by `execution::continuity`; `None` is `Auto`, which is
-    // what every launch that does not think about it should get.
     snapshot.continuity = continuity.unwrap_or_default();
 
-    // An execution stewarding an upstream PR publishes only through the
-    // operator-accepted `update` act, which replaces the recipe's PR step and
-    // is refused until the review's verdict approves the head. Checked here,
-    // after any launch-time graph edit, as well as at filing.
-    //
-    // An execution porting fork landings upstream keeps its PR node, which
-    // files the contribution request instead of opening a pull request; its
-    // recipe needs the same builder-then-PR shape.
     match upstream {
         Some(crate::upstream_contributions::UpstreamKind::Steward) => {
             crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
@@ -1003,21 +844,11 @@ async fn compose_launch_snapshot(
         None => {}
     }
 
-    // A constraint reads an upstream node's stored selection at launch, so the
-    // graph the execution will actually run is checked now, before any row
-    // exists, rather than refusing mid-run.
     check_node_constraints(&snapshot.recipe)?;
     Ok((recipe, snapshot))
 }
 
-/// Whether a launch of `recipe_id` on `issue_id` with these options would get
-/// past its configuration checks, without filing anything: the same
-/// composition [`launch_recipe_execution`] runs. What it cannot answer is
-/// decided inside the launch's own transaction (admission, a wait cycle).
 #[allow(clippy::too_many_arguments)]
-/// `issue_id` is `None` while the issue is still being created: the issue
-/// only names the snapshot's trigger, so a create checks the launch it will
-/// make before the issue exists.
 pub(crate) async fn check_issue_launch(
     orch: &Orchestrator,
     issue_id: Option<&str>,
@@ -1069,10 +900,6 @@ pub(crate) async fn prepare_issue_launch(
     .await
 }
 
-/// The snapshot a launch of `recipe_id` in `project_id` would freeze, with no
-/// customization: what a caller that must refuse before filing anything (a
-/// topology it cannot run) checks. The launch snapshots again, and a caller
-/// whose guarantee depends on the topology checks the stored one too.
 pub(crate) async fn snapshot_for_launch(
     orch: &Orchestrator,
     project_id: &str,
@@ -1116,10 +943,6 @@ pub(crate) async fn snapshot_for_system_launch(
     .await
 }
 
-/// Start executing a recipe manually (no issue, just project).
-///
-/// Creates an execution record for a manual trigger. Caller is responsible for
-/// creating jobs and advancing the DAG.
 pub async fn start_manual_execution_impl(
     orch: &Orchestrator,
     recipe_id: &str,
@@ -1150,7 +973,6 @@ pub async fn start_manual_execution_impl(
         .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
 
-    // Create execution
     let exec_id = ids::mint_child(project_id);
     insert_execution(
         db.clone(),
@@ -1167,9 +989,6 @@ pub async fn start_manual_execution_impl(
             initiator: initiator.clone(),
             triggered_by: "manual".to_string(),
             runner_device_id: orch.anon_device_manager.device_id(),
-            // A project-scoped execution owns no issue attempt, so it contends
-            // for no lineage: the partial unique index does not cover it and its
-            // runs stamp generation 0, which the fence answers Clear.
             lifecycle: crate::models::ExecutionLifecycle::Canonical,
         },
     )
@@ -1194,13 +1013,6 @@ pub async fn start_manual_execution_impl(
     })
 }
 
-/// Start a recipe execution triggered by an event (JobEnded or SkillCalled).
-///
-/// Similar to `start_manual_execution_impl` but:
-/// - Sets `trigger_type` to the event's type (JobEnded/SkillCalled)
-/// - Stores `event_payload` in TriggerContext
-/// - Uses the triggering execution's initiator for credential resolution
-/// - Supports optional issue_id (Issue-scoped vs Project-scoped triggers)
 pub(crate) async fn start_event_triggered_execution(
     orch: &Orchestrator,
     recipe: &crate::models::Recipe,
@@ -1223,7 +1035,6 @@ pub(crate) async fn start_event_triggered_execution(
         crate::upstream_contributions::filing::admit_plain_launch(&db, issue_id).await?;
     }
 
-    // Build execution snapshot with event payload.
     let roots = orch.library_roots_async(Some(project_id)).await?;
     let mut snapshot = build_execution_snapshot_from_files(
         orch,
@@ -1240,12 +1051,6 @@ pub(crate) async fn start_event_triggered_execution(
         .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
 
-    // An event-triggered launch carrying an issue goes through the same atomic
-    // insert, but as an `AutomaticTrigger`: nobody chose it, so it may not take
-    // the issue's attempt away from live work. It becomes canonical only when
-    // nothing else holds the attempt, and otherwise runs beside the canonical
-    // execution as the parallel alternative it actually is. A project-scoped
-    // trigger owns no attempt at all and takes the plain insert.
     let exec_id = ids::mint_child(project_id);
     let new_execution = NewExecution {
         id: exec_id.clone(),
@@ -1312,9 +1117,6 @@ pub(crate) async fn start_event_triggered_execution(
     })
 }
 
-/// Refuse a graph in which a node's constraint names anything but an agent
-/// node upstream of it. Recipe files are checked when they load; this checks
-/// the graph a launch will actually run, which a composer may have edited.
 pub fn check_node_constraints(recipe: &RecipeSnapshot) -> Result<(), String> {
     let problems: Vec<String> = recipe
         .nodes
@@ -1345,7 +1147,6 @@ pub(crate) fn constraint_problem(recipe: &RecipeSnapshot, node: &RecipeNode) -> 
         .err()
 }
 
-/// Every node an edge path of either kind leads from to `node_id`.
 fn upstream_of(recipe: &RecipeSnapshot, node_id: &str) -> std::collections::HashSet<String> {
     let mut seen = std::collections::HashSet::new();
     let mut frontier = vec![node_id.to_string()];
@@ -1364,19 +1165,6 @@ fn upstream_of(recipe: &RecipeSnapshot, node_id: &str) -> std::collections::Hash
     seen
 }
 
-// ===========================================================================
-// Launch-composer preview contract
-// ===========================================================================
-//
-// `resolve_recipe_launch` is the single entry point a launch-composer UI calls
-// to preview a recipe's per-agent settings before starting it. Nothing is
-// chosen here: each node selects its own model at its own launch. A row says
-// what the node would pick now and why (`preview`), or that it is pinned, or
-// carries a loud per-node `error` when it cannot launch. The whole plan only
-// fails (`Err`) for systemic problems (recipe not found, project missing).
-
-/// A launch-time override for one agent node: an allotment the node selects
-/// within at its launch, or a concrete pin it runs verbatim.
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "value")]
 pub enum LaunchSelectionOverride {
@@ -1384,30 +1172,18 @@ pub enum LaunchSelectionOverride {
     Concrete(ModelSelection),
 }
 
-/// What one node would run if it launched now, and why.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectionPreview {
-    /// The allotment the node selects within: the launch override, else the
-    /// node's own, else its agent's, else the workspace default. Empty for a
-    /// pinned node.
     allotment: Vec<AllotmentEntry>,
-    /// The node runs exactly the row's `selection`; no selection is made.
     pinned: bool,
-    /// The would-pick-now selection. Absent for a pin the catalog cannot
-    /// place.
     #[serde(skip_serializing_if = "Option::is_none")]
     record: Option<SelectionRecord>,
-    /// The upstream nodes (by name) a constrained preview read a predicted
-    /// pick from: the real choice waits for theirs.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     depends_on: Vec<String>,
-    /// The row's one-line answer to "what would this run, and why".
     line: String,
 }
 
-/// Fully-resolved launch preview for a recipe: the recipe graph plus one row per
-/// agent node. Documented contract for the launch-composer UI.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchPlan {
@@ -1415,31 +1191,23 @@ pub struct LaunchPlan {
     nodes: Vec<ResolvedLaunchNode>,
 }
 
-/// One agent node's resolution row. `resolved` is `None` (with `error: Some`)
-/// when this node failed to resolve; the rest of the plan is unaffected.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedLaunchNode {
     node_id: String,
     agent_id: String,
     agent_name: String,
-    /// Prompt source signal (avoids shipping the full prompt by default).
     prompt_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     resolved: Option<ResolvedAgentRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// Models a pin may name: every ladder entry and unranked model that can
-    /// hold a session, unioned with the row's own selection. Present on every
-    /// node, including error rows, so an unplaceable node can still be pinned.
     available: Vec<ModelSelection>,
 }
 
-/// One agent node's preview.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedAgentRow {
-    /// The model the node would run now: its pin, or the preview's choice.
     selection: ModelSelection,
     extras: RuntimeExtras,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1448,22 +1216,15 @@ pub struct ResolvedAgentRow {
     available: Vec<ModelSelection>,
 }
 
-/// Per-node launch overrides, keyed by node id — one selection knob per node.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchOverrides {
     #[serde(default)]
     nodes: HashMap<String, LaunchSelectionOverride>,
-    /// Optional edited recipe structure. When the composer appends/removes nodes
-    /// or rewires the graph, it sends the working snapshot so resolution reflects
-    /// the edited structure rather than the file-loaded recipe. Echoed back in
-    /// `LaunchPlan.recipe`.
     #[serde(default)]
     recipe: Option<RecipeSnapshot>,
 }
 
-/// Preview a recipe's per-agent-node launch settings, with loud per-node
-/// errors. The composer's contract.
 pub async fn resolve_recipe_launch(
     orch: &Orchestrator,
     recipe_id: &str,
@@ -1476,9 +1237,6 @@ pub async fn resolve_recipe_launch(
     let roots = library_roots::roots(&orch.config_dir, Some(&source));
     let overrides = overrides.unwrap_or_default();
 
-    // A composer that has edited the recipe structure (append/remove/graph-edit)
-    // supplies the working RecipeSnapshot; preview against it so appended nodes
-    // preview authoritatively. Otherwise preview the file-loaded recipe.
     let recipe_snapshot = overrides.recipe.clone().unwrap_or_else(|| RecipeSnapshot {
         id: recipe.id.clone(),
         name: recipe.name.clone(),
@@ -1521,11 +1279,6 @@ pub async fn resolve_recipe_launch(
     })
 }
 
-/// Pure per-node previewer: maps recipe agent nodes to preview rows using a
-/// supplied agent loader and selection. Every node carries `available` so even
-/// an unplaceable row can be pinned. Loud, per-node errors; never fails the
-/// whole plan. The previewing itself is the engine an execution create's
-/// reply uses too ([`crate::execution::launch_preview::preview_steps`]).
 fn resolve_launch_nodes(
     recipe: &RecipeSnapshot,
     overrides: &LaunchOverrides,
@@ -1668,8 +1421,6 @@ fn resolve_launch_nodes(
                     None,
                 )
             }
-            // A pin the selection cannot place but the session door admits
-            // still runs as pinned; only its provenance is missing.
             (Err(error), Some(pin)) if error.is_empty() => (
                 Some(ResolvedAgentRow {
                     extras: RuntimeExtras::default(),
@@ -1705,8 +1456,6 @@ fn resolve_launch_nodes(
     nodes
 }
 
-/// The config source `project_id` selects, which every recipe launch reads its
-/// definitions and contextual-package policy through.
 pub(crate) async fn project_source_for_recipe(
     orch: &Orchestrator,
     project_id: &str,
@@ -1730,9 +1479,6 @@ pub(super) struct NewExecution {
     pub(super) lifecycle: crate::models::ExecutionLifecycle,
 }
 
-/// Test seam: file a held execution as if the satisfaction preflight had
-/// observed `satisfied`, so a test can take the evidence away between that
-/// observation and the transaction that acts on it.
 #[cfg(test)]
 pub(crate) async fn file_held_with_observed_satisfaction(
     orch: &Orchestrator,
@@ -1777,14 +1523,6 @@ pub(crate) async fn file_held_with_observed_satisfaction(
     Ok(exec_id)
 }
 
-/// The `after:` gates a launch is filed with: their canonical predicate JSON,
-/// and the subset the satisfaction preflight already observed satisfied. The
-/// two travel together because that observation is what waives a predicate's
-/// wait edge, and it is latched on the gate row in the same transaction.
-///
-/// `filed_at` is the services clock's instant, stamped on every gate row, so
-/// it reads the one clock everything else does rather than the wall clock.
-/// `principal` is who filed the execution.
 #[derive(Default)]
 struct LaunchGates {
     predicates: Vec<String>,
@@ -1793,37 +1531,12 @@ struct LaunchGates {
     principal: Option<crate::execution::gates::cancellation::Actor>,
 }
 
-/// What starting an issue's execution actually did to its lineage.
 struct IssueLaunch {
     seq: i32,
     lifecycle: crate::models::ExecutionLifecycle,
-    /// Phase-1 audit rows, each owing a phase-2 stop.
     supersessions: Vec<crate::execution::canonical::Supersession>,
 }
 
-/// Phase 1 of supersession, as ONE write transaction (CAIRN-4665).
-///
-/// Sequence allocation, the fence, the suspension cascade, the successor insert,
-/// and the audit rows all commit together or not at all. They were three
-/// separate round-trips before, and the window between them is exactly where a
-/// concurrent launch could mint two canonical executions for one issue.
-///
-/// A `ParallelAlternative` takes the next sequence and generation but supersedes
-/// nothing and is inserted `parallel`, so it can never be mistaken for the
-/// issue's implementation.
-///
-/// `gates` are the `after:` gates of a held launch (empty for an unheld one).
-/// Their wait-cycle refusal and their rows land in this same transaction: the
-/// refusal so two concurrent filings cannot each pass and together close a
-/// cycle, the rows so the execution is never visible without what holds it.
-///
-/// Every NewAttempt replaces pending siblings here. A held filing leaves the
-/// canonical run alone and takes its slot only at release; otherwise a rerun
-/// waiting for current work could stop the very work it needs to follow.
-///
-/// `reservation` names the upstream contribution whose reservation this
-/// execution must hold. The reservation settles in this transaction, and a
-/// reservation that is no longer the execution's refuses the whole launch.
 #[allow(clippy::too_many_arguments)]
 async fn insert_issue_execution_atomic(
     db: Arc<LocalDb>,
@@ -1923,8 +1636,6 @@ async fn insert_issue_execution_atomic(
             let seq = crate::execution::canonical::next_seq_conn(conn, &issue_id).await?;
             let held = !gates.is_empty();
 
-            // The fence is published BEFORE the successor exists, so there is
-            // never an instant at which two rows read canonical.
             let mut supersessions = if intent.supersedes() {
                 crate::execution::canonical::supersede_pending_conn(
                     conn, &issue_id, execution.id.as_str(), &actor, now,
@@ -1944,10 +1655,6 @@ async fn insert_issue_execution_atomic(
                 .await?);
             }
 
-            // Resolved AFTER the fence, in the same transaction. An
-            // automatic trigger takes the attempt only when the read above
-            // finds nobody holding it -- and since it never supersedes, that
-            // means nobody held it to begin with.
             let lifecycle = match intent {
                 LaunchIntent::NewAttempt if held => crate::models::ExecutionLifecycle::Pending,
                 LaunchIntent::NewAttempt => crate::models::ExecutionLifecycle::Canonical,
@@ -1988,10 +1695,6 @@ async fn insert_issue_execution_atomic(
                     filed_at,
                 )
                 .await?;
-                // The satisfaction that waived a wait edge above is latched
-                // with the gate: evidence that goes away before the first
-                // sweep must not leave behind the very edge the refusal
-                // skipped because it was met.
                 for (gate_id, predicate) in gate_ids.iter().zip(&gates) {
                     if satisfied.contains(predicate) {
                         cairn_workflow::gates::store::record_outcome_conn(
@@ -2004,10 +1707,6 @@ async fn insert_issue_execution_atomic(
                     }
                 }
             }
-            // The fence above ran before this row existed; with it inserted,
-            // a fenced gated row names its successor's seq. A held filing
-            // waits, unless its issue is already resolved: the resource
-            // route refuses that filing, but not every path reaches it.
             let (project_id, merged, closed, done) = {
                 use cairn_core_base::storage::RowExt;
                 let mut rows = conn
@@ -2055,8 +1754,6 @@ async fn insert_issue_execution_atomic(
                     }
                 }
             }
-            // Filing changes attempt ownership before preparation or any run.
-            // Publish its projection in this transaction, including held filings.
             crate::transitions::outcome::recompute_issue_status_conn(conn, &issue_id).await?;
 
             Ok(IssueLaunch {
@@ -2070,17 +1767,6 @@ async fn insert_issue_execution_atomic(
     .map_err(|e| e.to_string())
 }
 
-/// Step 2: interrupt the agents step 1 froze.
-///
-/// Deliberately best-effort, and that is safe because of the ORDER. By the time
-/// this runs the fence has committed, so a process that survives it can do
-/// nothing durable: its next turn is refused at admission and its next tool call
-/// is refused at dispatch. All this saves is the tokens it would spend before
-/// reaching one of those, which for an agent is one tool call away.
-///
-/// That is also why there is no reconciler behind it. A crash between the fence
-/// and this loop costs at most one turn of an agent whose work already cannot
-/// land — a bounded, self-closing cost, not a correctness hole.
 pub(crate) fn stop_superseded_agents(
     orch: &Orchestrator,
     supersessions: &[crate::execution::canonical::Supersession],
@@ -2171,18 +1857,6 @@ pub(super) async fn insert_execution(
     .map_err(|e| e.to_string())
 }
 
-/// The recipe id a filing names, as its launch will resolve it.
-///
-/// The id of the file [`crate::config::recipes::get_recipe`] loads for it in
-/// this project, which is what the launch snapshots: `Chore` comes
-/// back as the file's own `chore`. A path, a file name, or anything
-/// else that is not a recipe id is refused here, naming the canonical id when
-/// one resolves. A former recipe name no file answers to comes back as the
-/// recipe it names now, carrying the name the filer used
-/// ([`crate::execution::recipe_resolution::FORMER_RECIPE_NAMES`]). Any other
-/// plain id no file answers to comes back as named, and the launch then
-/// refuses it as not found. The launch is handed this id, so a filing's result
-/// names the recipe the file declares, not the caller's spelling.
 pub(crate) async fn resolve_filed_recipe_id(
     orch: &Orchestrator,
     project_id: &str,
@@ -2194,8 +1868,6 @@ pub(crate) async fn resolve_filed_recipe_id(
     };
     let roots = orch.library_roots_async(Some(project_id)).await?;
     let resolved = crate::config::recipes::get_recipe(&roots, recipe)?;
-    // A pack-pinned address names one pack's recipe; its stem would let the
-    // launch resolve whatever stands in front of it.
     if resolved.is_some()
         && matches!(
             cairn_config::library::LibraryRef::parse(
@@ -2211,11 +1883,6 @@ pub(crate) async fn resolve_filed_recipe_id(
     Ok(Some(FiledRecipe { id, former_name }))
 }
 
-/// The recipe id `id` loads as, and the former name it was carried from. A
-/// former recipe name is carried to the recipe it names now only when no file
-/// answers it: a definition of that name, disabled or not, is never swapped
-/// for another graph, and the caller's selection checks then apply to it. The
-/// one redirect path for a named filing and for `defaultRecipe`.
 pub(crate) fn carry_former_name(
     roots: &LibraryRoots,
     id: &str,
@@ -2231,9 +1898,6 @@ pub(crate) fn carry_former_name(
     Ok((id.to_string(), None))
 }
 
-/// Fail-closed resolve of a project's owning database. Used at execution-start
-/// sites where no execution/job/run row exists yet, so the id-keyed resolvers
-/// cannot be used.
 async fn resolve_owning_db_for_project(
     orch: &Orchestrator,
     project_id: &str,
@@ -2243,10 +1907,6 @@ async fn resolve_owning_db_for_project(
         .map_err(|e| e.to_string())
 }
 
-/// Snapshot `recipe` as the caller resolved it. The recipe is passed in, not
-/// looked up again by id: a pack-pinned launch (`cairn://packs/<pack>/recipes/
-/// <name>`) resolved a specific pack's recipe, and re-resolving its bare id
-/// would snapshot whatever stands in front of it, or refuse on a collision.
 #[allow(clippy::too_many_arguments)]
 fn build_execution_snapshot_from_files(
     orch: &Orchestrator,
@@ -2259,9 +1919,6 @@ fn build_execution_snapshot_from_files(
     provenance: Option<cairn_domain::ExecutionProvenance>,
 ) -> Result<ExecutionSnapshot, String> {
     let recipe = recipe.clone();
-    // Every launch path builds its snapshot here, so this is where a decision
-    // node with nothing to answer it is refused: at launch, never mid-run
-    // where it would only block.
     orch.refuse_unanswerable_decisions(&recipe.nodes, Some(project_id))?;
     let recipe_snapshot = RecipeSnapshot {
         id: recipe.id.clone(),
@@ -2325,8 +1982,6 @@ fn load_all_skills(roots: &LibraryRoots) -> std::collections::HashMap<String, Sk
     if let Ok(file_skills) = config_skills::list_skills(roots) {
         for result in file_skills {
             if let ConfigResult::Ok(skill) = result {
-                // Library resolution yields project first, so keep the first
-                // occurrence for each id to let project skills shadow workspace.
                 skills
                     .entry(skill.id.clone())
                     .or_insert_with(|| SkillSnapshot {
@@ -2347,9 +2002,6 @@ mod tests {
     use super::*;
     use cairn_config::allotment::parse_model_ref;
 
-    /// A former name is carried only when no file answers it; a definition of
-    /// that name stands, so a disabled one is refused by selection rather than
-    /// swapped for `build`.
     #[test]
     fn a_former_name_is_carried_only_when_no_file_answers_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -2444,8 +2096,6 @@ mod tests {
         let env = env("remembered-admission.db").await;
         admit_plain_launch(&env.db, "i2").await.unwrap();
 
-        // A stewarding snapshot becomes visible after the caller's read. A
-        // newer ordinary snapshot must not mask the stewarding history.
         pending_filing(&env, "steward", LaunchIntent::NewAttempt, false)
             .await
             .unwrap();
@@ -2554,8 +2204,6 @@ mod tests {
         pending_filing(&env, "held-a", LaunchIntent::NewAttempt, true)
             .await
             .unwrap();
-        // Reusing the primary key fails at insertion, after the pending fence
-        // and its audit have been written inside the transaction.
         pending_filing(&env, "held-a", LaunchIntent::NewAttempt, false)
             .await
             .err()
@@ -2879,8 +2527,6 @@ mod tests {
         model_ref(&row.resolved.as_ref().expect("a preview").selection)
     }
 
-    /// A row says what its node would pick now and why, from the agent's
-    /// allotment, and still offers every pin.
     #[test]
     fn a_row_previews_the_pick_with_its_provenance() {
         let out = preview(
@@ -2898,8 +2544,6 @@ mod tests {
         );
     }
 
-    /// An agent that names no allotment previews the workspace default; a
-    /// launch override replaces both.
     #[test]
     fn the_default_and_an_allotment_override_are_what_the_row_selects_within() {
         let nodes = recipe(vec![agent_node("n1", "builder")], &[]);
@@ -2929,7 +2573,6 @@ mod tests {
         assert!(!out[0].available.is_empty());
     }
 
-    /// A concrete override runs verbatim, even one the ladder does not know.
     #[test]
     fn a_concrete_override_pins_verbatim_and_is_selectable() {
         let mut overrides = LaunchOverrides::default();
@@ -2949,8 +2592,6 @@ mod tests {
         assert!(out[0].available.contains(&pin));
     }
 
-    /// A reviewer previews against its builder's predicted pick, and says
-    /// that its real choice waits for the builder's.
     #[test]
     fn a_constrained_row_depends_on_its_upstream_pick() {
         let out = preview(
@@ -2994,7 +2635,6 @@ mod tests {
         assert!(out[0].error.as_ref().unwrap().contains("not found"));
     }
 
-    /// A pin that cannot hold a session is refused on its row, naming why.
     #[test]
     fn a_pin_that_cannot_hold_a_session_says_so() {
         let mut overrides = LaunchOverrides::default();
@@ -3046,9 +2686,6 @@ mod tests {
         )
     }
 
-    /// A launch that names `cairn://packs/<pack>/recipes/<name>` snapshots that
-    /// pack's recipe: not a workspace recipe standing in front of it, and not a
-    /// refusal when another pack defines the same name.
     #[tokio::test(flavor = "current_thread")]
     async fn a_pack_pinned_launch_snapshots_the_pinned_pack_s_recipe() {
         use cairn_config::library::{test_support, LibraryKind};
@@ -3106,7 +2743,6 @@ mod tests {
             )
         };
 
-        // The workspace's recipe stands in front of the pack's.
         assert_eq!(snapshot_of("build").unwrap().recipe.name, "My Build");
         assert_eq!(
             snapshot_of("cairn://packs/core/recipes/build")
@@ -3219,7 +2855,6 @@ mod tests {
         )
         .contains("cairn:~/create-pr"));
 
-        // Two packs and nothing local: the bare name is refused, each pin is not.
         std::fs::remove_file(config_dir.join("recipes/build.yaml")).unwrap();
         test_support::install_pack_lock(&config_dir, "extra", &[]);
         test_support::write_item(

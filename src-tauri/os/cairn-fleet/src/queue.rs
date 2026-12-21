@@ -1,45 +1,3 @@
-//! The runner's execution queue: where work waits, and where it binds.
-//!
-//! Before this existed, placement chose a machine from a cached snapshot and
-//! sent it the work. The machine parked that work in a queue of its own until
-//! capacity appeared. Every part of that was a bet on stale central state, and
-//! the machinery built to compensate was large: parked-placement journaling,
-//! hub-side occupancy forecasts computed from what the machine said it was
-//! running, and a silence watchdog whose budget had to absorb an unknown queue
-//! wait on the far side.
-//!
-//! Now an entry is *offered* to one machine, and that machine *claims* or
-//! declines it immediately from its own admission -- the only place with live
-//! facts. Work binds at the claim, and the distinction between an offer and a
-//! claim is what makes the central invariant expressible:
-//!
-//! - An [`EntryState::Offered`] entry has been accepted by nobody. Nothing is
-//!   running. When the link that carried the offer ends, the entry returns to
-//!   [`EntryState::Queued`] and is immediately re-offerable, so a binding that
-//!   outlived its generation cannot exist.
-//! - An [`EntryState::Claimed`] entry was accepted and may be running right now.
-//!   A generation ending is *not* evidence that it stopped: a machine whose link
-//!   drops keeps working and delivers on the next one. Such an entry is handed
-//!   to the hold-and-rebind path instead of being re-offered, because
-//!   re-offering it would run the same work on two machines at once.
-//!
-//! # Authority and durability
-//!
-//! The live queue is this in-memory structure under one mutex, and it is
-//! authoritative. Routing has to be instant, an entry's waiter is an in-process
-//! future that a durable queue outliving the runner would resurrect with nobody
-//! listening, and generations are an in-memory registry that no SQL transaction
-//! can arbitrate. What SQL holds is a journal: an append-only account of every
-//! transition, written so an operator can explain a binding after the fact.
-//! Nothing is ever read back out of it to reconstruct a queue. Entries left
-//! non-terminal by a previous runner incarnation are closed as expired at start.
-//!
-//! # Lock order
-//!
-//! **connections, then queue, never the reverse.** The generation-end sweep is
-//! the only place that holds both, and it holds them in that order because the
-//! sweep must happen in the same critical section that removes the connection.
-
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -56,20 +14,9 @@ use super::seat::Seat;
 use crate::candidate::HostedWork;
 use crate::RequestIdentity;
 
-/// How long a refusal keeps the entry's place in a line for the machine that
-/// gave it (see [`EntryDecline::keeps_place_in_line`]).
 const DECLINE_RECHECK_MS: u64 = 120_000;
-/// How long an entry keeps its place at the front of a machine's line for a
-/// provisioning hold once it may be offered that machine again. Its placement
-/// pass re-reads the fleet at least every quarter second, so an entry that has
-/// had this long and still has not been offered the machine is going somewhere
-/// else, or cannot go there now, and the next one in line goes instead. Long
-/// against a placement pass, short against a provisioning.
 const PROVISIONING_TURN_GRACE_MS: u64 = 10_000;
 
-/// When a waiting entry becomes entitled to have room held for it: a fixed
-/// wait after it was queued. Which machine holds it is the dispatcher's
-/// (`Dispatcher::reserved_on`).
 #[derive(Debug, Clone)]
 pub struct HeadroomPlan {
     pub reserve_from_unix_ms: u64,
@@ -85,46 +32,24 @@ impl HeadroomPlan {
     }
 }
 
-/// A queue entry's own identity, minted fresh per entry and unique for the
-/// life of the store.
-///
-/// Deliberately not the request identity. One request may be enqueued, expire,
-/// and be enqueued again, and the journal has to tell those apart; the
-/// at-most-one-live-entry rule for a request identity is a separate index.
-/// The journal keys rows by `(entry_id, sequence)` across every runner
-/// incarnation, so a process-local ordinal is not enough: it restarts at zero
-/// with each start, and a residency acquisition re-issues the same request and
-/// attempt for the same holder, so an id built from the three collided with an
-/// earlier process's entry and its rows were dropped (cairn/7261).
+// WHY: not the request identity: a residency acquisition re-issues the same
+// request and attempt, and journal rows are keyed across incarnations.
 pub type EntryId = String;
 
-/// A claim carried across a link gap onto the connection that came back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeldClaim {
     pub claimed_at_unix_ms: u64,
-    /// The generation the claim was bound to when the link went: the process
-    /// that was running it, and so the one that lost it if the new connection
-    /// does not account for it.
     pub lost_generation: u64,
 }
 
-/// Where a live entry stands.
-///
-/// Terminal states are not represented here because a terminal entry is not
-/// live: it leaves the map and its terminal row goes to the journal. Keeping
-/// finished entries in memory is what let a map of in-flight work accumulate
-/// rows nobody was waiting for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryState {
-    /// Waiting for a machine to be chosen. Re-offerable now.
     Queued,
-    /// Offered to exactly one machine, which has not answered. Nothing runs.
     Offered {
         executor_id: String,
         generation: u64,
         at_unix_ms: u64,
     },
-    /// A machine took responsibility. Work may be running.
     Claimed {
         executor_id: String,
         generation: u64,
@@ -160,8 +85,6 @@ impl EntryState {
     }
 }
 
-/// How an entry left the queue, for the journal and for the caller that has to
-/// answer its waiter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalState {
     Completed,
@@ -179,124 +102,37 @@ impl TerminalState {
     }
 }
 
-/// One entry: the work, what it needs, where it stands, and who is waiting.
-///
-/// The placement constraints and the scoring inputs are not copied out of the
-/// request into fields of their own. The request already states the platform,
-/// the toolchains, the project, the repository, the selector, the pin, the
-/// affinity key, the priority, and the mobility, and `choose_executor` reads
-/// them from there. A second copy here would be a second home for the same
-/// facts, free to drift from the one dispatch actually uses.
 pub struct QueueEntry {
     pub id: EntryId,
     pub request: CellRequest,
     pub admission_kind: CellAdmissionKind,
-    /// Whether someone is blocked on this, which admission weighs differently.
     pub interactive: bool,
-    /// The residency the work runs inside, which every offer names and the
-    /// machine checks against its own cells to decide whether the work
-    /// provisions. `None` for an acquisition, which is what provisions one.
     pub execution_residency: Option<ResidencyFence>,
-    /// What a fresh spill-eligible home acquired by this entry will host,
-    /// which the machines it may take must fit after their standing
-    /// residents. `None` for anything else.
     pub hosted_work: Option<HostedWork>,
     pub requesting_job_id: Option<String>,
-    /// The requester's own instant past which this result is not wanted. Taken
-    /// from the request and never refreshed, so a re-presentation cannot extend
-    /// what the caller said it would wait.
     pub horizon_unix_ms: u64,
-    /// When the request began waiting: the `waiting_since` it states, so a
-    /// re-presented request keeps the wait it already did, or its arrival here
-    /// when it states none. Clamped to the arrival, so a clock skewed into the
-    /// future cannot report a wait that has not happened. The same rule the
-    /// executor's own queue applies, so a row reads the same wherever it waits.
     queued_at_unix_ms: u64,
-    /// This entry's place in arrival order, the last tiebreak of
-    /// [`queue_rank`].
     sequence: u64,
-    /// Where this work sits among kinds of waiting work (tenet 1502), the same
-    /// seat the dispatcher ranks it by, so a machine's provisioning line and
-    /// the dispatcher always agree. A main-cadence attestation of a project's
-    /// default branch yields to branch review until its freshness ceiling,
-    /// then goes ahead of all of it: the base branch's own observation is what
-    /// every branch verdict is compared against, so a burst of branch lanes
-    /// may delay it, never keep it unobserved. A deliberate one-off run waits
-    /// behind every other kind of work.
     seat: Seat,
-    /// The placement read `seat` was last set from; see
-    /// [`ExecutionQueue::set_seat`]. Zero for the seat it was queued with.
     seat_read: u64,
-    /// First resolution per arrival and candidate, before later profile learning.
     process_evidence_by_executor:
         std::collections::BTreeMap<String, crate::placement_record::PlacementReplayInputs>,
     pub state: EntryState,
-    /// The latest answer each machine that declined gave, keyed by executor id.
-    ///
-    /// This is the account of why the entry waits, not what paces it: whether
-    /// the machine is asked again is the dispatcher's, by the room figures the
-    /// refusal came under ([`super::dispatcher::Dispatcher::decline`]). A
-    /// superseded decline is kept rather than erased, so a request that
-    /// reaches its horizon can still say who refused it and why.
     pub declined: HashMap<String, EntryDecline>,
-    /// The newest [`BINDING_TAIL`] offer, claim and decline steps, in order,
-    /// for the placement record. Pushed only through
-    /// [`QueueEntry::push_binding`], which keeps the cap.
-    ///
-    /// The full history is the entry's own journal rows: every step that is
-    /// not folded writes its own `offered`, `queued` (with the decline's
-    /// reason and words) or `claimed` row. The chain is the short context a
-    /// decision carries, not a second home for that history.
     pub chain: Vec<BindingEvent>,
-    /// How many steps have been dropped from the front of `chain`.
     chain_elided: u64,
-    /// Every (machine, reason) this entry has been declined with, for
-    /// [`DeclineRecord::Recorded::repeat`], which must not forget a decline
-    /// that has scrolled out of the tail.
     declined_reasons: Vec<(String, DeclineReason)>,
-    /// Generations of the claiming machine that ended after the latest claim;
-    /// `None` before any claim. Counted as steps are pushed, so the answer
-    /// does not depend on the claim still being in the tail.
     connection_drops_since_claim: Option<usize>,
-    /// The executor protocol the claim's link negotiated. A claim carried
-    /// across a reconnect keeps it: the work runs at the version it was placed
-    /// at, whatever the link that later answers for it speaks.
     placed_protocol: Option<u32>,
-    /// The latest decision placement made for this entry, journaled or not.
-    /// Stays with live work, independent of the bounded historical window on
-    /// the fleet.
     latest_placement: Option<PlacementDecision>,
-    /// Signatures (see [`crate::placement_record::decision_signature`]) of the decisions this
-    /// entry has journaled, newest last, at most [`JOURNALED_SIGNATURES`].
-    /// A set rather than the last one alone: a request parked between two
-    /// pressured machines alternates which one is chosen, so consecutive
-    /// decisions differ while the entry's situation does not.
     journaled_signatures: VecDeque<String>,
-    /// Decisions recorded since the last journaled one without being written,
-    /// because their signature was already journaled for this entry.
     unchanged_evaluations: u64,
     headroom: HeadroomPlan,
-    /// A re-offer to the machine whose decline is this entry's latest binding
-    /// step, not yet journaled. It is journaled when it resolves into anything
-    /// other than the same decline again; an identical re-decline folds into
-    /// the decline already recorded. Without this, a request parked behind a
-    /// pressured machine that posts state every few seconds would append an
-    /// offer and a decline to the chain and to the journal on every post for as
-    /// long as the pressure lasts.
     reoffer: Option<PendingReoffer>,
-    /// How many journal rows this entry has emitted, which is the next row's
-    /// `sequence`.
-    ///
-    /// Not `chain.len()`: settling or taking an entry appends no binding event,
-    /// so a terminal row numbered by the chain reuses its last transition's
-    /// sequence, and `UNIQUE (entry_id, sequence)` under `INSERT OR IGNORE`
-    /// discards it without a word. That is how the journal came to record no
-    /// terminal state at all.
+    // WHY: not chain.len(): a terminal row would reuse a sequence, and
+    // UNIQUE (entry_id, sequence) under INSERT OR IGNORE drops it silently.
     journaled_rows: u64,
     waiter: Option<oneshot::Sender<CellOutcome>>,
-    /// Woken whenever this entry's state changes or it leaves the queue, for
-    /// the one task waiting on its offer's answer. Per entry, so a claim or a
-    /// refusal wakes the task that asked and no other.
     wake: Arc<tokio::sync::Notify>,
 }
 
@@ -308,38 +144,27 @@ impl QueueEntry {
         )
     }
 
-    /// When this entry's request began waiting; see the field.
     pub fn queued_at_unix_ms(&self) -> u64 {
         self.queued_at_unix_ms
     }
 
-    /// This entry's place in arrival order; see the field.
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
 
-    /// Where this entry sits among kinds of waiting work; see the field.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn seat(&self) -> Seat {
         self.seat
     }
 
-    /// How many binding steps have scrolled out of [`Self::chain`].
     pub fn chain_elided(&self) -> u64 {
         self.chain_elided
     }
 
-    /// How many of the claiming machine's connections ended after the latest
-    /// claim. A claim survives a link gap (it is held and rebound to the next
-    /// connection), and every generation that ends under it is one
-    /// replacement; generations that ended before the latest claim belong to
-    /// an earlier binding. `None` when the entry was never claimed.
     pub fn connection_drops_since_claim(&self) -> Option<usize> {
         self.connection_drops_since_claim
     }
 
-    /// Append one binding step, keeping the chain to its newest
-    /// [`BINDING_TAIL`] steps and every fact read across the whole history.
     fn push_binding(&mut self, event: BindingEvent) {
         match &event {
             BindingEvent::Claimed { .. } => self.connection_drops_since_claim = Some(0),
@@ -371,9 +196,6 @@ impl QueueEntry {
         self.chain.push(event);
     }
 
-    /// Journal the latest decision if later evaluations were folded after the
-    /// last one written, so an entry's journal ends on the decision it
-    /// actually last had. Called on every path that takes an entry out.
     fn flush_placement(&mut self, rows: &mut Vec<QueueJournalRow>) {
         if self.unchanged_evaluations == 0 {
             return;
@@ -383,9 +205,6 @@ impl QueueEntry {
         }
     }
 
-    /// Where this entry stands in a line for something one machine does for
-    /// one request at a time. Larger is earlier: the seat's tier, then the
-    /// executor's own admission order, exactly as the dispatcher ranks it.
     fn line_rank(&self, now_unix_ms: u64) -> (u8, QueueRank) {
         (
             self.seat.tier(now_unix_ms),
@@ -398,18 +217,10 @@ impl QueueEntry {
         )
     }
 
-    /// Whether this entry is waiting for `executor_id`, on `generation`, to
-    /// free room: the machine refused it for room, and it is still waiting for
-    /// that machine rather than gone elsewhere. See
-    /// [`ExecutionQueue::ahead_for_room`].
     fn in_room_line(&self, executor_id: &str, generation: u64, now_unix_ms: u64) -> bool {
         self.in_line(executor_id, generation, now_unix_ms, waits_for_room)
     }
 
-    /// Whether this entry holds a place in a line on `executor_id` resting on
-    /// that machine's own refusal of it, on `generation`, for a reason
-    /// `waits_for` accepts: offered there now, or queued without having let
-    /// its turn pass (see [`EntryDecline::keeps_place_in_line`]).
     fn in_line(
         &self,
         executor_id: &str,
@@ -435,17 +246,6 @@ impl QueueEntry {
         }
     }
 
-    /// What this entry tells a machine it is being offered.
-    ///
-    /// Built from `attempt`, the request as placement resolved it for this one
-    /// machine, never from the entry's submitted request. The machine charges
-    /// exactly what the offer names and later runs, and releases, what the
-    /// grant names; the two must be the same request or the claim admits one
-    /// reservation (the submitted default, or an unclamped whole-machine
-    /// declaration) while the work consumes another.
-    ///
-    /// `execution_residency` is the entry's own: the fence of the batch the
-    /// grant will carry, when that batch runs inside an existing residency.
     pub fn summary(&self, attempt: &CellRequest, predicted_cost_ms: Option<u64>) -> OfferSummary {
         debug_assert_eq!(
             (&attempt.request_id, &attempt.attempt_id),
@@ -479,7 +279,6 @@ impl QueueEntry {
         }
     }
 
-    /// Journal a deferred re-offer ahead of whatever it resolved into.
     fn flush_reoffer(&mut self, rows: &mut Vec<QueueJournalRow>) {
         if let Some(reoffer) = self.reoffer.take() {
             rows.push(journal_row(
@@ -493,49 +292,29 @@ impl QueueEntry {
     }
 }
 
-/// What one machine said when it declined one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryDecline {
-    /// The connection generation the machine answered on. A decline from an
-    /// older link says nothing about the process behind the current one.
     pub generation: u64,
     pub reason: DeclineReason,
-    /// The machine's own sentence, verbatim.
     pub detail: Option<String>,
-    /// For a disk refusal, the floor it hit and whether reclamation can still
-    /// relieve it.
     pub disk: Option<DiskDecline>,
     pub at_unix_ms: u64,
-    /// The sequence of the room the machine had last announced when it
-    /// declined (cairn/7303): a refusal under one room is told apart from one
-    /// under the next. `None` from a machine that had announced none.
     pub room_seq: Option<u64>,
 }
 
 impl EntryDecline {
-    /// Whether a queued entry refused for something one machine frees (room)
-    /// is still waiting for it at `now_unix_ms`: within [`DECLINE_RECHECK_MS`]
-    /// of the refusal, and then [`PROVISIONING_TURN_GRACE_MS`] more to take the
-    /// machine.
     fn keeps_place_in_line(&self, now_unix_ms: u64) -> bool {
         let offerable_from = self.at_unix_ms.saturating_add(DECLINE_RECHECK_MS);
         now_unix_ms < offerable_from.saturating_add(PROVISIONING_TURN_GRACE_MS)
     }
 }
 
-/// Whether a machine's refusal for `reason` says it has no room for the work
-/// now: its budget is spent, or a host-pressure floor (memory above all) would
-/// be crossed. Both clear as the work running there finishes, which is the
-/// room a main-cadence lane takes first.
 pub fn waits_for_room(reason: DeclineReason) -> bool {
     matches!(reason, DeclineReason::Capacity | DeclineReason::Pressure)
 }
 
-/// The main-cadence lanes that hold precedence for freed room, keyed by
-/// request identity: the runner's purpose registry.
 pub type CadencePrecedence = HashMap<RequestIdentity, crate::purpose::PurposeKey>;
 
-/// The main-cadence lane a request waits behind for one machine's freed room.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CadenceAhead {
     pub request_id: String,
@@ -543,9 +322,6 @@ pub struct CadenceAhead {
     pub key: crate::purpose::PurposeKey,
 }
 
-/// One machine's room line: the main-cadence lanes waiting for its freed
-/// room, front first, and how many other requests' latest placement passed
-/// the machine over behind one of them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoomLine {
     pub holders: Vec<CadenceAhead>,
@@ -558,15 +334,9 @@ struct PendingReoffer {
     at_unix_ms: u64,
 }
 
-/// What recording a decline did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclineRecord {
-    /// The entry was not offered to this machine on this generation; nothing
-    /// changed.
     Stale,
-    /// Recorded. `repeat` says this machine already gave this entry the same
-    /// reason before, which is what lets the caller log the first answer of a
-    /// kind loudly and the rest quietly.
     Recorded { repeat: bool },
 }
 
@@ -577,11 +347,6 @@ impl DeclineRecord {
     }
 }
 
-/// One recorded transition, appended to `execution_queue`.
-///
-/// The batch and the request are deliberately absent. They can be large, and
-/// the journal exists to explain a binding rather than to reconstruct one --
-/// nothing is ever resurrected from it.
 #[derive(Debug, Clone)]
 pub struct QueueJournalRow {
     pub entry_id: EntryId,
@@ -600,88 +365,47 @@ pub struct QueueJournalRow {
     pub created_at: u64,
 }
 
-/// A batch of transitions that must reach the journal as one SQL transaction.
-///
-/// A generation ending emits its own row and every requeue it caused together,
-/// which is what makes "in the same transaction that records the generation
-/// end" true rather than merely usual.
 pub type QueueJournalBatch = Vec<QueueJournalRow>;
 pub type QueueJournalSender = mpsc::UnboundedSender<QueueJournalBatch>;
 
-/// What a claim was answered with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimVerdict {
-    /// The claim won. The caller sends `Granted` with the work.
     Granted,
-    /// The entry had moved on. The caller answers `Lost`; nothing was started.
     Lost,
-    /// A queued consumer withdrawal is persisting. Its completion answers
-    /// this claim; no second message from the executor is needed.
     Deferred,
 }
 
-/// What a generation ending did to the entries bound to it.
-///
-/// The two halves are deliberately different, and the difference is the whole
-/// safety argument: offers are released because nothing was running behind
-/// them, and claims are not because something may be.
 #[derive(Debug, Default)]
 pub struct GenerationEndSweep {
-    /// Offers released back to `Queued`, immediately re-offerable.
     pub released_offers: Vec<EntryId>,
-    /// Claims left bound, for the reattach path to account for.
     pub held_claims: Vec<RequestIdentity>,
-    /// Claims that could not be held because the runner ended this link on
-    /// purpose, and that may move: returned to `Queued`.
     pub requeued_claims: Vec<EntryId>,
-    /// Claims that could not be held and could not move. Already answered.
     pub failed_claims: Vec<RequestIdentity>,
 }
 
-/// Why a generation ended, which decides what happens to claimed work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationEndCause {
-    /// The link dropped for peer or I/O reasons. The machine is still running
-    /// and reconnects on its own, so claimed work is held for it to deliver.
     LinkGap,
-    /// The runner ended this link on purpose, or its supervisor declared the
-    /// process gone. Claimed work is not coming back on this machine.
     MachineGone,
-    /// The runner itself is shutting down. Claimed work is answered as
-    /// withdrawn and never requeued: there is no machine to move it to that
-    /// this runner will still be here to wait on.
     RunnerStopping { stopped_at_unix_ms: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DuplicateLiveEntry;
 
+// WHY: lock order is connections, then queue, never the reverse.
 pub struct ExecutionQueue {
     entries: Mutex<QueueState>,
-    /// Where transitions go to be made durable. Absent means this queue
-    /// journals nothing, which is what `Fleet::default()` gives every test:
-    /// the queue is always authoritative, and the journal is an optional sink
-    /// on top of it rather than a dependency underneath it.
     journal: Mutex<Option<QueueJournalSender>>,
-    /// The last journal write that failed, kept rather than thrown so a
-    /// synchronous mutation path never has to decide what to do about SQL.
     pub journal_error: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
 struct QueueState {
     entries: HashMap<EntryId, QueueEntry>,
-    /// At most one live entry per request identity, which is what preserves the
-    /// duplicate-submission refusal the pending map used to give.
     by_identity: HashMap<RequestIdentity, EntryId>,
-    // Kept even if the entry goes away while cancellation is persisting,
-    // so a deferred claim can still be answered Lost.
     queued_withdrawals: HashMap<EntryId, Option<EntryState>>,
     next_sequence: u64,
-    /// The binding each answered entry held when it was answered. A claim can
-    /// be carried across a reconnect onto a new generation, so the generation
-    /// that answers for the work is known only here, at settlement, and is
-    /// kept for the awaiting caller to collect.
     settled: SettledBindings,
 }
 
@@ -691,25 +415,12 @@ impl QueueState {
     }
 }
 
-/// How many answered entries' bindings the queue keeps for collection. Bounded
-/// because a caller that stopped awaiting never collects its own.
 const SETTLED_BINDINGS: usize = 256;
 
-/// How many binding steps an entry keeps, and so how many a placement
-/// decision carries. Enough to show the current back-and-forth between a few
-/// machines; the entry's journal rows hold every step. Unbounded, a request
-/// parked for hours between two pressured machines carried thousands of steps
-/// into every decision it journaled, so its bytes grew with the square of its
-/// wait.
 const BINDING_TAIL: usize = 16;
 
-/// How many distinct decision signatures an entry remembers as journaled.
-/// Covers the few situations a parked entry cycles between (each machine
-/// chosen in turn, all of them declined); a signature that falls out is
-/// journaled again when it recurs.
 const JOURNALED_SIGNATURES: usize = 8;
 
-/// Identifies the journal release that captures machine-specific replay inputs.
 const PLACEMENT_REPLAY_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Default)]
@@ -748,27 +459,16 @@ impl Default for ExecutionQueue {
     }
 }
 
-/// What a caller hands the queue to create an entry.
-///
-/// The request and nothing more. The queue routes from what the request says;
-/// the process batch and the runtime configuration are what a *grant* carries,
-/// and the dispatch that sends the grant owns them for as long as the entry
-/// lives. A second copy of a batch held under this mutex would cost real memory
-/// for a reader that does not exist.
 pub struct NewEntry {
     pub request: CellRequest,
     pub admission_kind: CellAdmissionKind,
     pub interactive: bool,
     pub execution_residency: Option<ResidencyFence>,
-    /// See [`QueueEntry::hosted_work`].
     pub hosted_work: Option<HostedWork>,
-    /// Where the work sits among kinds of waiting work; see
-    /// [`QueueEntry::seat`].
     pub seat: Seat,
 }
 
 impl ExecutionQueue {
-    /// Install the durable sink. Called once, when the runner has a database.
     pub fn attach_journal(&self, sender: QueueJournalSender) {
         *self.journal.lock().unwrap() = Some(sender);
     }
@@ -783,8 +483,6 @@ impl ExecutionQueue {
             .collect()
     }
 
-    /// [`Self::record_placement_signed`] under the decision's own signature,
-    /// for tests that have no material facts beyond the decision.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn record_placement(&self, decision: &PlacementDecision) {
         self.record_placement_signed(
@@ -793,19 +491,6 @@ impl ExecutionQueue {
         );
     }
 
-    /// Retain admission evidence in the existing transition journal without
-    /// inventing a second queue state or a second persistence stream, under
-    /// a signature the caller computed so material facts the decision does
-    /// not carry can count as a change.
-    ///
-    /// The entry's latest decision is always replaced, so the live views stay
-    /// current. A row is written only for a signature this entry has not
-    /// journaled: a parked request is re-evaluated on every post of every
-    /// machine, and writing each pass journaled the same situation thousands
-    /// of times. What it skipped is counted on the next row it writes, and
-    /// the newest decision is written when the entry leaves (see
-    /// [`QueueEntry::flush_placement`]), so an entry's journal holds its first
-    /// decision, each material change, and its last.
     pub fn record_placement_signed(&self, decision: &PlacementDecision, signature: String) {
         let mut state = self.entries.lock().unwrap();
         let identity = (decision.request_id.clone(), decision.attempt_id.clone());
@@ -829,19 +514,6 @@ impl ExecutionQueue {
         self.journal(vec![row]);
     }
 
-    /// Journal that a machine's own room is closed to the entries waiting on
-    /// it (a CPU or memory brake, a provisioning hold, a disk floor). Such an
-    /// entry is never offered there, so no decline would ever name the
-    /// closure; without this row a request parked behind a brake left no
-    /// trace of why. One row per entry, machine and kind of closure (its
-    /// scope, reason and number of conditions, never a reading, which moves
-    /// every sample), carrying the closure's own detail or its measured
-    /// conditions. A room announced with no closure re-arms them, so a brake
-    /// that returns is journaled again.
-    ///
-    /// `holds` is, per waiting entry, the machine, its link generation and
-    /// the closures that hold that entry there (filtered by the caller to
-    /// those whose scope covers the entry's need; none re-arms).
     pub fn journal_room_closures(
         &self,
         holds: &[(
@@ -893,8 +565,6 @@ impl ExecutionQueue {
         self.journal(rows);
     }
 
-    /// Retract an offer refused by the runner before any frame reached the
-    /// machine. This is not evidence of an executor declining the work.
     pub fn retract_unsent_offer(
         &self,
         id: &str,
@@ -921,8 +591,6 @@ impl ExecutionQueue {
         self.journal(vec![row]);
     }
 
-    /// Resident operations need no capacity entry, but a refused start still
-    /// owes the same durable admission evidence as queued work.
     pub fn record_unqueued_refusal(&self, request: &CellRequest, decision: &PlacementDecision) {
         let PlacementOutcome::Refused { diagnostic } = &decision.outcome else {
             return;
@@ -967,7 +635,6 @@ impl ExecutionQueue {
         self.journal_error.lock().unwrap().clone()
     }
 
-    /// Admit a new entry, or refuse it because its identity is already live.
     pub fn enqueue(
         &self,
         new: NewEntry,
@@ -1035,8 +702,6 @@ impl ExecutionQueue {
         Ok((id, receiver))
     }
 
-    /// Retain first resolved inputs, including candidates that process fit refuses.
-    /// Only new pairs are journaled, once per survey while the arrival is queued.
     pub fn record_process_evidence(
         &self,
         request: &CellRequest,
@@ -1091,11 +756,6 @@ impl ExecutionQueue {
         self.journal(vec![row]);
     }
 
-    /// Whether this identity is live in the queue at all.
-    ///
-    /// Nothing in the runner asks this: production paths address an entry by
-    /// its id or act on its binding. It exists so a test can state "this work
-    /// is still outstanding" without reaching into the queue's internals.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn holds(&self, identity: &RequestIdentity) -> bool {
         self.entries
@@ -1120,11 +780,6 @@ impl ExecutionQueue {
         state.entries.get(id).map(read)
     }
 
-    /// The entry `identity` names now waits in `seat`, as placement read it
-    /// under its lock in read order `read`: another request coalesced onto
-    /// its execution ([`super::seat::Seat::of_all`]). Published after that
-    /// lock is dropped, so a read older than the one already applied is
-    /// ignored rather than undoing it.
     pub fn set_seat(&self, identity: &RequestIdentity, seat: Seat, read: u64) {
         let mut state = self.entries.lock().unwrap();
         let Some(id) = state.by_identity.get(identity).cloned() else {
@@ -1156,20 +811,16 @@ impl ExecutionQueue {
         self.with_entry(id, |entry| entry.state.clone())
     }
 
-    /// An offer with a deferred claim already has an answer from its machine.
     pub fn offer_wait_state(&self, id: &str) -> Option<(EntryState, bool)> {
         let state = self.entries.lock().unwrap();
         let entry = state.entries.get(id)?;
         Some((entry.state.clone(), state.has_deferred_claim(id, entry)))
     }
 
-    /// What wakes when this entry's state changes or it leaves; see the
-    /// field.
     pub fn wake_of(&self, id: &str) -> Option<Arc<tokio::sync::Notify>> {
         self.with_entry(id, |entry| entry.wake.clone())
     }
 
-    /// [`Self::wake_of`] by request identity, with the entry's id and state.
     pub fn wake_by_identity(
         &self,
         identity: &RequestIdentity,
@@ -1179,10 +830,6 @@ impl ExecutionQueue {
         })
     }
 
-    /// Record that this entry has been offered to this machine.
-    ///
-    /// Refuses an entry that is not `Queued`, so two concurrent placement passes
-    /// cannot offer the same entry to two machines.
     pub fn offer(
         &self,
         id: &str,
@@ -1233,8 +880,6 @@ impl ExecutionQueue {
         true
     }
 
-    /// Reserve an actual queue entry against claim, not merely against the
-    /// asynchronously reported progress. A requeued claim has already won.
     pub fn reserve_queued_withdrawal(&self, identity: &RequestIdentity) -> Option<EntryId> {
         let mut state = self.entries.lock().unwrap();
         let id = state.by_identity.get(identity)?.clone();
@@ -1251,9 +896,6 @@ impl ExecutionQueue {
         Some(id)
     }
 
-    /// Resume the exact offer that received a claim during persistence.
-    /// Removal and claim are one queue transition, so another reservation
-    /// cannot take precedence over the already waiting claim.
     pub fn finish_queued_withdrawal(
         &self,
         id: &str,
@@ -1281,10 +923,6 @@ impl ExecutionQueue {
         Some((executor_id.clone(), generation, verdict))
     }
 
-    /// A machine claims an entry it was offered.
-    ///
-    /// The generation must be the one the offer went out on. Anything else is a
-    /// claim from a link that has already ended, and the entry has moved on.
     pub fn claim(
         &self,
         id: &str,
@@ -1350,16 +988,6 @@ impl ExecutionQueue {
         rows
     }
 
-    /// A machine refuses an entry it was offered, and says why.
-    ///
-    /// The entry returns to `Queued` and the decliner is recorded against this
-    /// generation: the machine's last answer to it, which the request's wait
-    /// and its refusal at the horizon name.
-    ///
-    /// A machine that is re-asked and gives the same reason again is one
-    /// continuing refusal, not a new step: its decline is refreshed in place
-    /// (newest detail, newest time) and nothing is appended to the chain or
-    /// the journal.
     #[allow(clippy::too_many_arguments)]
     pub fn decline(
         &self,
@@ -1383,12 +1011,8 @@ impl ExecutionQueue {
         )
     }
 
-    /// The runner gives up on the offer it made at `offered_at_unix_ms`: the
-    /// entry returns to the queue exactly as a decline would, but only while
-    /// that offer is still the entry's state. A machine's own decline may
-    /// follow a claim, so [`Self::decline`] accepts a claimed entry; the
-    /// runner's timeout must not, or a claim committed after the waiter last
-    /// read the entry would be undone and the work offered twice.
+    // WHY: unlike decline, the runner's timeout must not accept a claimed
+    // entry, or a claim committed after the waiter's read is undone.
     pub fn expire_offer(
         &self,
         id: &str,
@@ -1476,8 +1100,6 @@ impl ExecutionQueue {
             }) = entry.chain.last_mut()
             {
                 *previous_detail = detail;
-                // The outlook is the part of a continuing disk refusal most
-                // likely to change: a sweep finishes, a pass yields.
                 *previous_disk = disk;
                 *previous_at = now_unix_ms;
             }
@@ -1490,9 +1112,6 @@ impl ExecutionQueue {
             disk,
             at_unix_ms: now_unix_ms,
         });
-        // The journal's detail carries the typed disk outlook in words, so a
-        // hold read from the journal says whether waiting on this machine can
-        // help, not only that its disk refused.
         let detail = match (detail, disk.as_ref()) {
             (detail, Some(disk)) => Some(format!(
                 "{}{}",
@@ -1517,10 +1136,6 @@ impl ExecutionQueue {
         DeclineRecord::Recorded { repeat }
     }
 
-    /// The machines, among `generations` (executor id to its current link
-    /// generation), whose freed room the precedence lane queued as `identity`
-    /// takes first. Empty for any other request, and for a main-cadence lane
-    /// still yielding before its freshness ceiling.
     pub fn room_taken_first_on(
         &self,
         identity: &RequestIdentity,
@@ -1553,7 +1168,6 @@ impl ExecutionQueue {
         machines
     }
 
-    /// `executor_id`'s room line on `generation`: see [`RoomLine`].
     pub fn room_line(
         &self,
         executor_id: &str,
@@ -1586,9 +1200,6 @@ impl ExecutionQueue {
         RoomLine { holders, behind }
     }
 
-    /// Every precedence lane waiting for `executor_id`'s freed room on
-    /// `generation`, front first: main-cadence lanes past their freshness
-    /// ceiling. One still yielding takes no room ahead of anyone.
     fn room_holders(
         state: &QueueState,
         executor_id: &str,
@@ -1619,10 +1230,6 @@ impl ExecutionQueue {
 }
 
 impl ExecutionQueue {
-    /// Settle an entry and answer its waiter.
-    ///
-    /// `bound_to` is checked when given, which is what keeps a result from a
-    /// link that has already ended out of a waiter that has moved on.
     pub fn settle(
         &self,
         identity: &RequestIdentity,
@@ -1675,8 +1282,6 @@ impl ExecutionQueue {
         true
     }
 
-    /// Take an entry out without answering it, for a caller that owns the
-    /// outcome itself.
     pub fn take(
         &self,
         identity: &RequestIdentity,
@@ -1686,11 +1291,6 @@ impl ExecutionQueue {
         self.take_with_detail(identity, terminal, None, now_unix_ms)
     }
 
-    /// Take an entry out as cancelled, recording why on its terminal row.
-    ///
-    /// A withdrawal with no stated cause is indistinguishable in the journal
-    /// from every other cancellation, which is how a caller that went away
-    /// came to be mistaken for work that was never ended.
     pub fn withdraw(
         &self,
         identity: &RequestIdentity,
@@ -1736,27 +1336,6 @@ impl ExecutionQueue {
         Some(entry)
     }
 
-    /// End a generation, in the same critical section that removes its
-    /// connection.
-    ///
-    /// Offers go back to `Queued` unconditionally: nothing was running behind
-    /// them, so nothing can be run twice by re-offering them, and an offer that
-    /// survived its link is exactly the stuck placement this design exists to
-    /// make impossible.
-    ///
-    /// Claims do not, and that asymmetry is the safety argument. A claimed entry
-    /// may be executing on a machine whose link merely dropped; the machine
-    /// keeps working and delivers on its next connection. Re-offering it would
-    /// dispatch the same work a second time. So a claim is held for the reattach
-    /// to account for, and only a runner-initiated close -- where the process is
-    /// known to be going away -- moves it, and then only if the work may move at
-    /// all.
-    ///
-    /// `diagnostic` is what a claim that can neither be held nor moved is
-    /// answered with. It comes from the caller because only the caller knows why
-    /// the link ended, and that sentence is what tells an operator whether to
-    /// wait: a connection the runner closed on purpose reads differently from a
-    /// machine that was declared gone.
     pub fn end_generation(
         &self,
         executor_id: &str,
@@ -1871,11 +1450,6 @@ impl ExecutionQueue {
         sweep
     }
 
-    /// Re-stamp held work onto the connection that came back.
-    ///
-    /// What identifies an execution is what it is on the machine, not the link
-    /// that carried the order, so a result computed during the gap arrives on
-    /// the new generation and has to be accepted there.
     pub fn rebind(
         &self,
         executor_id: &str,
@@ -1912,7 +1486,6 @@ impl ExecutionQueue {
         carried
     }
 
-    /// Every identity this machine is bound to, offered or claimed.
     pub fn identities_bound_to(&self, executor_id: &str) -> Vec<RequestIdentity> {
         let state = self.entries.lock().unwrap();
         state
@@ -1923,10 +1496,6 @@ impl ExecutionQueue {
             .collect()
     }
 
-    /// Answer everything bound to this machine, because none of it is coming.
-    ///
-    /// Each answer names the machine and the generation the work was bound to,
-    /// so a reader of a lost result can tell which link ended.
     pub fn fail_claims_for(&self, executor_id: &str, diagnostic: &str, now_unix_ms: u64) {
         for identity in self.identities_bound_to(executor_id) {
             let named = match self.binding_of(&identity) {
@@ -1959,8 +1528,6 @@ impl ExecutionQueue {
     }
 }
 
-/// A room closure in its own words, or its measured conditions when it
-/// states none.
 pub fn closure_detail(closure: &cairn_common::executor_protocol::RoomClosure) -> String {
     match &closure.detail {
         Some(detail) => format!("{:?} room closed: {detail}", closure.scope),
@@ -2025,12 +1592,8 @@ fn journal_row(
     }
 }
 
-/// One decision's journal row: the entry's state row with the decision as its
-/// scoring, and the count of evaluations folded since the entry's previous
-/// decision row.
-///
-/// `placementDecision` stays the first key: the journal's reader selects
-/// decision rows by that prefix.
+// WHY: `placementDecision` stays the first key; the journal's reader selects
+// decision rows by that prefix.
 fn placement_row(entry: &mut QueueEntry, decision: &PlacementDecision) -> QueueJournalRow {
     let phase = entry.state.name();
     let binding = entry.state.executor_id().map(|executor_id| {
@@ -2089,8 +1652,7 @@ pub fn disk_decline_summary(disk: &DiskDecline) -> String {
     )
 }
 
-/// The journal's spelling of a decline reason, which is also the set the table's
-/// CHECK constraint accepts.
+// WHY: these spellings are the set the execution_queue CHECK constraint accepts.
 fn decline_reason_key(reason: DeclineReason) -> String {
     match reason {
         DeclineReason::Capacity => "capacity",
@@ -2105,13 +1667,10 @@ fn decline_reason_key(reason: DeclineReason) -> String {
 }
 
 impl ExecutionQueue {
-    /// The binding an answered entry held when it was answered, collected once
-    /// by the caller that awaited it.
     pub fn take_settled_binding(&self, identity: &RequestIdentity) -> Option<(String, u64)> {
         self.entries.lock().unwrap().settled.take(identity)
     }
 
-    /// Record the protocol the link that claimed `identity` negotiated.
     pub fn record_placed_protocol(&self, identity: &RequestIdentity, protocol: u32) {
         let mut state = self.entries.lock().unwrap();
         let Some(id) = state.by_identity.get(identity).cloned() else {
@@ -2122,13 +1681,11 @@ impl ExecutionQueue {
         }
     }
 
-    /// The protocol the claim on `identity` was placed at, if it was recorded.
     pub fn placed_protocol_of(&self, identity: &RequestIdentity) -> Option<u32> {
         self.with_entry_by_identity(identity, |entry| entry.placed_protocol)
             .flatten()
     }
 
-    /// Which machine and generation an identity is bound to, if any.
     pub fn binding_of(&self, identity: &RequestIdentity) -> Option<(String, u64)> {
         self.with_entry_by_identity(identity, |entry| {
             Some((
@@ -2139,8 +1696,6 @@ impl ExecutionQueue {
         .flatten()
     }
 
-    /// The machine and link generation a claim on `identity` is bound to now;
-    /// `None` while it is only offered, or once it has settled.
     pub fn claim_binding_of(&self, identity: &RequestIdentity) -> Option<(String, u64)> {
         self.with_entry_by_identity(identity, |entry| match &entry.state {
             EntryState::Claimed {
@@ -2153,8 +1708,6 @@ impl ExecutionQueue {
         .flatten()
     }
 
-    /// Every bound entry a job owns at a priority `ends` selects, for
-    /// cancelling that job's work.
     pub fn bindings_for_job(
         &self,
         job_id: &str,
@@ -2176,11 +1729,6 @@ impl ExecutionQueue {
             .collect()
     }
 
-    /// Which machine has *claimed* this identity, if any.
-    ///
-    /// Distinct from [`Self::binding_of`], which also answers for a mere offer.
-    /// Only a claim means something may be running, and only something that may
-    /// be running is worth sending a `Cancel` about.
     pub fn claimed_binding_of(&self, identity: &RequestIdentity) -> Option<(String, u64)> {
         self.with_entry_by_identity(identity, |entry| match &entry.state {
             EntryState::Claimed {
@@ -2193,7 +1741,6 @@ impl ExecutionQueue {
         .flatten()
     }
 
-    /// Every identity bound to exactly this link, offered or claimed.
     pub fn identities_on_generation(
         &self,
         executor_id: &str,
@@ -2211,11 +1758,6 @@ impl ExecutionQueue {
             .collect()
     }
 
-    /// The request ids somebody is still waiting for that this link holds:
-    /// those bound to it, offered or claimed, and those of `reserved` (the
-    /// entries it was asked to hold room for) still queued. One read under
-    /// the queue's lock, so an entry moving between queued and offered to
-    /// this link is named in either state and never missed between two.
     pub fn waiting_request_ids(
         &self,
         executor_id: &str,
@@ -2240,12 +1782,6 @@ impl ExecutionQueue {
             .collect()
     }
 
-    /// Every entry no machine has claimed, as a row of the fleet's waiting room.
-    ///
-    /// Work waits for room here, not on a machine: an executor holds only what
-    /// it claimed, and reports claimed work as executing. So this queue is the
-    /// only place a request waiting for capacity can be seen, by the operator's
-    /// panel and by anything else that asks what a job still has in flight.
     pub fn waiting_rows(&self) -> Vec<QueuedCellRequest> {
         let state = self.entries.lock().unwrap();
         state
@@ -2282,9 +1818,6 @@ impl ExecutionQueue {
             .collect()
     }
 
-    /// Stamp `executor_id`'s latest refusal of entry `id` with the sequence of
-    /// the room that machine had last announced (cairn/7303), so the account of
-    /// a queued request says which room it was refused under.
     pub fn note_decline_room(&self, id: &str, executor_id: &str, room_seq: u64) {
         let mut state = self.entries.lock().unwrap();
         if let Some(decline) = state
@@ -2296,7 +1829,6 @@ impl ExecutionQueue {
         }
     }
 
-    /// The live identity, including an entry no machine has been offered yet.
     pub fn attempt_identity_of(&self, request_id: &str) -> Option<RequestIdentity> {
         self.entries
             .lock()
@@ -2307,10 +1839,6 @@ impl ExecutionQueue {
             .map(QueueEntry::identity)
     }
 
-    /// The live attempt of a request id, and where it is bound.
-    ///
-    /// A request id addresses at most one live attempt, which is what lets a
-    /// caller that knows only the request name cancel the right work.
     pub fn attempt_binding_of(&self, request_id: &str) -> Option<(String, String, u64)> {
         let state = self.entries.lock().unwrap();
         state.entries.values().find_map(|entry| {
@@ -2324,7 +1852,6 @@ impl ExecutionQueue {
         })
     }
 
-    /// The placement class the live attempt of a request id was queued under.
     pub fn work_class_of(
         &self,
         request_id: &str,
@@ -2348,16 +1875,6 @@ impl ExecutionQueue {
     }
 }
 
-/// Drain queue transitions into the durable journal.
-///
-/// The channel IS the append and this task IS the consumer, so ordering is the
-/// channel's and no mutation path ever awaits SQL: `Fleet`'s queue transitions
-/// are synchronous and hold a `std::sync::Mutex`, and a journal write in front
-/// of one would put a database round trip inside the dispatch path.
-///
-/// Each batch becomes one transaction. That is what makes the generation-end
-/// sweep's promise true rather than merely usual: the row recording the
-/// generation end and every requeue it caused land together or not at all.
 pub fn spawn_queue_journal(
     db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
     runner_incarnation: String,
@@ -2365,12 +1882,10 @@ pub fn spawn_queue_journal(
 ) {
     let (sender, mut receiver) = mpsc::unbounded_channel::<QueueJournalBatch>();
     queue.attach_journal(sender);
-    // The consumer must not retain the queue that owns its sender. Otherwise
-    // dropping the fleet can never close the channel and release the database.
+    // WHY: a strong ref would keep the sender alive, so dropping the fleet
+    // could never close the channel and release the database.
     let queue = std::sync::Arc::downgrade(&queue);
     let on_spawn_failure = queue.clone();
-    // The consumer spawns nothing, so a runtime of its own is enough when the
-    // caller has none.
     cairn_common::task::spawn_onto(
         tokio::runtime::Handle::try_current().ok().as_ref(),
         async move {
@@ -2385,9 +1900,6 @@ pub fn spawn_queue_journal(
                 ),
                 Err(error) => log::warn!("{error}"),
             }
-            // Rows the insert ignored because their `(entry_id, sequence)` was
-            // already journaled. Each one is a transition the journal does
-            // not record, so it is counted and said, never swallowed.
             let mut ignored_total: u64 = 0;
             while let Some(batch) = receiver.recv().await {
                 let incarnation = runner_incarnation.clone();
@@ -2436,8 +1948,6 @@ pub fn spawn_queue_journal(
                     })
                 })
                 .await;
-                // Recorded rather than thrown. The queue is authoritative and
-                // keeps working; what is lost is explanation, not correctness.
                 let error = match written {
                     Ok(ignored) if ignored.is_empty() => None,
                     Ok(ignored) => {
@@ -2468,22 +1978,11 @@ pub fn spawn_queue_journal(
     );
 }
 
-/// The journal's next runner incarnation after `?1` in index order: one seek
-/// into `idx_execution_queue_live`, so listing every incarnation costs one
-/// seek per incarnation rather than a pass over the journal.
 const NEXT_INCARNATION: &str = "SELECT runner_incarnation FROM execution_queue
      WHERE runner_incarnation > ?1
      ORDER BY runner_incarnation
      LIMIT 1";
 
-/// The entries of ONE incarnation whose latest row is still non-terminal.
-///
-/// Bounding the question to one incarnation is the whole point. Asked of the
-/// whole journal, "is this the entry's latest row" visits every row: most rows
-/// are in an open state (each finished entry leaves its queued, offered and
-/// claimed rows behind), so filtering on state selects nearly everything.
-/// Asked of one incarnation it is a range of `idx_execution_queue_live` plus one
-/// probe of the `(entry_id, sequence)` index per row in it.
 const OPEN_ENTRIES_OF_INCARNATION: &str = "SELECT live.entry_id, live.sequence
      FROM execution_queue live
      WHERE live.runner_incarnation = ?1
@@ -2492,14 +1991,7 @@ const OPEN_ENTRIES_OF_INCARNATION: &str = "SELECT live.entry_id, live.sequence
            SELECT 1 FROM execution_queue newer
            WHERE newer.entry_id = live.entry_id AND newer.sequence > live.sequence)";
 
-/// One entry's expiry row, rechecked against the journal as it is written: a
-/// point lookup and one index probe, so a row that stopped being the latest
-/// between the read that found it and this write is skipped, not expired.
-///
-/// The expiry is not a placement decision, so it never copies one: when the
-/// latest row carried a decision, the expiry's scoring is empty and a reader
-/// of decisions falls through to that row.
-/// `examples/explain_queue_expiry.rs` mirrors this statement.
+// WHY: examples/explain_queue_expiry.rs mirrors this statement.
 const EXPIRE_ENTRY: &str = "INSERT OR IGNORE INTO execution_queue(
          event_id, entry_id, sequence, runner_incarnation,
          request_id, attempt_id, project_id, state,
@@ -2528,28 +2020,12 @@ const EXPIRE_ENTRY: &str = "INSERT OR IGNORE INTO execution_queue(
            SELECT 1 FROM execution_queue newer
            WHERE newer.entry_id = live.entry_id AND newer.sequence > live.sequence)";
 
-/// What one start's sweep closed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IncarnationSweep {
     pub incarnations_closed: usize,
     pub entries_expired: u64,
 }
 
-/// Close entries previous runner incarnations left open.
-///
-/// Nothing is resurrected. The waiters those entries answered were in-process
-/// futures of a process that has ended, so the only honest thing to record is
-/// that they expired with it.
-///
-/// Incarnation by incarnation, skipping every one an earlier start already
-/// closed (`execution_queue_closed_incarnations`), so a start pays for the
-/// processes since the last sweep and not for the journal's whole history. For
-/// each, finding its open entries is a pooled read, so the engine's read bound
-/// interrupts a runaway one and nothing it held needs rolling back; the write
-/// that follows is one point insert per open entry, which a dead process's
-/// in-memory queue bounds, plus the incarnation's closed marker in the same
-/// transaction. A sweep that fails part-way keeps what it closed, and the next
-/// start resumes at the first incarnation it did not.
 pub async fn expire_previous_incarnations(
     db: &cairn_core_base::storage::LocalDb,
     runner_incarnation: &str,
@@ -2618,8 +2094,6 @@ pub async fn expire_previous_incarnations(
         sweep.incarnations_closed += 1;
         sweep.entries_expired += expired;
     }
-    // A runner can die after registering capture rows but before making its
-    // first queue entry. Its receipt still names the runner that owned admission.
     let receipt_only: Vec<String> = db
         .query_all(
             "SELECT DISTINCT r.incarnation FROM execution_outputs o
@@ -2661,9 +2135,6 @@ pub mod tests {
     #[cfg(test)]
     use cairn_core_base::storage::RowExt;
 
-    /// Journal rows for `entries` entries of `incarnation`, each queued then
-    /// offered, then completed, except every `open_every`th entry (counting
-    /// from the first), which stops at claimed and so is left open.
     #[cfg(test)]
     async fn seed_incarnation(
         db: &cairn_core_base::storage::LocalDb,
@@ -2704,19 +2175,13 @@ pub mod tests {
         }
     }
 
-    /// A start writes one expiry row for each entry an earlier incarnation left
-    /// open and for nothing else: not a finished entry, not one an earlier
-    /// sweep already closed, not its own. Each incarnation it sweeps is marked
-    /// closed, so the next start sweeps only what came after.
     #[tokio::test]
     async fn a_start_closes_exactly_the_entries_earlier_incarnations_left_open() {
         let db = cairn_core_base::storage::migrated_test_db("queue_expiry_semantics.db").await;
-        seed_incarnation(&db, "runner-1", 4, 2).await; // entries 0 and 2 open
-        seed_incarnation(&db, "runner-2", 3, 3).await; // entry 0 open
-        seed_incarnation(&db, "runner-3", 2, 1).await; // this start's own
+        seed_incarnation(&db, "runner-1", 4, 2).await;
+        seed_incarnation(&db, "runner-2", 3, 3).await;
+        seed_incarnation(&db, "runner-3", 2, 1).await;
 
-        // A journal from before closed incarnations were recorded: the sweep
-        // then already expired runner-1's entry 2 under runner-2.
         db.execute(
             "INSERT INTO execution_queue(
                  event_id, entry_id, sequence, runner_incarnation, request_id, attempt_id,
@@ -2792,14 +2257,10 @@ pub mod tests {
             ]
         );
 
-        // The same start again finds nothing to do.
         assert_eq!(
             expire_previous_incarnations(&db, "runner-3").await.unwrap(),
             IncarnationSweep::default()
         );
-        // The next start closes runner-3's own two open entries and skips the
-        // incarnations runner-3 closed; the expiry rows runner-3 wrote are
-        // terminal and are not mistaken for open entries of its own.
         assert_eq!(
             expire_previous_incarnations(&db, "runner-4").await.unwrap(),
             IncarnationSweep {
@@ -2813,15 +2274,6 @@ pub mod tests {
         );
     }
 
-    /// The sweep's expensive half, finding open entries, never runs inside a
-    /// write transaction: it is pooled reads, which the read bound covers and
-    /// the engine can interrupt with nothing to roll back. What it writes is one
-    /// short transaction per incarnation it closes, and nothing at all when
-    /// there is nothing left to close. (A write held for hours by the
-    /// whole-journal statement this replaced is what blocked every checkpoint.)
-    /// An expiry is not a decision. When the entry's latest row carried one,
-    /// the expiry does not copy it (a parked entry's decision was the largest
-    /// thing in the journal); a state row's small scoring is kept.
     #[tokio::test]
     async fn restart_expiry_does_not_copy_the_snapshot() {
         let db = cairn_core_base::storage::migrated_test_db("queue_expiry_snapshot.db").await;
@@ -3260,9 +2712,6 @@ pub mod tests {
             .expect("a fresh identity enqueues")
     }
 
-    /// The waiting room is this queue, so its rows come from here: an entry is
-    /// waiting until a machine claims it, and it reports the wait its requester
-    /// says it already did rather than the age of this enqueue.
     #[test]
     fn unclaimed_entries_are_the_waiting_rows_and_keep_the_wait_they_state() {
         let queue = ExecutionQueue::default();
@@ -3313,12 +2762,6 @@ pub mod tests {
         );
     }
 
-    /// The regression guard for the double-run this design avoids.
-    ///
-    /// A claim means a machine took responsibility and may be executing. A link
-    /// dropping is not evidence that it stopped -- the machine keeps working and
-    /// delivers on its next connection -- so requeueing here would dispatch the
-    /// same work to a second machine while the first still runs it.
     #[test]
     fn a_generation_ending_leaves_a_claim_bound_rather_than_re_offering_it() {
         let queue = ExecutionQueue::default();
@@ -3338,8 +2781,6 @@ pub mod tests {
             "the work is still running on the machine that took it"
         );
 
-        // The machine comes back and the entry re-stamps onto the new link, so
-        // the result it computed across the gap is accepted there.
         let carried = queue.rebind("machine", 8);
         assert_eq!(carried.len(), 1);
         assert_eq!(
@@ -3352,9 +2793,6 @@ pub mod tests {
         );
     }
 
-    /// A runner-initiated close is different: the process behind the link is
-    /// being recycled, so work that may move goes back to the queue and work
-    /// that cannot is answered.
     #[tokio::test]
     async fn a_machine_declared_gone_requeues_what_can_move_and_fails_what_cannot() {
         let queue = ExecutionQueue::default();
@@ -3385,8 +2823,6 @@ pub mod tests {
         ));
     }
 
-    /// A claim that arrives after its entry moved on is answered rather than
-    /// honoured, which is what keeps a stale link from binding work twice.
     #[test]
     fn a_claim_from_a_link_that_has_moved_on_is_lost() {
         let queue = ExecutionQueue::default();
@@ -3401,9 +2837,6 @@ pub mod tests {
         );
     }
 
-    /// An entry whose requester stopped waiting leaves the queue, and leaves it
-    /// completely: the identity is free, so a genuine retry is not refused as a
-    /// duplicate of work nobody is waiting for any more.
     #[test]
     fn an_expired_entry_leaves_the_queue_and_frees_its_identity() {
         let queue = ExecutionQueue::default();
@@ -3421,8 +2854,6 @@ pub mod tests {
         assert_ne!(second, entry);
     }
 
-    /// One live entry per request identity, which is what preserves the
-    /// duplicate-submission refusal.
     #[test]
     fn one_identity_holds_at_most_one_live_entry() {
         let queue = ExecutionQueue::default();
@@ -3442,7 +2873,6 @@ pub mod tests {
             )
             .is_err());
 
-        // Settling it frees the identity for a genuine second attempt.
         queue.settle(
             &("r".to_string(), "attempt".to_string()),
             None,
@@ -3465,9 +2895,6 @@ pub mod tests {
             .is_ok());
     }
 
-    /// Cancelling an entry that was only ever offered leaves nothing to stop,
-    /// because an offer starts nothing. Only a claim names a machine worth
-    /// sending a Cancel to.
     #[test]
     fn only_a_claimed_entry_names_a_machine_to_cancel() {
         let queue = ExecutionQueue::default();
@@ -3484,22 +2911,15 @@ pub mod tests {
         );
     }
 
-    /// The chaos case this design exists to close (cairn/4380): a machine that
-    /// is killed between being offered work and answering. Nothing was running
-    /// behind the offer, so the entry is simply free again and the next machine
-    /// takes it — with no parked state anywhere, and nothing waiting out a
-    /// timer.
     #[test]
     fn work_offered_to_a_machine_that_dies_lands_on_the_next_one() {
         let queue = ExecutionQueue::default();
         let (entry, _waiter) = enqueue(&queue, "r", PlacementMobility::SpillEligible);
         assert!(queue.offer(&entry, "first", "first", 3, 2));
 
-        // The link dies before the claim arrives.
         let sweep = queue.end_generation("first", 3, GenerationEndCause::LinkGap, "gone", 3);
         assert_eq!(sweep.released_offers, vec![entry.clone()]);
 
-        // The second machine is offered it and takes it.
         assert!(queue.offer(&entry, "second", "second", 1, 4));
         assert_eq!(queue.claim(&entry, "second", 1, 5), ClaimVerdict::Granted);
         assert!(matches!(
@@ -3507,19 +2927,13 @@ pub mod tests {
             Some(EntryState::Claimed { ref executor_id, .. }) if executor_id == "second"
         ));
 
-        // A claim from the dead link cannot bind the work a second time.
         assert_eq!(queue.claim(&entry, "first", 3, 6), ClaimVerdict::Lost);
 
-        // The whole account of what happened is the chain, and nothing in it is
-        // a park.
         let chain = queue.with_entry(&entry, |held| held.chain.clone()).unwrap();
         assert_eq!(chain.len(), 4);
         assert!(matches!(chain[1], BindingEvent::GenerationEnded { .. }));
     }
 
-    /// A machine that refuses for want of memory does not hold the work while it
-    /// waits for room: the entry is on another machine immediately, without any
-    /// timer between the refusal and the next offer.
     #[test]
     fn a_machine_declining_for_pressure_routes_the_work_elsewhere_at_once() {
         let queue = ExecutionQueue::default();
@@ -3554,11 +2968,6 @@ pub mod tests {
         );
     }
 
-    /// cairn/7189: one entry, one offer, one claim. While the entry is offered
-    /// to the machine that freed first, a second machine freeing at the same
-    /// moment is refused an offer; a late claim from the machine that declined
-    /// on the same link is lost; and once one claim is granted no other claim,
-    /// repeated or stale, binds the work again.
     #[test]
     fn machines_freeing_together_yield_exactly_one_grant() {
         let queue = ExecutionQueue::default();
@@ -3568,7 +2977,6 @@ pub mod tests {
             .decline(&entry, "a", 1, DeclineReason::Pressure, None, None, 3)
             .applied());
 
-        // A and B both post room in the same instant.
         assert!(queue.offer(&entry, "b", "b", 1, 4));
         assert!(
             !queue.offer(&entry, "a", "a", 1, 4),
@@ -3594,7 +3002,6 @@ pub mod tests {
         assert_eq!(grants, 1);
     }
 
-    /// A decision whose only rejections are `rejected`, waiting.
     #[cfg(test)]
     fn waiting_on(
         request_id: &str,
@@ -3644,10 +3051,6 @@ pub mod tests {
         row.scoring_json.starts_with("{\"placementDecision\":")
     }
 
-    /// The runner's offer timeout reads the entry as offered, and the
-    /// machine's claim commits before the timeout acts. The expiry matches
-    /// only the offer still outstanding, so the claim stands; a later offer of
-    /// the same entry is not expired by a timer set for an earlier one.
     #[test]
     fn an_offer_expiry_never_undoes_a_claim_or_a_later_offer() {
         let queue = ExecutionQueue::default();
@@ -3662,7 +3065,6 @@ pub mod tests {
             queue.state_of(&entry),
             Some(EntryState::Claimed { .. })
         ));
-        // The generic decline, a machine's own answer, still applies.
         assert!(matches!(
             queue.decline(&entry, "m", 1, DeclineReason::Pressure, None, None, 12_000),
             DeclineRecord::Recorded { .. }
@@ -3681,14 +3083,6 @@ pub mod tests {
         assert_eq!(queue.state_of(&entry), Some(EntryState::Queued));
     }
 
-    /// The measured shape of the growth: a request parked for hours between
-    /// two machines that take turns refusing it for memory, each refusal in
-    /// fresh words, and placement re-evaluating it after every answer. Its
-    /// situation never changes, so its journal holds a decision for each of
-    /// the two situations and the last one, not one per evaluation, and no
-    /// decision carries more than the binding tail. Every offer and decline
-    /// still writes its own small state row, which is the decline time series
-    /// the forensics read.
     #[test]
     fn n_unchanged_re_evaluations_of_a_parked_entry_write_one_snapshot() {
         use cairn_common::executor_protocol::PlacementRejectionReason;
@@ -3786,8 +3180,6 @@ pub mod tests {
             "the flushed decision sits just ahead of the terminal row"
         );
 
-        // queued, then an offer and a decline row per evaluation, then the
-        // terminal row: the decline time series, each row small.
         assert_eq!(states.len() as u64, 2 + 2 * EVALUATIONS);
         assert_eq!(
             states
@@ -3799,9 +3191,6 @@ pub mod tests {
         assert!(states.iter().all(|row| row.scoring_json.len() < 1_024));
     }
 
-    /// What changes the situation journals it: a new kind of rejection, a
-    /// different outcome, a reconnect bound that moves to another minute. The
-    /// same bound within its minute does not.
     #[test]
     fn a_material_change_writes_a_snapshot() {
         use cairn_common::executor_protocol::PlacementRejectionReason;
@@ -3852,9 +3241,6 @@ pub mod tests {
         assert_eq!(journaled(refused), 1);
     }
 
-    /// The tail keeps the newest steps and counts the rest, and nothing read
-    /// across the whole history forgets what scrolled out: a machine whose
-    /// first refusal is long gone still refuses as a repeat.
     #[test]
     fn the_binding_chain_is_capped_and_counts_what_it_dropped() {
         const CYCLES: u64 = 10_000;
@@ -3892,11 +3278,6 @@ pub mod tests {
         );
     }
 
-    /// A claim is carried across every link gap of the machine holding it, and
-    /// each generation that ends under it is one replacement. Generations that
-    /// ended before the latest claim belong to an earlier binding and do not
-    /// count against this one, and the count survives the claim scrolling out
-    /// of the binding tail.
     #[test]
     fn connection_drops_count_only_what_ended_under_the_latest_claim() {
         let queue = ExecutionQueue::default();
@@ -3926,10 +3307,6 @@ pub mod tests {
         assert_eq!(drops(), Some(2 * BINDING_TAIL));
     }
 
-    /// A machine posting new state makes it offerable again, but what it said
-    /// stays on the entry: a request that runs out its horizon in the instant
-    /// between that post and the next answer must still be able to say who
-    /// refused it and why.
     #[test]
     fn a_decline_keeps_the_machines_detail_and_time() {
         let queue = ExecutionQueue::default();
@@ -3962,11 +3339,6 @@ pub mod tests {
         assert_eq!(standing.at_unix_ms, 3);
     }
 
-    /// A request parked behind a machine's brake is never offered there, so
-    /// no decline names the brake. The closure itself is journaled against
-    /// it: once, naming the machine, the hold class and the measured detail;
-    /// not again while the brake stands; and again when it returns after the
-    /// room reopened (cairn/6227's parked specimen).
     #[test]
     fn a_brake_closing_a_machines_room_is_journaled_against_what_waits_there() {
         use cairn_common::executor_protocol::{RoomClosure, RoomScope};
@@ -4028,11 +3400,6 @@ pub mod tests {
         states
     }
 
-    /// A request parked behind a pressured machine is re-asked every time the
-    /// machine posts state, which is every few seconds. The same answer again
-    /// is one continuing refusal: it refreshes the recorded decline rather than
-    /// growing the chain and the journal by two rows per post for as long as
-    /// the pressure lasts.
     #[test]
     fn an_identical_re_decline_folds_into_the_decline_already_recorded() {
         let queue = ExecutionQueue::default();
@@ -4083,8 +3450,6 @@ pub mod tests {
             BindingEvent::Declined { detail: Some(detail), at_unix_ms: 30_001, .. } if detail == "cpu at 30000"
         ));
 
-        // A different answer is a new step, and the re-offer that produced it
-        // is journaled ahead of it.
         assert!(queue.offer(&entry, "machine", "machine", 1, 40_000));
         assert_eq!(
             queue.decline(
@@ -4104,7 +3469,6 @@ pub mod tests {
             4
         );
 
-        // And a re-offer that is finally claimed is journaled before the claim.
         assert!(queue.offer(&entry, "machine", "machine", 1, 50_000));
         assert_eq!(
             queue.claim(&entry, "machine", 1, 50_001),
@@ -4113,11 +3477,6 @@ pub mod tests {
         assert_eq!(journaled_states(&mut journal), vec!["offered", "claimed"]);
     }
 
-    /// A residency acquisition re-issues the same request and attempt for the
-    /// same holder, and a new process's ordinal starts at zero again. The
-    /// second lifecycle keeps its own journal, a row the journal already holds
-    /// is said rather than dropped silently, and retention a week later takes
-    /// only the lifecycle that ended.
     #[test]
     fn a_request_enqueued_again_after_a_restart_keeps_its_own_journal() {
         use cairn_db::storage::retention::{run_rules, Eviction, EvictorBudget, EvictorState};
@@ -4157,8 +3516,6 @@ pub mod tests {
         landed("residency", "runner-1");
         drop(first);
 
-        // The next process: its sweep expires the first entry, and its
-        // ordinal is back at zero when the same request and attempt arrive.
         let second = std::sync::Arc::new(ExecutionQueue::default());
         spawn_queue_journal(db.clone(), "runner-2".into(), second.clone());
         let (second_id, _second_waiter) =
@@ -4190,8 +3547,6 @@ pub mod tests {
         );
         assert_eq!(second.journal_error(), None);
 
-        // A row whose entry and sequence are already journaled is ignored by
-        // the insert, and that is said.
         let mut repeated = journal_row_for_test(&second_id);
         repeated.sequence = 0;
         second.journal(vec![repeated]);
@@ -4199,8 +3554,6 @@ pub mod tests {
         landed("marker-2", "runner-2");
         second.journal_error().expect("the ignored row is reported");
 
-        // A week after the first lifecycle ended, retention takes it and
-        // leaves the live one.
         let later = chrono::Utc::now().timestamp() + 8 * 86_400;
         let report = runtime.block_on(run_rules(
             &db,

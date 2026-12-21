@@ -1,4 +1,3 @@
-//! Remote retained results must earn their acknowledgement through the recorder.
 use super::*;
 use crate::execution::check_placement::EffectiveCheckPlacement;
 use crate::execution::selection::CheckScope;
@@ -124,7 +123,6 @@ pub(super) fn result(orch: &Orchestrator) -> cairn_fleet::execution_lifetime::Un
         operator_environment: None,
     };
     let mut metadata = orch.fleet.execution_meta_for_test();
-    // Executors leave authenticated identity stamping to the runner link.
     metadata.executor_id.clear();
     metadata.executor_device_id.clear();
     metadata.executor_connection_generation = 1;
@@ -275,7 +273,6 @@ async fn adopted_result_is_recorded_before_ack(state: &str) {
     let mut frames = orch.fleet.attach_unreported_machine_for_test(REMOTE);
     let retained = result(&orch);
 
-    // The remote resend arrives while the project's recorder database is not open.
     assert!(!home.path().join("project.db").exists());
     orch.fleet.handle_executor_message(
         REMOTE,
@@ -287,8 +284,6 @@ async fn adopted_result_is_recorded_before_ack(state: &str) {
         },
     );
     assert_eq!(adopt(&orch, retained).await, Adoption::HeldForCheckLane);
-    // Executors resend retained results before their opening account. An empty
-    // account must not turn the already-held result into lost work.
     orch.fleet
         .apply_executor_snapshot(REMOTE, 1, Default::default(), Default::default());
     assert_no_release(&mut frames);
@@ -301,8 +296,6 @@ async fn adopted_result_is_recorded_before_ack(state: &str) {
     orch.fleet
         .set_result_ack_probe_for_test(Arc::new(move |request, attempt| {
             assert_eq!((request, attempt), (REQUEST, ATTEMPT));
-            // This runs synchronously BEFORE the frame is sent. A separate checkout
-            // cannot see the writer's uncommitted row, unlike checking after recv().
             let (observations, cached, settled) =
                 cairn_core_base::storage::run_db_blocking(|| async {
                     let observations = probe_db.query_opt(
@@ -426,7 +419,6 @@ async fn unreadable_claim_store_is_undecided_and_sends_no_ack() {
     let home = tempfile::tempdir().unwrap();
     let orch = runner(home.path(), &claim("running", "main_cadence")).await;
     let mut frames = orch.fleet.attach_reported_machine_for_test(REMOTE, &[]);
-    // Schema sabotage is confined to this test's disposable database.
     orch.db
         .local
         .execute(
@@ -554,8 +546,6 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
         .execute("DROP TRIGGER fail_claim_commit", ())
         .await
         .unwrap();
-    // A fresh fleet must discover the unfinished claim, not an in-memory waiter
-    // or a cache-only short circuit from the previous recorder.
     let restarted_home = home.path().join("restarted");
     std::fs::create_dir_all(&restarted_home).unwrap();
     let restarted = boot(&restarted_home, local).await;
@@ -597,8 +587,6 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
             );
             ack_seen.fetch_add(1, Ordering::SeqCst);
         }));
-    // Replay the frozen original producer, including its settled receipt,
-    // rather than substituting the current cadence caller's stream.
     let replay = execute_adopted_check_item(&restarted, db.clone(), &persisted, 0)
         .await
         .unwrap();
@@ -629,9 +617,6 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
     assert_eq!(ack_count.load(Ordering::SeqCst), 1);
 }
 
-/// What each check request's adopt driver does once its item is recorded:
-/// deliver its waiter. The batch tests run the cadence adopter alone, so this
-/// stands in for the request drivers they do not start.
 async fn deliver_recorded_request_waiters(orch: Orchestrator, local: Arc<LocalDb>) {
     loop {
         if let Ok(waiters) = claims::waiters(&local, REQUEST, ATTEMPT).await {
@@ -648,9 +633,6 @@ async fn deliver_recorded_request_waiters(orch: Orchestrator, local: Arc<LocalDb
     }
 }
 
-/// A runner restarted with one check request whose lane an earlier runner
-/// granted on `REMOTE`: the request row is `running` and names that fleet
-/// request, and the claim's one waiter is the request.
 async fn requested_lane(home: &Path) -> (Orchestrator, String) {
     durable_lane(home, CheckConsumer::Requested).await
 }
@@ -659,8 +641,6 @@ async fn durable_lane(home: &Path, consumer: CheckConsumer) -> (Orchestrator, St
     durable_lane_recording_for(home, consumer, None).await
 }
 
-/// [`durable_lane`], whose physical recording contract names `recorded_for`
-/// as its producer's handle instead of the request now driving it.
 async fn durable_lane_recording_for(
     home: &Path,
     consumer: CheckConsumer,
@@ -669,8 +649,6 @@ async fn durable_lane_recording_for(
     seeded_lane(home, consumer, recorded_for, "running", |_| {}).await
 }
 
-/// [`durable_lane_recording_for`], with the request row already in
-/// `request_state` and the physical claim shaped by `edit` before boot.
 async fn seeded_lane(
     home: &Path,
     consumer: CheckConsumer,
@@ -756,9 +734,6 @@ async fn until_settled(orch: &Orchestrator, id: &str) {
     .expect("the request settles");
 }
 
-/// A restart alone is not death evidence. A request whose granted lane has
-/// not been heard from since stays `running`, owned for adoption rather than
-/// cancelled, and says what it is waiting to learn.
 #[tokio::test]
 async fn a_granted_request_with_no_evidence_stays_running_and_says_what_it_waits_for() {
     for consumer in [CheckConsumer::Requested, CheckConsumer::Write] {
@@ -797,9 +772,6 @@ async fn a_granted_request_with_no_evidence_stays_running_and_says_what_it_waits
     );
 }
 
-/// A runner that shuts down while an adopted request's lane is still running
-/// leaves the request open and `running` for the next runner to adopt again.
-/// It is not settled, and its lane is not cancelled.
 #[tokio::test]
 async fn a_runner_shutting_down_leaves_an_adopted_request_running_for_the_next() {
     use crate::execution::checks::requests;
@@ -833,9 +805,6 @@ async fn a_runner_shutting_down_leaves_an_adopted_request_running_for_the_next()
     assert_ne!(claim.state, "cancelled");
 }
 
-/// The machine's first report after the restart omits the item: that is
-/// death evidence, and the request settles `lost` naming the machine and its
-/// last sign of life. It is never a pass.
 #[tokio::test]
 async fn a_granted_request_whose_machine_reports_it_gone_settles_lost() {
     for consumer in [CheckConsumer::Requested, CheckConsumer::Write] {
@@ -858,8 +827,6 @@ async fn a_granted_request_whose_machine_reports_it_gone_settles_lost_for(consum
     assert_eq!(outcome["state"], "lost");
 }
 
-/// The machine resends the result it retained across the restart: the request
-/// adopts it, records exactly one observation, and settles `recorded`.
 #[tokio::test]
 async fn a_granted_request_adopts_its_retained_result_and_records_once() {
     for consumer in [CheckConsumer::Requested, CheckConsumer::Write] {
@@ -910,10 +877,6 @@ async fn a_granted_request_adopts_its_retained_result_and_records_once_for(
     );
 }
 
-/// The live write request adopting a lane whose recording contract still
-/// names a handle retention has since deleted: the evidence records
-/// unattached on the first attempt, the live request settles with it, and the
-/// retained result is released. Nothing is retried.
 #[tokio::test]
 #[serial_test::serial(smoke_recording_retries)]
 async fn a_retained_result_naming_a_retired_handle_records_unattached_without_retrying() {
@@ -965,11 +928,6 @@ async fn a_retained_result_naming_a_retired_handle_records_unattached_without_re
     );
 }
 
-/// A recording the recorder itself refuses (its id already names different
-/// immutable evidence, or the store rejects the write outright, whether the
-/// observation's own write or the claim settlement after it) can never
-/// succeed. It is not retried: the claim settles `lost` naming the refusal,
-/// and the request answers with that loss, never with a verdict.
 #[tokio::test]
 #[serial_test::serial(smoke_recording_retries)]
 async fn a_refused_recording_settles_the_request_lost_without_retrying() {
@@ -1075,12 +1033,9 @@ async fn a_refused_recording_settles_the_request_lost_without_retrying_for(
         retries.try_recv().is_err(),
         "{consumer:?} {fault:?}: a refusal is not retried"
     );
-    // Once the claim is lost, the executor's next resend of the result is
-    // acknowledged and dropped.
     assert_eq!(adopt(&orch, result(&orch)).await, Adoption::Unclaimed);
 }
 
-/// The machine's retained result for `REQUEST`, as its link resends it.
 fn resend(orch: &Orchestrator) {
     orch.fleet.handle_executor_message(
         REMOTE,
@@ -1093,8 +1048,6 @@ fn resend(orch: &Orchestrator) {
     );
 }
 
-/// Waits for the physical claim to leave every state that still holds the
-/// machine's result, and returns it.
 async fn until_claim_released(orch: &Orchestrator) -> claims::Claim {
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
@@ -1115,12 +1068,6 @@ async fn until_claim_released(orch: &Orchestrator) -> claims::Claim {
     .expect("the claim is released")
 }
 
-/// The fleet incident: an adopted lane whose request settled `failed` days
-/// ago, with its waiter left `running`. Rearming reads only open requests, so
-/// nothing would ever bind the lane, and the machine's resent result would sit
-/// held without a `ResultAck`, keeping its granted attempt (and its self-update)
-/// pinned forever. Boot withdraws the orphaned waiter whichever way the resend
-/// races it, and the result is recorded unowned and acknowledged.
 #[tokio::test]
 #[serial_test::serial(smoke_recording_retries)]
 async fn a_lane_whose_request_already_settled_is_released_at_boot() {
@@ -1185,12 +1132,6 @@ async fn a_lane_whose_request_already_settled_is_released_at_boot_for(
     );
 }
 
-/// An adopted request whose recording fails without the fleet settling its
-/// lane (here, a recording contract that disagrees with its grant, standing in
-/// for an observation write that exhausts its retries) settles `failed`. It
-/// withdraws its waiter as it does, so the held result is not stranded: the
-/// lane settles and the machine is acknowledged. A `write` request re-arms
-/// through its planned continuation, which withdraws on its own.
 #[tokio::test]
 #[serial_test::serial(smoke_recording_retries)]
 async fn an_adopted_request_that_fails_to_record_releases_its_lane() {
@@ -1225,13 +1166,6 @@ async fn an_adopted_request_that_fails_to_record_releases_its_lane() {
     );
 }
 
-/// The incident's boot: a `write` claim still open on its machine, whose
-/// request was settled and then deleted by retention, so no request row
-/// remains and its one consumer was cancelled. Nothing adopts it, yet the run
-/// completed at sealed coordinates. The resent result is recorded from the
-/// claim's own recording contract, unattached to the retired handle and
-/// without filing any request; the claim finishes, and the result is
-/// acknowledged exactly once.
 #[tokio::test]
 #[serial_test::serial(smoke_recording_retries)]
 async fn a_retained_result_with_no_consumer_left_is_recorded_unattached_and_acknowledged_once() {
@@ -1448,14 +1382,9 @@ async fn a_manual_consumer_withdrawn_before_result_keeps_its_cancelled_receipt_w
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn cadence_adoption_delivered_receipt_retries_physical_commit_before_ack() {
-    // The request consumers are withdrawn, so the cadence is the lane's last
-    // live consumer and its delivery is the one that finalizes the lane.
     shared_manual_grant(false, false, false, true, true).await;
 }
 
-/// A manual check grant for `second`, joined by that suite's main cadence,
-/// left running across a runner restart and then adopted from the retained
-/// remote result.
 async fn shared_manual_grant(
     reject_observation: bool,
     withdrawn_sibling: bool,
@@ -1691,8 +1620,6 @@ async fn shared_manual_grant(
     })
     .await
     .expect("the late cadence join is durably attached to the existing physical grant");
-    // A second cadence consumer of the same suite on the same grant, standing
-    // in for one that will commit its observation and then withdraw.
     let sibling_ref = "main_cadence:p:second:linux:withdrawn-sibling";
     if withdrawn_sibling {
         claims::insert_waiter(
@@ -1743,8 +1670,6 @@ async fn shared_manual_grant(
         })
         .await
         .expect("a detached manual consumer must commit cancellation before the result");
-        // The caller has already received its cancellation response; replaying
-        // the physical result must not overwrite that user-visible settlement.
         local
             .execute(
                 "UPDATE check_requests SET outcome_json=?2,commit_sha=?3,tree_hash=?4,input_hash=?5
@@ -1796,11 +1721,6 @@ async fn shared_manual_grant(
     .expect("shutdown releases old runner waiters without cancelling their remote grant");
     assert_no_release(&mut frames);
 
-    // Faults are installed while no runner is writing: the restarted runner's
-    // own adoption work holds write transactions, and DDL issued alongside it
-    // waits out the pool's busy timeout. Neither trigger can fire before the
-    // driver below, since nothing records an observation or finalizes the
-    // physical claim until then.
     let mut observation_hold = None;
     if reject_observation {
         observation_hold = Some(HeldConflict::hold(&local, 2).await);
@@ -1847,9 +1767,6 @@ async fn shared_manual_grant(
     assert_no_release(&mut restarted_frames);
     let mut sibling_observation = None;
     if withdrawn_sibling {
-        // Commit the grant's real observation, then withdraw the sibling
-        // consumer. A second boot must not turn its terminal receipt back into
-        // an adopter, while the still-active cadence consumer is delivered.
         let physical = claims::lookup(&local, REQUEST, ATTEMPT)
             .await
             .unwrap()
@@ -2157,12 +2074,6 @@ async fn shared_manual_grant(
     assert_eq!(ack_count, 1);
 }
 
-/// A remote `when: write` batch whose physical result reached the runner, but
-/// whose sole direct consumer was answered from the verdict cache instead: the
-/// write wave filters cache misses before it submits, then the shared engine
-/// resolves the cache again, and a hit leaves the parked batch outcome (and its
-/// direct consumer guard) unused. The completed physical attempt must still
-/// settle durably and be acknowledged, or the executor keeps it forever.
 #[tokio::test]
 async fn direct_write_check_answered_from_cache_still_settles_and_acks_its_physical_result() {
     direct_write_settlement(false, false).await;
@@ -2319,12 +2230,9 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         .await
         .unwrap();
     let orch = boot(home.path(), local.clone()).await;
-    // The test fleet's machines serve project `p`.
     let mut frames = orch.fleet.attach_reported_machine_for_test(REMOTE, &[]);
     let key: (String, String) = (REQUEST.into(), ATTEMPT.into());
 
-    // What the write wave registers before submitting (checks.rs, the
-    // non-pure-verdict arm of the planned batch submission).
     let mut template = claim("running", "write");
     template.consumer_ref = "write-job".into();
     template.project_id = "p".into();
@@ -2408,8 +2316,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     orch.fleet
         .set_result_ack_probe_for_test(Arc::new(move |request, attempt| {
             assert_eq!((request, attempt), (REQUEST, ATTEMPT));
-            // Runs synchronously before the frame is sent, on a separate
-            // checkout: only committed rows are visible here.
             let (settled, consumers) = cairn_core_base::storage::run_db_blocking(|| async {
                 let settled = claims::lookup(&probe_db, REQUEST, ATTEMPT)
                     .await
@@ -2468,8 +2374,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         if reject_settlement {
             local.execute_script("CREATE TRIGGER reject_direct_settlement BEFORE UPDATE OF state ON check_lane_adoptions WHEN NEW.state='cancelled' BEGIN SELECT RAISE(ABORT,'reject direct settlement'); END;").await.unwrap();
         }
-        // Aborting the submission removed its queue binding. The retained result
-        // must converge with bound ingest, not become generic no-adopter loss.
         orch.fleet.handle_executor_message(
             REMOTE,
             generation,
@@ -2518,7 +2422,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         return;
     }
 
-    // The remote formatter succeeded and reports one typed item outcome.
     orch.fleet.handle_executor_message(
         REMOTE,
         generation,
@@ -2550,8 +2453,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     );
     assert_no_release(&mut frames);
 
-    // The wave parks the item with its direct guard (checks.rs, after
-    // `submit_write_check_batch`), exactly as production does.
     let (mut items, delta) =
         split_write_check_batch_outcome(executed.outcome, &executed.account, 1);
     assert!(delta.is_none());
@@ -2569,8 +2470,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         items.into_iter().enumerate().collect(),
     ));
 
-    // The race: another lane recorded a reusable verdict for the same input
-    // after the wave's miss filter and before the engine's cache phase.
     let configured: CheckCommand = serde_yaml::from_str(
         "command: \"echo smoke\"\nexecutor: {requiredToolchains: [bun, rust]}\n",
     )
@@ -2632,7 +2531,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         batched_results.lock().unwrap().contains_key(&0),
         "the cache hit left the physical item outcome untaken"
     );
-    // The wave ends; its parked outcomes (and their direct guard) drop unused.
     drop(batched_results);
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -2652,9 +2550,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         .evidence
         .as_deref()
         .is_some_and(|e| e.contains("live consumer dropped")));
-    // Whatever settles the physical row may do so together with the
-    // withdrawal; while it still reads `running`, nothing may have released
-    // the executor's retained result.
     let physical = claims::lookup(&local, REQUEST, ATTEMPT)
         .await
         .unwrap()
@@ -2673,8 +2568,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
         }
     }
 
-    // The completed physical attempt has no consumer left and its result is in
-    // hand: it must settle durably and then be acknowledged exactly once.
     let acked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(ExecutorMessage::ResultAck {
@@ -2707,7 +2600,6 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
     assert_eq!(acked.unwrap(), key);
     assert_eq!(physical.unwrap().state, "cancelled");
     assert_eq!(acks.load(Ordering::SeqCst), 1);
-    // No debt remains in memory or in the open-claim scan a restart reads.
     orch.fleet.assert_check_settlement_drained_for_test(&key);
     assert!(claims::open(&local)
         .await
@@ -2817,11 +2709,6 @@ impl Drop for RetryListener {
     }
 }
 
-/// Holds one row of `fixture_conflict` in an open transaction, so a trigger
-/// body that writes that row fails the guarded write with the engine's own
-/// write-write conflict, which the recorders retry, until [`Self::release`].
-/// A `RAISE` reports a constraint failure, which they rightly treat as a
-/// refusal.
 pub(super) struct HeldConflict(cairn_db::storage::TrackedConnection);
 
 impl HeldConflict {
@@ -2962,8 +2849,6 @@ pub(super) async fn next_submission_frame(
     })
 }
 
-/// The executor's mutation is authoritative even when the runner crashes before
-/// journaling it. A new runner adopts that exact retained result, not a new fix.
 #[tokio::test]
 async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_regrant() {
     use crate::execution::checks::requests;
@@ -3044,8 +2929,6 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         .await
         .unwrap();
 
-    // Search is process-scoped in this fixture; reuse its writer while the
-    // aborted old driver releases its last Orchestrator clone asynchronously.
     let second = Orchestrator::builder(
         db,
         Arc::new(TestServicesBuilder::new().build()),

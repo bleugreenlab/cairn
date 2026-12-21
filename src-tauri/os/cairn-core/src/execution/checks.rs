@@ -1,82 +1,9 @@
-//! Synchronous `when:write` project-check runner.
-//!
-//! A committing `write`/`run` that seals a source-touching commit calls
-//! [`run_write_checks_after_seal`] right after the seal. It loads the project's
-//! `checks` contract, computes the node's changed files, selects the affected
-//! `when:write` checks, and runs each one to completion against the sealed
-//! commit — streaming its output live into the originating tool's transcript and
-//! returning a compact inline pass/fail line. A cache hit returns the stored
-//! verdict without re-running.
-//!
-//! ## One commit: the one the write sealed
-//!
-//! Everything a wave reads comes from the commit the triggering call sealed: the
-//! `checks` contract that commit declares in its own `.cairn/config.yaml`
-//! ([`checks_contract_at_commit`], CAIRN-3333), the changed-file set, impact-glob
-//! matching, the cache tree hash, and the tree the slot materializes. The caller
-//! names that commit through [`WriteCheckTarget`]; a `write` prepares against the
-//! branch's pre-write tip, so its resolution alone would evaluate the parent.
-//!
-//! ## Scope
-//!
-//! Only the `when:write` cadence runs here; `when:review` runs at turn-end
-//! ([`crate::execution::checks_turn_end`]). A check passes iff its
-//! command exits `0` — output parsing ([`crate::execution::check_parsers`]) is
-//! pure enrichment (failing test names + excerpt) and never changes a verdict;
-//! a spawn error or sandbox denial is a clear failure, never a silent pass.
-//! Placeholder selectors narrow to the delta since the check's last PASSING
-//! baseline and fall back to the cumulative branch diff on any uncertainty (see
-//! `baseline_delta_changed_files`). Checks are invoked through the `run` verb's
-//! process machinery directly (not `run_one`), so a sandbox-blocked syscall
-//! surfaces as a failed exit rather than an interactive fence prompt.
-//!
-//! ## Requests, ordering, and the fold
-//!
-//! Every affected cache-MISS check is its own request for one suite. It carries
-//! no cell affinity: the executor sends each request to the cell where its
-//! command class most recently completed. Cache hits are resolved before
-//! admission, so an all-hit cadence acquires no cell.
-//!
-//! Checks declared `fixes: true` run FIRST, chained in plan order: each is a
-//! change-returning request on the commit the previous
-//! fixer's fold landed, so it sees every rewrite before it. A fixer's delta is
-//! published as a commit of its own before the next fixer runs, and the wave
-//! re-keys onto that commit (`rekey_wave_onto_fix`).
-//!
-//! Every other check is a verdict, reproducible from the commit alone. Once
-//! the chain ends, the verdicts are submitted concurrently as pure-verdict
-//! requests ([`submit_planned_check`]) on the commit it ended at, so each is
-//! about the tree that lands and each is recorded the moment its own request
-//! settles. What a verdict writes to the tree is discarded and reported with
-//! its result, never folded: only a declared fixer's rewrite lands.
-//!
-//! Each check executes at most once per commit. Only an answer a later fold
-//! demonstrably invalidated ([`verdict_survives_fix`]) runs again: an earlier
-//! fixer whose inputs a later fixer rewrote, or a lane answered from the cache
-//! before a fold touched its inputs. A fixer's re-run never folds; a second
-//! rewrite is reported as non-convergent.
-//!
-//! ## Cache key
-//!
-//! Each check's verdict is keyed by [`check_result_key`]: the impact-filtered
-//! sealed-tree content, configured command, platform, and cached toolchain
-//! identity. A commit that changed none of a check's inputs — a doc-only commit
-//! landing after a source commit — hits the cache even though the whole-tree hash moved, so the
-//! check is not re-run. A check with no `impact` globs keeps whole-tree keying
-//! ([`cairn_core_base::jj::sealed_tree_hash`]). The row also stores that whole-tree hash and
-//! re-stamps it on every evaluation (run OR hit), so the `/checks` listing — which
-//! looks rows up by whole-tree hash — still surfaces every applicable check at the
-//! current tree. If the sealed tree can't be read, an impact-scoped check falls
-//! back to whole-tree keying: conservative (re-runs on any change), never a false
-//! reuse.
-
 use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-// Isolated checks carry their configured executor selector into the immutable request.
 use crate::config::project_settings::{
     CheckCommand, CheckPolicy, CheckResourceClass, CheckWhen, ChecksContract,
 };
@@ -256,28 +183,6 @@ fn resolve_full_tree_plans(
         .collect()
 }
 
-/// The plan a manual run of `check_name` executes at a sealed tree, and the key
-/// its verdict is looked up, reused, and recorded under.
-///
-/// With `related` (the changes since the judged commit's merge-base with its
-/// integration target, for a request that did not name the full suite), the
-/// plan is the one the branch's review lane makes from the same change set
-/// ([`plan_checks`]), when that plan narrows the check. Its command names the
-/// selected changed files, so its key, the executed command's like every
-/// review lane's (see [`key_review_tree_plans`]), names the change set it was
-/// selected from: it answers only a run with that change set at that tree,
-/// never a whole-suite question, and a review lane at the same head and base
-/// shares it.
-///
-/// Otherwise the run is the check's WHOLE suite, keyed by the command it
-/// executed, the rule main-health applies. That covers a revision its target
-/// already contains (a `--branch main` baseline diffs main against itself,
-/// which selects nothing), a request that named the full suite, and a plan the
-/// planner widened. For a placeholder-free check the executed command is the
-/// configured one, so its key equals [`check_input_hash`]; for a selector check
-/// it differs, which keeps a partial verdict from answering a whole-suite
-/// question.
-// Each argument is a distinct, already-resolved fact about this one run.
 #[allow(clippy::too_many_arguments)]
 fn manual_check_plan(
     checks: &HashMap<String, CheckCommand>,
@@ -298,9 +203,6 @@ fn manual_check_plan(
     let related = related
         .filter(|changed| !changed.is_empty())
         .and_then(|changed| plan_checks(&one, inputs, changed, &expected_toolchain).pop());
-    // A branch change the suite's inputs miss is not this suite's question: its
-    // review lane skips it, and a whole-suite run here would verify nothing
-    // about the change. Answered with no verdict, never a green (tenet 695).
     if related.as_ref().is_some_and(|plan| !plan.applies) {
         return Err(not_applicable_to_change(check_name));
     }
@@ -334,8 +236,6 @@ fn manual_check_plan(
     Ok((plan, key))
 }
 
-/// Why a branch request whose change touches none of the suite's inputs ran
-/// nothing, and how to run the whole suite anyway.
 pub(crate) fn not_applicable_to_change(check_name: &str) -> String {
     format!(
         "no tests selected: this change touches none of {check_name}'s inputs, so the check \
@@ -345,19 +245,8 @@ pub(crate) fn not_applicable_to_change(check_name: &str) -> String {
     )
 }
 
-/// The line a producer script wrote to say how its process failed
-/// (`nonDiagnosticFailureMessage` in scripts/lib/rust-process-outcome.ts):
-/// `<MARKER>: <tool> exited <code> on <host>` at the start of a line, then
-/// `Cause (verbatim):`. A marker quoted anywhere else (a test named after it,
-/// a fixture echoed to stdout) is evidence about nothing.
-///
-/// A prerequisite step exits with the code its line states
-/// (`prerequisiteFailureReport`), so its marker also needs the run's exit code
-/// to be that code, as `CAIRN_INFRASTRUCTURE_EXIT` needs exit 75: a quoted
-/// prerequisite failure must never make a red unreusable. The other markers
-/// state the inner tool's code, which the script may exit past (a targeted
-/// selection that matched nothing exits its own code), so only their shape
-/// binds them.
+// WHY: the marker line shape is written by `nonDiagnosticFailureMessage` and
+// `prerequisiteFailureReport` in scripts/lib/rust-process-outcome.ts.
 fn producer_failure_marker(
     lines: &[&str],
     exit_code: Option<i32>,
@@ -390,8 +279,6 @@ fn attach_executor_provenance(
     let Some(classification) = classification.as_mut() else {
         return;
     };
-    // Every kind that is a fact about the machine rather than the tree names
-    // the machine, so the reader knows where to look.
     if matches!(
         classification.kind,
         CheckFailureKind::Infrastructure
@@ -408,12 +295,8 @@ fn attach_executor_provenance(
     }
 }
 
-/// What [`attach_executor_provenance`] appends before the machine's name.
 const EXECUTOR_PROVENANCE: &str = " on executor";
 
-/// A reason without the machine [`attach_executor_provenance`] named. The lane
-/// breaker signs how a run failed, and the same deterministic failure on two
-/// machines must sign the same, or it never reaches the breaker's bound.
 fn without_executor_provenance(reason: &str) -> &str {
     reason
         .rsplit_once(EXECUTOR_PROVENANCE)
@@ -426,19 +309,6 @@ fn without_executor_provenance(reason: &str) -> &str {
         .map_or(reason, |(reason, _)| reason)
 }
 
-/// The base-relative inputs a check script needs, carried in the request itself.
-///
-/// Every cadence ships these rather than leaving a script to ask the checkout for
-/// its integration base: the cell a check lands on may be a remote detached
-/// checkout with no base ref at all, and a script that resolves its base from git
-/// can then only answer for the colocated cell. The fleet turns each `*_CONTENT`
-/// entry into a file named by the script-facing variable
-/// (`cairn_fleet::check_declaration::check_process_batch`), which `scripts/lib/check-base.ts` reads.
-///
-/// The changed-file entry is present even when the diff is empty. The runner
-/// computed that diff, and an empty one is an answer, not an absence: omitting it
-/// would send the script back to the checkout's refs, which is the gap this
-/// transport exists to close.
 pub(crate) fn check_transport_env(
     changed: &[GraphFileChange],
     base_content: Option<String>,
@@ -454,13 +324,6 @@ pub(crate) fn check_transport_env(
     env
 }
 
-/// Every path a change set names, sorted and unique: what the changed-file
-/// transport carries, and what a base-relative key folds ([`change_identity`]).
-///
-/// A rename names its destination AND its source. A check judging what the
-/// change added needs the new path, and one judging what it removed needs the
-/// old: the diff from a fork point reports a rename only when the source
-/// existed at the base, so that source is a file the change deleted.
 pub(crate) fn transport_paths(changed: &[GraphFileChange]) -> BTreeSet<&str> {
     changed
         .iter()
@@ -471,21 +334,10 @@ pub(crate) fn transport_paths(changed: &[GraphFileChange]) -> BTreeSet<&str> {
         .collect()
 }
 
-/// Whether a check compares the executor protocol against its base, and so needs
-/// the base-content bundle in its transport.
 pub(crate) fn needs_executor_base_content(check_name: &str) -> bool {
     check_name == EXECUTOR_PROTOCOL_CHECK
 }
 
-/// The environment of each process in a write-check batch: the build slot's own
-/// environment plus the change transport.
-///
-/// The transport belongs to the processes alone. Every lane that runs a check
-/// reads it from the item (the fleet spills it into batch files, the impact
-/// slice into scratch files), and the cell request's environment is launch
-/// context the executor never hands a batch process. A second copy on the
-/// request is megabytes of executor base content carried for nothing, and on a
-/// lane that overlays the two it is a second copy to spill.
 fn write_check_transport_env(
     cell_env: &[(String, String)],
     transport: Vec<(String, String)>,
@@ -505,8 +357,6 @@ fn write_check_planning_infrastructure_failure(error: &str) -> String {
 pub(crate) enum CommitChecksContractError {
     Missing,
     NoChecks,
-    /// The project is untrusted, so no check it declares is in force; the
-    /// payload is the checkout, for the reason the refusal gives.
     Untrusted(std::path::PathBuf),
     Read(String),
     InvalidUtf8(String),
@@ -625,12 +475,6 @@ impl std::fmt::Debug for TemporaryCheckRef {
     }
 }
 
-/// The `refs/cairn/checks/*` refs a check batch in this process still needs.
-///
-/// A check request's id is minted per batch and never persisted, so the
-/// database cannot say whether a check ref is still in use. This set can: a ref
-/// enters it when its batch publishes it and leaves when the batch retires it
-/// or gives up retiring it. The ref-store sweep retires only refs outside it.
 static HELD_CHECK_REFS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -645,15 +489,11 @@ fn release_check_ref(reference: &str) {
     HELD_CHECK_REFS.lock().unwrap().remove(reference);
 }
 
-/// Whether a check batch in this process still holds `reference`.
 pub(crate) fn check_ref_is_held(reference: &str) -> bool {
     HELD_CHECK_REFS.lock().unwrap().contains(reference)
 }
 
 impl TemporaryCheckRef {
-    /// Hand the ref to the retirement sweeper. It stays held, and so out of
-    /// the ref-store sweep's reach, until it is actually deleted or the
-    /// sweeper gives up on it.
     fn retire(&mut self) {
         if !self.armed {
             return;
@@ -678,7 +518,6 @@ impl Drop for TemporaryCheckRef {
     }
 }
 
-/// One released check ref waiting to be deleted.
 #[derive(Debug, Clone)]
 struct CheckRefRetirement {
     repository: std::path::PathBuf,
@@ -687,12 +526,9 @@ struct CheckRefRetirement {
     attempts: u32,
 }
 
-/// Released check refs per project store, and the sweep that will delete them.
 #[derive(Default)]
 struct PendingRetirements {
     refs: Vec<CheckRefRetirement>,
-    /// Alive exactly as long as the store's sweep is (see [`CheckRefSweepLease`]).
-    /// Dead means no sweep will see `refs`, so the next release starts one.
     sweep: std::sync::Weak<()>,
 }
 
@@ -700,9 +536,6 @@ static RETIRING_CHECK_REFS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<std::path::PathBuf, PendingRetirements>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// The pending-retirement table, whoever panicked while holding it: the table
-/// is valid between every statement that touches it, and the sweep's lease
-/// must reach it while unwinding.
 fn retiring_check_refs(
 ) -> std::sync::MutexGuard<'static, HashMap<std::path::PathBuf, PendingRetirements>> {
     RETIRING_CHECK_REFS
@@ -710,20 +543,9 @@ fn retiring_check_refs(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A store's one live sweep of released check refs.
-///
-/// Made before the sweep is spawned and moved into it, so it is dropped with
-/// the sweep however the sweep ends: finished, panicked, or dropped unpolled or
-/// mid-await because the runtime it ran on went away. Dropping it gives every
-/// ref the sweep took but did not settle back to the store's pending list and
-/// marks the store as having no sweep, so the next release starts one. Without
-/// it a dropped sweep left its store marked as swept for the life of the
-/// process: every later release queued behind a sweep that would never come,
-/// each ref still held and so out of the ref-store sweep's reach as well.
 struct CheckRefSweepLease {
     store_dir: std::path::PathBuf,
     alive: Arc<()>,
-    /// Taken from pending and neither deleted nor given up on yet.
     in_flight: Vec<CheckRefRetirement>,
 }
 
@@ -732,7 +554,6 @@ impl Drop for CheckRefSweepLease {
         let unfinished = std::mem::take(&mut self.in_flight);
         let mut all = retiring_check_refs();
         let Some(pending) = all.get_mut(&self.store_dir) else {
-            // A sweep that ran out of work removed the entry itself.
             return;
         };
         if !unfinished.is_empty() {
@@ -750,17 +571,11 @@ impl Drop for CheckRefSweepLease {
     }
 }
 
-/// How long released refs accumulate before one deletion retires them all.
-/// Every deletion takes `packed-refs.lock`, which jj exports inside the store
-/// lock contend for, so a burst of releases is better paid for once.
 #[cfg(not(test))]
 const CHECK_REF_RETIRE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(3);
 #[cfg(test)]
 const CHECK_REF_RETIRE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
 
-/// Rounds a ref is retried before it is left for the ref-store sweep. Each
-/// round is already patient with `packed-refs.lock`, so a ref that fails five
-/// has met something waiting cannot fix.
 const CHECK_REF_RETIRE_ATTEMPTS: u32 = 5;
 
 #[cfg(test)]
@@ -770,15 +585,10 @@ static CHECK_REF_RETIRE_TRANSACTIONS: std::sync::LazyLock<
 
 fn retire_check_ref(orch: &Orchestrator, store_dir: &Path, retirement: CheckRefRetirement) {
     if let Some(sweep) = queue_check_ref_retirement(orch, store_dir, retirement) {
-        // On the orchestrator's runtime, never the caller's. A ref is often
-        // released from a destructor while the task holding it is dropped, and
-        // the caller's runtime may be the very one going away.
         orch.spawn_detached(sweep);
     }
 }
 
-/// Queue `retirement` for deletion, returning the sweep to start when the store
-/// has no live one.
 fn queue_check_ref_retirement(
     orch: &Orchestrator,
     store_dir: &Path,
@@ -802,12 +612,6 @@ fn queue_check_ref_retirement(
     Some(sweep_retiring_check_refs(orch.clone(), lease))
 }
 
-/// Delete the store's released check refs in batches until none are left.
-///
-/// Not a store-lock operation in substance — jj never sees `refs/cairn/checks/*`
-/// — but deleting takes `packed-refs.lock`, and taking it under one Background
-/// acquisition keeps the deletion from contending with the jj exports that run
-/// inside the lock, while letting any foreground work go first.
 async fn sweep_retiring_check_refs(orch: Orchestrator, mut lease: CheckRefSweepLease) {
     let store_dir = lease.store_dir.clone();
     loop {
@@ -840,8 +644,6 @@ async fn sweep_retiring_check_refs(orch: Orchestrator, mut lease: CheckRefSweepL
         for (repository, refs) in by_repository {
             let _phase = guard.phase(format!("delete {} check refs", refs.len()));
             let failures = delete_check_refs(&repository, refs).await;
-            // What this repository's deletion settled leaves the lease now; the
-            // failures stay in it until they are queued again below.
             lease.in_flight.retain(|retirement| {
                 retirement.repository != repository
                     || failures
@@ -872,9 +674,6 @@ async fn sweep_retiring_check_refs(orch: Orchestrator, mut lease: CheckRefSweepL
                 );
                 retry.push(retirement);
             } else {
-                // Released rather than leaked: once no batch holds the ref, the
-                // ref-store maintenance sweep (`vcs_maintenance`) retires it on
-                // its next prune of this store.
                 release_check_ref(&retirement.reference);
                 log::warn!(
                     "sealed check ref {} was not removed after {CHECK_REF_RETIRE_ATTEMPTS} \
@@ -885,18 +684,12 @@ async fn sweep_retiring_check_refs(orch: Orchestrator, mut lease: CheckRefSweepL
                 );
             }
         }
-        // Queue the retries and let go of the batch in one step, so no instant
-        // has a ref in neither place.
         let mut all = retiring_check_refs();
         all.entry(store_dir.clone()).or_default().refs.extend(retry);
         lease.in_flight.clear();
     }
 }
 
-/// Delete `refs` from `repository` in one ref transaction, each against the
-/// commit it was published at. One stale entry fails the whole transaction,
-/// so a failed batch falls back to deleting each ref alone. Returns the refs
-/// that could not be deleted, with why.
 async fn delete_check_refs(
     repository: &Path,
     refs: Vec<CheckRefRetirement>,
@@ -944,23 +737,6 @@ async fn delete_check_refs(
     failed
 }
 
-/// Write a ref into the check repository, patiently.
-///
-/// Every ref transaction against a project's shared Git repository contends for
-/// one `packed-refs.lock`. This pair — publishing a sealed check commit's
-/// reference and retiring it — is the leg whose lost race discards verdicts that
-/// were already computed, so it waits that contention out and heals a lock it
-/// can prove abandoned. The ceremony lives in `jj/packed_refs.rs`.
-///
-/// Read-only plumbing (`rev-parse`, `cat-file -e`) deliberately keeps calling
-/// [`git_check_output`] directly: it never takes the lock, so patience there
-/// would only delay reporting a genuine failure.
-///
-/// Callers here already hold the managed store lease, acquired with a 600s
-/// timeout. Spending up to 30s of that lease waiting for `packed-refs.lock` is
-/// deliberate: the lease bounds how long one check batch may own the store, the
-/// patience bounds how long a single ref write inside it waits, and the lease is
-/// twenty times the wait. A ref write that waits can never outlive its lease.
 async fn git_check_ref_write(
     repository: &Path,
     args: &[&str],
@@ -987,9 +763,6 @@ async fn git_check_ref_write(
     .await
 }
 
-/// Run synchronous git plumbing on the blocking pool. Check publication is
-/// reached from async tasks, and a `git` subprocess waited on inline would hold
-/// a runtime worker for as long as the process runs.
 async fn off_worker<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -1073,10 +846,6 @@ async fn publish_check_commit_ref_with_verifier<F>(
 where
     F: FnOnce(&Path, &str) -> Result<String, String> + Send + 'static,
 {
-    // No store lock: jj never imports `refs/cairn/checks/*`, creating a loose
-    // ref takes no `packed-refs.lock`, and the ref-store sweep and git gc both
-    // already run outside the store lock. The create is an old-value compare,
-    // so it cannot clobber anything.
     let object_repository = repository.to_path_buf();
     let object = format!("{commit}^{{commit}}");
     off_worker(move || {
@@ -1096,8 +865,6 @@ where
         "publish sealed check commit reference",
     )
     .await?;
-    // Arm the cleanup obligation immediately after publication. Every later
-    // path, including Drop, hands the ref to the retirement sweeper.
     hold_check_ref(&reference);
     let mut temporary_ref = TemporaryCheckRef {
         orch: orch.clone(),
@@ -1133,7 +900,6 @@ pub(crate) enum CheckAdoptionResultShape {
     Single,
 }
 
-/// The logical owner of a check, independent of its scheduling priority or log label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckConsumer {
@@ -1141,9 +907,6 @@ pub enum CheckConsumer {
     Write,
     TurnEnd,
     MainCadence,
-    /// A merge-queue batch lane (tenet 1547). Filed and aborted only by the
-    /// merge-queue coordinator; never superseded, never joined to another
-    /// consumer's execution.
     MergeQueue,
 }
 
@@ -1169,7 +932,6 @@ impl CheckConsumer {
     }
 }
 
-/// Producer authority travels with the immutable plan; diagnostic streams carry none.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CheckProducer {
     pub(crate) consumer: CheckConsumer,
@@ -1187,8 +949,6 @@ impl CheckProducer {
     }
 }
 
-/// The immutable recording contract of an item actually granted to a machine.
-/// Recording a retained partial run must not replan it as a whole-suite run.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "StoredCheckAdoptionRecordingPlan")]
 pub struct CheckAdoptionRecordingPlan {
@@ -1202,15 +962,12 @@ pub struct CheckAdoptionRecordingPlan {
     pub(crate) input_hash: String,
     pub(crate) job_id: String,
     pub(crate) tool_use_id: String,
-    // Process environments may contain credentials. A retained result carries
-    // its own verdict-environment hash, so raw values never enter the journal.
+    // WHY: process environments may carry credentials; the journal keeps only
+    // the verdict-environment hash.
     #[serde(skip)]
     pub(crate) effective_env: Vec<(String, String)>,
 }
 
-/// Prior journals named an InTree defining commit explicitly. Only that known
-/// provenance can be promoted; neither evaluated code nor today's source fills
-/// an absent governing revision.
 #[derive(serde::Deserialize)]
 struct StoredCheckAdoptionRecordingPlan {
     producer: CheckProducer,
@@ -1304,30 +1061,13 @@ pub struct PlannedCheckBatchItem {
     pub verdict_environment_names: Vec<String>,
     pub timeout_ms: u64,
     pub executor: Option<ExecutorSelector>,
-    /// The platforms whose answer counts as this check's verdict, resolved by
-    /// [`crate::execution::check_identity::verdict_platforms`]. Carried onto the
-    /// submission so placement can only choose a machine the project gates on.
     pub verdict_platforms: Vec<String>,
-    /// Legacy project metadata retained for configuration compatibility. CPU
-    /// demand does not participate in admission; the learned memory profile does.
     pub resource_class: CheckResourceClass,
-    /// Every suppression counter this item is live against, resolved by
-    /// [`plan_infra_scopes`] alongside the array the result path is given.
-    /// Carried on the item so the reservation that refuses it and the row a
-    /// returning failure writes can only ever name the same counters.
     pub infra_scopes: InfraScopes,
-    /// The machines this item must not land on: any its caller rules out (a
-    /// publication leg steering away from machines of the wrong architecture),
-    /// plus those whose environment counter for it is spent, which only
-    /// [`reserve_batch_items`] knows because only the reservation reads the
-    /// counters.
     pub avoid_executor_ids: Vec<String>,
 }
 
 pub(crate) type CheckGroupResults = HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>>;
-/// The members a completion failed to record durably. A completion wrapped by
-/// `complete_each_member_once` offers them again with the next call that
-/// carries them, rather than counting them answered.
 pub(crate) type CheckGroupUnrecorded = std::collections::HashSet<usize>;
 pub(crate) type CheckGroupCompletion = Arc<
     dyn for<'a> Fn(
@@ -1337,18 +1077,8 @@ pub(crate) type CheckGroupCompletion = Arc<
         + Sync,
 >;
 
-/// How a member's `not_recorded` reason begins when its observation row could
-/// not be written: a failure to persist, not a decision about the verdict.
 pub(crate) const OBSERVATION_WRITE_FAILED: &str = "the observation write failed: ";
 
-/// One check suite, on one revision, asked of the fleet.
-///
-/// A check request carries exactly one suite, so it is placed, priced and
-/// recorded by itself: no caller can compose two suites into one cell, and a
-/// suite's verdict lands when its own request settles rather than with a
-/// slower sibling's. Callers that want several verdicts submit several
-/// requests concurrently. [`submit_planned_check`] asks for a verdict;
-/// a write lane can ask for a fixer whose changes come back.
 #[derive(Clone)]
 pub struct PlannedCheckRequest {
     pub producer: CheckProducer,
@@ -1363,11 +1093,8 @@ pub struct PlannedCheckRequest {
     pub item: PlannedCheckBatchItem,
     pub run_context: Option<RunContext>,
     pub status_board: Option<CheckStatusBoard>,
-    /// Awaited with the request's result before it is returned.
     pub on_complete: Option<CheckGroupCompletion>,
-    /// See [`PlannedCheckBatchRequest::seat`].
     pub seat: cairn_fleet::seat::CheckSeat,
-    /// See [`PlannedCheckBatchRequest::publication`].
     pub publication: Option<crate::fleet::PublicationCustody>,
 }
 
@@ -1395,13 +1122,6 @@ impl PlannedCheckRequest {
     }
 }
 
-/// The carrier every submission is planned through. Every check suite is
-/// asked for as a [`PlannedCheckRequest`], which becomes a one-item carrier.
-/// Built directly only for base-advance regeneration
-/// ([`submit_regeneration_lease`]): its 'regenerate' and 'regenerate check'
-/// commands run in order in one cell ([`MutationPolicy::AllowDelta`]) because
-/// the second must see what the first wrote, and their combined changes come
-/// back. No check caller composes two suites into one of these.
 #[derive(Clone)]
 pub(crate) struct PlannedCheckBatchRequest {
     pub project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
@@ -1418,20 +1138,8 @@ pub(crate) struct PlannedCheckBatchRequest {
     pub run_context: Option<RunContext>,
     pub mutation_policy: MutationPolicy,
     pub status_board: Option<CheckStatusBoard>,
-    /// Awaited with the batch's results before they are returned.
     pub on_group_complete: Option<CheckGroupCompletion>,
-    /// How this batch waits for room among other waiting work (tenet 1502),
-    /// and the question it answers when it answers a standing one.
-    ///
-    /// A standing question is work whose whole point is to hold one answer
-    /// current: default-branch attestation above all, where each new tip is a
-    /// newer answer to the same question and must replace its predecessor
-    /// rather than run beside it. One-off work asks its question once and is in
-    /// competition with nothing; a deliberate one-off request also waits
-    /// behind every other kind of work.
     pub seat: cairn_fleet::seat::CheckSeat,
-    /// Set for a publication leg: placement offers it by role, and only to a
-    /// measured publisher when it carries the release secret.
     pub publication: Option<crate::fleet::PublicationCustody>,
 }
 
@@ -1500,14 +1208,8 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_fleet::check_declaration::RequestedSelection;
 use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
 
-/// Legacy configured duration value for the mid-turn `when:write` cadence.
-/// Retained while the schema still accepts `timeout`; check batches discard it
-/// before execution because elapsed time has no termination authority.
 const DEFAULT_WRITE_CHECK_TIMEOUT_MS: u32 = 600_000;
-/// Legacy configured duration value for the turn-end `when:review` cadence.
-/// It remains part of contract parsing but cannot kill a check.
 pub(crate) const DEFAULT_REVIEW_CHECK_TIMEOUT_MS: u32 = 1_800_000;
-/// Legacy normalization ceiling for the accepted `timeout` configuration value.
 const MAX_CHECK_TIMEOUT_MS: u32 = 3_600_000;
 
 const EXECUTOR_PROTOCOL_CHECK: &str = "executor-protocol";
@@ -1557,9 +1259,6 @@ fn executor_base_content_paths(
     changed: &[GraphFileChange],
 ) -> BTreeSet<String> {
     let mut paths = BTreeSet::from([policy.protocol_source.clone()]);
-    // Over every path the changed-file transport names, a rename's source
-    // included: the script judges what a rename removed from a wire path too,
-    // and a source with no entry here reads to it as missing evidence.
     for path in transport_paths(changed)
         .into_iter()
         .filter(|path| {
@@ -1587,7 +1286,6 @@ fn executor_base_content_paths(
     paths
 }
 
-/// The exact path/blob pairs the transport ships, including absent base paths.
 fn executor_base_content_entries(
     _jj: &JjEnv,
     repository: &Path,
@@ -1639,9 +1337,6 @@ fn executor_base_content_bundle(
     serde_json::to_string(&content).map_err(|error| format!("serialize base content: {error}"))
 }
 
-/// Normalize the legacy `timeout` configuration value. This value may still
-/// travel through planning for mixed-version compatibility, but
-/// `cairn_fleet::check_declaration::check_process_batch` replaces it with the unbounded sentinel.
 pub(crate) fn resolve_check_timeout_ms(check: Option<&CheckCommand>, default_ms: u32) -> u32 {
     match check.and_then(|c| c.timeout) {
         Some(secs) => secs.saturating_mul(1000).min(MAX_CHECK_TIMEOUT_MS),
@@ -1649,28 +1344,19 @@ pub(crate) fn resolve_check_timeout_ms(check: Option<&CheckCommand>, default_ms:
     }
 }
 
-/// Host-ended compiles from the fleet, shortened, shared by the store's
-/// classifier tests and the main cadence's so both halves are held to the
-/// same specimens.
 #[cfg(test)]
 pub(crate) mod host_ended_compile_specimens;
 
-/// Git dependency fetches that failed for want of a credential, shared by the
-/// classifier's tests so every signature is held to the same assertions.
 #[cfg(test)]
 pub(crate) mod git_credential_fetch_specimens;
 
 use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONFIG_REL_PATH};
 use crate::config::tree_readers::ObjectRepoTree;
 
-/// The configuration sealed for a check, independently of evaluated code.
-/// InTree definitions name their code commit; Workspace definitions and effective
-/// preparation name one retained store snapshot acquired before planning.
 #[derive(Debug, Clone)]
 pub(crate) struct CommitChecksContract {
     pub(crate) contract: ChecksContract,
     pub(crate) governing_revision: cairn_config::project_source::ConfigRevision,
-    /// Only Workspace checks seal preparation; InTree retains Live preparation.
     pub(crate) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
 }
 
@@ -1695,10 +1381,6 @@ impl CommitChecksContract {
     }
 }
 
-/// The one shape a Workspace seal takes: preparation and runner declarations
-/// read from the same retained store snapshot, named by its SHA. Dispatch runs
-/// this preparation and hands these declarations to the command, and never
-/// reloads HEAD or reads the checkout's `.cairn/config.yaml` for either.
 fn workspace_check_config(
     project_id: &str,
     sha: &str,
@@ -1715,19 +1397,6 @@ fn workspace_check_config(
     }
 }
 
-/// Seal the selected Workspace snapshot for a verdict no configured check
-/// declares: a workflow checkpoint, a regeneration lease, a publication leg.
-///
-/// Such a command has no checks contract to seal through, but it runs in the
-/// same prepared cell and may invoke the same scoped runners, which read
-/// `extraInputs`. So it is sealed exactly as a configured lane is: one store
-/// snapshot supplies both preparation and runner declarations, captured here
-/// once, before submission. A store that declares no `extraInputs` seals an
-/// empty set, which runners honour rather than falling back to the checkout.
-/// And as for a configured lane, the evaluated tree at `commit` must carry a
-/// runner helper that honours sealed declarations; one that predates them
-/// would read the checkout's file instead, so it is refused.
-/// `None` for an InTree project, whose commands keep live preparation.
 pub(crate) async fn seal_workspace_command(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1761,7 +1430,6 @@ pub(crate) async fn seal_workspace_command(
             &blobs,
         ))?;
         let source = context.source();
-        // A Workspace source ignores the revision: it is the pinned snapshot.
         let resolved = resolve(&source, Revision::Live).map_err(|error| {
             format!(
                 "read the Workspace configuration of project {}: {error}",
@@ -1797,23 +1465,6 @@ pub(crate) async fn seal_workspace_command(
     .map_err(|error| format!("Workspace seal task failed: {error}"))?
 }
 
-/// Load the `checks` contract DECLARED BY an immutable commit.
-///
-/// The bytes come out of the commit's own tree through the git object database,
-/// so no checkout is materialized and no live file can influence the answer. A
-/// missing, unreadable, invalid, or check-less `.cairn/config.yaml` in that
-/// commit means exactly what an absent contract has always meant: nothing is
-/// selected. There is deliberately NO fallback to the project checkout — falling
-/// back is what let a check defined only on one agent branch execute inside a
-/// sibling job's cadence against the sibling's tree (CAIRN-3333).
-///
-/// `object_repository` is the path holding the git object database (the project
-/// checkout); jj writes every sealed commit into it, so a branch commit that was
-/// never checked out anywhere is still readable here.
-///
-/// It is also what trust is asked of: an untrusted project's checks are not in
-/// force at any commit, so every cadence, manual run and gate that reads a
-/// contract here finds none to run.
 fn checks_contract_at_commit_detailed(
     source: &ProjectConfigSource<'_>,
     object_repository: &Path,
@@ -1857,8 +1508,7 @@ pub(crate) fn parse_commit_checks_contract(
         Ok(content) => content,
         Err(error) => return Err(CommitChecksContractError::InvalidUtf8(error.to_string())),
     };
-    // The migration flag is ignored on purpose: a sealed commit is read, never
-    // rewritten. Only the checkout loader migrates.
+    // WHY: a sealed commit is read, never rewritten; only the checkout loader migrates.
     let (settings, _needs_migration) =
         match crate::config::project_settings::parse_project_settings(&content) {
             Ok(parsed) => parsed,
@@ -1875,8 +1525,6 @@ pub(crate) fn parse_commit_checks_contract(
     })
 }
 
-/// Automatic cadences intentionally treat every invalid or absent commit config
-/// as selecting no checks. Manual runs use the detailed loader below instead.
 pub(crate) fn checks_contract_at_commit(
     source: &ProjectConfigSource<'_>,
     object_repository: &Path,
@@ -1892,12 +1540,6 @@ pub(crate) fn checks_contract_at_commit(
         .ok()
 }
 
-/// Acquire the selected configuration once, before building any check plan.
-/// For InTree, `commit` selects the configuration as well as the evaluated code.
-/// For Workspace, `commit` selects only evaluated code: acquisition captures the
-/// current store HEAD, not configuration historical to that code commit. The
-/// returned governing revision pins that snapshot for dispatch and recovery;
-/// use `load_checks_contract_at_revision` to reopen an already sealed snapshot.
 pub(crate) async fn load_checks_contract_at_commit_detailed(
     db: &LocalDb,
     home: &Path,
@@ -1905,7 +1547,6 @@ pub(crate) async fn load_checks_contract_at_commit_detailed(
     object_repository: &Path,
     commit: &str,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
-    // Bound acquisition state across the nested request and write-wave poll frames.
     Box::pin(async move {
         let context = crate::config::project_source_context::ProjectSourceContext::load_in(
             db, home, project_id,
@@ -1923,8 +1564,6 @@ pub(crate) async fn load_checks_contract_at_commit_detailed(
     .await
 }
 
-/// Recover the exact governing configuration, never the current Workspace HEAD.
-/// Materialized views may be rebuilt; the retained store commit is authoritative.
 pub(crate) async fn load_checks_contract_at_revision(
     db: &LocalDb,
     home: &Path,
@@ -1933,7 +1572,6 @@ pub(crate) async fn load_checks_contract_at_revision(
     commit: &str,
     revision: &cairn_config::project_source::ConfigRevision,
 ) -> Result<CommitChecksContract, CommitChecksContractError> {
-    // Bound acquisition state across the nested request and write-wave poll frames.
     Box::pin(async move {
         let context =
             crate::config::project_source_context::ProjectSourceContext::load_at_revision(
@@ -1952,12 +1590,6 @@ pub(crate) async fn load_checks_contract_at_revision(
     .await
 }
 
-/// Acquisition for the write cadence, whose failure policy follows where the
-/// configuration lives. An InTree config is the evaluated commit's own content:
-/// absent, unreadable, or unparseable, it selects no checks and arms no wave,
-/// and the commit that repairs it arms the next one. A Workspace configuration
-/// governs from outside the commit, so failing to acquire or parse it is a
-/// fault the write reports, never a silent absence of checks.
 pub(crate) async fn load_write_cadence_checks_contract(
     db: &LocalDb,
     home: &Path,
@@ -1965,7 +1597,6 @@ pub(crate) async fn load_write_cadence_checks_contract(
     object_repository: &Path,
     commit: &str,
 ) -> Result<Option<CommitChecksContract>, CommitChecksContractError> {
-    // Bound acquisition state across the nested request and write-wave poll frames.
     Box::pin(async move {
         let context = crate::config::project_source_context::ProjectSourceContext::load_in(
             db, home, project_id,
@@ -2010,7 +1641,6 @@ pub(crate) async fn load_checks_contract_at_commit(
     load_checks_contract_at_commit_detailed(db, home, project_id, object_repository, commit)
         .await
         .map_err(|error| match error {
-            // Expected states of a project, not faults.
             CommitChecksContractError::Missing
             | CommitChecksContractError::NoChecks
             | CommitChecksContractError::Untrusted(_) => {
@@ -2027,13 +1657,6 @@ pub(crate) async fn load_checks_contract_at_commit(
         .ok()
 }
 
-/// The subset of planned checks that both apply to the change set AND run at the
-/// TURN-END cadence. `when:review` (including the `idle` legacy alias) runs at
-/// every turn-end; `when:write` never runs here (it is the mid-turn cadence),
-/// nor does `when:handoff`, which only a PR-artifact write arms
-/// ([`handoff`]), nor `when:main`, which no branch wave runs. An
-/// impact-scoped check that no changed file matches has `applies == false`. Pure,
-/// so the cadence gate is unit-tested.
 pub(crate) fn applicable_turn_end_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
@@ -2046,8 +1669,6 @@ pub(crate) fn applicable_turn_end_checks(
     )
 }
 
-/// The turn-end cadence's share of a full plan set ([`applicable_turn_end_checks`]),
-/// for a caller that also needs the plans of every other cadence.
 pub(crate) fn turn_end_plans(
     plans: Vec<CheckPlan>,
     checks: &HashMap<String, CheckCommand>,
@@ -2066,11 +1687,6 @@ pub(crate) fn turn_end_plans(
         .collect()
 }
 
-/// Whether this runner's platform is allowed to produce the check's verdict.
-///
-/// Platform-scoped checks outside the runner's gate are not batch members. They
-/// remain visible as not applicable through the status surface, but must never
-/// constrain or conflict with the placement of checks this runner does gate on.
 fn check_applies_to_gating_platform(check: &CheckCommand, platform: &str) -> bool {
     let platforms = crate::execution::check_identity::verdict_platforms(check);
     platforms.is_empty() || platforms.iter().any(|candidate| candidate == platform)
@@ -2088,9 +1704,6 @@ fn retain_gating_platform_plans(
     });
 }
 
-/// Applicable hard requirements for synchronous combined-tree verification.
-/// Advisory review checks remain part of the turn-end feedback cadence, but a
-/// manual child-PR merge must not launch them.
 fn applicable_combined_tree_gate_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
@@ -2139,9 +1752,6 @@ fn replan_one_check(
         .filter(|plan| plan.applies)
 }
 
-/// Changed-file selector for a cache miss. The planner stays pure: this runner
-/// reads cache rows and tree objects, then hands `plan_checks` either the narrowed
-/// delta or the conservative cumulative branch diff as ordinary data.
 fn selected_changed_files_for_miss(
     latest: Option<&CheckResultCacheEntry>,
     current_entries: Option<&[(String, String)]>,
@@ -2170,10 +1780,6 @@ fn selected_changed_files_for_miss(
             return cumulative.to_vec();
         }
     };
-    // The baseline's key must be recomputed under the selector the baseline TREE
-    // resolves to, because that is the selector the original run keyed by. A
-    // closure is a pure function of the tree, so a baseline whose manifests
-    // differ genuinely had a different input set.
     let baseline_snapshot = TreeSnapshot::new(Some(&baseline_entries), tree);
     let baseline_selector = inputs.resolve_for_tree(check, &baseline_snapshot);
     baseline_delta_changed_files(
@@ -2189,32 +1795,6 @@ fn selected_changed_files_for_miss(
     )
 }
 
-/// Whether a cached green row was produced under the CURRENT check contract.
-///
-/// Recomputes the row's cache key from the baseline tree's own entries under the
-/// live contract and compares it against the key actually stored. Equality means
-/// every input folded into [`check_result_key`] — command, impact globs, policy,
-/// cadence, resource class, timeout, executor selector, platform, toolchain —
-/// is unchanged since that verdict was written.
-///
-/// This gate exists because the contract is deliberately re-read from the LIVE
-/// project config on every commit (see `run_write_checks_after_seal_inner`), so it
-/// can change underneath a cached row. The dangerous direction is **impact
-/// expansion**: a check whose globs were `src/**` passes on a tree that also
-/// contains an unexamined `packages/ui` edit, the globs later grow to include
-/// `packages/ui/**`, and diffing that same tree under the new globs reports the UI
-/// file as unchanged — so it is omitted from the selector even though no passing
-/// run ever covered it. The input-hash cache correctly misses in that situation;
-/// only the narrowing baseline needed the same contract awareness.
-///
-/// Failure is one-directional by construction: any mismatch, including an
-/// incidental one such as a toolchain bump, discards the baseline and falls back to
-/// the cumulative branch diff. That costs selectivity, never coverage. A false
-/// accept is not reachable, because every contract field is hashed into the key.
-///
-/// A base-relative check's row also keyed the change it was measured against,
-/// which the row does not record, so its key is recomputed against an unknown
-/// change and never matches: such a check always takes the cumulative diff.
 fn baseline_matches_current_contract(
     baseline: &CheckResultCacheEntry,
     baseline_entries: &[(String, String)],
@@ -2234,27 +1814,6 @@ fn baseline_matches_current_contract(
     ) == baseline.input_hash
 }
 
-/// Pure decision rule for choosing a placeholder-selection change set. A passing
-/// baseline means the cached verdict covered the baseline tree's impact-matched
-/// subset, so the next run only has to select tests/targets reachable from the
-/// paths whose matching tree entries changed since then.
-///
-/// A usable baseline has to clear three gates, and they fail for different reasons:
-///
-/// - **Passing.** Narrowing is anchored on a green verdict, so a later red run must
-///   not displace the green one it superseded.
-/// - **Same job** ([`list_latest_passing_check_results_for_job`], enforced by the
-///   caller's query). Only a same-branch tree narrows usefully. Against a
-///   concurrently running sibling branch the delta is the symmetric difference of
-///   two unrelated trees, so it drags in every file the sibling touched and
-///   routinely exceeds the cumulative branch diff it was supposed to beat.
-/// - **Same contract** ([`baseline_matches_current_contract`]). The checks contract
-///   is re-read live on every commit, so a verdict can outlive the definition that
-///   produced it. Diffing an old green tree under newly widened `impact` globs
-///   silently omits files the old run never examined.
-///
-/// The first two are selectivity concerns; the third is a coverage concern. All
-/// three fall back to the cumulative branch diff, which is always safe.
 #[allow(clippy::too_many_arguments)]
 fn baseline_delta_changed_files(
     latest: Option<&CheckResultCacheEntry>,
@@ -2329,10 +1888,6 @@ fn diff_tree_entries_for_selector(
     changes
 }
 
-/// The outcome of one planned check: its exit-code-driven verdict, the parsed
-/// per-test detail (enrichment, may be absent), and the retained combined-output
-/// tail used as the excerpt fallback. Carried out of [`run_planned_checks`] so
-/// the inline summary can render WHAT failed, not just the exit code.
 #[derive(Clone)]
 pub struct CheckOutcome {
     pub(crate) consumer_guard: Option<Arc<crate::fleet::CheckConsumerGuard>>,
@@ -2340,45 +1895,14 @@ pub struct CheckOutcome {
     pub(crate) name: String,
     pub(crate) passed: bool,
     pub(crate) exit_code: Option<i32>,
-    /// Terminal classification for a FAILING check (timeout / spawn error /
-    /// signal kill), so a summary renders the real failure, not a bare exit
-    /// code. `None` for a pass or an ordinary non-zero exit.
     pub(crate) failure_kind: Option<CheckFailureKind>,
-    /// Structured per-test result, when the runner's output could be parsed.
     pub(crate) parsed: Option<ParsedCheckResult>,
-    /// Retained combined-output tail — the excerpt source when the parse carries
-    /// no per-failure messages (nextest) or there is no parse at all.
     pub(crate) output_tail: String,
-    /// Whether this verdict was REUSED from the cache rather than run for this
-    /// commit. The summary annotates cache hits so a reused verdict is
-    /// distinguishable from a fresh run at a glance.
     pub(crate) cached: bool,
-    /// Wall-clock duration of the run that produced this verdict, in ms. On a
-    /// cache hit this is the stored duration of the original run. Surfaced for
-    /// non-test-runner checks (typecheck, api, …) where a test count is not
-    /// meaningful.
     pub(crate) duration_ms: i64,
-    /// When set, Cairn did not execute this check AT ALL: the triple had already
-    /// failed for infrastructure reasons this many consecutive times, reaching
-    /// [`crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND`]. This is neither a verdict
-    /// nor a reused one — it is the honest absence of both — so it must never
-    /// wake anyone or read as a red the agent's change caused.
     pub(crate) suppressed_after: Option<i64>,
-    /// The immutable observation this evaluation recorded, as the recorder wrote
-    /// it. A caller that must name the row reads it from here rather than
-    /// re-deriving a key: a legacy remote verdict can be keyed by an empty
-    /// fingerprint, and a coalesced sibling's row was never this caller's to
-    /// compute. `None` is the honest
-    /// answer when nothing was recorded — a suppressed triple never ran, and a
-    /// failed write leaves the verdict standing without a durable row.
     pub(crate) recorded: Option<cairn_domain::RecordedCheckObservation>,
-    /// Concrete cause when this verdict could not become reusable recorded
-    /// evidence. This is producer-owned evidence; callers must not infer it from
-    /// an empty environment fingerprint.
     pub(crate) not_recorded: Option<String>,
-    /// Why Cairn cancelled this check, when it did: the fleet's own cause, so
-    /// a reader that must tell the runner's stop from any other cancellation
-    /// never parses [`Self::not_recorded`].
     pub(crate) cancelled: Option<cairn_fleet::execution_lifetime::CancelCause>,
 }
 
@@ -2387,7 +1911,6 @@ impl CheckOutcome {
         Self::not_attempted(name, CheckFailureKind::BaseCompileHeld, line)
     }
 
-    /// A lane that was never offered to placement, for a `kind` that names why.
     pub(crate) fn not_attempted(name: String, kind: CheckFailureKind, line: String) -> Self {
         Self {
             consumer_guard: None,
@@ -2407,10 +1930,6 @@ impl CheckOutcome {
         }
     }
 
-    /// Whether this outcome is a verdict about the agent's own change. An
-    /// infrastructure failure is a fact about Cairn; a suppression is the absence
-    /// of a run. Neither is the agent's business, and this is the predicate that
-    /// keeps both out of the wake path.
     pub(crate) fn is_genuine_failure(&self) -> bool {
         !self.passed
             && self.left_running.is_none()
@@ -2421,14 +1940,10 @@ impl CheckOutcome {
     }
 }
 
-/// Versioned identity of the host tools that can affect project-check outcomes.
 pub(crate) fn check_platform_identity() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// The host toolchain as every check key on this process is made with: the
-/// keyed instruments only (`cairn_checkenv::keyed_toolchain_identity`), so a
-/// key never moves with a recorded-only instrument such as the host's Node.
 pub fn check_toolchain_identity() -> &'static str {
     cairn_checkenv::keyed_toolchain_identity()
 }
@@ -2467,10 +1982,6 @@ fn check_reuse_decision(
     if failure_kind.is_some() {
         return reject("check ended with an infrastructure or process failure");
     }
-    // Never served again, even on a host whose environment fingerprint still
-    // matches: an executor stamps its toolchain identity once per process, so a
-    // host whose Bun was replaced under it would otherwise keep reusing the
-    // disowned green instead of running on the runtime it now has.
     if parsed.is_some_and(|parsed| parsed.unverified.is_some()) {
         return reject("the run declared its own result unverified");
     }
@@ -2487,13 +1998,6 @@ fn check_reuse_decision(
     if parsed.is_incomplete_lint() {
         return reject("lint did not run to completion");
     }
-    // A lint verdict over a tree with findings depends on the base it was read
-    // against: the same tree is red alone and green over a base holding the
-    // same findings. Served by input key, one would answer the other's
-    // question, and main's whole-tree red would land on a branch that added
-    // nothing (cairn/5851). A clean tree is clean over every base. A result
-    // that recorded no set (a compile failure, a tree past the cap) cannot
-    // vouch for a clean tree, so it is not served either.
     if is_lint_parser(&parsed.parser)
         && !parsed
             .lint_tree_findings()
@@ -2518,9 +2022,6 @@ fn check_reuse_decision(
     if parsed.undeclared_skips > 0 {
         return reject("test result contains undeclared skips");
     }
-    // A whole suite always explains statements, so its unjudged audit is a
-    // breakdown worth a fresh run. A narrower selection can honestly reach no
-    // statement at all, and reusing it repeats that row's own "not evaluated".
     if parsed
         .plan_audit
         .as_ref()
@@ -2544,24 +2045,11 @@ fn check_reuse_decision(
     }
 }
 
-/// The machine a check's verdict came from. Every machine-derived field a
-/// result row records (executor, platform, architecture, toolchain, verdict
-/// environment) is read from this and nothing else, so a row can only be
-/// labelled with the platform of the machine that ran it. The coordinator's own
-/// platform and environment describe a row only when the coordinator *is* that
-/// machine; for a lane placed elsewhere they are the requester's, which is
-/// exactly the label that must never be recorded.
 #[derive(Clone, Copy)]
 enum ObservedOn<'a> {
-    /// The executor's own account of the run.
     Executor(&'a cairn_common::executor_protocol::CellExecutionMeta),
-    /// A machine claimed the lane and its account of the run was lost; what it
-    /// advertised when it claimed is all that is known about where it ran.
     Claim(&'a cairn_fleet::execution_lifetime::CellPlacement),
-    /// The coordinator's own process produced the result, with no executor
-    /// between them.
     Coordinator,
-    /// The lane failed before any machine claimed it, so it ran nowhere.
     Unplaced,
 }
 
@@ -2586,7 +2074,6 @@ impl<'a> ObservedOn<'a> {
         }
     }
 
-    /// Whether the machine that ran this is the process recording it.
     fn is_coordinator(self) -> bool {
         match self {
             Self::Executor(meta) => meta.executor_id == crate::fleet::COLOCATED_EXECUTOR_ID,
@@ -2612,9 +2099,6 @@ impl<'a> ObservedOn<'a> {
         }
     }
 
-    /// The verdict platform and architecture: what the executor attested, else
-    /// what the claiming machine advertised, else this process's own when this
-    /// process is the machine.
     fn verdict_platform(self) -> (Option<String>, Option<String>) {
         let (os, arch) = match self {
             Self::Executor(meta) => (meta.verdict_platform.clone(), meta.verdict_arch.clone()),
@@ -2664,9 +2148,6 @@ fn fresh_observation_write(
     let tests = parsed
         .map(|result| result.tests.iter().map(CheckTestResultRow::from).collect())
         .unwrap_or_default();
-    // A remote executor's verdict environment is not the coordinator's environment.
-    // Modern executors report the identity they computed where the check ran; legacy
-    // executors remain diagnostic-only rather than being keyed under a coordinator guess.
     let remote_environment_unknown = provenance.is_some_and(|meta| {
         meta.executor_id != crate::fleet::COLOCATED_EXECUTOR_ID
             && meta.environment_fingerprint.is_empty()
@@ -2737,12 +2218,6 @@ fn fresh_observation_write(
         exit_code,
         verdict: if exit_code == 0 { "passed" } else { "failed" }.to_string(),
         failure_kind: failure_kind.map(|kind| kind.as_str().to_string()),
-        // A lint result vouches for itself: one that measured nothing must not
-        // be stored as complete. tsc's `complete: false` means "not a test
-        // enumeration", so other non-test parses keep counting as complete.
-        // With no parse at all, only a test runner owes an enumeration it did
-        // not give: the same predicate reuse and the main cadence ask, so a
-        // clean `cargo check ... --features cairn-core/test-utils` is complete.
         complete: parsed
             .map(|result| {
                 if is_lint_parser(&result.parser) {
@@ -2814,7 +2289,6 @@ fn fresh_observation_write(
             .and_then(|allocation| allocation.build_jobs),
         tests,
         infra_reset_scopes,
-        // Set by the runner, which holds the classification and the scopes.
         compile_diagnostic_json: None,
         failure_signature: None,
         placement_facts: None,
@@ -2826,12 +2300,6 @@ fn fresh_observation_write(
     }
 }
 
-/// The nested-Seatbelt state of the lane a macOS run executed in, from the
-/// evidence its executor attested for that run. A lane that requires the
-/// capability lands on a Mac without it only when placement waived the
-/// requirement (`NestedSandboxWaiver`), so this is how the row itself says it
-/// ran without it (cairn/4062 requirement 4). Elsewhere, and on evidence that
-/// names no measured context, nothing.
 fn nested_sandbox_lane(
     provenance: Option<&cairn_common::executor_protocol::CellExecutionMeta>,
 ) -> Option<String> {
@@ -2842,15 +2310,6 @@ fn nested_sandbox_lane(
     meta.sandbox.as_ref()?.check_lane_provenance()
 }
 
-/// The verdict environment a fresh observation is stored under: the declared
-/// variables as the run saw them, extended by the versions its own run measured
-/// for the plan's runtime instruments.
-///
-/// The versions come from the toolchain the command ran under, never from the
-/// plan's expectation: a lane the planner expected on Bun 1.4.4 that landed on a
-/// Bun 1.3.14 machine is a Bun 1.3.14 verdict, and only a lookup expecting
-/// 1.3.14 may be answered by it. `None` when the run reported no declared
-/// environment (an older executor, a lost report), which no lookup matches.
 pub(super) fn observed_verdict_environment_hash(
     plan: &CheckPlan,
     declared: Option<String>,
@@ -2867,43 +2326,20 @@ pub(super) fn observed_verdict_environment_hash(
     })
 }
 
-/// Stream prefix of a main-cadence lane. Its observations record
-/// `cadence = 'main'` and `job_id = 'main:{project_id}'`; see
-/// [`crate::execution::checks_main`].
 pub(crate) const MAIN_CADENCE_STREAM_PREFIX: &str = "main-cadence:";
 
-/// The change a check's verdict is measured against, as its result key sees it.
-///
-/// Only a base-relative check's key reads it ([`change_identity`]); every other
-/// key ignores it and stays byte for byte what it was.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ChangeBasis<'a> {
-    /// Measured against a resolved base.
     Against {
-        /// Everything that changed since the base: what the transport ships.
         changed: &'a [GraphFileChange],
-        /// The selected base path/blob pairs. Read only for a check Cairn ships base
-        /// content to, selected by the same commit-owned policy as the bundle;
-        /// `None` leaves such a check's key unformable.
         base_entries: Option<&'a [(String, Option<String>)]>,
-        /// The base finding sets this evaluation ships its base-subtracting
-        /// checks ([`crate::execution::lint_baseline::lint_baseline_for`]);
-        /// `None` when the evaluation runs no such check. A check's key reads
-        /// only whether the document gives it an entry, which says it is
-        /// judged against a distinct base; the set itself never enters a key.
-        /// A run of its own base carries the own-base document, which gives no
-        /// check an entry.
         base_findings: Option<&'a crate::execution::lint_baseline::LintBaselines>,
     },
-    /// No base was resolved, so there is no change to name.
     Unknown,
 }
 
-/// A configured check, by name, and the change its key is measured against.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CheckChange<'a> {
-    /// Which transports Cairn ships a check, and so what its key has to name,
-    /// is decided by its configured name ([`needs_executor_base_content`]).
     pub(crate) name: &'a str,
     pub(crate) basis: ChangeBasis<'a>,
 }
@@ -2917,26 +2353,10 @@ impl<'a> CheckChange<'a> {
     }
 }
 
-/// Whether a check's verdict is a function of the change it is measured
-/// against as well as of its tree: it declares `baseRelative`, or Cairn ships
-/// it base content, which only a base-relative check could want.
 pub(crate) fn is_base_relative(name: &str, check: &CheckCommand) -> bool {
     check.base_relative || needs_executor_base_content(name)
 }
 
-/// The change component of a base-relative check's result key, or `None` for a
-/// check whose verdict is read off its tree alone.
-///
-/// It names the changed paths the check's own inputs select, as the transport
-/// ships them, and, for a check Cairn ships base content to, the base blob each
-/// bundled path came from. The inputs bound the change for the same reason they
-/// bound the tree: a check depends on what it declares, so an edit elsewhere on
-/// the branch neither moves its key nor costs it a re-run.
-///
-/// A base-relative check whose change cannot be named gets a key no other
-/// evaluation produces. It neither reuses a verdict nor leaves one for another
-/// evaluation to reuse: a verdict measured against an unknown change answers no
-/// question anyone else asks.
 fn change_identity(
     check: &CheckCommand,
     selector: &InputSelector,
@@ -2972,18 +2392,6 @@ fn change_identity(
     ))
 }
 
-/// Whether a base-subtracting check is measured against a distinct base, the
-/// one fact about the base its result key names.
-///
-/// The check is not base-relative: the change does not enter its key. Its
-/// expensive output is a measurement, the tree's finding set, which depends on
-/// the tree, the definition and the toolchain and on whether the run judged
-/// the whole tree or a branch, but not on the base's recorded set. Its verdict
-/// is that measurement judged against the base's set as the store records it
-/// when the verdict is read (`lint_baseline::judge_recorded_row_conn`), so a
-/// base set landing after a lane ran re-judges the lane instead of orphaning
-/// it. A run with no base to subtract keys exactly as the base's own
-/// whole-tree run does.
 fn judged_against_a_base(change: CheckChange<'_>) -> bool {
     let ChangeBasis::Against {
         base_findings: Some(baselines),
@@ -2995,10 +2403,6 @@ fn judged_against_a_base(change: CheckChange<'_>) -> bool {
     baselines.for_check(change.name).is_some()
 }
 
-/// The selected base path/blob pairs, when some configured check's key names base blobs
-/// ([`change_identity`]). Missing base paths have no blob id. `None` when no
-/// check needs these pairs, or when the commit policy or base cannot be read;
-/// the latter leaves that check's key unformable rather than wrong.
 pub(crate) fn key_base_entries(
     checks: &HashMap<String, CheckCommand>,
     jj: &JjEnv,
@@ -3014,11 +2418,6 @@ pub(crate) fn key_base_entries(
         .flatten()
 }
 
-/// `check_semantics` is the check-semantics identity the key is made under
-/// (`cairn_checkenv::check_semantics_identity`): the running build's for every
-/// key this process plans or reuses by, an earlier one only to find what a
-/// build with other check semantics recorded
-/// ([`check_input_hashes_under_semantics`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_command_identity(
     check: &CheckCommand,
@@ -3047,8 +2446,6 @@ pub(crate) fn check_command_identity(
             arch: arch.to_string(),
             executor_id: None,
             device_id: None,
-            // Projected here as well, so no caller can key a verdict by a
-            // recorded-only instrument.
             capabilities: vec![cairn_checkenv::keyed_identity_for(
                 toolchain,
                 crate::execution::check_identity::verdict_runtime(check).instruments(),
@@ -3082,25 +2479,6 @@ pub(crate) fn check_result_key(
     )
 }
 
-/// The input hash one configured check is evaluated, reused, and READ under at a
-/// sealed tree, as this host computes it.
-///
-/// Every party asking "which verdict answers this check at this head?" must ask
-/// it with the same key: the write and review cadences when they decide whether
-/// to run or reuse, and the `/checks` projection when it decides what a lane
-/// shows. A manual run of a placeholder-free check lands on this key too; a
-/// manual or main-health run of a SELECTOR check does not, because it executes
-/// the whole suite and execution breadth is evidence identity (see
-/// `manual_check_plan`). When the projection keyed on the whole tree instead, a lane
-/// answered by reuse — which records only a commit alias, and leaves the cache row
-/// on whichever tree last wrote that input hash — rendered `pending` over a
-/// stored verdict.
-///
-/// `entries` must be the sealed tree's listing whenever any configured check
-/// declares inputs (see [`any_check_declares_inputs`]) and may be `None`
-/// otherwise; every caller derives it the same way. `change` is the change the
-/// evaluation is measured against, which a base-relative check's key names; a
-/// caller that cannot resolve a base says so with [`ChangeBasis::Unknown`].
 pub(crate) fn check_input_hash(
     check: &CheckCommand,
     selector: &InputSelector,
@@ -3119,7 +2497,6 @@ pub(crate) fn check_input_hash(
     )
 }
 
-/// [`check_input_hash`] for every configured check at one sealed tree, by name.
 pub(crate) fn check_input_hashes(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
@@ -3137,14 +2514,6 @@ pub(crate) fn check_input_hashes(
     )
 }
 
-/// [`check_input_hashes`] as a build with check-semantics identity
-/// `check_semantics` made them.
-///
-/// Every key names the check semantics that planned it, so a verdict a build
-/// with other check semantics recorded at a head is found again only under the
-/// key that build made. The head projection asks with this to recognise its
-/// own evaluations across such a rebuild; nothing plans or reuses by a key it
-/// returns.
 pub(crate) fn check_input_hashes_under_semantics(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
@@ -3223,26 +2592,13 @@ fn check_result_key_for_executed_command(
     )
 }
 
-/// A verdict a planned lane may report instead of executing, with the
-/// observation identity that reuse must cite.
 pub(crate) struct ReusedCheckVerdict {
     pub(crate) entry: crate::execution::cache::CheckResultCacheEntry,
     pub(crate) source_observation_id: String,
     pub(crate) environment_fingerprint: String,
-    /// The source observation's number, its citation.
     pub(crate) number: u64,
 }
 
-/// Whether a planned lane already holds a verdict this run may report without
-/// executing it, and that verdict if so.
-///
-/// The ONE predicate for that question, because two parties ask it and they must
-/// not disagree: a caller deciding whether to submit a lane at all, and the
-/// engine's cache phase deciding whether to consume that lane's batch result.
-/// Disagreement in one direction runs a command whose answer is already stored;
-/// in the other it skips a lane nothing will answer. Reuse also requires a
-/// resolvable public handle, because a verdict that cannot be cited is not
-/// evidence a reader can follow.
 pub(crate) fn reusable_verdict_for_plan(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -3268,16 +2624,6 @@ pub(crate) fn reusable_verdict_for_plan(
     )
 }
 
-/// [`reusable_verdict_for_plan`] for a caller holding the configured check
-/// rather than a plan, under no environment overrides: exactly the question a
-/// turn-end wave asks (`TURN_END_EFFECTIVE_ENV` is empty). A plan's trust set,
-/// verdict-environment names, and runtime are derived from its configured check
-/// by these same functions, so the two entry points cannot disagree.
-/// `expected_toolchain` is the toolchain identity the plan would have been
-/// planned under (`cairn_checkenv::expected_toolchain_identity_in`).
-///
-/// It reads on a connection the caller already holds, so a projection asking
-/// it for every check makes all of its reads in one transaction.
 pub(crate) async fn reusable_verdict_for_check_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -3364,9 +2710,6 @@ fn reusable_verdict(
     .flatten()
 }
 
-/// The reusable verdict and its citation, read in one transaction. A lookup
-/// that fails reads as no reuse, which runs the check rather than trusting a
-/// verdict that could not be read.
 async fn reusable_verdict_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     scope: CheckReuseScope<'_>,
@@ -3414,37 +2757,6 @@ async fn reusable_verdict_conn(
     })
 }
 
-/// The verdict that answers each configured check at one head, as the `/checks`
-/// projection renders it.
-///
-/// Two sources, and only two. This head's OWN evaluations — any verdict row
-/// written at its tree, and infrastructure rows scoped to it — are its own
-/// evidence and always count. Evidence from any OTHER tree counts only when it
-/// is the verdict the engine would serve for the check's input hash without
-/// executing it, decided by the engine's own reuse predicate
-/// ([`reusable_verdict_for_check_conn`]): reusable, complete, inside the check's
-/// verdict-platform trust set, same runner and verdict environment, produced
-/// under the runtime the head expects. A weaker
-/// cross-tree rule would mark a lane answered that the next wave would
-/// actually run, and a waiter would settle on it while that wave was running.
-///
-/// A base-subtracting lane's rows are its tree's measurement; each is judged
-/// against its base's finding set as the store records it now
-/// ([`crate::execution::lint_baseline::judge_recorded_row_conn`]), so a base
-/// set that lands after the lane ran decides the lane without a rerun.
-///
-/// When both sources hold a row, [`select_lane_row`] chooses: an answer
-/// outranks an attempt that produced none, then the newer row wins. A reusable
-/// verdict is an answer by construction, so a later run at this head that could
-/// not produce one never hides it. Reuse records only a commit alias and leaves
-/// the source row on the tree that produced it, so a row whose tree differs
-/// from the head's was reused here, not produced here.
-///
-/// [`select_lane_row`]: crate::execution::checks_status::select_lane_row
-///
-/// This entry point is for synchronous callers: every read happens in one
-/// transaction on one off-runtime hop. An async caller uses
-/// [`head_verdicts_conn`] directly and makes no hop at all.
 pub(crate) fn head_verdicts(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -3467,7 +2779,6 @@ pub(crate) fn head_verdicts(
     })
 }
 
-/// [`head_verdicts`] on a connection the caller already holds.
 pub(crate) async fn head_verdicts_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -3493,8 +2804,6 @@ pub(crate) async fn head_verdicts_conn(
         if by_name.get(name).is_some_and(|lane| {
             lane.row.failure_kind.as_deref() == Some(CheckFailureKind::UnknownExecutorName.as_str())
         }) {
-            // This head's refusal describes the current lane contract, not an
-            // unsuccessful attempt to execute a reusable verdict.
             continue;
         }
         let reused = reusable_verdict_for_check_conn(
@@ -3507,15 +2816,10 @@ pub(crate) async fn head_verdicts_conn(
             head.expected_toolchain,
         )
         .await;
-        // A base-subtracting lane's rows record a measurement; its verdict is
-        // judged here, against the base's set as recorded now.
         let subtracting = crate::execution::lint_baseline::subtracts_base_findings(name);
         if reused.is_none() && !subtracting {
             continue;
         }
-        // The head's own row leads, so it keeps the lane on a tie. An earlier
-        // build's own row stands only where this build serves nothing: the
-        // verdict this build reuses is the one its next wave reports.
         let reused = reused.map(|reused| reused.entry);
         let own = by_name.remove(name);
         let earlier_build = own.as_ref().and_then(|own| own.earlier_build.clone());
@@ -3550,8 +2854,6 @@ pub(crate) async fn head_verdicts_conn(
             candidates = judged;
         }
         if let Some(mut lane) = select_lane_row(candidates) {
-            // An earlier build's row is the only candidate keyed by another
-            // build, so a row under any other key than this build's is it.
             lane.earlier_build = earlier_build.filter(|_| lane.row.input_hash != *input_hash);
             by_name.insert(name.clone(), lane);
         }
@@ -3600,8 +2902,6 @@ pub(crate) async fn head_verdicts_conn(
         );
     }
     let mut rows: Vec<LaneRow> = by_name.into_values().collect();
-    // A lane shown by an infrastructure failure may be one the breaker holds;
-    // only then is it worth the observation reads that say so.
     for lane in &mut rows {
         if lane.row.failure_kind.as_deref() == Some(CheckFailureKind::Infrastructure.as_str()) {
             lane.held = crate::execution::lane_breaker::held_lane_conn(
@@ -3640,9 +2940,8 @@ fn unix_time_ms_for_checks() -> u64 {
         .as_millis() as u64
 }
 
-// Every test module stays declared here under its pre-split name, whatever
-// file holds it: the per-test outcome ledger and open incidents key tests by
-// their full module path, so moving a declaration renames its tests.
+// WHY: the per-test outcome ledger and open incidents key tests by full module
+// path, so these modules keep their pre-split names whatever file holds them.
 #[cfg(test)]
 mod tests;
 
@@ -3655,29 +2954,15 @@ mod manual_transport_tests;
 #[cfg(test)]
 mod write_wave_target_tests;
 
-/// The write cadence end to end: fixers chain as requests, every verdict is a
-/// request of its own recorded as it settles.
 #[cfg(test)]
 mod write_wave_requests_tests;
 
-/// A late write-check summary per wave, named, once, and never for a wave a
-/// newer one superseded.
 #[cfg(test)]
 mod late_delivery_tests;
 
-/// A base-relative check's verdict is a function of its tree AND the change it
-/// was measured against, so its key names both.
 #[cfg(test)]
 mod base_relative_key_tests;
 
-/// The write-check submission path fits in half a default thread stack.
-///
-/// A write wave runs as its own task, so its poll chain is rooted at the task
-/// harness rather than under a tool call, and it reaches placement through a
-/// dozen async layers: the wave, the batch submission spine, the fleet's
-/// queue entry, and the placement pass. No other test runs that chain with an
-/// executor attached to answer it, so this one does, end to end, inside the
-/// shared stack budget.
 #[cfg(test)]
 #[path = "checks/write_check_stack_headroom_tests.rs"]
 pub(crate) mod write_check_stack_headroom;
@@ -3695,8 +2980,5 @@ mod adoption_tests;
 #[path = "checks_cross_commit_tests.rs"]
 mod cross_commit_tests;
 
-/// A manual check captured, then queued: everything about it was fixed at the
-/// capture, so moving the branch, its base, and the contract while it waits for
-/// a machine changes nothing it materializes, runs, or records.
 #[cfg(test)]
 mod queued_capture_tests;

@@ -1,102 +1,3 @@
-//! Turn-end (`when:idle` / `when:review`) project-check cadence.
-//!
-//! Where the `when:write` runner ([`crate::execution::checks`]) fires mid-turn
-//! against a just-sealed commit and streams into the live transcript, this cadence
-//! fires at TURN-END — when the agent goes idle — where there is no running turn
-//! and no `RunContext` to stream into. It is invoked from the two turn-end hooks in
-//! `orchestrator::lifecycle` (`finalize_run` and `transition_to_warm_state`),
-//! detached onto a background task so the minutes-long suite never blocks the turn
-//! from ending.
-//!
-//! ## Cadence gate
-//!
-//! `when:review` checks (including the `idle` legacy alias) run at every
-//! turn-end; `when:write` never runs here (it is the mid-turn cadence). "Every
-//! turn-end" includes a turn that yields on its own pending work, and a late
-//! turn-end acknowledgement after the agent resumes. These arm a wave but yield
-//! to the head turn in the bounded settle loop, so self-suspension cannot leave
-//! an owed review without a polling wave.
-//!
-//! One exception rides beside the wave rather than in it: a head that changes a
-//! pin the target's `pinBumps` declares also gets that spec's checks, whatever
-//! their cadence, once per platform the spec names, so the `pinBump` merge gate
-//! finds every verdict it requires (`launch_pin_bump_lanes`).
-//! Selection reuses the write cadence's machinery
-//! ([`crate::execution::selection::plan_checks`], the impact gate, placeholder
-//! substitution) via [`crate::execution::checks::applicable_turn_end_checks`], and
-//! results share the `check_result_cache` keyed by each check's input hash.
-//!
-//! ## Unsandboxed by design
-//!
-//! At turn-end the agent is idle, so an interactive fence permission prompt would
-//! hang with no one to answer. The suite therefore runs UNCONFINED, with host
-//! permissions: these are trusted, system-driven project-config commands read
-//! from the live main checkout — the identical trust basis as the write cadence.
-//! The decision itself lives with the batch submission, in
-//! [`cairn_fleet::check_declaration::CHECK_CADENCE_SANDBOX_MODE`], which both cadences share.
-//!
-//! This is load-bearing rather than incidental. macOS sandboxes do not nest, so a
-//! confined suite exits `71` the moment a test spawns its own `sandbox-exec`, and
-//! the `CAIRN_SANDBOXED=1` that accompanies any policy makes fence-sensitive tests
-//! self-skip — which is how this lane came to be structurally red on every branch
-//! (CAIRN-3124). Confinement is not what keeps a review check from publishing:
-//! [`crate::fleet::MutationPolicy::PureVerdict`] is.
-//!
-//! ## No fold
-//!
-//! The turn is over and there is no commit to amend, so check-made changes are NOT
-//! folded (unlike the write cadence). Turn-end checks are pure verifies (tests),
-//! not fixers; a verify that dirties tracked files would leave the worktree != HEAD
-//! and is out of contract for this cadence.
-//!
-//! ## Slot-backed concurrency
-//!
-//! Each cache-miss review check is its own request, placed and priced by
-//! itself, and the requests run concurrently. A request carries no cell
-//! affinity: the executor sends it to the cell where its command class most
-//! recently completed. Each suite's
-//! verdict is recorded as its request settles; delivery and the failure wake
-//! wait for the whole set. The slot scheduler owns admission and backpressure; the shared check engine still
-//! owns caching, parsing, ordered results, cancellation, and wake delivery. There
-//! is no clone or in-place fallback. Substrate failures become infrastructure
-//! verdicts and the command is never invoked elsewhere.
-//!
-//! ## Wall time against the budget
-//!
-//! The wave records on its attempt row when its lanes reached the fleet, when
-//! the last returned, how long it first deferred to the node, and the
-//! observations its lanes recorded. The `/checks` header renders them against
-//! `checkBudgets.reviewWaveSeconds` ([`wave_budget_line`]). The line measures
-//! and never gates: it changes no verdict and no wake.
-//!
-//! ## Two guards keep it from looping
-//!
-//! - Single-flight (`Orchestrator::try_begin_turn_end_checks`): a rapid re-idle
-//!   never stacks a second suite for the same job.
-//! - Delivery-state dampening: red checks may intentionally execute again, but an
-//!   unchanged sealed tree plus unchanged *actionable* verdicts wakes the author
-//!   only once. Identity is each lane's pass/fail verdict about the change; a lane
-//!   with no verdict (infrastructure, capacity, timeout, runner or spawn error,
-//!   suppression, or dropped before running) contributes nothing to it, so that
-//!   state lives only in the passive record and the renderer. A genuine lane
-//!   appearing, disappearing, or flipping wakes normally.
-//!
-//! ## The node's own work has right of way
-//!
-//! A wave plans at turn-end but takes admission minutes later, and by then the
-//! node it checks is often working again — running its own suite, or a
-//! `cairn check run` it invoked. Launching there put the review lanes into
-//! contention with the very commands the agent is iterating on, and the node's
-//! next commit then cancelled the wave mid-suite, having already spent a
-//! placement and part of a heavy compile.
-//!
-//! So the wave yields: it waits for the node to go quiet before it asks any
-//! machine for room ([`defer_until_node_settles`]). A commit landing during that
-//! wait withdraws the wave for free, before admission; a wave that reaches the
-//! machine reaches it against a tree the node has stopped moving. The wait is
-//! bounded and always ends in a wave that runs — see [`WAVE_SETTLE_CEILING_MS`]
-//! for why deferral may never become suppression.
-
 use crate::config::project_source::{resolve, Revision};
 use crate::config::tree_readers::JjStoreTree;
 use std::collections::BTreeSet;
@@ -126,9 +27,6 @@ use cairn_core_base::jj::{
 };
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Internal batch input carrying newline-delimited changed paths to the executor,
-/// which materializes them and sets `CAIRN_CHECK_CHANGED_FILES` to the local path.
-/// Chars of the live log file surfaced in the "running" render.
 const LOG_TAIL_CHARS: usize = 2_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,53 +34,25 @@ pub struct TurnEndAttempt {
     pub id: String,
     pub state: String,
     pub reason: Option<String>,
-    /// Unix milliseconds.
     pub created_at: i64,
-    /// Unix milliseconds of the last state change.
     pub updated_at: i64,
 }
 
-/// The immutable facts a review wave planned with: the head it pinned, the fork
-/// point it measured that head's change from, the head's tree, the checks
-/// contract the head declares (with the checks this build cannot run), which of
-/// those checks apply, and every check's input hash at the tree.
-///
-/// They are everything the `/checks` projection reads about a head, so a wave
-/// publishes them twice. In memory while it runs, so the live projection does no
-/// VCS work of its own; and on its attempt row for good, because once a merge or
-/// close retires the node's branch none of this can be recomputed, and the
-/// retired projection answers from the last plan recorded here.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WavePlan {
     pub head: String,
-    /// Absent on legacy plans whose configuration provenance was not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governing_revision: Option<cairn_config::project_source::ConfigRevision>,
     pub base: String,
     pub tree_hash: String,
     pub checks: std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
-    /// Every check that applies to the head's change, whatever its cadence.
-    /// A plan recorded before this held write lanes lists only the review
-    /// lanes it ran, so a reader must not take a lane's absence from an old
-    /// record as its exclusion.
     pub applicable_names: std::collections::HashSet<String>,
     pub input_hashes: std::collections::HashMap<String, String>,
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub whole_suite_hashes: std::collections::HashMap<String, String>,
-    /// The toolchain identity the wave planned under, which its lanes'
-    /// borrowed verdicts must have been produced under
-    /// ([`crate::execution::cache::HeadVerdictKeys::expected_toolchain`]).
-    /// Recorded so a retired node's lanes read by the same key without the
-    /// checkout. A plan recorded before this field existed reads as expecting
-    /// no measured runtime, which no borrowed verdict matches; its own rows
-    /// still answer.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub expected_toolchain: String,
-    /// The checks the head declares that this build cannot run. Never planned,
-    /// but listed beside the lanes, so they do not vanish from `/checks` while
-    /// a wave runs or after the branch retires. A plan recorded before this
-    /// field existed reads as declaring none.
     #[serde(
         default,
         skip_serializing_if = "std::collections::BTreeMap::is_empty",
@@ -190,29 +60,14 @@ pub struct WavePlan {
     )]
     pub unsupported:
         std::collections::BTreeMap<String, crate::config::project_settings::UnsupportedCheck>,
-    /// How the wave captured `head`: the head before and after preparation, its
-    /// Git tree, the exact base, and any accepted-install warning. Absent from a
-    /// plan recorded before captures existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<crate::execution::checks::CheckCapture>,
-    /// `base` keyed for each subtracting check, from the document the wave
-    /// shipped its lint lanes, so a reader of the plan judges a lint row that
-    /// subtracted another base against this one without the checkout. Absent
-    /// from a plan recorded before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_lint: Option<crate::execution::lint_baseline::ReaderBaseKeys>,
-    /// The repo-relative paths `head` changes from `base`, which tell an
-    /// unverified lint lane's findings in the branch's diff from the rest
-    /// while the wave runs and after the node retires. Absent from a plan
-    /// recorded before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_paths: Option<std::collections::BTreeSet<String>>,
 }
 
-/// [`WavePlan::unsupported`] as recorded in `plan_json`: each check together
-/// with the entry it was declared as. `UnsupportedCheck` does not serialize
-/// that entry, and the `/checks` lane reads the check's declared `when` and
-/// `policy` from it.
 mod recorded_unsupported {
     use crate::config::project_settings::UnsupportedCheck;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -273,10 +128,6 @@ mod recorded_unsupported {
     }
 }
 
-/// Keep the plan a wave published on its attempt row: the durable half of
-/// [`WavePlan`]. Best-effort, like the deferral record. A wave that cannot
-/// record its plan still runs; only the retired projection of this one head
-/// goes without it.
 async fn record_wave_plan(db: &LocalDb, job_id: &str, attempt_id: &str, plan: &WavePlan) {
     let recorded = match serde_json::to_string(plan) {
         Ok(json) => db
@@ -305,19 +156,9 @@ enum TurnEndDisposition {
     Withdrawn(String),
     CacheCovered(&'static str),
     Cancelled(String),
-    /// The node's branch cannot take its base cleanly. Nothing was installed
-    /// or run; the producing owner is notified through the conflict episode.
     ConflictsWithBase(String),
-    /// Preparation refused for another stated reason (busy, cooldown, timed
-    /// out, unresolved). No verdict, no wake.
     Unprepared(String),
     CompletedWithDelivery,
-    /// The wave delivered what its lanes recorded, but Cairn cancelled some of
-    /// them before they produced a verdict ([`CancelledLane`]). Never
-    /// `completed`: a wave holding a no-verdict lane did not answer for its
-    /// head. One the runner's own stop cut short settles the way the startup
-    /// reconciliation settles a wave the restart interrupted, so the next boot
-    /// re-runs it ([`attempt_interrupted_by_restart`]).
     LanesCancelled {
         reason: String,
         by_runner_stop: bool,
@@ -376,8 +217,6 @@ fn request_turn_end_attempt_inner(
             let (id, job) = (attempt_id.clone(), job_id.clone());
             Box::pin(async move {
                 if recovery {
-                    // A successful turn already handed its work to the arming
-                    // hook. Recovery must not mint a second attempt in between.
                     let mut rows = conn.query(
                         "SELECT 1 FROM jobs j
                            JOIN turn_end_check_attempts a ON a.id=j.current_turn_id AND a.job_id=j.id
@@ -393,8 +232,6 @@ fn request_turn_end_attempt_inner(
                     ).await?;
                     if let Some(row) = pending.next().await? {
                         use cairn_core_base::storage::RowExt;
-                        // Announce the reserved ID without consuming demand.
-                        // Only the winner of the in-memory slot may claim it.
                         return Ok(Some(row.text(0)?));
                     }
                 }
@@ -441,8 +278,6 @@ async fn point_idle_job_at_request(
     Ok(())
 }
 
-/// Record the obligation using the completed turn's id, so only the hook for
-/// that exact turn can consume it. The caller owns the terminal transaction.
 pub(crate) async fn request_checks_for_completed_turn(
     conn: &cairn_db::storage::TrackedConnection,
     turn: &str,
@@ -465,7 +300,6 @@ pub(crate) async fn request_checks_for_completed_turn(
     drop(rows);
     match crate::execution::jobs::node_ships_a_pr_conn(conn, &node, &execution).await {
         Ok(false) => Ok(()),
-        // Same fail-open policy as the live arming gate.
         Ok(true) => insert_turn_end_request(conn, &job, turn).await,
         Err(error) => {
             log::warn!(
@@ -482,8 +316,6 @@ pub(crate) enum PreparedTurnEndAttempt {
     Taken,
 }
 
-/// Reserve this request once, without displacing a wave already in flight.
-/// The single-flight winner sets the canonical pointer when claiming the slot.
 pub(crate) fn take_prepared_turn_end_attempt(
     orch: &Orchestrator,
     job: &str,
@@ -528,8 +360,6 @@ pub(crate) fn take_prepared_turn_end_attempt(
     })
 }
 
-/// If an older wave settled while the turn-end hook was still arming, keep
-/// the completed head's prepared request visible to activity and recovery.
 async fn promote_prepared_turn_end_attempt(
     conn: &cairn_db::storage::TrackedConnection,
     job: &str,
@@ -555,8 +385,6 @@ const BRANCH_ADVANCE_SEPARATOR: &str = " — ";
 const BRANCH_ADVANCE_KEPT: &str =
     "kept; verdicts remain at the wave's original head, not the advanced head";
 
-/// The advances [`record_branch_advance`] recorded as keeping the wave, each as
-/// the advance described itself, from an attempt's `branch_advance_reason`.
 fn kept_branch_advances(reason: &str) -> Vec<String> {
     reason
         .lines()
@@ -572,8 +400,6 @@ const DECLINED_CARRY_DISPOSITION: &str = "own patch replays unchanged, so nothin
      installed and the handed-off head is judged as it stands; a commit, a check request or \
      the merge carries it";
 
-/// The live base the wave's capture declined to carry the handed-off head
-/// onto, as `branch@commit`, from an attempt's `branch_advance_reason`.
 fn declined_carry_onto(reason: &str) -> Option<String> {
     reason
         .lines()
@@ -583,7 +409,6 @@ fn declined_carry_onto(reason: &str) -> Option<String> {
         .next_back()
 }
 
-/// The `branch_advance_reason` line [`declined_carry_onto`] reads back.
 fn declined_carry_evidence(base_branch: &str, onto_base: &str, head: &str) -> String {
     format!(
         "\n{DECLINED_CARRY_PREFIX}{base_branch}@{}{BRANCH_ADVANCE_SEPARATOR}judging `{}`: \
@@ -593,9 +418,6 @@ fn declined_carry_evidence(base_branch: &str, onto_base: &str, head: &str) -> St
     )
 }
 
-/// Say on the wave's own attempt that its capture declined a carry: the
-/// attempt's reason, the `/checks` header and the reviewer's settlement all
-/// read it from there.
 async fn record_declined_carry(
     db: &LocalDb,
     job_id: &str,
@@ -623,15 +445,10 @@ async fn record_declined_carry(
     Ok(())
 }
 
-/// The head a node's current review wave settled on, with the base carries it
-/// was kept across.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettledWaveHead {
     pub(crate) head: String,
     pub(crate) kept_across: Vec<String>,
-    /// The live base, as `branch@commit`, the wave declined to carry its
-    /// handed-off head onto because the head's own patch replays onto it
-    /// unchanged. The head is then behind that base until something carries it.
     pub(crate) declined_onto: Option<String>,
 }
 
@@ -642,7 +459,6 @@ fn wave_is_moving(state: &str) -> bool {
     )
 }
 
-/// Whether the current review wave has sealed this head and is still in flight.
 pub(crate) async fn wave_active_at(db: &LocalDb, job_id: &str, head: &str) -> Result<bool, String> {
     let state = db
         .query_opt_text(
@@ -656,10 +472,6 @@ pub(crate) async fn wave_active_at(db: &LocalDb, job_id: &str, head: &str) -> Re
     Ok(state.as_deref().is_some_and(wave_is_moving))
 }
 
-/// The head `job_id`'s current review wave checked, once that wave is over and
-/// answered for it. `None` while it is still moving, when it ended before
-/// planning a head (nothing applied, preparation refused), and when a restart
-/// cut it short, since the next boot owes that head a fresh wave.
 pub(crate) async fn settled_wave_head(
     db: &LocalDb,
     job_id: &str,
@@ -694,8 +506,6 @@ pub(crate) async fn settled_wave_head(
     }))
 }
 
-/// The base conflict a review wave met instead of a head to check: the branch
-/// head, the exact base it could not take, and the paths that conflicted.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct WaveConflict {
     pub(crate) head: String,
@@ -717,9 +527,6 @@ impl WaveConflict {
     }
 }
 
-/// Keep the conflict a wave met on its attempt row. Best-effort like the plan:
-/// without it the wave still ends `conflicts_with_base`, and only the
-/// handed-off node's reviewers go untold.
 async fn record_wave_conflict(
     db: &LocalDb,
     job_id: &str,
@@ -746,9 +553,6 @@ async fn record_wave_conflict(
     }
 }
 
-/// The base conflict `job_id`'s current review wave ended on, once it ended
-/// `conflicts_with_base`. `None` for any other wave, one still moving, and a
-/// conflict that went unrecorded.
 pub(crate) async fn conflicted_wave(
     db: &LocalDb,
     job_id: &str,
@@ -768,9 +572,6 @@ pub(crate) async fn conflicted_wave(
         .transpose()
 }
 
-/// Append evidence to the exact wave captured before an advance. Updating both
-/// columns atomically keeps the row self-contained even if it settles while this
-/// write is queued. Lifecycle writes compose their reason with the durable suffix.
 pub(crate) async fn record_branch_advance(
     db: &LocalDb,
     job_id: &str,
@@ -806,8 +607,6 @@ pub(crate) async fn record_branch_advance(
     Ok(())
 }
 
-/// A one-shot pause scoped to one attempt, so concurrent tests never block
-/// each other's evidence writes. Dropping the guard always releases the writer.
 #[cfg(test)]
 mod branch_advance_pause {
     use std::sync::{Arc, Mutex};
@@ -888,8 +687,6 @@ pub fn transition_turn_end_attempt(
             .await
             .map_err(|e| e.to_string())?;
         db.write(move |conn| { let job=job.clone(); let id=id.clone(); let state=state.clone(); let reason=reason.clone(); Box::pin(async move {
-            // A competing request can share the recovery reservation, but only
-            // the slot winner may settle its attempt.
             if matches!(state.as_str(), "claimed" | "superseded") {
                 let mut claimed = conn.query(
                     "SELECT 1 FROM check_compile_holds
@@ -932,9 +729,6 @@ pub fn transition_turn_end_attempt(
             if matches!(state.as_str(), "completed" | "cache_covered") {
                 crate::execution::checks_base_compile::store::retire_superseded_conn(conn, &job, &id).await?;
             }
-            // The in-memory single-flight winner is not necessarily the first
-            // requester. Transfer the durable pointer in the same transaction
-            // that records its claim so every observer sees the actual owner.
             if state == "claimed" {
                 conn.execute(
                     "UPDATE jobs SET turn_end_check_attempt_id=?1 WHERE id=?2",
@@ -952,11 +746,6 @@ pub fn transition_turn_end_attempt(
     })
 }
 
-/// Record `attempt_id` as `failed` for `reason`, but only while it is still
-/// moving. The guard of a wave that ended without an outcome calls this, and
-/// must never overwrite a terminal state somebody else already wrote, such as
-/// the spawn-failure path's own more specific reason. A row that is already
-/// terminal, or missing, is not an error.
 pub fn abandon_turn_end_attempt(
     orch: &Orchestrator,
     job_id: &str,
@@ -1003,17 +792,12 @@ pub fn abandon_turn_end_attempt(
     })
 }
 
-/// A test-only fault seam on the attempt-state writes. Keyed by job id, because
-/// the attempt id a turn end mints is not known to the test in advance; a test
-/// that injects a fault gives its job an id no concurrently running test uses.
-/// `abandoned` names the guard's conditional write.
 #[cfg(test)]
 pub(crate) mod transition_faults {
     use std::sync::Mutex;
 
     static FAULTS: Mutex<Vec<(String, String, usize)>> = Mutex::new(Vec::new());
 
-    /// Fail the next `times` writes of `state` for `job_id`'s attempts.
     pub(crate) fn fail(job_id: &str, state: &str, times: usize) {
         FAULTS
             .lock()
@@ -1045,25 +829,11 @@ pub async fn current_turn_end_attempt(
     })}).await.map_err(|e|e.to_string())
 }
 
-/// The reason a turn-end attempt is failed with when the process that owned it
-/// is gone. The startup re-arm reads it as "this wave was interrupted and is
-/// owed", which is how a wave cut off by a restart is told apart from one that
-/// is merely slow or hung in the current process (cairn/4690's case): only
-/// the reconciliation below ever writes it, and only for a previous process's
-/// attempts.
 pub(crate) const RESTART_INTERRUPTED_REASON: &str =
     "host restarted before the turn-end check attempt reached a durable terminal state";
 
-/// The reason a wave opens with when this runner's own stop cancelled some of
-/// its lanes before they produced a verdict. The wave got as far as settling,
-/// so the startup reconciliation never sees it moving; this prefix is how the
-/// next boot still knows it is owed.
 pub(crate) const RUNNER_STOP_CANCELLED_REASON: &str = "the runner stopped while the check wave ran";
 
-/// Whether an attempt in `state` with `reason` was cut short by a restart and
-/// so is owed a fresh wave at the next boot: either the reconciliation failed
-/// it because its process is gone, or it settled itself while the runner was
-/// stopping, with lanes the stop cancelled.
 pub(crate) fn attempt_interrupted_by_restart(state: &str, reason: Option<&str>) -> bool {
     state == "failed"
         && reason.is_some_and(|reason| {
@@ -1074,9 +844,6 @@ pub(crate) fn attempt_interrupted_by_restart(state: &str, reason: Option<&str>) 
 
 const BRANCH_ADVANCE_SUFFIX: &str = "\nBranch advance: ";
 
-/// [`attempt_interrupted_by_restart`] as a SQL condition over the
-/// `turn_end_check_attempts` row aliased `alias`, for a query that must pick
-/// out the same attempts before reading them.
 pub(crate) fn attempt_interrupted_by_restart_sql(alias: &str) -> String {
     let literal = |text: &str| text.replace('\'', "''").replace('\n', "' || char(10) || '");
     let prefix = |text: &str| {
@@ -1096,34 +863,14 @@ pub(crate) fn attempt_interrupted_by_restart_sql(alias: &str) -> String {
     )
 }
 
-/// A lane a wave planned and Cairn cancelled before it produced a verdict on
-/// the wave's head.
-///
-/// A cancellation records no check row, by design: it says nothing about the
-/// tree or a machine. So the lane's newest row is an earlier tree's, and a
-/// reader that takes "no row on this head" to mean "not part of the wave"
-/// reports that earlier row as the head's state. The wave keeps these on its
-/// attempt row (`cancelled_lanes_json`) for the delivered notice to name.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CancelledLane {
     pub name: String,
-    /// The lane's input hash at the wave's head: a row recorded at these
-    /// inputs answers the lane whenever it was recorded.
     pub input_hash: String,
-    /// Why Cairn cancelled it, as the clause after "cancelled: ".
     pub cause: String,
 }
 
-/// Every lane among `outcomes` (in plan order, beside `plans`) that ended
-/// cancelled, without a verdict.
-///
-/// While this runner is stopping, a lane that ended without a verdict and
-/// without a recorded observation was ended by the stop, whatever shape the
-/// ending took on the way out (a persistence task the shutdown aborted, a
-/// result lost with its link), the same rule the main cadence applies. A lane
-/// that was never offered to placement, or that the breaker holds, is waiting
-/// on its own cause and is not a casualty of the stop.
 fn cancelled_lanes(
     plans: &[(CheckPlan, String)],
     outcomes: &[CheckOutcome],
@@ -1160,8 +907,6 @@ fn cancelled_lanes(
         .collect()
 }
 
-/// The terminal reason of a wave that cancelled `cancelled` of its `planned`
-/// lanes: how many, which, and who re-runs them.
 fn lanes_cancelled_reason(
     cancelled: &[CancelledLane],
     planned: usize,
@@ -1191,11 +936,6 @@ fn lanes_cancelled_reason(
     }
 }
 
-/// Keep the wave's cancelled lanes on its attempt row, BEFORE its notice is
-/// delivered: the notice renders when it is consumed, which may be the next
-/// boot, and reads them from here. Unlike the plan, a failure here fails the
-/// wave, because delivering without it would announce the lanes' earlier rows
-/// as this head's verdicts.
 async fn record_cancelled_lanes(
     db: &LocalDb,
     job_id: &str,
@@ -1218,9 +958,6 @@ async fn record_cancelled_lanes(
     })
 }
 
-/// Keep when the wave's lanes reached the fleet, how long it deferred to its
-/// node first, and the budget its commit declared. A measurement only: a
-/// failure here is logged and the wave goes on.
 async fn record_wave_submission(
     db: &LocalDb,
     job_id: &str,
@@ -1251,9 +988,6 @@ async fn record_wave_submission(
     }
 }
 
-/// Keep when the wave's last lane returned and the observations its submitted
-/// lanes recorded. Written before the notice is delivered, because the notice
-/// renders its budget line from here when it is read.
 async fn record_wave_finish(
     db: &LocalDb,
     job_id: &str,
@@ -1278,10 +1012,6 @@ async fn record_wave_finish(
     }
 }
 
-/// One review wave's wall clock, as its attempt row and its lanes'
-/// observations recorded it. The wall runs from the lanes' submission to the
-/// last one's return: queue and capacity waits are placement's and count; the
-/// settle wait before submission is the node's own activity and does not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WaveTiming {
     pub(crate) settle_ms: Option<u64>,
@@ -1291,17 +1021,11 @@ pub(crate) struct WaveTiming {
     pub(crate) lanes: Vec<WaveLaneTiming>,
 }
 
-/// One submitted lane's share of the wave, from its observation row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WaveLaneTiming {
     pub(crate) name: String,
-    /// The cell that ran it; lanes of one cell run one after another.
     pub(crate) slot: Option<String>,
-    /// `execution_warmth` as the executor reported it.
     pub(crate) warmth: Option<String>,
-    /// Units cargo compiled beyond the workspace's own crates: registry and git
-    /// dependencies. A warm cell compiles none unless the lockfile moved, so
-    /// this, not the slot's label, is what says a placement missed its warmth.
     pub(crate) dependency_units: Option<u64>,
     pub(crate) started_at_ms: Option<u64>,
     pub(crate) finished_at_ms: Option<u64>,
@@ -1309,8 +1033,6 @@ pub(crate) struct WaveLaneTiming {
     pub(crate) test_ms: Option<u64>,
 }
 
-/// The finished wave behind the job's current attempt, or `None` while it
-/// runs, when it submitted nothing, or for an attempt older than the columns.
 async fn recorded_wave_timing(db: &LocalDb, job_id: &str) -> Option<WaveTiming> {
     let job = job_id.to_string();
     db.read(|conn| {
@@ -1378,12 +1100,6 @@ async fn recorded_wave_timing(db: &LocalDb, job_id: &str) -> Option<WaveTiming> 
     .flatten()
 }
 
-/// Dependency units a lane's passes compiled, from its stored
-/// `phase_passes_json`: each pass's progress lines less its workspace crates'
-/// lines (`localUnits`). Line counts on both sides, because one workspace
-/// crate can print two lines. `None` when the lane recorded no passes or a
-/// pass did not count its local lines, so an older runner never reads as a
-/// miss.
 fn dependency_units_compiled(passes_json: &str) -> Option<u64> {
     let passes: Vec<crate::execution::check_parsers::CheckPhasePass> =
         serde_json::from_str(passes_json).ok()?;
@@ -1399,7 +1115,6 @@ fn dependency_units_compiled(passes_json: &str) -> Option<u64> {
         .sum()
 }
 
-/// A lane that did not find its build warm, judged by what it compiled.
 fn placement_miss(lane: &WaveLaneTiming) -> Option<String> {
     let name = if lane.name.is_empty() {
         "a lane"
@@ -1421,12 +1136,6 @@ fn seconds(ms: u64) -> String {
     format!("{} s", (ms + 500) / 1_000)
 }
 
-/// The wave's wall time against its budget, with the critical cell's split:
-/// `Wave wall 143 s of 120 s budget (+23 s over) · critical cell: queue 12 s
-/// · compile 71 s · test 60 s · settle 41 s, not charged`. The critical cell
-/// is the one whose last lane returned last, so its split says which phase
-/// owns an overrun. `None` without a budget. Never changes a wake: it is a
-/// measurement beside the verdicts, not one of them.
 pub(crate) fn wave_budget_line(timing: &WaveTiming) -> Option<String> {
     let budget = timing.budget_ms?;
     let wall = timing.finished_at_ms.saturating_sub(timing.submitted_at_ms);
@@ -1440,7 +1149,6 @@ pub(crate) fn wave_budget_line(timing: &WaveTiming) -> Option<String> {
         seconds(wall),
         seconds(budget)
     )];
-    // Lanes without a recorded cell each stand alone.
     let mut cells: std::collections::BTreeMap<String, Vec<&WaveLaneTiming>> =
         std::collections::BTreeMap::new();
     for (index, lane) in timing.lanes.iter().enumerate() {
@@ -1491,10 +1199,6 @@ pub(crate) async fn reconcile_turn_end_attempts_on_startup(orch: &Orchestrator) 
             while let Some(row) = rows.next().await? { failed.push((row.text(0)?, row.text(1)?)); }
             drop(rows);
             for (id, job) in &failed {
-                // An interrupted pre-arm request is independently recoverable,
-                // including when an older wave owned the pointer at shutdown.
-                // The guard only reads the job's current turn (a pre-arm request
-                // carries its turn's id), so no notification input moves here.
                 conn.execute(
                     "UPDATE jobs SET turn_end_check_attempt_id=?2
                        WHERE id=?1 AND current_turn_id=?2",
@@ -1507,10 +1211,6 @@ pub(crate) async fn reconcile_turn_end_attempts_on_startup(orch: &Orchestrator) 
     }
 }
 
-/// Background entry point: run the affected turn-end checks for a job under the
-/// single-flight slot the caller ([`spawn_turn_end_checks`] in lifecycle)
-/// claimed, then finish the slot with the wave's terminal state. Every path out
-/// of here, including a panic, releases the slot through the guard.
 pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot: TurnEndSlot) {
     let attempt_id = slot.attempt_id().to_string();
     let mut pin_bump_lanes = None;
@@ -1528,10 +1228,6 @@ pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot
             }
             Err(error) => Err(error),
         };
-    // The wave holds its slot until its `pinBump` lanes have recorded too, so a
-    // checks-settled wait never reads a bump as settled while they still run.
-    // A withdrawn or cancelled wave's verdicts would validate a tree nobody
-    // will review again, so its lanes are dropped, which aborts them.
     if let Some(lanes) = pin_bump_lanes {
         if !matches!(
             result,
@@ -1548,8 +1244,6 @@ pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot
             }
         }
     }
-    // A head that owes no review ends the job's deferral as surely as a wave
-    // that took admission: there is nothing left for the gate to be waiting on.
     if matches!(
         result,
         Ok(TurnEndDisposition::Skipped(_)
@@ -1568,14 +1262,6 @@ pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot
     slot.finish(state, &reason).await;
 }
 
-/// The status board a review wave narrates its members on.
-///
-/// Every transition both advances the node's check-status generation, so the
-/// next read recomputes, and announces a `check_result_cache` change, which is
-/// what a live view (the desktop checks panel) refetches on. A view does not
-/// poll while no lane reads as running, so without the announcement an open
-/// panel would keep the members it saw queued at submission for the whole
-/// wave. A member makes about two transitions, so the rate is trivial.
 pub(crate) fn review_wave_board(
     orch: &Orchestrator,
     job_id: &str,
@@ -1592,18 +1278,12 @@ pub(crate) fn review_wave_board(
     })
 }
 
-/// What follows a released slot: the successor the wave owes, then the review
-/// readiness and checks-settled edges that a finished wave feeds.
-///
-/// The successor is armed first, so a waiter the settled edge wakes sees the
-/// successor's wave in flight rather than a node with nothing owed.
 pub(crate) async fn settle_released_turn_end_slot(
     orch: &Orchestrator,
     job_id: &str,
     successor: TurnEndSuccessor,
 ) {
     crate::orchestrator::lifecycle::arm_turn_end_successor(orch, job_id, successor).await;
-    // Failures of both are logged; the next turn end or wave release retries.
     let _ = crate::execution::checks_base_compile::recheck_compile_holds(orch, None, Some(job_id))
         .await;
     if let Some(issue_id) = issue_id_for_job(&orch.db.local, job_id).await {
@@ -1612,9 +1292,6 @@ pub(crate) async fn settle_released_turn_end_slot(
     let _ = crate::orchestrator::wakes::route_checks_settled_edge(orch, job_id).await;
 }
 
-/// What delivering one completed wave's outcomes decided: the identity it was
-/// keyed on, whether any lane carried a genuine verdict against the change, and
-/// the delivery and effective wake level the attention ledger admitted.
 #[derive(Debug)]
 struct TurnCheckOutcomeDelivery {
     fingerprint: Option<String>,
@@ -1623,26 +1300,10 @@ struct TurnCheckOutcomeDelivery {
     wake: Option<attention_push::Wake>,
 }
 
-/// The two identities of one turn-end notice, stored together as the push's
-/// fingerprint under `turn-checks:<uri>`.
-///
-/// `state` ([`turn_check_fingerprint`]) is the sealed tree plus each lane's
-/// actionable verdict: a wave equal to the last notice on it is not delivered
-/// at all. `news` ([`turn_check_news`]) is what the notice tells its node, with
-/// no tree in it: each lane's actionable verdict and, for a red test lane, its
-/// failing test identities with their failure signatures. A notice whose state
-/// moved (a base advance re-runs every lane on a new tree) but whose news did
-/// not is delivered passively, because the node has already read that list.
-///
-/// Whether a red is the branch's own ([`crate::execution::checks_base`]) is
-/// deliberately not an input: a wake's silence must never read as an
-/// attribution claim.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TurnCheckNotice {
     state: Option<String>,
     news: Option<String>,
-    /// Whether the notice carried a genuine red, so the next one can tell a
-    /// recovery (which wakes) from green after green (which does not).
     red: bool,
 }
 
@@ -1655,8 +1316,6 @@ impl TurnCheckNotice {
         }
     }
 
-    /// The stored form: `<state|-> news=<news|-> red=<0|1>`. Neither hash
-    /// contains a space.
     fn stored(&self) -> String {
         format!(
             "{} news={} red={}",
@@ -1666,9 +1325,6 @@ impl TurnCheckNotice {
         )
     }
 
-    /// Reads [`Self::stored`]. A fingerprint written before `news` existed is a
-    /// bare state hash; it parses with no news, so the first notice after it
-    /// is treated as changed rather than silently passive.
     fn parse(stored: Option<&str>) -> Self {
         let mut notice = Self::default();
         let Some(stored) = stored else {
@@ -1688,10 +1344,6 @@ impl TurnCheckNotice {
     }
 }
 
-/// The single seam from a wave's outcomes to its attention delivery. Both the
-/// wake level and the wake identity are derived here, from the same outcomes,
-/// so a test that drives this function exercises exactly the composition a
-/// settled wave does.
 async fn deliver_turn_check_outcomes(
     db: &LocalDb,
     recipient: &str,
@@ -1700,14 +1352,7 @@ async fn deliver_turn_check_outcomes(
     sealed_commit: &str,
     outcomes: &[CheckOutcome],
 ) -> Result<TurnCheckOutcomeDelivery, String> {
-    // The wake decision keys on GENUINE failures only. An infrastructure failure
-    // is a fact about Cairn, not a verdict about this change, so rousing the
-    // author for one asks them to fix something they have no standing to touch —
-    // and because it re-executes on every evaluation, it asks repeatedly. That is
-    // the loop this cadence kept generating (CAIRN-3245).
     let notice = TurnCheckNotice::of(tree_hash, outcomes);
-    // A warning is passive and independent of the verdict notice. It must
-    // neither impersonate a recovery nor hide an actual red-to-green change.
     let warning_delivery = if let Some(warning) = configuration_warning_notice(outcomes) {
         let key = format!("turn-checks-configuration:{checks_uri}");
         Some(persist_check_delivery_under(db, recipient, checks_uri, &key, &warning, true).await?)
@@ -1719,10 +1364,6 @@ async fn deliver_turn_check_outcomes(
             .iter()
             .any(|outcome| outcome.failure_kind == Some(CheckFailureKind::BaseCompileHeld))
     {
-        // A hold neither answers a previous branch red nor replaces a wake
-        // owed for one, so it never touches `turn-checks:<uri>`. The builder
-        // is still told, once and passively, under a key of its own: silence
-        // at turn end reads as "still running" or as green.
         let held = held_notice(db, recipient, sealed_commit, outcomes).await;
         let key = format!("turn-checks-held:{checks_uri}");
         let (delivery, wake) =
@@ -1739,7 +1380,6 @@ async fn deliver_turn_check_outcomes(
     }
     let has_verdict = notice.red || outcomes.iter().any(|outcome| outcome.passed);
     let (delivery, wake) = if !has_verdict && warning_delivery.is_some() {
-        // No verdict from any lane: leave the latest actionable notice alone.
         (TurnCheckDelivery::Suppress, None)
     } else {
         persist_turn_check_delivery(db, recipient, checks_uri, &notice).await?
@@ -1759,10 +1399,6 @@ async fn deliver_turn_check_outcomes(
     })
 }
 
-/// One handoff lane's verdict, delivered to its node through the same notice
-/// identity and wake rule as a turn-end wave, under a key of its own per
-/// suite (`handoff-checks:<uri>#<suite>`): handoff lanes settle one at a time,
-/// so each is compared with what the node was last told about that suite.
 pub(crate) async fn deliver_handoff_outcome(
     db: &LocalDb,
     recipient: &str,
@@ -1778,11 +1414,6 @@ pub(crate) async fn deliver_handoff_outcome(
     Ok(wake)
 }
 
-/// The identity of a held wave's notice: each held lane with the main
-/// observations its durable holds on `sealed_commit` cite. A wave that holds
-/// the same lanes on the same evidence is not news, whatever tree it sealed or
-/// whatever its green lanes said. A lane whose hold record cannot be read is
-/// identified by its hold line instead, which cites the same observation.
 async fn held_notice(
     db: &LocalDb,
     recipient: &str,
@@ -1860,9 +1491,6 @@ async fn persist_turn_check_delivery(
     persist_check_delivery_under(db, recipient, checks_uri, &key, notice, false).await
 }
 
-/// Records `notice` under `key` unless it equals the last one there. A
-/// `passive_only` notice is never pushed above `Passive`: it carries nothing
-/// that should cost the node a turn.
 async fn persist_check_delivery_under(
     db: &LocalDb,
     recipient: &str,
@@ -1889,9 +1517,6 @@ async fn persist_check_delivery_under(
     } else {
         notice_wake(latest.as_ref(), notice)
     };
-    // The push supersedes an undelivered same-key row in place, wake level
-    // included. An unchanged notice must not demote a wake the node has not
-    // read yet: it is the same news, still owed.
     if wake == attention_push::Wake::Passive && !passive_only {
         let canonical_key = cairn_uri::canonicalize_uri_identity(&key);
         let pending_wake = attention_push::list_pending(db, recipient)
@@ -1903,20 +1528,6 @@ async fn persist_check_delivery_under(
             wake = attention_push::Wake::Wake;
         }
     }
-    // CAIRN-4665, and the exact line that caused cairn/4658. A turn-end wave is
-    // spawned at a turn boundary and can settle a cold cargo build later — 28
-    // minutes later, in the specimen — by which time its recipient's execution
-    // may have failed AND been superseded AND had its successor adopt its head.
-    // Delivering this at `Wake` resurrected the dead builder.
-    //
-    // The push is still WRITTEN, at `Passive`: the verdict stays readable at the
-    // node's `/checks` and in the attention ledger, so the attention is consumed
-    // and inspectable rather than silently dropped. It simply cannot rouse.
-    //
-    // The fence must be HERE, at delivery, and not at spawn: the whole
-    // failure-and-successor sequence happened inside the check window, so a
-    // guard that refused to START checks for a dead node would have arrived
-    // half an hour late.
     let wake = match crate::execution::canonical::fence_for_job(db, recipient).await {
         Ok(fence) if fence.is_superseded() => {
             log::info!(
@@ -1977,14 +1588,6 @@ fn turn_check_delivery(
     }
 }
 
-/// Signal every in-flight turn-end (`when:review`) check suite belonging to
-/// `issue_id` to quit. Fired when the issue reaches a terminal (merged/closed)
-/// state: the PR the suite was validating is resolved, so a minutes-long review
-/// run against it is wasted work (CAIRN-2648). Best-effort — enumerates the issue's
-/// jobs from `db` (the issue's owning database) and pulls each one's cancellation
-/// lever, a no-op for any job with no suite in flight.
-/// An error is a failed enumeration (no suite was signalled) or a failed
-/// retirement of the issue's compile holds.
 pub(crate) async fn cancel_turn_end_checks_for_issue(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2044,38 +1647,16 @@ pub(crate) async fn cancel_turn_end_checks_for_issue(
     signalled.and(retired)
 }
 
-/// Whether a turn-end (`when:review`) wave may still be launched for a job.
-///
-/// One decision, taken from the owning database and the live fleet, asked at
-/// both moments that matter: before the detached suite is spawned at all, and
-/// again immediately before any cell request is submitted. Two calls because the
-/// window between them is minutes wide (branch resolution, changed-file diffs,
-/// input planning, tree hashing), and an issue that merges inside it has already
-/// made the wave pointless. Discovering that only after taking admission has
-/// already spent the machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WaveLaunchability {
-    /// Launch: the issue is live and the job is not cancelled.
-    ///
-    /// The job's own cell residency is deliberately not consulted. A wave is a
-    /// `PureVerdict` batch built from the SEALED commit and published as a
-    /// temporary ref, so it never runs in the owner's workspace, and an owner
-    /// whose cell is awaiting reclaim is exactly the dormant PR owner whose
-    /// verdicts the review gate is waiting on.
     Ready,
-    /// Launch nothing and record nothing. A wave withdrawn here never asked for
-    /// capacity, so there is no verdict to explain and no red infrastructure
-    /// check to explain it with.
     Withdrawn(WaveWithdrawal),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WaveWithdrawal {
-    /// The issue reached a terminal state: nobody will review this tree again.
     IssueResolved(String),
-    /// The job's own work was cancelled.
     JobCancelled,
-    /// The job's coordinates no longer resolve at all.
     JobUnknown,
 }
 
@@ -2089,12 +1670,6 @@ impl WaveWithdrawal {
     }
 }
 
-/// Ask whether a turn-end wave for `job_id` may launch right now.
-///
-/// Fails OPEN on every fault it meets. This guard exists to stop work nobody
-/// wants, not to become one more way a review gate disappears on a shipping
-/// branch: an unreadable database says nothing about whether the issue resolved,
-/// and treating it as a withdrawal would silently drop the wave.
 pub(crate) async fn turn_end_launchability(orch: &Orchestrator, job_id: &str) -> WaveLaunchability {
     let db = match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
         Ok(db) => db,
@@ -2107,8 +1682,6 @@ pub(crate) async fn turn_end_launchability(orch: &Orchestrator, job_id: &str) ->
             return WaveLaunchability::Ready;
         }
     };
-    // Both statuses come from ONE read, so the answer describes a single instant
-    // rather than two that a resolution could land between.
     let owned_job_id = job_id.to_string();
     let statuses = db
         .read(|conn| {
@@ -2138,8 +1711,6 @@ pub(crate) async fn turn_end_launchability(orch: &Orchestrator, job_id: &str) ->
                 return WaveLaunchability::Withdrawn(WaveWithdrawal::JobCancelled);
             }
         }
-        // A job row that is not there is not a job whose tree anyone reviews. A
-        // project-level job has no issue and never arms this cadence.
         Ok(None) => return WaveLaunchability::Withdrawn(WaveWithdrawal::JobUnknown),
         Err(error) => {
             log::warn!(
@@ -2153,7 +1724,6 @@ pub(crate) async fn turn_end_launchability(orch: &Orchestrator, job_id: &str) ->
     WaveLaunchability::Ready
 }
 
-/// The issue a job belongs to, or `None` for a project-level job.
 async fn issue_id_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     db.read(|conn| {
         let job_id = job_id.to_string();
@@ -2172,50 +1742,16 @@ async fn issue_id_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
     .flatten()
 }
 
-/// How often a deferred wave re-asks whether its node has gone quiet.
 const WAVE_SETTLE_POLL_MS: u64 = 3_000;
 
-/// The longest a job's review gate defers to its node's own work before a wave
-/// proceeds to request fleet capacity. Capacity and cell waits are separate.
-///
-/// Deferral must never become suppression. Yielding is safe because a node that
-/// is working reaches another turn-end, which arms another wave — but the review
-/// gate may not be made to DEPEND on that. Evidence of "busy" that never clears
-/// (a node that submits without pause, a cell whose advertised occupancy outlives
-/// the command in it) has to end in a wave that runs rather than one that waited
-/// forever. This is a bound on WAITING, never on running: nothing is killed when
-/// it elapses, a wave is released.
-///
-/// Measured per job across waves, not per wave ([`ReviewDeferrals`]).
-///
-/// Long enough to sit out a full `rust-tests` a builder started itself, and no
-/// longer.
 const WAVE_SETTLE_CEILING_MS: u64 = 10 * 60 * 1_000;
 
-/// When each job's review gate began yielding to its node, carried across the
-/// waves that yield.
-///
-/// The settle ceiling bounds how long a JOB yields to node work before a wave
-/// requests fleet capacity, not how old one wave is. A wave deferring to a busy node is
-/// withdrawn when the node's branch advances, and its successor plans the new
-/// head. Were the clock the wave's own, a node that is always busy and whose
-/// branch moves more often than the ceiling (its own commits, its tasks'
-/// commits, patch-changing base replays) would restart it on every advance and
-/// never be reviewed at all. So the start of the wait is kept here, keyed by
-/// job: the first wave to defer opens it, a wave withdrawn because its branch
-/// advanced leaves it open for its successor, and a wave that clears the settle
-/// loop, or finds nothing owed, closes it.
-///
-/// Runtime-only: a restart starts the clock again, which costs at most one more
-/// ceiling.
 #[derive(Default)]
 pub(crate) struct ReviewDeferrals {
     since: std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>,
 }
 
 impl ReviewDeferrals {
-    /// Open the job's deferral now, or keep the one an earlier wave opened.
-    /// Returns how long it has been open.
     fn open(&self, job_id: &str) -> std::time::Duration {
         let mut since = self
             .since
@@ -2227,8 +1763,6 @@ impl ReviewDeferrals {
             .elapsed()
     }
 
-    /// The job's review gate is no longer deferred: a wave cleared settling, or
-    /// the job's head turned out to owe no review.
     pub(crate) fn close(&self, job_id: &str) {
         self.since
             .lock()
@@ -2236,8 +1770,6 @@ impl ReviewDeferrals {
             .remove(job_id);
     }
 
-    /// Elapsed node-work deferral debt, including gaps between waves, or `None`
-    /// when no debt remains. This alone does not prove a polling wave exists.
     pub(crate) fn unreviewed_for(&self, job_id: &str) -> Option<std::time::Duration> {
         self.since
             .lock()
@@ -2247,14 +1779,9 @@ impl ReviewDeferrals {
     }
 }
 
-/// One node's own work, as the fleet currently reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NodeWorkInFlight {
-    /// How many fleet requests the node's jobs hold right now. Zero represents
-    /// a live or self-suspended head turn instead of a fleet request.
     requests: usize,
-    /// One representative command, so the record a reader sees names what the
-    /// wave yielded to rather than only that it yielded.
     command: String,
 }
 
@@ -2268,17 +1795,6 @@ impl NodeWorkInFlight {
     }
 }
 
-/// What `jobs` is running on the fleet right now, or `None` when they hold
-/// nothing.
-///
-/// Reads exactly what the Running list reads — the cells' current occupancy and
-/// the queue behind them — so the work a wave says it is yielding to is the work
-/// an operator can watch it yield to. A queued request counts: it holds a place
-/// in an admission queue and is about to become a running command.
-///
-/// Ownership is read from either the requesting job or the owner reference,
-/// because different submitters populate different ones and a wave that missed
-/// half the node's work would defer to nothing.
 fn node_work_in_flight(
     snapshot: &cairn_common::executor_protocol::FleetSnapshot,
     jobs: &BTreeSet<String>,
@@ -2315,7 +1831,6 @@ fn node_work_in_flight(
     })
 }
 
-/// A command as a log line wants it: the first non-empty line, bounded.
 fn summarize_command(command: &str) -> String {
     const MAX: usize = 60;
     let first = command
@@ -2329,16 +1844,8 @@ fn summarize_command(command: &str) -> String {
     }
 }
 
-/// The environment overrides the turn-end engine evaluates its cache phase
-/// under. Named once so the reuse re-check above submission and the engine's own
-/// lookup below it cannot drift apart into two different verdict identities.
 const TURN_END_EFFECTIVE_ENV: &[(String, String)] = &[];
 
-/// The indices of `lanes` that still have to run.
-///
-/// Indices rather than a filtered list, because batch items and the check engine
-/// both address a lane by its position in the ORIGINAL plan set: a lane answered
-/// from cache has to keep its place so outcomes reassemble in plan order.
 fn lanes_to_submit(
     lanes: &[(CheckPlan, String)],
     covered: impl Fn(&CheckPlan, &str) -> bool,
@@ -2351,8 +1858,6 @@ fn lanes_to_submit(
         .collect()
 }
 
-/// Whether a wave may take admission now, keep waiting, or has waited long
-/// enough that it must run regardless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettleDecision {
     Proceed,
@@ -2371,31 +1876,15 @@ fn settle_decision(busy: bool, waited_ms: u64) -> SettleDecision {
     }
 }
 
-/// How a wave's deferral ended.
-///
-/// Two outcomes rather than four, because the caller has exactly one decision to
-/// take from this. Which of the three proceeding paths it was — never waited,
-/// waited and the node settled, waited out the ceiling — is recorded on the
-/// attempt row and logged at the moment it happens, where the reason is still in
-/// hand; re-deriving it here would only let the two accounts drift.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WaveSettle {
-    /// Take admission.
     Proceed,
-    /// The wave was withdrawn while waiting, having asked for no machine at all.
     Cancelled {
         waited_ms: u64,
         reason: TurnEndCancelReason,
     },
 }
 
-/// Wait for the node this wave checks to stop running work of its own.
-///
-/// Scoped to every job sharing the node's branch — the same scope the
-/// branch-advance withdrawal uses, so the two agree about whose work is whose.
-/// A sibling's wave counts as work too, and that is the point: the second wave
-/// waits, and by the time it proceeds the first one's verdicts are in the cache
-/// answering it, instead of both compiling the same tree at once.
 pub(crate) async fn defer_until_node_settles(
     orch: &Orchestrator,
     job_id: &str,
@@ -2407,12 +1896,6 @@ pub(crate) async fn defer_until_node_settles(
         job_id,
         cancel,
         move || async move {
-            // Branch membership is re-resolved on every pass rather than fixed
-            // at entry. A wait can last minutes, and the node spawning a
-            // sub-agent task during one is precisely a node that is still
-            // working: a membership set frozen before the wait would see that
-            // task's cell as somebody else's and call the node quiet the moment
-            // the original command cleared.
             let mut jobs: BTreeSet<String> =
                 crate::execution::checks::jobs_sharing_branch(&orch.db.local, job_id)
                     .await
@@ -2435,12 +1918,6 @@ pub(crate) async fn defer_until_node_settles(
     .await
 }
 
-/// The deferral itself, over whatever reports the node's work: the fleet in
-/// production, a script in tests.
-///
-/// The ceiling is read from the job's [`ReviewDeferrals`] entry rather than from
-/// when this wave began waiting, so a wave inherits the wait of the waves its
-/// branch's advances withdrew before it.
 async fn settle_wave<W, F>(
     deferrals: &ReviewDeferrals,
     job_id: &str,
@@ -2455,9 +1932,6 @@ where
     let started = tokio::time::Instant::now();
     let mut deferred = false;
     let withdrawn = |reason: TurnEndCancelReason| {
-        // Only staleness owes a successor (`TurnEndSlot::release`), and only a
-        // successor can inherit the wait. Any other cause ends the job's
-        // obligation to review this head, so it ends the deferral too.
         if reason != TurnEndCancelReason::BranchAdvanced {
             deferrals.close(job_id);
         }
@@ -2467,9 +1941,6 @@ where
         }
     };
     loop {
-        // A wave already told its head is stale is never admitted on that head,
-        // even past the ceiling: its successor plans the newest head and takes
-        // admission there, inheriting this wait.
         if let Some(reason) = cancel.cancel_reason() {
             return withdrawn(reason);
         }
@@ -2529,9 +2000,6 @@ where
     }
 }
 
-/// Persist one step of the deferral onto the attempt row. Best-effort: a wave
-/// that cannot record why it waited still runs, because the verdict is the
-/// obligation and the record is the explanation.
 fn record_settle(orch: &Orchestrator, job_id: &str, attempt_id: &str, state: &str, reason: &str) {
     if let Err(error) = transition_turn_end_attempt(orch, job_id, attempt_id, state, Some(reason)) {
         log::warn!(
@@ -2541,9 +2009,6 @@ fn record_settle(orch: &Orchestrator, job_id: &str, attempt_id: &str, state: &st
     }
 }
 
-/// The ordinary wave, plus the launch of any `pinBump` lanes the change owes
-/// into `pin_bump_lanes`. Those run in a task of their own beside this wave's
-/// batch, and the caller waits for them after this returns.
 async fn run_turn_end_checks_inner(
     orch: &Orchestrator,
     job_id: &str,
@@ -2551,7 +2016,6 @@ async fn run_turn_end_checks_inner(
     cancel: &TurnEndCancel,
     pin_bump_lanes: &mut Option<PinBumpLanesTask>,
 ) -> Result<TurnEndDisposition, String> {
-    // 1. Resolve the node's durable branch coordinate and base anchors.
     let owning_db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -2560,12 +2024,6 @@ async fn run_turn_end_checks_inner(
             "job coordinates are unavailable",
         ));
     };
-    // Nothing that follows is owed if this wave may not launch: its verdicts
-    // would validate a tree nobody will review again. Asked again immediately
-    // before submission, because
-    // everything between here and there takes minutes. The mid-flight case (a
-    // resolution landing WHILE a check runs) is the `cancel` race around the
-    // suite below (CAIRN-2648).
     if let WaveLaunchability::Withdrawn(withdrawal) = turn_end_launchability(orch, job_id).await {
         log::info!(
             "turn-end checks for job {}: {}; nothing to run",
@@ -2587,14 +2045,6 @@ async fn run_turn_end_checks_inner(
         .map_err(|error| format!("turn-end coordinate repository task failed: {error}"))??
     };
     let store_dir = logical_repository.clone();
-    // Capture the wave's coordinate exactly once: prepare the node's own branch
-    // against its declared integration target and judge the prepared head. The
-    // base the prepared head contains is then both the node's fork point and the
-    // target tip this wave reads, so nothing below resolves a moving name, and
-    // a base that moves after this point does not change what the wave is
-    // about. The recorded `jobs.base_commit` row is never consulted: it is the
-    // coordinate the branch was cut at and does not follow a base advance
-    // (CAIRN-3108).
     let capture = match capture_review_head(
         orch,
         &owning_db,
@@ -2655,9 +2105,6 @@ async fn run_turn_end_checks_inner(
     let base = prepared.base_commit.clone();
     let target_head = prepared.base_commit.clone();
 
-    // Resolve the selected source once. Workspace definition and preparation
-    // remain pinned to this snapshot even while the wave yields to node work;
-    // InTree continues to read the evaluated commit's own definition.
     let (
         checks,
         extra_inputs,
@@ -2711,17 +2158,12 @@ async fn run_turn_end_checks_inner(
         );
     }
 
-    // 3. Resolve the DB that owns this job (used below to queue the results push).
     let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
 
-    // 4. Compute changed files between immutable logical coordinates.
     let wave_base = base.clone();
     let key_base = base.clone();
-    // Every read below is addressed by the captured head and base alone, so it
-    // runs pinned to an operation indexing them and can never settle a split
-    // operation log the way a store loaded at its head would.
     let jj = match crate::execution::checks::immutable_read_jj(
         &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         &logical_repository,
@@ -2764,12 +2206,6 @@ async fn run_turn_end_checks_inner(
         return Ok(TurnEndDisposition::Skipped("changed-file set is empty"));
     }
 
-    // 4b. The `pinBump` gate's lanes. A head that changes a pin the target's
-    // `pinBumps` declares will face a gate that needs each of that spec's
-    // checks verified on each of its platforms, and this wave's own batch runs
-    // on one machine. So each lane is requested here, on its own platform,
-    // through the producer `cairn check run --os` uses. The spec is read at the
-    // target's tip, as the gate reads it, so a branch cannot choose its lanes.
     let config_jj = jj.clone();
     let config_repository = logical_repository.clone();
     let config_tip = target_head.clone();
@@ -2823,9 +2259,6 @@ async fn run_turn_end_checks_inner(
         ),
     }
 
-    // 5. Select the applicable turn-end checks (cadence + input gate). Resolving
-    // each check's inputs reads the sealed tree, and target expansion may run
-    // cargo metadata, so planning belongs on the blocking pool.
     let planning_policy = workspace_policy.clone();
     let planning_revision = governing_revision.clone();
     let planning_checks = checks.clone();
@@ -2847,8 +2280,6 @@ async fn run_turn_end_checks_inner(
         base_findings,
         compile_proofs,
     ) = tokio::task::spawn_blocking(move || {
-        // The entry listing feeds both the derived closures and the per-check
-        // cache key below, so it is read once here.
         let entries = if planning_policy.is_some()
             || any_check_declares_inputs(planning_checks.values())
             || planning_checks
@@ -2871,10 +2302,6 @@ async fn run_turn_end_checks_inner(
             }
         }
         let inputs = ResolvedInputs::resolve(&planning_checks, &planning_extra_inputs, &snapshot);
-        // Every check is planned once. The wave runs the turn-end share,
-        // and records which checks of every cadence apply: `/checks` reads
-        // a lane missing from that record as excluded by its impact, so a
-        // write lane the review cadence never runs must still be listed.
         let expected_toolchain = crate::execution::check_identity::expected_planning_toolchain(
             &planning_checks,
             &planning_repo,
@@ -2921,9 +2348,6 @@ async fn run_turn_end_checks_inner(
                 compile_proofs,
             ));
         }
-        // 6. The immutable tree identity, and every configured check's input
-        // hash at it: the key this wave reuses and records under, and the key
-        // the `/checks` projection reads lanes by while the wave runs.
         let tree_hash = logical_tree_hash(&planning_jj, &planning_repository, &planning_commit)
             .map_err(|error| error.to_string())?;
         let base_entries = crate::execution::checks::key_base_entries(
@@ -2934,8 +2358,6 @@ async fn run_turn_end_checks_inner(
             &planning_commit,
             &planning_changed,
         );
-        // The base finding set the lint lane ships (step 11), read once
-        // here because its key names it.
         let base_findings = crate::execution::lint_baseline::lint_baseline_for(
             &crate::execution::lint_baseline::LintBaselineSource {
                 governing: &crate::execution::lint_baseline::BaselineGoverning::sealed(
@@ -3008,10 +2430,6 @@ async fn run_turn_end_checks_inner(
 
     let canonical_repo = coords.repository_path.clone();
 
-    // Is this node's sealed tree byte-identical to the tree of the exact base
-    // commit it was prepared onto? Compared as trees, so the answer is a fact
-    // about content rather than bookkeeping. Unreadable leaves this false, which
-    // runs the suite.
     let tree_matches_base = {
         let (base_jj, base_repo, base_commit) = (
             jj.clone(),
@@ -3025,10 +2443,6 @@ async fn run_turn_end_checks_inner(
             .is_some_and(|base_tree| base_tree == tree_hash)
     };
 
-    // Publish the immutable facts this wave planned with: on its attempt row
-    // for good, and in memory for the 1 Hz status poll. The in-memory copy stays
-    // valid until the single-flight slot is released because this suite is
-    // pinned to the sealed tree.
     let plan = std::sync::Arc::new(WavePlan {
         head: sealed_commit.clone(),
         governing_revision: Some(governing_revision.clone()),
@@ -3049,11 +2463,6 @@ async fn run_turn_end_checks_inner(
     record_wave_plan(&owning_db, job_id, attempt_id, &plan).await;
     cancel.set_runtime_status(attempt_id, plan);
 
-    // 7. Loop-break gate: drop any plan whose INPUT hash (the content of just
-    // that check's impact-matched files) is infrastructure-suppressed; every
-    // other plan goes on to the reuse re-check and the engine. A lane the engine
-    // answers from reuse records only a commit alias, and it stays visible on
-    // `/checks` because that projection reads lanes by this same input hash.
     let db = orch.db.local.clone();
     let cache_db = db.clone();
     let cache_checks = checks.clone();
@@ -3062,9 +2471,6 @@ async fn run_turn_end_checks_inner(
     let cache_project_id = coords.project_id.clone();
     let cache_job_id = job_id.to_string();
     let cache_commit = sealed_commit.clone();
-    // The fleet is not reachable inside the blocking task, so the scope set this
-    // cadence reads suppression against is resolved out here, once, keyed by
-    // check name because each check asks its own placement question.
     let cache_infra_scopes: std::collections::HashMap<
         String,
         crate::execution::cache::InfraScopes,
@@ -3092,7 +2498,6 @@ async fn run_turn_end_checks_inner(
         .filter(|plan| review_executor_pin_warning(orch, cache_checks.get(&plan.name)).is_some())
         .map(|plan| plan.name.clone())
         .collect();
-    // A name refusal is not a candidate for an admission compile hold.
     let compile_gate = crate::execution::checks_base_compile::ReviewCompileGate {
         db: owning_db.clone(),
         project: coords.project_id.clone(),
@@ -3204,10 +2609,6 @@ async fn run_turn_end_checks_inner(
             ));
         }
     };
-    // 8. Yield to the node's own work before asking any machine for room. The
-    // wave has spent nothing but runner-local planning up to here, so a withdrawal
-    // that lands during the wait costs a placement and a partial compile less than
-    // the same withdrawal landing mid-suite.
     let settle_started_at = now_unix_ms();
     let settled = defer_until_node_settles(orch, job_id, attempt_id, cancel).await;
     let settle_ms = now_unix_ms().saturating_sub(settle_started_at);
@@ -3232,15 +2633,6 @@ async fn run_turn_end_checks_inner(
         )));
     }
 
-    // 9. Ask the cache again, now that the wait is over.
-    //
-    // The plan set was filtered before the deferral; a wave that waited minutes
-    // for its node has given a sibling on the same branch, or the agent's own
-    // `cairn check run`, time to publish a verdict for the very tree it is about
-    // to check. Submitting the pre-wait plan set would execute those lanes and
-    // then discard the results when the engine's cache phase answered them from
-    // the stored verdict instead. The predicate is the engine's own, so a lane
-    // held back here is exactly a lane the engine will report from reuse.
     let covered_db = db.clone();
     let covered_project = coords.project_id.clone();
     let covered_revision = governing_revision.clone();
@@ -3294,15 +2686,9 @@ async fn run_turn_end_checks_inner(
         }
     );
 
-    // 10. Retain the job's earlier log evidence. Each settled request replaces
-    // only its own suite's files; a held or cancelled sibling cannot erase a
-    // finished suite's output.
     let log_dir = turn_end_log_dir(orch, job_id);
     prepare_log_dir(&log_dir);
 
-    // The executor reports progress by original plan index. Each suite's
-    // request runs independently, and its completion callback records onto
-    // the same board before the turn's other requests finish.
     let board = review_wave_board(orch, job_id, &to_run);
     cancel.set_wave_board(board.clone());
     let _ = orch.services.emitter.emit(
@@ -3310,13 +2696,6 @@ async fn run_turn_end_checks_inner(
         crate::notify::check_result_cache_db_change("update", Some(job_id), None),
     );
 
-    // 11. Build the changed-files override consumed by diff-scoped check scripts.
-    // Cell checkouts are materialized at the immutable request base, so the
-    // already-computed agent delta remains the canonical attribution source.
-    // Turn-end waves plan only `when: review` suites, and the executor-protocol
-    // comparison is a write-cadence suite, so no base-content bundle rides here.
-    // The lint lane's base finding set does: it is how a branch's lint verdict
-    // becomes a verdict about its diff (`execution::lint_baseline`).
     let mut extra_env = crate::execution::checks::check_transport_env(&changed, None);
     if to_run
         .iter()
@@ -3329,10 +2708,6 @@ async fn run_turn_end_checks_inner(
         );
     }
 
-    // 12. Submit each remaining miss as its own pure-verdict request. Each
-    // request's callback feeds its suite through the canonical engine as that
-    // request settles. Cache-covered suites are resolved separately, and
-    // delivery waits for the whole set and stays in plan order.
     let timeouts: Vec<u32> = to_run
         .iter()
         .map(|(plan, _)| {
@@ -3340,10 +2715,6 @@ async fn run_turn_end_checks_inner(
         })
         .collect();
     let checks_tool_id = format!("turn-checks:{job_id}");
-    // Resolved once, and handed to both the submission that reserves each item
-    // and the runner that stores what comes back. A turn-end wave is where a
-    // check with an unsatisfiable selector lives, so the fleet counter here is
-    // what stops `executor-windows-check` re-arming on every commit.
     let infra_scopes = review_infra_scopes(
         orch,
         &coords.project_id,
@@ -3386,8 +2757,6 @@ async fn run_turn_end_checks_inner(
         steps: ReviewPersistenceSteps::default(),
         outcomes: std::sync::Mutex::new(std::collections::HashMap::new()),
     });
-    // Cache-only members need no placement callback. Resolve them once, before
-    // submitting the misses; completed placement members never re-enter reuse.
     let cached_indices: Vec<_> = (0..to_run.len()).filter(|i| !submit.contains(i)).collect();
     recorder
         .record(cached_indices, std::collections::HashMap::new(), false)
@@ -3475,19 +2844,11 @@ async fn run_turn_end_checks_inner(
                     run_context: None,
                     status_board: Some(board.for_lane(index)),
                     on_complete: Some(recorder.callback()),
-                    // A turn-end request answers for one node's own tip, so no
-                    // other request asks its question and there is nothing for
-                    // it to displace.
                     seat: cairn_fleet::seat::CheckSeat::Ordinary,
                     publication: None,
                 }
             })
             .collect();
-        // The last decision before the machine is asked for anything. Everything
-        // since the first check took minutes, and a merge landing inside that window
-        // is exactly the specimen this closes: the wave withdraws here having taken
-        // no admission, rather than composing a red infrastructure check out of a
-        // teardown Cairn performed itself.
         if let WaveLaunchability::Withdrawn(withdrawal) = turn_end_launchability(orch, job_id).await
         {
             log::info!(
@@ -3518,13 +2879,6 @@ async fn run_turn_end_checks_inner(
                     reason.describe(),
                     submit.len()
                 );
-                // Returning drops every request's future, and that is the
-                // whole cancellation: each lane's subscriber guard releases
-                // this turn's interest, and a shared execution keeps running for
-                // whoever else in this job still waits on it — a manual check,
-                // a write-cadence check, a merge gate. A job-wide cancel here
-                // detached those consumers too, and they read it as the
-                // machine vanishing.
                 let _ = orch
                     .services
                     .emitter
@@ -3564,8 +2918,6 @@ async fn run_turn_end_checks_inner(
             }
         };
     }
-    // Every final group must acknowledge receipt. Report a missing callback as
-    // a coordinator fault rather than panicking or inventing a code verdict.
     let missing: Vec<_> = {
         let completed = recorder.outcomes.lock().unwrap();
         (0..to_run.len())
@@ -3580,7 +2932,6 @@ async fn run_turn_end_checks_inner(
             )
             .await;
     }
-    // Consuming completed values avoids an aggregate second observation/cache alias.
     let outcomes = {
         let mut completed = recorder.outcomes.lock().unwrap();
         (0..to_run.len())
@@ -3601,9 +2952,6 @@ async fn run_turn_end_checks_inner(
         record_wave_finish(&owning, job_id, attempt_id, now_unix_ms(), &recorded).await;
     }
 
-    // Read once, here: a stop that begins after every lane has recorded its
-    // verdict changes nothing about them, and the settlement below may itself
-    // run seconds into the stop (cairn/6274's was persisted five seconds in).
     let runner_stopping = orch.fleet.runner_stopping_since().is_some();
     let cancelled = cancelled_lanes(&to_run, &outcomes, runner_stopping);
     if !cancelled.is_empty() {
@@ -3644,16 +2992,11 @@ async fn run_turn_end_checks_inner(
         })
         .collect();
 
-    // Nudge any live PR-node / `/checks` view to re-render with the fresh verdicts.
     let _ = orch.services.emitter.emit(
         "db-change",
         crate::notify::check_result_cache_db_change("update", Some(job_id), None),
     );
 
-    // 13. Deliver one push per distinct check state. Red execution evidence is
-    // deliberately not reusable, so the attention ledger, not the result cache,
-    // owns notification dampening. The stable lane-state key records green/red
-    // transitions without treating volatile execution detail as a new state.
     let checks_uri = checks_uri_for_job(&coords);
     let TurnCheckOutcomeDelivery {
         fingerprint,
@@ -3757,7 +3100,6 @@ async fn run_turn_end_checks_inner(
     }
 }
 
-/// One verdict the `pinBump` gate will require of a bump: a check on a platform.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct PinBumpLane {
     check: String,
@@ -3770,15 +3112,6 @@ impl std::fmt::Display for PinBumpLane {
     }
 }
 
-/// The `pinBump` lanes a wave owes the change it checks: for every pin the
-/// target's `pinBumps` declares that `changed` touches, each of that spec's
-/// checks on each of its platforms (`PinBumpSpec::verdict_lanes`, the same
-/// enumeration the gate requires), deduplicated and sorted. Empty for a change
-/// that touches no declared pin, and for a target with no project config.
-///
-/// `target_config` is `.cairn/config.yaml` at the integration target's tip, never
-/// the head's, so a branch that edits `pinBumps` changes neither its gate nor
-/// its lanes.
 fn pin_bump_lanes_owed(
     target_config: Option<&str>,
     changed: &[GraphFileChange],
@@ -3803,8 +3136,6 @@ fn pin_bump_lanes_owed(
     Ok(lanes.into_iter().collect())
 }
 
-/// A wave's `pinBump` lanes, running in a task of their own. Dropping this
-/// aborts them, so they never outlive the wave that requested them.
 struct PinBumpLanesTask(tokio::task::JoinHandle<()>);
 
 impl PinBumpLanesTask {
@@ -3819,8 +3150,6 @@ impl Drop for PinBumpLanesTask {
     }
 }
 
-/// Where a wave's `pinBump` lanes run and record: the wave's own job and
-/// project, the head it sealed, and the target tip its diff was measured from.
 struct PinBumpLaneScope {
     job_id: String,
     project_id: String,
@@ -3883,11 +3212,6 @@ fn launch_pin_bump_lanes(
     }))
 }
 
-/// One `pinBump` lane, exactly as `cairn check run <check> --os <platform>`
-/// at the wave's head would run it: the contract its head declares, placement
-/// narrowed to the platform, reuse limited to that platform's verdicts, and the
-/// observation recorded against this job where the gate reads it. A platform
-/// with no machine waits or refuses the way any placed lane does.
 async fn run_pin_bump_lane(
     orch: &Orchestrator,
     db: std::sync::Arc<LocalDb>,
@@ -3975,21 +3299,7 @@ fn normalized_salient(value: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// The loop-break gate: split a wave's plans into the ones that go on to
-/// submission and the names infrastructure suppression holds back, re-stamping
-/// each held-back lane onto this head.
-///
-/// A lane in `unplaceable` always goes on, whatever its counters say. A bound
-/// describes failures that happened while some machine could take the lane; once
-/// none can, re-stamping that suppression would report a repair that can no
-/// longer happen, and would keep an infrastructure row current for the dormant
-/// re-arm to keep nominating. Submission refuses it as not placeable instead.
-/// The bounded rows themselves are left exactly as they are: they are still the
-/// record of what happened, and still bound the lane if a machine returns.
 #[allow(clippy::too_many_arguments)]
-/// The placement question a review-cadence check asks. It also names the fleet
-/// counter that bounds the check, so every site that reads or charges that
-/// counter for a review check has to ask it identically.
 pub(crate) fn review_check_placement_question(
     check: Option<&crate::config::project_settings::CheckCommand>,
 ) -> crate::execution::checks::CheckPlacementQuestion {
@@ -4005,9 +3315,6 @@ pub(crate) fn review_check_placement_question(
     }
 }
 
-/// When a name is restored without a configuration edit, a fresh answer at
-/// this head clears its old warning. Reusing an older green would leave the
-/// warning standing: a reuse alias is not fresh evidence.
 fn pending_executor_pin_refreshes(
     db: &std::sync::Arc<LocalDb>,
     project: &str,
@@ -4066,12 +3373,6 @@ fn review_executor_pin_warning(
     )
 }
 
-/// The suppression scope sets a review wave for `job_id` at `commit` reads and
-/// charges, one per placement question, in order.
-///
-/// These are the only scopes the lane breaker is armed on: a review wave is
-/// the cadence that re-ran an identically failing lane hundreds of times
-/// (cairn/5357), and every other cadence must stay able to run it.
 pub(crate) async fn review_infra_scopes(
     orch: &Orchestrator,
     project_id: &str,
@@ -4126,11 +3427,6 @@ pub(crate) fn hold_back_suppressed(
             to_run.push((plan, input_hash));
             continue;
         }
-        // Turn-end checks are fleet-backed. Placement has not happened yet,
-        // so a coordinator-local observation cannot prove the environment of
-        // the executor that will be selected. Preserve infrastructure
-        // suppression, but fail safe by sending every otherwise runnable plan
-        // to fleet admission until selection supplies trusted identity.
         match crate::execution::cache::get_suppressed_check_result(
             db.clone(),
             project_id,
@@ -4150,24 +3446,6 @@ pub(crate) fn hold_back_suppressed(
     (to_run, suppressed)
 }
 
-/// The wake identity of a settled wave: its sealed tree plus the actionable
-/// verdict of every lane that produced one, `pass` or `fail`.
-///
-/// A lane without a verdict about the change is left out entirely rather than
-/// recorded as "no verdict", because one of the shapes such a lane arrives in
-/// is absence: the turn-end pre-filter drops a suppressed lane before it runs,
-/// while the engine hands back the same suppression as a present outcome whose
-/// stored `failure_kind` may be any infrastructure kind. Only exclusion lets a
-/// fresh substrate failure, either suppression shape, and a missing lane all
-/// collapse to one identity, which they must, because they render identically
-/// and give the author nothing to act on (cairn/4820). For the same reason a
-/// genuine failure's kind and text are not identity: an OOM kill flapping with
-/// an ordinary failure on the same tree is the same red to the author.
-///
-/// Fails open (`None`, delivered every time) only when identity is genuinely
-/// ambiguous: no salient tree, no outcomes at all, or a pass that claims a
-/// failure kind. A suite whose every lane lacks a verdict still has an identity,
-/// the tree alone, so its passive deliveries keep dampening.
 fn turn_check_fingerprint(tree_hash: &str, outcomes: &[CheckOutcome]) -> Option<String> {
     let tree_hash = normalized_salient(tree_hash)?;
     let canonical: Vec<(String, &str)> = actionable_lanes(outcomes)?
@@ -4179,9 +3457,6 @@ fn turn_check_fingerprint(tree_hash: &str, outcomes: &[CheckOutcome]) -> Option<
     Some(format!("sha256:{:x}", Sha256::digest(payload)))
 }
 
-/// Every lane with an actionable verdict, `pass` or `fail`, sorted by name;
-/// see [`turn_check_fingerprint`] for why a lane without one is left out and
-/// when identity fails open (`None`).
 fn actionable_lanes(
     outcomes: &[CheckOutcome],
 ) -> Option<Vec<(String, &'static str, &CheckOutcome)>> {
@@ -4209,21 +3484,7 @@ fn actionable_lanes(
 
 const TURN_CHECK_NEWS_VERSION: &str = "turn-check-news-v1";
 
-/// What a turn-end notice tells its node, independent of the tree it ran on:
-/// each lane's actionable verdict and, for a red test lane whose run named its
-/// failures, each failing test identity with its failure signature
-/// ([`crate::execution::checks_main::failure_signature`], read through
-/// [`crate::execution::checks_base::failing_outcome_tests`], the same
-/// signature main's cadence and base attribution compare). A test newly red, a
-/// still-red test whose signature moved, a test recovered, and a lane flipping
-/// all move it; a base advance that re-ran the same reds does not. A red lane
-/// whose run named no failures (a lint, a typecheck) is its verdict alone.
-///
-/// Non-verdict lanes are excluded exactly as in [`turn_check_fingerprint`]:
-/// the builder has no standing over infrastructure churn (cairn/4820).
 fn turn_check_news(outcomes: &[CheckOutcome]) -> Option<String> {
-    /// A lane's name, its verdict, and for a red test lane its failing tests
-    /// with their signatures.
     type NewsLane<'a> = (String, &'a str, Option<Vec<(String, String)>>);
     let canonical: Vec<NewsLane<'_>> = actionable_lanes(outcomes)?
         .into_iter()
@@ -4247,14 +3508,6 @@ fn turn_check_news(outcomes: &[CheckOutcome]) -> Option<String> {
     Some(format!("sha256:{:x}", Sha256::digest(payload)))
 }
 
-/// The wake level a delivered turn-end notice is pushed at. It wakes only
-/// when its news moved since the last notice the node received on this key
-/// and it carries something to act on: a genuine red, or the recovery of one.
-/// An unchanged notice, a green after a green, and a wave whose only red is
-/// Cairn's own infrastructure ride along `Passive`: delivered and recorded on
-/// `/checks` without costing a turn. Unknown news (identity failed open, or a
-/// stored notice older than `news`) counts as changed. Pure, so the decision
-/// is unit-tested.
 fn notice_wake(
     previous: Option<&TurnCheckNotice>,
     notice: &TurnCheckNotice,
@@ -4274,14 +3527,6 @@ fn notice_wake(
     }
 }
 
-/// Whether this wave carries infrastructure news for the parent's passive
-/// operator signal: a lane that actually ran into a substrate failure on this
-/// wave. A suppressed lane does not count, whichever gate caught it. A lane is
-/// only suppressed after repeated fresh infrastructure failures, each of which
-/// already reached the parent, and the suppression itself is the absence of a
-/// run, which `/checks` shows. Counting it would also make the signal depend on
-/// whether the pre-filter (which drops the lane) or submission (which keeps it
-/// with its stored kind) did the suppressing.
 fn reports_fresh_infrastructure(outcomes: &[CheckOutcome]) -> bool {
     outcomes.iter().any(|outcome| {
         !outcome.passed
@@ -4295,19 +3540,10 @@ fn reports_fresh_infrastructure(outcomes: &[CheckOutcome]) -> bool {
     })
 }
 
-/// First 8 chars of a job id for log lines (mirrors the ids elsewhere in this
-/// module), clamped so a short id never panics.
 fn short_id(job_id: &str) -> &str {
     &job_id[..job_id.len().min(8)]
 }
 
-/// Render the `### Systematic checks` section for a node job: the "running" live
-/// log tail while a suite is in flight, plus the cached per-check verdicts for the
-/// node's current sealed tree. Returns `None` when there is nothing to show (no
-/// resolvable worktree/tree, and neither a running suite nor any cached verdict) —
-/// callers omit the section entirely. Shared by the PR-node view and the `/checks`
-/// read projection; `detail` is how much of a queued lane's placement account
-/// each inlines.
 pub async fn render_turn_end_checks_section(
     orch: &Orchestrator,
     job_id: &str,
@@ -4352,8 +3588,6 @@ pub async fn render_turn_end_checks_section(
     if statuses.is_empty() && quiet().await {
         return None;
     }
-    // A summary needs somewhere the full account can be read; a node whose
-    // `/checks` cannot be addressed keeps the account inline instead.
     let full_account = match detail {
         PlacementDetail::Full => None,
         PlacementDetail::Summary => {
@@ -4373,8 +3607,6 @@ pub async fn render_turn_end_checks_section(
         crate::execution::checks_status::WaveCadence::of(orch, job_id),
         full_account.as_deref(),
     )?;
-    // A red lane over declared outputs a replay left stale says so: the
-    // regeneration failed, and the lane is red for that reason.
     let failed: Vec<String> = statuses
         .iter()
         .filter(|lane| lane.state == crate::execution::checks_status::NodeCheckState::Failed)
@@ -4393,9 +3625,6 @@ fn now_unix_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
-/// The line above a running review wave's lanes: the head it checks, how long
-/// ago it reached the fleet, the attempt it answers for, and the machine that
-/// claimed it.
 fn wave_header(status: &crate::orchestrator::TurnEndCheckRuntimeStatus, now: u64) -> String {
     use cairn_core_base::duration::human_duration;
     let head = &status.plan.head[..status.plan.head.len().min(12)];
@@ -4408,8 +3637,6 @@ fn wave_header(status: &crate::orchestrator::TurnEndCheckRuntimeStatus, now: u64
                 .and_then(CheckStatusBoard::executor)
                 .map(|machine| format!(", on {machine}"))
                 .unwrap_or_default();
-            // Each lane's own line carries its capacity or cell wait, so the
-            // header names none of them.
             let unreported = if status.board.is_some() {
                 ""
             } else {
@@ -4427,8 +3654,6 @@ fn wave_header(status: &crate::orchestrator::TurnEndCheckRuntimeStatus, now: u64
     }
 }
 
-/// The wait ledger is elapsed debt, not proof that a wave is still polling it.
-/// Read the active attempt before attributing a wait to the node's own work.
 async fn review_progress_header(orch: &Orchestrator, job_id: &str) -> String {
     let runtime = orch.turn_end_check_runtime_status(job_id);
     let mut header = match runtime.as_ref() {
@@ -4506,8 +3731,6 @@ fn deferral_line(unreviewed_ms: u64, phase: ReviewWaitPhase) -> String {
     )
 }
 
-/// The same progress account as the section header when there are no lanes to
-/// render yet.
 pub async fn turn_end_checks_absence(orch: &Orchestrator, job_id: &str) -> String {
     let header = review_progress_header(orch, job_id).await;
     if orch.turn_end_check_runtime_status(job_id).is_none() {
@@ -4566,10 +3789,6 @@ async fn latest_attempt_absence(orch: &Orchestrator, job_id: &str) -> String {
     }
 }
 
-/// Pure renderer for the `### Systematic checks` section. Returns `None` when the
-/// project has no configured checks. Split out so every status renders without a
-/// DB or worktree. `cadence` is the waves in flight, which is what separates a
-/// lane still to come (`pending`) from one nothing will produce (`absent`).
 #[cfg(test)]
 pub(crate) fn format_checks_section(
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
@@ -4578,22 +3797,12 @@ pub(crate) fn format_checks_section(
     format_checks_section_under(None, statuses, cadence, None)
 }
 
-/// How much of a queued lane's placement account a checks section inlines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlacementDetail {
-    /// Every lane's account whole: the `/checks` read, which is where the
-    /// summaries point.
     Full,
-    /// Each lane's [`LaneProgress::summary`], with the node's `/checks` named
-    /// as where the full account is read.
-    ///
-    /// [`LaneProgress::summary`]: crate::execution::checks_status::LaneProgress::summary
     Summary,
 }
 
-/// [`format_checks_section`] with a running wave's header line above its lanes.
-/// `full_account` is the `/checks` address of a section that summarizes its
-/// lanes' placement waits; `None` renders them whole.
 fn format_checks_section_under(
     header: Option<&str>,
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
@@ -4616,10 +3825,6 @@ fn format_checks_section_under(
     Some(out)
 }
 
-/// The section for a node whose issue has resolved. Always rendered: a retired
-/// node's lanes are on record or they are not, and either way the reader is told
-/// which, and for which head, rather than that results are still to come.
-/// `statuses` is `None` when the recorded lanes could not be read.
 fn format_retired_checks_section(
     retired: &crate::execution::checks_status::RetiredNode,
     statuses: Option<&[crate::execution::checks_status::NodeCheckStatus]>,
@@ -4647,19 +3852,6 @@ fn format_retired_checks_section(
     out
 }
 
-/// One line per lane, with a failing or running lane's output beneath it. A
-/// lane whose verdict has an observation ends its line with that
-/// observation's citation.
-///
-/// The words follow [`crate::execution::checks_status::LaneExistence`], the
-/// same states the merge's verdict gate names, so the block a reader sees
-/// before merging is the refusal they would get: a lane with no row is
-/// `pending` while a wave of its cadence is in flight and `absent` when none
-/// is, and a run that ended without a verdict reads as `died` or `breaker`,
-/// never as a red. `cadence` is `None` for a retired node, whose rowless lanes
-/// will never get a verdict. With `full_account`, an in-flight lane reads as
-/// its progress summary, and the section names that address once beneath
-/// any lane whose summary left part of its account out.
 fn push_check_lines(
     out: &mut String,
     statuses: &[crate::execution::checks_status::NodeCheckStatus],
@@ -4846,7 +4038,6 @@ fn push_check_lines(
     }
 }
 
-/// The node's coordinates resolved from a `job_id` in one query.
 pub(crate) struct JobCoords {
     pub(crate) project_id: String,
     pub(crate) repository_path: String,
@@ -4860,49 +4051,18 @@ pub(crate) struct JobCoords {
     is_workflow: bool,
 }
 
-/// Whether a cache-filtered turn-end plan set may launch, and the plans if so.
-///
-/// `Launch` is the ONLY variant that carries plans, and the plan set is the only
-/// input to the batch items the cadence submits. That is the point of this type:
-/// a cell request cannot be constructed without first going through
-/// [`turn_end_launch`], so no future edit can accidentally submit past a skip.
 #[derive(Debug, PartialEq, Eq)]
 enum TurnEndLaunch {
-    /// Submit these plans. Non-empty by construction.
     Launch(Vec<(CheckPlan, String)>),
-    /// Run nothing and take no admission.
     Skip(TurnEndSkip),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum TurnEndSkip {
-    /// Every applicable check already has a verdict for this exact tree.
     FullyCached,
-    /// The node's sealed tree is byte-identical to its base's. Carries the names
-    /// that would otherwise have run, for the log.
     TreeMatchesBase(Vec<String>),
 }
 
-/// Decide whether a cache-filtered turn-end plan set may take slot admission.
-///
-/// A node whose sealed tree is byte-identical to its base's changed nothing by
-/// construction, so no check run against it could produce a verdict about the
-/// node rather than about the base. Such a node runs nothing at all — the point
-/// is that it takes NO admission, so the decision has to be made here, above
-/// submission, rather than discovered after a slot has already been leased.
-///
-/// The tree check is evaluated even when uncached plans remain, which is the
-/// whole case that matters: a stale base coordinate makes the changed-file gate
-/// upstream select real checks for a node that changed nothing (CAIRN-3108).
-/// Deciding only on `uncached.is_empty()` is exactly the bug.
-///
-/// Verdicts already cached for this tree are re-stamped onto the job by the
-/// cache-filtering pass that produces `uncached`, so that inheritance has
-/// necessarily already happened before this is called: a skipped zero-delta node
-/// still renders the base's results rather than an empty checklist. Whatever is
-/// left uncovered stays uncovered for InTree — a check that has never run on
-/// this tree is the base's business, not this node's. Workspace configuration
-/// evolves independently of the code tree, so its uncovered lanes still run.
 fn turn_end_launch(
     uncached: Vec<(CheckPlan, String)>,
     tree_matches_base: bool,
@@ -4911,7 +4071,6 @@ fn turn_end_launch(
     if uncached.is_empty() {
         return TurnEndLaunch::Skip(TurnEndSkip::FullyCached);
     }
-    // Equal code cannot prove coverage under a separately published configuration.
     if tree_matches_base && !workspace {
         return TurnEndLaunch::Skip(TurnEndSkip::TreeMatchesBase(
             uncached
@@ -4923,15 +4082,6 @@ fn turn_end_launch(
     TurnEndLaunch::Launch(uncached)
 }
 
-/// Capture the head a review wave judges: the node's own branch, prepared once
-/// against its declared integration target. A conflict with the base, and every
-/// other refusal, is an outcome of its own that installs nothing, records no
-/// verdict, and wakes nobody.
-///
-/// Once the node has handed off, a carry that would only rebase its unchanged
-/// patch onto a newer base is declined: the head its reviewers were told of
-/// stays the head judged, and exact-key reuse answers it. A carry that changes
-/// the patch, cannot be compared, or conflicts behaves as before handoff.
 async fn capture_review_head(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4952,7 +4102,6 @@ async fn capture_review_head(
             })
         })?;
     use crate::orchestrator::base_advance::preparation::CarryPolicy;
-    // Unreadable handoff state keeps the pre-handoff behaviour: carry.
     let carry = match crate::orchestrator::lifecycle::job_has_handed_off(db, job_id).await {
         Ok(true) => CarryPolicy::WhenPatchChanges,
         Ok(false) => CarryPolicy::Always,
@@ -5001,11 +4150,6 @@ pub(crate) fn checks_uri_for_job(coords: &JobCoords) -> String {
     }
 }
 
-/// Resolve the durable project, branch, base anchors, and URI identity for a job.
-///
-/// `None` is a job that does not exist or has no branch: a branchless job (an
-/// action node, for one) has no checks, so it has no coordinates to resolve.
-/// `Err` is only a read that failed.
 pub(crate) async fn resolve_job_coords(
     db: &LocalDb,
     job_id: &str,
@@ -5054,14 +4198,10 @@ pub(crate) async fn resolve_job_coords(
     .map_err(|e| format!("failed to resolve job coords: {e}"))
 }
 
-/// The host-readable, job-scoped directory holding ONE live log file per check
-/// for a turn-end run. Lives under the app state dir (not the worktree) so it
-/// survives worktree teardown for the PR-node render.
 fn turn_end_log_dir(orch: &Orchestrator, job_id: &str) -> PathBuf {
     orch.config_dir.join("turn-checks").join(job_id)
 }
 
-/// A durability failure belongs to the wave, independently of its verdict.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ReviewDurabilityError {
     pub(crate) member: String,
@@ -5140,9 +4280,6 @@ type ReviewObservationWriter = std::sync::Arc<
 >;
 type ReviewLogWriter = std::sync::Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
 
-/// A detached recorder may retain observations at its original coordinates,
-/// but only the newest wave may replace the job's shared log path.
-/// `Ok(false)` is a stale recorder, not a persistence failure.
 fn guarded_review_log_write(
     orch: &Orchestrator,
     job_id: &str,
@@ -5156,7 +4293,6 @@ fn guarded_review_log_write(
         .map(|written| written.is_some())
 }
 
-/// Independent named operations: failure of either must not prevent the other.
 type ReviewFaultWriter = std::sync::Arc<
     dyn Fn(
             std::sync::Arc<LocalDb>,
@@ -5195,8 +4331,6 @@ impl Default for ReviewPersistenceSteps {
     }
 }
 
-/// How a member's `not_recorded` reason begins when the task recording its
-/// group failed before recording it.
 const PERSISTENCE_TASK_FAILED: &str = "review group persistence task failed: ";
 
 struct ReviewGroupRecorder {
@@ -5222,8 +4356,6 @@ impl ReviewGroupRecorder {
     fn callback(self: &std::sync::Arc<Self>) -> crate::execution::checks::CheckGroupCompletion {
         let recorder = self.clone();
         std::sync::Arc::new(move |results| {
-            // Snapshot before yielding. PublicationCoordination is a shared
-            // arbitration handle, not an acquired publisher guard.
             let results = results
                 .iter()
                 .map(|(&index, result)| {
@@ -5246,9 +4378,6 @@ impl ReviewGroupRecorder {
             let recorder = recorder.clone();
             let recovery = recorder.clone();
             let recovery_indices = indices.clone();
-            // The supervisor owns the worker and recovery across cancellation.
-            // Dropping the callback's JoinHandle detaches this supervisor rather
-            // than discarding received results or their failure explanation.
             let completion = cairn_common::task::spawn(async move {
                 let worker = recorder.clone();
                 let worker_indices = indices.clone();
@@ -5272,9 +4401,6 @@ impl ReviewGroupRecorder {
         })
     }
 
-    /// The members of `indices` whose recording failed to persist, so a later
-    /// completion may write them again. A member left unrecorded for any other
-    /// reason was decided, and offering it again would decide the same.
     fn unrecorded(&self, indices: &[usize]) -> crate::execution::checks::CheckGroupUnrecorded {
         let outcomes = self
             .outcomes
@@ -5318,8 +4444,6 @@ impl ReviewGroupRecorder {
         self.show_fault(&failure);
         let member = failure.member.clone();
         let recorder = self.clone();
-        // The fact write remains owned even if a later member panics. It must
-        // not block the independent observation or log operation.
         (
             member,
             cairn_common::task::spawn(async move { recorder.persist_fault(failure).await }),
@@ -5370,8 +4494,6 @@ impl ReviewGroupRecorder {
             let reason = format!("{PERSISTENCE_TASK_FAILED}{error}");
             self.board
                 .transition(index, "unverified", Some(reason.clone()));
-            // A coordinator failure is never a verdict about the evaluated tree.
-            // Do not overwrite any observation the worker committed before failing.
             self.outcomes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5405,8 +4527,6 @@ impl ReviewGroupRecorder {
         let received_members = results.len();
         let mut fault_tasks = Vec::new();
         let mut written_logs = 0;
-        // Logs do not depend on observation acceptance. Retain diagnostic text
-        // for infrastructure/stopped results as well as successful processes.
         for (&index, result) in &results {
             let name = &self.plans[index].0.name;
             let output = match result {
@@ -5479,8 +4599,6 @@ impl ReviewGroupRecorder {
             let outcome = completed
                 .pop()
                 .expect("one selected member resolves one outcome");
-            // Publish each canonical outcome before beginning the next member.
-            // A later member's writer can panic after this observation is durable.
             self.outcomes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5528,8 +4646,6 @@ impl ReviewGroupRecorder {
                 self.attempt_id, self.job_id, self.evaluated, members, observations,
                 written_logs, received_members, failed_steps);
         }
-        // Recorded verdicts are reusable by any job in the project at the same
-        // inputs, so the change is the project's, not only this wave's job.
         self.orch.invalidate_project_check_results(&self.project_id);
         let _ = self.orch.services.emitter.emit(
             "db-change",
@@ -5538,14 +4654,10 @@ impl ReviewGroupRecorder {
     }
 }
 
-/// Each completed member has its own retained, host-readable output file.
 fn turn_end_log_path(orch: &Orchestrator, job_id: &str, check_name: &str) -> PathBuf {
     turn_end_log_dir(orch, job_id).join(format!("{}.log", sanitize_log_name(check_name)))
 }
 
-/// Slugify a check name into a filesystem-safe log filename stem: any character
-/// outside `[A-Za-z0-9._-]` becomes `_`. Real check names are already slugs, so
-/// this only guards against pathological config.
 fn sanitize_log_name(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -5558,8 +4670,6 @@ fn sanitize_log_name(name: &str) -> String {
         .collect()
 }
 
-/// Keep the preceding wave's evidence until a completed member replaces its
-/// own log. Running state comes from the board, never from file existence.
 fn prepare_log_dir(dir: &Path) {
     if let Err(error) = std::fs::create_dir_all(dir) {
         log::warn!(
@@ -5569,10 +4679,6 @@ fn prepare_log_dir(dir: &Path) {
     }
 }
 
-/// Last `max_chars` chars of a single check's log file, or `None` when it is
-/// missing or empty. Whether a lane is running is not read from here: the
-/// wave's status board says that, and a running lane's file is written only
-/// when its placement group completes.
 pub(crate) fn read_turn_end_log_tail(
     orch: &Orchestrator,
     job_id: &str,
@@ -5581,12 +4687,6 @@ pub(crate) fn read_turn_end_log_tail(
     read_log_tail(&turn_end_log_path(orch, job_id, check_name), LOG_TAIL_CHARS)
 }
 
-/// Last `max_chars` chars of a log file at `path`, or `None` when it is missing or
-/// blank. Reads only enough bytes from the end to hold that many UTF-8 characters,
-/// so polling a multi-megabyte cargo or vitest log stays constant-cost.
-///
-/// Split from [`read_turn_end_log_tail`] so the missing/empty-vs-content boundary
-/// and large-file behavior are unit-testable without an [`Orchestrator`].
 fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
     if max_chars == 0 {
         return None;
@@ -5599,9 +4699,6 @@ fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
 
     let mut bytes = Vec::with_capacity((len - start) as usize);
     file.read_to_end(&mut bytes).ok()?;
-    // A concurrent writer can leave the sampled suffix on a partial UTF-8 code
-    // point. Lossy decoding preserves the useful tail instead of dropping the
-    // whole update; the next poll replaces any transient replacement character.
     let content = String::from_utf8_lossy(&bytes);
     let trimmed = content.trim_end();
     if trimmed.is_empty() {
@@ -5610,7 +4707,6 @@ fn read_log_tail(path: &Path, max_chars: usize) -> Option<String> {
     Some(tail(trimmed, max_chars))
 }
 
-/// Last `max_chars` characters of `s`, on a char boundary.
 fn tail(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -5631,9 +4727,6 @@ mod tests {
     };
     use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
 
-    /// Warmth is judged by what a lane compiled, not by its slot's label: a
-    /// lane labelled warm that rebuilt dependencies missed, and so did one
-    /// the executor ran cold.
     #[test]
     fn the_budget_line_names_a_placement_miss_by_what_the_lane_compiled() {
         let pass = |units: u64, local: Option<u64>, crates: &[&str]| {
@@ -5643,9 +4736,6 @@ mod tests {
             })
         };
         let passes = |passes: Vec<serde_json::Value>| serde_json::Value::Array(passes).to_string();
-        // A workspace crate whose build script reran prints `Compiling` and
-        // `Checking`: three local lines, two names, no dependency work. The
-        // runner's own timeline counts it this way (lane-phases.test.ts).
         assert_eq!(
             dependency_units_compiled(&passes(vec![pass(
                 3,
@@ -5670,8 +4760,6 @@ mod tests {
         assert_eq!(dependency_units_compiled("[]"), None);
     }
 
-    /// The attempt row carries the wave's timing from submission to finish,
-    /// and the header reads it back only once the wave has finished.
     #[tokio::test]
     async fn a_wave_records_its_submission_and_finish_on_its_attempt() {
         let orch = launchability_orchestrator("active", "complete").await;
@@ -5706,9 +4794,6 @@ mod tests {
         );
     }
 
-    /// A wave that could not be prepared seals no commit, so the settled-head
-    /// reading names nothing for it. The conflict it recorded is what the
-    /// handoff edge reads instead, and only while that wave is the current one.
     #[tokio::test]
     async fn a_conflicting_wave_names_its_conflict_and_no_sealed_head() {
         let orch = launchability_orchestrator("active", "complete").await;
@@ -5875,8 +4960,6 @@ mod tests {
         ids.iter().map(|id| id.to_string()).collect()
     }
 
-    /// The wave yields to work the node itself is running, whoever on the branch
-    /// submitted it and whether it is running or still queued behind admission.
     #[test]
     fn a_nodes_own_running_and_queued_work_both_count_as_busy() {
         let jobs = branch_jobs(&["j-1", "j-task"]);
@@ -5921,8 +5004,6 @@ mod tests {
         );
     }
 
-    /// Deferring to somebody else's work would park a wave on a node that is
-    /// idle, which is the one state it should be running in.
     #[test]
     fn another_nodes_work_never_defers_this_wave() {
         let snapshot = cairn_common::executor_protocol::FleetSnapshot {
@@ -5937,10 +5018,6 @@ mod tests {
         assert_eq!(node_work_in_flight(&snapshot, &branch_jobs(&["j-1"])), None);
     }
 
-    /// A verdict landing while the wave waited is the reuse the deferral exists
-    /// to reach. A lane holding one must not be submitted again — and must keep
-    /// its index, because that is how the engine matches batch results back to
-    /// plans.
     #[test]
     fn a_lane_answered_while_the_wave_waited_is_not_submitted_again() {
         let lanes = vec![uncached_plan("rust-tests"), uncached_plan("rust-lint")];
@@ -5963,10 +5040,6 @@ mod tests {
         })
     }
 
-    /// The node never goes quiet and its branch advances every four minutes,
-    /// withdrawing whichever wave is deferring. Each successor inherits the
-    /// job's wait instead of starting its own, so one of them takes admission
-    /// within the ceiling plus one poll, on the head the branch is at then.
     #[tokio::test(start_paused = true)]
     async fn a_busy_node_whose_branch_keeps_advancing_still_gets_its_review() {
         use crate::orchestrator::TurnEndCancelReason;
@@ -5975,7 +5048,6 @@ mod tests {
 
         const ADVANCE_EVERY: Duration = Duration::from_secs(4 * 60);
         let deferrals = ReviewDeferrals::default();
-        // The branch's head, and the wave currently deferring on it.
         let branch: Arc<Mutex<(u32, Option<TurnEndCancel>)>> = Arc::default();
         let advancer = {
             let branch = branch.clone();
@@ -6039,8 +5111,6 @@ mod tests {
         );
     }
 
-    /// A quiet node is admitted at once and records nothing, even when an
-    /// earlier wave left the job with a deferral open: going quiet answers it.
     #[tokio::test(start_paused = true)]
     async fn a_quiet_node_is_admitted_at_once() {
         let deferrals = ReviewDeferrals::default();
@@ -6080,9 +5150,6 @@ mod tests {
         );
     }
 
-    /// A wave whose head went stale is never admitted on it, even past the
-    /// ceiling, and keeps the job's wait open for the successor that plans the
-    /// newest head. Any other cancellation owes no successor and closes it.
     #[tokio::test(start_paused = true)]
     async fn a_stale_wave_is_withdrawn_and_hands_its_wait_on() {
         use crate::orchestrator::TurnEndCancelReason;
@@ -6195,9 +5262,6 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        // The already-running ordinary wave reaches the reserved head and
-        // holds one lane again. Settling it replaces the older obligation
-        // without erasing the hold on the tree it actually evaluated.
         db.execute(
             "UPDATE turn_end_check_attempts SET sealed_commit='new-head' WHERE id=?1",
             (prior.as_str(),),
@@ -6258,8 +5322,6 @@ mod tests {
         .build()
     }
 
-    /// Diagnostic persistence cannot delay cancellation or consume the successor
-    /// owed when a superseded wave releases, even for a sibling not yet recorded.
     #[tokio::test]
     async fn branch_advance_evidence_wait_cannot_delay_shared_cancellation_or_successors() {
         use crate::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
@@ -6285,7 +5347,6 @@ mod tests {
             let sibling_slot = orch.try_begin_turn_end_checks("j-2", &sibling).unwrap();
             transition_turn_end_attempt(&orch, "j-2", &sibling, "claimed", None).unwrap();
 
-            // The owner is always the first item from jobs_sharing_branch.
             let pause = branch_advance_pause::hold(&first);
             let expected = advance.describe();
             let mut advancing =
@@ -6303,9 +5364,6 @@ mod tests {
                 Some(TurnEndCancelReason::BranchAdvanced)
             );
 
-            // Finish both waves while the first evidence write is still blocked.
-            // These fixtures have no PR topology: an owed successor creates an
-            // attempt then skips it, providing an observable arm without fleet work.
             first_slot
                 .finish("completed", "finished during evidence wait")
                 .await;
@@ -6349,8 +5407,6 @@ mod tests {
         }
     }
 
-    /// Sharing waves retain evidence before and after planning, through later
-    /// lifecycle transitions; a kept wave never claims to answer the new head.
     #[tokio::test]
     async fn branch_advance_evidence_survives_transitions_and_renders_distinctly() {
         use crate::execution::checks::{cancel_stale_review_on_branch_advance, BranchAdvance};
@@ -6423,7 +5479,6 @@ mod tests {
             slot.cancel().set_runtime_status(&attempt, plan);
             slot.finish("completed", "finished at original head").await;
             other_slot.finish("withdrawn", "branch advanced").await;
-            // What `record_wave_plan` writes for a wave that planned its head.
             db.execute(
                 "UPDATE turn_end_check_attempts SET sealed_commit = 'old-head-0123456789' WHERE id = ?1",
                 (attempt.clone(),),
@@ -6510,11 +5565,6 @@ mod tests {
         );
     }
 
-    /// The cairn/4873 specimen. A PR owner idle for half an hour has its cell
-    /// residency moved to `AwaitingReclaim`, and its wave used to be withdrawn
-    /// for it, terminally, with nothing to re-arm it. A wave is a pure-verdict
-    /// batch built from the sealed commit; the owner's cell is not where it runs,
-    /// so neither reclaim phase may withhold it.
     #[tokio::test]
     async fn a_reclaiming_owner_cell_never_withholds_its_wave() {
         let orch = launchability_orchestrator("active", "complete").await;
@@ -6532,7 +5582,6 @@ mod tests {
         }
     }
 
-    /// What still withdraws a wave: the lifecycle of the issue and the job.
     #[tokio::test]
     async fn a_resolved_issue_or_cancelled_job_still_withdraws_its_wave() {
         let merged = launchability_orchestrator("merged", "complete").await;
@@ -6551,11 +5600,6 @@ mod tests {
         );
     }
 
-    /// A delivery builder resting Idle between turns with its PR open is the
-    /// quiet node a review wave exists for: its head turn is complete and it
-    /// holds no fleet work, so its wave takes admission at once and records no
-    /// deferral. The same builder with a live head turn reads as busy, so the
-    /// quiet answer comes from the builder's state, not from a blind probe.
     #[tokio::test]
     async fn a_quiet_idle_delivery_builder_does_not_defer_its_wave() {
         let orch = launchability_orchestrator("active", "idle").await;
@@ -6631,7 +5675,6 @@ mod tests {
         }
     }
 
-    /// A notice carrying a genuine red, with `state` as its delivery identity.
     fn red_notice(state: Option<&str>) -> TurnCheckNotice {
         TurnCheckNotice {
             state: state.map(str::to_string),
@@ -6697,8 +5740,6 @@ mod tests {
         );
     }
 
-    /// Verdict versus no verdict: an infrastructure-only lane has no actionable
-    /// verdict, so it hashes as neither the green nor the red it might have been.
     #[test]
     fn fingerprint_distinguishes_green_red_and_no_verdict() {
         let red = turn_check_fingerprint("tree", &[outcome("rust", false, None, "same")]).unwrap();
@@ -6733,18 +5774,6 @@ mod tests {
         );
     }
 
-    /// The cairn/4658 line, at the seam that produced it.
-    ///
-    /// A turn-end wave is spawned at a turn boundary and settles whenever its
-    /// slowest lane finishes -- 28 minutes later in the specimen, a cold cargo
-    /// build. The whole failure-and-successor sequence happened inside that
-    /// window, so by the time this function ran, the recipient's execution had
-    /// failed AND been superseded AND had its successor adopt its committed
-    /// head. The push went out at `Wake::Wake` and resurrected the dead builder
-    /// for five more turns against the files its successor was editing.
-    ///
-    /// The verdict must still be RECORDED -- it stays readable at the node's
-    /// `/checks` and in the attention ledger -- and must not be able to rouse.
     #[tokio::test]
     async fn a_superseded_recipients_red_verdict_is_recorded_but_cannot_rouse() {
         let db = cairn_core_base::storage::migrated_test_db("turn-check-superseded.db").await;
@@ -6790,9 +5819,6 @@ mod tests {
         );
         assert_eq!(pushes[0].wake, attention_push::Wake::Passive);
 
-        // The guard that gives the assertion above teeth: the SAME call for the
-        // canonical successor still rouses. Without this, a fence that
-        // downgraded everything would look correct.
         let (_, wake) = persist_turn_check_delivery(
             &db,
             "job-2",
@@ -6858,9 +5884,6 @@ mod tests {
         assert_eq!(pushes[0].wake, attention_push::Wake::Wake);
     }
 
-    /// A lane Cairn declined to run, as `record_suppressed_check` builds it: the
-    /// stored evidence row's kind rides along as hidden metadata, while the
-    /// renderer prints the same suppression line whatever that kind is.
     fn suppressed(name: &str, stored_kind: CheckFailureKind, output: &str) -> CheckOutcome {
         CheckOutcome {
             exit_code: None,
@@ -6869,16 +5892,6 @@ mod tests {
         }
     }
 
-    /// cairn/4820, through the production seam. One ordinary red holds steady on
-    /// one sealed tree while the machine-dependent lanes beside it cycle through
-    /// every non-verdict shape a wave can hand back: a fresh substrate failure, a
-    /// NoMatchingExecutor refusal, a submission-time suppression carrying any
-    /// stored kind, and a lane the turn-end pre-filter dropped entirely. The agent
-    /// has nothing new to act on at any step, so it must be roused exactly once.
-    ///
-    /// Each wake is consumed between waves, as a roused builder's turn stamps it
-    /// delivered: an undelivered same-key push is superseded in place, so counting
-    /// pending rows alone could never see a second wake.
     #[tokio::test]
     async fn infrastructure_churn_beside_a_fixed_genuine_red_wakes_once() {
         use CheckFailureKind::{Capacity, Infrastructure, SpawnError};
@@ -6904,8 +5917,6 @@ mod tests {
         let windows = "executor-windows-check";
         let frontend = "frontend-tests";
 
-        // The 11:54 and 11:56 specimen: byte-identical briefings, different
-        // hidden metadata on the suppressed lanes.
         let at_1154 = vec![
             red("6 of 12 failed"),
             lint(),
@@ -7028,9 +6039,6 @@ mod tests {
 
     use crate::execution::checks_status::WaveCadence;
 
-    /// A dispatching lane's line keeps the machine and slot it runs on, and a
-    /// queued lane's placement account appears once: whole on `/checks`, and
-    /// as a bounded summary naming `/checks` where the PR read inlines it.
     #[test]
     fn checks_and_pr_lane_lines_keep_machine_and_slot() {
         use crate::execution::checks_settlement::{ChecksSnapshot, Moving, Settlement};
@@ -7078,7 +6086,6 @@ mod tests {
             assert!(!summarized.contains(left_out), "{left_out}: {summarized}");
         }
         assert_eq!(summarized.matches(checks).count(), 1, "{summarized}");
-        // The bound holds whatever the head; other progress is never cut.
         let long_label = LaneProgress::Dispatching {
             dispatch_phase: "queued".into(),
             label: Some("q".repeat(400)),
@@ -7135,9 +6142,6 @@ mod tests {
         assert!(s.contains("running tests"));
     }
 
-    /// The board's states read as the projection's progress: one running member,
-    /// finished members awaiting the engine, the rest queued behind the runner,
-    /// and a member another request's execution is answering.
     #[test]
     fn a_wave_board_maps_to_lane_progress() {
         use crate::execution::checks_status::{wave_lane_progress, LaneProgress};
@@ -7187,8 +6191,6 @@ mod tests {
 
     #[test]
     fn section_renders_cached_verdicts_and_inlines_failure_output() {
-        // Tallies are test counts only when a test runner produced them, as
-        // `status_from_row` always records alongside them.
         let mut passed = status("rust", NodeCheckState::Passed);
         passed.parser = Some("nextest".to_string());
         passed.passed = Some(12);
@@ -7201,8 +6203,6 @@ mod tests {
         assert!(s.contains("assertion failed: left == right"));
     }
 
-    /// An unverified lane says `unverified` once, whether its reason was
-    /// declared (a lint lane with no baseline) or derived from its result.
     #[test]
     fn an_unverified_lane_says_unverified_once_on_checks() {
         let mut lint = status("rust-lint", NodeCheckState::Unverified);
@@ -7220,8 +6220,6 @@ mod tests {
         assert!(!s.contains("unverified \u{2014} unverified"), "{s}");
     }
 
-    /// An unverified lint lane lists its tree beneath its line, the branch's
-    /// diff first; a judged lint lane renders as it always has.
     #[test]
     fn an_unverified_lint_lane_lists_its_tree_findings_beneath_it() {
         use crate::execution::lint_baseline::{ShownLintFinding, UnattributedLintFindings};
@@ -7290,8 +6288,6 @@ mod tests {
         assert!(!section.contains("breaker"), "{section}");
     }
 
-    /// A run that ended without a verdict is not a red, and a tripped breaker
-    /// says so rather than replaying the last failure as one.
     #[test]
     fn section_renders_died_and_breaker_lanes_apart_from_reds() {
         let mut died = status("external-host", NodeCheckState::Failed);
@@ -7306,9 +6302,6 @@ mod tests {
 
     #[test]
     fn empty_log_file_exists_but_yields_no_tail() {
-        // A running-but-silent check: the file exists (started) but its tail is
-        // None until it emits. The status model must key RUNNING off existence,
-        // not off a non-empty tail, or a quiet check looks queued.
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -7420,10 +6413,6 @@ mod tests {
         );
     }
 
-    /// The wave's head, fork point, target tip, and zero-delta tree all come
-    /// from its one capture. None of them is a second resolution of a moving
-    /// name, and `jobs.base_commit` (the row that goes stale, CAIRN-3108) is
-    /// never read.
     #[test]
     fn the_wave_reads_every_coordinate_from_its_one_capture() {
         let source = include_str!("checks_turn_end.rs");
@@ -7438,8 +6427,8 @@ mod tests {
         for forbidden in [
             "cairn_vcs::resolve_coordinate(",
             "live_job_branch_range(",
-            // Split so this needle is not itself a jobs.base_commit SQL site to
-            // the cairn-db reach guard; this file stays unsanctioned there.
+            // WHY: split so this needle is not itself a `jobs.base_commit` SQL
+            // site to the cairn-db reach guard.
             concat!("base_commit", " FROM jobs"),
             "merge_base(",
         ] {
@@ -7452,8 +6441,6 @@ mod tests {
 
     const CODEX_PIN: &str = "src-tauri/os/cairn-models/codex-pin.json";
 
-    /// The target's config: the two pin checks run on the write cadence, so
-    /// no ordinary review wave plans them, beside one ordinary review check.
     const PIN_BUMP_TARGET_CONFIG: &str = r#"
 checks:
   codex-pin:
@@ -7492,8 +6479,6 @@ pinBumps:
         }
     }
 
-    /// Everything a wave plans for `changed` against `target_config`: the
-    /// ordinary review lanes by name, and the pinBump lanes the change owes.
     fn wave_lanes(
         target_config: Option<&str>,
         changed: &[GraphFileChange],
@@ -7518,10 +6503,6 @@ pinBumps:
         )
     }
 
-    /// The 10-27 specimen: the review wave ran the pin checks on one platform,
-    /// so the gate refused until someone asked for the other by hand. A head
-    /// that changes the pin now plans each spec check on each spec platform,
-    /// beside the ordinary lanes.
     #[test]
     fn a_wave_on_a_pin_bump_plans_every_spec_check_on_every_spec_platform() {
         let (ordinary, pin_bump) = wave_lanes(Some(PIN_BUMP_TARGET_CONFIG), &[modified(CODEX_PIN)]);
@@ -7536,7 +6517,6 @@ pinBumps:
             ]
         );
 
-        // A pin renamed away from the declared path still changes it.
         let renamed = GraphFileChange {
             path: "src-tauri/os/cairn-models/codex-pin.old.json".to_string(),
             previous_path: Some(CODEX_PIN.to_string()),
@@ -7564,9 +6544,6 @@ pinBumps:
             );
         }
 
-        // The lanes come from the target's config alone. A target that
-        // declares no pinBumps owes a pin change nothing, whatever the head's
-        // own config says, and so does a target with no config at all.
         let no_pin_bumps =
             "checks:\n  typecheck:\n    command: bunx --bun tsc --noEmit\n    when: review\n";
         assert!(wave_lanes(Some(no_pin_bumps), &[modified(CODEX_PIN)])
@@ -7690,8 +6667,6 @@ pinBumps:
         let old = recorder.clone();
         let old_path = path.clone();
         let worker = std::thread::spawn(move || {
-            // Pause before entering the guard, not inside the injected writer:
-            // an ownership check followed by an unlocked write would be unsafe.
             held.send(()).unwrap();
             resume
                 .recv_timeout(std::time::Duration::from_secs(120))
@@ -7727,8 +6702,6 @@ pinBumps:
         );
         assert_eq!(std::fs::read_to_string(path).unwrap(), "new wave bytes");
 
-        // Generation is scoped by job, not globally: another job's wave cannot
-        // revoke this job's writer.
         recorder
             .orch
             .register_review_log_generation("another-job", "another-wave");
@@ -7760,8 +6733,6 @@ pinBumps:
         std::fs::write(logs.path().join("held.log"), "prior wave bytes").unwrap();
         let results = durability_group_result();
         let callback = recorder.callback();
-        // Creating the callback transfers receipt to its owned task. A wave
-        // cancelled before polling the returned future cannot discard that task.
         drop(callback(&results));
         tokio::time::timeout(std::time::Duration::from_secs(120), done.notified())
             .await
@@ -8060,10 +7031,6 @@ pinBumps:
         }
     }
 
-    /// cairn/5893. A member the executor reports finished is recorded alone,
-    /// while its siblings still run: its observation row exists before its
-    /// group completes. The group's own completion, which repeats it, records
-    /// only the members no early report reached.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_member_recorded_as_it_finishes_is_not_recorded_again_with_its_group() {
         let (recorder, _logs) = durability_group_fixture_with_names(
@@ -8093,8 +7060,6 @@ pinBumps:
         assert_eq!(recorder.outcomes.lock().unwrap().len(), 3);
     }
 
-    /// cairn/5893. A member whose early recording fails to write is not
-    /// counted answered: its group's final call records it, once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_member_whose_early_write_failed_is_recorded_with_its_group() {
         let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -8250,16 +7215,6 @@ pinBumps:
         )
     }
 
-    /// The regression this exists for. A planner node's branch is rebased onto a
-    /// new base, so its tree is byte-identical to that base's, but its recorded
-    /// `base_commit` still points at the old one. The changed-file gate upstream
-    /// therefore selects real, uncached review checks for a node that changed
-    /// nothing (job 7d9755b2: seven files, three of them Rust). Nothing may be
-    /// submitted for it.
-    ///
-    /// Note the shape of the assertion: the plan set is NOT empty. A gate that
-    /// only refuses to launch when nothing is left uncached is exactly the bug,
-    /// and would pass a test that fed it an empty plan set.
     #[test]
     fn a_tree_identical_to_its_base_launches_nothing_even_with_uncached_checks() {
         let uncached = vec![
@@ -8285,9 +7240,6 @@ pinBumps:
             "Workspace configuration can change while the code stays identical to base"
         );
 
-        // Control: the same uncached plans on a node whose tree genuinely differs
-        // still launch, unchanged. Without this, a gate that skipped everything
-        // would also pass.
         assert_eq!(
             turn_end_launch(uncached.clone(), false, false),
             TurnEndLaunch::Launch(uncached),
@@ -8335,8 +7287,6 @@ pinBumps:
         assert_eq!(TurnCheckNotice::parse(None), TurnCheckNotice::default());
     }
 
-    /// A test lane's complete red naming `failures` as (test, assertion). The
-    /// panic line carries the run's thread id, which the signature skips.
     fn red_tests(thread: u32, failures: &[(&str, &str)]) -> CheckOutcome {
         let tests: Vec<_> = failures
             .iter()
@@ -8364,11 +7314,6 @@ pinBumps:
         }
     }
 
-    /// cairn/6874, through the production seam. Each step is a wave on a new
-    /// tree, as a base advance makes one, and every wake is consumed between
-    /// waves as a roused builder's turn would. A wave whose failing tests and
-    /// signatures match the last notice is delivered passively; a new red test,
-    /// a moved signature, a recovered test and a full recovery each wake.
     #[tokio::test]
     async fn a_base_advance_with_the_same_failing_set_is_passive_and_any_change_wakes() {
         let db = cairn_core_base::storage::migrated_test_db("turn-check-news.db").await;
@@ -8497,8 +7442,6 @@ pinBumps:
         }
     }
 
-    /// A notice supersedes an undelivered same-key push in place. An unchanged
-    /// one arriving before the node read the first must not demote its wake.
     #[tokio::test]
     async fn an_unchanged_notice_keeps_an_unread_wake() {
         let db = cairn_core_base::storage::migrated_test_db("turn-check-unread.db").await;
@@ -8528,11 +7471,6 @@ pinBumps:
         assert_eq!(pending[0].wake, attention_push::Wake::Wake);
     }
 
-    /// A wave that holds a lane on main's compile break and has no red is
-    /// told to its node once, passively, under `turn-checks-held:`. The red
-    /// notice's key, its fingerprint and its unread wake are untouched, an
-    /// unchanged hold on a new tree is not told again, and a hold citing new
-    /// evidence is.
     #[tokio::test]
     async fn a_held_wave_is_told_once_passively_without_touching_the_red_notice() {
         use crate::execution::checks_base_compile::store::{
@@ -8633,7 +7571,6 @@ pinBumps:
             "the unread red keeps its wake beside the passive hold"
         );
 
-        // The same hold, sealed on a new tree after the node read it.
         for push in attention_push::list_pending(&db, "job").await.unwrap() {
             attention_push::stamp_delivered(&db, std::slice::from_ref(&push.id), "turn-1")
                 .await
@@ -8652,7 +7589,6 @@ pinBumps:
             .unwrap()
             .is_empty());
 
-        // A hold citing another observation of main is news, still passive.
         hold(&db, "commit-2", "a2", "obs-2").await;
         let moved =
             deliver_turn_check_outcomes(&db, "job", uri, "tree-3", "commit-2", &held_wave())
@@ -8667,8 +7603,6 @@ pinBumps:
         );
     }
 
-    /// The wake predicate. Only a red the agent's own change owns counts; an
-    /// infrastructure failure and a suppression are both facts about Cairn.
     #[test]
     fn only_a_verdict_about_the_change_is_a_genuine_failure() {
         assert!(outcome("rust", false, Some(CheckFailureKind::Killed), "oom").is_genuine_failure());
@@ -8684,8 +7618,6 @@ pinBumps:
         }
     }
 
-    /// cairn/4820, as a pure function: every shape a non-verdict lane arrives in
-    /// beside a fixed genuine red and pass hashes to one identity.
     #[test]
     fn a_fixed_genuine_red_hides_every_non_verdict_shape() {
         let with = |lane: Option<CheckOutcome>| {
@@ -8714,7 +7646,6 @@ pinBumps:
                 "a lane suppressed with stored kind {kind:?} must not move identity"
             );
         }
-        // A suppression carries no verdict whatever its stored row claimed.
         assert_eq!(
             with(Some(CheckOutcome {
                 suppressed_after: Some(3),
@@ -8729,7 +7660,6 @@ pinBumps:
         let red = || outcome("rust", false, None, "assertion A");
         let fp = |outcomes: &[CheckOutcome]| turn_check_fingerprint("tree", outcomes).unwrap();
 
-        // A lane recovering from infrastructure to a real pass is a new verdict.
         assert_ne!(
             fp(&[
                 red(),
@@ -8737,7 +7667,6 @@ pinBumps:
             ]),
             fp(&[red(), outcome("lint", true, None, "")])
         );
-        // A genuine failure's kind is not identity: killed and ordinary are one red.
         assert_eq!(
             fp(&[red()]),
             fp(&[outcome(
@@ -8749,9 +7678,6 @@ pinBumps:
         );
     }
 
-    /// The parent's infrastructure signal hears about a lane that ran into the
-    /// substrate on this wave, and about neither suppression shape, so it no
-    /// longer depends on which gate did the suppressing.
     #[test]
     fn only_a_fresh_substrate_failure_is_parent_infrastructure_news() {
         let red = || outcome("rust-tests", false, None, "6 of 12 failed");
@@ -8770,12 +7696,10 @@ pinBumps:
             Some(CheckFailureKind::Capacity),
             "no room"
         )]));
-        // Suppressed at submission: present, carrying the stored infrastructure kind.
         assert!(!reports_fresh_infrastructure(&[
             red(),
             suppressed("windows", CheckFailureKind::Infrastructure, "no machine"),
         ]));
-        // A genuine failure is the author's news, not the operator's.
         assert!(!reports_fresh_infrastructure(&[outcome(
             "rust",
             false,
@@ -8784,8 +7708,6 @@ pinBumps:
         )]));
     }
 
-    /// An all-non-verdict suite must keep an identity: `None` is the fail-open
-    /// answer and would deliver every wave, defeating its passive dampening.
     #[test]
     fn an_all_non_verdict_suite_still_has_an_identity() {
         let infrastructure = [outcome(
@@ -8809,10 +7731,6 @@ pinBumps:
     fn short_id_never_panics_on_a_short_string() {
         assert_eq!(short_id("abcd"), "abcd");
     }
-    /// cairn/6422: a cancelled lane holds no verdict and writes no row, so the
-    /// wave names it. While the runner is stopping, a lane that ended with no
-    /// verdict and no recorded observation is the stop's casualty too; a lane
-    /// waiting on its own cause (never placed, held by the breaker) is not.
     #[test]
     fn a_waves_cancelled_lanes_are_named_and_a_runner_stop_claims_its_rowless_no_verdicts() {
         let names = [
@@ -8869,9 +7787,6 @@ pinBumps:
         assert!(cancelled_lanes(&plans[..2], &outcomes[..2], true).is_empty());
     }
 
-    /// A wave with a cancelled lane is never `completed`. One the runner's stop
-    /// cut short is owed a fresh wave at the next boot; one cancelled for any
-    /// other cause names its lanes and leaves them to the next wave.
     #[test]
     fn a_wave_with_cancelled_lanes_never_settles_completed() {
         let lanes = [

@@ -26,19 +26,14 @@ use std::sync::Arc;
 
 const MIN_CONFIDENT_SAMPLES: u64 = MIN_CONFIDENT_RESERVATION_SAMPLES;
 const HEADROOM_PERCENT: u32 = MEASURED_RESERVATION_HEADROOM_PERCENT;
-/// How far a lower peak pulls the memory high-water mark down: one
-/// thirty-second of the gap, so one light run is never mistaken for the
-/// command getting cheaper.
+// WHY: a thirty-second of the gap, so one light run is never read as the
+// command getting cheaper.
 const PEAK_DECAY_DIVISOR: u64 = 32;
 const MIN_CONTENTION_SAMPLES: usize = 3;
-/// A command reservation must leave room for the operating system, executor,
-/// and measurement noise. Peaks at or above this share describe saturation.
 const MEMORY_QUARANTINE_NUMERATOR: u64 = 9;
 const MEMORY_QUARANTINE_DENOMINATOR: u64 = 10;
 pub use cairn_common::executor_protocol::memory_reservation_cap;
 
-/// Whether a peak is large enough against this budget that it describes the
-/// machine's saturation rather than one command.
 fn memory_peak_quarantined(peak_bytes: u64, memory_budget_bytes: Option<u64>) -> bool {
     memory_budget_bytes.is_some_and(|budget| {
         peak_bytes.saturating_mul(MEMORY_QUARANTINE_DENOMINATOR)
@@ -47,9 +42,6 @@ fn memory_peak_quarantined(peak_bytes: u64, memory_budget_bytes: Option<u64>) ->
 }
 
 impl MemoryFit {
-    /// The fit of a batch, which must hold its heaviest item: any item that
-    /// exceeds decides it (the one measured furthest past the cap), and an item
-    /// nothing is known about leaves the rest of the batch unknown.
     pub fn of_batch(items: impl IntoIterator<Item = Self>) -> Self {
         items
             .into_iter()
@@ -119,9 +111,9 @@ async fn record_contention(
     multiplier_millis: u64,
 ) -> Result<(), String> {
     let _written = Writing::apart_from_needs(&db);
-    // Borrowed, not consumed: an array's by-value iterator held across these
-    // awaits nests deep enough in 1.99's std that proving the transport's
-    // invoke future Send overflows the trait-recursion limit (E0275).
+    // WHY: borrowed, not by value: an array's by-value iterator held across
+    // these awaits overflows the trait-recursion limit proving the transport's
+    // invoke future Send (E0275).
     for key in [context.executor_class.as_str(), "*"].iter() {
         let key = key.to_string();
         let load = load.clone();
@@ -160,40 +152,25 @@ struct ContentionProfile {
     recent_multiplier_millis: Vec<u64>,
 }
 
-/// The largest stall share priced or divided out. The multiplier `1/(1-f)` has
-/// no bound as the stall nears total, and a ranking needs a finite price; past
-/// nine-tenths stalled a machine is already priced at ten times its run.
+// WHY: `1/(1-f)` is unbounded as the stall nears total, and a ranking needs a
+// finite price; at nine-tenths a machine is already priced at ten times its run.
 pub const HOST_STALL_PRICED_CEILING_MILLIS: u32 = 900;
 
-/// `t * f/(1-f)`: what a stall share `f` adds to a run that takes `t` on the
-/// same machine unstalled. The one curve for host stall: placement adds it to
-/// a prediction and [`destalled_ms`] takes it back out of an observation, so a
-/// stall is charged once, from the reading current when the work is placed.
 pub fn stall_penalty_ms(run_ms: u64, full_millis: u32) -> u64 {
     let full_millis = full_millis.min(HOST_STALL_PRICED_CEILING_MILLIS);
     u64::try_from(u128::from(run_ms) * u128::from(full_millis) / u128::from(1_000 - full_millis))
         .unwrap_or(u64::MAX)
 }
 
-/// `d * (1-f)`: the unstalled duration of a run observed to take `d` under a
-/// stall share `f`, the inverse of [`stall_penalty_ms`].
 fn destalled_ms(observed_ms: u64, full_millis: u32) -> u64 {
     let full_millis = full_millis.min(HOST_STALL_PRICED_CEILING_MILLIS);
     observed_ms.saturating_mul(u64::from(1_000 - full_millis)) / 1_000
 }
 
-/// The host stall a run began under, as the learner reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StartingStall {
-    /// The machine has no stall reading: macOS, a kernel without PSI, an
-    /// executor too old to record one. The count-only model takes the run as
-    /// it came, as it always has; unmeasured is never priced as unstalled.
     Unmeasured,
-    /// The machine measures stall but its reading was too old to be the
-    /// machine at the start, so the run's own speed cannot be separated out.
     Stale,
-    /// Thousandths of wall time fully stalled, the worse of memory and
-    /// storage, as placement prices it.
     Measured(u32),
 }
 
@@ -211,7 +188,6 @@ impl StartingStall {
         }
     }
 
-    /// The observation with the stall taken out, or `None` when it cannot be.
     fn destall(self, observed_ms: u64) -> Option<u64> {
         match self {
             Self::Unmeasured => Some(observed_ms),
@@ -221,12 +197,6 @@ impl StartingStall {
     }
 }
 
-/// Whether a successful run that begins under `load` becomes a sample of this
-/// machine's own speed for a command it has no confident duration for. The
-/// rule [`observe_completed`] applies, and the one placement asks before it
-/// spends a lane exploring a machine: a run beside other work measures the
-/// baseline times a slowdown nothing has separated yet, and a run whose stall
-/// reading was stale cannot have the stall divided out.
 pub fn teaches_baseline(load: &ExecutionLoadContext) -> bool {
     load.co_resident_compile_jobs == 0
         && load.co_resident_light_jobs == 0
@@ -294,7 +264,6 @@ pub async fn resolve_contention(
 }
 
 impl ProfileContext {
-    /// All four keys, as a memoized lookup names the context it read for.
     fn lookup_key(&self) -> String {
         format!(
             "{}\u{1e}{}\u{1e}{}\u{1e}{}",
@@ -302,9 +271,6 @@ impl ProfileContext {
         )
     }
 
-    /// The context key in one readable line, for the rationale a placement
-    /// decision carries. A profile learned on one platform never speaks for
-    /// another, and this is what makes that visible without a second lookup.
     pub fn describe(&self) -> String {
         let toolchains = self.toolchain_fingerprint.replace('\u{1f}', ", ");
         format!(
@@ -318,67 +284,15 @@ impl ProfileContext {
 pub struct ResolvedResourceProfile {
     pub reservation: ResourceReservation,
     pub learned_estimate: Option<cairn_common::executor_protocol::LearnedResourceEstimate>,
-    /// How this number came to be this number.
     pub rationale: ReservationRationale,
-    /// How long this work is predicted to run on this machine at the warmth it
-    /// was resolved for. Read-only with respect to admission: nothing reserves
-    /// against a duration, and it exists so placement can rank machines by when
-    /// they would answer rather than by how unloaded they look.
     pub duration: DurationEstimate,
-    /// Whether the measured memory demand sits under this machine's
-    /// single-request share ([`memory_reservation_cap`]). `reservation`
-    /// carries the whole demand either way (cairn/8084); placement reads this
-    /// to prefer a machine that holds the work within that share, and to say
-    /// so when none does. This is an ordering label, never an input to
-    /// reservation sizing: charges are computed from measurements and kill
-    /// floors before this label is derived.
     pub memory_fit: MemoryFit,
-    /// Raw inputs retained independently of the planning ceiling policy.
     pub memory_fit_demand_bytes: Option<u64>,
     pub memory_fit_floor_bytes: Option<u64>,
-    /// The largest single process this work is known to hold, which placement
-    /// judges against what each machine can give one process, and any larger
-    /// peak that names no process.
     pub process_evidence: ProcessEvidence,
 }
 
 impl ResolvedResourceProfile {
-    /// Stamp the reservation with the most this work has been measured to
-    /// hold, which admission charges a running command until its tree grows
-    /// into it: the larger of the tree peak this machine measured (set by
-    /// [`resolve_reservation`]) and the largest single process measured of this
-    /// work on any platform, with headroom.
-    ///
-    /// Where this machine measured the work's suite at its compile slot
-    /// width, `slot_width` ([`SlotTree`]), that tree is the figure
-    /// (cairn/7303): every compile here runs at that one width, so the tree it
-    /// reached there is what the next one needs, and a whole-tree peak learned
-    /// at whatever elastic width an earlier run was granted says nothing more.
-    /// The figure then sets the reservation's memory as well as its peak, with
-    /// a kill's floor under it, and the rationale names the slot. A tree
-    /// measured at any other width is not read: the machine's width changed,
-    /// and until a run at the new width teaches it the work keeps its
-    /// whole-peak figure, which errs high.
-    ///
-    /// Measured, never declared (tenet 946). A class prior (a command class's
-    /// peak, or the project's largest rustc) is not a measurement of this
-    /// work, so it does not count; nor
-    /// does a borrowed tree peak, which scales with the width of the machine
-    /// that measured it rather than with this one.
-    ///
-    /// The suite's test phase as measured on this machine rides beside it, so
-    /// the executor can step a running lane down to it once the lane's own
-    /// output shows that phase; without one the lane keeps this charge.
-    ///
-    /// Charged whole (cairn/8084), never held to the single-request share
-    /// ([`memory_reservation_cap`]): a compile measured above that share still
-    /// uses what it measured, and charging it less is how two compiles that
-    /// only fit one at a time were admitted together. Only the
-    /// measured-reservation headroom above a measurement that fits this
-    /// machine stops at its whole budget ([`charged_measurement`]). Work whose
-    /// measured demand is above the whole budget is never admitted here: the
-    /// executor's budget refuses it rather than run it and refuse everything
-    /// else while it does (cairn/6498's 24 GiB Mac).
     pub fn charge_measured_peak(&mut self, memory_budget_bytes: Option<u64>, slot_width: u32) {
         let (slot, measured) = self.measured_figure(memory_budget_bytes, slot_width);
         self.reservation.measured_peak_bytes = measured;
@@ -392,9 +306,6 @@ impl ResolvedResourceProfile {
         let measured = measured.unwrap_or(tree.tree_bytes);
         let floor = self.rationale.memory_kill.as_ref().map_or(0, kill_floor);
         self.reservation.memory_bytes = measured.max(floor);
-        // A kill above what was measured is a floor the killed run never
-        // reached its peak under, so it stays unmeasured, as
-        // `floored_by_kill` leaves it.
         self.reservation.source = match floor > measured {
             true => ResourceReservationSource::Unmeasured,
             false => ResourceReservationSource::Learned,
@@ -411,16 +322,6 @@ impl ResolvedResourceProfile {
         }
     }
 
-    /// Stamp a caller-stated reservation with what the work was measured to
-    /// hold, as [`Self::charge_measured_peak`] figures it. The caller's
-    /// memory, source and test phase stand: a statement is not replaced by a
-    /// slot price, and a test phase measured here never steps a stated charge
-    /// down. But a statement does not hide a measurement either (tenet 946): a
-    /// compile stated at 4 GiB whose `rustc` was measured at 23 GiB is charged
-    /// the measurement wherever its reservation is, by the executor's own
-    /// admission, a shared host's ledger, and the commitment inventory that
-    /// ledger is rebuilt from after a runner restart. A figure the caller
-    /// stated is never lowered.
     pub fn stamp_measured_peak(&mut self, memory_budget_bytes: Option<u64>, slot_width: u32) {
         stamp_measured_reservation(
             &mut self.reservation,
@@ -430,24 +331,6 @@ impl ResolvedResourceProfile {
         );
     }
 
-    /// Charge work that nothing of itself has measured the single process its
-    /// class prior holds, when that is more than it is charged already, up to
-    /// `share_ceiling_bytes`: the machine's single-request share, which is
-    /// where every prior stops (cairn/8490).
-    ///
-    /// Placement judged such work on that process ([`ProcessEvidence::demand`]
-    /// with [`ProcessDemandBasis::ClassPrior`]) and then charged it the
-    /// cold-start floor, so an agent's first `cargo test` placed on an
-    /// estimated 39 GiB rustc was charged 2 GiB and a workspace lane was
-    /// admitted beside it on a machine with room for one. The estimate and the
-    /// charge are one number now.
-    ///
-    /// Only where the work has no evidence of its own: a class prior arises
-    /// only for an identity no platform measured a process of, and a profile
-    /// here, the fleet's borrowed tree peak of this identity, or a caller's
-    /// statement each speaks for the work instead, however small (cairn/7870).
-    /// The share keeps the prior's charge from filtering a machine. Process
-    /// fit can still refuse a prior whose closure is proved heavy.
     pub fn charge_class_prior(&mut self, share_ceiling_bytes: Option<u64>) {
         let Some(demand) = self
             .process_evidence
@@ -483,11 +366,6 @@ impl ResolvedResourceProfile {
         });
     }
 
-    /// What this work's memory figure stands on, in the words a waiting
-    /// request's account gives beside the memory it needs: its own
-    /// measurement, its submitter's statement, a class prior and whose (the
-    /// narrow class's, or the heavy class's for a Rust compile nothing proves
-    /// narrow), or nothing at all.
     pub fn memory_basis(&self) -> String {
         let basis = self.resolved_memory_basis();
         let Some(stated) = &self.rationale.stated_admission else {
@@ -506,7 +384,6 @@ impl ResolvedResourceProfile {
         }
     }
 
-    /// [`Self::memory_basis`] before any caller's statement.
     fn resolved_memory_basis(&self) -> String {
         if let Some(charge) = &self.rationale.class_prior {
             let suite = charge.suite.as_deref().unwrap_or("its class");
@@ -538,10 +415,6 @@ impl ResolvedResourceProfile {
         }
     }
 
-    /// The slot tree this machine measured at `slot_width`, if any, and the
-    /// most the work was measured to hold here: that tree, or else the
-    /// reservation's own peak, against the largest single process measured
-    /// ([`measured_peak_bytes`]).
     fn measured_figure(
         &self,
         memory_budget_bytes: Option<u64>,
@@ -556,8 +429,6 @@ impl ResolvedResourceProfile {
     }
 }
 
-/// Stamp a stated reservation from resolved evidence and one machine's facts.
-/// This boundary needs no profile store, clock, or host-group configuration.
 pub fn stamp_measured_reservation(
     reservation: &mut ResourceReservation,
     evidence: &ProcessEvidence,
@@ -585,12 +456,6 @@ fn measured_figure(
     )
 }
 
-/// What a measurement is charged on a machine with `memory_budget_bytes`: the
-/// measurement with the measured-reservation headroom, the headroom stopping
-/// at the whole budget when the measurement under it fits there. Work measured
-/// to fit a machine is never priced off it by its margin; the measurement
-/// itself is never reduced, and one already past the budget keeps its headroom,
-/// since nothing about this machine can hold it either way.
 fn charged_measurement(measured_bytes: u64, memory_budget_bytes: Option<u64>) -> u64 {
     let priced = with_headroom(measured_bytes);
     match memory_budget_bytes {
@@ -599,9 +464,6 @@ fn charged_measurement(measured_bytes: u64, memory_budget_bytes: Option<u64>) ->
     }
 }
 
-/// The larger of this machine's own tree peak and the measured largest
-/// process, charged as [`charged_measurement`] says, or `None` when neither
-/// was measured.
 fn measured_peak_bytes(
     own_tree_peak: Option<u64>,
     evidence: &ProcessEvidence,
@@ -618,11 +480,6 @@ fn measured_peak_bytes(
     }
 }
 
-/// The key a suite's evidence is learned under: a configured check's name,
-/// else the command class, within the project. `None` for an unclassified
-/// command, which is exactly the case nothing is known about: learning one
-/// interactive shell's rustc under `other` would refuse every unclassified
-/// command on a small machine.
 pub fn suite_key(
     project_id: &str,
     identity: Option<&CommandResourceIdentity>,
@@ -638,23 +495,6 @@ pub fn suite_key(
     }
 }
 
-/// The identity an agent's ad-hoc command is learned under, so the command
-/// speaks for itself after one run instead of borrowing its command class's
-/// largest peak forever. A batch item and a terminal's declared command mint
-/// the same identity from the same text, so a terminal is judged on what a
-/// batch of its command measured. `None` for a command no class names: no
-/// class suite stands in for one, so nothing would be gained over the profile
-/// table's growth.
-///
-/// In a plain `cargo` invocation everything from the first bare `--` on is
-/// the test binary's arguments (filters, `--exact`, `--nocapture`), which do
-/// not change what is compiled, so such runs differing only there share one
-/// identity. Anything else keeps its whole command line: a shell line can
-/// carry a second command after `--` (`cargo test -p a -- x && cargo test -p
-/// core`), and folding it into `cargo test -p a` would price an unmeasured
-/// large compile as an already-measured small one, or let the large run
-/// contaminate the small one's rise-only peak. Whitespace is normalized. The
-/// suite is left unset, so the identity's suite is its command class.
 pub fn ad_hoc_identity(
     project_id: &str,
     command: &str,
@@ -679,8 +519,6 @@ pub fn ad_hoc_identity(
     }
     Some(CommandResourceIdentity {
         version: cairn_common::executor_protocol::COMMAND_RESOURCE_IDENTITY_VERSION,
-        // The prefix is what retention ages these out by: unlike a configured
-        // check's, their number follows whatever agents type.
         key: format!(
             "{}{:x}",
             cairn_db::storage::retention::AD_HOC_COMMAND_KEY_PREFIX,
@@ -690,12 +528,6 @@ pub fn ad_hoc_identity(
     })
 }
 
-/// The identity of an item whose caller stated its class (cairn/8888): its
-/// command, a digest of its stdin (inline python's body arrives there), and
-/// the stated class, so identical code stating the same class is learned as
-/// one command and a different body or class is another. Its suite is its
-/// stated class's, which learns only the largest single process a run
-/// measured.
 pub fn stated_identity(
     project_id: &str,
     command: &str,
@@ -732,13 +564,8 @@ pub fn stated_identity(
     })
 }
 
-/// What marks the narrow half of a configured check's split profile, on both
-/// its identity key and its suite.
 const NARROW_CLASS_SUFFIX: &str = ":narrow";
 
-/// The narrow identity of a configured check (`narrowMemoryClass` in
-/// docs/checks.md): its own key and suite, marked. Keyed on the class, never on
-/// what a run selects, so every narrow run of the check shares one profile.
 pub fn narrow_identity(identity: &CommandResourceIdentity) -> CommandResourceIdentity {
     let heavy = heavy_identity(identity);
     CommandResourceIdentity {
@@ -750,7 +577,6 @@ pub fn narrow_identity(identity: &CommandResourceIdentity) -> CommandResourceIde
     }
 }
 
-/// The check's own identity, which its heavy runs are placed and learned by.
 fn heavy_identity(identity: &CommandResourceIdentity) -> CommandResourceIdentity {
     let unmarked = |value: &str| {
         value
@@ -765,12 +591,6 @@ fn heavy_identity(identity: &CommandResourceIdentity) -> CommandResourceIdentity
     }
 }
 
-/// The identity a configured check's completed run teaches: the class its
-/// runner declared compiling, whichever class placement chose. A run placed
-/// narrow that widened teaches the heavy profile, so the narrow one is never
-/// raised by a whole-workspace compile, and a heavy-placed run the runner kept
-/// narrow teaches the narrow one. A run that declares nothing is heavy. An
-/// identity with no suite is an agent's ad-hoc command and is never remapped.
 pub fn learning_identity(
     placed: &CommandResourceIdentity,
     declared: Option<MemoryClass>,
@@ -784,8 +604,6 @@ pub fn learning_identity(
     }
 }
 
-/// The identity and suite a completed item teaches, from the ones it was
-/// placed under and the result `output` it returned.
 pub fn learned_as(
     project_id: &str,
     placed: Option<&CommandResourceIdentity>,
@@ -806,10 +624,6 @@ pub fn learned_as(
     }
 }
 
-/// The class suite an agent's ad hoc compile of `class` is placed and learned
-/// under when its selection provably avoids the heavy crates
-/// (`narrow_compile`): `class:<class>:narrow`, so neither the class's
-/// cairn-core compiles nor its narrow ones stand in for the other.
 pub fn narrow_class_suite_key(project_id: &str, class: CellCommandClass) -> String {
     format!(
         "{project_id}/{CLASS_SUITE_PREFIX}{}{NARROW_CLASS_SUFFIX}",
@@ -817,21 +631,16 @@ pub fn narrow_class_suite_key(project_id: &str, class: CellCommandClass) -> Stri
     )
 }
 
-/// Whether a suite, keyed or as a reader names it, is a narrow class's: a
-/// configured check's narrow half or an ad hoc compile's narrow class suite.
 fn is_narrow_suite(suite: &str) -> bool {
     suite.ends_with(NARROW_CLASS_SUFFIX)
 }
 
-/// What marks a suite keyed by command class rather than by a check's name.
 const CLASS_SUITE_PREFIX: &str = "class:";
 
-/// Whether `suite_key` names a command class rather than a configured check.
 fn is_class_suite(suite_key: &str) -> bool {
     suite_display(suite_key).starts_with(CLASS_SUITE_PREFIX)
 }
 
-/// A suite key as a reader names it: without its project.
 fn suite_display(suite_key: &str) -> String {
     suite_key
         .split_once('/')
@@ -839,48 +648,6 @@ fn suite_display(suite_key: &str) -> String {
         .to_string()
 }
 
-/// The largest single process `identity` and its suite are known to hold on
-/// this platform.
-///
-/// The identity's own number is the largest any context of the same os and
-/// architecture measured, raised by any out-of-memory victim's size there. A
-/// configured check's suite always joins it: a tiered lane is one suite whose
-/// identity moves with its configuration, and any of its runs may compile the
-/// whole closure. A command-class suite only stands in for an identity that
-/// has measured nothing on any platform, since a class spans unrelated
-/// commands, and an identity measured once on any machine then speaks for
-/// itself. A class suite's number is not a measurement of this work, so it
-/// stands in as a class prior: placement defers a machine too small for it
-/// rather than refusing it, and the first run there measures the identity.
-///
-/// A peak with no process named is never a single-process demand: the macOS
-/// sampler cannot attribute its peak to one process, so the number it records
-/// is the tree's, and judging it as one process refused the only macOS machine
-/// a suite it had just completed there (cairn/6310). Such a peak is returned
-/// as `unattributed`, for the reservation and the record; pricing a borrowed
-/// tree peak is cairn/6263's.
-///
-/// A platform that has measured nothing is not left blind (cairn/6312). A
-/// cold identity on a platform whose sampler, executor build or machines had
-/// never measured it was placed with no single-process demand at all, and
-/// the measurement that would have refused it was the kernel's kill. So when
-/// this platform has no named number, the identity's and its suite's largest
-/// named number on any other platform stands in, marked with the platform it
-/// came from; and when no platform has one, a Rust compile (`class`) stands
-/// on the project's largest measured rustc across its suites, a class prior
-/// that placement defers small machines on rather than refusing them. Only
-/// when the project has measured no rustc anywhere is a Rust compile left
-/// without a number, and then `unmeasured_compile` says so.
-///
-/// An ad hoc compile placed under a narrow class suite
-/// ([`narrow_class_suite_key`]) and measured nowhere stands on narrow
-/// compiles instead: the larger of its class suite's peak and the largest
-/// named process any of the project's narrow suites measured (a configured
-/// check's `:narrow` half, such as `rust-tests:narrow`, or another class's
-/// narrow suite). Only when no narrow compile has measured anything does it
-/// fall to the project's largest rustc like any other compile, so a narrow
-/// class is never priced below what was measured of it and never priced on
-/// nothing.
 pub async fn resolve_process_demand(
     db: Arc<LocalDb>,
     identity: Option<&CommandResourceIdentity>,
@@ -928,8 +695,6 @@ pub async fn resolve_process_demand(
                 false => ProcessDemandBasis::ThisPlatform,
             },
         });
-    // The suite's row keeps one peak, a measurement or a victim, with its
-    // name; unnamed, it cannot be told from a tree's total, so it is one.
     let (suite_named, suite_unattributed) = match suite_peak {
         Some(peak) if peak.name.is_some() => (Some(peak), None),
         unattributed => (None, unattributed),
@@ -1002,12 +767,6 @@ pub async fn resolve_process_demand(
     {
         *compiles = proved_compile.map(str::to_owned);
     }
-    // A class suite's test phase and slot tree were measured of whichever
-    // commands of the class happened to run, so they never price this work:
-    // a 30 GiB tree of one `cargo test` would otherwise refuse a small `cargo
-    // test -p` at the executor's memory bound however small its own
-    // measurement. A configured suite's figures are the suite's own, and
-    // always apply.
     let own = suite.filter(|_| !class_suite);
     let identity_phase =
         match identity.filter(|_| class_suite && class == CellCommandClass::CargoTest) {
@@ -1032,8 +791,6 @@ pub async fn resolve_process_demand(
     }
 }
 
-/// Failed reads retain their provenance without replacing successful evidence
-/// from independent sites or changing the site's conservative fallback.
 fn memory_lookup<T: Default>(
     result: Result<T, String>,
     query: &str,
@@ -1059,13 +816,8 @@ fn memory_lookup<T: Default>(
     }
 }
 
-/// The name the Linux sampler and the kernel give the Rust compiler, which
-/// marks a peak as one of the project's Rust compiles whatever suite it ran
-/// under.
 const RUST_COMPILER_PROCESS: &str = "rustc";
 
-/// Another platform as a reader of `context`'s machine names it: its
-/// architecture, or its system and architecture when the system differs.
 fn platform_label(os: &str, arch: &str, context: &ProfileContext) -> String {
     if os == context.os {
         arch.to_string()
@@ -1074,23 +826,15 @@ fn platform_label(os: &str, arch: &str, context: &ProfileContext) -> String {
     }
 }
 
-/// What one suite has measured: on this platform, its largest process with
-/// its name and the context that measured it, and its kills in this
-/// context; elsewhere, its largest named process with the context and the
-/// platform that measured it.
 #[derive(Clone)]
 struct SuiteEvidence {
     peak: Option<(u64, Option<String>, String)>,
     kills_here: Option<SuiteKills>,
     elsewhere: Option<(u64, String, String, String)>,
-    /// Its test phase in this machine context.
     test_phase: Option<TestPhaseEvidence>,
-    /// Its tree at this machine context's compile slot width.
     slot_tree: Option<SlotTree>,
 }
 
-/// The identity's evidence on this platform, and its largest single process
-/// measured on any other.
 async fn load_identity_process_peak(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,
@@ -1148,15 +892,11 @@ async fn load_identity_process_peak(
                         basis: basis.clone(),
                     })
                 };
-                // A victim is one process whether or not it was named; a
-                // measured peak is one only when its process was.
                 let (single, unattributed) = match name {
                     Some(_) => (measured.max(victim), None),
                     None => (victim, measured),
                 };
                 if !basis.is_this_platform() {
-                    // Another platform lends only a single process: a tree's
-                    // total there says even less here than it does there.
                     if let Some(peak) = single {
                         elsewhere = ProcessDemand::max(elsewhere, at(peak, name));
                     }
@@ -1293,11 +1033,6 @@ async fn load_suite_evidence(
     read
 }
 
-/// The kill columns of a `suite_memory_evidence` row, from `first`:
-/// `oom_kill_count, oom_machine_total_bytes`, then two columns this reader
-/// skips (`os, arch`), then `oom_kill_memory_brake, oom_crowded_kill_count,
-/// oom_crowded_most_co_resident, oom_crowded_memory_brake,
-/// oom_crowded_killed_at_unix_ms`.
 fn suite_kills_from_row(
     row: &cairn_db::turso::Row,
     first: usize,
@@ -1329,36 +1064,12 @@ fn suite_kills_from_row(
     })
 }
 
-/// Which of the project's suites a class prior is drawn from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PriorScope {
-    /// Every suite, by its rustc: the price of a compile nothing proves
-    /// narrow, whatever it builds.
     Heavy,
-    /// Only the narrow suites (`…:narrow`), by their largest named process,
-    /// whichever process that was: what a provably narrow compile has been
-    /// measured to hold.
     Narrow,
 }
 
-/// The class prior for a Rust compile of `project_id` that nothing has
-/// measured on any platform: the largest rustc any of the project's suites
-/// measured, or lost to the kernel, on any machine, or under
-/// [`PriorScope::Narrow`] the largest named process of its narrow suites. A
-/// largest rather than a typical number, because what it guards against is a
-/// kill.
-///
-/// Only suites that sampled their process within
-/// [`MEMORY_EVIDENCE_STALE_AFTER_MS`] of the scope's newest sample compete
-/// (`process_peak_at_unix_ms`; a completion that sampled nothing does not
-/// count, or a warm no-op of a small suite could push a large one out), so a
-/// suite the project retired, whose
-/// figure no completion can lower again, stops pricing compiles a week after
-/// the active suites move on. The window is relative to the newest row, not to
-/// the clock: the newest row always qualifies, so evidence that exists never
-/// reads as none, and a project that has been quiet for weeks keeps the
-/// largest figure of its last active week rather than the freshest row, which
-/// could be a small crate's.
 async fn load_class_prior(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -1461,26 +1172,6 @@ async fn load_class_prior(
     read
 }
 
-/// Fold one completion into its suite's evidence in this machine context:
-/// the largest single process it held, its build-job processes when it ran
-/// enough of them to speak for a typical job, and, for an out-of-memory kill,
-/// the victim's size and the kill, read alone or crowded by `machine`'s
-/// admission ([`SuiteKills`]).
-///
-/// Every completion with a suite teaches this, measured identity or not: an
-/// agent's batch carries no command identity, and its suite is the only
-/// place its evidence can live. The peak does not decay: warm runs say
-/// nothing about the cold compile, and one process's working set depends on
-/// the code, not on how busy the machine was. It falls only when the code
-/// did, as runs built from nothing on newer `source` show
-/// ([`PEAK_SUPERSEDED_AFTER`]), or as a week of whole compiles on newer
-/// source shows ([`PEAK_AGED_AFTER_COMPILES`]); a class suite's falls only
-/// by the week, since its runs are whichever commands of the class happened
-/// to run. The kills are not: a
-/// successful run of the suite here is the machine's later answer that it can
-/// hold it, and clears them. Compile-class work must also measure enough job
-/// processes to represent its width-dependent demand; a warm no-op cannot
-/// release its kill policy.
 #[allow(clippy::too_many_arguments)]
 pub async fn observe_suite(
     db: Arc<LocalDb>,
@@ -1554,27 +1245,15 @@ pub async fn observe_suite(
     .await;
 }
 
-/// One run's tree at the compile slot width it was granted (cairn/7303): the
-/// build jobs its cargo was told and its tree peak. `None` where the executor
-/// stated no build jobs or measured no tree.
-///
-/// The jobs are what the executor set where the command left them unset; a
-/// run whose command set its own ([`BuildJobs::command_sets_jobs`]) ran at a
-/// width nothing can prove, and is not sampled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotSample {
     pub jobs: u32,
     pub tree_bytes: u64,
-    /// Whether the run was cold. Only a cold run may set the figure of a
-    /// width this machine has not measured the suite at, so a warm rebuild of
-    /// a few crates is never the first figure a new width charges.
     pub cold: bool,
 }
 
 pub fn slot_sample(metadata: &CellExecutionMeta) -> Option<SlotSample> {
     let build_jobs = metadata.allocation.as_ref()?.build_jobs?;
-    // A command that set its own jobs, or whose caller stated its admission
-    // for nested work, did not provably run at `jobs`.
     if build_jobs.command_sets_jobs.is_some() || build_jobs.caller_stated.is_some() {
         return None;
     }
@@ -1588,24 +1267,15 @@ pub fn slot_sample(metadata: &CellExecutionMeta) -> Option<SlotSample> {
     })
 }
 
-/// What one observation says about a suite's kills here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KillsSeen {
     Killed(SuiteKill),
-    /// The suite ran to success here: whatever killed it before no longer
-    /// does, and its kills here are forgotten.
     CleanRun,
     Neither,
 }
 
-/// Forget every suite's kills on `executor_id`, whatever machine context it
-/// was in, and the solo-kill ceiling its command profiles hold: the
-/// operator's `repaired`, the word for what no run of the machine has had the
-/// chance to show. Returns the suites cleared.
 pub async fn forget_kills_on(db: &LocalDb, executor_id: &str) -> Result<u64, String> {
     let _written = Writing::of(db);
-    // A context is `device:executor`; the device can be unknown to a runner
-    // the machine is not connected to, so the executor's half identifies it.
     let suffix = format!(":{executor_id}");
     let cleared = db
         .execute(
@@ -1628,21 +1298,11 @@ pub async fn forget_kills_on(db: &LocalDb, executor_id: &str) -> Result<u64, Str
     Ok(cleared)
 }
 
-/// The assignments that empty a suite row's kill ledger.
 const FORGET_SUITE_KILLS: &str = "oom_kill_count = 0, oom_machine_total_bytes = NULL,
      oom_kill_memory_brake = NULL, oom_crowded_kill_count = 0,
      oom_crowded_most_co_resident = NULL, oom_crowded_memory_brake = NULL,
      oom_crowded_killed_at_unix_ms = NULL, oom_event_json = NULL";
 
-/// One out-of-memory kill of a suite's process outside any completion: a
-/// resident's, which the executor reports on its health rather than on a
-/// result. Its victim's size and name are learned when the executor read
-/// them. A resident states no load at its start, so its kill is never read as
-/// alone: it counts as crowded, with `memory_brake` the machine's brake state.
-///
-/// Idempotent by `(machine context, killed_at_unix_ms, pid)`: the machine
-/// re-reports a kill on every snapshot for a day, and a runner that restarts
-/// reads it again.
 pub async fn observe_suite_kill(
     db: Arc<LocalDb>,
     suite_key: &str,
@@ -1680,9 +1340,6 @@ pub async fn observe_suite_kill(
         Some(kill.pid),
         None,
         None,
-        // A resident's kill dates no source and built nothing: its victim
-        // can raise the suite's figure and never lower it, and as a kill it
-        // starts the platform's streak over.
         PeakSource {
             killed: true,
             ..PeakSource::default()
@@ -1691,26 +1348,10 @@ pub async fn observe_suite_kill(
     .await;
 }
 
-/// How old a resident kill may be and still be learned. An executor keeps its
-/// last kills by count, not age, so it may report one for days; the runner
-/// learns only kills younger than this, measured against now.
 pub const RESIDENT_KILL_LEARNING_HORIZON_MS: u64 = 24 * 60 * 60 * 1_000;
 
-/// How long a learned resident kill's identity is kept: twice the learning
-/// horizon, so every kill still young enough to be learned keeps its identity
-/// and is never counted again, and pruning removes only identities older than
-/// anything the runner would replay.
 const RESIDENT_KILL_IDENTITY_KEPT_MS: u64 = 2 * RESIDENT_KILL_LEARNING_HORIZON_MS;
 
-/// Fold one observation into the suite's row in this machine context. A
-/// test phase raises the row's test-phase peak and per-test figure, never
-/// lowering either: a warm run says nothing about the cold one. A slot
-/// sample at the row's width raises its slot tree at once and lowers it by
-/// [`PEAK_DECAY_DIVISOR`] of the gap, so one outlier does not hold it for
-/// ever; a cold sample at another width replaces it, because the machine now
-/// grants that width.
-/// The largest process rises here too, and falls only through
-/// [`fold_process_peak`].
 #[allow(clippy::too_many_arguments)]
 async fn record_suite_evidence(
     db: Arc<LocalDb>,
@@ -1735,9 +1376,6 @@ async fn record_suite_evidence(
         let context = context.clone();
         let peak = peak.clone();
         Box::pin(async move {
-            // A resident kill is re-reported on every health snapshot until it
-            // ages out of the machine's record; its stored identity is what
-            // keeps it counted once, across runner restarts too.
             if let Some(pid) = resident_kill {
                 let inserted = conn
                     .execute(
@@ -1797,11 +1435,7 @@ async fn record_suite_evidence(
                         params![suite_key.clone(), context.executor_class.clone(), context.os.clone(), context.arch.clone(), context.toolchain_fingerprint.clone(), event.killed_at_unix_ms as i64, json]).await? > 0;
                 }
             }
-            // Persist clean-first watermarks too: a delayed older kill report
-            // must not resurrect policy even when no peak was measured.
             let policy_at = if kills == KillsSeen::Neither { policy_observed_at } else { policy_observed_at.max(finished_at_unix_ms) };
-            // Distinct victims can share a census timestamp. Replay identity,
-            // not time equality, deduplicates kills; a clean run must be later.
             let ledger = match kills {
                 KillsSeen::Killed(kill) if new_kill && finished_at_unix_ms >= policy_observed_at => held.fold(&kill, finished_at_unix_ms),
                 KillsSeen::CleanRun if finished_at_unix_ms > policy_observed_at => SuiteKills::default(),
@@ -1844,9 +1478,8 @@ async fn record_suite_evidence(
                        WHEN suite_memory_evidence.slot_jobs = ?19 THEN ?19
                        WHEN ?21 THEN ?19
                        ELSE suite_memory_evidence.slot_jobs END"#,
-                // Passed as a Vec: in a debug build an `execute` over an array
-                // of more than twenty parameters costs its caller a 32 KiB
-                // poll frame, which a check's placement path cannot spare.
+                // WHY: a Vec, because in a debug build an `execute` over an array of
+                // more than twenty parameters costs a 32 KiB poll frame.
                 params![
                     suite_key.clone(),
                     context.executor_class.clone(),
@@ -1875,8 +1508,6 @@ async fn record_suite_evidence(
                 .collect::<cairn_db::turso::Result<Vec<_>>>()?,
             )
             .await?;
-            // A kill that reported no size still starts the streak and the
-            // age over: it is new evidence whatever it measured.
             let reading = match peak {
                 Some((bytes, name)) => Some(peak_source.reading(bytes, name)),
                 None if peak_source.killed => Some(peak_source.reading(0, None)),
@@ -1892,80 +1523,29 @@ async fn record_suite_evidence(
     .map_err(|error| error.to_string())
 }
 
-/// How many completions built from nothing must each report a smaller
-/// largest process than a platform's standing figure, on source newer than
-/// that figure was measured on, before the largest of what they reported
-/// replaces it (cairn/6262).
-///
-/// Five, from the fleet's own numbers. Machines of one platform agree on a
-/// cold compile's largest rustc to within about 3% (the cairn rust-tests
-/// suite read 28.0 to 29.0 GiB across four Linux machines on 2026-11-17), so
-/// the largest of five is the code's figure rather than one run's luck. The
-/// heaviest suite completes from nothing about twice a day on its busiest
-/// platform (19 such rust-tests runs on linux x86_64 in ten days), so a
-/// genuine shrink is believed within about three days.
-///
-/// The same streak retires a recorded out-of-memory victim: a victim stands
-/// in the platform's figure beside the measured peaks, every kill starts the
-/// streak over, and a completed streak clears the platform's victims with
-/// the figure it lowers. A kill is evidence about the code that ran then;
-/// five clean runs built from nothing since are the evidence now.
-///
-/// The streak is never applied to a class suite: five cold runs of a small
-/// command of the class say nothing about the large one. A class suite falls
-/// only by age ([`PEAK_AGED_AFTER_COMPILES`]).
+// WHY: measured: machines of one platform agree on a cold compile's largest
+// rustc within about 3%, and the heaviest suite builds from nothing about
+// twice a day, so five believes a genuine shrink within about three days.
 pub const PEAK_SUPERSEDED_AFTER: u32 = 5;
 
-/// How long memory evidence nothing refreshed still speaks: a class prior
-/// draws only on suites observed within this of the newest observation, and a
-/// largest process nothing re-reached for this long can fall by age. A week,
-/// the same span after which a duration profile stops speaking, kept as its
-/// own constant so the two policies can move apart.
 const MEMORY_EVIDENCE_STALE_AFTER_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
-/// How many whole compiles on newer source must report a smaller largest
-/// process than a platform's standing figure, across at least
-/// [`MEMORY_EVIDENCE_STALE_AFTER_MS`] and with at least one of them built
-/// from nothing, before the largest of what they reported replaces it
-/// (cairn/9271).
-///
-/// The streak of [`PEAK_SUPERSEDED_AFTER`] runs built from nothing is slow,
-/// or never completes, for a figure whose work rarely starts from nothing,
-/// and a class suite's figure could never fall at all. A whole compile is one
-/// that compiled through and, for a Rust compile, cleared the job census,
-/// whatever the cell's warmth: a warm no-op or a one-crate rebuild fails the
-/// census and never counts. Ten is twice the streak, because a warm reading
-/// speaks less than a cold one; the one built from nothing keeps the new
-/// figure from falling below a cold whole compile of the newer source. On
-/// Linux the heaviest suite completes from nothing about twice a day, so a
-/// week holds about fourteen, and on a busy fleet the largest whole compile
-/// of a class over a week includes its heavy members. A quiet project never
-/// gathers ten, and its figure stands.
+// WHY: twice the streak, because a warm reading speaks less than a cold one;
+// a busy week holds about fourteen whole compiles of the heaviest suite.
 const PEAK_AGED_AFTER_COMPILES: u32 = 10;
 
-/// What the runner knows about the source a completion ran, for the
-/// supersession rule.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompletedSource {
-    /// The committer time of the commit the work ran, in milliseconds, read
-    /// from the runner's own store ([`source_committed_at`]). `None` where it
-    /// could not be dated, and an undated completion lowers nothing.
     pub committed_at_unix_ms: Option<u64>,
-    /// Whether the command began on the cell its warmth describes. A batch
-    /// item after the first, or one running beside other items, began on
-    /// whatever they built, though it carries the batch's warmth.
     pub began_on_the_cell: bool,
 }
 
-/// What one completion's largest process can say about the source it ran.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct PeakSource {
     tree_committed_at_unix_ms: Option<u64>,
     built_from_nothing: bool,
-    /// It compiled its whole work, warm or not ([`compiled_the_work`]).
     compiled: bool,
     finished_at_unix_ms: u64,
-    /// The kernel killed the work for memory.
     killed: bool,
 }
 
@@ -1999,10 +1579,6 @@ impl PeakSource {
     }
 }
 
-/// Whether a completion compiled its whole work from nothing, so that its
-/// largest process is the largest its source holds: the executor says no
-/// retained cell had done this work class, the cell was not cloned from a
-/// sibling's build products, and it compiled the work ([`compiled_the_work`]).
 fn built_from_nothing(
     metadata: &CellExecutionMeta,
     class: CellCommandClass,
@@ -2024,17 +1600,6 @@ fn built_from_nothing(
     unprepared && !cloned && compiled_the_work(metadata, class, kind)
 }
 
-/// Whether a completion compiled its whole work, whatever it began on: the
-/// compile ran to its end (the run succeeded, or its tests started) and, for
-/// a Rust compile, it ran enough build jobs to be the work rather than a
-/// fragment of it, the bar a clean run clears to release kills. The census is
-/// the item's own, so a later batch item that compiled counts too.
-///
-/// The job floor is a Rust compile's alone: cargo's incremental build can
-/// rebuild a crate or two on an otherwise cold cell and so measure a
-/// fragment. Other work (a formatter, a typecheck, a test runner, the
-/// frontend bundle) may never run eight processes past the census floor at
-/// all, and held to it could never lower a peak a since-fixed run once set.
 fn compiled_the_work(
     metadata: &CellExecutionMeta,
     class: CellCommandClass,
@@ -2048,7 +1613,6 @@ fn compiled_the_work(
     compiled_through && whole_work
 }
 
-/// One completion's largest process, as the supersession rule reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PeakReading {
     bytes: u64,
@@ -2060,64 +1624,40 @@ struct PeakReading {
     killed: bool,
 }
 
-/// A platform's largest process and its streak toward being superseded, read
-/// across the platform's rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct PlatformPeak {
-    /// The largest measured peak or recorded victim of the platform's rows.
     standing: Option<u64>,
-    /// The newest source the standing figure was measured on; `None` where
-    /// nothing that raised it was dated.
     standing_tree_at: Option<u64>,
-    /// Completions built from nothing on newer source that reported less.
     from_nothing: u32,
-    /// Whole compiles on newer source that reported less, warm or not.
     compiled: u32,
-    /// When the first completion on newer source that reported less
-    /// finished: the start of the figure's age.
     since: Option<u64>,
-    /// The largest process any completion on newer source reported since the
-    /// streak began, built from nothing or not.
     lower: Option<(u64, Option<String>)>,
     lower_tree_at: Option<u64>,
 }
 
-/// What one reading does to its platform's figure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PeakStep {
-    /// It is the platform's largest, or a kill: the streak starts over from
-    /// its source.
     Raised,
-    /// Smaller, on newer source: folded into the streak, counted toward
-    /// the streak only when built from nothing, and toward age only when it
-    /// compiled its whole work.
-    Lower { counts: bool, compiled: bool },
-    /// It completed the streak or the age: the platform's figure is now
-    /// `bytes`, as of the newest source the streak saw.
+    Lower {
+        counts: bool,
+        compiled: bool,
+    },
     Superseded {
         bytes: u64,
         name: Option<String>,
         tree_at: u64,
         by: Supersession,
     },
-    /// Smaller, on source no newer than the figure's, or undated: it says
-    /// nothing about whether the code shrank.
     Unrelated,
 }
 
-/// Which rule superseded a platform's figure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Supersession {
-    /// [`PEAK_SUPERSEDED_AFTER`] runs built from nothing.
     FromNothing,
-    /// A week of [`PEAK_AGED_AFTER_COMPILES`] whole compiles.
     Aged,
 }
 
 impl PlatformPeak {
-    /// Read one more of the platform's rows into the figure: the largest
-    /// standing and lower figures, the newest sources, the summed counts, and
-    /// the oldest start of the age.
     fn fold(&mut self, row: Self) {
         self.standing = self.standing.max(row.standing);
         self.standing_tree_at = self.standing_tree_at.max(row.standing_tree_at);
@@ -2135,20 +1675,6 @@ impl PlatformPeak {
         self.lower_tree_at = self.lower_tree_at.max(row.lower_tree_at);
     }
 
-    /// A reading at least the standing figure raises it, as it always has.
-    /// A smaller one speaks only for source newer than the figure's: an older
-    /// tree may simply predate whatever grew. A run built from nothing on
-    /// newer source counts; a warm one there can still raise the figure the
-    /// streak would settle on, since it may have rebuilt the largest unit,
-    /// but its silence about the units it did not rebuild proves nothing.
-    /// A kill starts the streak over whatever its size: it is new evidence,
-    /// and the clean runs before it cannot retire it.
-    ///
-    /// The figure also falls by age: once [`PEAK_AGED_AFTER_COMPILES`] whole
-    /// compiles on newer source, at least one built from nothing, have
-    /// reported less across [`MEMORY_EVIDENCE_STALE_AFTER_MS`], it falls to
-    /// the largest of what they reported. Only age applies where `streak` is
-    /// false, a class suite's figure.
     fn step(&self, reading: &PeakReading, streak: bool) -> PeakStep {
         if reading.killed
             || self
@@ -2168,8 +1694,6 @@ impl PlatformPeak {
         }
         let from_nothing = self.from_nothing + u32::from(reading.built_from_nothing);
         let compiled = self.compiled + u32::from(reading.compiled);
-        // The week runs from one whole compile to another: a reading that
-        // compiled nothing can neither start it nor finish it.
         let finished = reading.finished_at_unix_ms;
         let since = match self.since {
             Some(since) if reading.compiled => Some(since.min(finished)),
@@ -2205,8 +1729,6 @@ impl PlatformPeak {
     }
 }
 
-/// The rows one largest-process figure is kept in: a suite's, or a command
-/// identity's.
 #[derive(Clone, Copy)]
 enum PeakRows<'a> {
     Suite(&'a str),
@@ -2221,9 +1743,6 @@ impl PeakRows<'_> {
         }
     }
 
-    /// A row's part of the platform's standing figure. A suite folds its
-    /// victims into its measured peak; an identity keeps them in their own
-    /// column, which its reader charges beside the peak.
     fn standing(self) -> &'static str {
         match self {
             Self::Suite(_) => "upper_process_peak_bytes",
@@ -2234,7 +1753,6 @@ impl PeakRows<'_> {
         }
     }
 
-    /// The predicate naming the platform's rows, and its parameters.
     fn platform(self, context: &ProfileContext) -> (&'static str, Vec<cairn_db::turso::Value>) {
         use cairn_db::turso::Value;
         let platform = [
@@ -2260,7 +1778,6 @@ impl PeakRows<'_> {
         }
     }
 
-    /// The predicate naming this machine context's row, and its parameters.
     fn here(self, context: &ProfileContext) -> (String, Vec<cairn_db::turso::Value>) {
         use cairn_db::turso::Value;
         let (platform, mut values) = self.platform(context);
@@ -2286,9 +1803,6 @@ impl PeakRows<'_> {
         }
     }
 
-    /// Whether the built-from-nothing streak may supersede these rows'
-    /// figure. A class suite's runs are whichever commands of the class ran,
-    /// so it falls only by age.
     fn streak_applies(self) -> bool {
         match self {
             Self::Suite(key) => !is_class_suite(key),
@@ -2297,12 +1811,6 @@ impl PeakRows<'_> {
     }
 }
 
-/// Fold one completion's largest process into its platform's streak, in the
-/// write that already recorded it on this machine context's row (so a raise
-/// is already there), and supersede the platform's figure when the streak
-/// or the age is complete: every row of the platform above the new figure is
-/// lowered to it, an identity's recorded victims are retired, and every row's
-/// streak and age start over.
 async fn fold_process_peak(
     conn: &cairn_core_base::storage::TrackedConnection,
     rows: PeakRows<'_>,
@@ -2415,9 +1923,6 @@ async fn fold_process_peak(
         } => {
             let mut values = platform_values.clone();
             let (to, named) = (at(&values, 1), at(&values, 2));
-            // A smaller figure keeps the standing one's name when its own
-            // runs named none: an unnamed peak reads as a tree's total, and
-            // a supersession must not turn a refusal into a mere price.
             let sql = format!(
                 "UPDATE {table} SET upper_process_peak_bytes = ?{to},
                      process_peak_name = COALESCE(?{named}, process_peak_name)
@@ -2428,9 +1933,6 @@ async fn fold_process_peak(
                 name.clone().map_or(Value::Null, Value::Text),
             ]);
             conn.execute(sql.as_str(), values).await?;
-            // Every kill on the platform predates the streak and the age,
-            // since a kill starts both over, so their runs speak for all of
-            // them.
             if let PeakRows::Identity(_) = rows {
                 conn.execute(
                     format!(
@@ -2461,10 +1963,6 @@ async fn fold_process_peak(
     Ok(step)
 }
 
-/// The committer time of `commit` in the runner's store for the project, in
-/// milliseconds. A commit's time never changes, so each is read from the
-/// store once; one the store cannot resolve is not remembered, since it may
-/// arrive there later.
 pub async fn source_committed_at(store: Option<&std::path::Path>, commit: &str) -> Option<u64> {
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
@@ -2497,34 +1995,13 @@ pub async fn source_committed_at(store: Option<&std::path::Path>, commit: &str) 
     Some(at)
 }
 
-/// The conservative safety prior for a work class that has never been measured
-/// on this machine.
-///
-/// This is a floor chosen so that a cold start does not overcommit a host, and
-/// it is marked [`ResourceReservationSource::Unmeasured`] precisely so nothing
-/// downstream mistakes it for evidence. It replaces an anonymous 512 MiB that
-/// was applied to a `cargo test` suite and a `tsc --noEmit` alike: one of those
-/// numbers was a fiction and the other was merely wrong, and neither said which.
-///
-/// The classes are the ones the fleet already distinguishes
-/// ([`CellCommandClass`]), so a prior is attached to a name the rest of the
-/// system already uses rather than to a new taxonomy. Every value here is a
-/// starting point that the learned profile displaces after
-/// [`MIN_CONFIDENT_SAMPLES`] observations.
 pub fn cold_start_prior(
     class: CellCommandClass,
     capabilities: &ExecutorCapabilities,
 ) -> ResourceReservation {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-    // A Rust compilation front is the memory-hungriest thing this fleet runs and
-    // writes a target directory measured in gigabytes; a type-check holds a
-    // program in memory but writes almost nothing; a browser-less unit suite is
-    // modest on both. `Other` keeps the historical floor, because an unclassified
-    // command is exactly the case nothing is known about.
     let (memory, disk) = match class {
-        // A release build is a Rust compile of the whole app, so it starts
-        // from the same figures until its own profile has been learned.
         CellCommandClass::CargoTest
         | CellCommandClass::CargoClippy
         | CellCommandClass::CargoCheck
@@ -2534,9 +2011,6 @@ pub fn cold_start_prior(
         CellCommandClass::Vitest => (GIB, GIB),
         CellCommandClass::Other => (512 * MIB, GIB),
     };
-    // A prior is not a measurement of this work, so it claims no more of a
-    // machine than its single-request share. A small machine does not make
-    // the operating system and executor disappear.
     let memory = capabilities
         .memory_budget_bytes
         .map_or(memory, |budget| memory.min(memory_reservation_cap(budget)));
@@ -2547,10 +2021,6 @@ pub fn cold_start_prior(
         stated: None,
         memory_bytes: memory,
         disk_growth_bytes: disk,
-        // One unit is the cold-start prior for every class. Deriving more from a
-        // CPU percentage would turn an observation about how hard a machine was
-        // pushed into a claim about how many lanes this work needs, which is a
-        // different question with no evidence behind it yet.
         concurrency_units: 1,
         source: ResourceReservationSource::Unmeasured,
         measured_peak_bytes: None,
@@ -2559,59 +2029,24 @@ pub fn cold_start_prior(
     }
 }
 
-/// What the rest of the fleet has measured one command doing, one high-water
-/// mark per machine context that has seen it enough times to speak.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FleetEvidence {
-    /// Upper peak resident bytes, one entry per contributing context.
     peaks: Vec<u64>,
-    /// Upper disk growth, one entry per contributing context.
     disks: Vec<u64>,
 }
 
-/// The prior for a command this machine has never measured, taken from the
-/// machines that have.
-///
-/// The cold-start case is the permissive one, and on a large machine it is
-/// permissive to the point of being no brake at all: a class prior cannot tell a
-/// workspace build from a type-check, so eight unprofiled cargo builds offered
-/// to a fresh 121 GiB machine each reserved two gigabytes, fit trivially, and
-/// took the machine down (CAIRN-4365). The fleet already knew what those
-/// commands cost — the same identities carried hundreds of samples between 11
-/// and 15 gigabytes on three other machines — and nothing consulted them.
-///
-/// Memory and disk demand travel between machines; speed does not. A compiler
-/// holds roughly the same working set wherever it runs, which is why this
-/// borrows a reservation and [`resolve_duration`] deliberately borrows nothing:
-/// how fast a machine is is exactly the thing another machine cannot tell you.
-///
-/// The statistic is the median of the per-context high-water marks, not their
-/// maximum. Each contributing number is already an upper, so their median is the
-/// typical worst case rather than a typical case — and it gives one poisoned
-/// context a single vote, the same reason [`resolve_duration`] predicts from a
-/// median. A maximum would let one observation taken on a saturated machine
-/// (64 GiB for a command whose fleet-wide floor is 2.4) become every other
-/// machine's opening reservation.
 fn fleet_prior(
     evidence: &FleetEvidence,
     class_prior: &ResourceReservation,
     memory_budget_bytes: Option<u64>,
 ) -> Option<ResourceReservation> {
     let memory = fleet_memory_demand(evidence, memory_budget_bytes)?;
-    // Another machine's tree, measured at its own width, is a prior here and
-    // not this machine's measurement, so it stays under the single-request
-    // share that every prior does. A measurement taken here is charged whole.
     let memory =
         memory_budget_bytes.map_or(memory, |budget| memory.min(memory_reservation_cap(budget)));
-    // A prior is a floor. Borrowed evidence may raise the class prior and never
-    // lower it, so a fleet that happens to have run this command on idle
-    // machines cannot talk a host into admitting more than a cold start allows.
     let memory_bytes = memory.max(class_prior.memory_bytes);
     if memory_bytes <= class_prior.memory_bytes {
         return None;
     }
-    // Same floor rule as memory above: borrowed disk evidence may raise the
-    // class prior and never lower it, and no evidence at all leaves it standing.
     let disk_growth_bytes = if evidence.disks.is_empty() {
         class_prior.disk_growth_bytes
     } else {
@@ -2622,9 +2057,6 @@ fn fleet_prior(
         memory_bytes,
         disk_growth_bytes,
         concurrency_units: class_prior.concurrency_units,
-        // Borrowed, therefore still unmeasured HERE. This is what keeps the
-        // executor's cold-work brake applying to it and keeps every downstream
-        // reader from mistaking another machine's history for this one's.
         source: ResourceReservationSource::Unmeasured,
         measured_peak_bytes: None,
         test_phase: None,
@@ -2632,39 +2064,17 @@ fn fleet_prior(
     })
 }
 
-/// What the rest of the fleet measured this command needing, with headroom and
-/// before this machine's cap, or `None` when nothing was measured or the
-/// borrowed peak is quarantined here.
 fn fleet_memory_demand(evidence: &FleetEvidence, memory_budget_bytes: Option<u64>) -> Option<u64> {
     if evidence.peaks.is_empty() {
         return None;
     }
     let borrowed_peak = upper_median(&evidence.peaks);
-    // The quarantine that guards a machine's own observations guards a borrowed
-    // one for the same reason and with more force: a peak that would consume
-    // this machine describes some other machine's saturation, or a machine this
-    // command has no business running on. Either way it is not this machine's
-    // prior, and letting it through would refuse the work here forever.
     if memory_peak_quarantined(borrowed_peak, memory_budget_bytes) {
         return None;
     }
     Some(with_headroom(borrowed_peak))
 }
 
-/// The conservative duration a work class is assumed to take on a machine that
-/// has never run it.
-///
-/// A class prior, never a machine-speed constant. Every machine gets the same
-/// number for the same class, which is precisely what makes it useless for
-/// deciding between two unmeasured machines — and that is the point. Absent
-/// evidence, placement must not manufacture a reason to prefer one host over
-/// another; the queue forecast and the deterministic tiebreaks decide instead,
-/// and the record says the run leg was [`DurationEvidence::Unmeasured`].
-///
-/// The values are ordered by what these classes actually are: a Rust
-/// compilation front is minutes, a bundler or a type-check is under a minute, an
-/// unclassified command is assumed short because nothing is known about it and
-/// over-predicting would keep work off machines that have never been tried.
 pub fn duration_prior(class: CellCommandClass) -> u64 {
     const SECOND: u64 = 1_000;
     match class {
@@ -2678,7 +2088,6 @@ pub fn duration_prior(class: CellCommandClass) -> u64 {
     }
 }
 
-/// The labeled class prior, dressed as the estimate every caller reads.
 pub fn unmeasured_duration(
     class: CellCommandClass,
     context: &ProfileContext,
@@ -2698,16 +2107,6 @@ pub fn unmeasured_duration(
     }
 }
 
-/// How long this command is predicted to run on this machine at this warmth.
-///
-/// Predicts from the median of a bounded recent window rather than from a
-/// high-water mark, because ranking and reserving want opposite things from the
-/// same observations. A reservation must cover the worst case it has seen or it
-/// stops being a safety margin; a prediction must describe the typical case or
-/// one bad afternoon — a machine that swapped, a network mount that stalled —
-/// becomes that machine's permanent answer and quietly removes it from the
-/// fleet. The median gives the outlier one vote out of the window's size, and
-/// the window's bound is what eventually retires it altogether.
 pub async fn resolve_duration(
     db: Arc<LocalDb>,
     identity: Option<&CommandResourceIdentity>,
@@ -2734,9 +2133,6 @@ pub async fn resolve_duration(
     if profile.recent_ms.len() < MIN_CONFIDENT_DURATION_SAMPLES as usize {
         return prior(DurationFallback::BelowConfidenceFloor);
     }
-    // Silence is not evidence of continuity. A profile whose newest observation
-    // predates the age limit describes a machine that may have been reinstalled,
-    // re-toolchained, or filled up since, so it stops speaking and says why.
     if now_unix_ms.saturating_sub(profile.updated_at_unix_ms) > DURATION_PROFILE_STALE_AFTER_MS {
         return prior(DurationFallback::ProfileTooOld);
     }
@@ -2752,16 +2148,6 @@ pub async fn resolve_duration(
     }
 }
 
-/// What this machine had learned to expect of one run of `identity` as the run
-/// began: its learned speed alone here, times the learned slowdown for the
-/// co-resident work it started beside, plus the stall it started under. These
-/// are the terms placement predicts with, recomputed from the run's own
-/// starting readings, so the run's result can say how far past its prediction
-/// it went. `None` unless the speed is learned: a class prior is a starting
-/// point, not an expectation a run can fall short of.
-///
-/// The caller reads it before the run is folded in, so a run is never measured
-/// against a profile it has already moved.
 pub async fn learned_expectation(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,
@@ -2795,15 +2181,12 @@ pub async fn learned_expectation(
     Some(crowded.saturating_add(stall))
 }
 
-/// The upper median of a non-empty window. Integer throughout: a prediction in
-/// whole milliseconds is already finer than anything downstream compares on.
 fn upper_median(samples: &[u64]) -> u64 {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
     sorted[sorted.len() / 2]
 }
 
-/// The rationale for a reservation the caller stated itself.
 pub fn declared_rationale(
     context: &ProfileContext,
     prior: ResourceReservation,
@@ -2833,24 +2216,16 @@ struct ResourceProfile {
     upper_peak_rss_bytes: Option<u64>,
     upper_disk_delta_bytes: Option<u64>,
     upper_duration_ms: Option<u64>,
-    /// The out-of-memory kills this context has recorded, kept apart from the
-    /// peak because the saturation quarantine must never read them.
     memory_kill: Option<MemoryKill>,
 }
 
-/// The retained window a duration prediction is computed from, plus how much
-/// history stands behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DurationProfile {
     sample_count: u64,
     updated_at_unix_ms: u64,
-    /// Oldest first, bounded by [`DURATION_SAMPLE_WINDOW`].
     recent_ms: Vec<u64>,
 }
 
-/// What a duration lookup needs beyond the profile key: which class stands in
-/// when nothing is learned, what state the machine is in, and the instant
-/// staleness is judged against.
 #[derive(Clone, Copy)]
 pub struct DurationContext {
     pub class: CellCommandClass,
@@ -2858,7 +2233,6 @@ pub struct DurationContext {
     pub now_unix_ms: u64,
 }
 
-/// How one resolution came to its number, in the shape every caller reads.
 fn profile_rationale(
     identity: Option<&CommandResourceIdentity>,
     context: &ProfileContext,
@@ -2868,9 +2242,6 @@ fn profile_rationale(
 ) -> ReservationRationale {
     ReservationRationale {
         stated_admission: None,
-        // A learned profile speaks for memory, disk, and duration only. Any
-        // declared concurrency is re-applied over this by the caller, which
-        // is also what records it here.
         declared_concurrency_units: None,
         profile_key: identity.map(|identity| identity.key.clone()),
         profile_context: context.describe(),
@@ -2923,20 +2294,7 @@ pub async fn resolve_reservation(
             process_evidence: ProcessEvidence::default(),
         };
     };
-    // A store that could not be read and a work class that has never run are
-    // both "no learned number", and they call for different responses: one is a
-    // cold start, the other is a fault worth seeing on the decision record.
     let local = load_profile(db.clone(), identity, context).await;
-    // The fleet is consulted only where this machine cannot speak for its own
-    // memory, which is the only place a borrowed number could change an
-    // answer: it is cold, thinly evidenced, or its peak was quarantined as
-    // saturation. The last is the machine too small for the command: its tree
-    // grew until it filled the machine, so the quarantine rightly discards the
-    // peak as demand, and without the fleet's measurement the work fell back to
-    // its class prior and an unknown fit, which is how a whole-suite pass
-    // measured at 20+ GiB elsewhere kept landing on a 12 GiB host. A machine
-    // that has measured this command past the confidence floor, under its own
-    // budget, speaks for itself and pays for no extra query.
     let cold_here = !matches!(
         &local,
         Ok(Some(profile)) if profile.sample_count >= MIN_CONFIDENT_SAMPLES
@@ -2956,26 +2314,13 @@ pub async fn resolve_reservation(
     let borrowed = fleet_evidence
         .as_ref()
         .and_then(|evidence| fleet_prior(evidence, &prior, memory_budget_bytes));
-    // A borrowed process-tree peak prices the work here and never decides its
-    // fit. A tree's total grows with the build width the machine that measured
-    // it granted, so a peak taken on a 32-core machine lands at about 70% of
-    // any large machine's size and refused both Sparks a lane that peaked at
-    // 15 GiB (cairn/6089). Whether this machine can hold the work at all is
-    // the largest single process's question, which placement asks of
-    // `process_evidence`; the tree's fit here speaks only for a peak this
-    // machine measured itself, at the width it grants.
     let fit_for = |demand: Option<u64>| MemoryFit::of(demand, memory_budget_bytes);
-    // The prior is settled before anything explains itself, so every rationale
-    // below reports the number this resolution actually stood on.
     let prior = borrowed.clone().unwrap_or(prior);
     let rationale = |fallback: Option<ReservationFallback>, profile: Option<&ResourceProfile>| {
         let mut rationale = profile_rationale(Some(identity), context, &prior, profile, fallback);
         rationale.unreadable_memory = unreadable_memory.clone();
         rationale
     };
-    // A borrowed prior explains the number whenever it is the number. Saying
-    // only "no profile recorded" here would describe the absence and hide the
-    // evidence that filled it.
     let cold_fallback = |otherwise| match borrowed.is_some() {
         true => ReservationFallback::FleetPrior,
         false => otherwise,
@@ -3020,9 +2365,6 @@ pub async fn resolve_reservation(
         memory_budget_bytes,
         memory_quarantined,
     );
-    // This machine's own tree peak, never a borrowed one and never one the
-    // saturation quarantine discarded: what admission charges a running
-    // command until its tree has grown into it.
     reservation.measured_peak_bytes =
         measured_memory_demand(&profile, memory_quarantined, memory_budget_bytes);
     let resolved = ResolvedResourceProfile {
@@ -3037,8 +2379,6 @@ pub async fn resolve_reservation(
             if memory_quarantined {
                 Some(ReservationFallback::MemoryObservationQuarantined)
             } else if below_floor {
-                // Thin local evidence and a borrowed prior both reach this
-                // branch, and which one set the number is the useful fact.
                 Some(match reservation.source {
                     ResourceReservationSource::Learned => ReservationFallback::BelowConfidenceFloor,
                     _ => cold_fallback(ReservationFallback::BelowConfidenceFloor),
@@ -3049,9 +2389,6 @@ pub async fn resolve_reservation(
             Some(&profile),
         ),
         duration,
-        // This machine's own measurement only. A quarantined own peak measured
-        // this machine's saturation, so it says nothing about fit and leaves
-        // it unknown.
         memory_fit_demand_bytes: measured_memory_demand(
             &profile,
             memory_quarantined,
@@ -3068,11 +2405,6 @@ pub async fn resolve_reservation(
     floored_by_kill(resolved, profile.memory_kill, memory_budget_bytes)
 }
 
-/// What a kill proved this command needs on this machine: the larger of the
-/// historical victim maximum and the latest event's own victim. A kernel
-/// victim is a process lower bound; the bound it was killed under is not a
-/// process size, so neither a unit's `memory.max` nor the machine's total
-/// enters the floor.
 fn kill_floor(kill: &MemoryKill) -> u64 {
     kill.victim_resident_bytes.max(
         kill.event
@@ -3081,23 +2413,6 @@ fn kill_floor(kill: &MemoryKill) -> u64 {
     )
 }
 
-/// Raise a resolution to what an out-of-memory kill on this machine proved.
-///
-/// The commands that get killed are exactly the ones whose process-tree peak
-/// nears the machine's budget, so the saturation quarantine discards that peak
-/// and, without this, the work is charged its class prior: a 2 GiB claim for a
-/// compile that has already died at 3.4 GiB fits a machine with 2.5 GiB free.
-/// A victim's own resident size is one process's number, which nothing beside
-/// it can inflate, so the floor is applied after the quarantine and never
-/// through it.
-///
-/// A floor lowers nothing and never claims a fit: it is a lower bound, so one
-/// under the cap leaves `memory_fit` as the rest of the evidence set it, and
-/// one over the cap is a ceiling that names the kill. The reservation it sets
-/// stays `Unmeasured`, because the killed run never reached its peak; that is
-/// also what makes the executor hold the claim against its available memory
-/// while the work is resident, which is the brake a second compile beside it
-/// needs.
 fn floored_by_kill(
     mut resolved: ResolvedResourceProfile,
     kill: Option<MemoryKill>,
@@ -3106,8 +2421,6 @@ fn floored_by_kill(
     let Some(kill) = kill else {
         return resolved;
     };
-    // One process's own number, charged whole: a floor held under the
-    // single-request share is a claim the killed compile already proved short.
     let floor = kill_floor(&kill);
     resolved.memory_fit_floor_bytes = Some(floor);
     if floor > resolved.reservation.memory_bytes {
@@ -3129,32 +2442,14 @@ fn floored_by_kill(
     resolved
 }
 
-/// What one completed execution may teach the learners.
-///
-/// A profile is keyed by the configured lane, not by what the lane did on a
-/// given run, so the run's outcome is the only thing that can say whether its
-/// measurements describe that work class. Deciding it once, here, is what keeps
-/// every learner taking the same view of the same run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompletionKind {
-    /// Exited 0 and did the work its identity names: teaches everything.
     Succeeded,
-    /// Non-zero exit, kill, or timeout. Its peak memory and disk growth were
-    /// real demand, but its duration measures how fast this machine fails.
     Failed,
-    /// Exited 0 having declared an empty selection: says nothing about the
-    /// work class, including its memory.
     SelectedNothing,
 }
 
 impl CompletionKind {
-    /// Classify a completion from whether it succeeded and what it printed.
-    ///
-    /// Failure wins over an empty selection: a nextest run that exits 4 because
-    /// its filterset matched nothing still compiled what it selected, and that
-    /// memory demand is worth keeping. The empty-selection signal is the
-    /// runner's structured result and nothing else, so a run that merely prints
-    /// "nothing to run" without declaring it still counts as work.
     pub fn classify(succeeded: bool, output: &str) -> Self {
         if !succeeded {
             Self::Failed
@@ -3166,18 +2461,6 @@ impl CompletionKind {
     }
 }
 
-/// Fold one real completion into what this machine has learned.
-///
-/// The only writer, and it guards against two kinds of contamination. A reused
-/// check-result observation must never reach it, because its duration belongs to
-/// the execution that originally produced it, on whatever machine that was;
-/// recording it would teach the fleet that a cache hit is how fast that machine
-/// runs the suite. And a run that failed or selected nothing must not teach the
-/// predictor, because a lane that answered in 250 ms by testing nothing, or died
-/// four seconds in, is not a sample of how long the lane takes. Mixing either in
-/// gives a window two modes, and its median then lands in whichever mode happens
-/// to hold the majority. The warmth rule below is the same principle applied to
-/// the machine's state rather than to the run's outcome.
 pub async fn observe_completed(
     db: Arc<LocalDb>,
     identity: Option<&CommandResourceIdentity>,
@@ -3188,9 +2471,6 @@ pub async fn observe_completed(
     source: CompletedSource,
 ) {
     let Some(identity) = identity else { return };
-    // A no-op is the most frequent lane on every machine. Recorded, each one
-    // would also decay the memory high-water mark toward the footprint of a
-    // script that only decided to do nothing.
     if kind == CompletionKind::SelectedNothing {
         return;
     }
@@ -3230,25 +2510,6 @@ pub async fn observe_completed(
     if duration.is_none() && memory.is_none() && disk.is_none() {
         return;
     }
-    // A duration only becomes evidence about speed once the executor says what
-    // state the machine was in when it ran. An execution that makes no warmth
-    // claim is still charged against the reservation profile — memory demand does
-    // not depend on knowing why — but it teaches the predictor nothing, because
-    // filing it under a guessed warmth is how warm and cold runs contaminate each
-    // other.
-    //
-    // Speed is learned with the host's stall divided out, by the reading the
-    // run began under: a baseline and a contention curve describe the machine
-    // and its co-resident work, and the stall is priced separately from the
-    // reading current when work is placed. Learned raw, a stalled run would be
-    // charged twice, once inside the curve and again by the price.
-    //
-    // A compile that set its own build jobs ran at a width nothing priced (a
-    // literal narrower than its slot, or alone), so its duration says nothing
-    // about the command at the width it is placed at, alone or beside work.
-    // The marker is the whole batch's, so it bars only the items it can
-    // describe: compiles, and unclassified work not known to compile nothing.
-    // A test runner or typecheck beside the cargo item learns as usual.
     let sets_own_jobs = (class.is_compile_class() || class == CellCommandClass::Other)
         && metadata
             .allocation
@@ -3281,27 +2542,15 @@ pub async fn observe_completed(
         metadata.finished_at_unix_ms,
         memory,
         disk,
-        // The reservation's duration high-water mark stays the run as it
-        // came: it covers the worst case seen, stall included.
         duration,
-        // A success here is the machine holding the command, which is the
-        // one thing that disproves "it cannot run here at all".
         kind == CompletionKind::Succeeded,
         PEAK_DECAY_DIVISOR,
-        // The largest single process rises and never decays: a warm run
-        // says nothing about the cold compile, and nothing beside a process
-        // inflates its working set. It falls only when runs built from
-        // nothing, or a week of whole compiles, on newer source show the
-        // code shrank.
         metadata.peak_process.as_ref(),
         PeakSource::of(metadata, class, kind, source),
     )
     .await;
 }
 
-/// Fold one de-stalled duration into the machine's baseline, when it ran
-/// alone, or into its contention curve, when it ran beside work and the
-/// baseline is already known.
 async fn learn_speed(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,
@@ -3332,16 +2581,6 @@ async fn learn_speed(
     }
 }
 
-/// Record an out-of-memory kill of `identity` on this machine context.
-///
-/// [`observe_completed`] still folds the killed run's process-tree peak into
-/// the profile, and for a killed command that peak is the one the saturation
-/// quarantine discards. The victim's own resident size is kept beside it as a
-/// floor ([`floored_by_kill`]) so the kill reaches the next placement of the
-/// same command here.
-///
-/// Start-load occupancy cannot diagnose the cause at death. Keep the bound
-/// supplied by this completion and retain an unknown cause when it is missing.
 pub async fn observe_memory_kill(
     db: Arc<LocalDb>,
     identity: Option<&CommandResourceIdentity>,
@@ -3382,11 +2621,6 @@ pub async fn observe_memory_kill(
     .await;
 }
 
-/// Retain exact events independently of the historical victim floor. Only a
-/// newer event replaces the latest-event projection. The floor rises with
-/// each kill and is retired only by the streak or the age that supersedes a
-/// largest process ([`PEAK_SUPERSEDED_AFTER`], [`PEAK_AGED_AFTER_COMPILES`]),
-/// both of which the kill starts over.
 async fn record_memory_kill(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,
@@ -3445,10 +2679,6 @@ async fn record_memory_kill(
     .map_err(|error| error.to_string())
 }
 
-/// The memory demand this machine's own profile measured, as a reservation
-/// charges it before the machine's cap: the raw high-water mark while evidence
-/// is thin, with headroom once it is confident, and nothing at all for a
-/// quarantined peak.
 fn measured_memory_demand(
     profile: &ResourceProfile,
     memory_quarantined: bool,
@@ -3473,10 +2703,6 @@ fn reservation_for_profile(
     let measured_memory = measured_memory_demand(profile, memory_quarantined, memory_budget_bytes);
     let learned_disk = profile.upper_disk_delta_bytes.map(with_headroom);
     let (memory_bytes, disk_growth_bytes) = if profile.sample_count < MIN_CONFIDENT_SAMPLES {
-        // Thin evidence cannot justify predictive headroom, but it is still a
-        // measured high-water mark and admission must not ignore it. Preserve
-        // the larger of the prior and the raw observation until enough samples
-        // exist to apply the learned estimate with headroom.
         (
             measured_memory.map_or(prior.memory_bytes, |value| prior.memory_bytes.max(value)),
             profile
@@ -3491,20 +2717,13 @@ fn reservation_for_profile(
             learned_disk.unwrap_or(prior.disk_growth_bytes),
         )
     };
-    // A measurement taken on this machine is charged whole (cairn/8084); the
-    // prior it may fall back to already sits under the single-request share.
     ResourceReservation {
         stated: None,
         memory_bytes,
         disk_growth_bytes,
         concurrency_units: prior.concurrency_units,
-        // Measured only when a measurement is what set the memory number. Below
-        // the confidence floor, and whenever a peak is quarantined, the prior
-        // can be the larger of the two and hold the reservation on its own — and
-        // a prior returned as `Learned` is a guess wearing evidence's clothes.
-        // Downstream this is load-bearing rather than cosmetic: the executor
-        // holds resident UNMEASURED claims against its available-memory floor,
-        // so mislabeling turns that brake off for exactly the work it exists for.
+        // WHY: the executor holds resident Unmeasured claims against its
+        // available-memory floor, so a prior labelled Learned disables that brake.
         source: match memory_bytes > prior.memory_bytes {
             true => ResourceReservationSource::Learned,
             false => prior.source,
@@ -3515,8 +2734,6 @@ fn reservation_for_profile(
     }
 }
 
-/// Seed one context's memory profile, for placement tests outside this module.
-/// [`observe_completed`] stays the only production writer.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn seed_memory_profile_for_test(
     db: Arc<LocalDb>,
@@ -3539,9 +2756,6 @@ pub async fn seed_memory_profile_for_test(
     }
 }
 
-/// One completion of `identity` on `context` written to the profile store, for
-/// tests outside this module: exactly one write, so exactly one publication of
-/// moved needs.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn record_completion_for_test(
     db: Arc<LocalDb>,
@@ -3562,10 +2776,6 @@ pub async fn record_completion_for_test(
     .unwrap();
 }
 
-/// A completion the kernel's out-of-memory killer ended, for tests outside this
-/// module: `victim_resident_bytes` is the killed process's size, and
-/// `co_resident_compile_jobs` is what else of Cairn's was compiling there when
-/// it started.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn oom_killed_for_test(
     victim_resident_bytes: u64,
@@ -3684,17 +2894,6 @@ async fn load_profile(
     read
 }
 
-/// Every OTHER machine context's high-water marks for one command identity.
-///
-/// The exclusion is the whole point: this answers "what does this command cost
-/// elsewhere", and a machine's own row is not elsewhere. A context is excluded
-/// only on an exact match of all four keys, so a machine that was re-toolchained
-/// contributes its own pre-toolchain history — which is the strongest evidence
-/// any prior could have.
-///
-/// Only contexts past the confidence floor contribute. A single observation
-/// elsewhere is as thin as a single observation here, and borrowing it would
-/// spread one machine's bad afternoon across the fleet.
 async fn load_fleet_evidence(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,
@@ -3813,20 +3012,12 @@ async fn load_duration_profile(
     read
 }
 
-/// A window that cannot be decoded is an empty window, not a zero-length run.
-/// The caller reads too few samples and falls back to the labeled prior, which
-/// is the honest response to a store that has stopped making sense.
 fn decode_window(encoded: &str) -> Vec<u64> {
     serde_json::from_str::<Vec<u64>>(encoded).unwrap_or_default()
 }
 
-/// Append one observation to the retained window, evicting the oldest.
-///
-/// Read-modify-write inside the transaction rather than in SQL: the window is a
-/// bounded ordered list, and expressing "append, then drop the head if it grew
-/// past the bound" in portable SQL costs more than it buys. `LocalDb::write`
-/// re-runs this closure when a concurrent writer conflicts, so the read and the
-/// write it derives always describe the same snapshot.
+// WHY: LocalDb::write re-runs the closure on a write conflict, so the window's
+// read-modify-write always describes one snapshot.
 async fn record_duration(
     db: Arc<LocalDb>,
     identity: &CommandResourceIdentity,
@@ -3909,9 +3100,6 @@ async fn update_profile(
     .await
 }
 
-/// [`update_profile`], also clearing a solo out-of-memory kill when this
-/// completion `held` the command, that is, succeeded on this machine, and
-/// pulling a higher peak down by `peak_decay_divisor` of the gap.
 #[allow(clippy::too_many_arguments)]
 async fn update_profile_with(
     db: Arc<LocalDb>,
@@ -4179,11 +3367,6 @@ mod process_peak_tests {
         }
     }
 
-    /// A suite's figure on a machine is the tree a cold run reached at the
-    /// machine's compile slot width (cairn/7303). Within that width it rises
-    /// at once and falls a thirty-second of the gap, so one outlier does not
-    /// hold it for ever; a warm run cannot be a width's first figure, and a
-    /// cold run at a new width replaces the old. No other machine reads it.
     #[tokio::test]
     async fn a_suites_tree_is_learned_at_its_slot_width() {
         use cairn_common::executor_protocol::{BuildJobs, ExecutionAllocation, NoCapReason};
@@ -4270,11 +3453,6 @@ mod process_peak_tests {
         assert_eq!(learned("fedora:fedora").await, None);
     }
 
-    /// A run whose command pinned its own build jobs (one, under a 20-job
-    /// grant) ran at a width nothing can prove, so it teaches its suite no
-    /// slot figure.
-    /// A completion whose caller stated its admission ran nested work at a
-    /// width nothing priced, so its tree teaches no slot either (cairn/8888).
     #[test]
     fn a_run_whose_caller_stated_its_admission_teaches_no_slot() {
         use cairn_common::executor_protocol::{
@@ -4348,12 +3526,6 @@ mod process_peak_tests {
         assert_eq!(evidence.slot_tree, None);
     }
 
-    /// A compile is priced once, at its machine's compile slot width
-    /// (cairn/7303). Where the machine measured the suite's tree at its slot
-    /// width, that tree is the figure, whatever whole-tree peak was learned
-    /// at the elastic widths before; asking again prices nothing new. A tree
-    /// from another width is not read, a kill floors the figure, and a tree
-    /// above the single-request share is charged whole (cairn/8084).
     #[test]
     fn a_compile_is_priced_once_at_its_slot_width() {
         let spark = context("bginf-sp1:bginf-sp1");
@@ -4493,7 +3665,6 @@ mod process_peak_tests {
         assert_eq!(whole.reservation.memory_charge_bytes(), 90 * GIB);
         assert!(matches!(whole.memory_fit, MemoryFit::Exceeds(_)));
 
-        // A kill floor above the share is charged whole as well.
         let mut killed_large = resolved(40 * GIB);
         killed_large.rationale.memory_kill = Some(MemoryKill {
             victim_resident_bytes: 95 * GIB,
@@ -4505,9 +3676,6 @@ mod process_peak_tests {
         assert_eq!(killed_large.reservation.memory_bytes, 95 * GIB);
     }
 
-    /// A caller-stated reservation keeps its memory, source and test phase,
-    /// and is charged the largest process measured of the work: never a class
-    /// prior, and never lowered below a peak it stated.
     #[test]
     fn a_stated_reservation_is_charged_its_measured_process() {
         let spark = context("bginf-sp1:bginf-sp1");
@@ -4560,8 +3728,6 @@ mod process_peak_tests {
         );
         assert_eq!(measured.reservation.test_phase, None);
         assert_eq!(measured.rationale.slot_price, None);
-        // The slot tree measured here (30 GiB) is above the process with
-        // headroom, and is the figure.
         assert_eq!(measured.reservation.memory_charge_bytes(), 30 * GIB);
 
         let mut prior = resolved(
@@ -4657,9 +3823,6 @@ mod process_peak_tests {
         }
     }
 
-    /// A completion teaches its identity and its suite the largest single
-    /// process, which only rises: a warm run after the cold compile does not
-    /// lower it.
     #[tokio::test]
     async fn the_largest_process_is_learned_and_only_rises() {
         let db =
@@ -4667,8 +3830,6 @@ mod process_peak_tests {
         let fedora = context("fedora:fedora");
         let id = identity("rust-tests-a");
         let suite = suite_key("cairn", Some(&id), CellCommandClass::CargoTest);
-        // The test phase rises too, its two figures independently: the
-        // second lane's tree was smaller but ran fewer tests at once.
         for (peak, at, test_peak, concurrent_tests) in
             [(10 * GIB, 1, 4 * GIB, 8), (4 * GIB, 2, 3 * GIB, 2)]
         {
@@ -4747,9 +3908,6 @@ mod process_peak_tests {
         );
     }
 
-    /// A tiered lane's never-seen identity is judged on its suite, measured
-    /// on another machine of the same platform: the free kill every new
-    /// identity used to get on each small machine.
     #[tokio::test]
     async fn a_never_seen_identity_inherits_its_suites_process() {
         let db =
@@ -4782,8 +3940,6 @@ mod process_peak_tests {
         .unwrap();
         assert_eq!(demand.peak_bytes, 10 * GIB);
         assert_eq!(demand.basis, ProcessDemandBasis::ThisPlatform);
-        // cairn/6312: another platform's compiler is borrowed rather than
-        // leaving this one blind, and says where it came from.
         let mac = ProfileContext {
             os: "macos".into(),
             arch: "aarch64".into(),
@@ -4809,10 +3965,6 @@ mod process_peak_tests {
         );
     }
 
-    /// cairn/6312's order of evidence for a platform that has measured
-    /// nothing: the identity's largest named peak on any other platform,
-    /// then the project's largest rustc as a class prior, and only then
-    /// nothing, said as such, and only for a Rust compile.
     #[tokio::test]
     async fn an_unmeasured_platform_borrows_then_falls_to_the_class_prior() {
         let db =
@@ -4854,7 +4006,6 @@ mod process_peak_tests {
             "only a Rust compile is owed a prior"
         );
 
-        // Another suite of the project measured a rustc: the class prior.
         observe_suite(
             db.clone(),
             Some("cairn/rust-tests"),
@@ -4885,7 +4036,6 @@ mod process_peak_tests {
             "a class prior is for Rust compiles"
         );
 
-        // The work itself measured on aarch64 outranks any prior.
         for (id, peak) in [(&compile, 12 * GIB)] {
             observe_completed(
                 db.clone(),
@@ -4925,7 +4075,6 @@ mod process_peak_tests {
             }
         );
 
-        // And a measurement on this platform outranks a larger one elsewhere.
         observe_suite(
             db.clone(),
             compile_suite.as_deref(),
@@ -4945,8 +4094,6 @@ mod process_peak_tests {
         assert_eq!(here.basis, ProcessDemandBasis::ThisPlatform);
     }
 
-    /// A command class spans unrelated commands, so its suite only stands
-    /// in for an identity that has measured nothing.
     #[tokio::test]
     async fn a_class_suite_stands_in_only_for_an_unmeasured_identity() {
         let db =
@@ -5037,10 +4184,6 @@ mod process_peak_tests {
         );
     }
 
-    /// cairn/8582: an unmeasured ad hoc compile proved narrow stands on what
-    /// narrow compiles measured, never on cairn-core's rustc once one has; a
-    /// compile not proved narrow keeps the heavy class; and a command that
-    /// measured itself ignores both.
     #[tokio::test]
     async fn an_unmeasured_narrow_compile_stands_on_narrow_compiles() {
         let db =
@@ -5084,13 +4227,11 @@ mod process_peak_tests {
         };
         observe(heavy_suite.clone(), 30 * GIB).await;
 
-        // No narrow compile has measured anything: the heavy prior stands.
         assert_eq!(
             resolve("cargo test -p cairn-common", narrow_suite.clone()).await,
             (30 * GIB, Some("class:cargoTest".into()), prior.clone())
         );
 
-        // The configured check's narrow half measured: that is the prior.
         observe("cairn/rust-tests:narrow".into(), 5 * GIB).await;
         assert_eq!(
             resolve(
@@ -5100,7 +4241,6 @@ mod process_peak_tests {
             .await,
             (5 * GIB, Some("rust-tests:narrow".into()), prior.clone())
         );
-        // A build and a test share the compile fallback, not their identity.
         assert_eq!(
             resolve("cargo build -p cairn-common", narrow_suite.clone()).await,
             (5 * GIB, Some("rust-tests:narrow".into()), prior.clone())
@@ -5113,7 +4253,6 @@ mod process_peak_tests {
                 class
             )
         );
-        // Not proved narrow: cairn-core's figure.
         assert_eq!(
             resolve("cargo test -p cairn-core", heavy_suite.clone())
                 .await
@@ -5134,7 +4273,6 @@ mod process_peak_tests {
             30 * GIB
         );
 
-        // A larger narrow compile raises the narrow prior, never past it.
         observe(narrow_suite.clone(), 6 * GIB).await;
         assert_eq!(
             resolve("cargo test -p cairn-common", narrow_suite.clone())
@@ -5143,7 +4281,6 @@ mod process_peak_tests {
             6 * GIB
         );
 
-        // Measured once, the command speaks for itself.
         observe_completed(
             db.clone(),
             Some(&ad_hoc_identity("cairn", "cargo test -p cairn-common", class).unwrap()),
@@ -5160,10 +4297,6 @@ mod process_peak_tests {
         );
     }
 
-    /// An ad-hoc Rust compile is keyed by what it compiles: its test binary's
-    /// arguments and its spacing do not move it, its packages and its project
-    /// do. Any classified command is minted one, since its class suite would
-    /// otherwise stand in for it; an unclassified command is not.
     #[test]
     fn an_ad_hoc_compile_is_its_command_without_its_test_arguments() {
         let key = |project: &str, command: &str| {
@@ -5199,10 +4332,6 @@ mod process_peak_tests {
         );
     }
 
-    /// A compound shell line is not the plain cargo command it starts with,
-    /// whichever is measured first: the small one's number never prices the
-    /// unmeasured compound line, and the compound line's large one never
-    /// raises the small one.
     #[tokio::test]
     async fn a_compound_shell_line_is_not_the_cargo_command_it_starts_with() {
         let db =
@@ -5254,7 +4383,6 @@ mod process_peak_tests {
             }
         };
 
-        // The small command measured first.
         let small = mint("cargo test -p cairn-codec --lib -- a");
         let compound =
             mint("cargo test -p cairn-codec --lib -- a && cargo test -p cairn-core --lib");
@@ -5272,7 +4400,6 @@ mod process_peak_tests {
             "the compound line stands on its class, not on the small command"
         );
 
-        // The compound line measured first.
         let compound = mint("cargo test -p cairn-db --lib -- b; cargo test -p cairn-core --lib");
         let small = mint("cargo test -p cairn-db --lib -- b");
         observe(compound, 28 * GIB).await;
@@ -5284,9 +4411,6 @@ mod process_peak_tests {
         );
     }
 
-    /// A command measured once on Linux speaks for itself on Windows, where
-    /// its class has a far larger peak: the class only stands in for a
-    /// command measured nowhere.
     #[tokio::test]
     async fn a_command_measured_on_linux_speaks_for_itself_on_windows() {
         let db =
@@ -5346,9 +4470,6 @@ mod process_peak_tests {
         );
     }
 
-    /// A kill while the victim ran alone teaches the suite its victim's size
-    /// and counts against this machine at its total; a kill at another total
-    /// starts the count again.
     #[tokio::test]
     async fn kills_are_counted_per_machine_total() {
         let db =
@@ -5422,8 +4543,6 @@ mod process_peak_tests {
         assert_eq!(demand.peak_bytes, 3 * GIB, "the largest victim stands");
     }
 
-    /// A kill of `victim` bytes at `at`, with `co_resident` compile commands
-    /// beside it at its start.
     fn rustc_killed(victim: u64, total: u64, co_resident: u32, at: u64) -> CellExecutionMeta {
         let mut meta = oom_killed_for_test(victim, Some(total), co_resident, at);
         if let Some(CommandStop::OomKilled { process_name, .. }) = &mut meta.stop {
@@ -5450,10 +4569,6 @@ mod process_peak_tests {
         .and_then(|demand| demand.kills_here)
     }
 
-    /// cairn/6496: a kill while other commands shared the machine is
-    /// recorded apart from the alone kills, with the most commands beside a
-    /// victim and the brake state at the latest; it never joins the count
-    /// that ends fit. A later successful run of the suite here clears both.
     #[tokio::test]
     async fn crowded_kills_are_kept_apart_and_a_clean_run_clears_every_kill() {
         let db =
@@ -5481,7 +4596,6 @@ mod process_peak_tests {
                 .await
             }
         };
-        // A representative success may arrive before an older kill report.
         let representative = |at| CellExecutionMeta {
             build_job_processes: Some(BuildJobProcesses {
                 processes: 8,
@@ -5602,8 +4716,6 @@ mod process_peak_tests {
                     .await;
                 }
             };
-            // No measurement exists yet, but the clean watermark must survive
-            // a delayed kill report for noncompile work.
             let mut clean = completed(GIB, 5);
             clean.peak_process = None;
             observe(clean.clone(), CompletionKind::Succeeded).await;
@@ -5632,8 +4744,6 @@ mod process_peak_tests {
         }
     }
 
-    /// Batch siblings share the machine though the load at the start does
-    /// not show them, so a kill beside them is crowded.
     #[tokio::test]
     async fn a_kill_beside_batch_siblings_is_crowded() {
         let db =
@@ -5658,9 +4768,6 @@ mod process_peak_tests {
         assert_eq!(kills.crowded.unwrap().most_co_resident, Some(2));
     }
 
-    /// An alone kill under another brake state than the count's starts the
-    /// count again, and a row counted before the ledger stamped a brake state
-    /// reads with none.
     #[tokio::test]
     async fn alone_kills_count_only_under_the_brake_state_they_happened_in() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("suite-kills-brake.db").await);
@@ -5685,7 +4792,6 @@ mod process_peak_tests {
         let kills = kills_on(db.clone(), "cairn/rust-tests", &ub).await.unwrap();
         assert_eq!((kills.alone, kills.memory_brake), (1, Some(true)));
 
-        // A row the ledger counted before it recorded admission.
         drop(Writing::of(&db));
         db.execute(
             "INSERT INTO suite_memory_evidence (suite_key, executor_class, os, arch, oom_kill_count, oom_machine_total_bytes, updated_at_unix_ms)
@@ -5703,8 +4809,6 @@ mod process_peak_tests {
         assert_eq!((legacy.alone, legacy.memory_brake), (3, None));
     }
 
-    /// The operator's `repaired` forgets every kill the machine holds, in
-    /// any device context, and no other machine's.
     #[tokio::test]
     async fn repaired_forgets_the_machines_kills_and_only_its() {
         let db =
@@ -5736,11 +4840,6 @@ mod process_peak_tests {
         );
     }
 
-    /// cairn/6310's specimen: the macOS sampler names no process, so the
-    /// 15.6 GiB it recorded for a whole suite is the tree's, and it is never
-    /// a single-process demand, from the identity's row or the suite's. The
-    /// same holds for an unnamed peak on Linux: the rule is about the
-    /// measurement, not the platform.
     #[tokio::test]
     #[allow(clippy::single_element_loop)]
     async fn an_unnamed_peak_is_unattributed_never_a_single_process() {
@@ -5799,7 +4898,6 @@ mod process_peak_tests {
 
     const DAY_MS: u64 = 86_400_000;
 
-    /// A completion that compiled its whole work in a fresh cell.
     fn from_nothing(peak: u64, at: u64) -> CellExecutionMeta {
         CellExecutionMeta {
             warmth: Some(ExecutionWarmth::Cold),
@@ -5812,8 +4910,6 @@ mod process_peak_tests {
         }
     }
 
-    /// A warm completion that compiled its whole work: its job census clears
-    /// the floor.
     fn warm_compile(peak: u64, at: u64) -> CellExecutionMeta {
         CellExecutionMeta {
             warmth: Some(ExecutionWarmth::PreparedWarmSlot),
@@ -5821,8 +4917,6 @@ mod process_peak_tests {
         }
     }
 
-    /// A warm completion that rebuilt a crate or two: its job census falls
-    /// short of the floor.
     fn warm_no_op(peak: u64, at: u64) -> CellExecutionMeta {
         CellExecutionMeta {
             build_job_processes: Some(BuildJobProcesses {
@@ -5841,7 +4935,6 @@ mod process_peak_tests {
         }
     }
 
-    /// Teach one completion to the suite and the identity, as dispatch does.
     async fn learn(
         db: &Arc<LocalDb>,
         machine: &ProfileContext,
@@ -5884,7 +4977,6 @@ mod process_peak_tests {
         .await;
     }
 
-    /// The single process placement judges `id` on, on `machine`.
     async fn judged_on(
         db: &Arc<LocalDb>,
         machine: &ProfileContext,
@@ -5917,8 +5009,6 @@ mod process_peak_tests {
         }
     }
 
-    /// A smaller reading on source newer than [`standing_at_30`]'s, finished
-    /// at `finished`.
     fn whole(bytes: u64, finished: u64, built_from_nothing: bool, compiled: bool) -> PeakReading {
         PeakReading {
             bytes,
@@ -5939,9 +5029,6 @@ mod process_peak_tests {
         }
     }
 
-    /// Step each reading in turn from [`standing_at_30`], folding a smaller
-    /// one in as `fold_process_peak` does, and return the step that
-    /// superseded the figure, or the last one.
     fn last_step(readings: impl IntoIterator<Item = PeakReading>, streak: bool) -> PeakStep {
         let mut held = standing_at_30();
         let mut step = PeakStep::Unrelated;
@@ -5963,10 +5050,6 @@ mod process_peak_tests {
         step
     }
 
-    /// cairn/9271: a figure nothing re-reached for a week falls to the
-    /// largest reading of that week once enough whole compiles, one built
-    /// from nothing, reported less, whether or not the streak applies. The
-    /// largest may be a warm reading that rebuilt the largest unit.
     #[test]
     fn a_figure_ages_out_after_a_week_of_whole_compiles_with_one_from_nothing() {
         let base = 10 * DAY_MS;
@@ -5994,9 +5077,6 @@ mod process_peak_tests {
         }
     }
 
-    /// Each of age's three terms is needed: a week, ten whole compiles, and
-    /// one of them built from nothing. Warm runs below the job census never
-    /// count, however many there are and however long they span.
     #[test]
     fn aging_needs_a_week_ten_whole_compiles_and_one_from_nothing() {
         let base = 10 * DAY_MS;
@@ -6039,8 +5119,6 @@ mod process_peak_tests {
             "a month of warm no-ops beside a few runs built from nothing ages nothing"
         );
 
-        // A reading that compiled nothing neither finishes the week nor
-        // starts it.
         let no_op = |finished| whole(20 * GIB, finished, false, false);
         let early = over(1, Some(0)).chain([no_op(base + 8 * DAY_MS)]);
         assert!(
@@ -6059,12 +5137,6 @@ mod process_peak_tests {
         );
     }
 
-    /// cairn/6262: the rule on its own. A reading at least the standing
-    /// figure raises it; a smaller one says nothing unless its source is
-    /// newer than the figure's; a warm one on newer source folds into the
-    /// streak without counting; the streak completes on the
-    /// `PEAK_SUPERSEDED_AFTER`th run built from nothing, at the largest
-    /// reading the streak saw.
     #[test]
     fn a_peak_is_superseded_only_by_enough_runs_built_from_nothing_on_newer_source() {
         let held = PlatformPeak {
@@ -6088,8 +5160,6 @@ mod process_peak_tests {
             lower_tree_at: Some(3 * DAY_MS),
             ..held.clone()
         };
-        // An unknown standing source (a figure learned before sources were
-        // dated) is older than any dated one.
         let undated = PlatformPeak {
             standing_tree_at: None,
             ..almost
@@ -6100,9 +5170,6 @@ mod process_peak_tests {
         ));
     }
 
-    /// What counts as built from nothing: a fresh, unprepared cell that ran
-    /// its compile to the end with enough build jobs, and only for a command
-    /// that began on that cell.
     #[test]
     fn only_a_whole_compile_on_a_fresh_cell_is_built_from_nothing() {
         use cairn_common::executor_protocol::CellOrigin;
@@ -6178,9 +5245,6 @@ mod process_peak_tests {
         };
         assert!(!built(&fragment, CompletionKind::Succeeded, dated(1)));
 
-        // Only a Rust compile is held to the job floor: an incremental cargo
-        // build can measure a fragment of an otherwise cold cell, where a
-        // formatter or the frontend bundle may never run eight job processes.
         let censusless = CellExecutionMeta {
             build_job_processes: None,
             ..cold
@@ -6225,12 +5289,6 @@ mod process_peak_tests {
         }
     }
 
-    /// cairn/8620: rust-fmt's `rustfmt --check` once peaked near 20 GiB on a
-    /// quadratic diff, and its fixed run peaks near 105 MiB, a single process
-    /// below the census floor. Work that is not a Rust compile supersedes its
-    /// peak after the streak of cold runs on newer source, in the suite's
-    /// rows and the identity's alike; a Rust compile that measured only a
-    /// fragment of its job processes still cannot.
     #[tokio::test]
     async fn only_a_rust_compile_is_held_to_the_job_floor_to_lower_a_peak() {
         let db = Arc::new(
@@ -6299,10 +5357,6 @@ mod process_peak_tests {
         }
     }
 
-    /// cairn/6262's acceptance: a suite whose largest process fell is offered
-    /// to a small machine again after enough runs built from nothing
-    /// elsewhere on its platform, with no manual write. bgsrv-ub's own row
-    /// keeps the old figure until then, and is lowered with the rest.
     #[tokio::test]
     async fn a_suite_whose_largest_process_fell_is_judged_on_the_new_figure() {
         let db = Arc::new(
@@ -6326,7 +5380,6 @@ mod process_peak_tests {
         learn(&db, &fedora, &id, &from_nothing(big, 2), dated(DAY_MS)).await;
         assert_eq!(judged_on(&db, &ub, &id).await, big);
 
-        // Older source that never had the large unit says nothing.
         for at in 3..3 + u64::from(PEAK_SUPERSEDED_AFTER) {
             learn(
                 &db,
@@ -6339,9 +5392,6 @@ mod process_peak_tests {
         }
         assert_eq!(judged_on(&db, &ub, &id).await, big);
 
-        // The split lands. Runs built from nothing on it report less; a warm
-        // one that happened to rebuild a larger unit raises the figure they
-        // settle on without counting toward it.
         let after_split = [9 * GIB / 2, 24 * GIB / 5, 21 * GIB / 5, 23 * GIB / 5];
         for (n, peak) in after_split.into_iter().enumerate() {
             let machine = if n % 2 == 0 { &fedora } else { &bbs };
@@ -6379,7 +5429,6 @@ mod process_peak_tests {
         assert_eq!(judged_on(&db, &ub, &id).await, 49 * GIB / 10);
         assert_eq!(judged_on(&db, &fedora, &id).await, 49 * GIB / 10);
 
-        // Another platform's figure is its own.
         let spark = ProfileContext {
             arch: "aarch64".into(),
             ..context("bginf-sp1:bginf-sp1")
@@ -6389,8 +5438,6 @@ mod process_peak_tests {
         assert_eq!(judged_on(&db, &ub, &id).await, 49 * GIB / 10);
     }
 
-    /// A reading at least the standing figure restarts the streak, and the
-    /// next one must come from source newer than the reading that raised it.
     #[tokio::test]
     async fn a_raise_starts_the_streak_over_from_its_source() {
         let db = Arc::new(
@@ -6452,9 +5499,6 @@ mod process_peak_tests {
         assert_eq!(judged_on(&db, &fedora, &id).await, 4 * GIB);
     }
 
-    /// A completion the kernel killed at `victim`, taught in dispatch's
-    /// order: the kill, the suite, then the identity, whose own peak names no
-    /// process, so the victim reaches it only through the kill.
     async fn killed_on(
         db: &Arc<LocalDb>,
         machine: &ProfileContext,
@@ -6504,12 +5548,6 @@ mod process_peak_tests {
             .map(|kill| kill_floor(&kill))
     }
 
-    /// cairn/8150: a kill's victim is retired by the streak that supersedes
-    /// a largest process. agy-pin's rustc was killed on bgsrv-ub3 and kept
-    /// it off bgsrv-ub2 after the code that was killed was gone; clean runs
-    /// built from nothing on fedora and bbs, the same platform, retire it
-    /// for every machine of the platform, and a kill after them is in force
-    /// at once.
     #[tokio::test]
     async fn a_kill_is_retired_by_clean_runs_built_from_nothing_on_other_machines() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("kill-retired.db").await);
@@ -6563,8 +5601,6 @@ mod process_peak_tests {
         assert_eq!(kill_floor_on(&db, &ub3, &id).await, Some(7 * GIB));
     }
 
-    /// A kill starts the streak over: clean runs before it cannot retire it,
-    /// however many there are once the runs after it are added.
     #[tokio::test]
     async fn clean_runs_before_a_kill_never_retire_it() {
         let db =
@@ -6607,10 +5643,6 @@ mod process_peak_tests {
         assert_eq!(kill_floor_on(&db, &ub3, &id).await, None);
     }
 
-    /// A class suite's runs are whichever commands of the class ran, so five
-    /// small runs built from nothing say nothing about the large one: the
-    /// streak never lowers its figure. A week of whole compiles of the class
-    /// does, and the heavy prior follows it down.
     #[tokio::test]
     async fn a_class_suites_largest_process_falls_only_by_age() {
         let db = Arc::new(
@@ -6686,9 +5718,6 @@ mod process_peak_tests {
         );
     }
 
-    /// A kill the executor reported with no size, of a process it never
-    /// sampled, still starts a class suite's age over: one more whole compile
-    /// after it cannot complete a week begun before it.
     #[tokio::test]
     async fn a_kill_without_a_size_starts_a_class_suites_age_over() {
         let db = Arc::new(
@@ -6743,7 +5772,6 @@ mod process_peak_tests {
         );
     }
 
-    /// Identity-only and suite-only process demand for `id` on `machine`.
     async fn figures(
         db: &Arc<LocalDb>,
         machine: &ProfileContext,
@@ -6771,10 +5799,6 @@ mod process_peak_tests {
         figures
     }
 
-    /// cairn/9271: a sustained reduction lowers both a suite's figure and a
-    /// command identity's by age, never before the week is out, and a warm
-    /// run that rebuilt only a crate or two never lowers the price of a real
-    /// compile, however many of them run.
     #[tokio::test]
     async fn a_sustained_reduction_lowers_a_figure_by_age_and_a_warm_no_op_never_does() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-aged.db").await);
@@ -6817,8 +5841,6 @@ mod process_peak_tests {
         }
     }
 
-    /// A kill starts the age over, so the week before it cannot lower the
-    /// figure; a week after it can, and retires the victim with the figure.
     #[tokio::test]
     async fn a_kill_inside_the_week_starts_the_age_over() {
         let db =
@@ -6870,11 +5892,6 @@ mod process_peak_tests {
         );
     }
 
-    /// cairn/9271: a retired suite, whose figure nothing can lower again,
-    /// stops pricing an unmeasured compile once the project's newest evidence
-    /// is a week past it, under the heavy and the narrow prior alike. Evidence
-    /// that is only old, with nothing newer, still prices at its largest,
-    /// never at its freshest.
     #[tokio::test]
     async fn a_retired_suite_yields_the_class_prior_to_fresh_suites() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("class-prior-fresh.db").await);
@@ -6949,9 +5966,6 @@ mod process_peak_tests {
             ],
             "only old evidence: its largest, not its freshest"
         );
-        // A week later the small suites run again but sample no process: a
-        // warm no-op that teaches only its test phase. Activity without a
-        // sampled process does not make their rows the newest.
         for suite in ["cairn/uri-wasm", "cairn/uri-wasm:narrow"] {
             observe_suite(
                 db.clone(),
@@ -7031,8 +6045,6 @@ mod memory_class_tests {
                 learning_identity(&placed, Some(MemoryClass::Narrow)),
                 narrow
             );
-            // A narrow-placed run that widened, and a run that declares
-            // nothing, teach the heavy profile.
             assert_eq!(
                 learning_identity(&placed, Some(MemoryClass::Heavy)),
                 heavy()
@@ -7040,7 +6052,6 @@ mod memory_class_tests {
             assert_eq!(learning_identity(&placed, None), heavy());
         }
 
-        // An agent's ad-hoc command has no suite and is never remapped.
         let ad_hoc = CommandResourceIdentity {
             suite: None,
             ..heavy()
@@ -7069,7 +6080,6 @@ mod tests {
     use super::*;
     use cairn_common::executor_protocol::ExecutionMeasurementQuality;
 
-    /// A duration lookup the reservation tests do not care about the answer to.
     fn test_duration_context() -> DurationContext {
         DurationContext {
             class: CellCommandClass::Other,
@@ -7106,8 +6116,6 @@ mod tests {
         }
     }
 
-    /// An unschedulable safety margin is not a safety margin: a prior larger
-    /// than the machine could never be admitted at all.
     #[test]
     fn a_prior_never_exceeds_what_the_machine_has() {
         let small = ExecutorCapabilities {
@@ -7120,9 +6128,6 @@ mod tests {
         assert_eq!(prior.disk_growth_bytes, 512 * 1024 * 1024);
     }
 
-    /// "Never run here" and "the store could not be read" are both "no learned
-    /// number", and they call for different responses. The rationale keeps them
-    /// apart on the decision record.
     #[tokio::test]
     async fn a_cold_start_names_which_kind_of_nothing_it_found() {
         let db = Arc::new(
@@ -7200,16 +6205,6 @@ mod tests {
         assert_eq!(thin.reservation.memory_bytes, prior.memory_bytes);
     }
 
-    /// A profile is keyed by the machine context it was learned on, so one
-    /// platform's observation is never READ AS this platform's measurement.
-    ///
-    /// That is a claim about evidence, not about ignorance, and the difference
-    /// matters: the same observation may still stand in as a labeled PRIOR here
-    /// (see `a_cold_machine_borrows_the_fleets_evidence_without_calling_it_measured`),
-    /// because how much memory a compiler holds travels between machines even
-    /// though how fast one runs does not. What must never happen is the borrowed
-    /// number arriving as this machine's learned profile — so the keyed lookup
-    /// below stays exact, and the borrowing goes through its own path.
     #[tokio::test]
     async fn a_profile_learned_on_one_platform_does_not_answer_for_another() {
         let db = Arc::new(
@@ -7254,13 +6249,6 @@ mod tests {
         );
     }
 
-    /// Concurrency is not a learnable quantity, at any sample count.
-    ///
-    /// An observation records how many cores a command used when nothing was in
-    /// its way; it is not a statement about how many lanes the command requires.
-    /// The learner must therefore be unable to move this number in either
-    /// direction, however much evidence it accumulates — whoever declared it is
-    /// the only party that can change it (CAIRN-3345).
     #[test]
     fn no_amount_of_evidence_can_make_concurrency_a_learned_number() {
         for concurrency_units in [1, 16] {
@@ -7295,9 +6283,6 @@ mod tests {
         }
     }
 
-    /// Under the confidence floor an observation raises the prior to its raw
-    /// high-water mark, but cannot add predictive headroom until enough samples
-    /// support that extrapolation.
     #[test]
     fn a_thin_profile_uses_raw_high_water_without_headroom() {
         let prior = ResourceReservation {
@@ -7375,11 +6360,6 @@ mod tests {
         }
     }
 
-    /// A borrowed prior is the median of what other machines measured, never
-    /// their maximum. Each contributing number is already a high-water mark, so
-    /// their median is a typical WORST case — which is what a reservation wants
-    /// — and one context measured under saturation gets a single vote instead of
-    /// setting every other machine's opening reservation.
     #[test]
     fn a_fleet_prior_takes_the_median_of_other_machines_high_water_marks() {
         let evidence = FleetEvidence {
@@ -7392,8 +6372,6 @@ mod tests {
         assert_eq!(borrowed.concurrency_units, class_prior().concurrency_units);
     }
 
-    /// A prior is a floor. Machines that all happened to run this command
-    /// cheaply cannot talk a host into admitting more than a cold start allows.
     #[test]
     fn a_fleet_prior_never_lowers_the_class_floor() {
         let evidence = FleetEvidence {
@@ -7403,10 +6381,6 @@ mod tests {
         assert_eq!(fleet_prior(&evidence, &class_prior(), None), None);
     }
 
-    /// The quarantine that guards a machine's own observations guards a borrowed
-    /// one with more force. A peak that would consume this machine describes
-    /// somewhere else's saturation, or a machine this command has no business
-    /// running on; adopting it as a prior would refuse the work here forever.
     #[test]
     fn a_borrowed_peak_that_would_consume_this_machine_is_refused() {
         let evidence = FleetEvidence {
@@ -7423,9 +6397,6 @@ mod tests {
         );
     }
 
-    /// The bglab-sp1 case end to end: a machine with no history of its own, a
-    /// fleet with plenty of it, and a reservation that reflects the second
-    /// without ever claiming to be the first (CAIRN-4365).
     #[tokio::test]
     async fn a_cold_machine_borrows_the_fleets_evidence_without_calling_it_measured() {
         let db = Arc::new(
@@ -7442,8 +6413,6 @@ mod tests {
             arch: arch.into(),
             toolchain_fingerprint: "rust".into(),
         };
-        // A brand-new linux/aarch64 machine, the first of its platform in the
-        // fleet, so not one profile anywhere shares its context.
         let sp1 = context("sp1:sp1", "linux", "aarch64");
         for (elsewhere, peak) in [
             (context("local:colocated", "macos", "aarch64"), 11 * GIB),
@@ -7502,12 +6471,6 @@ mod tests {
         );
     }
 
-    /// A prior that holds the number is not a measurement, whatever raised it.
-    ///
-    /// The executor holds resident UNMEASURED claims against its available
-    /// memory, so this label is load-bearing rather than cosmetic: a prior
-    /// returned as `Learned` switches that brake off for exactly the work it
-    /// exists to brake.
     #[test]
     fn a_prior_that_holds_the_number_is_not_reported_as_measured() {
         let prior = ResourceReservation {
@@ -7556,8 +6519,6 @@ mod tests {
         assert_eq!(measured.source, ResourceReservationSource::Learned);
     }
 
-    /// Two observations of one profile at once both count. Looped, from OS
-    /// threads.
     #[test]
     fn concurrent_observations_increment_without_lost_updates() {
         let runtime = cairn_core_base::storage::race_runtime();
@@ -7743,9 +6704,6 @@ mod tests {
         assert_eq!(estimate.upper_disk_growth_bytes, None);
     }
 
-    /// A peak that nearly equals the machine's entire budget describes host
-    /// saturation, not one command in isolation. The raw evidence stays visible
-    /// in the rationale while admission falls back to the platform prior.
     #[tokio::test]
     async fn a_near_machine_total_memory_peak_is_quarantined_with_a_labeled_prior() {
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -7805,9 +6763,6 @@ mod tests {
         assert_eq!(resolved.rationale.upper_peak_rss_bytes, Some(99 * GIB));
     }
 
-    /// The budget of the ~12 GiB host in cairn/4931's specimen B. Three quarters
-    /// of it is exactly the 8,282,086,656 bytes that host reported as a cargo
-    /// test's "required" memory, which was the clamp and not the measurement.
     const SPECIMEN_BUDGET: u64 = 11_042_782_208;
     const SPECIMEN_CAP: u64 = 8_282_086_656;
 
@@ -7852,11 +6807,6 @@ mod tests {
         .await
     }
 
-    /// A measured demand above the single-request share is charged whole
-    /// (cairn/8084) and says it is above the share, which is what lets
-    /// placement prefer a machine that holds it within one. Its headroom
-    /// stops at the budget: 8.5 GiB measured on this ~10.3 GiB machine, which
-    /// ran it, is charged the whole budget and not priced off the machine.
     #[tokio::test]
     async fn a_measured_demand_above_the_cap_is_stated_and_charged_whole() {
         let peak = 8 * GIB;
@@ -7888,8 +6838,6 @@ mod tests {
         assert_eq!(resolved.reservation.memory_charge_bytes(), SPECIMEN_BUDGET);
     }
 
-    /// A prior is not a measurement, whatever it holds, and one that fits under
-    /// the cap by construction never says the machine is too small.
     #[tokio::test]
     async fn a_number_the_prior_set_is_not_a_ceiling() {
         let unmeasured = ceiling_for_local_peak("resource-profile-ceiling-prior.db", 0, GIB).await;
@@ -7912,11 +6860,6 @@ mod tests {
         );
     }
 
-    /// A machine with no history of its own is charged what the fleet
-    /// measured, clamped to its cap, and the borrowed process-tree total does
-    /// not decide its fit: that total grew with the width the measuring
-    /// machine granted, which is how both Sparks were passed over for a lane
-    /// that peaked at 15 GiB. The largest single process decides fit.
     #[tokio::test]
     async fn a_borrowed_tree_peak_prices_the_work_and_never_decides_its_fit() {
         let db = Arc::new(
@@ -7980,11 +6923,6 @@ mod tests {
         }
     }
 
-    /// What admission charges a running command is measured, never declared:
-    /// the larger of this machine's own tree peak and the largest process of
-    /// this work measured on any platform; the largest process alone when the
-    /// tree peak was quarantined or borrowed (and so is absent); never a class
-    /// prior; and nothing when nothing was measured.
     #[test]
     fn the_measured_peak_is_the_larger_measurement_and_never_a_prior() {
         let here = process_demand(9 * GIB, ProcessDemandBasis::ThisPlatform);
@@ -8025,9 +6963,6 @@ mod tests {
         );
     }
 
-    /// A measurement is charged whole (cairn/8084), and only its headroom
-    /// stops at the machine's budget, when the measurement under it fits
-    /// there: never below the measurement, never at the single-request share.
     #[test]
     fn headroom_stops_at_the_budget_and_the_measurement_never_does() {
         let budget = 10 * GIB;
@@ -8047,12 +6982,6 @@ mod tests {
         assert_eq!(charged_measurement(9 * GIB, None), with_headroom(9 * GIB));
     }
 
-    /// A stamped peak is the measurement, whatever the machine (cairn/8084).
-    /// cairn/6498 held it to the single-request share because a 30.9 GiB rustc
-    /// borrowed from Linux, stamped on a 24 GiB Mac, was admitted there and
-    /// refused everything while it ran. The executor's budget now holds the
-    /// stamp, so such work is refused on a machine it does not fit instead of
-    /// admitted at a figure it never used.
     #[tokio::test]
     async fn a_stamped_peak_is_charged_whole() {
         let mut resolved = ceiling_for_local_peak(
@@ -8083,14 +7012,6 @@ mod tests {
         );
     }
 
-    /// cairn/5472's first specimen: bgsrv-ub had run the whole suite past the
-    /// confidence floor with every peak filling the machine, so its own profile
-    /// was confident and quarantined at once, and the 20+ GiB the rest of the
-    /// fleet measured for the same command was never read: the work was charged
-    /// its class prior and its fit was unknown. A quarantined peak does not
-    /// speak for this machine's memory, and neither does the fleet's tree
-    /// total; the protection this machine needs comes from the largest single
-    /// process, which placement judges (`process_fit_tests`).
     #[tokio::test]
     async fn a_quarantined_machine_is_not_judged_by_the_fleets_tree_total() {
         let db = Arc::new(
@@ -8144,9 +7065,7 @@ mod tests {
         assert_eq!(resolved.memory_fit, MemoryFit::Unknown);
     }
 
-    /// bgsrv-ub, the 12.1 GiB host of cairn/5416's specimens.
     const SPECIMEN_TOTAL: u64 = 13_000_000_000;
-    /// The `rustc` the kernel killed beside another compile: 3.4 GiB.
     const CROWDED_VICTIM: u64 = 3_650_722_201;
 
     fn killed_here() -> (CommandResourceIdentity, ProfileContext) {
@@ -8181,11 +7100,6 @@ mod tests {
         .await
     }
 
-    /// cairn/5416's first specimen. The tree's peak at the kill nears the whole
-    /// budget, so the quarantine discards it and the work fell back to its 2
-    /// GiB class prior, which fit the 2.5 GiB the machine had free. The
-    /// victim's own size survives the quarantine and is what the next placement
-    /// is charged.
     #[tokio::test]
     async fn a_kill_beside_other_work_floors_the_demand_the_quarantine_discarded() {
         let db = Arc::new(
@@ -8231,9 +7145,6 @@ mod tests {
         );
     }
 
-    /// The suite ledger keeps the newest event with its recorded cause and
-    /// ignores a late delivery of an older one; a kill's floor is the larger
-    /// of the historical victim maximum and the event's own victim.
     #[test]
     fn suite_ledger_keeps_the_newest_event_and_floors_on_the_largest_victim() {
         let event = |at, victim, bound: Option<u64>| MemoryKillEvent {
@@ -8278,8 +7189,6 @@ mod tests {
         assert_eq!(floor(5 * GIB), 5 * GIB);
     }
 
-    /// Start-time isolation does not establish a host-sized demand. Exact
-    /// events remain separate when a later kill has a smaller victim.
     #[tokio::test]
     async fn start_alone_unit_kill_retains_victim_and_exact_events_not_host_floor() {
         let db = Arc::new(
@@ -8322,9 +7231,6 @@ mod tests {
         assert_eq!(first.cause, MemoryKillCause::ExecutorCgroup);
     }
 
-    /// An item of a parallel batch ran beside its siblings, whatever the load
-    /// context taken at the batch's start says; and a run the kernel did not
-    /// kill records nothing.
     #[tokio::test]
     async fn only_an_out_of_memory_kill_with_nothing_beside_it_is_alone() {
         let db = Arc::new(
@@ -8373,7 +7279,6 @@ mod tests {
         }
     }
 
-    /// A completion the executor measured, at a stated warmth.
     fn completion(
         warmth: Option<ExecutionWarmth>,
         finished: u64,
@@ -8419,11 +7324,6 @@ mod tests {
         }
     }
 
-    /// The failure this whole stratification exists to prevent: an incremental
-    /// compile against a populated target directory and a full one against an
-    /// empty one are different work, and a single averaged number describes
-    /// neither. A machine that has just built this tree must not be predicted at
-    /// its cold-start speed, nor an empty one at its warm speed.
     #[tokio::test]
     async fn warm_and_cold_observations_of_one_command_never_mix() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-warmth.db").await);
@@ -8477,9 +7377,6 @@ mod tests {
         assert_eq!(cold.warmth, ExecutionWarmth::Cold);
         assert_eq!(warm.warmth, ExecutionWarmth::PreparedWarmSlot);
 
-        // The reservation half saw every one of those six executions: memory
-        // demand does not depend on what was already on disk, so splitting it by
-        // warmth would only make the high-water mark cover less.
         let profile = load_profile(db, &identity, &context)
             .await
             .unwrap()
@@ -8487,10 +7384,6 @@ mod tests {
         assert_eq!(profile.sample_count, 6);
     }
 
-    /// A compile that set its own build jobs, bounded or alone, ran at a width
-    /// nothing priced: it teaches the machine's speed nothing, while the
-    /// reservation still keeps its duration high-water mark. The marker is the
-    /// batch's, so a non-compile item beside it still learns its speed.
     #[tokio::test]
     async fn a_run_that_set_its_own_jobs_teaches_no_speed() {
         use cairn_common::executor_protocol::{
@@ -8542,7 +7435,6 @@ mod tests {
         assert_eq!(profile.sample_count, 3);
         assert_eq!(profile.upper_duration_ms, Some(900_000));
 
-        // A Vitest item of the same batch carries the cargo sibling's marker.
         let vitest = CommandResourceIdentity {
             version: 1,
             key: "vitest".into(),
@@ -8583,9 +7475,6 @@ mod tests {
         assert_eq!(speed.predicted_ms, 40_000);
     }
 
-    /// A duration profile describes one machine on one platform. Reading a
-    /// Linux observation as evidence about a macOS host is how a fleet predicts
-    /// speeds nobody ever measured.
     #[tokio::test]
     async fn a_duration_learned_in_one_context_does_not_answer_for_another() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-context.db").await);
@@ -8640,9 +7529,6 @@ mod tests {
         }
     }
 
-    /// The specimen: one forty-minute run on a machine that was swapping must
-    /// not become that machine's answer for the next hour. A median over a
-    /// bounded window rejects it, and later observations push it out entirely.
     #[tokio::test]
     async fn one_extreme_observation_never_becomes_the_prediction() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-outlier.db").await);
@@ -8690,9 +7576,6 @@ mod tests {
             "the median holds the line at the two representative runs"
         );
 
-        // Enough later observations to advance the window past the outlier. The
-        // sample count keeps rising, so the profile does not forget that it has
-        // history -- only that the outlier is no longer part of it.
         for finished in 4..=(4 + DURATION_SAMPLE_WINDOW as u64) {
             observe_completed(
                 db.clone(),
@@ -8722,9 +7605,6 @@ mod tests {
         );
     }
 
-    /// Every way a lookup can come back with nothing is a labeled prior that
-    /// names which nothing it found. None of them is silence, and none of them
-    /// is a number presented as a measurement.
     #[tokio::test]
     async fn every_absent_duration_is_a_named_prior() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-absences.db").await);
@@ -8820,9 +7700,6 @@ mod tests {
         assert_eq!(learned.source, DurationEvidence::Learned);
         assert_eq!(learned.predicted_ms, 1_000);
 
-        // Silence is not evidence of continuity: a machine's toolchain, caches,
-        // and disk all move, and a prediction older than the age limit is
-        // describing a machine that no longer exists.
         let stale = resolve_duration(
             db,
             Some(&identity),
@@ -8836,10 +7713,6 @@ mod tests {
         assert_eq!(stale.source, DurationEvidence::Unmeasured);
     }
 
-    /// An execution that makes no warmth claim is charged against the
-    /// reservation profile -- memory demand does not depend on knowing why --
-    /// but teaches the predictor nothing. Filing it under a guessed warmth is
-    /// exactly how warm and cold profiles contaminate each other.
     #[tokio::test]
     async fn an_execution_without_a_warmth_claim_teaches_the_predictor_nothing() {
         let db =
@@ -8882,10 +7755,6 @@ mod tests {
         }
     }
 
-    /// A window the store can no longer parse is an empty window, not a
-    /// zero-length run. The caller then reads too few samples and falls back to
-    /// the labeled prior, which is the honest answer to a store that has stopped
-    /// making sense.
     #[test]
     fn an_undecodable_window_is_empty_rather_than_instantaneous() {
         assert!(decode_window("not json").is_empty());
@@ -8940,7 +7809,6 @@ mod tests {
 
     const MARKER: &str = "CAIRN_CHECK_RESULT_JSON=";
 
-    /// What a runner script prints when it decides there is nothing to check.
     fn no_op_output() -> String {
         format!(
             "ℹ️  none of the 3 changed file(s) belong to a cargo crate — nothing to run.\n{MARKER}{}",
@@ -8977,15 +7845,12 @@ mod tests {
             (true, no_op_output(), CompletionKind::SelectedNothing),
             (true, full_run_output(), CompletionKind::Succeeded),
             (true, filtered, CompletionKind::Succeeded),
-            // A nextest filterset that matched nothing exits 4 and still compiled
-            // what it selected; its memory is worth keeping.
             (false, no_op_output(), CompletionKind::Failed),
             (
                 true,
                 format!("{MARKER}{{\"schemaVersion\":1,\"selection\":"),
                 CompletionKind::Succeeded,
             ),
-            // Only the structured declaration counts, never the prose.
             (
                 true,
                 "ℹ️  nothing to run.".to_string(),
@@ -9001,9 +7866,6 @@ mod tests {
         }
     }
 
-    /// A build that died four seconds in measured how fast this machine fails,
-    /// not how long the suite takes. Its memory peak was real demand, though,
-    /// and the reservation keeps it.
     #[tokio::test]
     async fn a_failed_completion_never_teaches_the_predictor() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-failed.db").await);
@@ -9073,9 +7935,6 @@ mod tests {
         );
     }
 
-    /// A lane that tested nothing is not a sample of anything about the work
-    /// class, including its memory: recorded, each would decay the high-water
-    /// mark toward the footprint of a script deciding to do nothing.
     #[tokio::test]
     async fn a_lane_that_selected_nothing_teaches_nothing() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-no-op.db").await);
@@ -9133,9 +7992,6 @@ mod tests {
         assert_eq!(snapshot(db).await, before);
     }
 
-    /// Contention divides a loaded run's duration by the idle baseline, so a
-    /// failure under load would record how much slower failing is than
-    /// succeeding. It records nothing; a success under the same load does.
     #[tokio::test]
     async fn a_failed_run_under_load_records_no_contention_sample() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("contention-failed.db").await);
@@ -9206,13 +8062,6 @@ mod tests {
         meta
     }
 
-    /// The stall a run began under is divided out of what it teaches, by the
-    /// curve placement prices stall with, so a machine is charged for it once:
-    /// from the reading current when work is placed. At bbs's 10-15 reading
-    /// (23% of the time fully stalled on I/O), three idle 10 s runs teach a
-    /// 7.7 s baseline, which a placement at the same stall prices back to
-    /// 10 s. The same runs on a machine with no stall reading teach 10 s: the
-    /// count-only model, unchanged, and unmeasured never read as unstalled.
     #[tokio::test]
     async fn a_stalled_run_teaches_the_speed_the_machine_has_unstalled() {
         let db =
@@ -9275,8 +8124,6 @@ mod tests {
             "the reservation covers the run as it came, stall included"
         );
 
-        // Beside two cargo lanes at the same stall, a 20 s run: 15.4 s of it
-        // was the lanes, a 2x slowdown, and the rest was the disk.
         observe_completed(
             db.clone(),
             Some(&identity),
@@ -9298,9 +8145,6 @@ mod tests {
         assert_eq!(machine.recent_multiplier_millis, vec![2_000]);
     }
 
-    /// A run that began on a stale stall reading cannot have the stall divided
-    /// out, so it teaches no speed: neither a baseline nor a slowdown. Its
-    /// memory was real demand, and the reservation keeps it.
     #[tokio::test]
     async fn a_run_begun_on_a_stale_stall_reading_teaches_no_speed() {
         let db =
@@ -9346,12 +8190,6 @@ mod tests {
         assert_eq!(profile.sample_count, 3);
     }
 
-    /// The rule exploration asks before spending a lane: only a run alone on
-    /// the machine, on a current stall reading, becomes a baseline sample. A
-    /// stall is divided out, so it does not disqualify the run.
-    /// A run's expectation is the speed learned alone, priced for the work it
-    /// began beside, and nothing at all before that speed is learned or when
-    /// the run made no warmth claim.
     #[tokio::test]
     async fn a_runs_expectation_is_its_learned_speed_priced_for_its_start() {
         let db =
@@ -9412,26 +8250,17 @@ mod tests {
     }
 }
 
-/// What a batch's items stated about their admission, over the whole batch:
-/// one request is one admission, so the floor and the hold cover every item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatedBatchAdmission {
-    /// The items' floors: the largest of a sequential batch's, whose items
-    /// run one at a time, and the sum of a parallel batch's.
     pub floor_bytes: Option<u64>,
     pub exclusive: bool,
-    /// The companion group an exclusive item admits beside it.
     pub companion_group: Option<u64>,
-    /// The heaviest class an item stated.
     pub stated_class: Option<cairn_common::executor_protocol::CellCommandClass>,
-    /// The heaviest class an item's command classifies as on its own.
     pub classified: cairn_common::executor_protocol::CellCommandClass,
-    /// The items that stated something, by index.
     pub items: Vec<usize>,
 }
 
 impl StatedBatchAdmission {
-    /// The batch's statement, or `None` when no item stated anything.
     pub fn of(batch: &ProcessBatch) -> Option<Self> {
         use cairn_common::executor_protocol::CellCommandClass;
         let stated: Vec<(usize, cairn_common::executor_protocol::StatedAdmission)> = batch
@@ -9470,9 +8299,6 @@ impl StatedBatchAdmission {
         })
     }
 
-    /// Apply the statement over a fully resolved figure: the floor raises its
-    /// memory and is recorded beside it, and nothing it states becomes a
-    /// measurement (tenet 946).
     pub fn apply(&self, resolved: &mut ResolvedResourceProfile) {
         use cairn_common::executor_protocol::{
             StatedAdmissionRationale, StatedMemorySetBy, StatedReservation,
@@ -9502,16 +8328,6 @@ impl StatedBatchAdmission {
     }
 }
 
-/// What a run's result says about the admission it ran under (cairn/8888),
-/// read from the completion's measured peak against the reservation the
-/// machine admitted it at, or `None` when there is nothing to say:
-///
-/// - how long it waited for `machine` to be alone, when it did;
-/// - for work nothing stated and nothing classified, whose measured peak was
-///   at least four times its reservation and at least 4 GiB, the exact
-///   `admission` to state next time;
-/// - for a stated floor more than four times the measured peak, the measured
-///   figure, so the statement is corrected rather than copied forward.
 pub fn admission_feedback(
     admission: Option<&StatedBatchAdmission>,
     class: cairn_common::executor_protocol::CellCommandClass,
@@ -9542,7 +8358,6 @@ pub fn admission_feedback(
     let peak = metadata.peak_rss_bytes.unwrap_or(0);
     let charged = reservation.memory_charge_bytes();
     let gib = |bytes: u64| cairn_common::executor_protocol::describe_gib(bytes);
-    // The floor to state: the peak with about 15% margin, a whole GiB.
     let suggest = |bytes: u64| (bytes.saturating_mul(115) / 100).div_ceil(GIB).max(1);
     match admission {
         None if class == cairn_common::executor_protocol::CellCommandClass::Other
@@ -9591,8 +8406,6 @@ pub fn admission_feedback(
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// How long a completed command waited, after its cell was ready, for its
-/// machine to be alone, when its caller stated exclusive admission and it did.
 pub fn alone_waited_ms(
     metadata: &cairn_common::executor_protocol::CellExecutionMeta,
 ) -> Option<u64> {
@@ -9603,7 +8416,6 @@ pub fn alone_waited_ms(
         .and_then(|jobs| jobs.alone_waited_ms)
 }
 
-/// `3 m 12 s`, `40 s`.
 fn spoken_duration(ms: u64) -> String {
     let seconds = ms / 1_000;
     match (seconds / 3_600, seconds / 60 % 60, seconds % 60) {
@@ -9613,10 +8425,6 @@ fn spoken_duration(ms: u64) -> String {
     }
 }
 
-/// A machine whose admission budget is below a caller's stated memory floor
-/// can never take the work, however idle it is: a hard rejection, so a batch
-/// no eligible machine can hold is refused at once rather than left to wait
-/// out its ceiling.
 pub fn stated_floor_rejection(
     budget_bytes: Option<u64>,
     demand: &ResourceReservation,
