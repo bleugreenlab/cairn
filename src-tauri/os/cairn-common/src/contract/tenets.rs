@@ -10,7 +10,7 @@ const TENET_STATEMENT: KeySpec = KeySpec::new(
 const TENET_RATIONALE: KeySpec = KeySpec::new(
     "rationale",
     KeyType::Str,
-    "what the statement rests on, shown collapsed beneath it: why, in the terms it was argued; the alternatives ruled out, so a yes records the rejection; and the canonical cairn://p/... URIs where it was argued; as long as the argument needs",
+    "what the statement rests on, shown collapsed beneath it: why, in the terms it was argued; the alternatives ruled out, so a yes records the rejection; the downsides knowingly accepted and what would warrant revisiting it, so a priced-in cost is not mistaken for new evidence; and the canonical cairn://p/... URIs where it was argued; as long as the argument needs",
 );
 const TENET_SUPERSEDES: KeySpec = KeySpec::new(
     "supersedes",
@@ -124,7 +124,7 @@ pub(crate) const PROJECT_TENETS_CONTRACT: ResourceContract = ResourceContract {
         ],
         authority: Authority::Anyone,
         label: "propose a tenet (threads only)",
-        example: "write({changes:[{target:\"cairn:@/tenets\",mode:\"append\",payload:{statement:\"Releases ship from main only.\",rationale:\"Why: ... Rejected: release branches, because ... Argued at cairn://p/PROJECT/N.\",parent:1555,governs:[{kind:\"path\",target:\"scripts/release\"}]}}]})",
+        example: "write({changes:[{target:\"cairn:@/tenets\",mode:\"append\",payload:{statement:\"Releases ship from main only.\",rationale:\"Why: ... Rejected: release branches, because ... Accepted: hotfixes wait for main. Revisit if ... Argued at cairn://p/PROJECT/N.\",parent:1555,governs:[{kind:\"path\",target:\"scripts/release\"}]}}]})",
     }],
 };
 
