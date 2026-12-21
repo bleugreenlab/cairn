@@ -90,11 +90,21 @@ pub struct CarryCredit {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub earlier_base: Option<String>,
     pub carried_onto: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_own: Option<MainOwn>,
 }
 
 impl CarryCredit {
     pub fn verdict(&self) -> String {
         verdict_with_counts(self.state.clone(), self.passed, self.failed, self.skipped)
+    }
+
+    pub fn red(&self) -> bool {
+        self.state == "failed"
+    }
+
+    pub fn red_of_its_own(&self) -> bool {
+        self.red() && self.main_own.is_none()
     }
 }
 
@@ -198,7 +208,7 @@ impl LaneAtResolution {
     }
 
     fn seeks_carry_credit(&self) -> bool {
-        self.unverified() && self.earlier_reading.is_none()
+        self.unverified()
     }
 
     pub fn unverified(&self) -> bool {
@@ -342,20 +352,34 @@ pub fn apply_carry_credit(
         {
             continue;
         }
-        if held || status.state != NodeCheckState::Passed {
-            lane.earlier_reading = Some(EarlierReading {
-                head: coordinate.head.to_string(),
-                state: if held {
-                    "held by a main compile break".to_string()
-                } else {
-                    status.state.settled_label().to_string()
-                },
-            });
-            continue;
+        let infrastructure = status.failure_kind.as_deref()
+            == Some(crate::execution::checks::CheckFailureKind::Infrastructure.as_str());
+        let verdict = match status.state {
+            NodeCheckState::Passed => Some("passed"),
+            NodeCheckState::Failed if !infrastructure => Some("failed"),
+            _ => None,
         }
+        .filter(|_| !held);
+        let Some(state) = verdict else {
+            if lane.earlier_reading.is_none() {
+                lane.earlier_reading = Some(EarlierReading {
+                    head: coordinate.head.to_string(),
+                    state: if held {
+                        "held by a main compile break".to_string()
+                    } else {
+                        status.state.settled_label().to_string()
+                    },
+                });
+            }
+            continue;
+        };
+        let main_own = (state == "failed")
+            .then(|| classify_lane(status, false).1)
+            .flatten();
+        lane.earlier_reading = None;
         lane.credited_from = Some(CarryCredit {
             head: coordinate.head.to_string(),
-            state: "passed".to_string(),
+            state: state.to_string(),
             passed: status.passed,
             failed: status.failed,
             skipped: status.skipped,
@@ -369,6 +393,7 @@ pub fn apply_carry_credit(
             carries: coordinate.carries,
             earlier_base: coordinate.earlier_base.map(str::to_string),
             carried_onto: coordinate.carried_onto.to_string(),
+            main_own,
         });
     }
 }

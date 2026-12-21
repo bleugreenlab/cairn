@@ -2954,13 +2954,31 @@ async fn settled_statuses(
     .flatten();
     clock.lap("live_range");
     let base = live_range.map(|range| range.base);
-    // A head the target already contains has no change left to measure: a
-    // squash landing re-points the branch onto the commit it landed before the
-    // issue resolves. Measured there, every impact-gated lane would read as not
-    // applicable and the reused verdicts as a pass. The lanes are the ones the
-    // node's last wave planned, at the head it planned them for, which is what
-    // the retired projection answers once the resolution is recorded.
+    // A head the target already contains has no change left to measure. A
+    // fast-forward landing leaves the branch on the head it judged, which is
+    // measured from the base it was judged against. A squash landing re-points
+    // the branch onto the commit it landed before the issue resolves; measured
+    // there, every impact-gated lane would read as not applicable and the
+    // reused verdicts as a pass. The lanes are then the ones the node's last
+    // wave planned, at the head it planned them for, which is what the retired
+    // projection answers once the resolution is recorded.
     if base.as_deref() == Some(logical_head.as_str()) {
+        if let Some(judged) = judged_base_at(db, job_id, coords, &logical_head).await {
+            orch.node_check_status_cache
+                .remember_live_range(job_id, &logical_head, &judged);
+            return statuses_at_range(
+                orch,
+                job_id,
+                db,
+                coords,
+                logical_head,
+                Some(judged),
+                cadence,
+                None,
+                clock,
+            )
+            .await;
+        }
         if let Ok(Some(plan)) = latest_recorded_wave_plan(db, job_id).await {
             if plan.head != logical_head {
                 orch.node_check_status_cache
@@ -3006,10 +3024,10 @@ async fn settled_statuses(
 /// target already contains. Projecting that branch measures an empty change
 /// against a tree nobody judged: every impact-gated lane reads as not
 /// applicable, and every verdict keyed to the judged tree is missed. This
-/// projects the judged head itself, measured from the base its review wave
-/// planned against or, with no wave at that head, from its fork point on the
-/// target. A head the target already contains has no change left to measure,
-/// and then no lane is declared not applicable.
+/// projects the judged head itself, measured from [`judged_base_at`] or, with
+/// neither a wave nor a preparation recorded at that head, from its fork point
+/// on the target. A head the target already contains with no recorded base has
+/// no change left to measure, and then no lane is declared not applicable.
 pub async fn node_check_statuses_at_head(
     orch: &Orchestrator,
     job_id: &str,
@@ -3026,9 +3044,7 @@ pub async fn node_check_statuses_at_head(
         .filter(|wave| wave.plan.head == head);
     let planned_base = match &wave {
         Some(wave) => Some(wave.plan.base.clone()),
-        None => recorded_wave_plan_at(&db, job_id, head)
-            .await
-            .map(|plan| plan.base),
+        None => judged_base_at(&db, job_id, &coords, head).await,
     };
     let base = match planned_base {
         Some(base) => Some(base),
@@ -3062,6 +3078,39 @@ pub async fn node_check_statuses_at_head(
     cite_observations(&db, &coords, &mut statuses).await;
     clock.report(job_id, "at-head");
     Some(statuses)
+}
+
+/// The base `head` was judged against: the one its review wave planned from,
+/// or else the one the accepted preparation that produced it installed. A
+/// head a check request carried has no wave, and its requests sealed their
+/// keys and applicability against that preparation's base. The live fork
+/// point cannot stand in once a landing puts the head inside its target,
+/// where it is the head itself.
+pub(crate) async fn judged_base_at(
+    db: &LocalDb,
+    job_id: &str,
+    coords: &JobCoords,
+    head: &str,
+) -> Option<String> {
+    if let Some(plan) = recorded_wave_plan_at(db, job_id, head).await {
+        return Some(plan.base);
+    }
+    db.query_opt(
+        "SELECT base_commit FROM branch_advance_acceptances
+          WHERE head_after = ?1 AND project_id = ?2 AND branch = ?3
+            AND status = 'accepted' AND base_commit != head_after
+          ORDER BY created_at DESC, id DESC LIMIT 1",
+        (
+            head.to_string(),
+            coords.project_id.clone(),
+            coords.branch.clone(),
+        ),
+        |row| row.text(0),
+    )
+    .await
+    .map_err(|error| log::debug!("node {job_id}: preparation of {head} unreadable: {error}"))
+    .ok()
+    .flatten()
 }
 
 /// The newest plan a review wave recorded for `head`.
@@ -8244,6 +8293,148 @@ mod moved_wave_projection_tests {
             "{:?}",
             snapshot.lane_account(None).lines
         );
+    }
+
+    /// A head a check request carried has no wave; its requests recorded a red
+    /// and a green under the base the carry prepared it onto. A fast-forward
+    /// landing then puts the head inside its target, where its fork point is
+    /// the head itself. The page, the settlement and the merge snapshot read
+    /// both verdicts and the lane the change does not touch the same way, from
+    /// the base the preparation recorded.
+    #[tokio::test]
+    async fn a_request_carried_heads_verdicts_survive_a_fast_forward_landing() {
+        let Some(bin) = jj_bin() else { return };
+        let mut f = Fixture::new("tests-a").await;
+        f.orch.jj_binary_path = bin.clone();
+        let repo = f.root.path().join("repo");
+        for dir in [".cairn", "src", "docs"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        init_project(&repo);
+        let mut config = "checks:\n".to_string();
+        f.checks.clear();
+        for (name, impact) in [
+            ("tests-a", "src/**"),
+            ("fmt-b", "src/**"),
+            ("docs-c", "docs/**"),
+        ] {
+            let yaml = format!(
+                "command: bun run {name}\nwhen: review\npolicy: advisory\nbaseRelative: true\nimpact: ['{impact}']\nexecutor: {{requiredToolchains: [bun]}}\n"
+            );
+            f.checks
+                .insert(name.into(), serde_yaml::from_str(&yaml).unwrap());
+            config.push_str(&format!("  {name}:\n"));
+            for line in yaml.lines() {
+                config.push_str(&format!("    {line}\n"));
+            }
+        }
+        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
+        std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
+        std::fs::write(repo.join("docs/guide.txt"), "guide").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "contract"]);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "review-branch"]);
+        std::fs::write(repo.join("src/lib.txt"), "two").unwrap();
+        git(&repo, &["commit", "-qam", "the carried change"]);
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        f.db.execute(
+            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
+            (repo.to_string_lossy().into_owned(),),
+        )
+        .await
+        .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
+        f.db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('issue-a','project-a',1,'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('exec-a','r','issue-a','project-a','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('job-a','project-a','issue-a','exec-a','complete','builder','builder','review-branch','main',1,1);",
+        ).await.unwrap();
+
+        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
+        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let requested = captured_keys(&f, &jj, &store, &head, &base);
+        for (name, passed, id) in [
+            ("tests-a", false, "request-red"),
+            ("fmt-b", true, "request-green"),
+        ] {
+            f.name = name.into();
+            f.observe_at_cadence(&requested, passed, id, "manual");
+        }
+
+        git(&repo, &["update-ref", "refs/heads/main", &head]);
+        cairn_core_base::jj::import_git(&jj, &store).unwrap();
+
+        async fn read(
+            f: &Fixture,
+            head: &str,
+            reason: &'static str,
+        ) -> (
+            Vec<NodeCheckStatus>,
+            Vec<NodeCheckStatus>,
+            serde_json::Value,
+        ) {
+            f.orch.invalidate_node_check_status("job-a", reason);
+            let at_head = node_check_statuses_at_head(&f.orch, "job-a", head)
+                .await
+                .unwrap();
+            let settled =
+                crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
+                    .await
+                    .unwrap()
+                    .statuses;
+            let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
+                &f.orch, &f.db, "job-a", head, head,
+            )
+            .await;
+            (at_head, settled, snapshot)
+        }
+        let lane = |statuses: &[NodeCheckStatus], name: &str| {
+            let status = statuses.iter().find(|status| status.name == name).unwrap();
+            (status.state, status.observation_id.clone())
+        };
+
+        let (at_head, _, snapshot) = read(&f, &head, "test-unprepared").await;
+        assert_eq!(lane(&at_head, "tests-a"), (NodeCheckState::Pending, None));
+        assert_ne!(lane(&at_head, "docs-c").0, NodeCheckState::NotApplicable);
+        assert_eq!(
+            snapshot["unverified"],
+            serde_json::json!(["docs-c", "fmt-b", "tests-a"]),
+            "with no recorded base the landed head is measured from itself"
+        );
+
+        f.db.execute(
+            "INSERT INTO branch_advance_acceptances(id,project_id,store_path,branch,head_before,head_after,base_branch,base_commit,captured_operation,dropped_commits_json,inherited_drops_json,status,created_at)
+               VALUES('carry-1','project-a','store','review-branch','earlier',?1,'main',?2,'op','[]','[]','accepted',1)",
+            (head.clone(), base.clone()),
+        )
+        .await
+        .unwrap();
+        let (at_head, settled, snapshot) = read(&f, &head, "test-prepared").await;
+        for statuses in [&at_head, &settled] {
+            assert_eq!(
+                lane(statuses, "tests-a"),
+                (NodeCheckState::Failed, Some("request-red".into()))
+            );
+            assert_eq!(
+                lane(statuses, "fmt-b"),
+                (NodeCheckState::Passed, Some("request-green".into()))
+            );
+            assert_eq!(lane(statuses, "docs-c").0, NodeCheckState::NotApplicable);
+        }
+        assert_eq!(snapshot["unverified"], serde_json::json!([]));
+        let lanes = snapshot["systematicChecks"].as_array().unwrap();
+        let at = |name: &str| lanes.iter().find(|lane| lane["name"] == name).unwrap();
+        assert_eq!(at("tests-a")["state"], "failed");
+        assert_eq!(at("tests-a")["observation"]["id"], "request-red");
+        assert_eq!(at("fmt-b")["state"], "passed");
+        assert_eq!(at("fmt-b")["observation"]["id"], "request-green");
+        assert_eq!(at("docs-c")["state"], "notApplicable");
     }
 
     /// cairn/8465. A merged node's reading lists the lanes its last wave

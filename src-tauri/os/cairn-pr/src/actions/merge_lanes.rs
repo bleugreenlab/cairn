@@ -62,6 +62,18 @@ pub(super) fn merge_lanes_paragraph(
         .copied()
         .filter(|lane| lane.red_on_head() && lane.main_own.is_none())
         .collect::<Vec<_>>();
+    let credited_red = |own: bool| {
+        applicable
+            .iter()
+            .copied()
+            .filter(move |lane| {
+                lane.credited_from
+                    .as_ref()
+                    .is_some_and(|credit| credit.red() && credit.red_of_its_own() == own)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (earlier_red, earlier_main_red) = (credited_red(true), credited_red(false));
     let main_own = applicable
         .iter()
         .filter_map(|lane| {
@@ -75,7 +87,11 @@ pub(super) fn merge_lanes_paragraph(
         return format!("Branch lanes: none applies to this change on {head}.{gap_lines}");
     }
     let on_head = applicable.len() - unverified.len() - credited - main_own.len();
-    let all_answered = unverified.is_empty() && red.is_empty() && main_own.is_empty();
+    let all_answered = unverified.is_empty()
+        && red.is_empty()
+        && main_own.is_empty()
+        && earlier_red.is_empty()
+        && earlier_main_red.is_empty();
     let mut out = if all_answered && credited == 0 {
         format!(
             "Branch lanes: every lane that applies to this change ({}) had a verdict on {head}.",
@@ -97,14 +113,34 @@ pub(super) fn merge_lanes_paragraph(
                 ", {on_head} had a verdict on this head, and {credited} were judged on earlier heads with the same patch"
             ));
         }
-        match red.len() {
-            0 => summary.push('.'),
-            n if credited > 0 => {
-                let verb = if n == 1 { "was" } else { "were" };
-                summary.push_str(&format!("; {n} {verb} red on this head."));
+        let verb = |n: usize| if n == 1 { "was" } else { "were" };
+        if credited > 0 {
+            let clauses = [
+                (red.len(), "red on this head"),
+                (
+                    earlier_red.len(),
+                    "red on an earlier head with the same patch",
+                ),
+                (
+                    earlier_main_red.len(),
+                    "red on an earlier head with the same patch only in tests red at its base",
+                ),
+            ]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, words)| format!("{n} {} {words}", verb(n)))
+            .collect::<Vec<_>>();
+            if !clauses.is_empty() {
+                summary.push_str("; ");
+                summary.push_str(&clauses.join("; "));
             }
-            1 => summary.push_str(", and 1 was red."),
-            n => summary.push_str(&format!(", and {n} were red.")),
+            summary.push('.');
+        } else {
+            match red.len() {
+                0 => summary.push('.'),
+                1 => summary.push_str(", and 1 was red."),
+                n => summary.push_str(&format!(", and {n} were red.")),
+            }
         }
         summary
     };
@@ -113,9 +149,12 @@ pub(super) fn merge_lanes_paragraph(
         out.push_str(&format!("\n- {}: {}", lane.name, no_verdict_reason(lane)));
     }
     for lane in &red {
+        let cited = observation_suffix(lane.observation.as_ref());
         match lane.failed.filter(|failed| *failed > 0) {
-            Some(failed) => out.push_str(&format!("\n- {}: red ({failed} failed)", lane.name)),
-            None => out.push_str(&format!("\n- {}: red", lane.name)),
+            Some(failed) => {
+                out.push_str(&format!("\n- {}: red ({failed} failed){cited}", lane.name))
+            }
+            None => out.push_str(&format!("\n- {}: red{cited}", lane.name)),
         }
     }
     if !main_own.is_empty() {
@@ -139,15 +178,28 @@ Judged on `{}` (the patch stayed unchanged across {} recorded {carry} {base}):",
             credit.carries,
         ));
         for (name, credit) in lanes {
+            let at_base = match &credit.main_own {
+                Some(MainOwn::RedAtBase {
+                    base,
+                    observation,
+                    platform,
+                    commit,
+                }) => format!(
+                    "; it failed {}",
+                    red_at_base_words(base, observation, platform, commit)
+                ),
+                _ => String::new(),
+            };
             out.push_str(&format!(
                 "
-- {name}: {}{}",
+- {name}: {}{}{at_base}",
                 credit.verdict(),
                 observation_suffix(credit.observation.as_ref()),
             ));
         }
     }
-    if let Some(practice) = tenet_line(&unverified, &red, context.repairs_main) {
+    let reds = red.iter().chain(&earlier_red).copied().collect::<Vec<_>>();
+    if let Some(practice) = tenet_line(&unverified, &reds, context.repairs_main) {
         out.push('\n');
         out.push_str(&practice);
     }
@@ -166,7 +218,7 @@ Judged on `{}` (the patch stayed unchanged across {} recorded {carry} {base}):",
             "This merge cancelled review wave `{attempt}`; main's cadence runs the suites on the new tip."
         ));
     }
-    if let (false, Some(checks)) = (unverified.is_empty() && red.is_empty(), checks) {
+    if let (false, Some(checks)) = (unverified.is_empty() && reds.is_empty(), checks) {
         closing.push(format!("Lane detail: {checks}"));
     }
     if !closing.is_empty() {
@@ -291,26 +343,33 @@ fn main_own_clause(name: &str, own: &MainOwn) -> String {
             observation,
             platform,
             commit,
-        } => {
-            let mut clause = format!(
-                "{name} failed only tests red on main at the base `{}`",
-                short_head(base)
-            );
-            if let Some(platform) = platform {
-                clause.push_str(&format!(" on {platform}"));
-            }
-            if let Some(observation) = observation {
-                clause.push_str(&format!(" ({observation})"));
-            }
-            if let Some(commit) = commit {
-                clause.push_str(&format!(
-                    ", read from `{}`, which has the base's tree",
-                    short_head(commit)
-                ));
-            }
-            clause
-        }
+        } => format!(
+            "{name} failed {}",
+            red_at_base_words(base, observation, platform, commit)
+        ),
     }
+}
+
+fn red_at_base_words(
+    base: &str,
+    observation: &Option<String>,
+    platform: &Option<String>,
+    commit: &Option<String>,
+) -> String {
+    let mut words = format!("only tests red on main at the base `{}`", short_head(base));
+    if let Some(platform) = platform {
+        words.push_str(&format!(" on {platform}"));
+    }
+    if let Some(observation) = observation {
+        words.push_str(&format!(" ({observation})"));
+    }
+    if let Some(commit) = commit {
+        words.push_str(&format!(
+            ", read from `{}`, which has the base's tree",
+            short_head(commit)
+        ));
+    }
+    words
 }
 
 #[cfg(test)]
@@ -415,8 +474,67 @@ mod tests {
             carries: 1,
             earlier_base: Some("old".into()),
             carried_onto: "new".into(),
+            main_own: None,
         });
         lane
+    }
+
+    fn credited_red(name: &str, main_own: Option<MainOwn>) -> LaneAtResolution {
+        let mut lane = credited(name);
+        let credit = lane.credited_from.as_mut().unwrap();
+        credit.state = "failed".into();
+        credit.passed = Some(40);
+        credit.failed = Some(5);
+        credit.main_own = main_own;
+        lane
+    }
+
+    #[test]
+    fn a_red_judged_on_an_earlier_head_is_that_lanes_verdict_and_says_whose_it_is() {
+        let at_base = MainOwn::RedAtBase {
+            base: "37b6d7351491aaaa".into(),
+            observation: Some("cairn://p/cairn/check-observations/9".into()),
+            platform: Some("linux".into()),
+            commit: None,
+        };
+        let mut on_head = lane("lint", "review", "failed", None);
+        on_head.failed = Some(2);
+        on_head.observation = Some(LaneObservation::Cited {
+            id: "obs".into(),
+            uri: Some("cairn://p/cairn/check-observations/8".into()),
+        });
+        let only_main = snapshot(vec![
+            lane("typecheck", "review", "passed", None),
+            credited_red("frontend-tests", Some(at_base.clone())),
+        ]);
+        assert_eq!(
+            merge_lanes_paragraph(Ok(&only_main), &AGENT),
+            "Branch lanes on the merged head `060f1aee6d16`: 0 of 2 that apply to this change had no verdict, 1 had a verdict on this head, and 1 were judged on earlier heads with the same patch; \
+             1 was red on an earlier head with the same patch only in tests red at its base.\n\
+             Judged on `0123456789ab` (the patch stayed unchanged across 1 recorded carry from `old` onto `new`):\n\
+             - frontend-tests: failed (40 passed, 5 failed) (cairn://p/cairn/check-observations/7); \
+             it failed only tests red on main at the base `37b6d7351491` on linux (cairn://p/cairn/check-observations/9)"
+        );
+        let own = snapshot(vec![
+            on_head,
+            credited_red("rust-tests", None),
+            credited_red("frontend-tests", Some(at_base)),
+        ]);
+        assert_eq!(own.unverified, Some(Vec::new()));
+        assert_eq!(
+            merge_lanes_paragraph(Ok(&own), &AGENT),
+            "Branch lanes on the merged head `060f1aee6d16`: 0 of 3 that apply to this change had no verdict, 1 had a verdict on this head, and 2 were judged on earlier heads with the same patch; \
+             1 was red on this head; 1 was red on an earlier head with the same patch; \
+             1 was red on an earlier head with the same patch only in tests red at its base.\n\
+             - lint: red (2 failed) (cairn://p/cairn/check-observations/8)\n\
+             Judged on `0123456789ab` (the patch stayed unchanged across 1 recorded carry from `old` onto `new`):\n\
+             - rust-tests: failed (40 passed, 5 failed) (cairn://p/cairn/check-observations/7)\n\
+             - frontend-tests: failed (40 passed, 5 failed) (cairn://p/cairn/check-observations/7); \
+             it failed only tests red on main at the base `37b6d7351491` on linux (cairn://p/cairn/check-observations/9)\n\
+             Merged over reds from: lint, rust-tests \
+             (tenet 1529: an agent merges a head only once each branch lane that applies has a verdict on it, and not over a red of its own).\n\
+             Lane detail: cairn://p/cairn/1/1/builder/checks"
+        );
     }
 
     #[test]

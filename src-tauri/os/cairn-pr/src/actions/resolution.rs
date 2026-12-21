@@ -3867,21 +3867,34 @@ mod tests {
                 uri: None
             })
         );
+        let red = snapshot.systematic_checks[3]
+            .credited_from
+            .as_ref()
+            .unwrap();
+        assert_eq!((red.head.as_str(), red.state.as_str()), ("near", "failed"));
+        assert!(red.red_of_its_own());
+        let held = &snapshot.systematic_checks[4];
+        assert_eq!(held.credited_from.as_ref().unwrap().head, "far");
         assert_eq!(
-            snapshot.systematic_checks[3]
+            snapshot.systematic_checks[5]
                 .earlier_reading
                 .as_ref()
                 .unwrap()
                 .state,
-            "failed"
+            "not applicable"
         );
-        assert_eq!(
-            snapshot.unverified_lanes(),
-            ["red", "held", "inapplicable", "unverified"]
-        );
+        assert_eq!(snapshot.unverified_lanes(), ["inapplicable"]);
         assert_eq!(
             snapshot.credited_lanes(),
-            ["queued", "never", "ended", "pending"]
+            [
+                "queued",
+                "never",
+                "ended",
+                "red",
+                "held",
+                "unverified",
+                "pending"
+            ]
         );
         snapshot.unverified = Some(snapshot.unverified_lanes());
         snapshot.credited = Some(snapshot.credited_lanes());
