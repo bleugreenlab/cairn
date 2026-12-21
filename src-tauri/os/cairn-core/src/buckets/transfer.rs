@@ -196,6 +196,7 @@ impl BucketService<'_> {
             sha256: Some(sha256.to_string()),
             size: Some(size),
             content_key: None,
+            holder: None,
         };
         let authorized_grant_id = authorize(
             self.orch,
@@ -663,6 +664,7 @@ impl BucketService<'_> {
             sha256: Some(bundle_sha256.to_string()),
             size: Some(total_bytes),
             content_key: Some(content_key.to_string()),
+            holder: self.holder.clone(),
         };
         events::record(
             self.orch,
@@ -795,6 +797,7 @@ impl BucketService<'_> {
             sha256: None,
             size: None,
             content_key: None,
+            holder: self.holder.clone(),
         };
         authorize(
             self.orch,

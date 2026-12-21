@@ -14,11 +14,12 @@ use serde::{Deserialize, Serialize};
 use super::decide::DecisionFailure;
 use super::inference_route::AdapterHost;
 use super::Orchestrator;
-use crate::buckets::{BucketActor, BucketError, TicketTarget, Transfer};
+use crate::buckets::{BucketActor, BucketError, GrantHolder, TicketTarget, Transfer};
 use crate::callback::types::McpCallbackRequest;
 use crate::fleet::containment_gate::{self, EdgeWitness};
 use crate::models::decision::DecisionQuestion;
-use cairn_fleet::model_room::AdapterStageRequest;
+use cairn_common::identity::PrincipalRef;
+use cairn_fleet::model_room::{AdapterStageRequest, AdapterStageTarget};
 
 pub(crate) const ADAPTER_GRANT_TTL: Duration = Duration::from_secs(120);
 const MAX_STAGE: Duration = Duration::from_secs(120);
@@ -59,6 +60,8 @@ pub struct AdapterUse {
     pub staged: AdapterStaging,
     pub questions: Vec<String>,
     pub containment: Vec<EdgeWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<GrantHolder>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,6 +505,25 @@ pub(crate) fn inference_containment(
     }
 }
 
+pub(crate) fn holder_of(target: &AdapterStageTarget) -> Option<GrantHolder> {
+    match target {
+        AdapterStageTarget::Head { .. } => None,
+        AdapterStageTarget::Dedicated(target) => Some(GrantHolder {
+            principal: PrincipalRef::Machine {
+                device_id: target.session.device_id.clone(),
+            },
+            executor_id: target.session.executor_id.clone(),
+            generation: target.session.generation,
+        }),
+    }
+}
+
+pub(crate) struct Staging {
+    pub uses: Vec<AdapterUse>,
+    pub containment: Vec<EdgeWitness>,
+    pub target: AdapterStageTarget,
+}
+
 impl Orchestrator {
     pub(crate) fn stage_bucket_adapters(
         &self,
@@ -510,10 +532,19 @@ impl Orchestrator {
         endpoint: &str,
         stager: &dyn AdapterStager,
         deadline: Option<Instant>,
-    ) -> Result<(Vec<AdapterUse>, Vec<EdgeWitness>), DecisionFailure> {
+    ) -> Result<Staging, DecisionFailure> {
         admit(host, &adapters.resolved).map_err(DecisionFailure::Unanswerable)?;
-        let containment = self
-            .head_containment(&host.executor)
+        let target = self
+            .fleet
+            .adapter_stage_target(&host.executor)
+            .map_err(|why| {
+                DecisionFailure::Unanswerable(format!(
+                    "{} cannot take bucket adapters: {why}",
+                    host.executor
+                ))
+            })?;
+        let containment = stager
+            .containment(&target)
             .map_err(DecisionFailure::Unanswerable)?;
         let call = AdapterCall {
             orch: self,
@@ -523,44 +554,60 @@ impl Orchestrator {
             stager,
             deadline,
             containment: &containment,
+            target: &target,
         };
-        let mut uses = call.journal()?;
-        call.ensure(&mut uses, &HashSet::new())?;
-        Ok((uses, containment))
+        let ensured = call.ensure(&HashSet::new())?;
+        let uses = call.journal(&ensured)?;
+        Ok(Staging {
+            uses,
+            containment,
+            target,
+        })
+    }
+
+    pub(crate) fn adapter_containment(
+        &self,
+        target: &AdapterStageTarget,
+        handle: &tokio::runtime::Handle,
+    ) -> Result<Vec<EdgeWitness>, String> {
+        let (name, verdict) = match target {
+            AdapterStageTarget::Head { executor, .. } => {
+                (executor.as_str(), self.head_containment(executor))
+            }
+            AdapterStageTarget::Dedicated(dedicated) => (
+                dedicated.host.as_str(),
+                handle.block_on(containment_gate::paired_host_containment(self, dedicated)),
+            ),
+        };
+        verdict.map_err(|evidence| {
+            format!(
+                "{name} cannot keep cells out of its inference directory ({evidence}), so bucket adapters are not staged there"
+            )
+        })
     }
 
     fn head_containment(&self, head: &str) -> Result<Vec<EdgeWitness>, String> {
-        if self.fleet.has_inference_binding(head) {
-            return Err(format!(
-                "{head} uses a dedicated inference executor; bucket adapters require dedicated staging support"
-            ));
-        }
         let inspection = self
             .fleet
             .inspect_executors(cairn_fleet::unix_time_ms())
             .into_iter()
             .find(|inspection| inspection.name.eq_ignore_ascii_case(head));
-        let verdict = match &inspection {
+        match &inspection {
             None => Err("it is not attached".to_string()),
             Some(inspection) => {
                 inference_containment(&inspection.health.advertisement.capabilities.os, |edge| {
                     containment_gate::edge_refused(inspection, edge)
                 })
             }
-        };
-        verdict.map_err(|evidence| {
-            format!(
-                "{head} cannot keep cells out of its inference directory ({evidence}), so bucket adapters are not staged there"
-            )
-        })
+        }
     }
 }
 
 pub(crate) trait AdapterStager {
-    fn colocated(&self, executor: &str) -> bool;
+    fn containment(&self, target: &AdapterStageTarget) -> Result<Vec<EdgeWitness>, String>;
     fn stage(
         &self,
-        executor: &str,
+        target: &AdapterStageTarget,
         request: AdapterStageRequest,
         within: Duration,
     ) -> Result<AdapterStageOutcome, String>;
@@ -574,17 +621,25 @@ pub(crate) struct FleetStager<'a> {
 }
 
 impl AdapterStager for FleetStager<'_> {
-    fn colocated(&self, executor: &str) -> bool {
-        self.orch.fleet.is_colocated(executor)
+    fn containment(&self, target: &AdapterStageTarget) -> Result<Vec<EdgeWitness>, String> {
+        self.orch.adapter_containment(target, self.handle)
     }
 
     fn stage(
         &self,
-        executor: &str,
+        target: &AdapterStageTarget,
         request: AdapterStageRequest,
         within: Duration,
     ) -> Result<AdapterStageOutcome, String> {
-        let wait = self.orch.fleet.stage_adapter(executor, request)?;
+        let wait = match target {
+            AdapterStageTarget::Head { executor, .. } => {
+                self.orch.fleet.stage_adapter(executor, request)?
+            }
+            AdapterStageTarget::Dedicated(dedicated) => self
+                .orch
+                .fleet
+                .stage_dedicated_adapter(dedicated, request)?,
+        };
         self.handle.block_on(wait.outcome(within))
     }
 
@@ -620,12 +675,14 @@ async fn grants(
     actor: &BucketActor,
     adapter: &ResolvedAdapter,
     colocated: bool,
+    holder: Option<GrantHolder>,
     deadline: Option<Instant>,
 ) -> Result<Granted, DecisionFailure> {
     let uri = &adapter.uri;
     let service = orch
         .buckets()
-        .map_err(|error| DecisionFailure::Failed(format!("{uri}: {error}")))?;
+        .map_err(|error| DecisionFailure::Failed(format!("{uri}: {error}")))?
+        .with_holder(holder);
     let mut files = Vec::with_capacity(adapter.files.len());
     for file in &adapter.files {
         let path = BucketPath::parse(&file.path)
@@ -702,22 +759,30 @@ pub(crate) struct AdapterCall<'a> {
     pub stager: &'a dyn AdapterStager,
     pub deadline: Option<Instant>,
     pub containment: &'a [EdgeWitness],
+    pub target: &'a AdapterStageTarget,
+}
+
+pub(crate) struct Ensured {
+    pub staged: AdapterStaging,
+    pub containment: Vec<EdgeWitness>,
 }
 
 impl AdapterCall<'_> {
-    pub(crate) fn journal(&self) -> Result<Vec<AdapterUse>, DecisionFailure> {
+    pub(crate) fn journal(&self, ensured: &[Ensured]) -> Result<Vec<AdapterUse>, DecisionFailure> {
+        let holder = holder_of(self.target);
         let service = self
             .orch
             .buckets()
-            .map_err(|error| DecisionFailure::Failed(format!("bucket adapters: {error}")))?;
-        let evidence = self
-            .containment
-            .iter()
-            .map(EdgeWitness::describe)
-            .collect::<Vec<_>>()
-            .join("; ");
+            .map_err(|error| DecisionFailure::Failed(format!("bucket adapters: {error}")))?
+            .with_holder(holder.clone());
         let mut uses = Vec::with_capacity(self.adapters.resolved.len());
-        for adapter in &self.adapters.resolved {
+        for (adapter, ensured) in self.adapters.resolved.iter().zip(ensured) {
+            let evidence = ensured
+                .containment
+                .iter()
+                .map(EdgeWitness::describe)
+                .collect::<Vec<_>>()
+                .join("; ");
             let use_id = self
                 .adapters
                 .handle
@@ -745,9 +810,10 @@ impl AdapterCall<'_> {
                     })
                     .collect(),
                 use_id,
-                staged: AdapterStaging::Warm,
+                staged: ensured.staged,
                 questions: adapter.questions.clone(),
-                containment: self.containment.to_vec(),
+                containment: ensured.containment.clone(),
+                holder: holder.clone(),
             });
         }
         Ok(uses)
@@ -767,18 +833,34 @@ impl AdapterCall<'_> {
         Ok(within)
     }
 
-    pub(crate) fn ensure(
+    pub(crate) fn restage(
         &self,
         uses: &mut [AdapterUse],
         force: &HashSet<String>,
     ) -> Result<(), DecisionFailure> {
+        for (used, ensured) in uses.iter_mut().zip(self.ensure(force)?) {
+            if ensured.staged != AdapterStaging::Warm {
+                used.staged = ensured.staged;
+                used.containment = ensured.containment;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure(&self, force: &HashSet<String>) -> Result<Vec<Ensured>, DecisionFailure> {
         let staged = &self.orch.decision_staged_adapters;
-        for (adapter, used) in self.adapters.resolved.iter().zip(uses.iter_mut()) {
+        let mut ensured = Vec::with_capacity(self.adapters.resolved.len());
+        let warm = || Ensured {
+            staged: AdapterStaging::Warm,
+            containment: self.containment.to_vec(),
+        };
+        for adapter in &self.adapters.resolved {
             let restage = force.contains(&adapter.content_key);
             let key = (self.endpoint.to_string(), adapter.content_key.clone());
             if restage {
                 staged.invalidate(self.endpoint, &adapter.content_key);
             } else if staged.contains(&key) {
+                ensured.push(warm());
                 continue;
             }
             let gate = staged.gate(&key);
@@ -794,10 +876,15 @@ impl AdapterCall<'_> {
                     ))
                 })?;
             if !restage && staged.contains(&key) {
+                ensured.push(warm());
                 continue;
             }
             self.within()?;
-            let colocated = self.stager.colocated(&self.host.executor);
+            let containment = self
+                .stager
+                .containment(self.target)
+                .map_err(DecisionFailure::Unanswerable)?;
+            let colocated = self.target.colocated_with_runner();
             let limit = self.within()?;
             let granted = self.adapters.handle.block_on(async {
                 tokio::time::timeout(
@@ -807,6 +894,7 @@ impl AdapterCall<'_> {
                         &self.adapters.actor,
                         adapter,
                         colocated,
+                        holder_of(self.target),
                         self.deadline,
                     ),
                 )
@@ -834,7 +922,7 @@ impl AdapterCall<'_> {
             };
             match self
                 .stager
-                .stage(&self.host.executor, request, within)
+                .stage(self.target, request, within)
                 .map_err(|why| {
                     DecisionFailure::Failed(format!(
                         "{} could not stage {}: {why}",
@@ -866,13 +954,16 @@ impl AdapterCall<'_> {
                 )));
             }
             staged.insert(key);
-            used.staged = if restage {
-                AdapterStaging::Restaged
-            } else {
-                AdapterStaging::Cold
-            };
+            ensured.push(Ensured {
+                staged: if restage {
+                    AdapterStaging::Restaged
+                } else {
+                    AdapterStaging::Cold
+                },
+                containment,
+            });
         }
-        Ok(())
+        Ok(ensured)
     }
 }
 
@@ -1302,10 +1393,17 @@ mod tests {
         let issued = events(&orch, "issued").await.len();
         let past = Instant::now().checked_sub(Duration::from_millis(1));
         assert!(past.is_some());
-        let refused = grants(&orch, &adapters.actor, &adapters.resolved[0], true, past)
-            .await
-            .err()
-            .unwrap();
+        let refused = grants(
+            &orch,
+            &adapters.actor,
+            &adapters.resolved[0],
+            true,
+            None,
+            past,
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(
             matches!(&refused, DecisionFailure::Failed(text) if text.contains("deadline passed")),
             "{refused:?}"
@@ -1316,22 +1414,31 @@ mod tests {
     #[derive(Default)]
     struct Scripted {
         staged: Mutex<Vec<(String, Vec<StageFile>)>>,
+        targets: Mutex<Vec<AdapterStageTarget>>,
         reloads: Mutex<Vec<String>>,
+        gates: Mutex<std::collections::VecDeque<Result<Vec<EdgeWitness>, String>>>,
+        gated: Mutex<usize>,
         fail: Option<String>,
         blind: bool,
     }
 
     impl AdapterStager for Scripted {
-        fn colocated(&self, _executor: &str) -> bool {
-            true
+        fn containment(&self, _target: &AdapterStageTarget) -> Result<Vec<EdgeWitness>, String> {
+            *self.gated.lock().unwrap() += 1;
+            self.gates
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(vec![witness()]))
         }
 
         fn stage(
             &self,
-            _executor: &str,
+            target: &AdapterStageTarget,
             request: AdapterStageRequest,
             _within: Duration,
         ) -> Result<AdapterStageOutcome, String> {
+            self.targets.lock().unwrap().push(target.clone());
             self.staged
                 .lock()
                 .unwrap()
@@ -1358,7 +1465,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_bucket_adapter_on_a_paired_linux_head_is_refused_without_staging() {
+    async fn a_paired_linux_head_whose_inference_enrollment_is_detached_is_refused_unstaged() {
         use cairn_common::executor_protocol::{MachineRole, RemotePlatform};
         use cairn_config::fleet::{FleetConfig, InferenceHostBinding, RemoteExecutorConfig};
 
@@ -1404,12 +1511,15 @@ mod tests {
         let worker = orch.clone();
         tokio::task::spawn_blocking(move || {
             let stager = Scripted::default();
-            let result = worker.stage_bucket_adapters(&adapters, &target, ENDPOINT, &stager, None);
+            let result = worker
+                .stage_bucket_adapters(&adapters, &target, ENDPOINT, &stager, None)
+                .map(|staged| staged.uses);
             assert!(stager.staged.lock().unwrap().is_empty());
             assert!(stager.reloads.lock().unwrap().is_empty());
+            assert_eq!(*stager.gated.lock().unwrap(), 0);
             assert!(
                 matches!(&result, Err(DecisionFailure::Unanswerable(reason))
-                    if reason == "linux-head uses a dedicated inference executor; bucket adapters require dedicated staging support"),
+                    if reason == "linux-head cannot take bucket adapters: linux-head's inference-only enrollment linux-serving is not attached"),
                 "{result:?}"
             );
         })
@@ -1437,6 +1547,21 @@ mod tests {
         force: &HashSet<String>,
         deadline: Option<Instant>,
     ) -> Result<Vec<AdapterUse>, DecisionFailure> {
+        let head = AdapterStageTarget::Head {
+            executor: "bginf-studio".into(),
+            colocated_with_runner: true,
+        };
+        run_call_on(orch, adapters, stager, force, deadline, &head)
+    }
+
+    fn run_call_on(
+        orch: &Orchestrator,
+        adapters: &BucketAdapters,
+        stager: &Scripted,
+        force: &HashSet<String>,
+        deadline: Option<Instant>,
+        target: &AdapterStageTarget,
+    ) -> Result<Vec<AdapterUse>, DecisionFailure> {
         let host = host(Some(cairn_inference::profile::Server::Omlx), true);
         let containment = [witness()];
         let call = AdapterCall {
@@ -1447,10 +1572,10 @@ mod tests {
             stager,
             deadline,
             containment: &containment,
+            target,
         };
-        let mut uses = call.journal()?;
-        call.ensure(&mut uses, force)?;
-        Ok(uses)
+        let ensured = call.ensure(force)?;
+        call.journal(&ensured)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1503,6 +1628,114 @@ mod tests {
             assert!(!rows.contains(secret), "a grant reached the journal");
             assert!(!outcome.contains(secret), "a grant reached the outcome");
         }
+    }
+
+    fn dedicated_target() -> AdapterStageTarget {
+        AdapterStageTarget::Dedicated(cairn_fleet::model_room::DedicatedStageTarget {
+            host: "linux-head".into(),
+            general: cairn_fleet::model_room::ColocatedEnrollment {
+                executor_id: "linux-head".into(),
+                device_id: "linux-head-device".into(),
+            },
+            session: cairn_fleet::model_room::InferenceWitnessSession {
+                executor_id: "linux-serving".into(),
+                device_id: "linux-serving-device".into(),
+                generation: 4,
+                build: "b".into(),
+            },
+            colocated_with_runner: true,
+            group: Vec::new(),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn evidence_gone_stale_before_a_stage_mints_nothing_and_sends_nothing() {
+        let (orch, _) = fixture().await;
+        bundle(&orch, "gate", b"weights").await;
+        let adapters = resolved(&orch, "thread-run", URI).await.unwrap();
+        let issued = events(&orch, "issued").await.len();
+        let used = events(&orch, "used").await.len();
+        let worker = orch.clone();
+        let (refused, stager) = tokio::task::spawn_blocking(move || {
+            let stager = Scripted::default();
+            stager.gates.lock().unwrap().push_back(Err(
+                "linux-head cannot keep cells out of its inference directory (stale), so bucket adapters are not staged there".into(),
+            ));
+            let target = dedicated_target();
+            let refused =
+                run_call_on(&worker, &adapters, &stager, &HashSet::new(), None, &target)
+                    .unwrap_err();
+            (refused, stager)
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(&refused, DecisionFailure::Unanswerable(text) if text.contains("(stale)")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            *stager.gated.lock().unwrap(),
+            1,
+            "re-gated before the stage"
+        );
+        assert!(stager.staged.lock().unwrap().is_empty());
+        assert_eq!(events(&orch, "issued").await.len(), issued);
+        assert_eq!(events(&orch, "used").await.len(), used, "nothing was used");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dedicated_stage_names_the_inference_executor_as_holder() {
+        let (orch, _) = fixture().await;
+        bundle(&orch, "gate", b"weights").await;
+        let adapters = resolved(&orch, "thread-run", URI).await.unwrap();
+        let issued_before = events(&orch, "issued").await.len();
+        let worker = orch.clone();
+        let fresh = EdgeWitness {
+            fingerprint: "at the stage".into(),
+            ..witness()
+        };
+        let gate = fresh.clone();
+        let (uses, stager) = tokio::task::spawn_blocking(move || {
+            let stager = Scripted::default();
+            stager.gates.lock().unwrap().push_back(Ok(vec![gate]));
+            let target = dedicated_target();
+            let uses =
+                run_call_on(&worker, &adapters, &stager, &HashSet::new(), None, &target).unwrap();
+            (uses, stager)
+        })
+        .await
+        .unwrap();
+        assert_eq!(uses[0].staged, AdapterStaging::Cold);
+        assert_eq!(*stager.targets.lock().unwrap(), vec![dedicated_target()]);
+        assert_eq!(
+            uses[0].containment,
+            vec![fresh.clone()],
+            "the stage's own gate"
+        );
+        assert_eq!(used_reasons(&orch).await, vec![fresh.describe()]);
+        let holder = uses[0].holder.clone().unwrap();
+        assert_eq!(holder.executor_id, "linux-serving");
+        assert_eq!(holder.generation, 4);
+        assert_eq!(
+            holder.principal,
+            PrincipalRef::Machine {
+                device_id: "linux-serving-device".into()
+            }
+        );
+        let expected = serde_json::to_value(&holder).unwrap();
+        let used = events(&orch, "used").await;
+        let issued = events(&orch, "issued").await;
+        assert!(issued.len() > issued_before);
+        for scope in used.iter().chain(&issued[issued_before..]) {
+            let scope: serde_json::Value = serde_json::from_str(scope).unwrap();
+            assert_eq!(scope["holder"], expected, "{scope}");
+        }
+        let file = stager.staged.lock().unwrap()[0].1[0].clone();
+        let rows = all_rows(&orch).await;
+        assert!(
+            !rows.contains(file.url.expose()),
+            "a grant reached the journal"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

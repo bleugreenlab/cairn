@@ -3044,7 +3044,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 request_id,
                 outcome,
             } => {
-                self.deliver_adapter_staged(executor_id, &request_id, outcome);
+                self.deliver_adapter_staged(executor_id, generation, &request_id, outcome);
                 false
             }
             ExecutorMessage::PeerSourceFailed {

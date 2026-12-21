@@ -404,6 +404,44 @@ pub(crate) struct InferenceHostRoute {
     public_name: String,
     general_device_id: String,
     target: Option<InferenceRoute>,
+    colocated: Vec<ColocatedEnrollment>,
+    ambiguous: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColocatedEnrollment {
+    pub executor_id: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedicatedStageTarget {
+    pub host: String,
+    pub general: ColocatedEnrollment,
+    pub session: InferenceWitnessSession,
+    pub colocated_with_runner: bool,
+    pub group: Vec<ColocatedEnrollment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdapterStageTarget {
+    Head {
+        executor: String,
+        colocated_with_runner: bool,
+    },
+    Dedicated(DedicatedStageTarget),
+}
+
+impl AdapterStageTarget {
+    pub fn colocated_with_runner(&self) -> bool {
+        match self {
+            Self::Head {
+                colocated_with_runner,
+                ..
+            } => *colocated_with_runner,
+            Self::Dedicated(target) => target.colocated_with_runner,
+        }
+    }
 }
 
 pub(crate) type InferenceRoutes = HashMap<String, InferenceHostRoute>;
@@ -861,10 +899,66 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         Ok(rx)
     }
 
-    pub fn is_colocated(&self, executor: &str) -> bool {
+    fn is_colocated_head(&self, executor: &str) -> bool {
         self.connections.lock().values().any(|entry| {
-            entry.colocated && executor_names_match(executor, &executor_public_name(entry))
+            entry.colocated
+                && entry.machine_role != MachineRole::InferenceOnly
+                && executor_names_match(executor, &executor_public_name(entry))
         })
+    }
+
+    pub fn adapter_stage_target(&self, head: &str) -> Result<AdapterStageTarget, String> {
+        let routes = self.inference_routes.lock().unwrap();
+        let Some((general_id, route)) = routes.iter().find(|(id, route)| {
+            executor_names_match(id, head) || executor_names_match(&route.public_name, head)
+        }) else {
+            drop(routes);
+            return Ok(AdapterStageTarget::Head {
+                executor: head.to_string(),
+                colocated_with_runner: self.is_colocated_head(head),
+            });
+        };
+        let target = route
+            .target
+            .as_ref()
+            .ok_or_else(|| format!("{head}'s inference enrollment binding is not valid"))?;
+        if route.ambiguous {
+            return Err(format!(
+                "{head}'s enrolled host carries more than one inference-only enrollment"
+            ));
+        }
+        let connections = self.connections.lock();
+        let entry = connections
+            .get(&target.executor_id)
+            .filter(|entry| target.matches(entry))
+            .ok_or_else(|| {
+                format!(
+                    "{head}'s inference-only enrollment {} is not attached",
+                    target.executor_id
+                )
+            })?;
+        let feature = PeerFeature::DedicatedAdapterStaging;
+        if !entry.peer_protocol.supports(feature) {
+            return Err(format!(
+                "{head}'s inference-only enrollment speaks {}; this needs v{} for {} (it updates when the v{EXECUTOR_PROTOCOL_VERSION} artifact is published)",
+                entry.peer_protocol,
+                feature.since(),
+                feature.describe()
+            ));
+        }
+        let session = InferenceWitnessSession::from_connection(entry).ok_or_else(|| {
+            format!("{head}'s inference-only enrollment reports no build identity")
+        })?;
+        Ok(AdapterStageTarget::Dedicated(DedicatedStageTarget {
+            host: route.public_name.clone(),
+            general: ColocatedEnrollment {
+                executor_id: general_id.clone(),
+                device_id: route.general_device_id.clone(),
+            },
+            session,
+            colocated_with_runner: entry.colocated,
+            group: route.colocated.clone(),
+        }))
     }
 
     pub fn stage_adapter(
@@ -872,30 +966,64 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         executor: &str,
         request: AdapterStageRequest,
     ) -> Result<StageWait, String> {
-        let (executor_id, generation, name, peer, sender) = {
+        if self.has_inference_binding(executor) {
+            return Err(format!(
+                "{executor} serves through its inference-only enrollment, which stages its own adapters"
+            ));
+        }
+        let (executor_id, generation, name, sender) = {
             let connections = self.connections.lock();
             connections
                 .iter()
-                .find(|(_, entry)| executor_names_match(executor, &executor_public_name(entry)))
+                .find(|(_, entry)| {
+                    entry.machine_role != MachineRole::InferenceOnly
+                        && executor_names_match(executor, &executor_public_name(entry))
+                })
                 .map(|(id, entry)| {
                     (
                         id.clone(),
                         entry.generation,
                         executor_public_name(entry),
-                        entry.peer_protocol,
                         entry.sender.clone(),
                     )
                 })
                 .ok_or_else(|| format!("executor {executor} is not attached"))?
         };
-        let feature = PeerFeature::AdapterStaging;
-        if !peer.supports(feature) {
-            return Err(format!(
-                "{name} speaks {peer}; this needs v{} for {} (it updates when the v{EXECUTOR_PROTOCOL_VERSION} artifact is published)",
-                feature.since(),
-                feature.describe()
-            ));
+        self.send_stage(executor_id, generation, name, sender, request)
+    }
+
+    pub fn stage_dedicated_adapter(
+        &self,
+        target: &DedicatedStageTarget,
+        request: AdapterStageRequest,
+    ) -> Result<StageWait, String> {
+        match self.adapter_stage_target(&target.host)? {
+            AdapterStageTarget::Dedicated(current) if current == *target => {}
+            _ => {
+                return Err(format!(
+                    "{}'s inference session or host group changed after its containment was checked, so nothing was sent",
+                    target.host
+                ))
+            }
         }
+        let sender = self.inference_session_sender(&target.session)?;
+        self.send_stage(
+            target.session.executor_id.clone(),
+            target.session.generation,
+            format!("{}'s inference enrollment", target.host),
+            sender,
+            request,
+        )
+    }
+
+    fn send_stage(
+        &self,
+        executor_id: String,
+        generation: u64,
+        name: String,
+        sender: mpsc::UnboundedSender<ExecutorMessage>,
+        request: AdapterStageRequest,
+    ) -> Result<StageWait, String> {
         let request_id = format!("adapter-stage-{}", uuid::Uuid::new_v4());
         let (tx, rx) = oneshot::channel();
         self.peer_weights.stages.lock().unwrap().insert(
@@ -928,14 +1056,14 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     pub fn deliver_adapter_staged(
         &self,
         executor_id: &str,
+        generation: u64,
         request_id: &str,
         outcome: AdapterStageOutcome,
     ) {
         let mut stages = self.peer_weights.stages.lock().unwrap();
-        if stages
-            .get(request_id)
-            .is_some_and(|waiter| waiter.executor_id == executor_id)
-        {
+        if stages.get(request_id).is_some_and(|waiter| {
+            waiter.executor_id == executor_id && waiter.generation == generation
+        }) {
             if let Some(waiter) = stages.remove(request_id) {
                 let _ = waiter.tx.send(Ok(outcome));
             }
@@ -990,6 +1118,7 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     pub fn hydrate_inference_routes(&self, config: &cairn_config::fleet::FleetConfig) {
         let mut routes = self.inference_routes.lock().unwrap();
         let previous = std::mem::take(&mut *routes);
+        let identities = config.enrolled_host_identities();
         for (host, binding) in &config.inference_host_bindings {
             let route = config
                 .bound_inference_executor(host)
@@ -999,6 +1128,31 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
                     executor_id: id.into(),
                     device_id: binding.inference_device_id.clone(),
                 });
+            let inference_id = binding.inference_executor_id.as_str();
+            let group: Vec<&String> = identities
+                .iter()
+                .filter(|(id, identity)| {
+                    !binding.host_identity.is_empty()
+                        && **identity == binding.host_identity
+                        && id.as_str() != inference_id
+                })
+                .map(|(id, _)| id)
+                .collect();
+            let ambiguous = group
+                .iter()
+                .any(|id| config.machine_role(id) == MachineRole::InferenceOnly);
+            let colocated = group
+                .into_iter()
+                .filter_map(|id| {
+                    config
+                        .remote_executors
+                        .get(id)
+                        .map(|enrolled| ColocatedEnrollment {
+                            executor_id: id.clone(),
+                            device_id: enrolled.device_id.clone(),
+                        })
+                })
+                .collect();
             routes.insert(
                 host.clone(),
                 InferenceHostRoute {
@@ -1012,6 +1166,8 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
                         .unwrap_or_else(|| host.clone()),
                     general_device_id: binding.general_device_id.clone(),
                     target: route,
+                    colocated,
+                    ambiguous,
                 },
             );
         }

@@ -379,6 +379,7 @@ impl BucketService<'_> {
             sha256: None,
             size: None,
             content_key: None,
+            holder: None,
         };
         authorize(
             self.orch,

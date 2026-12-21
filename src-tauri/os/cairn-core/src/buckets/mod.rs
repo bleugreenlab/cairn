@@ -26,6 +26,7 @@ use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
 pub use actor::BucketActor;
 pub use commit::Committed;
+pub use events::GrantHolder;
 pub use list::{BucketEntry, BucketListing, BucketSummary, HistoryEntry};
 pub use store::BucketBlobStore;
 pub use tickets::{MintedTicket, Ticket, TicketTarget};
@@ -81,6 +82,7 @@ impl From<cairn_storage::backend::StorageError> for BucketError {
 pub struct BucketService<'a> {
     orch: &'a Orchestrator,
     store: Arc<BucketBlobStore>,
+    holder: Option<GrantHolder>,
 }
 
 impl Orchestrator {
@@ -97,7 +99,16 @@ impl Orchestrator {
 
 impl<'a> BucketService<'a> {
     pub(crate) fn new(orch: &'a Orchestrator, store: Arc<BucketBlobStore>) -> Self {
-        Self { orch, store }
+        Self {
+            orch,
+            store,
+            holder: None,
+        }
+    }
+
+    pub(crate) fn with_holder(mut self, holder: Option<GrantHolder>) -> Self {
+        self.holder = holder;
+        self
     }
 
     pub fn store(&self) -> &Arc<BucketBlobStore> {

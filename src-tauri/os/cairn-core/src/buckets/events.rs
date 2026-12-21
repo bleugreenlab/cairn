@@ -36,6 +36,16 @@ pub(crate) struct GrantScope {
     pub size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder: Option<GrantHolder>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantHolder {
+    pub principal: PrincipalRef,
+    pub executor_id: String,
+    pub generation: u64,
 }
 
 pub(crate) struct GrantEvent<'a> {

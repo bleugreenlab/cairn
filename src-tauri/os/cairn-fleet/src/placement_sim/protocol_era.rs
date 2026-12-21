@@ -43,7 +43,7 @@ pub struct RetiredPeerFeature {
 
 /// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
 /// dropped. Each entry is historical source, read at the last commit that still had the variant.
-pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 25] = [
+pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
     // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
     // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
     // replaced that line with a raise of the minimum to 185 and deleted the variant.
@@ -249,6 +249,14 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 25] = [
         gated_at: "cairn://p/cairn/9983",
         retired_by: "cairn://p/cairn/10139",
         minimum_raised_to: 209,
+    },
+    RetiredPeerFeature {
+        name: "AdapterStaging",
+        since: 210,
+        retired_in: PeerFeature::DedicatedAdapterStaging.since(),
+        gated_at: "cairn://p/cairn/9882",
+        retired_by: "cairn://p/cairn/10337",
+        minimum_raised_to: 210,
     },
 ];
 
@@ -891,6 +899,14 @@ mod tests {
                     "cairn://p/cairn/10139",
                     209
                 ),
+                (
+                    "AdapterStaging",
+                    210,
+                    PeerFeature::DedicatedAdapterStaging.since(),
+                    "cairn://p/cairn/9882",
+                    "cairn://p/cairn/10337",
+                    210
+                ),
             ]
         );
         assert!(RETIRED_PEER_FEATURES
@@ -981,6 +997,7 @@ mod tests {
                     "IdleMemoryFallback": {"arrivals": 0, "seeded_occupants": 0},
                     "ExecutorPrivateRoots": {"arrivals": 0, "seeded_occupants": 0},
                     "ExactScratchContention": {"arrivals": 0, "seeded_occupants": 0},
+                    "AdapterStaging": {"arrivals": 0, "seeded_occupants": 0},
                     "StatedAdmission": {"arrivals": 0, "seeded_occupants": 0},
                     "WholeMemoryCharge": {"arrivals": 0, "seeded_occupants": 0},
                     "WithheldLogins": {"arrivals": 0, "seeded_occupants": 0}},

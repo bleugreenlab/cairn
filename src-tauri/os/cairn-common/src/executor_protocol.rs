@@ -12572,7 +12572,9 @@ pub struct LearnedResourceEstimate {
 /// older executor: that executor drops the frame and never answers, so the
 /// runner sends it none and refuses the decision, saying the head must
 /// update first.
-/// Older executors: gated by [`PeerFeature::AdapterStaging`].
+/// Older executors: raises the minimum to this version, because dedicated
+/// adapter staging would otherwise widen the supported range past
+/// [`MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN`].
 ///
 /// Explicit-only placement changes runner configuration and runner diagnostics.
 /// No executor link message carries the role, name intent, or structural refusal.
@@ -12755,7 +12757,15 @@ pub struct LearnedResourceEstimate {
 /// No protocol bump: the project cache helpers in the executor take Clippy's
 /// lint allowances and an equivalent `inspect_err`. Nothing they send or
 /// accept changes, so an older runner sees the same messages.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 217;
+///
+/// Version 218 (cairn/10337) lets an inference-only executor accept
+/// [`ExecutorMessage::StageAdapter`] for a deployment it serves, writing the
+/// bundle into its own private inference root. No frame or field changes. An
+/// older inference-only executor treats the frame as forbidden and ends its
+/// session, so the runner sends a paired host's inference enrollment no stage,
+/// and mints no grant for one, until it has updated.
+/// Older executors: gated by [`PeerFeature::DedicatedAdapterStaging`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
 #[test]
@@ -12890,7 +12900,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    AdapterStaging,
     ItemFiles,
     NativeDevHomeClaim,
     WorkPolicy,
@@ -12898,11 +12907,11 @@ pub enum PeerFeature {
     WindowsPublisherCorroboration,
     PairedInferenceWitness,
     ProjectCaches,
+    DedicatedAdapterStaging,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::AdapterStaging,
         Self::ItemFiles,
         Self::NativeDevHomeClaim,
         Self::WorkPolicy,
@@ -12910,6 +12919,7 @@ impl PeerFeature {
         Self::WindowsPublisherCorroboration,
         Self::PairedInferenceWitness,
         Self::ProjectCaches,
+        Self::DedicatedAdapterStaging,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12920,7 +12930,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::AdapterStaging => "AdapterStaging",
             Self::ItemFiles => "ItemFiles",
             Self::NativeDevHomeClaim => "NativeDevHomeClaim",
             Self::WorkPolicy => "WorkPolicy",
@@ -12928,13 +12937,13 @@ impl PeerFeature {
             Self::WindowsPublisherCorroboration => "WindowsPublisherCorroboration",
             Self::PairedInferenceWitness => "PairedInferenceWitness",
             Self::ProjectCaches => "ProjectCaches",
+            Self::DedicatedAdapterStaging => "DedicatedAdapterStaging",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::AdapterStaging => "bucket adapter staging",
             Self::ItemFiles => "per-item input files",
             Self::NativeDevHomeClaim => "executor-side native dev home claims",
             Self::WorkPolicy => "executor work policy reconciliation",
@@ -12942,6 +12951,7 @@ impl PeerFeature {
             Self::WindowsPublisherCorroboration => "Windows publisher isolation corroboration",
             Self::PairedInferenceWitness => "paired Linux inference witness operations",
             Self::ProjectCaches => "immutable project caches",
+            Self::DedicatedAdapterStaging => "dedicated inference adapter staging",
         }
     }
 }
@@ -13066,23 +13076,23 @@ mod peer_protocol_tests {
     }
 
     #[test]
-    fn peer_wire_boundary_admits_v209_and_decodes_frames() {
+    fn peer_wire_boundary_admits_v210_and_decodes_frames() {
         let hello = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v209/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v210/hello.json"
         ));
         let claim = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v209/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v210/claim_report.json"
         ));
         let result = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v209/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v210/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v209 Hello decodes as a Hello");
+            panic!("a v210 Hello decodes as a Hello");
         };
-        assert_eq!(protocol_version, 209);
+        assert_eq!(protocol_version, 210);
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         let peer = PeerProtocol::accept(protocol_version).unwrap();
         assert_eq!(peer.version(), protocol_version);
@@ -13101,14 +13111,14 @@ mod peer_protocol_tests {
         assert!(PeerProtocol::CURRENT.supports(PeerFeature::WindowsPublisherCorroboration));
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v209"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v210"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v209 batch Result decodes as a completed outcome");
+            panic!("a v210 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -13172,6 +13182,21 @@ mod peer_protocol_tests {
             panic!("a v208 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, 208);
+        assert!(PeerProtocol::accept(protocol_version).is_none());
+    }
+
+    #[test]
+    fn peer_wire_boundary_rejects_retired_v209_hello() {
+        let hello = captured_frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v209/hello.json"
+        ));
+        let ExecutorMessage::Hello {
+            protocol_version, ..
+        } = decode_executor_message(&hello).unwrap()
+        else {
+            panic!("a v209 Hello decodes as a Hello");
+        };
+        assert_eq!(protocol_version, 209);
         assert!(PeerProtocol::accept(protocol_version).is_none());
     }
 

@@ -1,0 +1,7 @@
+{
+  "description": "Derived from v209: v210 bucket adapter staging adds stage frames and outcomes, not required fields on these frames.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v210"
+  }
+}

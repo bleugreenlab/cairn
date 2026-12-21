@@ -2,6 +2,8 @@ use cairn_common::executor_protocol::{
     EdgeId, EdgeRequirement, ExecutorInspection, MaximumDisposition, WorkloadEnvelope,
 };
 
+use cairn_fleet::model_room::{AdapterStageTarget, DedicatedStageTarget, InferenceWitnessSession};
+
 use crate::orchestrator::Orchestrator;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -195,6 +197,104 @@ async fn refresh_paired_linux(orch: &Orchestrator, host: &str) -> Result<(), Str
 }
 
 async fn paired_linux_refused(orch: &Orchestrator, host: &str) -> Result<EdgeWitness, String> {
+    paired_linux_witness(orch, host)
+        .await
+        .map(|paired| paired.witness)
+}
+
+pub(crate) struct PairedReadWitness {
+    pub witness: EdgeWitness,
+    pub general: InferenceWitnessSession,
+    pub inference: InferenceWitnessSession,
+}
+
+pub(crate) async fn paired_host_containment(
+    orch: &Orchestrator,
+    target: &DedicatedStageTarget,
+) -> Result<Vec<EdgeWitness>, String> {
+    let paired = paired_linux_witness(orch, &target.host).await;
+    let inspections = orch.fleet.inspect_executors(cairn_fleet::unix_time_ms());
+    let witnesses = host_group_containment(target, &inspections, paired)?;
+    match orch.fleet.adapter_stage_target(&target.host)? {
+        AdapterStageTarget::Dedicated(current) if current == *target => Ok(witnesses),
+        _ => Err(format!(
+            "{}'s inference pairing changed while its containment was checked",
+            target.host
+        )),
+    }
+}
+
+pub(crate) fn host_group_containment(
+    target: &DedicatedStageTarget,
+    inspections: &[ExecutorInspection],
+    paired: Result<PairedReadWitness, String>,
+) -> Result<Vec<EdgeWitness>, String> {
+    let host = &target.host;
+    let mut problems = Vec::new();
+    let mut witnesses = Vec::new();
+    let paired = match paired {
+        Ok(paired) if paired.inference != target.session => {
+            problems.push(format!(
+                "{host}: the inference session is not the one its read witness measured"
+            ));
+            None
+        }
+        Ok(paired) => Some(paired),
+        Err(problem) => {
+            problems.push(problem);
+            None
+        }
+    };
+    if !target.group.contains(&target.general) {
+        problems.push(format!(
+            "{host}: its General enrollment is not in the enrolled host group"
+        ));
+    }
+    for member in &target.group {
+        let id = &member.executor_id;
+        let Some(inspection) = inspections.iter().find(|inspection| {
+            inspection.health.identity.executor_id == *id
+                && inspection.health.identity.device_id == member.device_id
+        }) else {
+            problems.push(format!(
+                "{id} is enrolled on {host} but not attached, so its containment is unmeasured"
+            ));
+            continue;
+        };
+        match edge_refused(inspection, EdgeId::KernelTlsAttach) {
+            Ok(witness) => witnesses.push(witness),
+            Err(problem) => problems.push(problem),
+        }
+        if *member != target.general {
+            problems.push(format!(
+                "{id} is enrolled on {host} and has no paired inference read witness"
+            ));
+            continue;
+        }
+        match &paired {
+            Some(paired)
+                if paired.general.executor_id == *id
+                    && paired.general.device_id == member.device_id =>
+            {
+                witnesses.push(paired.witness.clone());
+            }
+            Some(_) => problems.push(format!(
+                "{host}: the read witness measured a reader other than {id}"
+            )),
+            None => {}
+        }
+    }
+    if problems.is_empty() {
+        Ok(witnesses)
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+async fn paired_linux_witness(
+    orch: &Orchestrator,
+    host: &str,
+) -> Result<PairedReadWitness, String> {
     use cairn_common::executor_protocol::LinuxInferenceWitnessReply;
     use sha2::{Digest, Sha256};
 
@@ -267,12 +367,16 @@ async fn paired_linux_refused(orch: &Orchestrator, host: &str) -> Result<EdgeWit
     ))
     .map_err(|error| format!("encode paired witness scope: {error}"))?;
     orch.fleet.validate_paired_linux_sessions(host, &evidence)?;
-    Ok(EdgeWitness {
-        edge: EdgeId::ExecutorInferenceRead,
-        executor_build_id: evidence.general.build,
-        boot_generation: evidence.target.boot_id,
-        fingerprint: format!("{:x}", Sha256::digest(scope)),
-        measured_at_unix_ms,
+    Ok(PairedReadWitness {
+        witness: EdgeWitness {
+            edge: EdgeId::ExecutorInferenceRead,
+            executor_build_id: evidence.general.build.clone(),
+            boot_generation: evidence.target.boot_id,
+            fingerprint: format!("{:x}", Sha256::digest(scope)),
+            measured_at_unix_ms,
+        },
+        general: evidence.general,
+        inference: evidence.inference,
     })
 }
 
@@ -424,6 +528,206 @@ mod tests {
             containment.current_fingerprints[0].fingerprint = None;
         }
         assert!(edge_refused(&uncomputable, EDGE).is_err());
+    }
+
+    const TLS: EdgeId = EdgeId::KernelTlsAttach;
+    const HOST: &str = "linux-head";
+    const SERVING: &str = "linux-serving";
+
+    fn tls_refused() -> EdgeDisposition {
+        let definition = TLS.definition();
+        EdgeDisposition::Refused {
+            scope: PositiveScope {
+                executor_build_id: "b".into(),
+                boot_generation: "g".into(),
+                platform: RemotePlatform::LinuxX86_64,
+                process_class: definition.key.process_class,
+                carrier: definition.key.carrier,
+                policy_mode: definition.key.policy_mode,
+                probe_version: ProbeVersion::V1,
+                claim_revision: definition.claim_revision,
+                invalidation_fingerprint: Fingerprint {
+                    algorithm: FingerprintAlgorithm::Sha256,
+                    digest: "f".into(),
+                    inputs: definition.invalidation_inputs.to_vec(),
+                },
+            },
+            observed: observed(),
+        }
+    }
+
+    fn member(id: &str, tls: EdgeDisposition) -> ExecutorInspection {
+        let definition = TLS.definition();
+        let mut inspection = crate::resource_support::executors::testing::inspection(id, false);
+        inspection.health.identity.executor_id = id.into();
+        inspection.health.identity.device_id = format!("{id}-device");
+        inspection.protocol_version = Some(EXECUTOR_PROTOCOL_VERSION);
+        inspection.health.advertisement.capabilities.containment = Some(ContainmentObservations {
+            signed_in_accounts: Vec::new(),
+            executor_build_id: "b".into(),
+            boot_generation: "g".into(),
+            platform: Some(RemotePlatform::LinuxX86_64),
+            current_fingerprints: vec![EdgeFingerprint {
+                edge: TLS,
+                fingerprint: Some(Fingerprint {
+                    algorithm: FingerprintAlgorithm::Sha256,
+                    digest: "f".into(),
+                    inputs: definition.invalidation_inputs.to_vec(),
+                }),
+            }],
+            observations: vec![EdgeObservation {
+                edge: TLS,
+                disposition: tls,
+                observed_at_unix_ms: 7,
+            }],
+        });
+        inspection
+    }
+
+    fn enrollment(id: &str) -> cairn_fleet::model_room::ColocatedEnrollment {
+        cairn_fleet::model_room::ColocatedEnrollment {
+            executor_id: id.into(),
+            device_id: format!("{id}-device"),
+        }
+    }
+
+    fn session(id: &str, generation: u64) -> InferenceWitnessSession {
+        InferenceWitnessSession {
+            executor_id: id.into(),
+            device_id: format!("{id}-device"),
+            generation,
+            build: "b".into(),
+        }
+    }
+
+    fn target(group: &[&str]) -> DedicatedStageTarget {
+        DedicatedStageTarget {
+            host: HOST.into(),
+            general: enrollment(HOST),
+            session: session(SERVING, 1),
+            colocated_with_runner: false,
+            group: group.iter().map(|id| enrollment(id)).collect(),
+        }
+    }
+
+    fn read_witness() -> EdgeWitness {
+        EdgeWitness {
+            edge: EDGE,
+            executor_build_id: "b".into(),
+            boot_generation: "boot".into(),
+            fingerprint: "paired".into(),
+            measured_at_unix_ms: 9,
+        }
+    }
+
+    fn paired() -> Result<PairedReadWitness, String> {
+        Ok(PairedReadWitness {
+            witness: read_witness(),
+            general: session(HOST, 3),
+            inference: session(SERVING, 1),
+        })
+    }
+
+    #[test]
+    fn every_colocated_non_inference_enrollment_must_hold_both_current_refusals() {
+        let general = member(HOST, tls_refused());
+        let witnesses =
+            host_group_containment(&target(&[HOST]), std::slice::from_ref(&general), paired())
+                .unwrap();
+        assert_eq!(
+            witnesses,
+            vec![edge_refused(&general, TLS).unwrap(), read_witness()]
+        );
+
+        let extra = member("linux-ci", tls_refused());
+        let refused = host_group_containment(
+            &target(&["linux-ci", HOST]),
+            &[general.clone(), extra],
+            paired(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains(
+                "linux-ci is enrolled on linux-head and has no paired inference read witness"
+            ),
+            "{refused}"
+        );
+
+        let refused = host_group_containment(
+            &target(&["linux-ci", HOST]),
+            std::slice::from_ref(&general),
+            paired(),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("linux-ci is enrolled on linux-head but not attached"),
+            "{refused}"
+        );
+
+        let degraded = member(
+            HOST,
+            EdgeDisposition::Unmeasured {
+                reason: "no floor".into(),
+            },
+        );
+        let refused = host_group_containment(&target(&[HOST]), &[degraded], paired()).unwrap_err();
+        assert!(refused.starts_with(HOST), "{refused}");
+    }
+
+    #[test]
+    fn a_stale_mismatched_or_absent_read_witness_refuses() {
+        let general = member(HOST, tls_refused());
+        let stale = host_group_containment(
+            &target(&[HOST]),
+            std::slice::from_ref(&general),
+            Err("linux-head: paired inference read observation is stale".into()),
+        )
+        .unwrap_err();
+        assert!(stale.contains("is stale"), "{stale}");
+
+        let mut replaced = paired().unwrap();
+        replaced.inference = session(SERVING, 2);
+        let refused = host_group_containment(
+            &target(&[HOST]),
+            std::slice::from_ref(&general),
+            Ok(replaced),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("not the one its read witness measured"),
+            "{refused}"
+        );
+
+        let mut other_reader = paired().unwrap();
+        other_reader.general = session("linux-ci", 3);
+        let refused = host_group_containment(
+            &target(&[HOST]),
+            std::slice::from_ref(&general),
+            Ok(other_reader),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("a reader other than linux-head"),
+            "{refused}"
+        );
+
+        let refused = host_group_containment(&target(&[]), &[general], paired()).unwrap_err();
+        assert!(
+            refused.contains("not in the enrolled host group"),
+            "{refused}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_paired_host_without_a_current_observation_is_refused() {
+        let (orch, _) = crate::buckets::tests::fixture().await;
+        let refused = paired_host_containment(&orch, &target(&[HOST]))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("no current paired inference read observation"),
+            "{refused}"
+        );
     }
 
     #[test]

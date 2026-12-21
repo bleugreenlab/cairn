@@ -176,6 +176,7 @@ impl BucketService<'_> {
             sha256: None,
             size: None,
             content_key: None,
+            holder: self.holder.clone(),
         };
         self.store.tickets().insert(
             &token,

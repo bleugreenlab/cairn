@@ -1136,10 +1136,10 @@ impl Orchestrator {
                 route: &route,
                 handle: &adapters.handle,
             };
-            let (uses, containment) =
+            let staged =
                 self.stage_bucket_adapters(adapters, &host, &endpoint, &stager, ask.deadline)?;
-            adapter_uses = uses;
-            staging = Some((adapters, host, endpoint, containment));
+            adapter_uses = staged.uses;
+            staging = Some((adapters, host, endpoint, staged.containment, staged.target));
         }
         let send = || {
             cairn_models::decide::decide(
@@ -1156,7 +1156,7 @@ impl Orchestrator {
         };
         let mut result = send();
         let restage: HashSet<String> = match (&result, &staging) {
-            (Err(error), Some((adapters, _, _, _))) => {
+            (Err(error), Some((adapters, _, _, _, _))) => {
                 let ours = adapters.keys();
                 cairn_models::decide::missing_adapters(error)
                     .unwrap_or_default()
@@ -1166,7 +1166,7 @@ impl Orchestrator {
             }
             _ => HashSet::new(),
         };
-        if let (false, Some((adapters, host, endpoint, containment))) =
+        if let (false, Some((adapters, host, endpoint, containment, target))) =
             (restage.is_empty(), &staging)
         {
             let stager = FleetStager {
@@ -1182,8 +1182,9 @@ impl Orchestrator {
                 stager: &stager,
                 deadline: ask.deadline,
                 containment,
+                target,
             }
-            .ensure(&mut adapter_uses, &restage)?;
+            .restage(&mut adapter_uses, &restage)?;
             result = send();
         }
         // What a real decision reveals about the model is kept, so the next
