@@ -12682,6 +12682,10 @@ pub struct LearnedResourceEstimate {
 /// serialize a literal jobs count behind `env`; it enforces the conservative
 /// hold locally rather than granting unpriced parallelism.
 ///
+/// The executor's recorded teardown failure is typed explicitly so it compiles
+/// on Windows, where nothing records one. It is the same optional string as
+/// before on every platform, so no peer sees a different field or value.
+///
 /// Version 215 (cairn/9942) carries Windows process-token and inventory evidence
 /// used to corroborate publisher isolation. Older executors still take ordinary work.
 /// Older executors: gated by [`PeerFeature::WindowsPublisherCorroboration`].
