@@ -34,10 +34,6 @@ async fn failed_child_finalize_wakes_once_and_delivers_failure_to_idle_coordinat
     let db = Arc::new(db);
     let (orch, _recorder) = orchestrator(&temp, db.clone());
 
-    // This is the production failed-start sequence: finalize marks the turn/run failed,
-    // recompute emits Resolved, then the turn-end edge observes the same terminal
-    // issue and emits Resolved again. Durable fingerprint dedupe must collapse the
-    // second emit.
     finalize_run(&orch, "child-run", RunStatus::Crashed);
 
     assert_eq!(

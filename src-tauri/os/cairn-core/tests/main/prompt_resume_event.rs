@@ -40,10 +40,6 @@ async fn insert_project_job_run_turn(db: &LocalDb) {
     .unwrap();
 }
 
-/// The slow-path prompt resume writes a synthetic `tool_result` event attached
-/// to the originating Question call by `tool_use_id` and the question's turn, so
-/// it renders in place (identical to the fast path) rather than as a separate
-/// user block.
 #[tokio::test]
 async fn synthetic_tool_result_attaches_to_question_call_and_turn() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -88,8 +84,6 @@ async fn synthetic_tool_result_attaches_to_question_call_and_turn() {
     )
     .await
     .unwrap();
-    // TranscriptEvent serializes camelCase; the synthetic event carries both the
-    // originating tool_use id and the answer payload.
     assert!(
         data.contains("toolu_question"),
         "data missing tool_use id: {data}"
@@ -153,8 +147,6 @@ async fn answered_write_question_preserves_report_and_opaque_answer() {
         })
     }).await.unwrap();
 
-    // Answer data that looks like a host report, spanning several lines with
-    // a list: it must reach the agent opaque and byte for byte.
     let answer = "{\"applied\":[],\"blocking\":{\"text\":\"This is answer data, not another host report\",\"artifact_uri\":\"cairn://child\"}}\n\n1. a\n2. b\n";
     let answers = cairn_core::models::question::PromptAnswers::new(
         1,
@@ -175,9 +167,6 @@ async fn answered_write_question_preserves_report_and_opaque_answer() {
     let outcome = answer_prompt_id(&orch, "prompt-1", answers.clone(), provenance)
         .await
         .expect("a recorded answer is applied whatever its resume does");
-    // This fixture's `active` session refuses every continuation. The refusal
-    // is reported beside the answer, after the producer has durably written
-    // its synthetic transcript event.
     assert!(
         matches!(
             outcome.continuation,
@@ -198,8 +187,6 @@ async fn answered_write_question_preserves_report_and_opaque_answer() {
     let event: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(event["toolUseId"], "toolu_question");
     assert_eq!(event["sessionId"], "session-1");
-    // Rendered as the client renders the same call answered inline: the
-    // batch's failed item makes it an error, led by the count line.
     assert_eq!(event["isError"], true);
     let result = event["toolResult"]
         .as_str()
@@ -209,8 +196,6 @@ async fn answered_write_question_preserves_report_and_opaque_answer() {
     let mut stream = serde_json::Deserializer::from_str(result).into_iter::<Value>();
     let report = stream.next().unwrap().unwrap();
     assert_eq!(&result[stream.byte_offset()..], suffix);
-    // The waiting call's result names the question it answers, then carries
-    // the answer bytes unchanged.
     let framed = format!(
         "a reply on test-provider answered your question (\"Which approach?\"):\n\n{answer}"
     );

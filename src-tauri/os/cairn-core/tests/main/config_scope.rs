@@ -1,6 +1,3 @@
-//! Tests for config scope mutation: copying agents, skills, and recipes
-//! between workspace and project scope through the canonical copy primitive.
-
 use crate::common;
 
 use std::path::PathBuf;
@@ -231,9 +228,6 @@ impl ConfigKind {
     }
 }
 
-/// copy-from-existing (behavior #3): a workspace source copies into the project
-/// under a NEW id as an independent additive artifact, and under the SAME id as
-/// a project shadow. The source stays put in both cases (hard copy, no move).
 async fn assert_copy_from_workspace_source(kind: ConfigKind) {
     let ctx = test_config_orchestrator().await;
     kind.write_workspace(&ctx, "src", "Source");
@@ -263,8 +257,6 @@ async fn assert_copy_from_workspace_source(kind: ConfigKind) {
     assert!(kind.project_path(&ctx, "src").exists(), "{kind:?}");
 }
 
-/// The target_exists guard: copying onto an id that already exists at the target
-/// scope errors rather than clobbering it.
 async fn assert_copy_rejects_existing_target(kind: ConfigKind) {
     let ctx = test_config_orchestrator().await;
     kind.write_workspace(&ctx, "src", "Source");

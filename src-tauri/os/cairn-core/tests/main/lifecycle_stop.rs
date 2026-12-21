@@ -47,11 +47,6 @@ async fn insert_project_job_run_turn(db: &LocalDb, turn_state: &str) {
     .unwrap();
 }
 
-/// cairn/6205 through the operator Stop entry point: the stop cancels the
-/// run's waits before any batch process has ended, so a batch that can write
-/// the branch is left a `running` detached row that holds it until the batch
-/// settles. A verdict-only machine batch keeps its lifecycle row for result
-/// delivery, but never holds the branch.
 #[tokio::test]
 async fn stop_session_keeps_a_committing_batchs_branch_hold() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -340,9 +335,6 @@ async fn insert_issue_job_run_turn(db: &LocalDb, project_id: &str) {
     .unwrap();
 }
 
-/// A user marking an issue terminal must not be refused while an agent runs:
-/// the issue reaches its terminal state and the live run's turn is cancelled
-/// so teardown can clean up without stranding the agent.
 #[tokio::test]
 async fn marking_issue_closed_stops_active_runs() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -404,8 +396,6 @@ async fn insert_issue_with_job(db: &LocalDb, project_id: &str, job_status: &str)
     .unwrap();
 }
 
-/// A recipe/coordinator terminal resolution must see a running job on the issue
-/// as live work so it refuses rather than resolving out from under it.
 #[tokio::test]
 async fn live_work_includes_a_running_job() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -424,8 +414,6 @@ async fn live_work_includes_a_running_job() {
     assert!(live_work[0].is_started());
 }
 
-/// Once the issue's jobs are terminal, nothing is live and the resolution may
-/// proceed with no confirmation.
 #[tokio::test]
 async fn live_work_is_empty_when_jobs_are_complete() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -514,9 +502,6 @@ async fn stop_session_cancels_pending_turn_missing_from_process_map() {
     );
 }
 
-/// Recovery terminalization is a durable boundary, not merely process cleanup.
-/// Even if an unrelated panic poisoned the in-memory process registry, the
-/// predecessor must not remain live/open and block its recovery successor.
 #[tokio::test]
 async fn kill_session_finalizes_after_process_registry_poisoning() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -620,9 +605,6 @@ async fn watchdog_arm_failure_crashes_run_and_does_not_complete_turn() {
     );
 }
 
-/// cairn/4634: a deliberate kill never records the turn it cut off as a
-/// completion, and never as a crash. Each exit reason settles a turn still
-/// running by who killed it.
 #[tokio::test]
 async fn a_kill_settles_the_turn_it_cut_off_by_its_exit_reason() {
     for (exit_reason, expected) in [
@@ -690,8 +672,6 @@ async fn stop_session_fails_pending_run_tool_result() {
     );
 }
 
-/// The common case — an idle runner restarting — must cost nothing and report
-/// nothing, so the shutdown log stays quiet unless agents were actually stopped.
 #[tokio::test]
 async fn host_shutdown_with_no_agents_is_a_silent_no_op() {
     let (_temp, orch) = common::test_orchestrator().await;

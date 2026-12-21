@@ -1,11 +1,3 @@
-//! Diagnostic probe: per-event storage breakdown for a (copied) Cairn
-//! database. Prints stub/blob/decompressed sizes and a content head per
-//! event so archival byte totals can be attributed to specific events.
-//! Copy the full MVCC file set ({.db, -wal, -log}) of an idle instance
-//! before pointing this at it; never open a live database.
-//!
-//! Usage: cargo run -p cairn-core --example dump_event_sizes -- /path/to/db
-
 use cairn_codec::codec::{decompress, CODEC_ZSTD_V1};
 use cairn_db::turso::{Builder, Value};
 

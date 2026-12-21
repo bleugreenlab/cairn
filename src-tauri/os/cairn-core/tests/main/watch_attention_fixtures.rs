@@ -1,6 +1,3 @@
-//! Fixtures `watch_attention` shares between cairn-core's and cairn-resources' test
-//! binaries; each compiles this file, using what its own tests need.
-
 #![allow(dead_code, unused_imports)]
 
 use cairn_core_base::storage::DbError;
@@ -39,16 +36,6 @@ pub async fn set_status(db: &LocalDb, issue_id: &str, status: &str, updated_at: 
     .unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Open-PR idle wake — a builder that finished and opened a PR must wake `watch`
-// even when the attention projection is still `none` (GitHub mergeability /
-// check / review state unknown right after the PR is opened).
-// ---------------------------------------------------------------------------
-
-/// Seed an `(execution, job, open merge_request, /pr artifact)` chain for an
-/// issue. The merge_request's GitHub fields are left NULL — the unknown-state
-/// case the attention projection deliberately leaves as `none`. `mr_updated_at`
-/// drives the cursor gate in the catch-up read.
 pub async fn seed_open_pr(
     db: &LocalDb,
     project_id: &str,
@@ -97,8 +84,6 @@ pub async fn seed_open_pr(
                 ],
             )
             .await?;
-            // Open PR with unknown GitHub state (github_mergeable / github_review
-            // / checks_status all NULL) — the reported bug scenario.
             conn.execute(
                 "INSERT INTO merge_requests (
                     id, job_id, project_id, issue_id, title, source_branch, target_branch,
@@ -114,7 +99,6 @@ pub async fn seed_open_pr(
                 ],
             )
             .await?;
-            // The builder's /pr artifact so the resolved URI is .../builder/pr.
             conn.execute(
                 "INSERT INTO artifacts (id, job_id, artifact_type, data, version, output_name, created_at, updated_at)
                  VALUES (?1, ?2, 'pull_request', '{}', 1, 'pr', 1, 1)",

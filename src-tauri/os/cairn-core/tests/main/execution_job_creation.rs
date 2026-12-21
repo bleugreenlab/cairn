@@ -1,5 +1,3 @@
-//! Integration tests for execution snapshot job materialization.
-
 use crate::common;
 
 use std::collections::{HashMap, HashSet};
@@ -129,9 +127,6 @@ fn node_ids(jobs: &[Job]) -> HashSet<String> {
         .collect()
 }
 
-/// The packet a thread's session writes when it delegates a task, already
-/// materialized onto `agent_node_id` — the state the DAG expander leaves behind
-/// just before job creation runs.
 fn delegated_packet(parent_job_id: &str, agent_node_id: &str) -> DelegatedWorkPacket {
     DelegatedWorkPacket {
         id: "packet-1".to_string(),
@@ -168,16 +163,6 @@ fn delegated_packet(parent_job_id: &str, agent_node_id: &str) -> DelegatedWorkPa
     }
 }
 
-/// A task delegated by a thread's session belongs to that thread, and the proof
-/// is the query the thread pane actually consumes.
-///
-/// `list_jobs_for_thread` selects on `jobs.thread_id` alone, so a task created
-/// without it is not merely mislabeled — it cannot appear in the thread's task
-/// rollup, cannot be opened as a tab, and contributes nothing to the thread's
-/// status or artifacts. Nothing stamped that column for a delegated child
-/// (CAIRN-3861), and asserting on the INSERT alone would not have caught it:
-/// the delegating parent is named by the packet, not by the execution graph the
-/// insert derives its `parent_job_id` from.
 #[tokio::test]
 async fn a_task_delegated_by_a_thread_session_is_listed_under_that_thread() {
     let (_temp, db) = common::migrated_db().await;
@@ -186,8 +171,6 @@ async fn a_task_delegated_by_a_thread_session_is_listed_under_that_thread() {
     let execution_id = "execution-thread";
     let agent_node_id = "delegated-packet-1-agent";
 
-    // The thread and its branchless session job, exactly as `ensure_thread_session`
-    // mints them: no execution, no issue, the reserved `thread` segment.
     db.execute(
         "INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
          VALUES ('th', ?1, 'general', 'active', 'none', 1, 1)",
@@ -204,8 +187,6 @@ async fn a_task_delegated_by_a_thread_session_is_listed_under_that_thread() {
     .await
     .unwrap();
 
-    // Delegation books its packets in a synthetic, issue-less execution whose
-    // graph holds only the materialized task — the session owns no node in it.
     let mut snapshot = snapshot(
         &project_id,
         vec![

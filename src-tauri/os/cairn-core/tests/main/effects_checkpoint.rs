@@ -1,5 +1,3 @@
-//! Integration tests for checkpoint outcome effects.
-
 use crate::common;
 
 use std::sync::Arc;
@@ -44,10 +42,6 @@ async fn test_context() -> TestContext {
 
 async fn insert_job(db: &LocalDb, id: &str, status: &str) {
     let project_id = common::create_project(db, &format!("CP{}", &id[id.len() - 1..])).await;
-    // Seed a single-node checkpoint execution so the job is recipe-backed.
-    // Standalone (execution-less) jobs were retired, so approval now derives
-    // Complete through the execution sweep's checkpoint gate rather than a
-    // special-cased single-job path.
     let exec_id = format!("exec-{id}");
     insert_checkpoint_execution(db, &exec_id).await;
     let now = chrono::Utc::now().timestamp();
@@ -91,11 +85,6 @@ async fn insert_job(db: &LocalDb, id: &str, status: &str) {
     .unwrap();
 }
 
-/// Seed a running execution whose recipe is a `checkpoint` node (`ckpt`) gated
-/// behind a trigger. The trigger edge makes the checkpoint DAG-ready without a
-/// seeded upstream job; a checkpoint node's gate then resolves from artifact
-/// confirmation, so confirming the job's artifact derives Complete through the
-/// ordinary execution sweep.
 async fn insert_checkpoint_execution(db: &LocalDb, exec_id: &str) {
     let snapshot = serde_json::json!({
         "recipe": {
@@ -166,11 +155,6 @@ async fn job_status(db: &LocalDb, id: &str) -> String {
     .unwrap()
 }
 
-// Approve records the resolution fact (artifact.confirmed) and recomputes the
-// job's derived status. Follow-on effects are emitted inline rather than
-// returned, so these assert on the derived status. (Lifecycle/wake emission on
-// the execution path is covered by the cascade tests in transitions.rs.)
-
 #[tokio::test]
 async fn approve_job_derives_complete() {
     let ctx = test_context().await;
@@ -183,9 +167,6 @@ async fn approve_job_derives_complete() {
 
 #[tokio::test]
 async fn continue_sessionless_checkpoint_errors_and_stays_blocked() {
-    // A command checkpoint job is blockable but has no agent session. Continue
-    // must reject cleanly without flipping it to a sessionless Running — it
-    // stays Blocked, resolvable by Confirm.
     let ctx = test_context().await;
     insert_job(&ctx.db, "job-4", "blocked").await;
 

@@ -1,19 +1,9 @@
-//! Regression tests for the issue attention/status recompute over PRs.
-//!
-//! A non-terminal merge request is user-actionable even when its PR action run is
-//! no longer the durable blocked row. Mergeability/review/check metadata does not
-//! change the attention category; only terminal PR status releases it.
-
 use crate::common;
 
 use cairn_core::transitions::outcome::recompute_issue_status_conn;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// Seed `(project, issue, running execution, complete builder job, open PR)`.
-/// The PR's GitHub state fields are caller-supplied so each test can model a
-/// distinct mergeability / review / checks combination. `None` columns model
-/// the unknown state right after a PR is opened.
 async fn seed_issue_with_pr(
     db: &LocalDb,
     pr_status: &str,
@@ -121,9 +111,6 @@ async fn recompute_and_read(db: &LocalDb, issue_id: &str) -> (String, String) {
 
 #[tokio::test]
 async fn open_pr_with_unknown_github_state_needs_approval() {
-    // The crux of CAIRN-2294: a just-opened PR whose mergeability / review /
-    // checks are still unknown must keep the issue waiting so parent/coordinator
-    // wakes continue until the PR itself reaches a terminal state.
     let (_temp, db) = common::migrated_db().await;
     let issue_id = seed_issue_with_pr(&db, "open", None, None, None).await;
     let (attention, status) = recompute_and_read(&db, &issue_id).await;

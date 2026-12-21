@@ -1,5 +1,3 @@
-//! Provider refusals are durable unfinished work, not successful turn endings.
-
 use crate::common;
 use cairn_core::credentials::{ClaudeAuth, CredentialStore};
 use cairn_core::internal::agent_process::process::AgentProcessState;
@@ -33,8 +31,6 @@ const OBSERVED_AT: i64 = 1788545269;
 const RESET_AT: i64 = 1788547200;
 const LIMIT: &str = "You've hit your session limit · resets 2:40pm (America/New_York)";
 
-// The stock recorder ends stdout immediately. Holding EOF until the fixture
-// releases it prevents a fake process exit racing the Result being asserted.
 struct RecordedProcesses {
     recorder: RecordingProcessSpawner,
     stdout_guards: Arc<Mutex<Vec<mpsc::Sender<()>>>>,
@@ -116,8 +112,6 @@ fn orchestrator(temp: &TempDir, db: Arc<LocalDb>) -> (Orchestrator, RecordedProc
     orchestrator_with_credential(temp, db, Some(ClaudeAuth::ApiKey("test-key".to_string())))
 }
 
-/// [`orchestrator`], with the account made optional so one test can exercise a
-/// launch refused after the hold claims its successor but before spawning.
 fn orchestrator_with_credential(
     temp: &TempDir,
     db: Arc<LocalDb>,
@@ -182,8 +176,6 @@ fn build_orchestrator(
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
     std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
 
-    // A planted managed release, so the launch never waits on an install. The
-    // recording spawner never executes it.
     let process_state = Arc::new(AgentProcessState::default());
     let managed =
         cairn_models::managed::testing::tools_with_claude(&temp.path().join("managed"), "exit 0");
@@ -221,8 +213,6 @@ async fn fixture() -> (TempDir, Arc<LocalDb>, Orchestrator, RecordedProcesses) {
     (temp, db, orch, recorder)
 }
 
-/// [`fixture`], with subscription support, so a signed-in managed Claude
-/// account can launch rather than being refused as a test build refuses it.
 async fn subscribed_fixture() -> (
     TempDir,
     Arc<LocalDb>,
@@ -322,9 +312,6 @@ async fn hold(orch: &Orchestrator, db: &Arc<LocalDb>, text: &str) -> ProviderLim
     holds.into_iter().next().unwrap()
 }
 
-// The yield and its hold are one transaction. With head ownership broken, the
-// hold refuses after the yield statement already ran inside that transaction, so
-// a non-atomic implementation would leave a provider-yielded head with no hold.
 #[tokio::test]
 async fn a_failed_hold_write_never_leaves_an_unowned_provider_yield() {
     let (_temp, db, orch, _recorder) = fixture().await;
@@ -350,7 +337,6 @@ async fn a_failed_hold_write_never_leaves_an_unowned_provider_yield() {
         0,
         "no provider-yielded head may exist without an active hold"
     );
-    // The refused turn is unfinished and resumable, not a completion.
     assert_eq!(
         text(&db, "SELECT state FROM turns WHERE id=?1", "turn").await,
         "interrupted"
@@ -445,9 +431,6 @@ async fn turns(db: &LocalDb) -> i64 {
     common::scalar_i64_by_id(db, "SELECT COUNT(*) FROM turns WHERE job_id=?1", "a").await
 }
 
-// Enqueue and promotion are separate production boundaries. Observe the durable
-// admission result, rather than racing the detached promoter or sleeping for an
-// assumed launch duration. The deadline only bounds a broken fixture.
 async fn await_admission(orch: &Orchestrator, job: &str, expected: &str) {
     promote_private_lanes_for_test(orch);
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -559,7 +542,6 @@ async fn resolution_claims_and_launches_exactly_one_successor() {
     assert_eq!(recorder.spawn_count(), 1);
 }
 
-/// Add a managed Claude account through the operator's path.
 fn managed_account(orch: &Orchestrator, label: &str) -> String {
     orch.add_account(
         cairn_core::credentials::ApiProvider::Anthropic,
@@ -580,7 +562,6 @@ async fn pin_session(db: &LocalDb, account: &str) {
     .unwrap();
 }
 
-/// Two managed Claude accounts, with the session pinned to the first.
 async fn two_accounts(orch: &Orchestrator, db: &LocalDb) -> (String, String) {
     let [exhausted, replacement] =
         ["Work Max", "Personal Max"].map(|label| managed_account(orch, label));
@@ -588,7 +569,6 @@ async fn two_accounts(orch: &Orchestrator, db: &LocalDb) -> (String, String) {
     (exhausted, replacement)
 }
 
-/// Stream a recorded Claude stdout through the production reader and host.
 fn read_stream(orch: &Orchestrator, db: &Arc<LocalDb>, stdout: &'static str) {
     let runtime = claude_runtime(
         orch,
@@ -625,9 +605,6 @@ async fn only_hold(db: &LocalDb) -> ProviderLimitHold {
     holds.into_iter().next().unwrap()
 }
 
-// Recorded 2026-09-03: a tool_use whose result never reached the stream before
-// the 429. The account still fails over, but the work waits for an operator,
-// because the CLI may already have run the tool.
 #[tokio::test]
 async fn a_tool_in_flight_holds_without_a_timer() {
     let (_temp, db, orch, recorder) = fixture().await;
@@ -670,8 +647,6 @@ async fn a_tool_in_flight_holds_without_a_timer() {
     assert!(refused.contains("explicit continuation"), "{refused}");
     assert_eq!(turns(&db).await, 1);
 
-    // One explicit continue is authoritative over the gated hold, which then has
-    // no head left to own.
     continue_job_impl(
         cairn_core::models::WakeCause::Operator,
         &orch,
@@ -702,8 +677,6 @@ async fn a_tool_in_flight_holds_without_a_timer() {
     );
 }
 
-/// A live process mid-turn on `account`, so stdout EOF reads as the process
-/// exiting under the turn rather than as a host-initiated stop.
 fn register_live_process(orch: &Orchestrator, account: &str) {
     let mut handle = cairn_core::internal::agent_process::process::RunHandle::test_handle(
         Some("session"),
@@ -718,10 +691,6 @@ fn register_live_process(orch: &Orchestrator, account: &str) {
     orch.process_state.begin_turn("run", "turn");
 }
 
-// Acceptance 3. The CLI reports a blocking limit and exits before any terminal
-// result. That is the same refusal a terminal 429 is: the account fails over and
-// the work resumes on the replacement through the same hold, with no crash and
-// no operator input.
 #[tokio::test]
 async fn a_blocking_rate_limit_exit_without_a_result_holds_and_fails_over() {
     let (_temp, db, orch, _recorder) = fixture().await;
@@ -768,15 +737,10 @@ async fn a_blocking_rate_limit_exit_without_a_result_holds_and_fails_over() {
     assert_eq!(common::scalar_i64_by_id(&db, "SELECT COUNT(*) FROM turns WHERE job_id=?1 AND start_reason='wait_resolved' AND predecessor_id='turn'", "a").await, 1);
 }
 
-/// A blocking limit whose reset is far off: 2100-01-01.
 const FAR_RESET: i64 = 4102444800;
 const BLOCKING_LIMIT: &str =
     r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":4102444800}}"#;
 
-// cairn/5378, the 10-21 shape: the only account hits its limit, so nothing can
-// take the work and it holds for the declared reset. The operator then adds an
-// account. That change, not the reset and not a message, releases the hold, and
-// the work continues once on the account just added.
 #[tokio::test]
 async fn an_added_account_releases_a_limit_held_session_before_its_reset() {
     let (_temp, db, orch, recorder, homes) = subscribed_fixture().await;
@@ -854,8 +818,6 @@ async fn an_added_account_releases_a_limit_held_session_before_its_reset() {
     );
 }
 
-// A hold gated on the operator is not a supply question, so a new account does
-// not release it: resuming could run the unanswered tool call a second time.
 #[tokio::test]
 async fn an_added_account_does_not_release_a_tool_in_flight_hold() {
     let (_temp, db, orch, recorder, homes) = subscribed_fixture().await;
@@ -885,8 +847,6 @@ async fn an_added_account_does_not_release_a_tool_in_flight_hold() {
     );
 }
 
-// The credits shape: the CLI's synthetic credits message, then a generic error
-// result with no 429 status. It fails over through the hold like any limit.
 #[tokio::test]
 async fn a_credits_message_before_a_generic_error_holds() {
     let (_temp, db, orch, _recorder) = fixture().await;
@@ -914,8 +874,6 @@ async fn a_credits_message_before_a_generic_error_holds() {
         .await,
         replacement
     );
-    // The hold is state, not a transcript row: it names the refused account,
-    // and that account's own hold says why, which the chat line reads.
     assert_eq!(hold.account_id.as_deref(), Some(exhausted.as_str()));
     let held = orch
         .provider_usage_pool("claude", None)
@@ -953,9 +911,6 @@ async fn an_answered_tool_call_fails_over_and_resumes_on_its_own() {
     assert_held(&db).await;
 }
 
-// A limit on one account is a reason to wait only when no other account can take
-// the work. With an eligible replacement, the session is repinned and the hold is
-// due immediately rather than at the exhausted account's reset.
 #[tokio::test]
 async fn a_limit_with_an_eligible_replacement_switches_accounts_and_resumes_now() {
     let (_temp, db, orch, _recorder) = fixture().await;
@@ -990,8 +945,8 @@ async fn a_limit_with_an_eligible_replacement_switches_accounts_and_resumes_now(
     assert!(!resolve_provider_limit_hold(&orch, &hold, OBSERVED_AT + 1)
         .await
         .unwrap());
-    // Test builds carry no subscription support, so admission refuses to launch a
-    // managed profile; launching the claimed turn is covered by the other holds.
+    // WHY: this fixture has no subscription support, so admission refuses the
+    // managed profile; `subscribed_fixture` tests cover launching the claimed turn.
 }
 
 #[tokio::test]
@@ -1101,8 +1056,6 @@ async fn unknown_reset_guesses_no_reset_and_rechecks_on_a_bounded_clock() {
     let hold = hold(&orch, &db, "Usage limit reached").await;
     assert_eq!(hold.retry_not_before, None, "no reset is ever guessed");
     assert_eq!(hold.boundary_source, "unknown");
-    // cairn/5378: it is not left waiting forever on an event that may never
-    // come; it asks again a bounded interval after it last learned anything.
     let recheck = hold.updated_at + SUPPLY_RECHECK_SECS;
     assert_eq!(hold.next_due_at(), Some(recheck));
     assert_held(&db).await;

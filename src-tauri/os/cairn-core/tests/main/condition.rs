@@ -1,7 +1,3 @@
-//! Integration tests for cairn_core::condition programmatic evaluation.
-//!
-//! Tests edge cases in expression evaluation, type handling, and error paths.
-
 use cairn_core::condition::evaluate_programmatic_condition;
 use serde_json::json;
 
@@ -20,7 +16,6 @@ fn float_result_floors_to_index() {
     let ports = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
 
     let result = evaluate_programmatic_condition("score", &data, &ports).unwrap();
-    // floor(1.7) = 1 → "medium"
     assert_eq!(result, "medium");
 }
 
@@ -76,7 +71,6 @@ fn empty_json_with_expression() {
     let data = json!({});
     let ports = vec!["yes".to_string(), "no".to_string()];
 
-    // Referencing a non-existent variable should produce an evaluation error
     let result = evaluate_programmatic_condition("missing_field > 1", &data, &ports);
     assert!(result.is_err());
 }

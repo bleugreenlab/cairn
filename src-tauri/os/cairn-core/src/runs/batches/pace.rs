@@ -1,31 +1,13 @@
-//! How long each item of a routed batch took and, when one ran far past what
-//! its machine had learned to expect, the reading that says why.
-//!
-//! Durations are the executor's own per-item measurements. The expectation is
-//! the fleet's, read before the run was learned from ([`BatchPace`]). The
-//! explanation is built only from readings taken as the batch began and from
-//! the item's own CPU, so it names a cause only where a reading shows one, and
-//! says so when none does.
-
 use super::types::ItemOutcome;
 use cairn_common::executor_protocol::{ExecutionLoadContext, ProcessBatchItemOutcome};
 use cairn_fleet::compact_duration;
 use cairn_fleet::execution_lifetime::BatchPace;
 
-/// An item is slow when it ran at least this many times its expectation...
 const SLOW_FACTOR: u64 = 4;
-/// ...and at least this much past it, so a two-second command that took nine
-/// is not worth a clause.
 const SLOW_MIN_EXCESS_MS: u64 = 60_000;
-/// Host CPU utilization, in thousandths, read as saturated.
 const SATURATED_CPU_MILLIS: u32 = 900;
-/// A full-stall share, in thousandths of wall time, read as the host stalling.
 const STALLING_FULL_MILLIS: u32 = 100;
 
-/// The batch's items with each one's duration in its label, and the sentence
-/// that goes beside the line naming the machine: the batch total, or for a
-/// single item (which is shown without a label) that item's own duration and
-/// any explanation it needs.
 pub(crate) fn time_batch(
     items: Vec<ProcessBatchItemOutcome>,
     pace: Option<&BatchPace>,
@@ -57,9 +39,8 @@ pub(crate) fn time_batch(
         .zip(labels)
         .map(|(item, label)| {
             let mut outcome = ItemOutcome::from(item);
-            // Inside the `=== … ===` line, as a read batch carries its
-            // `[lines …]`, so every parser that splits on whole header lines
-            // still finds this one.
+            // WHY: parsers split results on whole `=== … ===` lines, so the
+            // label rides inside the header as a read's `[lines …]` does.
             if labelled {
                 outcome.header = format!("{} [{label}]", outcome.header);
             }
@@ -69,8 +50,6 @@ pub(crate) fn time_batch(
     (outcomes, format!("Took {took}."))
 }
 
-/// From the first item's start to the last item's end, for an executor that
-/// did not state the batch's own duration.
 fn span_ms(items: &[ProcessBatchItemOutcome]) -> u64 {
     let started = items.iter().map(|item| item.started_at_unix_ms).min();
     let finished = items.iter().map(|item| item.finished_at_unix_ms).max();
@@ -105,12 +84,6 @@ fn ran_far_past(duration_ms: u64, expected_ms: u64) -> bool {
         && duration_ms - expected_ms >= SLOW_MIN_EXCESS_MS
 }
 
-/// One clause naming what the host readings show. A stall is the strongest
-/// reading and stands alone. Otherwise the clause names CPU saturation and the
-/// lowered priority a colocated executor gives everything it runs, with the
-/// item's own CPU beside them. The CPU figure is a process-tree census, which
-/// undercounts short-lived processes, so it is reported as what was seen and
-/// never by itself as starvation.
 fn why_slow(
     duration_ms: u64,
     cpu_ms: Option<u64>,
@@ -198,7 +171,6 @@ fn percent(millis: u32) -> u32 {
     millis / 10
 }
 
-/// `350ms`, `41s`, `3m12s`, `2h22m`.
 fn elapsed(ms: u64) -> String {
     match ms {
         0..=999 => format!("{ms}ms"),
@@ -251,7 +223,6 @@ mod tests {
         }
     }
 
-    /// cairn/5775's afternoon on local, as the batch began.
     fn saturated_host() -> ExecutionLoadContext {
         ExecutionLoadContext {
             co_resident_compile_jobs: 3,

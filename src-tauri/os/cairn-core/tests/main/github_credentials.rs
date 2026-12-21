@@ -3,7 +3,6 @@ use crate::common;
 use cairn_core::github::credentials;
 use cairn_db::turso::params;
 
-/// Read a single raw text column from the `default` github_app row.
 async fn raw_column(
     db: &cairn_core_base::storage::LocalDb,
     column: &'static str,
@@ -96,13 +95,11 @@ async fn at_rest_fields_roundtrip_through_store() {
     .await
     .unwrap();
 
-    // The stored columns must be ciphertext, not the plaintext we wrote.
     let stored_pk = raw_column(&db, "private_key").await.unwrap();
     assert!(!stored_pk.contains("BEGIN RSA"));
     let stored_ws = raw_column(&db, "webhook_secret").await.unwrap();
     assert_ne!(stored_ws, "whsec_top_secret");
 
-    // Reading back returns the decrypted plaintext.
     let creds = credentials::get_github_credentials(&db).await.unwrap();
     assert_eq!(creds.private_key.as_deref(), Some(pem));
     assert_eq!(creds.webhook_secret.as_deref(), Some("whsec_top_secret"));
@@ -112,8 +109,6 @@ async fn at_rest_fields_roundtrip_through_store() {
 async fn legacy_plaintext_values_are_read_then_reencrypted() {
     let (_temp, db) = common::migrated_db().await;
 
-    // Simulate an existing install: a plaintext PEM and relay secret written
-    // directly to the rows, the way older builds stored them.
     let pem = "-----BEGIN PRIVATE KEY-----\nlegacy\n-----END PRIVATE KEY-----";
     db.write(|conn| {
         Box::pin(async move {
@@ -133,7 +128,6 @@ async fn legacy_plaintext_values_are_read_then_reencrypted() {
     .await
     .unwrap();
 
-    // Plaintext is read transparently.
     let creds = credentials::get_github_credentials(&db).await.unwrap();
     assert_eq!(creds.private_key.as_deref(), Some(pem));
     let channel = cairn_core::ingress::channel::get_relay_channel(&db)
@@ -141,7 +135,6 @@ async fn legacy_plaintext_values_are_read_then_reencrypted() {
         .unwrap();
     assert_eq!(channel.secret.as_deref(), Some("legacy-relay-secret"));
 
-    // A write (even an unrelated field) migrates the plaintext to ciphertext.
     credentials::update_github_credentials(&db, |creds| {
         creds.app_name = Some("Cairn".to_string());
     })
@@ -162,7 +155,6 @@ async fn legacy_plaintext_values_are_read_then_reencrypted() {
         .unwrap();
     assert_ne!(stored_rs, "legacy-relay-secret");
 
-    // And it still decrypts back to the original values.
     let creds = credentials::get_github_credentials(&db).await.unwrap();
     assert_eq!(creds.private_key.as_deref(), Some(pem));
     let channel = cairn_core::ingress::channel::get_relay_channel(&db)

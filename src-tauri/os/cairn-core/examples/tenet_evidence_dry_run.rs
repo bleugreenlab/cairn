@@ -1,36 +1,3 @@
-//! Calibration dry run for tenet evidence: how near do concluded issues sit to
-//! a project's approved tenets, and what would the judge be asked?
-//!
-//! Point it at a COPY of a workspace database (the `.db`, `-wal`, and `-log`
-//! files together), never the live one: it applies pending migrations to what
-//! it opens. It writes nothing else. For the last N merged issues of a project
-//! it builds the same event text the resolution hook snapshots, embeds the
-//! approved tenets and the events through the `/embed` gateway, prints each
-//! event's five nearest tenets, and summarizes the distribution of best
-//! similarities against `KNN_FLOOR`.
-//!
-//! With `JUDGE_ARGS_OUT=<path>` it also writes one JSON line per event that
-//! clears the floor: the issue URI, the candidate tenet numbers, and the exact
-//! decision the judge would ask (`input`, the event text, and `decision`, one
-//! choice question per candidate), so the judgement can be run through a
-//! decision-capable provider separately.
-//!
-//! A database whose app has not yet booted with tenets holds none: its
-//! standing decisions are still rulings in each thread's store. With
-//! `IMPORT_RULINGS=1` this first runs the boot-time ruling import against the
-//! copy. The import reads thread stores under `CAIRN_HOME/state/threads`, so
-//! point `CAIRN_HOME` at a directory holding COPIES of those stores; this
-//! refuses to import when `CAIRN_HOME` is unset or is the real Cairn home.
-//!
-//! The `/embed` gateway accepts an anonymous device token, which this
-//! registers the way a fresh install does. Set `CAIRN_DEVICE_JWT` to use an
-//! existing token instead.
-//!
-//! Usage:
-//!   [JUDGE_ARGS_OUT=/tmp/judge.jsonl] [IMPORT_RULINGS=1 CAIRN_HOME=/copy] \
-//!     cargo run --example tenet_evidence_dry_run --features internal-api \
-//!       -- <DB_PATH> [PROJECT_KEY=cairn] [N=20]
-
 use std::io::Write;
 
 use cairn_core::internal::embeddings::{gateway_embedder, Corpus, Embed, Lane, Purpose};
@@ -51,7 +18,6 @@ impl cairn_core_base::services::EventEmitter for QuietEmitter {
     }
 }
 
-/// Turn the copy's thread rulings into migrated tenets, as the app's boot does.
 async fn import_rulings(db: &LocalDb) {
     let home = std::env::var_os("CAIRN_HOME")
         .filter(|home| !home.is_empty())
@@ -101,8 +67,6 @@ async fn embed_all(
 ) -> Vec<Vec<f32>> {
     let mut out = Vec::with_capacity(texts.len());
     for chunk in texts.chunks(EMBED_CHUNK) {
-        // A transient gateway failure is retried inside the facet, as it is
-        // for the worker.
         match embedder
             .embed(Lane::Background, Corpus::Resources, purpose, chunk.to_vec())
             .await
@@ -118,10 +82,8 @@ async fn embed_all(
     out
 }
 
-/// Narrow a failing chunk to the texts the gateway refuses on their own.
-///
-/// It probes with a fresh embedder each time: the shared one's gate closed on
-/// the failure that started the bisection.
+// WHY: the shared embedder's gate closed on the failure that started the
+// bisection, so each probe takes a fresh one.
 async fn bisect(jwt: &str, texts: &[String], purpose: Purpose) {
     let probe = gateway_embedder(jwt.to_string());
     let total: usize = texts.iter().map(String::len).sum();
@@ -288,7 +250,6 @@ async fn main() {
             .iter()
             .map(|(score, view)| (view.uri.clone(), *score))
             .collect();
-        // Prose only: this calibration reads no merge digest.
         let prepared = prepare(&event.text, &approved, &similarity, None);
         if !prepared.candidates.is_empty() {
             judged_events += 1;

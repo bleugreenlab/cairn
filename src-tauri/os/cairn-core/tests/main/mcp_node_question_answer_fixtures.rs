@@ -1,5 +1,5 @@
-//! Fixtures `mcp_node_question_answer` shares between cairn-core's and cairn-resources' test
-//! binaries; each compiles this file, using what its own tests need.
+// WHY: compiled into both cairn-core's and cairn-resources' test binaries, each
+// using only part of it.
 
 #![allow(dead_code, unused_imports)]
 

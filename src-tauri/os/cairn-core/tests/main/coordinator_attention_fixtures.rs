@@ -1,6 +1,3 @@
-//! Fixtures `coordinator_attention` shares between cairn-core's and cairn-resources' test
-//! binaries; each compiles this file, using what its own tests need.
-
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
@@ -29,22 +26,12 @@ use tempfile::TempDir;
 
 pub const CHILD_URI: &str = "cairn://p/coord/2";
 
-/// A fixture orchestrator whose resumes can reach the process boundary, and the
-/// recorder that observes whether one did.
-///
-/// The launch funnel fails closed twice before it ever spawns: it refuses a
-/// session that has no Cairn-managed credential, and it resolves the backend CLI
-/// off the host's PATH. Neither has anything to do with whether a wake routed
-/// correctly, but both turn "the coordinator was resumed" into an assertion about
-/// the machine running the suite. Supplying an API-key account and a planted
-/// managed Claude release removes both, so a recorded spawn means what these
-/// tests read it as: the wake reached a launch.
+// WHY: the launch funnel refuses a session with no Cairn-managed credential and
+// resolves the CLI off PATH; the API key and planted release make a spawn host-independent.
 pub fn orchestrator(temp: &TempDir, db: Arc<LocalDb>) -> (Orchestrator, RecordingProcessSpawner) {
     orchestrator_with_credential(temp, db, Some(ClaudeAuth::ApiKey("test-key".to_string())))
 }
 
-/// [`orchestrator`], with the account made optional so one test can exercise a
-/// launch that fails after its attention briefing is already assembled.
 pub fn orchestrator_with_credential(
     temp: &TempDir,
     db: Arc<LocalDb>,
@@ -71,8 +58,6 @@ pub fn orchestrator_with_credential(
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
     std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
 
-    // A planted managed release, so the launch never waits on an install. The
-    // recording spawner never executes it.
     let process_state = Arc::new(AgentProcessState::default());
     let managed =
         cairn_models::managed::testing::tools_with_claude(&temp.path().join("managed"), "exit 0");
@@ -103,8 +88,6 @@ pub fn orchestrator_with_credential(
     )
 }
 
-/// The coordinator half: the project, the parent issue, and the idle coordinator
-/// job that watches its children. Shared by every child shape below.
 pub async fn seed_coordinator(db: &LocalDb, root: &std::path::Path) {
     let root = root.to_string_lossy().to_string();
     let snapshot = ExecutionSnapshot::new(
@@ -222,19 +205,10 @@ pub async fn seed_coordinator_and_child(db: &LocalDb, root: &std::path::Path) {
     .unwrap();
 }
 
-/// How long a wait in this file may run before it is reported as a broken
-/// fixture. It is not a latency budget. Every wait polls for an observable the
-/// code under test produces on its own detached task or thread, and how long
-/// that takes is the host's scheduling latency, not the code's behaviour: these
-/// tests take about a second on an idle host and from thirteen to seventy-seven
-/// on a saturated Linux executor, where a fixed five-second window lost about one
-/// run in four. The guard sits far above any load seen and at half nextest's
-/// wedged-test bound, so a genuine hang still ends as a named panic saying which
-/// observable never arrived.
+// WHY: a hang guard, not a latency budget: these waits took up to 77s on a saturated
+// Linux executor; 300s is half nextest's wedged-test bound.
 pub const FIXTURE_GUARD: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Poll `probe` until it yields a value, or `None` once [`FIXTURE_GUARD`] has
-/// elapsed.
 pub async fn poll_until<T, Fut>(mut probe: impl FnMut() -> Fut) -> Option<T>
 where
     Fut: std::future::Future<Output = Option<T>>,
@@ -251,8 +225,6 @@ where
     }
 }
 
-/// Wait for the pushes under `key`. The review-readiness hook is detached from
-/// the recompute sweep, so the wake lands after `recompute_job` returns.
 pub async fn await_push_rows(db: &LocalDb, key: &str) -> Vec<(String, String, Option<String>)> {
     poll_until(move || async move {
         let rows = push_rows(db, key).await;
@@ -285,9 +257,6 @@ pub async fn push_rows(db: &LocalDb, key: &str) -> Vec<(String, String, Option<S
     .unwrap()
 }
 
-/// Wait for the recorder to see `n` spawns. A cold resume is admitted durably
-/// and promoted on its own thread, so the spawn trails the call that queued it.
-/// Returns without failing; the caller's assertion reports a miss.
 pub async fn await_spawn_count(recorder: &RecordingProcessSpawner, n: usize) {
     poll_until(move || async move { (recorder.spawn_count() >= n).then_some(()) }).await;
 }

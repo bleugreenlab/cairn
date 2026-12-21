@@ -38,7 +38,6 @@ async fn insert_job(db: &LocalDb, id: &str, project_id: &str, issue_id: Option<&
     .unwrap();
 }
 
-// Row-insert seed helper; the parameter list mirrors the runs table columns.
 #[allow(clippy::too_many_arguments)]
 async fn insert_run(
     db: &LocalDb,
@@ -125,7 +124,6 @@ async fn insert_turn(
     .unwrap();
 }
 
-// Row-insert seed helper; the parameter list mirrors the events table columns.
 #[allow(clippy::too_many_arguments)]
 async fn insert_event(
     db: &LocalDb,
@@ -278,10 +276,6 @@ async fn list_events_for_run_orders_by_sequence_and_supports_limit_offset() {
     );
 }
 
-// Insert a bare session row on `job_id` (the sessions CHECK requires exactly one
-// of job_id / chat_id, and chat_id's parent table is gone). Lineage links are
-// wired afterward with `link_session_rotation` / `set_session_parent` so no
-// insert forward-references a not-yet-existing session row.
 async fn insert_session(db: &LocalDb, id: &str, job_id: &str, sequence: i64) {
     let id = id.to_string();
     let job_id = job_id.to_string();
@@ -297,8 +291,6 @@ async fn insert_session(db: &LocalDb, id: &str, job_id: &str, sequence: i64) {
     .unwrap();
 }
 
-// Wire an in-place rotation: `new` continues `old` (new.parent = old, old marked
-// replaced_by new) — the shape the resume path produces on a cold-resume reseed.
 async fn link_session_rotation(db: &LocalDb, old: &str, new: &str) {
     let old = old.to_string();
     let new = new.to_string();
@@ -316,8 +308,6 @@ async fn link_session_rotation(db: &LocalDb, old: &str, new: &str) {
     .unwrap();
 }
 
-// Stamp a job's active session, the pointer every node-keyed transcript read
-// resolves through.
 async fn set_current_session(db: &LocalDb, job_id: &str, session_id: &str) {
     let job_id = job_id.to_string();
     let session_id = session_id.to_string();
@@ -328,9 +318,6 @@ async fn set_current_session(db: &LocalDb, job_id: &str, session_id: &str) {
     .await
     .unwrap();
 }
-
-// Point a session at a parent WITHOUT marking the parent replaced_by it — the
-// shape a delegated child job's forked session has.
 
 async fn job_run(db: &LocalDb, id: &str, job_id: &str, session_id: &str, created_at: i64) {
     insert_run(
@@ -400,10 +387,6 @@ macro_rules! ids {
 
 #[tokio::test]
 async fn job_transcript_delta_follows_a_session_reconstruction() {
-    // Resuming a node from digest rotates it onto a NEW session under the same
-    // node. A view holding a cursor from before the rotation must keep
-    // receiving events — the successor's rows arrive as an ordinary delta, not
-    // as a re-keyed reload (CAIRN-3262).
     let (_temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
 
@@ -422,19 +405,14 @@ async fn job_transcript_delta_follows_a_session_reconstruction() {
     )
     .await;
 
-    // The open view's position after its first page.
     let initial = transcript(&db, "job-1", tail_window()).await;
     assert_eq!(initial.events.len(), 1);
     let cursor = initial.last_rowid.expect("the tail yields a cursor");
 
-    // The reseed lands: a fresh session, marked as replacing the old one, and
-    // stamped as the node's current session.
     insert_session(&db, "session-new", "job-1", 2).await;
     link_session_rotation(&db, "session-old", "session-new").await;
     set_current_session(&db, "job-1", "session-new").await;
 
-    // A rotated node with no events yet on its successor still hands back a
-    // usable cursor; a session-scoped MAX(rowid) would return null here.
     let rotated = transcript(&db, "job-1", tail_window()).await;
     assert_eq!(ids!(rotated.events), vec!["old-assistant"]);
     assert_eq!(rotated.last_rowid, Some(cursor));
@@ -450,8 +428,6 @@ async fn job_transcript_delta_follows_a_session_reconstruction() {
     )
     .await;
 
-    // The pre-rotation cursor keeps working: the successor's event arrives as a
-    // plain delta on the same node key, numbered as the job's second run.
     let delta = transcript(
         &db,
         "job-1",
@@ -466,9 +442,6 @@ async fn job_transcript_delta_follows_a_session_reconstruction() {
 
 #[tokio::test]
 async fn job_transcript_delta_resolves_the_newest_run_before_a_session_is_stamped() {
-    // A new chat runs before `jobs.current_session_id` is populated. The node
-    // key still resolves a transcript, so there is no second client-side
-    // loading path for that window.
     let (_temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
 
@@ -481,8 +454,6 @@ async fn job_transcript_delta_resolves_the_newest_run_before_a_session_is_stampe
     let tail = transcript(&db, "job-1", tail_window()).await;
     assert_eq!(ids!(tail.events), vec!["first"]);
 
-    // A node that has never opened a session reads as an empty transcript, not
-    // an error, and holds the caller's position.
     insert_job(&db, "job-empty", &project_id, None).await;
     let empty = transcript(
         &db,
@@ -496,12 +467,6 @@ async fn job_transcript_delta_resolves_the_newest_run_before_a_session_is_stampe
 
 #[tokio::test]
 async fn transcript_pages_stitch_to_the_session_order_and_deltas_continue_it() {
-    // A three-session rotated lineage. In the newest run a message streams
-    // across a system event: it reserved sequence 2 when it opened, but its row
-    // lands after the system event's (sequence 3), the way finalize inserts
-    // it, and both rows carry the same second. Paging backwards from the tail
-    // must reproduce the cold load exactly, and the forward cursor must carry
-    // on from where the tail was taken.
     let (_temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let project_id = common::create_project(&db, "stitch").await;
@@ -513,8 +478,6 @@ async fn transcript_pages_stitch_to_the_session_order_and_deltas_continue_it() {
     link_session_rotation(&db, "s2", "s3").await;
     set_current_session(&db, "job-1", "s3").await;
 
-    // A run on a session outside the lineage still counts toward the run
-    // numbering URIs use, but contributes no events.
     job_run(&db, "r1", "job-1", "s1", 100).await;
     job_run(&db, "r-stray", "job-1", "s-stray", 120).await;
     job_run(&db, "r2", "job-1", "s1", 150).await;
@@ -668,19 +631,15 @@ async fn transcript_tail_is_run_ordered_with_cursor() {
     let db = Arc::new(db);
     let project_id = common::create_project(&db, "ordered").await;
     insert_job(&db, "job-1", &project_id, None).await;
-    // Two runs in one session; run-1 created before run-2.
     job_run(&db, "run-1", "job-1", "session-1", 1).await;
     job_run(&db, "run-2", "job-1", "session-1", 2).await;
 
-    // Insert order (rowids 1,2,3) deliberately interleaves runs and does not
-    // match run order, to prove the tail sorts by run creation order.
     session_event(&db, "e-a", "run-1", "session-1", 0, "assistant").await;
     session_event(&db, "e-c", "run-2", "session-1", 0, "assistant").await;
     session_event(&db, "e-b", "run-1", "session-1", 1, "assistant").await;
 
     let tail = transcript(&db, "job-1", tail_window()).await;
     assert_eq!(ids!(tail.events), vec!["e-a", "e-b", "e-c"]);
-    // Cursor is the lineage-wide MAX(rowid) = last inserted row (e-b).
     assert_eq!(tail.last_rowid, Some(3));
     assert!(tail.streaming.is_none());
     assert_eq!(tail.run_ordinals.get("run-1"), Some(&1));
@@ -699,7 +658,6 @@ async fn transcript_delta_returns_only_new_events_and_echoes_cursor() {
     let initial = transcript(&db, "job-1", tail_window()).await;
     assert_eq!(initial.last_rowid, Some(1));
 
-    // Empty delta echoes the cursor so the caller holds position.
     let empty = transcript(&db, "job-1", queries::TranscriptWindow::After { rowid: 1 }).await;
     assert!(empty.events.is_empty());
     assert_eq!(empty.last_rowid, Some(1));
@@ -747,7 +705,6 @@ async fn transcript_window_returns_streaming_placeholder_separately() {
     .unwrap();
 
     let tail = transcript(&db, "job-1", tail_window()).await;
-    // The placeholder is NOT spliced into events.
     assert_eq!(ids!(tail.events), vec!["asst-0"]);
     assert_eq!(
         tail.streaming.as_ref().map(|event| event.id.as_str()),
@@ -761,7 +718,6 @@ async fn transcript_window_returns_streaming_placeholder_separately() {
     );
     assert_eq!(tail.run_ordinals.get("run-1"), Some(&1));
 
-    // After the stream is aborted the placeholder clears.
     abort_stream(db.clone(), stream.stream_id(), active.version, "test").unwrap();
     let cleared = transcript(&db, "job-1", tail_window()).await;
     assert!(cleared.streaming.is_none());
@@ -784,7 +740,6 @@ async fn active_streams_append_after_existing_events() {
     )
     .await;
     insert_turn(&db, "turn-1", "session-1", "run-1", None, 1, "running").await;
-    // Within a run, `sequence` is transcript order.
     insert_event(
         &db,
         "user-ev",
@@ -895,8 +850,6 @@ async fn reconcile_stale_runs_marks_process_and_turn_terminal() {
     )
     .await;
 
-    // No process on the machine names this run's session, so nothing is stopped
-    // and the row records an assumed death.
     let processes = RecordingProcessTable::new(vec![(
         4242,
         "/bin/claude --session-id some-other-session".to_string(),
@@ -927,10 +880,6 @@ async fn reconcile_stale_runs_marks_process_and_turn_terminal() {
     );
 }
 
-/// CAIRN-3287: a runner that died without cleaning up leaves its agents running.
-/// The startup sweep stops the survivor identified by the session UUID in its
-/// argv — and only that one — and records that it was stopped rather than
-/// inventing a crash it never confirmed.
 #[tokio::test]
 async fn reconcile_stale_runs_reaps_the_orphan_that_names_a_stale_session() {
     let (_temp, db) = common::migrated_db().await;
@@ -962,8 +911,6 @@ async fn reconcile_stale_runs_reaps_the_orphan_that_names_a_stale_session() {
     )
     .await;
 
-    // A surviving agent for the first run, an unrelated tool, and this test's own
-    // runner-shaped process. Only the first may be signalled.
     let processes = RecordingProcessTable::new(vec![
         (
             5001,
@@ -1004,9 +951,6 @@ async fn reconcile_stale_runs_reaps_the_orphan_that_names_a_stale_session() {
     );
 }
 
-/// A host boot far in the future of the fixtures' epoch timestamps, so a seeded run
-/// reads as a predecessor's leftover. Tests needing the other side of the boundary
-/// seed a run past it instead.
 const STALE_BOOT_AT: i64 = 1_000_000;
 
 #[tokio::test]
@@ -1114,9 +1058,6 @@ async fn reconcile_stale_runs_repairs_jobs_orphaned_by_a_previous_boot() {
     );
 }
 
-/// Jobs left non-terminal on a merged issue by a release that never settled
-/// resolution are re-derived at boot and settle Cancelled; the identical shape
-/// on an active issue is not selected and keeps its status.
 #[tokio::test]
 async fn reconcile_stale_runs_settles_jobs_left_on_resolved_issues() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -1204,11 +1145,6 @@ async fn reconcile_stale_runs_settles_jobs_left_on_resolved_issues() {
 
 #[tokio::test]
 async fn reconcile_stale_runs_repairs_a_producer_pinned_by_a_warm_run() {
-    // CAIRN-4742: a release that counted a warm provider run as work liveness
-    // left artifact producers cached `running` past a completed work turn, and
-    // nothing recomputes such a job once its session goes quiet. The startup
-    // reconciliation re-derives it — without touching the warm run, which here
-    // postdates this host's boot and so is deliberately not reaped.
     let (_temp, orch) = common::test_orchestrator().await;
     let db = &orch.db.local;
     let project_id = common::create_project(db, "warm-pinned").await;
@@ -1255,7 +1191,6 @@ async fn reconcile_stale_runs_repairs_a_producer_pinned_by_a_warm_run() {
     )
     .await
     .unwrap();
-    // Postdates STALE_BOOT_AT, so the stale sweep leaves this warm process alone.
     db.execute(
         "INSERT INTO runs (id, job_id, project_id, status, session_id, created_at, updated_at)
          VALUES ('run-warm', 'job-warm', ?1, 'live', 'session-warm', 2000000, 2000000)",
@@ -1345,14 +1280,6 @@ async fn set_run_timestamps(db: &LocalDb, run_id: &str, started_at: i64, created
     .unwrap();
 }
 
-/// The dangerous direction of the CAIRN-3287 sweep, and the reason it takes a boot
-/// boundary at all.
-///
-/// Startup recovery runs AFTER the transport begins serving, so a run can be created
-/// while the sweep is in flight. Such a run is non-terminal and its session id is
-/// visible in `ps` — exactly what the sweep matches on — so an unscoped sweep would
-/// SIGTERM an agent this very host had just spawned and then mark its run crashed.
-/// It must be left entirely alone: not signalled, not rewritten.
 #[tokio::test]
 async fn reconcile_stale_runs_never_touches_a_run_this_host_spawned() {
     let (_temp, db) = common::migrated_db().await;
@@ -1371,7 +1298,6 @@ async fn reconcile_stale_runs_never_touches_a_run_this_host_spawned() {
         1,
     )
     .await;
-    // Spawned one second into this host's life, mid-recovery.
     set_run_timestamps(
         &db,
         "run-just-spawned",
@@ -1390,7 +1316,6 @@ async fn reconcile_stale_runs_never_touches_a_run_this_host_spawned() {
     )
     .await;
 
-    // Its agent is running and would match on session id if it were a candidate.
     let processes = RecordingProcessTable::new(vec![(
         6001,
         "/bin/claude --session-id fresh-session-uuid --print".to_string(),
@@ -1433,9 +1358,6 @@ async fn reconcile_stale_runs_never_touches_a_run_this_host_spawned() {
     );
 }
 
-/// The boundary is strict, matching the tool-serving fence: a run stamped exactly at
-/// boot belongs to this host. Whole-second timestamps make this the common case for
-/// the first run after a restart, not a curiosity.
 #[tokio::test]
 async fn reconcile_stale_runs_leaves_a_run_stamped_at_the_boot_second_alone() {
     let (_temp, db) = common::migrated_db().await;
@@ -1476,10 +1398,6 @@ async fn reconcile_stale_runs_leaves_a_run_stamped_at_the_boot_second_alone() {
     );
 }
 
-/// A launch queued for admission when the previous host stopped predates boot,
-/// yet it is not stale: startup recovery relaunches it from the durable queue.
-/// A run whose admission row was `active` had a process that died with the host,
-/// so that one is settled.
 #[tokio::test]
 async fn reconcile_stale_runs_leaves_a_durably_queued_launch_for_recovery() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -1529,16 +1447,12 @@ async fn reconcile_stale_runs_leaves_a_durably_queued_launch_for_recovery() {
 
 #[tokio::test]
 async fn list_events_for_session_spans_reseed_rotation_lineage() {
-    // A cold-resume reseed rotates a job onto a fresh session that carries none
-    // of the prior runs. The transcript must still span the predecessor session
-    // so prior events are preserved rather than wiped (CAIRN-2630).
     let (_temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
 
     let project_id = common::create_project(&db, "reseed").await;
     insert_job(&db, "job-1", &project_id, None).await;
 
-    // session-old (root) was rotated in place into session-new; both on job-1.
     insert_session(&db, "session-old", "job-1", 1).await;
     insert_session(&db, "session-new", "job-1", 2).await;
     link_session_rotation(&db, "session-old", "session-new").await;
@@ -1554,25 +1468,18 @@ async fn list_events_for_session_spans_reseed_rotation_lineage() {
         session_event(&db, id, run, session, seq, kind).await;
     }
 
-    // Loading the fresh session returns the full lineage, prior events first.
     let events = queries::list_events_for_session(db.clone(), "session-new").unwrap();
     assert_eq!(
         ids!(events),
         vec!["old-user", "old-assistant", "new-seed", "new-user"]
     );
 
-    // Loading the predecessor directly stays scoped to its own events — the walk
-    // only follows genuine in-place rotation predecessors, never successors.
     let old_only = queries::list_events_for_session(db.clone(), "session-old").unwrap();
     assert_eq!(ids!(old_only), vec!["old-user", "old-assistant"]);
 }
 
 #[tokio::test]
 async fn list_events_for_session_excludes_cross_job_fork_parent() {
-    // A delegated child job forks the parent's session: it stamps
-    // parent_session_id but the parent is NOT marked replaced_by the child (it
-    // keeps serving its own job). The child transcript must not absorb the
-    // parent agent's history (CAIRN-2630).
     let (_temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
 
@@ -1582,8 +1489,6 @@ async fn list_events_for_session_excludes_cross_job_fork_parent() {
 
     insert_session(&db, "parent-session", "job-parent", 1).await;
     insert_session(&db, "fork-session", "job-child", 2).await;
-    // The fork points back at the parent, but the parent's replaced_by_id stays
-    // NULL — the exact shape that must NOT chain.
     set_session_parent(&db, "fork-session", "parent-session").await;
     job_run(&db, "run-parent", "job-parent", "parent-session", 100).await;
     job_run(&db, "run-fork", "job-child", "fork-session", 200).await;
@@ -1596,8 +1501,6 @@ async fn list_events_for_session_excludes_cross_job_fork_parent() {
     let parent = transcript(&db, "job-parent", tail_window()).await;
     assert_eq!(ids!(parent.events), vec!["parent-ev"]);
 
-    // The child's forked transcript stays its own: each node resolves its own
-    // session, so no request can reach across the fork in either direction.
     let child = transcript(&db, "job-child", tail_window()).await;
     assert_eq!(ids!(child.events), vec!["fork-ev"]);
 }
@@ -1622,9 +1525,6 @@ async fn reconcile_stale_runs_cancels_orphaned_pending_turn_by_turn_identity() {
     )
     .await
     .unwrap();
-    // The exact incident shape: a boot-time resume run exists for the job but
-    // the pending head was never attached to it. One reconciliation must first
-    // crash this stale run and then discover the now-unhidden runless turn.
     insert_run(
         &db,
         "run-stale-resume",
@@ -1794,10 +1694,6 @@ async fn list_runs_filters_by_issue_and_job() {
     assert_eq!(job_runs.len(), 2);
 }
 
-/// The sweep tried to stop a survivor and could not (no permission, or it outlived
-/// escalation). The run is still marked crashed — its host is gone — but it must NOT
-/// claim `orphan_reaped`, because nothing was confirmed stopped and the zombie may
-/// still be alive.
 #[tokio::test]
 async fn reconcile_stale_runs_does_not_claim_a_reap_it_could_not_confirm() {
     let (_temp, db) = common::migrated_db().await;
@@ -1838,9 +1734,6 @@ async fn reconcile_stale_runs_does_not_claim_a_reap_it_could_not_confirm() {
     );
 }
 
-/// A run that finalizes between the sweep's read and its write keeps its real
-/// outcome. Signalling a process can take up to a second, so that gap is wide
-/// enough to matter, and the invented `crash` must not overwrite the truth.
 #[tokio::test]
 async fn reconcile_stale_runs_does_not_overwrite_a_run_that_finalized_meanwhile() {
     let (_temp, db) = common::migrated_db().await;
@@ -1860,9 +1753,6 @@ async fn reconcile_stale_runs_does_not_overwrite_a_run_that_finalized_meanwhile(
     )
     .await;
 
-    // Stand in for the concurrent finalizer by having the process table finalize
-    // the run at the moment the sweep signals it: that call happens between the
-    // candidate read and the terminal write, which is precisely the window.
     struct FinalizeOnStop {
         db: Arc<LocalDb>,
     }

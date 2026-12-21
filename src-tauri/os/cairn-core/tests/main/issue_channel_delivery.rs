@@ -1,7 +1,3 @@
-//! An issue-channel message reaches the agent that acts on it (cairn/8627): the
-//! one holding the issue's reviewable output, or its active agent, delivered
-//! through the same path a node message takes, and the reply says who reads it.
-
 use crate::common;
 use crate::queued_direct_messages_fixtures::callback_request;
 use cairn_core::internal::messages::send::append_channel_message;
@@ -20,8 +16,6 @@ const EXECUTION: &str =
     "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
        VALUES ('exec-1', 'recipe-default', 'issue-1', 'proj-1', 'running', 1, 1);";
 
-/// A top-level node of execution 1 that has run: its job, session, run, and a
-/// head turn in `turn_state`, created at `at`.
 async fn seed_node(db: &LocalDb, node: &str, job_status: &str, turn_state: &str, at: i64) {
     let job = format!("job-{node}");
     let session = format!("session-{node}");
@@ -70,8 +64,6 @@ async fn seed_node(db: &LocalDb, node: &str, job_status: &str, turn_state: &str,
     .unwrap();
 }
 
-/// The node's output artifact: a `create-pr` (reviewable whether or not it is
-/// confirmed) or a confirmed plan (no longer reviewable).
 async fn seed_artifact(db: &LocalDb, node: &str, artifact_type: &str, confirmed: bool) {
     db.execute(
         "INSERT INTO artifacts (id, job_id, artifact_type, schema_version, data, version, output_name, confirmed, created_at, updated_at)
@@ -102,8 +94,6 @@ async fn send(orch: &Orchestrator, content: &str, urgency: DeliveryUrgency) -> S
     .expect("the issue-channel append applies")
 }
 
-/// The id of the issue-channel row holding `content`, and the jobs its direct
-/// copy was addressed to.
 async fn channel_row_and_copy(db: &LocalDb, content: &str) -> (String, Vec<String>) {
     let channel_id: String = db
         .query_one(
@@ -134,13 +124,6 @@ async fn turn_count(db: &LocalDb, job_id: &str) -> i64 {
     .unwrap()
 }
 
-/// The cairn/8544 shape: the builder finished and its PR waits. A message to
-/// the issue reaches it as a node message would, waking it.
-///
-/// This fixture's execution has no agent snapshot, so the wake reaches the
-/// resume and is refused there rather than launching a process; the refusal is
-/// asserted by name so a launchable fixture fails as that, not as a confusing
-/// delivery assertion. Reaching the resume is the proof the builder was woken.
 #[tokio::test(flavor = "current_thread")]
 async fn a_message_to_an_issue_whose_builder_holds_an_open_pr_wakes_the_builder() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -230,8 +213,6 @@ async fn a_passive_message_to_an_issue_wakes_nobody_and_says_so() {
     assert_eq!(turn_count(&db, "job-builder").await, 1, "nobody was woken");
 }
 
-/// A finished planner and a builder holding the PR: the message goes to the
-/// builder alone, never fanned out to every node of the issue.
 #[tokio::test(flavor = "current_thread")]
 async fn only_the_node_holding_the_issues_reviewable_output_receives_it() {
     let (_temp, orch) = common::test_orchestrator().await;

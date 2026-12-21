@@ -1,11 +1,3 @@
-//! A test process leaves nothing behind it.
-//!
-//! Each process seals its temp directory into a root of its own and removes that
-//! root at exit (`cairn_common::test_seal`), and the Rust test runner deletes
-//! the run's root after a kill. What a test puts outside it, in `/tmp`, survives
-//! a killed process forever: a shared tmpfs `/tmp` once ran out of inodes on
-//! per-process callback socket directories and per-test project repositories.
-
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -17,7 +9,7 @@ fn a_test_process_leaves_nothing_in_its_temp_directory_or_in_tmp() {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "--test-threads", "1"])
         .args(crate::LITTER_PROBES)
-        // Unsealed, so the child seals itself under `temp` as a bare `cargo test`
+        // WHY: unsealed, the child seals itself under `temp` as a bare `cargo test`
         // would, and owns removing that root.
         .env_remove(SEALED_ENV)
         .env_remove("CAIRN_CELL_TMPDIR")
@@ -66,8 +58,6 @@ fn a_test_process_leaves_nothing_in_its_temp_directory_or_in_tmp() {
     );
 }
 
-/// `/tmp` repositories whose `origin` lies under `root`: the child's own, told
-/// apart from those of test processes running beside this one.
 fn repositories_in_tmp_with_origin_under(root: &Path) -> BTreeSet<String> {
     let root = root.to_string_lossy().into_owned();
     std::fs::read_dir("/tmp")

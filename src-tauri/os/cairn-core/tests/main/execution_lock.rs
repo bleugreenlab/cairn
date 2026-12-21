@@ -1,9 +1,3 @@
-//! Test that per-execution locks prevent concurrent snapshot writes from losing data.
-//!
-//! This reproduces the batch_tasks race condition: multiple concurrent persist_task_packet
-//! calls reading the same snapshot, each appending their own packet, and writing back.
-//! Without the lock, the last writer wins and earlier packets are lost.
-
 use crate::common;
 
 use std::sync::Arc;
@@ -13,7 +7,6 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;
 
-/// Create an execution with an empty snapshot in the database.
 async fn create_execution_with_snapshot(db: &LocalDb, execution_id: &str, project_id: &str) {
     let snapshot = json!({
         "recipe": {
@@ -47,7 +40,6 @@ async fn create_execution_with_snapshot(db: &LocalDb, execution_id: &str, projec
     .unwrap();
 }
 
-/// Create a parent job for the execution.
 async fn create_parent_job(db: &LocalDb, job_id: &str, project_id: &str) {
     let job_id = job_id.to_string();
     let project_id = project_id.to_string();
@@ -141,13 +133,10 @@ async fn simulated_persist_packet_inner(
         .unwrap();
 }
 
-/// Simulate the read-modify-write pattern used by persist_task_packet.
-/// Reads the snapshot, adds a "packet" (key-value), writes it back.
 async fn simulated_persist_packet(orch: &Orchestrator, execution_id: &str, packet_id: &str) {
     simulated_persist_packet_inner(orch, execution_id, packet_id, true).await;
 }
 
-/// Read back how many delegated packets the execution has.
 async fn count_packets(db: &LocalDb, execution_id: &str) -> usize {
     let execution_id = execution_id.to_string();
     let json_str: String = db
@@ -170,7 +159,6 @@ async fn count_packets(db: &LocalDb, execution_id: &str) -> usize {
     snapshot["delegatedPackets"].as_array().unwrap().len()
 }
 
-/// With the execution lock, all 3 concurrent writes should be preserved.
 #[tokio::test]
 async fn concurrent_persist_with_lock_preserves_all_packets() {
     let (_temp, orch) = common::test_orchestrator().await;

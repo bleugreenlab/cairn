@@ -1,5 +1,3 @@
-//! Engine data and state for execution batches.
-
 pub mod adopted;
 pub mod bounds;
 pub mod cancel;

@@ -1,13 +1,3 @@
-//! CAIRN-3828: a seeded disclosure, driven through the whole response.
-//!
-//! The acceptance bar for the issue, as one test each: the inventory finds every
-//! affected store, quarantine actually blocks serving, authority is revoked,
-//! derived records are rebuilt from withheld sources, and the incident report
-//! never carries the credential it is about.
-//!
-//! Each test registers a credential unique to it, because tests share this
-//! binary and the registry is process-wide.
-
 use crate::common;
 
 use cairn_core::internal::security::remediation::{
@@ -18,18 +8,12 @@ use cairn_core::internal::security::{
 };
 use cairn_db::storage::{quarantine, LocalDb};
 
-/// A value that clears the registry's length and variety thresholds and is
-/// distinctive enough that finding it anywhere is unambiguous.
+// WHY: the secret registry is process-wide and these tests share one binary, so
+// each test registers a credential carrying its own tag.
 fn credential(tag: &str) -> String {
     format!("sk-live-{tag}-Qa9Zm2Xp7Lr4Kt8Wd3Nv")
 }
 
-/// Empty log and scratch roots.
-///
-/// Load-bearing rather than tidy: the default roots are this machine's real
-/// `~/.cairn/logs` and scratch tree, so a test that took them would scan the
-/// developer's own log history — slowly, and with results that differ per
-/// machine.
 fn empty_roots(temp: &tempfile::TempDir) -> InventoryRoots {
     let logs = temp.path().join("logs");
     let scratch = temp.path().join("scratch");
@@ -53,11 +37,6 @@ fn register(id: &str, value: &str) -> SecretGuard<'static> {
         .expect("test credential is registerable")
 }
 
-/// Seed one transcript event whose `data` carries `value` in the clear.
-///
-/// Written straight to the table on purpose: this is the historical record the
-/// issue exists for, one written before the credential was ever registered, so
-/// it must not go through the sanitizing write path that would clean it.
 async fn seed_event(db: &LocalDb, event_id: &str, value: &str) {
     let now = chrono::Utc::now().timestamp();
     let run_id = format!("run-for-{event_id}");
@@ -102,7 +81,6 @@ async fn read_event_data(db: &LocalDb, event_id: &str) -> String {
         })
         .await
         .expect("read events");
-    // The canonical read funnel every event consumer goes through.
     let reconstructed = cairn_db::storage::reconstruct_events(db, events).await;
     reconstructed[0].data.clone()
 }
@@ -114,12 +92,8 @@ async fn a_seeded_disclosure_is_inventoried_contained_and_reported() {
     let _guard = register("web-provider:test:INVENTORY", &value);
 
     seed_event(&db, "event-dirty", &value).await;
-    // A second event with nothing to find, so the inventory has to discriminate
-    // rather than sweep everything into the incident.
     seed_event(&db, "event-clean", "nothing sensitive here").await;
 
-    // A historical log file with the credential in the clear — the residual this
-    // issue exists for, written before anything registered the value.
     let roots = empty_roots(&_temp);
     std::fs::write(
         roots.log_dir.join("cairn-runner.2026-01-01.jsonl"),
@@ -139,7 +113,6 @@ async fn a_seeded_disclosure_is_inventoried_contained_and_reported() {
     .await
     .expect("response completes");
 
-    // It found the dirty record and only the dirty record.
     let events: Vec<_> = response
         .inventory
         .records
@@ -150,7 +123,6 @@ async fn a_seeded_disclosure_is_inventoried_contained_and_reported() {
     assert_eq!(events[0].locator, "event-dirty");
     assert_eq!(events[0].occurrences, 1);
 
-    // And the log file on disk, which no crossing could ever have covered.
     let logs: Vec<_> = response
         .inventory
         .records
@@ -160,9 +132,6 @@ async fn a_seeded_disclosure_is_inventoried_contained_and_reported() {
     assert_eq!(logs.len(), 1, "the historical log file was not inventoried");
     assert!(logs[0].locator.ends_with("cairn-runner.2026-01-01.jsonl"));
 
-    // Every store this build cannot reach is named, with a reason. An operator
-    // reading the incident learns what was NOT looked at, which is the whole
-    // difference between a complete inventory and a falsely reassuring one.
     let manual_sinks: Vec<SinkKind> = response
         .inventory
         .manual
@@ -178,8 +147,6 @@ async fn a_seeded_disclosure_is_inventoried_contained_and_reported() {
         }
     }
 
-    // Rotation is still outstanding: revoking a lease does not end a credential
-    // the provider still accepts.
     assert_eq!(response.rotation.provider, "web-provider");
     assert!(!response.rotation.revocation_suffices);
 }
@@ -192,8 +159,6 @@ async fn a_quarantined_event_stops_being_served() {
 
     seed_event(&db, "event-served", &value).await;
 
-    // Before: the read funnel hands back the credential in the clear. This is
-    // the hazard, asserted rather than assumed.
     let before = read_event_data(&db, "event-served").await;
     assert!(
         before.contains(&value),
@@ -208,13 +173,10 @@ async fn a_quarantined_event_stops_being_served() {
     .await
     .expect("response completes");
 
-    // After: the same funnel withholds it.
     let after = read_event_data(&db, "event-served").await;
     assert!(!after.contains(&value), "the credential is still served");
     assert!(after.contains(quarantine::WITHHELD_PREFIX));
 
-    // The row itself is untouched. Withholding is a read-path decision; the
-    // record of what happened is not rewritten to make a problem go away.
     let stored: String = db
         .read(|conn| {
             Box::pin(async move {
@@ -233,10 +195,6 @@ async fn a_quarantined_event_stops_being_served() {
     );
 }
 
-/// The gap this taxonomy exists to state out loud: a store with no read gate is
-/// found and named, and its records keep being served. Asserted on serving
-/// behaviour rather than on a label, because a label is exactly what would
-/// otherwise paper over it.
 #[tokio::test]
 async fn a_store_with_no_read_gate_is_reported_rather_than_claimed_contained() {
     let (_temp, db) = common::migrated_db().await;
@@ -261,7 +219,6 @@ async fn a_store_with_no_read_gate_is_reported_rather_than_claimed_contained() {
     .await
     .expect("response completes");
 
-    // Found: the operator is told exactly which record carries it.
     let messages: Vec<_> = response
         .inventory
         .records
@@ -271,8 +228,6 @@ async fn a_store_with_no_read_gate_is_reported_rather_than_claimed_contained() {
     assert_eq!(messages.len(), 1, "the message was not inventoried");
     assert_eq!(messages[0].locator, "msg-ungated");
 
-    // Not claimed contained: no quarantine row, and the response says how many
-    // records it is leaving readable.
     let recorded = remediation::store::affected_for(&db, &response.incident_id)
         .await
         .expect("affected records");
@@ -286,9 +241,6 @@ async fn a_store_with_no_read_gate_is_reported_rather_than_claimed_contained() {
     );
     assert!(response.leaves_records_served());
 
-    // The incident summary must not claim containment either. An operator reads
-    // the status before they read the record table, so a "contained" here would
-    // undo the per-record honesty above.
     let status = remediation::store::get_incident(&db, &response.incident_id)
         .await
         .expect("incident")
@@ -300,10 +252,6 @@ async fn a_store_with_no_read_gate_is_reported_rather_than_claimed_contained() {
         "an incident with a record still being served must not read as contained"
     );
 
-    // The derived copy is EVICTED, not reindexed. Reindexing re-reads the
-    // source, and this source still returns the credential, so an upsert would
-    // write it straight back into the full-text index — taking a stale copy of
-    // the disclosure and refreshing it.
     let queued = outbox_ops(&db, "messages", "msg-ungated").await;
     assert_eq!(
         queued[before.len()..],
@@ -311,8 +259,6 @@ async fn a_store_with_no_read_gate_is_reported_rather_than_claimed_contained() {
         "an ungated source must have its indexed copy deleted, never reindexed from plaintext"
     );
 
-    // And the record really is still served, which is the fact the label now
-    // tells the truth about.
     let served = db
         .read(|conn| {
             Box::pin(async move {
@@ -328,9 +274,6 @@ async fn a_store_with_no_read_gate_is_reported_rather_than_claimed_contained() {
     assert!(served.contains(&value));
 }
 
-/// A gated source is the other half of the rule: its read gate answers with the
-/// withholding notice, so reindexing it genuinely produces a clean document and
-/// the indexed copy is rebuilt rather than dropped.
 #[tokio::test]
 async fn a_gated_source_is_reindexed_rather_than_evicted() {
     let (_temp, db) = common::migrated_db().await;
@@ -356,9 +299,6 @@ async fn a_gated_source_is_reindexed_rather_than_evicted() {
     );
 }
 
-/// An archived event is reconstructed from its compressed blob, and that
-/// regeneration overwrites whatever `data` held. A gate that ran before
-/// reconstruction would be silently undone for exactly these rows.
 #[tokio::test]
 async fn a_quarantined_archived_event_is_withheld_after_reconstruction() {
     let (_temp, db) = common::migrated_db().await;
@@ -383,8 +323,6 @@ async fn a_quarantined_archived_event_is_withheld_after_reconstruction() {
     .to_string();
     let blob = cairn_db::storage::compress(data.as_bytes()).expect("compress");
 
-    // The archived shape: `data` is an empty object and the real bytes live in
-    // `data_blob`, exactly as teardown leaves a cold row.
     db.execute(
         "INSERT INTO events (id, run_id, sequence, timestamp, event_type, data, created_at, \
          storage_mode, data_blob, codec) VALUES ('event-arch', 'run-arch', 1, 1, \
@@ -394,7 +332,6 @@ async fn a_quarantined_archived_event_is_withheld_after_reconstruction() {
     .await
     .expect("seed archived event");
 
-    // It really does reconstruct to the credential before remediation.
     assert!(read_event_data(&db, "event-arch").await.contains(&value));
 
     remediation::respond_in(
@@ -432,8 +369,6 @@ async fn the_response_is_journaled_in_order() {
         .await
         .expect("journal");
     let names: Vec<&str> = actions.iter().map(|entry| entry.action.as_str()).collect();
-    // Revocation precedes the inventory, and the inventory precedes containment.
-    // The order is the mechanism, so the journal pins it.
     assert_eq!(
         names,
         vec!["revoke", "inventory", "contain", "rotation_required"]
@@ -442,8 +377,6 @@ async fn the_response_is_journaled_in_order() {
         assert_eq!(entry.seq, index as i64 + 1);
     }
 
-    // Resolving takes an operator saying the credential was rotated. Nothing
-    // here can observe a third party's key store, so nothing here infers it.
     let incident = remediation::store::get_incident(&db, &response.incident_id)
         .await
         .expect("incident")
@@ -481,9 +414,6 @@ async fn a_released_record_is_served_again() {
 
     assert!(!read_event_data(&db, "event-release").await.contains(&value));
 
-    // An operator can decide the history is worth more than the residue — for a
-    // credential that is now dead, it usually is — and that decision is theirs,
-    // recorded, and reversible.
     assert!(remediation::release(
         &db,
         &response.incident_id,
@@ -497,12 +427,6 @@ async fn a_released_record_is_served_again() {
     assert!(read_event_data(&db, "event-release").await.contains(&value));
 }
 
-/// The search-outbox ops queued for one record, oldest first.
-///
-/// Read before and after a response so a test asserts on what the *response*
-/// enqueued. Seeding a row fires the ordinary insert trigger, so a bare
-/// after-the-fact count would pass just as happily if the response enqueued
-/// nothing at all.
 async fn outbox_ops(
     db: &LocalDb,
     source_table: &'static str,

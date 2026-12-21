@@ -1,24 +1,3 @@
-//! Exercise the semantic search lane against real history.
-//!
-//! Point it at a COPY of a workspace database (the three-file MVCC set:
-//! `.db`, `-wal`, `-log`), never the live one. It applies pending migrations,
-//! sweeps a bounded number of turns into `turn_embeddings` through the `/embed`
-//! gateway, then runs each query you give it — first through the retriever
-//! alone, then through the whole fused `search_content` path when
-//! `SEARCH_INDEX` names a copy of the Tantivy directory.
-//!
-//! The point is a paraphrase check: a query whose words do not appear in a
-//! conversation should still find it.
-//!
-//! It needs no credential: the `/embed` gateway accepts an anonymous device
-//! token, and this registers one the same way a fresh install does. Set
-//! `CAIRN_DEVICE_JWT` to use an existing token instead.
-//!
-//! Usage:
-//!   [SWEEP_TURNS=2000] [SEARCH_INDEX=/path/to/copied.search] \
-//!     cargo run --example verify_semantic_search --features internal-api \
-//!       -- <DB_PATH> "a paraphrase query" ["another"]
-
 use cairn_core::internal::embeddings::embedder::Corpus;
 use cairn_core::internal::embeddings::gateway_embedder;
 use cairn_core::internal::embeddings::turns::{
@@ -28,8 +7,6 @@ use cairn_core::search::{search_content, SemanticLane};
 use cairn_core::ReadLimits;
 use cairn_core_base::storage::{LocalDb, MigrationRunner, SearchIndex, TURSO_MIGRATIONS};
 
-/// Register a user-less device token, the same account-free path a fresh
-/// install takes to reach the embed gateway.
 async fn register_anonymous_device() -> String {
     let base =
         std::env::var("CAIRN_API_URL").unwrap_or_else(|_| "https://api.cairn.computer".to_string());
@@ -184,8 +161,6 @@ async fn main() {
         .expect("fused search");
         let elapsed = started.elapsed();
 
-        // Anything the fused answer holds that the text-only answer does not is
-        // precisely what the semantic lane contributed.
         let text_ids: std::collections::HashSet<&str> =
             text_only.iter().map(|r| r.id.as_str()).collect();
         println!(

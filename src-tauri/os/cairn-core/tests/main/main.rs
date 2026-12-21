@@ -1,11 +1,3 @@
-//! Single merged integration-test binary for cairn-core.
-//!
-//! Each module below was previously its own top-level `tests/*.rs` file and
-//! therefore its own integration-test crate — 49 separate link steps per
-//! build. Merging them into one binary cuts that to a single link. Test
-//! names gain the module prefix (e.g. `todos::create_and_list`); nextest
-//! substring filters keep matching, and `--test main` selects the binary.
-
 #[cfg(not(feature = "test-utils"))]
 compile_error!(
     "cairn-core's tests need `--features test-utils`; `bun run test:rust -p cairn-core` adds it"
@@ -13,19 +5,14 @@ compile_error!(
 
 mod common;
 
-/// The tests `test_litter` runs in a child: this one serves the executor
-/// callback socket.
 #[cfg(unix)]
 pub const LITTER_PROBES: &[&str] = &["effects_checkpoint_loop::rerun_rejects_non_checkpoint"];
 
-// Seal this binary away from every live Cairn home before any test runs (see
-// `cairn_common::test_seal`), handing the provisioned `tursodb` across first,
-// because the seal moves the homes its cache is found under.
 ctor::declarative::ctor! {
     #[ctor(unsafe)]
     fn seal_test_process() {
-        // The embedded executor relaunches this binary as its authenticated
-        // helper. Dispatch before the seal changes the workload's environment.
+        // WHY: the embedded executor relaunches this binary as its helper, which must
+        // dispatch before the seal changes the workload's environment.
         #[cfg(unix)]
         if let Some(exit) = cairn_exec::launch_broker::dispatch_helper() {
             std::process::exit(if exit == std::process::ExitCode::SUCCESS { 0 } else { 1 });
@@ -61,8 +48,7 @@ mod issue_outcome;
 mod issue_status_resolution;
 mod issues;
 mod job_continue_recovery;
-// Linux-only: it pins the feature choice behind the Linux Secret Service
-// backend, and no other platform's keychain has a runtime to nest inside.
+// WHY: only the Linux Secret Service keychain backend has a runtime to nest inside.
 #[cfg(target_os = "linux")]
 mod keychain_runtime;
 mod lane_capabilities;

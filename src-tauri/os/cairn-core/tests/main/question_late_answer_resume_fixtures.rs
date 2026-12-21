@@ -1,6 +1,3 @@
-//! Fixtures `question_late_answer_resume` shares between cairn-core's and cairn-resources' test
-//! binaries; each compiles this file, using what its own tests need.
-
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
@@ -18,14 +15,9 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::sync::{Arc, Mutex};
 
-/// How the asking turn stands when the answer arrives.
 pub struct Asked {
-    /// The asking turn's state: `yielded` for a blocking ask that outlived its
-    /// inline budget, `running` for a non-blocking ask whose turn carried on.
     pub turn_state: &'static str,
-    /// The originating `write` call, set only for a blocking ask.
     pub tool_use_id: Option<&'static str>,
-    /// Whether the ask was non-blocking.
     pub background: bool,
 }
 
@@ -35,8 +27,6 @@ pub const BACKGROUND_MID_TURN: Asked = Asked {
     background: true,
 };
 
-/// A job with an open session, its asking turn, and one pending question
-/// `prompt-1` (`q-1`) raised by that turn.
 pub async fn seed_question(db: &LocalDb, asked: &Asked) {
     let project_id = common::create_project(db, "lateq").await;
     for sql in [
@@ -116,8 +106,6 @@ pub async fn count(db: &LocalDb, sql: &'static str) -> i64 {
     db.query_one(sql, (), |row| row.i64(0)).await.unwrap()
 }
 
-/// A tool call as the asking agent's model makes it, reading `paths`. A tool no
-/// handler answers, when `paths` is empty: the test then measures delivery alone.
 pub fn model_call(run_id: Option<&str>, paths: &[&str]) -> McpCallbackRequest {
     let tool = if paths.is_empty() {
         "bogus_tool"
@@ -142,7 +130,6 @@ pub fn model_call(run_id: Option<&str>, paths: &[&str]) -> McpCallbackRequest {
     }
 }
 
-/// How many of this tool boundary's reminders carry q-1's answer.
 pub async fn answers_at_boundary(orch: &Orchestrator) -> usize {
     let output = orch
         .callbacks()
@@ -156,8 +143,6 @@ pub async fn answers_at_boundary(orch: &Orchestrator) -> usize {
         .count()
 }
 
-/// The answer as the asker reads it: the question's URI and first line, then
-/// the answer.
 pub fn is_framed_answer(text: &str) -> bool {
     text.contains("answered your question cairn://")
         && text.contains("/questions/q-1 (")
@@ -173,16 +158,12 @@ pub async fn pending_answer_rows(db: &LocalDb) -> i64 {
     .await
 }
 
-/// A non-blocking ask whose turn has since yielded: a background ask never
-/// yields, so another wait holds it.
 pub const BACKGROUND_HELD: Asked = Asked {
     turn_state: "yielded",
     tool_use_id: None,
     background: true,
 };
 
-/// The orchestrator over a seeded database, with the job's warm process
-/// parked: the asking call outlived its inline budget and durably suspended.
 pub fn late_answer_host(
     temp: &tempfile::TempDir,
     db: Arc<LocalDb>,
@@ -197,7 +178,6 @@ pub fn delivered_text(delivered: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&delivered.lock().unwrap()).into_owned()
 }
 
-/// `(id, state, run_id, end_reason)` of every `prompt_response` turn.
 pub async fn prompt_response_turns(
     db: &LocalDb,
 ) -> Vec<(String, String, Option<String>, Option<String>)> {

@@ -1,6 +1,5 @@
-//! Fixtures `queued_direct_messages` shares between cairn-core's and cairn-resources' test
-//! binaries; each compiles this file, using what its own tests need.
-
+// WHY: cairn-core's and cairn-resources' test binaries both compile this file,
+// each using only what its own tests need.
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
@@ -27,11 +26,6 @@ pub fn callback_request(tool: &str, run_id: Option<&str>) -> McpCallbackRequest 
     }
 }
 
-/// Insert the minimum DB shape `append_direct_message` needs to resolve a
-/// direct-message target: a project with the given key, an issue with the
-/// given number, an execution at seq=1, a top-level job at uri_segment
-/// `builder`, and a run whose head turn sits in `turn_state` (`pending` or
-/// `running` to exercise the queue path).
 pub async fn insert_dm_recipient(db: &LocalDb, project_key: &str, turn_state: &str) {
     let project_key = project_key.to_string();
     let turn_state = turn_state.to_string();
@@ -93,7 +87,6 @@ pub async fn insert_dm_recipient(db: &LocalDb, project_key: &str, turn_state: &s
     .unwrap();
 }
 
-/// Find the most recently inserted direct message addressed to the recipient.
 pub async fn latest_direct_to(db: &LocalDb, recipient_run_id: &str) -> Option<String> {
     let recipient_run_id = recipient_run_id.to_string();
     db.read(|conn| {

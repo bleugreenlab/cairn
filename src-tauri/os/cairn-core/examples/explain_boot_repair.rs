@@ -1,8 +1,3 @@
-//! Diagnostic probe: plan and time the startup stale-run repair queries
-//! against a (copied) Cairn database. Never open a live database.
-//!
-//! Usage: cargo run -p cairn-core --example explain_boot_repair -- /path/to/db [run-slow]
-
 use cairn_db::turso::{Builder, Value};
 use std::time::Instant;
 

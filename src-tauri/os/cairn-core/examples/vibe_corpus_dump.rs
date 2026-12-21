@@ -1,15 +1,3 @@
-//! Dump assistant + user events to JSONL for offline vibe-color research.
-//!
-//! Single pass over `events` ordered by (run_id, sequence). Buffers one run at
-//! a time to compute, for each emitted event, the event-step distance to the
-//! nearest errored `tool_result` ahead and behind it within the same run.
-//!
-//! Open a *copy* of the prod db — the running app holds an exclusive lock.
-//!
-//! Usage:
-//!   cargo run --example vibe_corpus_dump --features internal-api -- \
-//!       /path/to/copy.turso.db /path/to/out.jsonl
-
 use std::fs::File;
 use std::io::{BufWriter, Write};
 
@@ -26,21 +14,16 @@ struct OutRow<'a> {
     sequence: i64,
     timestamp: i64,
     event_type: &'a str,
-    /// content + "\n" + thinking, exactly what the vibe worker embeds.
     text: &'a str,
     content: Option<&'a str>,
     thinking: Option<&'a str>,
     is_subagent: bool,
     output_tokens: Option<i64>,
-    /// Event-steps forward to the next errored tool_result in this run (None if none ahead).
     dist_next_error: Option<i64>,
-    /// Event-steps back to the previous errored tool_result in this run (None if none behind).
     dist_prev_error: Option<i64>,
-    /// 0.0 (run start) .. 1.0 (run end), by position among this run's events.
     run_progress: f64,
 }
 
-/// One buffered event in the current run.
 struct RunEvent {
     id: String,
     session_id: Option<String>,
@@ -50,7 +33,6 @@ struct RunEvent {
     parent_tool_use_id: Option<String>,
     output_tokens: Option<i64>,
     is_error: bool,
-    // Parsed embeddable fields (only populated for assistant/user).
     text: Option<String>,
     content: Option<String>,
     thinking: Option<String>,
@@ -72,8 +54,6 @@ async fn main() {
         .expect("open db (use a copy!)");
     let out = File::create(&out_path).expect("create out file");
 
-    // All mutable state is owned by the read closure (which is FnOnce), then the
-    // counts are returned — avoids borrowing outer locals across the boxed future.
     let (emitted, runs) = db
         .read(move |conn| {
             Box::pin(async move {
@@ -174,19 +154,16 @@ async fn main() {
     eprintln!("wrote {emitted} rows across {runs} runs to {out_path}");
 }
 
-/// Compute error distances for one run and write the embeddable (assistant/user
-/// with text) events as JSONL.
 fn flush_run(writer: &mut impl Write, run_id: &str, buf: &[RunEvent], emitted: &mut u64) {
     if buf.is_empty() {
         return;
     }
-    // The same labels the app learns axes from.
     let errors: Vec<bool> = buf.iter().map(|e| e.is_error).collect();
     let positions = run_positions(&errors);
 
     for (e, position) in buf.iter().zip(positions) {
         let Some(text) = e.text.as_deref() else {
-            continue; // only emit events that carry embeddable prose
+            continue;
         };
         if text.is_empty() {
             continue;

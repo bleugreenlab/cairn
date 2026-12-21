@@ -1,5 +1,3 @@
-//! Runner and project fixtures shared by integration tests without a fleet.
-
 use std::sync::Arc;
 
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -9,19 +7,12 @@ use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use tempfile::TempDir;
 
-/// A fixture orchestrator that owns every run in its database.
-///
-/// `boot_at(0)` is what makes that true: fixtures seed `runs` rows with epoch
-/// timestamps, and the CAIRN-3287 ownership fence refuses tool calls for runs
-/// that predate the host's boot. A test orchestrator boots at the epoch, so its
-/// seeded runs are its own. Tests OF the fence build their own orchestrator with
-/// an explicit `boot_at` (see `run_ownership_fence`).
+// WHY: boots at the epoch because fixtures seed runs with epoch timestamps and the
+// run ownership fence refuses tool calls for runs that predate the host's boot.
 pub fn orchestrator(temp: &TempDir, db: Arc<LocalDb>) -> Orchestrator {
     orchestrator_booted_at(temp, db, 0)
 }
 
-/// [`orchestrator`] with an explicit host boot time, for placing seeded runs on
-/// either side of the ownership fence.
 pub fn orchestrator_booted_at(temp: &TempDir, db: Arc<LocalDb>, boot_at: i64) -> Orchestrator {
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db, search_index));

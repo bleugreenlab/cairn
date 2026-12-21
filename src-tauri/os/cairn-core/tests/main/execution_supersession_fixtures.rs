@@ -1,6 +1,3 @@
-//! Fixtures `execution_supersession` shares between cairn-core's and cairn-resources' test
-//! binaries; each compiles this file, using what its own tests need.
-
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
@@ -13,11 +10,6 @@ use std::sync::Arc;
 
 pub const COMMENT: &str = "a comment only an unfenced write could have made";
 
-/// The cairn/4658 shape: one issue, execution 1 with a builder, a review node
-/// and a delegated sub-task, all live. Execution 2 does not exist yet -- the
-/// tests that need it create it the way the system does, through the phase-1
-/// writer, so what they exercise is the real transaction rather than a
-/// hand-arranged imitation of its result.
 pub async fn fixture() -> (tempfile::TempDir, Arc<LocalDb>, Orchestrator) {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
@@ -61,8 +53,6 @@ pub async fn fixture() -> (tempfile::TempDir, Arc<LocalDb>, Orchestrator) {
     (temp, db, orch)
 }
 
-/// Start execution 2 the way the system does: one transaction that publishes the
-/// fence, cascades suspension, and inserts the successor.
 pub async fn start_successor(db: &LocalDb) -> Vec<canonical::Supersession> {
     db.write(|conn| {
         Box::pin(async move {

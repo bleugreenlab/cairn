@@ -1,5 +1,3 @@
-//! Tests for artifact query behavior.
-
 use crate::common;
 
 use cairn_core::artifacts::queries;

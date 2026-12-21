@@ -213,9 +213,6 @@ async fn resolve_and_unresolve_update_issue_and_close_open_sessions() {
     .await;
     assert_eq!(session_status, 1);
 
-    // The merged variant records its own timestamp, clears attention, and closes
-    // the session with the matching reason. Only an OPEN session is closed, so
-    // reopen the one the close above already claimed.
     db.execute(
         "UPDATE sessions SET status = 'open', terminal_reason = NULL WHERE id = 'session-1'",
         (),

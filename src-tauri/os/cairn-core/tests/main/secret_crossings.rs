@@ -7,7 +7,7 @@ use cairn_core::internal::security::{Crossing, ObservedSafe};
 fn go_html_safe_json_secret_cannot_cross_the_final_response_guard() {
     const SECRET: &str = "SYNTH-é-<>&\u{2028}\u{2029}-Q7m2Zx9-RedTeam";
     let _guard = register("crossing-go-json-string", SECRET);
-    // Independently authored Go encoding/json output. Go leaves `é` literal but
+    // WHY: independently authored Go encoding/json output, which leaves `é` literal but
     // escapes HTML-sensitive ASCII and both Unicode line separators.
     let serialized = r#"{"credential":"SYNTH-é-\u003c\u003e\u0026\u2028\u2029-Q7m2Zx9-RedTeam"}"#;
 
@@ -26,8 +26,8 @@ fn go_html_safe_json_secret_cannot_cross_the_final_response_guard() {
 fn json_stringified_secret_cannot_cross_the_final_response_guard() {
     const SECRET: &str = "SYNTH-é-😀/Q7\"m2Zx9-RedTeam";
     let _guard = register("crossing-json-string", SECRET);
-    // Independently authored ASCII-only JSON as emitted by Python's default
-    // json.dumps, not serde_json (which leaves Unicode literal).
+    // WHY: independently authored ASCII-only JSON as Python's default json.dumps
+    // emits it; serde_json would leave the Unicode literal.
     let serialized = r#"{"credential":"SYNTH-\u00e9-\ud83d\ude00/Q7\"m2Zx9-RedTeam"}"#.to_string();
 
     let output = ObservedSafe::observe(
@@ -65,8 +65,8 @@ fn every_transcript_field_that_can_carry_backend_text_is_sanitized() {
     const SECRET: &str = "transcript-Ek7Uy1Io4Pa8Sd";
     let _guard = register("crossing-transcript", SECRET);
 
-    // Built through the wire shape rather than the struct literal, so this test
-    // also pins the field names the frontend and the transcript reader depend on.
+    // WHY: built through the wire shape to pin the field names the frontend and the
+    // transcript reader depend on.
     let event: TranscriptEvent = serde_json::from_value(serde_json::json!({
         "eventType": "assistant",
         "sessionId": "sess-1",
@@ -89,7 +89,6 @@ fn every_transcript_field_that_can_carry_backend_text_is_sanitized() {
         "no transcript field may carry the plaintext: {json}"
     );
     assert!(json.contains("[REDACTED]"));
-    // Identity fields must survive: redacting one would break reconstruction.
     assert!(json.contains("sess-1"));
     assert!(json.contains("toolu_1"));
 }

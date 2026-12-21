@@ -1,34 +1,3 @@
-//! Offline regenerator for vibe axes, and the check that the app's recompute
-//! reproduces the shipped Cohere v4 axes.
-//!
-//! Runs the app's own recompute (`embeddings::vibe_recompute`) over a COPY of a
-//! workspace database, embedding through Cairn's `/embed` gateway: the same
-//! sampling, labels, embedding and computation the app runs for any model
-//! without bundled axes. It then prints how closely the learned axes match the
-//! bundled `vibe_axes.json` (cosine per axis) and their projection
-//! percentiles, and writes the learned set when `--out` is given.
-//!
-//! The recompute writes to the database it is given (pending migrations, its
-//! sample, then the learned set in `vibe_axes`), so always pass a copy. Open a *copy* of the
-//! prod db in any case: the running app holds an exclusive lock.
-//!
-//! Usage:
-//!   [CAIRN_DEVICE_JWT=<device-jwt>] [CAIRN_API_URL=http://localhost:3849] \
-//!     cargo run --example compute_vibe_axes --features internal-api -- \
-//!       <copy.turso.db> [--out OUT_JSON] [--per-class N] [--distribution N] [--seed S]
-//!       [--split-half]
-//!
-//! `--split-half` stores nothing: it embeds the same sample, learns a set from
-//! each random half, and prints the half-vs-half cosine per axis and each
-//! half's cosine with the shipped axes, which tells sampling noise from drift
-//! between the bundle and this history.
-//!
-//! Without `CAIRN_DEVICE_JWT`, the anonymous device token stored in the copy
-//! is used; it decrypts only on the machine whose install wrote it. On macOS a
-//! copy-on-write clone (`cp -c`) on the database's own volume costs no disk at
-//! first, but pins the live file's rewritten pages for as long as it is kept
-//! (docs/database.md "Taking a census").
-
 use std::sync::{Arc, Mutex};
 
 use cairn_core_base::account::anon_device::stored_anon_jwt;
@@ -94,12 +63,10 @@ async fn main() {
         split_half(&keeper, &space.model, budget, seed).await;
         return;
     }
-    // Whatever this copy learned before is forgotten, so this run learns anew.
     db.execute("DELETE FROM vibe_axes", ())
         .await
         .expect("clear learned axes");
     let keeper = SpaceKeeper::new(db.clone(), embedder, Arc::new(Mutex::new(None)));
-    // Empty: no bundled set, so the gateway's own space has none and learns.
     let vibes = VibeState::empty();
     eprintln!(
         "learning axes for {} at {:?} ({} per class, {} for the percentiles, seed {seed})",
@@ -149,13 +116,6 @@ async fn main() {
     }
 }
 
-/// `--split-half`: draw and embed the recompute's sample, store nothing, split
-/// it at random into two disjoint halves, learn a set from each, and print how
-/// well the halves agree with each other and with the shipped axes. Halves
-/// that agree with each other far better than with the shipped set mean the
-/// bundle has drifted from this history; halves that agree no better mean the
-/// gap is sampling noise. Each half is half the sample, so its agreement
-/// understates what the whole sample would reach.
 async fn split_half(keeper: &SpaceKeeper, model: &str, budget: Budget, seed: u64) {
     use rand::seq::SliceRandom;
     use rand::SeedableRng;
@@ -183,7 +143,6 @@ async fn split_half(keeper: &SpaceKeeper, model: &str, budget: Budget, seed: u64
             serde_json::to_string(&counts).unwrap_or_default()
         );
     }
-    // A measurement, not a recompute: any half with members in every class.
     let (Ok(set_a), Ok(set_b)) = (compute_axes(model, &a, 1), compute_axes(model, &b, 1)) else {
         eprintln!("a half lacks a class; nothing to compare");
         std::process::exit(1);

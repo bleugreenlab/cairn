@@ -1,22 +1,3 @@
-//! Phase 0 concurrency gate (CAIRN-1133/CAIRN-1963): prove that multiple
-//! *OS processes* can concurrently read and write the same local `.turso.db`
-//! file without corruption, relying only on the existing busy_timeout +
-//! optimistic-retry machinery in `LocalDb`.
-//!
-//! This is the real cross-process test the within-process unit test in
-//! `local_db.rs` cannot give us: Turso/SQLite coordination across separate
-//! `cairn_db::turso::Database` handles inside one process could plausibly share in-memory
-//! state, masking a cross-process failure. Re-spawning ourselves as worker
-//! processes exercises genuine OS-level file locking + WAL/MVCC coordination.
-//!
-//! Usage:
-//!   cargo run --example concurrent_db_probe --features internal-api
-//!   cargo run --example concurrent_db_probe --features internal-api -- [WORKERS] [ITERS]
-//!   cargo run --example concurrent_db_probe --features internal-api -- \
-//!     --workers 8 --iters 500 --checkpoint-every 25 --delete-heavy
-//!
-//! Exit code 0 = gate passed; non-zero = corruption / lost update / error.
-
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
@@ -53,7 +34,6 @@ async fn main() {
     cairn_checkenv::install_checkout_identity(env!("CARGO_MANIFEST_DIR"));
     let args: Vec<String> = std::env::args().collect();
 
-    // Worker mode: `concurrent_db_probe worker <db_path> <iters> <worker_id> [--delete-heavy]`
     if args.get(1).map(String::as_str) == Some("worker") {
         let db_path = args.get(2).expect("worker: missing db path").clone();
         let iters: usize = args.get(3).expect("worker: missing iters").parse().unwrap();
@@ -204,7 +184,6 @@ async fn run_parent_inner(
     db_path: &Path,
     db_path_str: &str,
 ) -> Result<(), String> {
-    // Parent owns schema setup and the initial shared row.
     {
         let db = open_probe_db(db_path)
             .await
@@ -226,7 +205,6 @@ async fn run_parent_inner(
 
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
 
-    // Spawn worker processes.
     let mut children = Vec::new();
     for id in 0..config.workers {
         let mut command = std::process::Command::new(&exe);
@@ -244,14 +222,10 @@ async fn run_parent_inner(
         children.push(Some(child));
     }
 
-    // While workers hammer the file, the parent interleaves its own reads, and
-    // optionally checkpoints / integrity-checks from separate short-lived LocalDb
-    // handles. Turso local opens take a process-level file lock, so the probe
-    // intentionally contends at open/write/checkpoint boundaries instead of
-    // holding one parent handle for the whole run.
+    // WHY: a Turso local open takes a process-level file lock, so the parent
+    // contends through short-lived handles rather than holding one for the run.
     monitor_workers(&mut children, db_path, config).await?;
 
-    // Wait for all workers, collecting failures.
     let mut failed = Vec::new();
     for (id, child) in children.into_iter().enumerate() {
         if let Some(mut child) = child {
@@ -278,7 +252,6 @@ async fn run_parent_inner(
     assert_final_counts(&final_db, config).await?;
     drop(final_db);
 
-    // Reopen the same DB file with a fresh LocalDb handle and re-check counts.
     let reopened = open_probe_db(db_path)
         .await
         .map_err(|e| format!("reopen after final checkpoint: {e}"))?;
@@ -405,8 +378,6 @@ async fn run_worker(
             let log_id = format!("{worker_id}:{i}");
             let previous_id = i.checked_sub(1).map(|prev| format!("{worker_id}:{prev}"));
             Box::pin(async move {
-                // Read-modify-write the shared counter (forces commit conflicts
-                // across processes that the retry loop must resolve).
                 let mut rows = conn
                     .query("SELECT value FROM counters WHERE id = 'shared'", ())
                     .await?;

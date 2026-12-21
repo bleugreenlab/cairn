@@ -1,9 +1,3 @@
-//! Substrate text that occupies the user slot must not reach the transcript as a
-//! user message: a resume Cairn synthesizes for itself (CAIRN-3175), and the
-//! prompt a job is launched on (CAIRN-3408). These pin the storage seam — the
-//! stored row's `event_type` is what every downstream projection dispatches on,
-//! so it is the representation that carries authorship end to end.
-
 use crate::common;
 
 use cairn_core::internal::execution::jobs::{
@@ -48,9 +42,6 @@ async fn insert_project_job_run_turn(db: &LocalDb) {
     .unwrap();
 }
 
-/// The synthesized continuation lands under its own namespaced event type, so
-/// no projection that renders `user` as the operator can ever reach it — while
-/// the prompt text itself stays addressable in the raw stream.
 #[tokio::test]
 async fn synthesized_continuation_is_not_stored_as_a_user_event() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -90,12 +81,6 @@ async fn synthesized_continuation_is_not_stored_as_a_user_event() {
     );
 }
 
-/// A job's launch prompt lands under its own namespaced type too (CAIRN-3408).
-///
-/// Nobody types a launch prompt — Cairn composes it from the issue's resolved
-/// inputs, so under delegation its author is the coordinator or thread that
-/// filed the child. Stored as a plain `user` event it came back to that parent
-/// as `**User:** <its own issue description>` in the child's catch-up digest.
 #[tokio::test]
 async fn a_launch_prompt_is_not_stored_as_a_user_event() {
     let (_temp, orch) = common::test_orchestrator().await;

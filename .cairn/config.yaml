@@ -1722,7 +1722,10 @@ checks:
   # lane's first write rows took 14 to 20 s, half the write cadence's 30 s
   # budget. The Rust boundary audits share one read of their corpus.
   # Never rerun: every audit is a whole-surface guard (tenet 1505), and the
-  # script hands off libtest's rows as a `cargo-test` result.
+  # script hands off libtest's rows as a `cargo-test` result. The script also
+  # runs the TypeScript-compiler phase that owns JSDoc under packages/sdk/
+  # (scripts/lib/sdk-public-docs.ts); its row joins the same result, and the
+  # TypeScript version in bun.lock decides what it can resolve.
   source-audits:
     mergeQueue: { lane: fast }
     command: bun run check:source-audits
@@ -1754,6 +1757,8 @@ checks:
     - rust-toolchain*
     - scripts/check-source-audits.ts
     - scripts/lib/source-audits.ts
+    - scripts/lib/sdk-public-docs.ts
+    - bun.lock
     - scripts/lib/check-base.ts
     - scripts/lib/findings.ts
     - scripts/lib/rust-process-outcome.ts

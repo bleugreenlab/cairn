@@ -1,27 +1,3 @@
-//! `run_batch_requests`: one durable row per run-batch request, from the
-//! call's arrival to its one end.
-//!
-//! The row is what `cairn://p/<project>/requests/<id>` reads first
-//! ([`crate::resources::requests`]). The identity row is inserted on the
-//! call's path when it arrives, because its insert stamps the batch's number
-//! (its `batches/{n}` handle) and every reply that names the batch needs it.
-//! Every later write belongs to one task per request, never on the call's path
-//! or under the fleet lock: the call hands writes to the task through a
-//! channel, and the task applies them in order. The task records what the
-//! batch became once its items resolve, samples where it runs from the
-//! machine's reports (the first look soon after receipt, then every
-//! [`SAMPLE_EVERY`]), and writes the end once.
-//!
-//! It also keeps what the batch's caller stated about its admission
-//! (cairn/8888), the charge its machine admitted it at, and, for a batch that
-//! stated exclusive admission, the interval its machine was held for it
-//! (cairn/8945). The execution thread's daily metrics read those columns
-//! (docs/metrics.md, "Caller-stated admission").
-//!
-//! A process that ends with the call still open writes no end. That absence
-//! is itself the fact: the row's `incarnation` names the runner that received
-//! it, and the reader says that runner ended with the call open.
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -34,28 +10,18 @@ use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// When the first look at where the batch runs is taken.
 const FIRST_SAMPLE: Duration = Duration::from_secs(1);
-/// How often the writer looks at the machine's latest report, in memory:
-/// often enough that a command of a few seconds is seen at all.
+// WHY: often enough that a command of a few seconds is seen at all.
 const LOOK_EVERY: Duration = Duration::from_secs(5);
-/// How often a running batch's peaks and progress are written.
 const SAMPLE_EVERY: Duration = Duration::from_secs(30);
 
-/// How a request's call ended. Exactly one is written per request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
-    /// The call carried the batch's result.
     Answered,
-    /// The call parked, and the batch's result resumed its turn.
     Resumed,
-    /// The call answered with a handle; `run_batch_detached` holds the rest.
     Detached,
-    /// The batch never ran: placement or admission refused it.
     Refused,
-    /// A principal, or Cairn so the call could answer in time, cancelled it.
     Cancelled,
-    /// The call's future was dropped before it answered.
     Dropped,
 }
 
@@ -72,7 +38,6 @@ impl End {
     }
 }
 
-/// What a request became once its items resolved.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Description {
     pub label: Option<String>,
@@ -82,14 +47,9 @@ pub struct Description {
     pub verdict_branch: Option<String>,
     pub cwd: String,
     pub selector_json: Option<String>,
-    /// What the items stated about their admission, as one statement
-    /// ([`cairn_common::executor_protocol::StatedAdmission::of_batch`]).
     pub stated: Option<cairn_common::executor_protocol::StatedAdmission>,
 }
 
-/// The bound a batch declares: the sum of its items' timeouts when they run
-/// in order, their maximum when they run together, and none when any item
-/// leaves its own unbounded.
 pub fn declared_timeout_ms(timeouts: &[Option<u32>], sequential: bool) -> Option<i64> {
     let bounds: Option<Vec<i64>> = timeouts
         .iter()
@@ -103,7 +63,6 @@ pub fn declared_timeout_ms(timeouts: &[Option<u32>], sequential: bool) -> Option
     })
 }
 
-/// One look at where the request's command runs, from its machine's report.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Execution {
     pub attempt_id: String,
@@ -113,15 +72,12 @@ pub struct Execution {
     pub cell_id: Option<String>,
     pub pid: Option<i64>,
     pub started_ms: i64,
-    /// Cores times 1000 over the latest measured window.
     pub cpu_milli: Option<i64>,
     pub resident_bytes: Option<i64>,
-    /// When the machine last measured the command's tree.
     pub measured_ms: Option<i64>,
 }
 
 impl Execution {
-    /// The request's command as `machine` reports it in its latest snapshot.
     pub(crate) fn of(
         machine: String,
         generation: u64,
@@ -149,28 +105,21 @@ impl Execution {
 
 enum Write {
     Describe(Description),
-    /// An item started: retain its callback time even without a machine snapshot.
     Look {
         started_ms: i64,
     },
-    /// A machine claimed the batch.
     Claimed {
         reserved_memory_bytes: i64,
-        /// Set for a stated-exclusive batch: when its hold began.
         hold_claimed_ms: Option<i64>,
     },
-    /// The machine's result for the claimed attempt reached the runner.
     Released {
         alone_waited_ms: Option<i64>,
         at_ms: i64,
     },
-    /// An attempt is presented pinned (or not) on this basis.
     Pinned {
         executor_id: Option<String>,
         basis: Option<&'static str>,
     },
-    /// Placement released the batch from a machine it was pinned to only
-    /// for warmth.
     Unpinned {
         from_executor_id: String,
         shortfall: &'static str,
@@ -193,33 +142,21 @@ struct Receipt {
     recorded: Recorded,
 }
 
-/// The most serialized payload `run_batch_payloads` keeps. A larger batch
-/// records its size and nothing else, and cannot be re-run by handle.
 pub const PAYLOAD_CAP_BYTES: usize = 256 * 1024;
 pub const SCOPED_PAYLOAD_CAP_BYTES: usize = 2 * 1024 * 1024;
 
-/// What receipt records of the batch itself: what it runs, for a later
-/// `run({from})`, and where it came from.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recorded {
     pub scoped_tool: bool,
-    /// The resolved batch, `None` when it was over [`PAYLOAD_CAP_BYTES`].
     pub payload_json: Option<String>,
-    /// The serialized size of the resolved batch.
     pub payload_bytes: i64,
-    /// The edits a re-run applied to produce it.
     pub patches_json: Option<String>,
-    /// The request id of the batch a re-run came from.
     pub replayed_from: Option<String>,
-    /// The size of the call's own normalized input.
     pub input_bytes: Option<i64>,
     pub pinned_metrics_json: Option<String>,
 }
 
 impl Recorded {
-    /// The record of `payload`, the batch as it will run, received as `input`.
-    /// What a batch commits with is never stored: a re-run commits only when
-    /// its own call says so.
     pub fn of(
         payload: &super::types::RunPayload,
         input: &serde_json::Value,
@@ -265,27 +202,21 @@ impl Recorded {
     }
 }
 
-/// A batch's stored payload, as a re-run or its page finds it.
 #[derive(Clone, Debug)]
 pub enum StoredPayload {
     Stored {
         payload: Box<super::types::RunPayload>,
         patches: Vec<super::types::RunPatch>,
     },
-    /// Over [`PAYLOAD_CAP_BYTES`] when it was received.
-    OverCap { bytes: i64 },
-    /// Quarantined by disclosure incident `incident`: the row is intact and
-    /// served to no one.
-    Withheld { incident: String },
-    /// No row: evicted after [`cairn_db::storage::retention::BATCH_PAYLOAD_AGE_S`],
-    /// or received before payloads were kept.
+    OverCap {
+        bytes: i64,
+    },
+    Withheld {
+        incident: String,
+    },
     Absent,
 }
 
-/// What `run_batch_payloads` holds for `request_id`. The one read of a stored
-/// payload, so it is where the disclosure quarantine withholds one
-/// (`SinkKind::RunBatchPayload`): every reader, the batch page and a re-run
-/// alike, gets [`StoredPayload::Withheld`] for a quarantined row.
 pub async fn load_payload(db: &LocalDb, request_id: &str) -> Result<StoredPayload, String> {
     use cairn_core_base::storage::RowExt;
     use cairn_db::storage::quarantine::{quarantine, RUN_BATCH_PAYLOAD_SINK};
@@ -325,20 +256,15 @@ pub async fn load_payload(db: &LocalDb, request_id: &str) -> Result<StoredPayloa
     })
 }
 
-/// A request's ledger handle, held by its batch for its whole life.
 #[derive(Default)]
 pub struct Ledger {
     tx: OnceLock<mpsc::UnboundedSender<Write>>,
     ended: AtomicBool,
-    /// Why placement refused the batch, when it did; its end names it.
     refusal: Mutex<Option<String>>,
-    /// The number its identity row took within its job: its handle.
     number: OnceLock<u64>,
 }
 
 impl Ledger {
-    /// Start recording a request. A call that belongs to no agent run has no
-    /// project store to record into, and is not recorded.
     pub async fn open(
         &self,
         orch: &Orchestrator,
@@ -405,15 +331,12 @@ impl Ledger {
         cairn_common::task::spawn(write_ledger(orch.clone(), db, receipt.request_id, rx));
     }
 
-    /// The number the batch took within its job, once its row is written.
     pub fn number(&self) -> Option<u64> {
         self.number.get().copied()
     }
 
     fn send(&self, write: Write) {
         if let Some(tx) = self.tx.get() {
-            // A closed channel is a writer that could not find the run's
-            // store; it already said so.
             let _ = tx.send(write);
         }
     }
@@ -422,18 +345,12 @@ impl Ledger {
         self.send(Write::Describe(description));
     }
 
-    /// An item of the batch started on its machine.
     pub(crate) fn look(&self) {
         self.send(Write::Look {
             started_ms: chrono::Utc::now().timestamp_millis(),
         });
     }
 
-    /// A machine claimed the batch at `reservation`, the reservation it holds
-    /// for it from now. Its memory is recorded at its whole charge (after any
-    /// stated floor), and a stated-exclusive batch's hold begins here: the
-    /// executor holds its machine alone from the claim. A later claim of a
-    /// retried attempt replaces an earlier one.
     pub(crate) fn claimed(
         &self,
         reservation: &cairn_common::executor_protocol::ResourceReservation,
@@ -447,10 +364,6 @@ impl Ledger {
         });
     }
 
-    /// The claimed attempt's result reached the runner. The executor sends it
-    /// only after giving back the command's occupancy, its tree reaped, so
-    /// its receipt ends a stated-exclusive batch's hold. `alone_waited_ms` is
-    /// the executor's pre-spawn wait to run alone, when it reported one.
     pub(crate) fn released(&self, alone_waited_ms: Option<u64>) {
         self.send(Write::Released {
             alone_waited_ms: alone_waited_ms.map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
@@ -458,8 +371,6 @@ impl Ledger {
         });
     }
 
-    /// The attempt about to be presented is pinned to `executor_id` on
-    /// `basis`, or unpinned. The last attempt's pin is the one recorded.
     pub fn pinned(
         &self,
         executor_id: Option<&str>,
@@ -475,9 +386,6 @@ impl Ledger {
         });
     }
 
-    /// Placement released the batch from `from_executor_id`, which it was
-    /// pinned to only for warmth, for `shortfall` (`ceiling` or
-    /// `unavailable`). The first release is the one recorded.
     pub fn unpinned(&self, from_executor_id: &str, shortfall: &'static str) {
         self.send(Write::Unpinned {
             from_executor_id: from_executor_id.to_string(),
@@ -499,7 +407,6 @@ impl Ledger {
             .clone()
     }
 
-    /// Record how the call ended. Only the first end counts.
     pub fn end(&self, end: End, detail: Option<String>, output_bytes: Option<usize>) {
         if self.ended.swap(true, Ordering::SeqCst) {
             return;
@@ -526,10 +433,8 @@ async fn write_ledger(
     let mut ticker =
         tokio::time::interval_at(tokio::time::Instant::now() + FIRST_SAMPLE, LOOK_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // The writer lives as long as the batch's control does, not its call: a
-    // detached or dropped call's batch keeps running, and its machine, peaks
-    // and progress keep landing here after the call's end is written. The
-    // channel closes when the batch's last holder lets go.
+    // WHY: the channel closes when the batch's last holder lets go, not when its
+    // call ends: a detached or dropped call's batch keeps reporting here.
     loop {
         tokio::select! {
             write = rx.recv() => match write {
@@ -546,8 +451,6 @@ async fn write_ledger(
                 Some(Write::Look { started_ms }) => {
                     sampler.look(&orch, &db, &id).await;
                     progress.look(&orch, &db, &id).await;
-                    // Resident commands need not appear in the fleet snapshot,
-                    // and short commands can disappear before it is sampled.
                     if let Err(error) = record_start(&db, &id, started_ms).await {
                         log::warn!("run batch {id}: could not record its first item start: {error}");
                     }
@@ -802,10 +705,6 @@ async fn record_progress(db: &LocalDb, id: &str, json: &str) -> Result<(), Strin
     .map_err(|error| error.to_string())
 }
 
-/// What the writer has seen of where the command runs, held in memory
-/// between writes: peaks rise with every look, and a write happens when the
-/// command first appears or moves (a new attempt, cell or pid), or once
-/// [`SAMPLE_EVERY`] has passed since the last.
 #[derive(Default)]
 struct Sampler {
     held: Option<Execution>,
@@ -889,8 +788,6 @@ async fn insert(
     )
     .await
     .map_err(|error| error.to_string())?;
-    // Written at receipt, before the batch is placed or refused: a batch that
-    // never ran is exactly the one a fix-and-re-run needs.
     if recorded.payload_bytes > 0 {
         db.execute(
             "INSERT OR IGNORE INTO run_batch_payloads \
@@ -911,8 +808,6 @@ async fn insert(
     Ok(())
 }
 
-/// Record the first accepted process dispatch, not offers or retry attempts.
-/// Ineligible receipts have no binding outcome and do not enter the denominator.
 pub async fn record_first_output_dispatch(
     db: &LocalDb,
     id: &str,
@@ -955,7 +850,6 @@ async fn describe(db: &LocalDb, id: &str, description: &Description) -> Result<(
     .map_err(|error| error.to_string())
 }
 
-/// A claim replaces whatever an earlier attempt's claim and release wrote.
 async fn record_claim(
     db: &LocalDb,
     id: &str,
@@ -1003,7 +897,6 @@ async fn record_unpin(
     .map_err(|error| error.to_string())
 }
 
-/// A release ends a hold only where a claim began one.
 async fn record_release(
     db: &LocalDb,
     id: &str,
@@ -1021,8 +914,6 @@ async fn record_release(
     .map_err(|error| error.to_string())
 }
 
-/// The item-start callback is sufficient evidence of execution, even when
-/// the machine's sampled process inventory has no entry for this batch.
 async fn record_start(db: &LocalDb, id: &str, started_ms: i64) -> Result<(), String> {
     db.execute(
         "UPDATE run_batch_requests SET started_ms=?2 WHERE request_id=?1 AND started_ms IS NULL",
@@ -1033,7 +924,6 @@ async fn record_start(db: &LocalDb, id: &str, started_ms: i64) -> Result<(), Str
     .map_err(|error| error.to_string())
 }
 
-/// Where the command runs now. Peaks only rise; the earliest start wins.
 async fn record_execution(db: &LocalDb, id: &str, execution: &Execution) -> Result<(), String> {
     db.execute(
         "UPDATE run_batch_requests SET attempt_id=?2, executor_id=?3, machine=?4, generation=?5, \
@@ -1080,18 +970,16 @@ async fn end(
     )
     .await
     .map_err(|error| error.to_string())?;
-    // A call that carried its batch's result settles the batch for anyone
-    // waiting on it without a detached row ever being written.
+    // WHY: an answered call settles its batch for waiters without any
+    // detached row being written.
     super::detached::note_settlement();
     Ok(())
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
 
-    /// Seed a ledger row the way receipt writes it, for readers' tests.
     pub async fn seed(
         db: &LocalDb,
         request_id: &str,
@@ -1120,7 +1008,6 @@ pub mod testing {
         .unwrap();
     }
 
-    /// Seed a ledger row with what receipt records of the batch itself.
     #[allow(clippy::too_many_arguments)]
     pub async fn seed_recorded(
         db: &LocalDb,
@@ -1408,7 +1295,6 @@ pub(crate) mod tests {
         const GIB: i64 = 1 << 30;
         let orch = crate::runs::batches::testing::env().await;
         let db = orch.db.local.clone();
-        // Apply what `writes` sends, in order, as the request's writer does.
         let replay = |id: &'static str, writes: &dyn Fn(&Ledger)| {
             let ledger = Ledger::default();
             let (tx, rx) = mpsc::unbounded_channel();
@@ -1436,7 +1322,6 @@ pub(crate) mod tests {
                 },
             )
         };
-        // A floor raised the charge to 18 GiB, over the 12 GiB learned peak.
         let reservation = |exclusive| ResourceReservation {
             memory_bytes: 18 << 30,
             measured_peak_bytes: Some(12 << 30),
@@ -1459,7 +1344,6 @@ pub(crate) mod tests {
                 }),
                 ..Description::default()
             });
-            // A retried attempt's claim replaces the first, release and all.
             ledger.claimed(&reservation(true));
             ledger.released(Some(1));
             ledger.claimed(&reservation(true));
@@ -1477,8 +1361,6 @@ pub(crate) mod tests {
         let (.., waited, claimed, released) = row("alone").await.unwrap();
         assert_eq!((waited, claimed, released), (Some(4_000), true, true));
 
-        // Work that states only a floor holds nothing alone, so its release
-        // ends no hold.
         testing::seed(&db, "floor", "tool", "job-1", "run-1", "p", 100).await;
         replay("floor", &|ledger| {
             ledger.describe(Description {
@@ -1547,9 +1429,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Receipt keeps what the batch runs, never what it commits with, and the
-    /// size of the call that asked for it; a batch over the cap keeps only
-    /// its size.
     #[tokio::test]
     async fn receipt_records_the_batch_it_runs_without_its_commit() {
         use super::super::types::{RunPatch, RunPayload};
@@ -1609,8 +1488,6 @@ pub(crate) mod tests {
             StoredPayload::Absent
         ));
 
-        // An intact row a disclosure incident quarantined is served to no
-        // reader: its one loader withholds it.
         use cairn_db::storage::quarantine::{quarantine, QuarantineSet, RUN_BATCH_PAYLOAD_SINK};
         quarantine().install_for(
             db.path(),

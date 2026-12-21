@@ -5,9 +5,6 @@ use cairn_core::internal::messages::send::append_direct_message;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// COUNT(*) FROM turns for the recipient job. The queue path must not create
-/// a new turn — only the pre-existing one (sequence 1) should be there after
-/// `append_direct_message` returns.
 async fn turn_count(db: &LocalDb, job_id: &str) -> i64 {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -33,8 +30,6 @@ async fn append_direct_message_queues_when_head_turn_is_running() {
 
     let before_turns = turn_count(&orch.db.local, "job-1").await;
 
-    // External sender (run_id = None) — keeps the test out of the
-    // sender-side lookups while still exercising the recipient-side queue.
     let request = callback_request("write", None);
 
     let result = append_direct_message(
@@ -48,25 +43,18 @@ async fn append_direct_message_queues_when_head_turn_is_running() {
         "direct message should be accepted as a push, got: {result}"
     );
 
-    // No new turn created (no continue_job_impl on the active path).
     assert_eq!(
         turn_count(&orch.db.local, "job-1").await,
         before_turns,
         "queue path must not create a successor turn"
     );
 
-    // Message persisted with delivered_at = NULL so the next prompt-boundary
-    // injection path (hook additionalContext or dispatch augmentation) can
-    // claim it.
     latest_direct_to(&orch.db.local, "run-1")
         .await
         .expect("queued message should be inserted");
 }
 #[tokio::test(flavor = "current_thread")]
 async fn append_direct_message_queues_when_head_turn_is_pending() {
-    // Pending counts as mid-turn for the active-turn predicate — the same
-    // active-turn guard inside the turn-creation paths refuses both pending
-    // and running, so the queue path must treat them the same.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_dm_recipient(&orch.db.local, "pend", "pending").await;
 
@@ -87,10 +75,6 @@ async fn append_direct_message_queues_when_head_turn_is_pending() {
         .await
         .expect("queued message should be inserted");
 }
-/// Seed a top-level builder job and a `review` sub-task nested under it.
-/// Both jobs have runs whose head turn is `running`, so DMs go through the
-/// queue path rather than continue_job_impl (which would need a real worktree
-/// and process). Returns nothing — fixed test IDs make assertions readable.
 async fn insert_node_and_subtask(db: &LocalDb, project_key: &str) {
     let project_key = project_key.to_string();
     db.write(|conn| {
@@ -114,14 +98,12 @@ async fn insert_node_and_subtask(db: &LocalDb, project_key: &str) {
                 (),
             )
             .await?;
-            // Top-level builder job.
             conn.execute(
                 "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, node_name, uri_segment, status, current_session_id, created_at, updated_at)
                  VALUES ('job-builder', 'exec-1', 'builder', 'issue-1', 'proj-1', 'builder', 'builder', 'running', 'session-builder', 1, 1)",
                 (),
             )
             .await?;
-            // Sub-task `review` nested under builder.
             conn.execute(
                 "INSERT INTO jobs (id, execution_id, parent_job_id, issue_id, project_id, node_name, uri_segment, status, current_session_id, created_at, updated_at)
                  VALUES ('job-review', 'exec-1', 'job-builder', 'issue-1', 'proj-1', 'review', 'review', 'running', 'session-review', 1, 1)",
@@ -137,8 +119,6 @@ async fn insert_node_and_subtask(db: &LocalDb, project_key: &str) {
                 )
                 .await?;
             }
-            // issue_id on runs is required so lookup_run_by_id returns a
-            // non-null issue_number — the sender-name path branches on that.
             for (run_id, job_id, session_id) in [
                 ("run-builder", "job-builder", "session-builder"),
                 ("run-review", "job-review", "session-review"),
@@ -195,8 +175,6 @@ async fn insert_pending_targets(db: &LocalDb) {
     .await
     .unwrap();
 }
-/// A task its parent spawned (`parent_tool_use_id` set) and a node claimed
-/// `running` before its first run exists, beside the recipe shapes above.
 async fn insert_starting_targets(db: &LocalDb) {
     insert_pending_targets(db).await;
     db.execute_script(
@@ -249,14 +227,6 @@ async fn message_to_pending_task_refuses_with_the_same_dispatch_condition() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn append_direct_message_resolves_subtask_addressed_as_node_slash_task() {
-    // CAIRN-1200: the canonical address for a sub-task is
-    // cairn://p/proj/N/SEQ/<parent>/task/<segment>. parse_message_target
-    // turns that into (node_name=<parent>, task_name=Some(<segment>)).
-    // Before the fix, the bug was upstream (the URI advertised in the
-    // prompt's Active Peers list was wrong), not in this resolver — so
-    // this is the regression pin that the sub-task arm of find_recipient_job
-    // continues to resolve the right job when the caller addresses the
-    // canonical URI.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_node_and_subtask(&orch.db.local, "proj").await;
 
@@ -276,7 +246,6 @@ async fn append_direct_message_resolves_subtask_addressed_as_node_slash_task() {
     .await
     .expect("sub-task DM by canonical URI must resolve");
 
-    // The message was persisted addressed to the review run, not the builder run.
     latest_direct_to(&orch.db.local, "run-review")
         .await
         .expect("sub-task DM should be inserted with recipient_run_id=run-review");
@@ -289,9 +258,7 @@ async fn append_direct_message_subtask_addressed_as_top_level_surfaces_canonical
     let request = callback_request("write", None);
 
     append_direct_message(
-        &orch, &request, "proj", 42, 1,
-        "review", // wrong: review is a sub-task, not a top-level node
-        None, "hello", false,
+        &orch, &request, "proj", 42, 1, "review", None, "hello", false,
     )
     .await
     .expect_err("top-level lookup of a sub-task uri_segment must miss");
@@ -309,7 +276,7 @@ async fn append_direct_message_subtask_with_wrong_parent_names_parent_in_error()
         "proj",
         42,
         1,
-        "planner", // wrong parent
+        "planner",
         Some("review"),
         "hello",
         false,
@@ -317,9 +284,6 @@ async fn append_direct_message_subtask_with_wrong_parent_names_parent_in_error()
     .await
     .expect_err("sub-task under a non-existent parent must miss");
 }
-/// Fetch the sender_name stamped on the most-recent direct message addressed
-/// to the given recipient. Used to pin that sub-task senders advertise their
-/// canonical URI rather than the broken top-level shape.
 async fn latest_direct_sender(db: &LocalDb, recipient_run_id: &str) -> Option<String> {
     let recipient_run_id = recipient_run_id.to_string();
     db.read(|conn| {
@@ -341,18 +305,9 @@ async fn latest_direct_sender(db: &LocalDb, recipient_run_id: &str) -> Option<St
 }
 #[tokio::test(flavor = "current_thread")]
 async fn sender_name_for_subtask_sender_is_canonical_task_uri() {
-    // CAIRN-1200 follow-up to PR review Finding 1: sub-task senders feed
-    // their identity through sender_name_for_run, which stamps every
-    // outbound message's sender_name and surfaces in the reply-to hint a
-    // DM recipient receives. Before the fix this was the broken top-level
-    // shape cairn://p/proj/42/1/review — every reply to a sub-task then
-    // hit `No agent found` because the addressed URI was unreachable.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_node_and_subtask(&orch.db.local, "proj").await;
 
-    // Sender is the review sub-task; recipient is the builder. Both jobs
-    // exist and both runs have `issue_id` so lookup_run resolves the
-    // sender's RunContext with issue_number populated.
     let request = callback_request("write", Some("run-review"));
 
     let result = append_direct_message(
@@ -375,8 +330,6 @@ async fn sender_name_for_subtask_sender_is_canonical_task_uri() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn sender_name_for_top_level_sender_unchanged() {
-    // Regression pin alongside the sub-task fix: top-level node senders
-    // continue to record cairn://p/proj/N/SEQ/<segment>.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_node_and_subtask(&orch.db.local, "proj").await;
 
@@ -404,8 +357,6 @@ async fn sender_name_for_top_level_sender_unchanged() {
         "top-level sender_name shape must not regress"
     );
 }
-/// Parent the seeded issue under issue 41, driven by a `coordinator` job, so the
-/// child has a derived watcher outside it.
 async fn insert_watching_coordinator(db: &LocalDb) {
     db.execute_script(
         "INSERT INTO issues (id, project_id, number, title, created_at, updated_at)
@@ -435,10 +386,6 @@ async fn catchup_count(db: &LocalDb, recipient: &str) -> i64 {
     .await
     .unwrap()
 }
-/// Catch-up to a child's watchers is for the operator's messages to the child.
-/// The cairn/6197 shape: a thread watches an issue whose builder and sub-task
-/// exchange messages all day. None of that correspondence reaches the watcher;
-/// one operator message to the builder reaches it exactly once.
 #[tokio::test(flavor = "current_thread")]
 async fn only_operator_directs_leave_the_watcher_a_catchup() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -525,8 +472,6 @@ async fn only_operator_directs_leave_the_watcher_a_catchup() {
 }
 #[tokio::test(flavor = "current_thread")]
 async fn flush_pending_directs_on_idle_is_noop_without_pending() {
-    // CAIRN-1297: the end-of-turn flush must not resume a healthy idle run when
-    // nothing is queued for it — guards against spurious wakes / resume loops.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_dm_recipient(&orch.db.local, "proj", "running").await;
 

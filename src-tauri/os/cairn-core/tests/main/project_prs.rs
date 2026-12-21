@@ -1,5 +1,3 @@
-//! Integration tests for cairn_core::merge_requests::queries.
-
 use crate::common;
 
 use cairn_core::merge_requests::queries;

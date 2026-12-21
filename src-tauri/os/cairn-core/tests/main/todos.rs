@@ -1,5 +1,3 @@
-//! Integration tests for cairn_core::todos.
-
 use crate::common;
 
 use cairn_core::todos::{
@@ -193,13 +191,11 @@ async fn append_todos_continues_position_after_existing() {
     .await
     .unwrap();
 
-    // Returns the full list in position order.
     assert_eq!(result.len(), 4);
     assert_eq!(result[0].content, "First");
     assert_eq!(result[1].content, "Second");
     assert_eq!(result[2].content, "Third");
     assert_eq!(result[3].content, "Fourth");
-    // Default ids continue the 1-based position sequence rather than restarting.
     assert_eq!(result[2].id, "3");
     assert_eq!(result[3].id, "4");
 }
@@ -246,7 +242,6 @@ async fn update_todos_patches_only_provided_fields_by_id() {
     .await
     .unwrap();
 
-    // Only the status of "a" changed; content, priority, and "b" are untouched.
     assert_eq!(updated[0].id, "a");
     assert_eq!(updated[0].status, "completed");
     assert_eq!(updated[0].content, "Task A");

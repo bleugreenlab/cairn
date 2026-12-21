@@ -1,5 +1,3 @@
-//! Repository and migrated database fixtures shared by integration tests.
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -17,14 +15,6 @@ pub async fn migrated_db() -> (TempDir, LocalDb) {
     (temp, db)
 }
 
-/// The exact jj executable this host's integration suite should use, as a file
-/// path the snapshot below can copy.
-///
-/// The resolution itself is `cairn_vcs::jj::testing::resolve_jj`, the one
-/// definition every suite shares: the build-slot artifact first, then
-/// `CAIRN_JJ_BIN`, then PATH, with Cairn's own jj shim unwrapped to the binary
-/// it forwards to (a shim here would exec itself until timeout). That answer
-/// may be a bare program name found on PATH, which is located to a path here.
 fn jj_candidate() -> Option<PathBuf> {
     let bin = cairn_vcs::jj::testing::resolve_jj()?;
     let path = PathBuf::from(&bin);
@@ -35,22 +25,6 @@ fn jj_candidate() -> Option<PathBuf> {
     }
 }
 
-/// An immutable snapshot of the real jj executable, shared by every test
-/// process of the run.
-///
-/// Whole-workspace checks can replace their shared sidecar while this integration
-/// binary is running. Resolving that live path once per command creates a TOCTOU
-/// race: `jj --version` succeeds, then `jj git init` fails because the path was
-/// replaced between the two spawns. A snapshot makes the fixture's toolchain as
-/// immutable as its repository and config.
-///
-/// nextest runs each test in its own process, so a per-process copy meant
-/// copying (and deleting) the whole ~50 MB executable once per test. The
-/// snapshot is instead published once per run into the seal's shared cache
-/// (`test_seal::publish_shared`), keyed by the executable's `--version` and
-/// the SHA-256 of its bytes, so two different binaries never share an entry.
-/// No test deletes it: other processes may be running it, and the runner
-/// removes it with the run's seal.
 pub fn pinned_jj_bin() -> &'static Path {
     static PINNED: OnceLock<PathBuf> = OnceLock::new();
     PINNED
@@ -62,8 +36,7 @@ pub fn pinned_jj_bin() -> &'static Path {
                 .expect("jj must be provisioned in the build slot or available on PATH");
             let version = cairn_vcs::jj::testing::jj_version(&source.to_string_lossy());
 
-            // Read through one open handle, so the bytes hashed are the bytes
-            // published even if the directory entry is replaced meanwhile.
+            // WHY: hash and publish one open handle's bytes; the path may be replaced meanwhile.
             let mut source_file =
                 std::fs::File::open(&source).expect("open jj executable snapshot");
             let source_permissions = source_file
@@ -87,18 +60,14 @@ pub fn pinned_jj_bin() -> &'static Path {
                         .open(staging.join(&name))?;
                     pinned.write_all(&bytes)?;
                     pinned.set_permissions(source_permissions)?;
-                    // Closed before it is published, let alone executed: Linux
-                    // refuses to exec a file any process holds open for
-                    // writing (ETXTBSY, "Text file busy").
+                    // WHY: Linux refuses to exec a file any process holds open for writing (ETXTBSY).
                     drop(pinned);
                     Ok(())
                 },
             )
             .expect("publish the pinned jj executable");
             let bin = entry.join(&name);
-            // Closing the handle is not enough: a thread that forked while it
-            // was open gave its child a copy, which holds the file open for
-            // writing until that child execs. The busy error ends when it does.
+            // WHY: a child forked while the handle was open holds it for writing until it execs.
             let probe = loop {
                 match Command::new(&bin).arg("--version").output() {
                     Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
@@ -109,31 +78,21 @@ pub fn pinned_jj_bin() -> &'static Path {
             };
             assert!(probe.status.success(), "pinned jj --version must succeed");
 
-            // Production paths exercised after fixture setup resolve jj again.
-            // Every test thread observes the same OnceLock value, so this pins
-            // those calls to the same immutable executable without per-test env
-            // mutation.
+            // WHY: production paths resolve jj again after setup; this pins them to the snapshot.
             std::env::set_var("CAIRN_JJ_BIN", &bin);
             bin
         })
         .as_path()
 }
 
-/// The jj binary for the test, or `None` once the calling test has been recorded
-/// as a `jj-unavailable` skip (`cairn_vcs::jj::testing::skip_unless_jj`). The
-/// guard behind every `let Some(bin) = common::jj_bin() else { return }`.
 pub fn jj_bin() -> Option<String> {
     cairn_vcs::jj::testing::skip_unless_jj(resolve_jj(), record_skip)
 }
 
-/// The jj binary on this machine as a path, with no skip recorded, for a caller
-/// that is not a skip guard. Resolved (and probed) by [`jj_candidate`].
 pub fn resolve_jj() -> Option<String> {
     jj_candidate().map(|bin| bin.to_string_lossy().into_owned())
 }
 
-/// The git `HEAD` commit sha of `repo`, used to base a jj workspace on the
-/// project repo's current tip.
 pub fn head_sha(repo: &Path) -> String {
     let out = Command::new("git")
         .args(["rev-parse", "HEAD"])
@@ -167,9 +126,6 @@ fn canonical_git_common_dir(repository: &Path) -> PathBuf {
     .unwrap()
 }
 
-/// Provision a NON-COLOCATED `.jj` workspace at `ws` over a shared store backed
-/// by `project_repo`, mirroring production worktree provisioning. The returned
-/// identity makes the one runner Git backend/shared-store pair explicit to tests.
 pub fn provision_jj_workspace(
     config_dir: &Path,
     project_repo: &Path,
@@ -178,10 +134,6 @@ pub fn provision_jj_workspace(
 ) -> ProvisionedJjWorkspace {
     assert!(project_repo.join(".git").exists());
     assert!(!project_repo.join(".jj").exists());
-    // The base marker below names `main`. A project repo on any other branch
-    // (an unnamed `git init` on a host whose init.defaultBranch is `master`)
-    // hands the workspace a base its store has no bookmark for, and whatever
-    // the caller then exercises against that base quietly does nothing.
     let project_branch = Command::new("git")
         .args(["symbolic-ref", "--short", "HEAD"])
         .current_dir(project_repo)
@@ -199,8 +151,6 @@ pub fn provision_jj_workspace(
     verify_provisioned_jj_workspace(config_dir, project_repo, ws)
 }
 
-/// The store and workspace steps of [`provision_jj_workspace`], at an explicit
-/// store path, for a fixture template to build them once and copy them.
 pub fn provision_jj_workspace_in(
     jj: &jj::JjEnv,
     store: &Path,
@@ -215,8 +165,6 @@ pub fn provision_jj_workspace_in(
     jj::write_project_root_marker(ws, project_repo).unwrap();
 }
 
-/// What [`provision_jj_workspace`] guarantees about the workspace it returns,
-/// checked for one provisioned any way (built or copied from a template).
 pub fn verify_provisioned_jj_workspace(
     config_dir: &Path,
     project_repo: &Path,

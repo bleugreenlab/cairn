@@ -1,44 +1,13 @@
-//! What the lane running this suite actually grants, asserted rather than assumed.
-//!
-//! Every conditional skip in this repository is a claim about the environment,
-//! and those claims were wrong in both directions: `CAIRN_SANDBOXED` arrived by
-//! inheritance where no sandbox existed, and a run-tool envelope was read as
-//! confinement in an ordinary terminal (CAIRN-3164). A comment cannot hold that
-//! ground because nothing re-checks it. This test does: it probes each capability
-//! the suite asks of its environment, requires the ones the suite genuinely
-//! depends on, and prints the whole report — fence markers included — when any
-//! required one is missing.
-//!
-//! So it is two things at once. It is the enforcement: a lane that quietly loses
-//! `tursodb` or `jj` goes red here instead of silently skipping dozens of tests
-//! elsewhere. And it is the standing diagnostic: the answer to "what does the
-//! check lane grant?" is measured on every run rather than remembered, so it
-//! cannot rot.
-//!
-//! A nested `sandbox-exec` is deliberately REPORTED and not required. It is the
-//! one capability a confined lane genuinely withholds, and every test that needs
-//! it skips through the one predicate this report prints
-//! (`cairn_sandbox::nested_sandbox_here`), with a declared reason. The line names
-//! what decided it, this process's own probe, and how the executor's
-//! handed-down lane record compares: agreeing, disagreeing, not comparable, or
-//! absent.
-
 use std::net::TcpListener;
 use std::process::Command;
 
 use crate::common;
 
-/// One capability the suite may ask of its environment.
 struct Capability {
     name: &'static str,
-    /// Whether a test running here is entitled to expect it.
     required: bool,
     present: bool,
-    /// How that was determined — the part that makes a failure actionable.
     detail: String,
-    /// The one command that provisions this, where a command can. `None` for a
-    /// capability the environment either simply has (temp files, loopback) or
-    /// structurally cannot have (a nested sandbox).
     remedy: Option<&'static str>,
 }
 
@@ -83,8 +52,6 @@ fn loopback_bind() -> Capability {
     }
 }
 
-/// A child process that runs to completion and reports its own exit code. Suites
-/// asserting timeout kills and terminal lifecycles need this to be undisturbed.
 fn spawn_child() -> Capability {
     let status = Command::new("/bin/sh").args(["-c", "exit 7"]).status();
     let code = status.as_ref().ok().and_then(|s| s.code());
@@ -101,17 +68,9 @@ fn spawn_child() -> Capability {
     }
 }
 
-/// jj gates a few hundred tests across the workspace through the `jj_bin()`
-/// guards, each of which records a `jj-unavailable` skip the runner fails as
-/// undeclared. That covers only the tests a run selects; this is the one named
-/// red that says why. Required on the same terms as the sync server: a machine
-/// that genuinely cannot get jj declares so for the run with
-/// `CAIRN_JJ_TESTS_OPTIONAL=1`, which also declares the guards' skips.
-///
-/// Probed with `resolve_jj`, never the recording guard: this test FAILS on a
-/// missing jj, and a skip recorded under its name would let the runner rewrite
-/// that failure as a skip.
 fn jj() -> Capability {
+    // WHY: probed with resolve_jj, never the recording jj_bin() guard: a skip recorded
+    // under this test's name would let the test runner rewrite its failure as a skip.
     let bin = common::resolve_jj();
     let version = bin.as_ref().and_then(|bin| {
         Command::new(bin)
@@ -129,19 +88,10 @@ fn jj() -> Capability {
             (Some(bin), None) => format!("resolved {bin} but could not read its version"),
             (None, _) => "no build-slot, explicit, or PATH jj resolvable".to_string(),
         },
-        // `src-tauri/binaries` is gitignored generated content, so a lane
-        // materialized from VCS has no bundled jj by construction. `bun run
-        // test:rust` fetches it (ensure-sidecar -> fetch-jj), but this guard also
-        // runs under bare cargo, and a mid-session slot rebuild drops the
-        // artifact out from under a bootstrap that already ran. Naming the
-        // command costs a line; withholding it costs the reader the fix.
         remedy: Some("bun run fetch:jj"),
     }
 }
 
-/// Reported, never required: the capability a confined lane legitimately
-/// withholds, read from the one predicate the guards skip on, because macOS
-/// sandboxes do not nest.
 fn nested_sandbox_exec() -> Capability {
     let here = cairn_sandbox::nested_sandbox_here();
     let now_ms = std::time::SystemTime::now()
@@ -157,10 +107,6 @@ fn nested_sandbox_exec() -> Capability {
     }
 }
 
-/// The fence markers themselves, which is what makes this the permanent answer to
-/// "was this process confined, and did anything ACT on that?" A marker present
-/// beside a working nested `sandbox-exec` means it was inherited rather than
-/// decided — the report says so instead of a test guessing.
 fn fence_markers() -> String {
     [
         "CAIRN_SANDBOXED",
@@ -197,8 +143,6 @@ fn report(capabilities: &[Capability]) -> String {
         ));
     }
     out.push_str(&format!("  fence markers: {}\n", fence_markers()));
-    // A report that only names what is missing leaves the reader to go find the
-    // fix; the whole point of this test going red is that someone can clear it.
     for remedy in capabilities
         .iter()
         .filter(|capability| capability.required && !capability.present)

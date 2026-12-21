@@ -1,11 +1,3 @@
-//! Terminal issue resolution at the mutation seam.
-//!
-//! One guard lives here: an agent marking an issue `merged` while its PR is
-//! still open is refused and pointed at the real merge lever (CAIRN-2287),
-//! because recording that resolution would strand the branch's commits. Live
-//! work is not a guard. A resolution stops it cleanly on the first call and
-//! reports what it stopped, for the agent write path and the UI alike.
-
 use crate::common;
 
 use cairn_core::issues::status::{
@@ -38,7 +30,6 @@ async fn insert_open_mr(db: &LocalDb, project_id: &str, issue_id: &str) {
     .unwrap();
 }
 
-/// A bare job row: enough to be counted as (or excluded from) live work.
 async fn insert_job(
     db: &LocalDb,
     project_id: &str,
@@ -66,8 +57,6 @@ async fn insert_job(
     .unwrap();
 }
 
-/// A started job with the session, run, and turn a live agent holds — the shape
-/// the canonical stop path acts on.
 async fn insert_running_job(db: &LocalDb, project_id: &str) {
     let project_id = project_id.to_string();
     db.write(|conn| {
@@ -141,7 +130,6 @@ async fn agent_status_merged_without_pr_resolves() {
     let project_id = common::create_project(&orch.db.local, "res").await;
     insert_issue(&orch.db.local, &project_id, "issue-1").await;
 
-    // No merge_requests row — a record-only resolution is legitimate.
     update_status(&orch, "issue-1", "merged", ResolutionActor::Agent)
         .await
         .expect("merged with no PR is allowed");
@@ -155,8 +143,6 @@ async fn user_status_merged_with_open_pr_overrides() {
     insert_issue(&orch.db.local, &project_id, "issue-1").await;
     insert_open_mr(&orch.db.local, &project_id, "issue-1").await;
 
-    // A person has no create-pr merge lever to be redirected to, so the open-PR
-    // guard does not apply to the UI path.
     update_status(&orch, "issue-1", "merged", ResolutionActor::User)
         .await
         .expect("the user path resolves regardless of an open PR");
@@ -194,7 +180,6 @@ async fn close_with_live_work_stops_it_on_the_first_call_and_reports_it() {
 
     assert_eq!(issue_status(&orch.db.local, "issue-1").await, "closed");
 
-    // The report names what the cascade settled, split by what happened to it.
     let stopped: Vec<&str> = update.stopped().map(|job| job.name.as_str()).collect();
     let cancelled: Vec<&str> = update.cancelled().map(|job| job.name.as_str()).collect();
     assert_eq!(stopped, vec!["builder"]);
@@ -208,7 +193,6 @@ async fn close_with_live_work_stops_it_on_the_first_call_and_reports_it() {
         ]
     );
 
-    // Work that never started is cancelled, transcript preserved.
     assert_eq!(
         job_status(&orch.db.local, "job-reviewer").await,
         "cancelled"
@@ -218,8 +202,6 @@ async fn close_with_live_work_stops_it_on_the_first_call_and_reports_it() {
         "cancelled"
     );
 
-    // Terminal resolution cancels the turn and exits the run with the issue's
-    // typed cause rather than leaving resumable operator-stop work.
     assert_eq!(
         common::scalar_text_by_id(
             &orch.db.local,
@@ -248,8 +230,6 @@ async fn close_with_live_work_stops_it_on_the_first_call_and_reports_it() {
         Some("issue_closed".to_string())
     );
 
-    // No process is left executing against the closed issue, and nothing that
-    // never started survives.
     assert_eq!(
         common::query_i64(
             &orch.db.local,
@@ -265,8 +245,6 @@ async fn close_with_live_work_stops_it_on_the_first_call_and_reports_it() {
         remaining.is_empty(),
         "no live work survives a close: {remaining:?}"
     );
-    // Terminal issue resolution archives the stopped builder as well as queued
-    // work. A normal Stop is resumable; resolving the issue is terminal.
     assert_eq!(job_status(&orch.db.local, "job-builder").await, "cancelled");
 }
 
@@ -298,8 +276,6 @@ async fn archived_jobs_are_not_live_work() {
     let (_temp, orch) = common::test_orchestrator().await;
     let project_id = common::create_project(&orch.db.local, "res").await;
     insert_issue(&orch.db.local, &project_id, "issue-1").await;
-    // A node removed from the snapshot is archived, not live: it would never run
-    // again, and counting it would report work the close never stopped.
     insert_job(
         &orch.db.local,
         &project_id,

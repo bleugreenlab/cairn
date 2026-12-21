@@ -1,9 +1,3 @@
-//! Integration tests for the `watch` long-poll handler.
-//!
-//! Covers the current-state catch-up path and the no-poll wake: a `watch`
-//! blocked on `attention_changed` returns when a recompute boundary pokes the
-//! issue, without any polling.
-
 use crate::common;
 use crate::watch_attention_fixtures::{insert_issue, seed_open_pr, set_status};
 use std::sync::Arc;
@@ -22,11 +16,6 @@ async fn wake_for_issue_event(orch: &Orchestrator, issue_id: &str) -> AttentionE
         .expect("event must arrive")
         .expect("open")
 }
-
-// ---------------------------------------------------------------------------
-// Typed-event tests — each fact site emits its own variant, dedupe collapses
-// near-duplicate emits, and the watch handler renders the event content.
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn distinct_facts_for_same_issue_each_pass_through_dedupe() {
@@ -88,9 +77,6 @@ async fn distinct_facts_for_same_issue_each_pass_through_dedupe() {
     assert!(matches!(e2.fact, AttentionFact::AgentIdleWithWork { .. }));
 }
 
-/// Seed a `(project, issue, execution, job, run)` chain so handler tests can
-/// call `ask_questions` / `finalize_run` against a realistic state. Returns
-/// `(issue_id, run_id, job_id, node_segment, exec_seq)`.
 async fn seed_run_for_issue(
     db: &LocalDb,
     project_id: &str,
@@ -154,9 +140,6 @@ async fn seed_run_for_issue(
 
 #[tokio::test]
 async fn wake_for_issue_emits_resolved_when_status_is_terminal() {
-    // Driving the same emit logic that `emit_for_turn_end` runs from
-    // `finalize_run`/`transition_to_warm_state`: when the issue is terminal
-    // at the moment the agent goes idle, the broadcast carries `Resolved`.
     use cairn_core::internal::orchestrator::AttentionFact;
 
     let (temp, db) = common::migrated_db().await;
@@ -177,10 +160,6 @@ async fn wake_for_issue_emits_resolved_when_status_is_terminal() {
 
 #[tokio::test]
 async fn wake_for_issue_emits_idle_with_work_for_needs_approval() {
-    // The case the recompute-sweep poke missed before this PR: the agent's
-    // turn ended while the issue still needs the driver. `wake_for_issue`
-    // (shared with `emit_for_turn_end`) emits `AgentIdleWithWork` so any
-    // in-flight `watch` returns rather than stalling to budget.
     use cairn_core::internal::orchestrator::AttentionFact;
 
     let (temp, db) = common::migrated_db().await;
@@ -200,20 +179,14 @@ async fn wake_for_issue_emits_idle_with_work_for_needs_approval() {
 
 #[tokio::test]
 async fn wake_for_issue_idle_with_work_points_at_pending_permission_segment() {
-    // A `needs_authorization` idle fact must resolve its detail URI to the
-    // answerable `.../permissions/perm-N` segment, not the bare issue URI, so a
-    // handler can go straight to the decision patch with no enumeration read.
     use cairn_core::internal::orchestrator::AttentionFact;
 
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let project_id = common::create_project(&db, "watch").await;
-    // seed_run_for_issue uses node_segment "planner", exec_seq 1.
     let (issue_id, run_id, job_id, node_segment, _seq) =
         seed_run_for_issue(&db, &project_id, 1, "needs_authorization").await;
 
-    // One pending permission request on the node, stamped with its `perm-1`
-    // segment — the shape `await_permission_decision` inserts.
     {
         let run_id = run_id.clone();
         let job_id = job_id.clone();
@@ -250,9 +223,6 @@ async fn wake_for_issue_idle_with_work_points_at_pending_permission_segment() {
 
 #[tokio::test]
 async fn wake_for_issue_is_silent_when_no_actionable_state() {
-    // attention=None, non-terminal: there is nothing for the watcher to do.
-    // `wake_for_issue` must NOT broadcast, otherwise idle-but-progressing
-    // recomputes would generate spurious wakes.
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let project_id = common::create_project(&db, "watch").await;
@@ -271,10 +241,6 @@ async fn wake_for_issue_is_silent_when_no_actionable_state() {
 
 #[tokio::test]
 async fn ask_questions_handler_emits_typed_question_event() {
-    // End-to-end: drive the real MCP handler (`ask_questions` in `background`
-    // mode so we don't have to satisfy the foreground yield/process state).
-    // The handler stores the prompt, builds the typed event, and broadcasts.
-    // A subscriber receives the full questions inline (no follow-up read).
     use cairn_core::internal::authorization::prompts::ask_questions;
     use cairn_core::internal::callback::types::{
         AskUserPayload, McpCallbackRequest, Question, QuestionOption,
@@ -322,8 +288,6 @@ async fn ask_questions_handler_emits_typed_question_event() {
         callback_id: None,
     };
 
-    // Background=true so the handler stores the prompt + emits the typed event
-    // without yielding the parent turn (no process state to satisfy in tests).
     cairn_common::task::spawn(async move {
         ask_questions(&orch, &request, payload, true, None).await;
     });
@@ -350,10 +314,6 @@ async fn ask_questions_handler_emits_typed_question_event() {
 
 #[tokio::test]
 async fn wake_for_issue_emits_idle_with_work_for_open_pr_even_with_none_attention() {
-    // The reported bug: a builder finished and opened a PR, but the issue's
-    // attention is still `none` (GitHub state unknown). `wake_for_issue` must
-    // still emit `AgentIdleWithWork` — pointing at the builder's `/pr` — so an
-    // in-flight `watch` returns rather than stalling to budget.
     use cairn_core::internal::orchestrator::AttentionFact;
 
     let (temp, db) = common::migrated_db().await;
@@ -366,9 +326,6 @@ async fn wake_for_issue_emits_idle_with_work_for_open_pr_even_with_none_attentio
     let event = wake_for_issue_event(&orch, &issue_id).await;
     assert_eq!(event.issue_id, issue_id);
     assert_eq!(event.attention.to_string(), "none");
-    // The event carries the merge_request's updated_at (150), not the stale
-    // issue.updated_at (100) — so a watcher whose cursor equals issue.updated_at
-    // still clears the gate (Finding 1).
     assert_eq!(event.updated_at, 150);
     match event.fact {
         AttentionFact::AgentIdleWithWork { detail_uri, .. } => {

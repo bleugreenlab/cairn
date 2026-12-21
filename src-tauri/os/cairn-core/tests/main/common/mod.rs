@@ -1,5 +1,3 @@
-//! Shared integration test helpers.
-
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -42,22 +40,13 @@ pub use repo::*;
 mod runner;
 pub use runner::*;
 
-/// Open fleet admission the way host startup does after building the
-/// orchestrator (`fleet::initialization::start` in the transport runtime).
-///
-/// A fleet starts fail-closed until its authoritative settings load, and this
-/// binary links cairn-core without `cfg(test)`, so a directly built fixture
-/// orchestrator refuses every placement until this runs. It is opt-in rather
-/// than part of [`orchestrator`] because the load commits the fleet block to
-/// `settings.yaml`, which tests of settings writes must see untouched; call it
-/// in fixtures that place work, after any settings the load should read.
+// WHY: a fleet refuses placement until its settings load, and the load writes
+// `settings.yaml`, so fixtures that place work opt in after seeding settings.
 pub fn load_fleet_settings(orch: &Orchestrator) {
     cairn_core::internal::fleet::initialization::load_authoritative(orch)
         .expect("load the fixture's authoritative fleet settings");
 }
 
-/// [`orchestrator`] wired to a permission-response broadcast the test holds, so
-/// it can observe what an answer delivers to a waiting provider poll.
 pub fn orchestrator_with_permission_responses(
     temp: &TempDir,
     db: Arc<LocalDb>,
@@ -80,9 +69,6 @@ pub fn orchestrator_with_permission_responses(
     (orch, responses)
 }
 
-/// The stdin of an in-memory agent process. The backend writes one
-/// newline-terminated JSON message per wake, so the delivered prompts are the
-/// lines of what accumulates here.
 pub struct RecordingStdin(pub Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for RecordingStdin {
@@ -96,9 +82,6 @@ impl std::io::Write for RecordingStdin {
     }
 }
 
-/// Register an in-memory process for `session_id` on `run_id` (owned by
-/// `job-1`), so a resume takes the warm path instead of spawning a CLI. Returns
-/// the log of prompts delivered to it.
 pub fn register_recording_process(
     orch: &Orchestrator,
     run_id: &str,
@@ -107,7 +90,6 @@ pub fn register_recording_process(
     register_recording_process_for_job(orch, run_id, session_id, "job-1")
 }
 
-/// [`register_recording_process`] for a run owned by `job_id`.
 pub fn register_recording_process_for_job(
     orch: &Orchestrator,
     run_id: &str,
@@ -130,7 +112,6 @@ pub fn register_recording_process_for_job(
     delivered
 }
 
-/// Stdin of a process whose pipe has closed: every write fails.
 pub struct BrokenStdin;
 
 impl std::io::Write for BrokenStdin {
@@ -143,8 +124,6 @@ impl std::io::Write for BrokenStdin {
     }
 }
 
-/// [`register_recording_process`] for a process whose stdin is broken, so a
-/// warm launch starts its turn and then fails to deliver the prompt.
 pub fn register_broken_process(orch: &Orchestrator, run_id: &str, session_id: &str) {
     let mut processes = orch.process_state.processes.lock().unwrap();
     let handle = cairn_core::internal::agent_process::process::RunHandle::new(
@@ -158,8 +137,6 @@ pub fn register_broken_process(orch: &Orchestrator, run_id: &str, session_id: &s
     processes.register(run_id.to_string(), handle);
 }
 
-/// Attach the production executor runtime through the same advertised-message
-/// facade used by enrolled WebSocket executors.
 pub fn attached_executor_home(orch: &Orchestrator) -> PathBuf {
     orch.config_dir.clone()
 }
@@ -176,20 +153,13 @@ pub fn attach_test_executor(orch: &Orchestrator) {
     );
 }
 
-/// A batch a scripted machine was granted, as it ran.
 #[derive(Clone, Debug)]
 pub struct ScriptedGrant {
-    /// The batch's runner callback context, live until the hook returns.
     pub runner_context_id: String,
-    /// Each item's stream id, in order.
     pub stream_ids: Vec<String>,
-    /// Each item's program and arguments, space-joined, in order.
     pub commands: Vec<String>,
 }
 
-/// What a scripted machine does once a granted batch has run: given the
-/// batch and the outcome the executor produced, return the outcome the
-/// machine reports.
 pub type AfterRun = Arc<
     dyn Fn(
             ScriptedGrant,
@@ -203,19 +173,8 @@ pub type AfterRun = Arc<
         + Sync,
 >;
 
-/// [`attach_test_executor`] whose batches run with no OS confinement, so a
-/// fenced batch can run from inside a Cairn worktree fence, and whose every
-/// batch with a runner context passes through `after_run` before its result
-/// is sent.
-///
-/// This is how a test raises what the executor raises mid-item without the
-/// kernel refusing anything: the hook calls `Fleet::handle_runner_callback`
-/// with the live context, exactly as `cairn-exec` does after a denied attempt,
-/// and reports the item the way `cairn-exec` reports that callback's answer.
-/// Offer, claim, grant, the run itself, context revocation and the result
-/// frame are the production test machine's. It serves no lineage callback
-/// socket, which a sealed temp path too long for a socket address cannot hold,
-/// so its items cannot call back into the runner themselves.
+// WHY: a scripted machine serves no lineage callback socket, which a sealed temp
+// path too long for a socket address cannot hold.
 pub fn attach_scripted_test_executor(orch: &Orchestrator, after_run: AfterRun) {
     attach_executor(
         orch,
@@ -231,9 +190,6 @@ pub fn attach_scripted_test_executor(orch: &Orchestrator, after_run: AfterRun) {
     );
 }
 
-/// Attach an executor with room for only `concurrency_units` commands at once
-/// and `max_queue_entries` waiting behind them, so a test can genuinely fill the
-/// machine and watch what a batch with nowhere to run does about it.
 pub fn attach_capacity_limited_test_executor(
     orch: &Orchestrator,
     memory_budget_bytes: u64,
@@ -257,10 +213,6 @@ pub fn attach_capacity_limited_test_executor(
     );
 }
 
-/// Attach a production executor whose object cache and workspaces live under a
-/// CAIRN_HOME that is physically separate from the runner. Managed-object tests
-/// use this instead of sharing the runner's jj store, so an execution can only
-/// obtain Git objects through the configured HTTP object channel.
 pub fn attach_isolated_test_executor(
     orch: &Orchestrator,
     executor_home: PathBuf,
@@ -276,11 +228,6 @@ pub fn attach_isolated_test_executor(
     );
 }
 
-/// [`attach_isolated_test_executor`] under a caller-chosen identity, so one
-/// orchestrator can hold several physically separate, non-colocated machines.
-/// Each gets its own home, its own object-channel credential bound to its own
-/// connection generation, and a public name equal to `executor_id`, so a
-/// selector `{name: executor_id}` reaches it.
 pub fn attach_isolated_test_executor_as(
     orch: &Orchestrator,
     executor_id: &'static str,
@@ -299,9 +246,6 @@ pub fn attach_isolated_test_executor_as(
     )
 }
 
-/// The identity an attached test machine advertises. The colocated executor
-/// and the original isolated executor keep the names existing fixtures
-/// expect; any other isolated machine is named by its own id.
 fn test_executor_identity(executor_id: &str, colocated: bool) -> ExecutorIdentity {
     let (device_id, display_name) = match (colocated, executor_id) {
         (true, _) => ("test-device".to_owned(), "Test executor".to_owned()),
@@ -359,8 +303,6 @@ fn test_executor_advertisement(
     }
 }
 
-/// Carry the machine's warm roots to the runner as a real link does: a change
-/// frame whenever they moved since the inventory last sent.
 fn publish_warm_roots(
     tracker: &cairn_exec::warm_roots::WarmRootTracker,
     pool: &ExecutorPool,
@@ -371,49 +313,17 @@ fn publish_warm_roots(
     });
 }
 
-/// A claim the runner reports lost was never granted, so nothing is running:
-/// give back the capacity it charged and the identity it bound, so the next
-/// offer for the same request is answered from admission rather than declined
-/// as already held.
 pub fn forget_lost_claim(pool: &ExecutorPool, entry_id: &str) {
     if let Some(request_id) = pool.release_claim(entry_id) {
         pool.release_request_identity(&request_id);
     }
 }
 
-/// The per-batch MCP callback relay a real executor runs, so a test's child
-/// processes can call back into the test's own host.
-///
-/// Production splits this across the link: the `cairn-exec` binary binds a
-/// loopback `/api/mcp`, injects it into each item of a batch that carries a
-/// runner callback context, and forwards whatever arrives bearing that context
-/// as an `McpRelayRequest` frame; the runner's link handler authorizes the frame
-/// against the executor session and the run (`Fleet::authorize_mcp_relay`) and
-/// dispatches it. The test executor has no link to carry frames over, so this
-/// does both halves in one place, with the same checks in the same order.
-///
-/// It serves resident processes the same way: a process the runner placed here
-/// with a relay grant calls `/resident/<relay id>/api/mcp`, and the call is
-/// authorized by the runner's own `authorize_resident_relay` before dispatch.
-///
-/// A batch with a context is composed by the executor binary's own
-/// `configure_relay_environment`. Unlike a real executor it also rewrites
-/// `CAIRN_CALLBACK_URL` on a batch with none. A colocated test executor's children inherit the
-/// test process's environment, and a test run from an agent shell carries the
-/// LIVE host's callback URL and secret there; without the rewrite, a child that
-/// called the SDK or the CLI would act on that host.
-///
-/// Across a link gap it does what the executor's relay does: a batch's call
-/// waits, for at most [`RELAY_GAP_WAIT_MS`], for a link that has re-announced
-/// the batch ([`reannounce_link`]), and is otherwise refused with the
-/// executor's 503 naming the gap.
 #[derive(Clone)]
 struct TestMcpRelay {
     url: String,
     origin: String,
-    /// Each live batch context, with the request and attempt it serves.
     live_contexts: Arc<Mutex<HashMap<String, (String, String)>>>,
-    /// When the link went down, or `None` while one is up and announced.
     link: Arc<tokio::sync::watch::Sender<Option<std::time::SystemTime>>>,
     residents: Arc<Mutex<HashMap<ResidentRelayId, RelayIdentity>>>,
     orch: Orchestrator,
@@ -421,14 +331,12 @@ struct TestMcpRelay {
     generation: Arc<AtomicU64>,
 }
 
-/// Revokes a batch's callback context on the executor side when the batch ends.
 struct LiveContext {
     id: String,
     live_contexts: Arc<Mutex<HashMap<String, (String, String)>>>,
 }
 
-/// How long a test relay holds a batch's call through a link gap: the
-/// executor's `RELAY_LINK_WAIT` unless a test shortens it.
+// WHY: mirrors the executor relay's `RELAY_LINK_WAIT`.
 pub static RELAY_GAP_WAIT_MS: AtomicU64 = AtomicU64::new(30_000);
 
 impl Drop for LiveContext {
@@ -437,7 +345,6 @@ impl Drop for LiveContext {
     }
 }
 
-/// Ends a resident process's relay on the executor side when it exits.
 struct LiveResident {
     relay_id: ResidentRelayId,
     residents: Arc<Mutex<HashMap<ResidentRelayId, RelayIdentity>>>,
@@ -498,8 +405,6 @@ impl TestMcpRelay {
         relay
     }
 
-    /// Point every item of `batch` at this relay, and admit its callback
-    /// context for as long as the returned guard lives.
     fn admit(
         &self,
         batch: Option<&mut cairn_common::executor_protocol::ProcessBatch>,
@@ -509,12 +414,11 @@ impl TestMcpRelay {
         let batch = batch?;
         let context = batch.runner_context_id.clone();
         match &context {
-            // The executor binary's own composition: on Unix an item reaches
-            // this relay's lineage socket and carries no capability; elsewhere
-            // it carries its batch's context as one.
             Some(context) => {
                 cairn_exec::callback_roots::configure_relay_environment(batch, &self.url, context)
             }
+            // WHY: colocated children inherit this process's environment, which in an
+            // agent shell carries the live host's callback URL and secret.
             None => {
                 for item in &mut batch.items {
                     item.env.retain(|(name, _)| name != "CAIRN_CALLBACK_URL");
@@ -534,7 +438,6 @@ impl TestMcpRelay {
         })
     }
 
-    /// Every relay this machine still serves, as its next link names them.
     fn announcement(&self) -> Vec<RelayIdentity> {
         let mut relays: Vec<RelayIdentity> =
             self.residents.lock().unwrap().values().cloned().collect();
@@ -548,9 +451,6 @@ impl TestMcpRelay {
         relays
     }
 
-    /// Wait, as the executor's relay does, for a link that has announced this
-    /// machine's relays; past the bound, the executor's 503.
-    // The error is the response the relay answers with, handed back whole.
     #[allow(clippy::result_large_err)]
     async fn await_announced_link(&self) -> Result<(), Response> {
         let bound = std::time::Duration::from_millis(RELAY_GAP_WAIT_MS.load(Ordering::Relaxed));
@@ -576,8 +476,6 @@ impl TestMcpRelay {
             .into_response())
     }
 
-    /// What the executor binary's relay does for a resident process: serve it
-    /// a URL of its own for as long as it lives.
     fn register_resident(&self, identity: RelayIdentity) -> cairn_exec::ResidentRelayLease {
         let RelayIdentity::Resident { relay_id, .. } = &identity else {
             unreachable!("the runtime opens resident relays only")
@@ -598,7 +496,6 @@ impl TestMcpRelay {
     }
 }
 
-/// The `Authorization` a call presented, if any.
 fn presented_authorization(headers: &HeaderMap) -> Option<String> {
     headers
         .get(AUTHORIZATION)
@@ -622,8 +519,6 @@ async fn relay_test_resident_callback(
     .await
 }
 
-/// A resident process's call, on its relay URL or the lineage socket: judged
-/// by the runner's own `authorize_resident_relay`, then dispatched.
 async fn answer_resident(
     relay: &TestMcpRelay,
     relay_id: ResidentRelayId,
@@ -708,9 +603,6 @@ async fn relay_test_callback(
     answer_batch(&relay, &context, request).await
 }
 
-/// A batch item's call under its live `context`, on the relay port or the
-/// lineage socket: judged by the runner's `authorize_mcp_relay`, then
-/// dispatched.
 async fn answer_batch(
     relay: &TestMcpRelay,
     context: &str,
@@ -746,15 +638,8 @@ async fn answer_batch(
     .into_response()
 }
 
-/// The lineage callback socket the in-process test executors serve, as the
-/// executor binary serves its own (`serve_callback_socket` in
-/// `cairn-exec-bin/src/main.rs`): a caller is attested to the batch item or
-/// resident process it descends from, and answered by the relay that owns that
-/// root, with no credential in its environment.
-///
-/// The executor's roots and its socket path are process-wide, so one socket
-/// serves every test relay in this process, from a thread of its own that
-/// outlives any one test's runtime.
+// WHY: the executor's callback roots and socket path are process-wide, so one socket
+// serves every test relay from a thread that outlives any one test's runtime.
 #[cfg(unix)]
 mod callback_socket {
     use super::*;
@@ -764,7 +649,6 @@ mod callback_socket {
     static RELAYS: Mutex<Vec<TestMcpRelay>> = Mutex::new(Vec::new());
     static SERVED: OnceLock<PathBuf> = OnceLock::new();
 
-    /// The process that connected, as the kernel reported it at accept.
     #[derive(Clone)]
     struct Peer(Arc<Result<cairn_common::lineage::Peer, String>>);
 
@@ -782,8 +666,6 @@ mod callback_socket {
         }
     }
 
-    /// Answer `relay`'s roots on this process's callback socket, binding it on
-    /// first use.
     pub(super) fn serve(relay: &TestMcpRelay) {
         RELAYS.lock().unwrap().push(relay.clone());
         SERVED.get_or_init(|| {
@@ -824,22 +706,13 @@ mod callback_socket {
 
     const SOCKET_NAME: &str = "executor.sock";
 
-    /// Under `sun_path`'s cap: 104 bytes on macOS and 108 on Linux, NUL included.
+    // WHY: `sun_path` caps at 104 bytes on macOS and 108 on Linux, NUL included.
     const SOCKET_PATH_MAX: usize = 100;
 
-    /// The short per-process directory under `/tmp`, named by pid so a later
-    /// process can tell whose it is.
     pub(crate) const SHORT_DIR_PREFIX: &str = "cairn-test-cb-";
 
-    /// Where this process binds its callback socket, removed when it exits.
-    ///
-    /// The sealed temp directory when the socket's path fits there, because a
-    /// process killed before exit leaves it inside the seal root the runner
-    /// deletes. A deeper temp directory (a bare `cargo test` seals itself one
-    /// level down, and a macOS per-user temp directory starts long) falls back
-    /// to a short directory under `/tmp`, which nothing else would ever remove:
-    /// so each process sweeps the ones whose process is gone before adding its
-    /// own. A shared tmpfs `/tmp` once filled its inode table with these.
+    // WHY: nothing else removes a `/tmp` fallback left by a killed process, so each
+    // process sweeps the orphaned ones before adding its own.
     fn socket_dir() -> PathBuf {
         let pid = std::process::id();
         let sealed = std::env::temp_dir().join(format!("cb-{pid}"));
@@ -853,7 +726,6 @@ mod callback_socket {
         dir
     }
 
-    /// Remove every short socket directory whose process no longer exists.
     fn sweep_orphaned_short_dirs() {
         let Ok(entries) = std::fs::read_dir("/tmp") else {
             return;
@@ -870,14 +742,14 @@ mod callback_socket {
         }
     }
 
-    /// EPERM means the process exists under another user; only ESRCH is gone.
+    // WHY: EPERM means the process exists under another user; only ESRCH is gone.
     fn process_exists(pid: libc::pid_t) -> bool {
         // SAFETY: signal 0 delivers nothing; it only checks that `pid` exists.
         let delivered = unsafe { libc::kill(pid, 0) } == 0;
         delivered || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
 
-    /// Statics are never dropped, so the socket's directory goes at exit.
+    // WHY: statics are never dropped, so the socket's directory goes at exit.
     fn remove_at_exit(dir: PathBuf) {
         static DIR: OnceLock<PathBuf> = OnceLock::new();
         extern "C" fn remove_dir() {
@@ -949,7 +821,6 @@ mod callback_socket {
     }
 }
 
-/// What a link bounce needs of one attached test machine.
 struct TestLink {
     config_dir: PathBuf,
     executor_id: &'static str,
@@ -962,7 +833,6 @@ struct TestLink {
     warm_roots: Arc<cairn_exec::warm_roots::WarmRootTracker>,
 }
 
-/// Every attached test machine, by its runner's config directory and its id.
 static TEST_LINKS: Mutex<Vec<TestLink>> = Mutex::new(Vec::new());
 
 fn with_test_link<T>(
@@ -979,11 +849,6 @@ fn with_test_link<T>(
     use_link(link)
 }
 
-/// Lose `executor_id`'s link and open its next one, as a peer reset and a
-/// redial would: the runner sees the close (`relay_link_closed`, then the
-/// disconnect) and a new attach at a new generation, which is returned. The
-/// machine's work keeps running throughout. Its relays are not re-announced:
-/// until [`reannounce_link`], a batch's call waits in the gap.
 pub fn drop_link(orch: &Orchestrator, executor_id: &str) -> u64 {
     with_test_link(orch, executor_id, |link| {
         link.relay
@@ -1015,10 +880,6 @@ pub fn drop_link(orch: &Orchestrator, executor_id: &str) -> u64 {
     })
 }
 
-/// Announce `pool`'s room on the link `generation` holds now, as a real
-/// executor's session does from the moment it opens and on every material
-/// change after: placement happens only against an announced room. The
-/// publisher ends with that link, and the next link starts its own.
 fn publish_room_on_current_link(
     orch: &Orchestrator,
     pool: &ExecutorPool,
@@ -1037,8 +898,6 @@ fn publish_room_on_current_link(
     });
 }
 
-/// The new link's first frame, as the executor sends it: every relay the
-/// machine still serves, after which its waiting calls go through.
 pub fn reannounce_link(orch: &Orchestrator, executor_id: &str) {
     with_test_link(orch, executor_id, |link| {
         let generation = link.generation.load(Ordering::Acquire);
@@ -1048,9 +907,7 @@ pub fn reannounce_link(orch: &Orchestrator, executor_id: &str) {
     })
 }
 
-/// A machine whose readings are measured and unremarkable. Placement refuses a
-/// non-colocated machine it cannot see (cpu, memory, volume), so an isolated
-/// test machine reports these and publishes them on a short loop.
+// WHY: placement refuses a non-colocated machine whose cpu, memory and volume it cannot see.
 struct MeasuredTestMachine;
 
 impl cairn_exec::machine::MachineProbe for MeasuredTestMachine {
@@ -1139,10 +996,8 @@ fn attach_executor(
     let resident_event_generation = generation.clone();
     let relay = TestMcpRelay::start(orch, executor_id, generation.clone(), after_run.is_none());
     let resident_relay = relay.clone();
-    // The binary establishes its kernel lineage at startup; without it a
-    // process the kernel withholds makes every cell's cleanup unknown. The
-    // record write blocks, and this helper is called from async tests that
-    // cannot await, so it runs on a thread outside the runtime.
+    // WHY: the lineage record write blocks and callers are async tests that cannot
+    // await, so it runs on a thread outside the runtime.
     let established = std::thread::spawn(move || {
         ExecutorRuntime::new(executor_home).with_established_occupancy_lineage()
     })
@@ -1180,10 +1035,7 @@ fn attach_executor(
     };
     let executor_pool = ExecutorPool::new(runtime.with_admission_limits(admission));
     let (tx, mut rx) = mpsc::unbounded_channel();
-    // Kept for a re-attach, so a bounced link's frames reach the same loop.
     let link_tx = tx.clone();
-    // What the machine's home already holds is part of how it arrives: a
-    // machine that was offline when a node closed is cleaned on attach.
     let mut hello = test_executor_advertisement(executor_id, colocated, &projects_served, None);
     hello.node_scratches = executor_pool.node_scratches();
     let warm_roots = Arc::new(cairn_exec::warm_roots::WarmRootTracker::default());
@@ -1199,8 +1051,6 @@ fn attach_executor(
         .expect("attach the test executor");
     generation.store(attached_generation, Ordering::Release);
     publish_room_on_current_link(orch, &executor_pool, executor_id, &generation);
-    // Every frame below goes out on whichever link is current, as a real
-    // executor's does, so a link bounced by [`drop_link`] carries on.
     TEST_LINKS.lock().unwrap().push(TestLink {
         config_dir: orch.config_dir.clone(),
         executor_id,
@@ -1212,19 +1062,8 @@ fn attach_executor(
         pool: executor_pool.clone(),
         warm_roots: warm_roots.clone(),
     });
-    // Beat as a real machine does, on the production interval and whatever it
-    // is doing. Placement judges a link stale once nothing has crossed it for
-    // `EXECUTOR_PROGRESS_FRESHNESS_MS`, and refuses untargeted work outright
-    // when its only machine is stale. Without the beat, a test whose setup
-    // between attach and its first placement outlasts that bound on a loaded
-    // host is told no colocated executor exists.
-    //
-    // A beat replaces the runner's whole health record for the machine, so it
-    // must carry what a refresh pass just measured, as a real executor's beat
-    // does; a beat carrying an unrefreshed report erases the busy state a
-    // full machine posted. A non-colocated machine is refreshed by its own
-    // liveness loop below. The first beat is one interval after attach, as
-    // the hello already carries the attach-time state.
+    // WHY: placement treats a link silent for `EXECUTOR_PROGRESS_FRESHNESS_MS` as stale,
+    // and a beat replaces the machine's whole health record, so it carries a fresh refresh.
     {
         let core_pool = core_pool.clone();
         let pool = executor_pool.clone();
@@ -1264,12 +1103,7 @@ fn attach_executor(
             }
         });
     }
-    // Every machine reaches the node scratch routes over an object channel, a
-    // colocated one included, as in production. A machine given no object
-    // server gets one that serves only those routes.
     let object_base_url = object_base_url.or_else(|| Some(serve_scratch_routes(orch)));
-    // Issued after attaching, as the link issues it after `Ready`, so the
-    // credential is bound to the generation this machine actually holds.
     let object_channel = object_base_url.map(|base_url| {
         let identity = test_executor_identity(executor_id, colocated);
         let (bearer_token, expires_at_unix_ms) = orch
@@ -1294,8 +1128,6 @@ fn attach_executor(
         attached_generation,
     );
     if !colocated {
-        // Admission readings come from the independent sampler, not liveness.
-        // Carry its frames over the same generation-bound path as a real link.
         executor_pool.spawn_cpu_pressure_sampler();
         let sample_pool = core_pool.clone();
         let sample_generation = generation.clone();
@@ -1307,8 +1139,6 @@ fn attach_executor(
             );
             true
         });
-        // What a real machine's liveness pass does on its own cadence: publish
-        // fresh telemetry, so placement can see this machine at all.
         let pool = executor_pool.clone();
         cairn_common::task::spawn(async move {
             loop {
@@ -1319,19 +1149,13 @@ fn attach_executor(
     }
     let handle = executor_pool.clone();
 
-    // Each frame's synchronous pool work runs on the blocking pool, awaited in
-    // arrival order, as the executor's link-control worker runs it. The pool's
-    // blocking guard therefore sees here what it sees in production, and the
-    // runner's half of each exchange stays on this task.
+    // WHY: frame work runs on the blocking pool in arrival order, as the executor's
+    // link-control worker runs it, so the pool's blocking guard sees production's view.
     let link_generation = generation.clone();
     cairn_common::task::spawn(async move {
         let current = move || link_generation.load(Ordering::Acquire);
         while let Some(message) = rx.recv().await {
             match message {
-                // Answer the offer the way a real machine does: from admission,
-                // before the next frame is read. Every integration test
-                // therefore exercises the whole offer -> claim -> grant path
-                // rather than a dispatch that skips it.
                 ExecutorMessage::Offer { entry_id, summary } => {
                     let pool = executor_pool.clone();
                     let answer = offload(move || pool.answer_offer(entry_id, &summary)).await;
@@ -1402,8 +1226,7 @@ fn attach_executor(
                             outcome = after_run(grant, outcome).await;
                         }
                         drop(context);
-                        // The link handler revokes a batch's callback contexts
-                        // when its result arrives, before applying the result.
+                        // WHY: the link handler revokes contexts before applying a result.
                         core_pool.settle_runner_contexts_for_request(&request_id, &attempt_id);
                         core_pool.handle_executor_message(
                             executor_id,
@@ -1503,8 +1326,6 @@ fn attach_executor(
     handle
 }
 
-/// Serve the production node scratch routes on loopback, at `<base>/scratch`,
-/// and return the base.
 pub fn serve_scratch_routes(orch: &Orchestrator) -> String {
     let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .expect("bind the scratch route server");
@@ -1522,8 +1343,6 @@ pub fn serve_scratch_routes(orch: &Orchestrator) -> String {
     format!("http://{address}")
 }
 
-/// The production node scratch routes, mounted where an executor asks for them
-/// relative to its object-channel base.
 pub fn scratch_routes(orch: &Orchestrator) -> Router {
     Router::new().nest_service(
         "/scratch",
@@ -1582,16 +1401,12 @@ fn library_operator() -> cairn_common::identity::PrincipalRef {
     }
 }
 
-/// Load the resolver's trust registry from the store, as the runner does when
-/// a project is registered, so an untrusted project's layer carries its key.
 pub async fn register_project_library(orch: &Orchestrator) {
     cairn_core::projects::library_trust::refresh(&orch.db, None)
         .await
         .unwrap();
 }
 
-/// The operator trusts the project's library definitions, as the trust control
-/// at the top of Settings → Project does. Every definition takes effect at once.
 pub async fn trust_project_library(orch: &Orchestrator, project_id: &str) {
     cairn_core::projects::library_trust::trust(
         &orch.db,
@@ -1603,8 +1418,6 @@ pub async fn trust_project_library(orch: &Orchestrator, project_id: &str) {
     .unwrap();
 }
 
-/// The refusal a read of an untrusted project definition gives, which a write
-/// that leaves one behind repeats after `Not in force: `.
 pub fn untrusted_refusal(kind: &str, name: &str, project: &str, path: &str) -> String {
     format!(
         "{kind} `{name}` is defined only in project {project} ({path}), which has not been trusted on this install. The operator trusts it in {}.",
@@ -1643,7 +1456,6 @@ pub async fn seed_authenticated_thread_run(
     .unwrap();
 }
 
-/// Queue a user `steer` follow-up for job `job-1`.
 pub async fn enqueue_steer(db: &LocalDb, id: &str, content: &str) {
     db.execute(
         "INSERT INTO queued_messages(id, job_id, content, delivery, created_at)
@@ -1654,7 +1466,6 @@ pub async fn enqueue_steer(db: &LocalDb, id: &str, content: &str) {
     .unwrap();
 }
 
-/// Whether queued message `id` is still undelivered.
 pub async fn pending(db: &LocalDb, id: &str) -> bool {
     db.query_one(
         "SELECT COUNT(*) FROM queued_messages WHERE id = ?1 AND delivered_at IS NULL",
@@ -1666,9 +1477,6 @@ pub async fn pending(db: &LocalDb, id: &str) -> bool {
         == 1
 }
 
-/// A `runs` row with no job behind it, for a fixture that dispatches tool calls
-/// as `run_id`. Dispatch refuses a run whose row is absent as erased, whatever
-/// the process registry holds, so registering a process is not enough.
 pub async fn seed_bare_run(orch: &Orchestrator, run_id: &str) {
     orch.db
         .local
@@ -1782,24 +1590,8 @@ pub async fn create_job(
     id
 }
 
-/// True when this process carries the Cairn worktree fence's marker
-/// (`CAIRN_SANDBOXED=1`, set on every fenced spawn), in which case a test that
-/// needs an undisturbed subprocess or execution-cell lifecycle records a
-/// declared skip instead of running.
-///
-/// This is a narrow last resort, not a resolution. The fence permits spawning a
-/// child, binding loopback, and writing temp files, so a test doing only those
-/// belongs in the ordinary lane; the remaining callers need a *nested* execution
-/// cell, which CAIRN-3112 owns. Every skip recorded here must be declared in
-/// `src-tauri/skip-manifest.toml` — `scripts/test-rust.ts` fails the run, and
-/// therefore the `rust-full` verdict, on one that is not.
-///
-/// The marker is the ONLY trigger. An earlier version also inferred confinement
-/// from the MCP run-tool envelope (`CAIRN_CALLBACK_URL` + `CAIRN_RUN_ID` +
-/// `CAIRN_WORKTREE` all present), which is false in an agent terminal: it
-/// silently skipped a whole cross-surface suite that, once run for real,
-/// immediately failed on a genuine defect its green had hidden (CAIRN-3112). An
-/// inference that costs coverage and buys none is deleted rather than deprecated.
+// WHY: the fence marker is the only trigger, since the run-tool environment is also
+// present in an agent terminal; each skip must be declared in `src-tauri/skip-manifest.toml`.
 pub fn skip_if_fenced(test: &str) -> bool {
     if std::env::var_os("CAIRN_SANDBOXED").is_none() {
         return false;

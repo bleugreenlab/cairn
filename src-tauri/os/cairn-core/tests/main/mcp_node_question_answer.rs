@@ -7,16 +7,11 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;
 use std::sync::Arc;
-/// An answer body that carries every structure an answer must survive:
-/// paragraphs, a numbered list at line starts, a bulleted list, and a fenced
-/// code block (cairn/4560).
 const STRUCTURED_BODY: &str = "First paragraph of the decision.\n\nSecond paragraph, with a numbered list:\n\n1. a\n2. b\n\n- bullet one\n- bullet two\n\n```rust\nfn main() {\n    println!(\"Question 2: not a boundary\");\n}\n```\n\nClosing line.";
 const SECOND_BODY: &str = "Another answer.\n\nIt also spans\nseveral lines.";
 const FREE_ONE: &str =
     r#"[{"question":"Which path, and why?","header":null,"options":[],"multiSelect":false}]"#;
 const FREE_TWO: &str = r#"[{"question":"Which path?","header":null,"options":[],"multiSelect":false},{"question":"What risks?","header":null,"options":[],"multiSelect":false}]"#;
-/// Add free-text prompts beside the base question fixture: two one-question
-/// prompts (`q-2`, `q-3`) and one two-question prompt (`q-4`).
 async fn insert_free_text_prompts(db: &LocalDb) {
     db.write(|conn| {
         Box::pin(async move {
@@ -56,9 +51,6 @@ async fn stored_response(db: &LocalDb, prompt_id: &str) -> Option<String> {
     .unwrap()
     .flatten()
 }
-/// A multi-paragraph, list- and code-bearing answer is accepted on a
-/// one-question prompt through both payload shapes, and inside one answer of a
-/// two-question prompt.
 #[tokio::test]
 async fn structured_multi_line_answers_are_accepted() {
     use cairn_core::internal::authorization::prompts::answer_node_question;
@@ -114,8 +106,6 @@ async fn structured_multi_line_answers_are_accepted() {
     .await;
     assert!(two.is_ok(), "two questions with multi-line bodies: {two:?}");
 
-    // What is stored is the indexed form, and every body comes back byte for
-    // byte: no flattening into lines and no trimming.
     for (prompt_id, expected) in [
         ("prompt-free-a", vec![STRUCTURED_BODY]),
         ("prompt-free-b", vec![STRUCTURED_BODY]),
@@ -135,8 +125,6 @@ async fn structured_multi_line_answers_are_accepted() {
         assert_eq!(bodies, expected, "{prompt_id} bodies");
     }
 }
-/// The typed line format still parses on a two-question prompt, and a
-/// two-answer claim on a one-question prompt is refused naming the extra index.
 #[tokio::test]
 async fn typed_lines_parse_and_phantom_answers_are_refused() {
     use cairn_core::internal::authorization::prompts::answer_node_question;
@@ -179,8 +167,6 @@ async fn typed_lines_parse_and_phantom_answers_are_refused() {
     assert_eq!(answers.answers()[0].answer, STRUCTURED_BODY);
     assert_eq!(answers.answers()[1].answer, SECOND_BODY);
 }
-/// A prompt with no questions could never be answered by index, so asking one
-/// is refused before anything is stored.
 #[tokio::test]
 async fn asking_no_questions_is_refused() {
     use cairn_core::internal::authorization::prompts::ask_questions;

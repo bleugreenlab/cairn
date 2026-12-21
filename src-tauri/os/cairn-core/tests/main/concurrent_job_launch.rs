@@ -1,19 +1,3 @@
-//! CAIRN-3283: one wake must mint one agent context.
-//!
-//! A wake carrying two child facts routed each fact independently, and each
-//! nudge evaluated "is this job idle?" before either had created a turn. Both
-//! saw idle, both inserted a run, both drove the same turn row, and both spawned
-//! a process against the same session — two independent agent contexts that each
-//! ran the wake as a full turn, racing a GitHub merge and an artifact write
-//! between them.
-//!
-//! These drive the real resume funnel (`continue_job_impl`) concurrently against
-//! a job seeded in the incident's starting state, and pin the recheck predicate
-//! that makes the per-job launch lock correct rather than merely serializing.
-//! The fixture registers an in-memory process for the job's session so the
-//! resume takes the warm path instead of spawning a real CLI; the seam under
-//! test — decide, insert run, allocate turn, deliver — is the same either way.
-
 use crate::common;
 
 use std::sync::{Arc, Mutex};
@@ -22,9 +6,6 @@ use cairn_core::internal::execution::jobs::{continue_job_impl, in_flight_launch_
 use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
-/// A job one step before the wake: an open session, a live run, and a head turn
-/// in `head_turn_state`. `complete` is the idle shape both nudges observed;
-/// `running` is what the first launch leaves behind for the second to find.
 async fn seed_job(db: &LocalDb, head_turn_state: &str) {
     let project_id = common::create_project(db, "race").await;
     let head_turn_state = head_turn_state.to_string();
@@ -71,8 +52,6 @@ async fn seed_job(db: &LocalDb, head_turn_state: &str) {
                 params![head_turn_state.as_str()],
             )
             .await?;
-            // current_session_id / current_turn_id carry FKs, so wire them only
-            // once the session and turn rows exist.
             conn.execute(
                 "UPDATE jobs SET current_session_id = 'session-1', current_turn_id = 'turn-1'
                  WHERE id = 'job-1'",
@@ -94,9 +73,6 @@ fn delivered_wakes(stdin: &Arc<Mutex<Vec<u8>>>) -> usize {
         .count()
 }
 
-/// The state `prepare_job` leaves behind for the interval between admission and
-/// process registration: a run in `starting`, a `pending` initial turn, and no
-/// serving process. Read naively this is indistinguishable from an idle job.
 async fn seed_cold_start(db: &LocalDb) {
     seed_job(db, "pending").await;
     db.write(|conn| {
@@ -130,13 +106,6 @@ async fn resume_event_count(db: &LocalDb) -> i64 {
     .await
 }
 
-/// The regression. Two resumes of one job, launched concurrently exactly as two
-/// wake facts nudge it, must produce ONE agent context: one delivered resume,
-/// one turn. The second must attach to the launch already in flight and return
-/// its run rather than minting a second context.
-///
-/// Without the per-job launch lock both callers pass the idle check, both mint a
-/// resume, and the assertions below see two of everything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_resumes_mint_one_agent_context() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -193,8 +162,6 @@ async fn two_concurrent_resumes_mint_one_agent_context() {
     );
 }
 
-/// The predicate's positive case: a head turn `running` on a run whose process
-/// is serving exactly that turn IS a launch in flight.
 #[tokio::test]
 async fn a_running_turn_on_a_serving_process_is_in_flight() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -208,12 +175,6 @@ async fn a_running_turn_on_a_serving_process_is_in_flight() {
     );
 }
 
-/// The anti-wedge case, and the reason this is not a database constraint. The
-/// incident's job read as idle to both nudges precisely because a run had sat in
-/// `starting` for two hours with no process behind it. An active turn with no
-/// live process is a STALE turn — the recovery path's business, not an in-flight
-/// launch. Treating it as in-flight would refuse every future resume of the
-/// node, turning a rare transient race into a permanent outage.
 #[tokio::test]
 async fn a_running_turn_with_no_live_process_is_not_in_flight() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -222,8 +183,6 @@ async fn a_running_turn_with_no_live_process_is_not_in_flight() {
     assert_eq!(in_flight_launch_for_test(&orch, "job-1").unwrap(), None);
 }
 
-/// A `pending` head turn is not somebody else's launch: it is a pre-created
-/// retry or owned-wait successor whose owner is the caller about to start it.
 #[tokio::test]
 async fn a_pending_head_turn_is_not_in_flight() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -234,11 +193,6 @@ async fn a_pending_head_turn_is_not_in_flight() {
     assert_eq!(in_flight_launch_for_test(&orch, "job-1").unwrap(), None);
 }
 
-/// The cold-start window. `prepare_job` releases the launch lock when it
-/// returns, but the transport spawns and registers the process afterwards, so
-/// for that whole interval the job has a run and a turn and no serving process.
-/// Turn state alone cannot tell that apart from an idle job — which is exactly
-/// why admission is carried in a claim rather than inferred from the database.
 #[tokio::test]
 async fn a_cold_start_is_in_flight_until_its_process_registers() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -257,18 +211,10 @@ async fn a_cold_start_is_in_flight_until_its_process_registers() {
         "an admitted cold start owns this job's launch until its process registers"
     );
 
-    // The anti-wedge half: releasing admission re-opens the job immediately. The
-    // claim is in memory and RAII-released, so a panic or a crash cannot leave a
-    // job permanently unresumable the way a durable marker could.
     drop(claim);
     assert_eq!(in_flight_launch_for_test(&orch, "job-1").unwrap(), None);
 }
 
-/// The regression the cold-start claim exists for: a resume arriving between
-/// `prepare_job` and process registration must attach to the cold start, not
-/// start a second process against the same session. Deterministic — it drives
-/// the real funnel against the exact state that interval leaves behind, rather
-/// than racing a spawn and inspecting registry cardinality afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resume_racing_a_cold_start_attaches_instead_of_launching() {
     let (_temp, orch) = common::test_orchestrator().await;

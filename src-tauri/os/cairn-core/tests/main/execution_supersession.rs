@@ -1,9 +1,6 @@
 use crate::common;
 use crate::execution_supersession_fixtures::*;
 use cairn_core::internal::execution::canonical::{self, Fence};
-/// Acceptance 2. One transaction fences the prior execution, cancels its
-/// builder, its review node AND its delegated sub-task, closes their sessions,
-/// terminalizes their live turns, and freezes exactly that job set for phase 2.
 #[tokio::test]
 async fn starting_a_successor_freezes_the_whole_prior_execution_in_one_transaction() {
     let (_temp, db, _orch) = fixture().await;
@@ -104,8 +101,6 @@ async fn starting_a_successor_freezes_the_whole_prior_execution_in_one_transacti
         "one audit row records who stopped owning the attempt, when, and on whose authority"
     );
 }
-/// The invariant, structurally. Nothing can produce a second canonical execution
-/// for one issue -- not a racing launch, not a hand-written repair.
 #[tokio::test]
 async fn a_second_canonical_execution_for_one_issue_is_rejected_by_the_store() {
     let (_temp, db, _orch) = fixture().await;
@@ -123,7 +118,6 @@ async fn a_second_canonical_execution_for_one_issue_is_rejected_by_the_store() {
         "a second canonical execution for one issue must be impossible, not merely unlikely"
     );
 }
-/// Acceptance 3. The one place a resume is admitted refuses, and inserts no run.
 #[tokio::test]
 async fn a_superseded_builder_cannot_resume_and_inserts_no_run() {
     let (_temp, db, orch) = fixture().await;
@@ -147,9 +141,6 @@ async fn a_superseded_builder_cannot_resume_and_inserts_no_run() {
     );
 }
 
-/// A run with no job, and a job with no execution, are the thread and chat
-/// runs. Fencing them would have fenced the entire thread system on migration
-/// day, so the predicate must answer Clear for both.
 #[tokio::test]
 async fn a_run_with_no_execution_is_never_fenced() {
     let (_temp, db, _orch) = fixture().await;
@@ -175,8 +166,6 @@ async fn a_run_with_no_execution_is_never_fenced() {
         Fence::Clear,
     );
 }
-/// Acceptance: an intentional parallel alternative runs freely and is never
-/// mistaken for the issue's implementation.
 #[tokio::test]
 async fn a_declared_parallel_execution_is_never_fenced_by_a_successor() {
     let (_temp, db, _orch) = fixture().await;
@@ -208,14 +197,6 @@ async fn a_declared_parallel_execution_is_never_fenced_by_a_successor() {
         "and its work is not cancelled"
     );
 }
-/// Nobody chose an automatic trigger, so it has no authority to take an issue's
-/// attempt away from work that is running right now.
-///
-/// The dangerous reading is that an execution carrying an `issue_id` is
-/// therefore an attempt at that issue. It is not: a `job_ended` trigger, a skill
-/// call, a webhook or a schedule firing on an active issue would then cancel its
-/// builder, its review node and its delegated sub-tasks as a side effect, with
-/// no operator having decided anything.
 #[tokio::test]
 async fn an_automatic_trigger_cannot_displace_live_canonical_work() {
     let (_temp, db, _orch) = fixture().await;
@@ -232,9 +213,6 @@ async fn an_automatic_trigger_cannot_displace_live_canonical_work() {
         "precondition: execution 1 owns this issue's attempt and its builder is live"
     );
 }
-/// The complement, so the rule above is not "automatic triggers never own
-/// anything": on an issue nothing is attempting, an automatic trigger's
-/// execution IS the attempt.
 #[tokio::test]
 async fn an_automatic_trigger_takes_the_attempt_when_nothing_holds_it() {
     let (_temp, db, _orch) = fixture().await;

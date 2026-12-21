@@ -1,24 +1,3 @@
-//! Replay of the production token forecast on resolved issues: the refit at
-//! `--as-of` (default cairn/6271's cut, 2026-10-19), scored on issues created
-//! from then to `--to` (default 2026-11-02), the way 6271's test was scored.
-//!
-//! Point it at a COPY of a workspace database, never the live one: it applies
-//! pending migrations to what it opens, and refuses any path inside a live
-//! Cairn data directory. It writes nothing but its JSON report to stdout, and
-//! the report is aggregate-only.
-//!
-//! Labels come from the copy's own `token_forecast_labels` (`--labels db`) or
-//! from a JSONL file of decide answers to the same questions on the same model
-//! (`--labels-jsonl <path>`), one line per issue with `item_id`
-//! (`project/number`), `effort`, `scope` and `filing_group`, as
-//! `bench/token-forecast/data/decide-scores.jsonl` holds them.
-//!
-//! Usage:
-//!   cargo run --release -p cairn-core --features internal-api \
-//!     --example token_forecast_replay -- <copy>/cairn.db \
-//!     --labels-jsonl bench/token-forecast/data/decide-scores.jsonl \
-//!     [--as-of EPOCH] [--to EPOCH] [--snapshot-ts EPOCH]
-
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -56,8 +35,6 @@ fn refuse_live(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Labels from a decide-scores JSONL file, keyed by issue id through the
-/// population's `project/number`.
 fn jsonl_labels(
     path: &str,
     by_item: &HashMap<String, String>,

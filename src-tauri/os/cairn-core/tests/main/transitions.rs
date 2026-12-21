@@ -1,5 +1,3 @@
-//! Integration tests for job outcome transitions and failure cascades.
-
 use crate::common;
 use std::sync::Arc;
 
@@ -194,14 +192,11 @@ fn build_snapshot(edges: Vec<(&str, &str, &str)>) -> Value {
     })
 }
 
-/// Fail a job the way the runtime now does: record the failure as a turn fact,
-/// then let the projection derive Failed and cascade to downstream jobs.
 fn apply_failure(orch: &Orchestrator, job_id: &str) {
     cairn_core::internal::execution::advancement::mark_job_failed(orch, job_id, "test failure")
         .expect("mark_job_failed");
 }
 
-/// Attach a live (running) turn to a job so the projection derives Running.
 async fn insert_running_turn(db: &LocalDb, turn_id: &str, job_id: &str) {
     let turn_id = turn_id.to_string();
     let job_id = job_id.to_string();
@@ -229,8 +224,6 @@ async fn insert_running_turn(db: &LocalDb, turn_id: &str, job_id: &str) {
     .unwrap();
 }
 
-/// Attach an interrupted turn to a job — the state a user-initiated stop leaves
-/// the latest turn in. An interrupt is a pause, not a failure.
 async fn insert_interrupted_turn(db: &LocalDb, turn_id: &str, job_id: &str) {
     let turn_id = turn_id.to_string();
     let job_id = job_id.to_string();
@@ -295,10 +288,6 @@ async fn completed_at(db: &LocalDb, job_id: &str) -> Option<i64> {
 
 #[tokio::test]
 async fn interrupt_does_not_cascade_to_downstream() {
-    // Regression: interrupting an upstream job (e.g. stopping a planner mid-run)
-    // must NOT fail it or cascade to downstream builder/reviewer jobs. An
-    // interrupt is a resumable pause — downstream stay pending so that continuing
-    // the job and approving its plan can still start them.
     let ctx = transition_context().await;
     let project_id = common::create_project(&ctx.db, "tint").await;
     let snapshot = build_snapshot(vec![("1", "node-a", "node-b"), ("2", "node-b", "node-c")]);
@@ -331,7 +320,6 @@ async fn interrupt_does_not_cascade_to_downstream() {
     )
     .await;
 
-    // The upstream job's latest turn was interrupted, then recompute runs.
     insert_interrupted_turn(&ctx.db, "turn-ia", "job-ia").await;
     cairn_core::internal::execution::advancement::recompute_execution_jobs(
         &ctx.orch,
@@ -339,7 +327,6 @@ async fn interrupt_does_not_cascade_to_downstream() {
     )
     .expect("recompute");
 
-    // Upstream is not failed (resumable), and the interrupt never cascaded.
     assert_ne!(status(&ctx.db, "jobs", "job-ia").await, "failed");
     assert_eq!(status(&ctx.db, "jobs", "job-ib").await, "pending");
     assert_eq!(status(&ctx.db, "jobs", "job-ic").await, "pending");
@@ -369,8 +356,6 @@ async fn cascade_failure_fan_in_only_affects_downstream_of_failed_job() {
         Some("node-b"),
     )
     .await;
-    // node-b3 is genuinely running (live turn) and is not downstream of the
-    // failed node-a3, so it must stay Running.
     insert_running_turn(&ctx.db, "turn-b3", "job-b3").await;
     insert_job(
         &ctx.db,
@@ -412,8 +397,6 @@ async fn cascade_failure_skips_running_downstream() {
         Some("node-b"),
     )
     .await;
-    // A genuinely running downstream job has a live turn; the projection keeps it
-    // Running rather than cascade-failing active work.
     insert_running_turn(&ctx.db, "turn-b4", "job-b4").await;
 
     apply_failure(&ctx.orch, "job-a4");
@@ -423,10 +406,6 @@ async fn cascade_failure_skips_running_downstream() {
 
 #[tokio::test]
 async fn cascade_failure_leaf_job_no_downstream() {
-    // A leaf job with no downstream node to cascade into still flips itself to
-    // Failed. Standalone (execution-less) jobs were retired, so every job now
-    // recomputes through its execution sweep; this exercises the minimal case —
-    // a job seeded at the source node with no downstream job to fail.
     let ctx = transition_context().await;
     let project_id = common::create_project(&ctx.db, "tcsj").await;
     let snapshot = build_snapshot(vec![("1", "node-a", "node-b")]);
@@ -512,8 +491,6 @@ async fn cascade_failure_sets_completed_at_on_downstream_jobs() {
     assert!(completed_at(&ctx.db, "job-ca-b").await.is_some());
 }
 
-/// Fail the head of a three-job chain and return the project id and every
-/// `db-change` frame the cascade emitted.
 async fn cascade_db_changes(
     ctx: &TransitionContext,
     issue_id: Option<&str>,
@@ -552,11 +529,6 @@ fn frames_for<'a>(db_changes: &'a [Value], table: &str) -> Vec<&'a Value> {
         .collect()
 }
 
-/// The sidebar projections are backend snapshots keyed by project, so a cascade
-/// announces the job and execution rows it moved scoped to their project. An
-/// execution outside any issue moved no issue row, so it owes no `issues`
-/// frame: a project-less one would cold every project's issue-list and
-/// issue-status snapshot for a write that changed none of them.
 #[tokio::test]
 async fn cascade_failure_outside_an_issue_emits_scoped_job_and_execution_changes_only() {
     let ctx = transition_context().await;
@@ -571,8 +543,6 @@ async fn cascade_failure_outside_an_issue_emits_scoped_job_and_execution_changes
     assert_eq!(frames_for(&db_changes, "issues"), Vec::<&Value>::new());
 }
 
-/// When the execution belongs to an issue, the cascade recomputes that issue's
-/// status and announces it, naming both the issue and its project.
 #[tokio::test]
 async fn cascade_failure_in_an_issue_emits_a_scoped_issue_change() {
     let ctx = transition_context().await;

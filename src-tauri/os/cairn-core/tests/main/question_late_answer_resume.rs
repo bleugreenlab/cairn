@@ -1,7 +1,3 @@
-//! Late question answers that resume their asker, as cairn-core sees them; the
-//! tests that reach the resource surface live in cairn-resources' `tests/main`.
-//! Both seed questions and answers through `question_late_answer_resume_fixtures`.
-
 use crate::common;
 use crate::question_late_answer_resume_fixtures::*;
 use crate::question_late_answer_resume_fixtures::{
@@ -20,7 +16,6 @@ const BLOCKING: Asked = Asked {
     background: false,
 };
 
-/// Running turns with zero events that no live process is serving.
 async fn stranded_running_turns(orch: &Orchestrator, db: &LocalDb) -> Vec<String> {
     let candidates = db
         .read(|conn| {
@@ -51,7 +46,6 @@ async fn stranded_running_turns(orch: &Orchestrator, db: &LocalDb) -> Vec<String
         .map(|(turn_id, _)| turn_id)
         .collect()
 }
-/// A turn on the asking turn's job, as something other than the answer left it.
 async fn insert_turn(
     db: &LocalDb,
     id: &str,
@@ -77,10 +71,6 @@ async fn insert_turn(
         .unwrap();
     }
 }
-/// The positive witness: a blocking question answered after its inline budget
-/// resumes the job into exactly one `prompt_response` successor, started on
-/// the warm run and served by its process, with the answer stored in place as
-/// the waiting call's `tool_result` and no visible user event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_question_answer_resumes_into_its_successor() {
     let (temp, db) = common::migrated_db().await;
@@ -127,12 +117,6 @@ async fn late_question_answer_resumes_into_its_successor() {
     );
     assert!(stranded_running_turns(&orch, &db).await.is_empty());
 }
-/// Specimens #1 and #2 on this issue: the asking turn was already continued by
-/// a running follow-up when the answer arrived. The answer is applied, the
-/// follow-up is not adopted, and the answer is queued for the job's next
-/// boundary. On the base the follow-up was adopted as the answer's successor
-/// and the write failed with `Failed to resume prompt response` after the
-/// answer had committed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_with_a_foreign_successor_queues_and_reports_applied() {
     let (temp, db) = common::migrated_db().await;
@@ -184,10 +168,6 @@ async fn answer_with_a_foreign_successor_queues_and_reports_applied() {
     );
     assert_eq!(count(&db, "SELECT COUNT(*) FROM queued_messages").await, 1);
 }
-/// A sibling launch (a steer adopting the pending head, or an earlier answer
-/// from the same turn) already started the answer's successor when its driver
-/// runs. Only a still-pending successor enters the launch funnel; this one is
-/// left running and the answer is queued for its next boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answer_whose_successor_was_started_early_queues() {
     let (temp, db) = common::migrated_db().await;
@@ -247,10 +227,6 @@ async fn answer_whose_successor_was_started_early_queues() {
         "a queued answer records no refusal"
     );
 }
-/// When the job refuses to continue (here its session closed), the minted
-/// successor is settled `question_resume_refused`, the refusal is recorded on
-/// the question, and the answer is still reported as applied. On the base the
-/// successor stayed `pending` as the job's current turn and the write failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_question_resume_settles_the_successor_and_records_why() {
     let (temp, db) = common::migrated_db().await;
@@ -303,9 +279,6 @@ async fn a_refused_question_resume_settles_the_successor_and_records_why() {
         "nothing was prompted"
     );
 }
-/// A launch that starts the successor and then fails to deliver its prompt (a
-/// warm process whose stdin is broken) unwinds it as `question_resume_refused`
-/// before releasing the job's launch lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_question_launch_that_fails_to_deliver_unwinds_its_successor() {
     let (temp, db) = common::migrated_db().await;
@@ -355,9 +328,6 @@ async fn a_question_launch_that_fails_to_deliver_unwinds_its_successor() {
         0
     );
 }
-/// The inline waiter can wake on the broadcast and leave `AwaitingHost` before
-/// the answer path looks. The answer snapshots the wait before it broadcasts,
-/// so the inline answer is never also resumed on the slow path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inline_waiter_snapshot_precedes_broadcast() {
     let (temp, db) = common::migrated_db().await;
@@ -367,7 +337,6 @@ async fn inline_waiter_snapshot_precedes_broadcast() {
     let delivered = common::register_recording_process(&orch, "run-1", "session-1");
     orch.process_state.yield_for_host("run-1", "turn-ask");
 
-    // The inline waiter: on its answer it takes the turn back at once.
     let mut rx = orch.prompt_responses.subscribe();
     let waiter_orch = orch.clone();
     let waiter = std::thread::spawn(move || {
@@ -400,7 +369,6 @@ async fn inline_waiter_snapshot_precedes_broadcast() {
         "no slow-path prompt"
     );
 }
-/// A second answer to an answered question changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_question_answer_mints_nothing() {
     let (temp, db) = common::migrated_db().await;
@@ -435,12 +403,6 @@ async fn duplicate_question_answer_mints_nothing() {
     );
     assert_eq!(count(&db, "SELECT COUNT(*) FROM queued_messages").await, 0);
 }
-/// A non-blocking question answered while the turn that asked it is still
-/// running. The answer is recorded and nothing is minted, resumed, or
-/// interrupted: that open turn takes the answer at its next tool boundary. On
-/// the base this failed inside the
-/// answer transaction (`predecessor turn ... is in non-terminal state`),
-/// rolling the answer back and returning a database error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_question_answered_mid_turn_mints_nothing() {
     let (temp, db) = common::migrated_db().await;
@@ -490,9 +452,6 @@ async fn background_question_answered_mid_turn_mints_nothing() {
     );
 }
 
-/// A blocking ask whose yield failed leaves its turn open with its own inline
-/// waiter. The waiter takes the answer itself, so no row repeats it at the tool
-/// boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inline_waiter_on_an_open_turn_takes_the_answer_alone() {
     let (temp, db) = common::migrated_db().await;
@@ -521,9 +480,6 @@ async fn an_inline_waiter_on_an_open_turn_takes_the_answer_alone() {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM queued_messages").await, 0);
 }
 
-/// Once the wait that held the turn has moved on and its successor finished, the
-/// turn only reads as yielded. Nothing is holding it, so the answer must still
-/// reach an idle job: it takes the waking queue path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_answer_after_the_wait_moved_on_takes_the_waking_queue() {
     let (temp, db) = common::migrated_db().await;
@@ -555,9 +511,6 @@ async fn a_background_answer_after_the_wait_moved_on_takes_the_waking_queue() {
     );
     assert!(prompt_response_turns(&db).await.is_empty());
 }
-/// A sibling blocking question's pending successor is that answer's to start, and
-/// its inline waiter belongs to that answer too. A background answer neither
-/// drives the turn nor mistakes that waiter for its own: it queues.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_answer_never_drives_a_siblings_successor() {
     let (temp, db) = common::migrated_db().await;
@@ -596,8 +549,6 @@ async fn a_background_answer_never_drives_a_siblings_successor() {
         "nothing is prompted"
     );
 }
-/// A Codex approval waits inline without yielding its turn. A background answer
-/// on that open turn is not the waiter's, so it still takes the steer row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_answer_on_an_open_turn_another_wait_holds_still_reaches_the_boundary() {
     let (temp, db) = common::migrated_db().await;

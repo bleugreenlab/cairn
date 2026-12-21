@@ -1,16 +1,3 @@
-//! Integration tests for the command-checkpoint <-> agent auto-fix loop.
-//!
-//! Drives a real execution DAG (agent -> checkpoint(command) -> agent) through
-//! `advance_execution_with_actions` against a runner-owned jj branch and attached
-//! test executor. The checkpoint command runs in a disposable projection and the
-//! logical-head commit gate is exercised end to end: fail -> Blocked + recorded
-//! run, publish fix -> re-arm -> re-run -> pass -> downstream advances; plus the
-//! no-progress, hard-cap, and manual re-run paths.
-//!
-//! The temporary jj workspace below is only a test authoring fixture for advancing
-//! the runner store bookmark. The job never owns or resolves identity through it;
-//! checkpoint execution materializes the branch independently in the test executor.
-
 use crate::common;
 
 use std::path::{Path, PathBuf};
@@ -78,8 +65,6 @@ struct CheckpointLoop {
 }
 
 impl CheckpointLoop {
-    /// Write a file and seal it, advancing the workspace `@-` exactly as a real
-    /// agent's fix-and-commit does. Returns the new head commit id.
     fn commit_file(&self, name: &str) -> String {
         self.worktree.commit_file(name)
     }
@@ -167,13 +152,6 @@ async fn assert_job_status(h: &CheckpointLoop, job_id: &str, status: &str) {
     );
 }
 
-// ── runner branch authoring fixture ──────────────────────────────────────────
-//
-// The fixture creates commits directly in the runner's shared jj store. It is not
-// a job residence or execution target; the attached executor independently
-// materializes the resulting branch coordinate for each checkpoint command.
-
-/// Initialize a throwaway project git repo with one commit, the store's base.
 fn init_git_repo(repo: &Path) {
     let git = |args: &[&str]| {
         let out = Command::new("git")
@@ -195,9 +173,6 @@ fn init_git_repo(repo: &Path) {
     git(&["commit", "-q", "-m", "init"]);
 }
 
-/// A branch-authoring fixture over a shared store. It exists only to publish test
-/// commits into the runner-owned coordinate; no agent process resides in or
-/// identifies through this directory.
 struct BranchFixture {
     project: TempDir,
     dir: TempDir,
@@ -205,9 +180,6 @@ struct BranchFixture {
 }
 
 impl BranchFixture {
-    /// Provision the workspace, or `None` to self-skip when jj is unavailable.
-    /// `config_dir` MUST be the orchestrator's config dir so the checkpoint
-    /// gate's `JjEnv` resolves the same store.
     fn try_new(config_dir: &Path) -> Option<Self> {
         common::jj_bin()?;
         let project = tempdir().unwrap();
@@ -219,8 +191,8 @@ impl BranchFixture {
             dir.path(),
             "agent/CKL-1-builder-0",
         );
-        // Non-colocated: a `.git` here would mask the git-vs-jj head mismatch
-        // this harness exists to exercise.
+        // WHY: a colocated `.git` would mask the git-vs-jj head mismatch the
+        // checkpoint gate must read through.
         assert!(
             !dir.path().join(".git").exists(),
             "jj workspace must be non-colocated (no .git)"
@@ -240,14 +212,10 @@ impl BranchFixture {
         self.project.path().to_string_lossy().to_string()
     }
 
-    /// The workspace head (`jj log -r @-`), the representation the production
-    /// checkpoint gate reads.
     fn head(&self) -> String {
         jj::head_commit(&self.jj(), self.dir.path()).unwrap()
     }
 
-    /// Write a file and seal it, advancing `@-` to a new commit exactly as a
-    /// real agent seal does. Returns the new head commit id.
     fn commit_file(&self, name: &str) -> String {
         std::fs::write(self.dir.path().join(name), "x").unwrap();
         jj::seal(&self.jj(), self.dir.path(), "fix", None).unwrap();
@@ -255,7 +223,6 @@ impl BranchFixture {
     }
 }
 
-/// agent(builder) --control--> checkpoint(ci, command) --control--> agent(done)
 fn snapshot(command: &str) -> Value {
     json!({
         "recipe": {
@@ -383,9 +350,6 @@ async fn insert_job(
     .unwrap();
 }
 
-/// Give a job a completed turn so the projection derives Complete (a cached
-/// `complete` status with no supporting turn fact is re-derived to Pending by the
-/// recompute sweep). Models a finished upstream agent.
 async fn insert_complete_turn(db: &LocalDb, job_id: &str) {
     let job_id = job_id.to_string();
     let now = chrono::Utc::now().timestamp();
@@ -447,9 +411,6 @@ async fn run_count(db: &LocalDb, job_id: &str) -> i64 {
     .unwrap()
 }
 
-/// Every recorded run of `job_id`, oldest first, as one line each: what the
-/// checkpoint executed against and what it said, so a status assertion that
-/// fails names the run that decided it.
 async fn recorded_runs(db: &LocalDb, job_id: &str) -> String {
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -504,10 +465,6 @@ async fn insert_failed_run(db: &LocalDb, job_id: &str, attempt: i64, sha: &str) 
     .unwrap();
 }
 
-// ── Tests ──────────────────────────────────────────────────────────────────
-
-/// Hard cap: once the attempt cap is reached, a new commit no longer re-arms the
-/// checkpoint — it stays Blocked for manual resolution.
 #[tokio::test]
 async fn attempt_cap_stops_rearm() {
     let Some(h) = blocked_checkpoint_without_downstream("test -f fixed.txt").await else {
@@ -515,28 +472,24 @@ async fn attempt_cap_stops_rearm() {
         return;
     };
 
-    // Pre-seed CHECKPOINT_MAX_ATTEMPTS (5) failed runs at the original SHA.
-    for attempt in 1..=5 {
+    for attempt in 1..=cairn_workflow::checkpoint_runs::CHECKPOINT_MAX_ATTEMPTS {
         insert_failed_run(&h.c.db, CHECKPOINT_JOB, attempt, &h.sha).await;
     }
 
-    // A new commit would normally re-arm, but the cap is exhausted.
     h.commit_file("fixed.txt");
     advance_execution(&h).await;
     assert_job_status(&h, CHECKPOINT_JOB, "blocked").await;
     assert_eq!(
         run_count(&h.c.db, CHECKPOINT_JOB).await,
-        5,
+        cairn_workflow::checkpoint_runs::CHECKPOINT_MAX_ATTEMPTS,
         "no new run past the cap"
     );
 }
 
-/// Re-run rejects a job that is not a Blocked command checkpoint.
 #[tokio::test]
 async fn rerun_rejects_non_checkpoint() {
     let c = ctx().await;
     insert_execution(&c.db, EXEC_ID, &snapshot("exit 0")).await;
-    // An agent job with a session is not a command checkpoint.
     insert_job(
         &c.db,
         BUILDER_JOB,

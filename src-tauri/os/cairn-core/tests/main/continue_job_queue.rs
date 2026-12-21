@@ -1,14 +1,3 @@
-//! CAIRN-2657: the user-facing `continue_job` entry point must queue a
-//! message-bearing send when the job's head turn is already active, rather than
-//! trip the active-turn guard and return an error the composer surfaces as a 500
-//! (which also drops the typed text).
-//!
-//! Every message-bearing send is now acknowledged at its durable
-//! `queued_messages` row and delivered by a background nudge, whatever the head
-//! turn's state. These pin the acknowledgement — a `Queue` row and no new turn —
-//! and, separately, what a delivery attempt that cannot launch leaves behind,
-//! without needing a real worktree/process.
-
 use crate::common;
 use cairn_core::internal::execution::jobs::{
     continue_job_or_enqueue, continue_job_or_enqueue_with_before_resume_for_test,
@@ -18,9 +7,6 @@ use cairn_core::messages::queued::{self, Delivery};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// Seed a project/issue/execution/job/session/run whose head turn sits in
-/// `turn_state` (`running`/`pending` exercise the queue path). Mirrors the
-/// minimal shape `insert_dm_recipient` builds in `queued_direct_messages.rs`.
 async fn seed_job(db: &LocalDb, turn_state: &str) {
     let turn_state = turn_state.to_string();
     db.write(|conn| {
@@ -128,8 +114,6 @@ async fn settling_boundary_queues_instead_of_leaving_a_delivered_orphan() {
     );
 }
 
-/// COUNT(*) FROM turns for the job. The queue path must not create a successor
-/// turn — only the pre-existing one (sequence 1) should remain.
 async fn turn_count(db: &LocalDb, job_id: &str) -> i64 {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -149,7 +133,6 @@ async fn turn_count(db: &LocalDb, job_id: &str) -> i64 {
     .unwrap()
 }
 
-/// (content, delivery) of every queued_messages row for the job, oldest first.
 async fn queued_rows(db: &LocalDb, job_id: &str) -> Vec<(String, String)> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -173,7 +156,6 @@ async fn queued_rows(db: &LocalDb, job_id: &str) -> Vec<(String, String)> {
     .unwrap()
 }
 
-/// (content, delivered) of every queued_messages row for the job, oldest first.
 async fn recorded_rows(db: &LocalDb, job_id: &str) -> Vec<(String, bool)> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -197,7 +179,6 @@ async fn recorded_rows(db: &LocalDb, job_id: &str) -> Vec<(String, bool)> {
     .unwrap()
 }
 
-/// (key, wake) of every catch-up push addressed to `recipient`.
 async fn catchup_pushes(db: &LocalDb, recipient: &str) -> Vec<(String, String)> {
     let recipient = recipient.to_string();
     db.read(|conn| {
@@ -221,8 +202,6 @@ async fn catchup_pushes(db: &LocalDb, recipient: &str) -> Vec<(String, String)> 
     .unwrap()
 }
 
-/// Parent the seeded issue under a new issue driven by a coordinator job, so the
-/// child has a derived watcher.
 async fn seed_coordinating_parent(db: &LocalDb) {
     db.write(|conn| {
         Box::pin(async move {
@@ -250,17 +229,6 @@ async fn seed_coordinating_parent(db: &LocalDb) {
     .unwrap();
 }
 
-/// CAIRN-3342: the desktop composer is where operator→child messages actually
-/// enter the system, and until this it produced nothing for the jobs watching
-/// the child — so the person with the most authority to change a child's scope
-/// was the one participant a coordinator never heard from. A queued send now
-/// leaves the coordinator a passive catch-up row, and only a passive one: an
-/// operator conversation must not cost a coordinator turn per message.
-///
-/// This pins the composer seam — that the push is created at all, which is the
-/// half that was dead. What that push carries, including the busy-child ordering
-/// where the text is still queued and not yet in the transcript, is proven by the
-/// digest tests in `orchestrator::attention_delivery`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_queued_operator_message_leaves_the_watching_coordinator_a_passive_catchup() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -293,7 +261,6 @@ async fn continue_job_or_enqueue_queues_when_head_turn_running() {
     seed_job(&orch.db.local, "running").await;
     let before_turns = turn_count(&orch.db.local, "job-1").await;
 
-    // A racy send against a running head turn queues instead of 500ing.
     continue_job_or_enqueue(&orch, "job-1", Some("ping"), None, None)
         .expect("queued send must return Ok, not the active-turn error");
 
@@ -311,8 +278,6 @@ async fn continue_job_or_enqueue_queues_when_head_turn_running() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn continue_job_or_enqueue_queues_when_head_turn_pending() {
-    // Pending counts as mid-turn for the active-turn predicate — the turn-creation
-    // guard refuses pending and running alike, so the queue path treats them the same.
     let (_temp, orch) = common::test_orchestrator().await;
     seed_job(&orch.db.local, "pending").await;
 
@@ -326,9 +291,6 @@ async fn continue_job_or_enqueue_queues_when_head_turn_pending() {
     );
 }
 
-/// A send to an idle job is acknowledged the same way a send to a busy one is:
-/// by the durable row, not by a launch. The launch is the nudge's, after the
-/// caller already has its answer.
 #[tokio::test(flavor = "current_thread")]
 async fn an_idle_send_is_acknowledged_at_the_durable_row() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -349,16 +311,6 @@ async fn an_idle_send_is_acknowledged_at_the_durable_row() {
     );
 }
 
-/// Delivery is the resume claiming the row, so a resume that claims it and then
-/// cannot launch is the one place an acknowledged send could be lost: a row
-/// left stamped delivered is a message nobody received and nothing redelivers.
-/// This fixture's execution has no host agent snapshot, so the launch is refused
-/// after it has claimed the row and published its successor turn — the window
-/// under test. The refusal is asserted by name: if the fixture ever becomes
-/// launchable, this should fail as that, not as a confusing delivery assertion.
-///
-/// Driven through the nudge synchronously, on a row enqueued without one, so the
-/// assertions observe the settled outcome rather than racing a background thread.
 #[tokio::test(flavor = "current_thread")]
 async fn a_launch_that_fails_returns_the_claimed_send_to_pending() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -387,7 +339,6 @@ async fn a_launch_that_fails_returns_the_claimed_send_to_pending() {
     );
 }
 
-/// (state, end_reason) of every turn for the job, oldest first.
 async fn turn_states(db: &LocalDb, job_id: &str) -> Vec<(String, Option<String>)> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -415,9 +366,6 @@ async fn continue_job_or_enqueue_empty_message_does_not_queue() {
     let (_temp, orch) = common::test_orchestrator().await;
     seed_job(&orch.db.local, "running").await;
 
-    // Whitespace-only and absent messages have nothing to enqueue, so they fall
-    // straight through to continue_job_impl (which errors here for lack of a real
-    // worktree/process). Neither must leave a queued row behind.
     let _ = continue_job_or_enqueue(&orch, "job-1", Some("   "), None, None);
     let _ = continue_job_or_enqueue(&orch, "job-1", None, None, None);
 

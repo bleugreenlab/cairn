@@ -4,10 +4,6 @@ use cairn_core_base::db::DbState;
 use cairn_core_base::storage::{RowExt, SearchIndex};
 use serde_json::json;
 use std::sync::Arc;
-/// A failed boot import leaves no trace, and the boot goes on: the intent
-/// import moves the arc's intent and open questions into the thread's record,
-/// writing an arc-import marker. That marker must not hide the arc-only
-/// rulings from the next boot's retry.
 #[tokio::test]
 async fn the_intent_import_after_a_failed_ruling_import_does_not_hide_arc_rulings_from_the_retry() {
     let (temp, db) = common::migrated_db().await;
@@ -41,7 +37,6 @@ async fn the_intent_import_after_a_failed_ruling_import_does_not_hide_arc_ruling
     ruling_row(&staged, "table-only", "Only in the table", "accepted", 10).await;
     drop(staged);
 
-    // No ruling import has committed. The intent import runs anyway.
     let mut intents = cairn_core::threads::intent_import::IntentImportReport::default();
     cairn_core::threads::intent_import::import_database(&db, &mut intents).await;
     assert!(intents.errors.is_empty(), "{:?}", intents.errors);
@@ -67,7 +62,6 @@ async fn the_intent_import_after_a_failed_ruling_import_does_not_hide_arc_ruling
         "a post-cutover marker never claims to have copied rulings"
     );
 
-    // The retry imports the table ruling AND the arc-only one.
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("retry-search")).unwrap());
     let state = DbState::new(db.clone(), search);
     let report = cairn_core::tenets::import_thread_rulings(&state, &Recorder::default(), NOW).await;
@@ -82,9 +76,6 @@ async fn the_intent_import_after_a_failed_ruling_import_does_not_hide_arc_ruling
         .unwrap();
     assert_eq!(slugs, ["table-only", "arc-only"]);
 }
-/// A store whose rulings were never imported keeps them: the guard holds
-/// thread migration 0002 rather than letting the open destroy rows nothing
-/// has copied.
 #[tokio::test]
 async fn an_unimported_store_keeps_its_rulings_and_stays_at_0001() {
     let temp = tempfile::tempdir().unwrap();

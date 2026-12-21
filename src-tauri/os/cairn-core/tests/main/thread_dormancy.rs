@@ -1,15 +1,3 @@
-//! A closed thread takes no new turns — including from the desktop, which never
-//! touches the message-delivery or wake paths that the rest of dormancy gates.
-//!
-//! The composer sends by writing the operator queue for the thread's session job
-//! (`enqueue_user_message`, and the `continue_job` → `continue_job_or_enqueue`
-//! compatibility ingress), which persists before any turn is admitted; the
-//! pane's resume-from-digest control and the answer-a-question path resume the
-//! job directly. None of them ask for a session to be established, so a gate that
-//! lived only at session establishment would leave the app's own send path
-//! enforced by nothing but a React prop. These pin the refusal at both funnels:
-//! the queue's one writer and turn admission.
-
 use crate::common;
 use cairn_core::internal::execution::jobs::{continue_job_or_enqueue, resume_job_from_digest};
 use cairn_core::internal::orchestrator::attention_push::{
@@ -53,10 +41,6 @@ fn is_dormancy_refusal(error: &str) -> bool {
     error.contains("closed") && error.contains("Reopen")
 }
 
-/// Operator messages accepted for a job, delivered or not. A message-bearing
-/// send is acknowledged at this durable row and its turn starts behind a
-/// background nudge, which may already have claimed it — so this reads the row,
-/// not its pending state.
 async fn operator_messages(db: &LocalDb, job_id: &str) -> Vec<String> {
     db.query_all(
         "SELECT content FROM queued_messages WHERE job_id = ?1 ORDER BY created_at, rowid",
@@ -85,7 +69,6 @@ async fn the_desktop_send_path_is_refused_on_a_closed_thread() {
         "the refusal names dormancy and how to undo it: {refused}"
     );
 
-    // Nothing was persisted on the way to the refusal.
     assert_eq!(
         orch.db
             .local
@@ -105,8 +88,6 @@ async fn the_desktop_send_path_is_refused_on_a_closed_thread() {
     );
 }
 
-/// The composer's own send is the canonical enqueue, which persists before any
-/// turn is admitted — so it takes the refusal at the queue, not at turn start.
 #[tokio::test(flavor = "current_thread")]
 async fn the_composer_enqueue_is_refused_on_a_closed_thread() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -129,8 +110,6 @@ async fn the_composer_enqueue_is_refused_on_a_closed_thread() {
         .is_empty());
 }
 
-/// Closing does not cancel a turn in flight, and a follow-up to that turn is not
-/// new attention: it is kept, and claimed by the thread's next turn on reopen.
 #[tokio::test(flavor = "current_thread")]
 async fn a_follow_up_to_a_turn_still_running_on_a_closed_thread_is_kept() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -160,9 +139,6 @@ async fn a_follow_up_to_a_turn_still_running_on_a_closed_thread_is_kept() {
     );
 }
 
-/// The pane keeps every control it had while closed, resume-from-digest included
-/// — so that control has to be refused by the backend rather than by whether the
-/// UI happened to hide it.
 #[tokio::test(flavor = "current_thread")]
 async fn resume_from_digest_is_refused_on_a_closed_thread() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -176,8 +152,6 @@ async fn resume_from_digest_is_refused_on_a_closed_thread() {
     );
 }
 
-/// The gate keys on the session job's shape, so work already running under the
-/// thread is untouched — the same rule the wake and push axes take.
 #[tokio::test(flavor = "current_thread")]
 async fn a_task_under_a_closed_thread_still_starts_turns() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -192,15 +166,6 @@ async fn a_task_under_a_closed_thread_still_starts_turns() {
     );
 }
 
-/// Dormancy and retirement both stop a push being delivered, and CAIRN-4182
-/// makes it possible to confuse them. Only one is permanent.
-///
-/// A closed thread is a recipient that is not listening, not a referent that has
-/// resolved. The queued row must stay pending — not retired, not delivered, not
-/// deleted — and reopening must make the SAME row deliverable again. Mapping
-/// dormancy onto retirement would silently discard everything queued while a
-/// thread was closed, and the loss would be invisible: a push that never arrives
-/// produces no signal at all (CAIRN-2410).
 #[tokio::test(flavor = "current_thread")]
 async fn a_push_queued_before_closure_survives_dormancy_and_delivers_after_reopen() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -224,7 +189,6 @@ async fn a_push_queued_before_closure_survives_dormancy_and_delivers_after_reope
 
     set_status(db, "closed").await;
 
-    // Suspended: no wake, no delivery — and, critically, no retirement.
     assert!(
         !has_pending_waking_live(db, "job-thread").await.unwrap(),
         "a dormant thread is not roused by its queued pushes"

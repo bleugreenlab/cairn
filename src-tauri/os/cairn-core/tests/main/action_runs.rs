@@ -223,7 +223,6 @@ async fn condition_evaluations_list_by_issue_execution_join() {
             .collect::<Vec<_>>(),
         vec!["eval-1", "eval-2"]
     );
-    // Rows written before the outcome column existed read as routed.
     assert_eq!(evaluations[0].outcome, ConditionOutcome::Routed);
     assert_eq!(evaluations[0].result_port.as_deref(), Some("true"));
 }

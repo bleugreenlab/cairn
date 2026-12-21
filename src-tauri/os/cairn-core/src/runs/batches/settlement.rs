@@ -1,5 +1,3 @@
-//! The shared settlement path for live and adopted run batches.
-
 use super::commit_barrier::{self, run_commit_barrier, CommitBarrierOutcome};
 use super::output::{
     collect_run_data, compose_run_output, failure_envelope, item_statuses, run_budget_for,
@@ -25,36 +23,13 @@ use cairn_core_base::run_context;
 use cairn_platform::stack::off_frame;
 use cairn_vcs::PublicationIdentity;
 
-/// A failure of the run itself rather than of a command inside it.
-///
-/// Every such failure is composed here rather than at its return site. That is
-/// what makes [`envelope_reports_run_failure`] exhaustive: an action run can only
-/// classify an outcome by reading the envelope, so a site that formats its own
-/// opening silently reports a failed run as a successful one. Adding a failure
-/// mode means adding a variant, and the guard test matches exhaustively.
 pub enum RunFailure {
-    /// Nothing executed; there is nothing to inspect and nothing was committed.
-    /// Only for a batch no attempt of which was ever granted to a machine.
     NotExecuted(String),
-    /// The batch never produced a result and the record of whether it reached a
-    /// machine could not be read. Says what `NotExecuted` says, minus the claim
-    /// that nothing ran: that claim is only as good as the record behind it.
     Unaccounted(String),
-    /// Granted to a machine that never answered for it. Its commands may have
-    /// run, so this never says they did not.
     DispatchedWithoutResult(BatchWithoutResult),
-    /// Commands ran, but their result could not be accepted or committed.
     NotPublished(String),
-    /// Abandoned before it finished. The detail names why when the abandonment
-    /// was the runner's own decision (the batch ceiling); a user stop or an
-    /// executor cancel carries none.
     Cancelled(Option<String>),
-    /// The host restarted under the batch. A batch's commit is published before
-    /// its result is recorded, so one that carried a `commit_msg` may have landed
-    /// even though its result is gone.
     LostToRestart { commits: bool },
-    /// The agent process serving the batch ended while the host lived; `opening`
-    /// says how. Its commit may have landed for the same reason.
     LostWithProcess { commits: bool, opening: String },
 }
 
@@ -67,7 +42,6 @@ fn what_a_lost_batch_landed(commits: bool) -> &'static str {
 }
 
 impl RunFailure {
-    /// The batch's typed status: how it ended without its items' results.
     pub fn status(&self) -> cairn_common::read::RunItemStatus {
         use cairn_common::read::{RunItemEnd, RunItemStatus};
         RunItemStatus::failed(match self {
@@ -76,18 +50,15 @@ impl RunFailure {
             | Self::DispatchedWithoutResult(_)
             | Self::LostToRestart { .. }
             | Self::LostWithProcess { .. } => RunItemEnd::Lost,
-            // Its commands ran to their end; only their result did not land.
             Self::NotPublished(_) => RunItemEnd::Exited,
             Self::Cancelled(_) => RunItemEnd::Cancelled,
         })
     }
 
-    /// The whole answer for a batch that ended this way.
     pub fn envelope(&self) -> String {
         failure_envelope(self.text(), self.status())
     }
 
-    /// The agent-facing text, always opening with one of [`RUN_FAILURE_OPENINGS`].
     pub fn text(&self) -> String {
         match self {
             Self::NotExecuted(detail) => {
@@ -115,22 +86,13 @@ impl RunFailure {
     }
 }
 
-/// A batch granted to a machine that produced no result for it.
 pub struct BatchWithoutResult {
     pub(crate) grant: cairn_fleet::execution_lifetime::GrantWithoutResult,
-    /// What ended the wait, in the words of whoever composed the outcome.
     pub(crate) detail: String,
-    /// Whether the batch carried a `commit_msg`, which was never applied.
     pub(crate) commits: bool,
 }
 
 impl BatchWithoutResult {
-    /// Everything after the opening: where the batch went and when, what
-    /// happened to that machine's connection since, what ended the wait, and
-    /// what to check before running it again.
-    ///
-    /// The clock and the present are parameters so the text can be pinned in a
-    /// test; production passes the host clock and the current instant.
     pub fn describe(&self, clock: &crate::clock::HostClock, now_unix_ms: u64) -> String {
         let grant = &self.grant;
         let mut text = format!(
@@ -138,8 +100,6 @@ impl BatchWithoutResult {
             grant.executor_name,
             clock.age_millis(grant.granted_at_unix_ms as i64, now_unix_ms as i64),
         );
-        // Drops, not reconnections: the claim's history records each link that
-        // ended under it, and a link can end and stay down.
         match grant.connection_drops {
             None => {}
             Some(0) => text.push_str(" That machine's connection stayed up the whole time."),
@@ -168,9 +128,6 @@ impl BatchWithoutResult {
     }
 }
 
-/// The failure for a batch that produced no result: a plain refusal when no
-/// attempt of it was ever granted to a machine, and the dispatched account when
-/// one was.
 pub fn unexecuted_failure(
     handle: &str,
     detail: String,
@@ -194,12 +151,6 @@ pub fn unexecuted_failure(
     }
 }
 
-/// The failure for every routed outcome except a completion, which carries a
-/// result to settle and answers `None`.
-///
-/// One function, so no arm can compose its own "nothing ran". Every outcome
-/// that ends without a result goes through [`unexecuted_failure`] and with it
-/// the account of any attempt that was granted.
 pub fn failure_without_result(
     handle: &str,
     outcome: &CellOutcome,
@@ -209,13 +160,8 @@ pub fn failure_without_result(
 ) -> Option<RunFailure> {
     match outcome {
         CellOutcome::Completed { .. } => None,
-        // The typed reason names executor internals an agent cannot act on, so
-        // it goes to the log; the agent gets the fact that decides its next
-        // move, which is first of all whether a machine was handed this batch.
         CellOutcome::Unavailable { reason, diagnostic } => {
             log::warn!("run batch ended without a result ({reason:?}): {diagnostic}");
-            // Refused before a lease, so the agent is told plainly that the
-            // batch can simply be run again.
             let detail = match reason {
                 cairn_common::executor_protocol::CellUnavailableReason::ResidencySuperseded => {
                     format!("{diagnostic}. It is safe to run it again.")
@@ -229,9 +175,6 @@ pub fn failure_without_result(
                 commits,
             ))
         }
-        // Only an executor reports this, so it always follows a grant. Sealing
-        // a command and uploading its delta are among its stages, so without
-        // the grant's account it still may not say nothing ran.
         CellOutcome::StorageFailure {
             stage,
             kind,
@@ -256,8 +199,6 @@ pub fn failure_without_result(
     }
 }
 
-/// The failure for a batch whose placement task itself died. Its record of
-/// what it dispatched died with it, so this cannot say whether anything ran.
 pub fn placement_task_failure(error: &tokio::task::JoinError) -> RunFailure {
     RunFailure::Unaccounted(format!("its batch did not run to completion ({error})."))
 }
@@ -276,32 +217,17 @@ pub fn settled_envelope(settled: SettledRunBatch) -> String {
     )
 }
 
-/// What the agent reads for a batch one of whose ITEMS suspended durably -- an
-/// external MCP call awaiting its continuation, or a worktree-fence approval.
-/// The whole batch re-drives on resume, so this answers for the whole call.
-///
-/// It names a call that is continuing and
-/// never implies anyone declined it;
-/// the transcript reads it as "still in flight" rather than as a verdict
-/// (`src/components/chat/suspensionHandoff.ts`).
 pub const RUN_ITEM_SUSPENDED_MARKER: &str =
     "Run suspended pending an item's own suspension; resume will continue once it is answered.";
 
-/// A settled batch: the composed agent-facing text plus any image blocks, and
-/// each item's typed result for programmatic callers.
 pub struct SettledRunBatch {
     pub text: String,
     pub(crate) images: Vec<cairn_common::read::ImageBlock>,
     pub(crate) data: Option<Vec<serde_json::Value>>,
-    /// The items a code-facing batch refused to return past its ceiling.
     pub(crate) over_ceiling: Option<cairn_common::read::OverCeiling>,
     pub suspended: bool,
-    /// One phrase for how the batch ended, which a detached batch's notice
-    /// states: "succeeded", "2 of 3 items failed", or the run's own failure.
     pub verdict: String,
-    /// Each item's typed status ([`cairn_common::read::RunBatchEnvelope::items`]).
     pub(crate) items: Vec<cairn_common::read::RunItemStatus>,
-    /// The batch's own status when it ended without its items.
     pub(crate) batch: Option<cairn_common::read::RunItemStatus>,
 }
 
@@ -332,9 +258,6 @@ impl SettledRunBatch {
         }
     }
 
-    /// A batch that ran to `output` (its text with the items' images placed
-    /// in it), carrying its items' data and statuses. A batch with a failed
-    /// item opens with the line naming it, ahead of everything else.
     pub fn settled(
         mut output: cairn_common::read::AnchoredText,
         mut outcomes: Vec<ItemOutcome>,
@@ -369,52 +292,21 @@ impl SettledRunBatch {
     }
 }
 
-/// What placement has to say about where a batch went, kept apart by what
-/// each claim needs in order to be true.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementNotes {
-    /// "Ran on **X** (os).", the machine that claimed the batch. True only of
-    /// an outcome that executed there, which is the only kind that carries it.
     pub ran_on: Option<String>,
     pub ran_on_platform: Option<String>,
-    /// Why a batch detached because its home cannot hold it, or because its
-    /// home's executor is too old for it, ran where it did. True only of an
-    /// outcome that executed there.
     pub ran_elsewhere: Option<String>,
-    /// The batch was placed on a machine its measured memory exceeds. Set only
-    /// once a machine claimed it, so it is true of every outcome after that,
-    /// and it must survive a failure: that is the case that ends in an
-    /// out-of-memory kill, and the one an operator most needs explained.
     pub above_ceiling: Option<String>,
-    /// The job's environment is on a machine an operator drained, and the
-    /// batch was placed there anyway because live work holds the environment
-    /// (or nowhere else can take it). True of the placement, so it rides on
-    /// every outcome: the batch that dies on a drained machine is the one an
-    /// operator most needs explained.
     pub drained_home: Option<String>,
-    /// What the node scratch's write-back reported. Only a batch that ran
-    /// writes back, so it is true only of an outcome that executed.
     pub scratch: Option<String>,
-    /// The batch named no machine, and a live process holding its node's
-    /// scratch drew it to that machine, or could not. True of the placement,
-    /// so it rides on every outcome: a batch that cannot run there must say
-    /// why it was there.
     pub scratch_affinity: Option<String>,
-    /// What the machine had learned to expect of each item, read before this
-    /// run was learned from, so the result can say when an item ran far past
-    /// it. Only a completed batch carries it.
     pub pace: Option<cairn_fleet::execution_lifetime::BatchPace>,
-    /// The batch ran on a cell of its own because another batch occupied its
-    /// job's home. True of the placement, so it rides on every outcome.
     pub hermetic: Option<String>,
-    /// What the batch's measured run says about the admission it ran under:
-    /// how long it waited to run alone, and a statement to make or correct
-    /// next time (cairn/8888). Only a completed batch carries it.
     pub admission: Option<String>,
 }
 
 impl PlacementNotes {
-    /// Everything, for an outcome that executed.
     pub fn executed(&self) -> Option<String> {
         [
             self.scratch_affinity.clone(),
@@ -430,7 +322,6 @@ impl PlacementNotes {
         .reduce(|left, right| format!("{left}\n\n{right}"))
     }
 
-    /// Only what a claim makes true, for an outcome that may not have run.
     pub fn claimed(&self) -> Option<String> {
         [
             self.scratch_affinity.clone(),
@@ -444,10 +335,6 @@ impl PlacementNotes {
     }
 }
 
-/// A settled failure's text with whatever placement note its outcome can
-/// truthfully carry: "Ran on X" only after the batch executed, and the
-/// above-ceiling note after any claim. The failure itself, and whether it may
-/// say nothing ran, is [`failure_without_result`]'s to decide.
 pub fn settled_failure_text(
     handle: &str,
     outcome: &CellOutcome,
@@ -467,7 +354,6 @@ pub fn settled_failure_text(
     .map(|(text, _)| text)
 }
 
-/// [`settled_failure_text`] with the failure's typed status beside it.
 fn settled_failure(
     handle: &str,
     outcome: &CellOutcome,
@@ -496,25 +382,12 @@ fn settled_failure(
     Some((text, status))
 }
 
-/// The batch's own answer, as its task hands it to the call.
 pub struct BatchAnswer {
-    /// The call's reply when it answers on its socket.
     pub envelope: String,
-    /// What a durable resume carries: text only.
     pub resume_text: String,
-    /// Whether the answer is a failed tool result
-    /// ([`cairn_common::read::RunBatchEnvelope::is_error`]), which a durable
-    /// resume records beside its text so it answers as the call would have.
     pub is_error: bool,
-    /// An item's own suspension (a fence approval, an MCP continuation) owns
-    /// the call now; nothing else may answer it.
     pub item_suspended: bool,
-    /// Acknowledges the batch's results to their machine once whoever received
-    /// this answer is done with it, durably or not at all; see
-    /// [`crate::fleet::DeferredResultAck`].
     pub _result_ack: Option<crate::fleet::DeferredResultAck>,
-    /// The batch's handle line, shown to the model ahead of a resumed answer
-    /// ([`Self::presented_resume_text`]) and never part of `resume_text`.
     pub handle_line: Option<String>,
 }
 
@@ -530,9 +403,6 @@ impl BatchAnswer {
         };
         let item_suspended = text == RUN_ITEM_SUSPENDED_MARKER;
         let mut resume_text = text;
-        // A resumed call carries text only, so an MCP item's images in a batch
-        // that also held a long response item cannot ride along; say so
-        // rather than drop them silently.
         if images > 0 {
             resume_text.push_str(&format!(
                 "\n\n{images} image block(s) from this batch could not be carried across its suspension; run the MCP item that produced them in a batch of its own to see them."
@@ -548,8 +418,6 @@ impl BatchAnswer {
         }
     }
 
-    /// What a resumed call shows its model: `resume_text` opened by the
-    /// batch's handle line, when it has one.
     pub fn presented_resume_text(&self) -> String {
         match &self.handle_line {
             Some(line) => format!("{line}\n{}", self.resume_text),
@@ -557,21 +425,16 @@ impl BatchAnswer {
         }
     }
 
-    /// A fence rerun pays the original call's result debt only if the batch
-    /// actually completed. An inner suspension transfers that debt again.
     pub fn into_permission_reply(self) -> Option<(String, bool)> {
         (!self.item_suspended).then_some((self.resume_text, self.is_error))
     }
 
-    /// Leave this answer's results unacknowledged, so their machine keeps
-    /// them and resends them to the next runner.
     pub(crate) fn retain_results(mut self) {
         if let Some(ack) = self._result_ack.take() {
             ack.retain();
         }
     }
 
-    /// The answer for a batch task that ended without producing one.
     pub fn task_failed() -> Self {
         Self::from_envelope(
             RunFailure::Unaccounted("its batch task ended without an answer.".to_string())
@@ -579,7 +442,6 @@ impl BatchAnswer {
         )
     }
 
-    /// One line for the log when nobody is left to read this answer.
     pub fn summary(&self) -> String {
         if self.item_suspended {
             return "an item's own suspension owns the call".to_string();
@@ -589,9 +451,6 @@ impl BatchAnswer {
     }
 }
 
-/// Convert a routed cell outcome into item outcomes and settle it. Every routed
-/// batch — fast or suspended — lands here, so there is exactly one publication
-/// path and no second one to drift from it.
 #[allow(clippy::too_many_arguments)]
 pub async fn settle_routed_run_batch(
     orch: &Orchestrator,
@@ -604,10 +463,6 @@ pub async fn settle_routed_run_batch(
     mut notes: PlacementNotes,
 ) -> SettledRunBatch {
     if let CellOutcome::Unavailable { reason, diagnostic } = &outcome {
-        // Only a structural refusal reaches here: a capacity-shaped one is a
-        // wait, and `place_and_run_batch` presents the batch again rather than
-        // settling it. Composing "this run could not execute" for a machine
-        // that was merely busy is the defect CAIRN-3258 removed.
         debug_assert!(
             !cairn_fleet::placement::classify_unavailable(reason, orch.fleet.link_restoration())
                 .is_capacity(),
@@ -644,8 +499,8 @@ pub async fn settle_routed_run_batch(
             crate::node_scratch::report::settle(orch, scratch, report, &metadata.executor_id)
                 .await
         }
-        // A grant the executor said nothing about: an executor that predates
-        // node scratches ran this batch with a private `$TMPDIR`.
+        // WHY: an executor that predates node scratches reports nothing and ran
+        // the batch with a private `$TMPDIR`.
         (Some(_), None) => Some(
             "Scratch: this machine did not report on the node scratch, so this batch ran with a private `$TMPDIR` that does not travel."
                 .to_owned(),
@@ -730,8 +585,6 @@ pub async fn settle_routed_run_batch(
                     metadata.duration_ms,
                     metadata.load_context.as_ref(),
                 );
-                // A tool its sandbox profile refused: the ready run request with
-                // no sandbox, on the machine that ran it, follows the note.
                 for (index, command) in refused {
                     if let Some(outcome) = outcomes.get_mut(index) {
                         outcome.body.push_str("\n\n");
@@ -744,7 +597,6 @@ pub async fn settle_routed_run_batch(
                             ));
                     }
                 }
-                // Beside the machine's name, which every executed batch opens with.
                 if let Some(line) = notes.ran_on.as_mut() {
                     line.push(' ');
                     line.push_str(&took);
@@ -757,8 +609,6 @@ pub async fn settle_routed_run_batch(
                 (outcomes, mutation_delta, tracked_modifications, attribution)
             }
             Err(error) => {
-                // The commands ran; only their result is unreadable, so this is a
-                // publication failure and must classify as one.
                 let failure = RunFailure::NotPublished(format!(
                     "their result could not be read back ({error})."
                 ));
@@ -789,7 +639,6 @@ pub async fn settle_routed_run_batch(
     settled
 }
 
-/// Match executor-captured output, not the rendered item or the placement selector.
 async fn compile_footer(
     orch: &Orchestrator,
     coordinates: Option<&super::super::branch::RunCompileCoordinates>,
@@ -884,15 +733,10 @@ fn headline(notes: &PlacementNotes, all_succeeded: bool) -> Option<&str> {
     }
 }
 
-/// The line an adopted batch's result opens with.
 fn adopted_ran_on(machine: &str) -> String {
     format!("Ran on **{machine}**; its result reached Cairn after Cairn restarted.")
 }
 
-/// Settle a result a later runner process adopted for a batch an earlier one
-/// started, through the same path a live batch settles: [`settle_routed_run_batch`]
-/// with the settlement rebuilt from its durable half. Returns the text a
-/// resumed call carries, and the verdict a notice states.
 pub(crate) async fn settle_adopted_result(
     orch: &Orchestrator,
     request_id: &str,
@@ -907,8 +751,8 @@ pub(crate) async fn settle_adopted_result(
         ran_on: Some(adopted_ran_on(machine)),
         ..PlacementNotes::default()
     };
-    // A machine that answers `Cancelled` was told to by a cancel recorded on
-    // the batch's durable settlement before it was sent.
+    // WHY: a machine answers `Cancelled` only after a cancel was recorded on
+    // the batch's durable settlement, so that record names it.
     let cancelled = persisted
         .cancelled
         .as_ref()
@@ -993,9 +837,6 @@ pub mod testing {
     }
 }
 
-/// An adopted result composed without publishing anything: its items' output
-/// under its machine's line, opened by `unpublished` when the batch carried a
-/// commit that cannot be published, saying why. The batch is never dropped.
 pub(crate) fn compose_adopted_result(
     handle: &str,
     outcome: &CellOutcome,
@@ -1027,10 +868,8 @@ pub(crate) fn compose_adopted_result(
     {
         Ok(items) => {
             let (outcomes, _) = pace::time_batch(items, None, metadata.duration_ms, None);
-            // No caller's request survives to this text: it opens a notice, so
-            // it composes for the model context the notice lands in, under the
-            // smallest declared delivery limit since its reader's backend is
-            // not known here.
+            // WHY: this text opens a notice whose reader's backend is unknown
+            // here, so it fits the smallest declared delivery limit.
             let budget = RunOutputBudget::Context {
                 byte_ceiling: cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES,
             };
@@ -1077,9 +916,6 @@ pub(crate) fn compose_adopted_result(
     (text, verdict)
 }
 
-/// A settled failure of a batch the node's default placed. A structural
-/// placement refusal is the default's to explain (drained, absent, braked, or
-/// short a toolchain); a failure after the batch ran is not.
 fn refusal_under_default(
     outcome: &CellOutcome,
     default: Option<&crate::fleet::placement_default::PlacementDefault>,
@@ -1096,9 +932,6 @@ mod refusal_under_default_tests {
     use super::*;
     use cairn_common::executor_protocol::ExecutorSelector;
 
-    /// A defaulted batch refused because its machine is drained says the drain
-    /// and then where the pin came from; one that ran and failed says nothing
-    /// about the default.
     #[test]
     fn a_drained_default_refuses_with_the_drain_and_the_way_out() {
         let default = crate::fleet::placement_default::PlacementDefault {
@@ -1133,9 +966,6 @@ mod refusal_under_default_tests {
     }
 }
 
-/// The first line of a verdict-only result: the revision it ran against and,
-/// when the executor said, where the cell came from, so a cold run reads as
-/// cold rather than as slow.
 fn ran_against_line(
     label: &str,
     cell_origin: Option<&cairn_common::executor_protocol::CellOrigin>,
@@ -1146,15 +976,6 @@ fn ran_against_line(
     }
 }
 
-/// What the agent reads when its execution environment was rebuilt under it.
-///
-/// An environment is a lease against a live executor session, and losing one
-/// between batches is legal and ordinary. What is not ordinary is the machine
-/// itself going away: the rebuilt environment is a fresh checkout of the branch,
-/// so committed work is intact and everything only the old one held is gone.
-/// Saying so is the whole point — an agent that finds its scratch file missing
-/// and is told nothing debugs the wrong thing, and both nodes that hit this
-/// discovered the workaround by themselves (CAIRN-4332).
 fn environment_rebuild_note(orch: &Orchestrator, s: &RunBatchSettlement) -> Option<String> {
     let context = s.run_context.as_ref()?;
     let holder = cairn_common::executor_protocol::ResidencyHolder::Job {
@@ -1190,9 +1011,6 @@ pub(crate) fn environment_rebuild_text(
         }
     };
     let lost = match (&eviction.cause, eviction.lost_processes.as_slice()) {
-        // Released only because nothing was live in it, so there were no
-        // processes to lose, and saying "terminals or REPLs" would send the
-        // agent looking for ones that never existed.
         (cairn_fleet::residency_store::EvictionCause::Drained, []) => {
             "uncommitted files and installed packages".to_string()
         }
@@ -1211,8 +1029,6 @@ pub(crate) fn environment_rebuild_text(
     )
 }
 
-/// Every path the batch's tracked-modification evidence says was undone, and
-/// every index restore that did not land, across the routed batch and its items.
 fn discarded_tracked_work<'a>(
     evidence: impl IntoIterator<Item = &'a cairn_common::executor_protocol::TrackedModificationEvidence>,
 ) -> (
@@ -1228,16 +1044,12 @@ fn discarded_tracked_work<'a>(
     (paths, index_restore_failures)
 }
 
-/// Staging the executor could not undo outlives the batch, and the next
-/// `git apply -3` fails on "does not match index" unless the agent knows.
 fn index_restore_failure_note(failure: &str) -> String {
     format!(
         "The worktree was restored but its staging was not ({failure}); check `git diff --cached` before the next batch."
     )
 }
 
-/// The discard report for a home batch with no `commit_msg`: what it undid,
-/// and any staging that survived the undo.
 fn home_discard_message(
     paths: &std::collections::BTreeSet<String>,
     index_restore_failures: &std::collections::BTreeSet<String>,
@@ -1270,9 +1082,6 @@ mod discard_report_tests {
         }
     }
 
-    /// The incident's own shape: an agent's home batch with no `commit_msg`
-    /// runs fenced and verdict-only, and its report is the barrier's sentence.
-    /// Staging the executor could not undo has to reach the agent there.
     #[test]
     fn a_home_discard_names_what_it_undid_and_what_stayed_staged() {
         let routed = evidence(
@@ -1295,17 +1104,12 @@ mod discard_report_tests {
     }
 }
 
-/// What a call says in place of its write-check summary when a cancel ended
-/// its wait for them.
 pub(crate) fn check_wait_ended_note(by: &str) -> String {
     format!(
         "when:write checks: the wait for them was ended by a cancel from {by}. The commit above stands. The checks keep running, and their summary reaches this job as a message when they finish."
     )
 }
 
-/// A routed committing batch's barrier has published what it carries, or
-/// found nothing to publish, so its branch hold ends now
-/// ([`detached::release_published`]) and not when its call answers.
 pub(crate) async fn release_branch_after_barrier(orch: &Orchestrator, s: &RunBatchSettlement) {
     let (Some(_), Some(request)) = (s.commit_msg.as_ref(), s.routed_request.as_ref()) else {
         return;
@@ -1328,9 +1132,6 @@ pub(crate) async fn release_branch_after_barrier(orch: &Orchestrator, s: &RunBat
     }
 }
 
-/// The batch tail: the verdict-only modification report, the commit barrier and
-/// logical-head publication, the release of its branch hold, the synchronous
-/// when:write checks, and the composed output with its advisories.
 #[allow(clippy::too_many_arguments)]
 pub async fn settle_run_batch(
     orch: &Orchestrator,
@@ -1345,9 +1146,6 @@ pub async fn settle_run_batch(
     notes: Option<&PlacementNotes>,
     cell_origin: Option<&cairn_common::executor_protocol::CellOrigin>,
 ) -> SettledRunBatch {
-    // Suspension is backend control flow, not item output. This guard is the
-    // common settlement boundary for host-local and routed batches and must run
-    // before image promotion, composition, publication, or commit handling.
     if batch_is_suspended(&outcomes) {
         return SettledRunBatch::suspended();
     }
@@ -1357,7 +1155,7 @@ pub async fn settle_run_batch(
             .await;
         outcome.put_anchored(body);
     }
-    // Trailing, because the composer keeps an item's tail when it caps one.
+    // WHY: trailing, because the composer keeps an item's tail when it caps one.
     for (index, note) in &s.machine_notes {
         if let Some(outcome) = outcomes.get_mut(*index) {
             let mut body = outcome.take_anchored();
@@ -1373,16 +1171,10 @@ pub async fn settle_run_batch(
     let composed = compose_run_output(&outcomes, run_budget_for(orch, &s.request));
     let mut result = composed.output();
     let over_ceiling = composed.over_ceiling;
-    // A citation the cap elided, or one an omitted or refused item carried,
-    // is restored beside its image so the transcript still shows the image.
-    // Each is one short line outside the result cap, as the image it names is.
     cairn_core_base::durable_content::images::cite_stored_images(&mut result);
     if let Some(label) = &s.revision_label {
         result.prepend(&format!("{}\n\n", ran_against_line(label, cell_origin)));
     }
-    // Ordinary commitless tree batches retain their call-captured snapshot.
-    // Only a completed machine result can claim the commands ran; explicit
-    // branch runs keep their existing pinned-revision attribution.
     if !s.verdict_only
         && s.commit_msg.is_none()
         && notes.is_some_and(|notes| notes.ran_on.is_some())
@@ -1426,9 +1218,6 @@ pub async fn settle_run_batch(
         result.prepend(&format!("{line}\n\n"));
     }
     let residence_note = notes.and_then(PlacementNotes::executed);
-    // Read once for both reports below: the verdict-only one, and the commit
-    // barrier's for a home batch with no `commit_msg`, which the executor also
-    // ran verdict-only because the job's residency fences it.
     let (modified_paths, index_restore_failures) = discarded_tracked_work(
         routed_tracked_modifications.iter().chain(
             outcomes
@@ -1485,8 +1274,6 @@ pub async fn settle_run_batch(
             .with_over_ceiling(over_ceiling);
     }
 
-    // Publish an authenticated cell delta through the runner-owned logical-head
-    // transaction. Ambient user operations retain their physical hygiene gate.
     let all_ok = outcomes.iter().all(|o| o.succeeded);
     let checkout_path = std::path::Path::new(&s.cwd);
     let author = match s.commit_msg.as_deref() {
@@ -1497,17 +1284,13 @@ pub async fn settle_run_batch(
             .map(|(name, email)| PublicationIdentity::new(name, email)),
         None => None,
     };
-    // Held deltas this barrier republished. Settled once the store lock is
-    // released, because their remaining rungs include an origin push.
+    // WHY: held deltas settle only after the store lock is released, because
+    // their remaining rungs include an origin push.
     let mut drained = Vec::new();
-    // The barrier's own sealed result. This batch's durable row holds the
-    // branch until its call answers, after the rungs below push what landed.
     let mut sealed: Option<SealedPublication> = None;
     let barrier = match s.logical_resolution.as_ref() {
-        // A managed publication lands through the prepared barrier, which
-        // releases the store lock before it returns: everything the arms below
-        // do — staging cleanup, patch capture, origin push — needs no store
-        // writer guard: local housekeeping, immutable reads, or network I/O (I6).
+        // WHY: the prepared barrier releases the store lock before it returns,
+        // so nothing below (staging cleanup, patch capture, origin push) holds it.
         Some(resolution) => {
             let routed = match s.commit_msg.as_deref() {
                 Some(message) => {
@@ -1529,9 +1312,6 @@ pub async fn settle_run_batch(
             };
             match routed {
                 None => CommitBarrierOutcome {
-                    // A bound batch reports discarded work as tracked
-                    // modifications (it already undid them); an unbound one
-                    // reports a sealed delta the runner declines to publish.
                     message: if (routed_delta.is_some() || routed_tracked_modifications.is_some())
                         && s.commit_msg.is_none()
                     {
@@ -1547,11 +1327,7 @@ pub async fn settle_run_batch(
                         consume_receipt,
                         mut outcome,
                     } = publication;
-                    // The lock was released by the barrier; the patch capture
-                    // reads immutable commits.
                     outcome.capture_patch(&target.repository);
-                    // The upload was validated and installed before either
-                    // outcome was reached, so it is finalized on both.
                     if consume_receipt {
                         if let Some(delta) = routed_delta.as_ref() {
                             if let Err(error) = finalize_delta_receipt(orch, delta) {
@@ -1708,8 +1484,6 @@ pub async fn settle_run_batch(
                 }
                 Some(Err(error)) => {
                     let message = format!("⚠️ {error}");
-                    // A held delta was installed like a published one, so its
-                    // upload is spent the same way.
                     if let (
                         SlotPublicationError::Held {
                             consume_receipt: true,
@@ -1736,11 +1510,6 @@ pub async fn settle_run_batch(
                 }
             }
         }
-        // An ambient batch keeps only its physical hygiene gate. It carries no
-        // run identity, so it resolves no store and takes no lock or branch
-        // reservation: a checkout of Cairn's shared store resolved to a backend
-        // that neither seals nor reverts (`CairnResidenceVcs`), and every other
-        // checkout is the user's, whose seal moves no Cairn branch.
         None => run_commit_barrier(
             s.vcs
                 .as_ref()
@@ -1760,10 +1529,7 @@ pub async fn settle_run_batch(
             serde_json::json!({"checkout_path": s.cwd.clone()}),
         );
     }
-    // A republished held commit advanced the branch just as this batch's own
-    // commit would, so it owes the same checks.
     let committed = barrier.committed || held::any_landed(&drained);
-    // Ahead of the batch's own outcome: the held commits landed first.
     for note in held::settle_drained(
         orch,
         drained,
@@ -1782,21 +1548,8 @@ pub async fn settle_run_batch(
         }
         result.push_str(&barrier.message);
     }
-    // Before the write-check wait, which keeps only the call open.
     release_branch_after_barrier(orch, s).await;
-    // when:write check runner: a sealed source-touching commit fires the affected
-    // when:write checks against that commit, streams their output live into this
-    // tool's transcript, and appends a compact pass/fail line — or a pending line
-    // once the bounded inline wait elapses, with the wave finishing in the
-    // background. Gated on an actually-landed commit (`committed` is true only
-    // with commit_msg + a successful seal or republication).
     if committed {
-        // A commit just sealed → the branch advanced. Cancel any in-flight
-        // when:review suite for this job so its heavy concurrent compiles stop
-        // starving this commit's own when:write checks (below) and the agent's
-        // next manual check run; the review cadence relaunches fresh at the next
-        // turn-end. See cancel_stale_review_on_branch_advance for the rationale
-        // and the deliberate job-id scoping.
         if let Some(ctx) = s.run_context.as_ref() {
             crate::execution::checks::cancel_stale_review_on_branch_advance(
                 orch,
@@ -1812,8 +1565,6 @@ pub async fn settle_run_batch(
             &s.tool_use_id,
             crate::execution::checks::WriteCheckTarget::CurrentHead,
         );
-        // A cancel during this wait ends only the wait: dropping it leaves
-        // the wave running, and its summary reaches the job as a message.
         let control = s
             .routed_request
             .as_ref()
@@ -1833,7 +1584,6 @@ pub async fn settle_run_batch(
             result.push_str(&summary);
         }
     }
-    // Separately typed ambient commands cannot publish a logical agent branch.
     if s.run_context.is_none()
         && s.commit_msg.is_some()
         && !cairn_core_base::jj::is_jj_dir(checkout_path)
@@ -1880,11 +1630,6 @@ pub(crate) fn batch_is_suspended(outcomes: &[ItemOutcome]) -> bool {
     outcomes.iter().any(|outcome| outcome.suspended)
 }
 
-/// The items of a routed batch whose output shows a sandbox profile refused
-/// them, by index, each with the shell command the agent typed for it
-/// (`typed`, in batch order). An inline-code or script item has no command an
-/// operator request could carry, and an executor older than the typed
-/// refusal reports none, so neither is offered anything.
 pub fn profile_refused_commands(
     items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
     typed: &[Option<String>],
@@ -1897,8 +1642,6 @@ pub fn profile_refused_commands(
         .collect()
 }
 
-/// Explain the structured finding beside the original output. Older peers'
-/// pre-rendered replies carry no provider and are left intact.
 pub(crate) fn append_executor_withheld_logins(
     orch: &Orchestrator,
     executor: &str,
@@ -1915,8 +1658,6 @@ pub(crate) fn append_executor_withheld_logins(
         };
         if let Some(provider) = item.withheld_login_provider.as_deref() {
             if let Some(tool) = tools.iter().copied().find(|tool| tool.provider == provider) {
-                // A held grant is the answer, so it replaces the run-request
-                // offer; otherwise the filing sits beside it.
                 let held = grant_hint.is_some_and(|hint| hint.held);
                 append_withheld_login(&mut item.body, tool, if held { None } else { offer() });
                 if let Some(hint) = grant_hint {
@@ -1927,8 +1668,6 @@ pub(crate) fn append_executor_withheld_logins(
             continue;
         }
 
-        // Older executors can append the canonical paragraph without an offer.
-        // A routed denial already includes its offer after that paragraph.
         let legacy_note_without_offer = tools.iter().any(|tool| {
             let refusal = cairn_sandbox::withheld_login_refusal(tool);
             item.body
@@ -1944,8 +1683,6 @@ pub(crate) fn append_executor_withheld_logins(
     }
 }
 
-/// Append the withheld-login refusal for `tool`, then its run request offer
-/// (or why there is none), after an item's output.
 pub fn append_withheld_login(
     body: &mut String,
     tool: &cairn_common::signed_in_tool::SignedInTool,
@@ -1992,18 +1729,9 @@ mod withheld_login_tests {
     }
 }
 
-/// What the agent reads for a batch that outlived the grace window.
-///
-/// This is the whole agent-visible surface of a suspended batch, so it says what
-/// actually happened -- the call is continuing -- and never implies anyone
-/// declined it. The suspension-marker contract pins that property.
 pub const RUN_BATCH_SUSPENDED_MARKER: &str =
     "Run handed off to durable suspend; still running. The same call resumes with this batch's completed result.";
 
-/// The typed failure a suspended batch resolves to when the host restarts under
-/// it. The join handle and the executor result channel were in memory, so the
-/// result is genuinely unrecoverable; saying so unblocks the agent, where
-/// leaving the row pending would strand it.
 pub(crate) fn run_batch_lost_to_restart_text(commits: bool) -> String {
     RunFailure::LostToRestart { commits }.text()
 }
@@ -2241,7 +1969,6 @@ mod compile_footer_tests {
         .await
         .is_none());
 
-        // A second real E0308 on a different file is not evidence of the incident.
         std::fs::write(repo.join(SOURCE), HEALTHY).unwrap();
         std::fs::write(
             repo.join(OTHER_SOURCE),
@@ -2258,7 +1985,6 @@ mod compile_footer_tests {
             failed_item(&unrelated),
         ]);
         let mut record = PersistedSettlement::for_test(None, None, None);
-        // A managed branch selector runs verdict-only, without a physical VCS.
         record.verdict_only = true;
         let roundtrip = |record: &PersistedSettlement| {
             serde_json::from_str::<PersistedSettlement>(&serde_json::to_string(record).unwrap())
@@ -2333,14 +2059,11 @@ mod compile_footer_tests {
             settle(old.clone(), success).await.text,
         );
         let repaired = record.clone();
-        // The live default is broken, but this execution pinned its predecessor.
         let coordinates = record.compile_coordinates.as_mut().unwrap();
         coordinates.base = before_break.clone();
         coordinates.head = before_break;
         assert_eq!(settle(record, outcome.clone()).await.text, baseline.text);
 
-        // Keep the incident and its owning fix open; the repaired default tree
-        // itself must invalidate the witness, even for an old bound result.
         git(&["add", SOURCE]);
         git(&["commit", "-m", "Repair the default branch"]);
         let repair = git(&["rev-parse", "HEAD"]).trim().to_owned();
@@ -2364,11 +2087,6 @@ mod failure_contract_tests {
     use super::super::records::envelope_reports_run_failure;
     use super::*;
 
-    /// One sample per [`RunFailure`] variant, behind an exhaustive `match` so a new
-    /// failure mode cannot be added without extending this list. That is the point:
-    /// action runs classify outcomes by reading envelope text, so a failure mode
-    /// that bypasses composition reports a failed run as a successful one, with the
-    /// failure text sitting in `stdout` beside exit code 0.
     fn every_failure_variant() -> Vec<RunFailure> {
         match &RunFailure::Cancelled(None) {
             RunFailure::NotExecuted(_)
@@ -2421,15 +2139,8 @@ mod failure_contract_tests {
         ));
     }
 
-    /// Each opening appears only in this module's own plumbing: its definition,
-    /// its entry in [`crate::runs::batches::records::RUN_FAILURE_OPENINGS`], and its uses in
-    /// [`RunFailure::text`]. A new return site that formats its own opening — the
-    /// way every failure site did before they were unified — raises the count and
-    /// fails here, because such a site would bypass action-run classification.
     #[test]
     fn no_site_composes_a_failure_opening_of_its_own() {
-        // Everything above this test module, so the identifiers named in the
-        // assertion below do not count themselves.
         let production = include_str!("settlement.rs")
             .split("#[cfg(test)]")
             .next()
@@ -2440,8 +2151,6 @@ mod failure_contract_tests {
             "RUN_NOT_PUBLISHED",
             "RUN_CANCELLED",
         ] {
-            // These openings each serve two variants, and the outcome-unknown
-            // opening three (a silent dispatch, a restart, a process end).
             let expected = match identifier {
                 "RUN_OUTCOME_UNKNOWN" => 4,
                 "RUN_CANCELLED" => 3,
@@ -2457,11 +2166,8 @@ mod failure_contract_tests {
         }
     }
 
-    /// 2025-07-12 21:40 PDT.
     const SPECIMEN_GRANTED_AT: u64 = 1_752_381_600_000;
 
-    /// The cairn/4912 specimen's shape: a batch granted to a remote machine
-    /// that then stopped accounting for it.
     fn specimen_grant(
         connection_drops: Option<usize>,
     ) -> cairn_fleet::execution_lifetime::GrantWithoutResult {
@@ -2472,13 +2178,8 @@ mod failure_contract_tests {
         }
     }
 
-    /// The shape of the diagnostic the runner composes when a claimed
-    /// attempt's machine stops accounting for it.
     const SPECIMEN_SILENCE: &str = "bgsrv-ub gave no account of request r attempt a for 10m00s: when the runner stopped waiting, the machine was not connected, and the last time it accounted for the attempt, it listed it as running a command.";
 
-    /// A machine that answered with a refusal after its grant gets its own
-    /// words in the text, and the refusal is still not taken as proof that
-    /// nothing ran.
     #[test]
     fn a_refusal_from_the_granted_machine_is_quoted_not_believed() {
         let clock = crate::clock::HostClock::fixed("America/Los_Angeles");
@@ -2506,10 +2207,6 @@ mod failure_contract_tests {
         }
     }
 
-    /// Every outcome without a result is composed in one place, so the grant
-    /// account an earlier attempt left cannot be dropped by whichever outcome
-    /// the last attempt happened to end with. That is what a storage arm with
-    /// its own "nothing ran" did.
     #[test]
     fn every_outcome_without_a_result_keeps_the_grant_account() {
         let spawn = CellOutcome::Unavailable {
@@ -2525,8 +2222,6 @@ mod failure_contract_tests {
         }
     }
 
-    /// Which of the two a refusal is depends on one thing: whether any attempt
-    /// of the batch was granted to a machine that never answered for it.
     #[test]
     fn a_refusal_says_nothing_ran_only_when_no_machine_was_left_holding_the_batch() {
         let refused = unexecuted_failure(
@@ -2573,9 +2268,6 @@ mod failure_contract_tests {
         assert!(batch_is_suspended(&[ordinary, suspended, tail]));
     }
 
-    /// The note says which way the machine was lost, because the two send an
-    /// agent looking in different places, and it names what was running there
-    /// rather than a generic "terminals or REPLs".
     #[test]
     fn the_rebuild_note_names_the_cause_and_the_processes_lost() {
         let silent = cairn_fleet::residency_store::EnvironmentEviction {
@@ -2593,8 +2285,6 @@ mod failure_contract_tests {
         );
     }
 
-    /// A batch placed on a drained machine says so whether or not it ran: the
-    /// one that dies there is the one an operator most needs explained.
     #[test]
     fn a_batch_placed_on_a_drained_home_says_so_on_every_outcome() {
         let sentence = "**fedora** is draining, and this batch was placed there because terminal `dev` holds this job's environment there.";
@@ -2619,8 +2309,6 @@ mod failure_contract_tests {
         assert!(!unavailable.contains("Ran on"), "{unavailable}");
     }
 
-    /// A successful batch whose caller named no machine opens by platform
-    /// alone; a failure, or a caller that named the machine, sees its name.
     #[test]
     fn only_a_failure_or_a_named_machine_puts_the_host_in_the_headline() {
         let calm = PlacementNotes {
@@ -2644,8 +2332,6 @@ mod failure_contract_tests {
         assert_eq!(headline(&PlacementNotes::default(), true), None);
     }
 
-    /// A batch that executed and then failed still says where; one that never
-    /// ran says nothing ran and names no machine as though it had.
     #[test]
     fn only_an_executed_outcome_names_the_machine_it_ran_on() {
         let notes = PlacementNotes {

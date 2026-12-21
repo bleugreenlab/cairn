@@ -1,6 +1,3 @@
-//! Fixtures `mcp_run_execution` shares between cairn-core's and cairn-resources' test
-//! binaries; each compiles this file, using what its own tests need.
-
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
@@ -42,9 +39,7 @@ pub(crate) fn orchestrator_without_executor(temp: &TempDir, db: Arc<LocalDb>) ->
             .with_process(RealProcessSpawner)
             .build(),
     );
-    // Owns every seeded run, as `common::orchestrator` does: a child's call that
-    // the executor relays arrives through `dispatch_tool`, whose ownership fence
-    // refuses runs that predate the host's boot.
+    // WHY: `dispatch_tool`'s ownership fence refuses runs that predate the host's boot.
     let orch = Orchestrator::builder(
         db_state,
         services,
@@ -92,9 +87,7 @@ pub(crate) fn agent_snapshot() -> AgentSnapshot {
         provider_account: None,
         model: None,
         skills: None,
-        // An Allow fence means no OS confinement is applied, keeping these tests
-        // platform-independent while still exercising the run_context-driven
-        // promotion path.
+        // WHY: an Allow fence applies no OS confinement, keeping these tests platform-independent.
         fence: Some(Fence::Allow),
         sandbox: None,
         on_escape: None,
@@ -239,10 +232,8 @@ pub(crate) async fn setup_with_agent(
     attach_executor: bool,
     agent: AgentSnapshot,
 ) -> (TempDir, Arc<LocalDb>, Orchestrator, String) {
-    // A suite run from inside a pinned Cairn batch inherits that batch's
-    // `CAIRN_BATCH_EXECUTOR`, and the test executor's shells would inherit it
-    // in turn, so a test asserting what a batch's own pin is would read its
-    // caller's. No test here wants the caller's pin.
+    // WHY: a suite run inside a pinned Cairn batch inherits its `CAIRN_BATCH_EXECUTOR`,
+    // which the test executor's shells would pass on as the batch's own pin.
     std::env::remove_var(cairn_common::executor_protocol::BATCH_EXECUTOR_ENV);
     let (temp, db) = common::migrated_db().await;
     let project_repo = temp.path().join("project");
@@ -277,14 +268,8 @@ pub(crate) async fn setup_with_agent(
     (temp, db, orch, cwd)
 }
 
-/// A callback exactly as the MCP transport delivers one.
-///
-/// `tool_use_id: None` is the transport's real shape, not an omission: MCP
-/// `tools/call` carries no provider tool-use id, so `cairn-cmd` sends `None` for
-/// every tool and every MCP-hosted agent arrives here this way. A fixture that
-/// supplies an id instead exercises a path production cannot reach, which is
-/// exactly how the run grace contract shipped dead: both suspension tests were
-/// green while no batch on the machine ever suspended (CAIRN-3229).
+// WHY: MCP `tools/call` carries no provider tool-use id, so `cairn-cmd` always
+// delivers `tool_use_id: None`; a fixture supplying one tests an unreachable path.
 pub(crate) fn request(cwd: &str, run_id: Option<&str>, payload: Value) -> McpCallbackRequest {
     McpCallbackRequest {
         callback_id: None,
@@ -299,8 +284,6 @@ pub(crate) fn request(cwd: &str, run_id: Option<&str>, payload: Value) -> McpCal
     }
 }
 
-/// The other transport: the Cairn-native tool loop dispatches tools itself, so
-/// it knows the provider id and supplies it on the callback.
 pub(crate) fn native_loop_request(
     cwd: &str,
     run_id: Option<&str>,
@@ -312,8 +295,6 @@ pub(crate) fn native_loop_request(
     }
 }
 
-/// SIGKILL every live terminal session so a test's detached `sleep` does not
-/// linger after the test process exits.
 pub(crate) fn kill_all_sessions(orch: &Orchestrator) {
     if let Ok(sessions) = orch.pty_state.sessions.lock() {
         for s in sessions.values() {
@@ -335,7 +316,6 @@ pub(crate) fn run_text(result: &str) -> String {
         .to_string()
 }
 
-// Build a REPL run context matching a job seeded by `seed_run`.
 pub(crate) fn repl_ctx(run_id: &str, _cwd: &str) -> cairn_core_base::run_context::RunContext {
     cairn_core_base::run_context::RunContext {
         run_id: run_id.to_string(),

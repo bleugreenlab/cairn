@@ -1,5 +1,3 @@
-//! A live native-loop run whose turn can park an execution batch.
-
 use crate::backends::openrouter::OPENROUTER_BACKEND_KEY;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
@@ -7,13 +5,10 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 use std::sync::Arc;
 
-/// One live run of the Cairn-native loop in a turn that can park, and a
-/// workspace response `slow` declaring 300 s.
 pub async fn env() -> Orchestrator {
     env_capturing().await.0
 }
 
-/// [`env`], and everything it emits to the frontend.
 pub async fn env_capturing() -> (
     Orchestrator,
     Arc<cairn_core_base::services::testing::CapturingEmitter>,
@@ -35,8 +30,8 @@ pub async fn env_capturing() -> (
         crate::surface_testing::surface_ports(),
     )
     .build();
-    // Outside core's own unit tests the fleet starts closed until its
-    // settings are published, as a booting server publishes them.
+    // WHY: outside core's own unit tests the fleet starts closed until a
+    // booting server publishes its settings.
     orch.fleet
         .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
     seed_parkable_run(&orch).await;
@@ -50,9 +45,6 @@ pub async fn env_capturing() -> (
     (orch, emitted)
 }
 
-/// The live native-loop run `run-1` in a turn that can park, seeded into any test
-/// orchestrator's database (its project `p` and workspace kept if present)
-/// with its process registered, so a host batch for it can suspend.
 pub async fn seed_parkable_run(orch: &Orchestrator) {
     let local = &orch.db.local;
     let project = format!(
@@ -75,10 +67,6 @@ pub async fn seed_parkable_run(orch: &Orchestrator) {
     register_live_run(orch, OPENROUTER_BACKEND_KEY);
 }
 
-/// Make the fixture's live run a Codex run: every call it makes is nested
-/// in a `functions.exec` cell, so none can park, whether or not it carries
-/// Codex's `callId`. Its session row says Codex too, as a live Codex
-/// run's does.
 pub async fn carried_by_codex(orch: &Orchestrator) {
     orch.db
         .local
@@ -91,7 +79,6 @@ pub async fn carried_by_codex(orch: &Orchestrator) {
     register_live_run(orch, "codex");
 }
 
-/// Register `run-1`'s live process, in its turn `pred-turn`, as `backend`.
 fn register_live_run(orch: &Orchestrator, backend: &str) {
     let mut handle = crate::agent_process::process::RunHandle::new(
         Arc::new(std::sync::Mutex::new(None)),
@@ -108,8 +95,6 @@ fn register_live_run(orch: &Orchestrator, backend: &str) {
         .register("run-1".to_string(), handle);
 }
 
-/// Publish a batch's in-memory progress as its follower would; an empty list
-/// forgets it.
 pub fn publish_progress_for_test(request_id: &str, items: Vec<super::progress::ItemProgress>) {
     super::progress::publish(request_id, items);
 }

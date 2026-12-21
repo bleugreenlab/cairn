@@ -1,16 +1,3 @@
-//! CAIRN-1133 Phase 0 diagnostic: characterize Turso's local-file locking.
-//!
-//! The concurrency gate (`concurrent_db_probe`) showed cross-process `open`
-//! fails with "File is locked by another process". This probe distinguishes:
-//!   (a) lock held for the whole Database *lifetime* (app always holds it →
-//!       any external process can never open → direct-to-DB infeasible), vs
-//!   (b) lock held only momentarily during `build()` (collisions transient →
-//!       feasible if `open` retries).
-//!
-//! Usage:
-//!   cargo run --example db_lock_probe --features internal-api -- held
-//!   cargo run --example db_lock_probe --features internal-api -- retry
-
 use std::time::Duration;
 
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -21,7 +8,6 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("held");
 
-    // Child entry point: try to open + write once, report result via exit code.
     if mode == "child" {
         let path = args.get(2).expect("child: db path").clone();
         match child_open_write(&path).await {
@@ -41,7 +27,6 @@ async fn main() {
     let path_str = path.to_string_lossy().to_string();
     let exe = std::env::current_exe().unwrap();
 
-    // Parent opens + seeds, then HOLDS the handle for the rest of the test.
     let db = LocalDb::open(&path).await.unwrap();
     db.execute_batch("CREATE TABLE t (id TEXT PRIMARY KEY, v INTEGER);")
         .await
@@ -51,7 +36,6 @@ async fn main() {
         .unwrap();
 
     match mode {
-        // Experiment (a): parent keeps `db` open; child attempts open while held.
         "held" => {
             println!("[parent] holding DB open, spawning child...");
             let status = std::process::Command::new(&exe)
@@ -59,7 +43,6 @@ async fn main() {
                 .arg(&path_str)
                 .status()
                 .unwrap();
-            // Keep db alive until after child finishes.
             let v = read_v(&db).await;
             println!(
                 "[parent] child success={}, final v={v} (lock held for lifetime => child should FAIL)",
@@ -67,8 +50,6 @@ async fn main() {
             );
             std::process::exit(if status.success() { 0 } else { 2 });
         }
-        // Experiment (b): parent DROPS the handle, then child opens. Confirms
-        // open works once nobody holds it (rules out file-format issues).
         "retry" => {
             drop(db);
             println!("[parent] dropped DB, spawning child...");
@@ -91,7 +72,6 @@ async fn main() {
 }
 
 async fn child_open_write(path: &str) -> Result<(), String> {
-    // Retry open a few times in case the lock is only momentary.
     let mut last_err = String::new();
     for attempt in 0..20 {
         match LocalDb::open(path).await {

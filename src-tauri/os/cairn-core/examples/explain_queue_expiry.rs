@@ -1,25 +1,3 @@
-//! Diagnostic probe: plan and time the runner-start queue expiry sweep against
-//! a (copied) Cairn database. Never open a live database; APFS-clone the db
-//! file (`cp -c`, on the database's own volume) and point this at the clone,
-//! deleting it afterwards (docs/database.md "Taking a census").
-//!
-//! Usage: cargo run -p cairn-core --example explain_queue_expiry -- /path/to/db MODE...
-//!
-//! - `baseline`: table facts, and the whole-journal shapes the sweep used to
-//!   take (each under a 60 s engine deadline; on the 10-29 production journal
-//!   every one of them reached it).
-//! - `incarnations`: plan the sweep's two reads, then list the journal's
-//!   incarnations and time the open-entry read for each. The newest one is what
-//!   a steady-state start pays; the sum is what the first start after the
-//!   upgrade pays, once.
-//! - `write`: create the closed-incarnations table if missing and run the
-//!   sweep's statements, inserts included, twice. Only ever pass this a
-//!   disposable copy.
-//!
-//! The statements are copies of those in `fleet::queue`; keep them in step.
-//! A dev build measures the engine at full speed: the dev profile compiles
-//! dependencies, Turso included, at opt-level 3.
-
 use cairn_db::turso::{Builder, Connection, Value};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -33,6 +11,7 @@ fn text(v: &Value) -> String {
     }
 }
 
+// WHY: the sweep statements below copy `fleet::queue`'s; keep them in step.
 const OLD_SELF_JOIN: &str = "SELECT live.entry_id FROM execution_queue live
   JOIN (SELECT entry_id, MAX(sequence) AS sequence FROM execution_queue GROUP BY entry_id) latest
     ON latest.entry_id = live.entry_id AND latest.sequence = live.sequence
@@ -190,8 +169,6 @@ async fn main() {
     }
 
     if mode("incarnations") {
-        // An earlier probe run may have left an experimental index on the copy;
-        // measure against the schema production has.
         conn.execute("DROP INDEX IF EXISTS idx_execution_queue_latest", ())
             .await
             .unwrap();
@@ -236,8 +213,6 @@ async fn main() {
 
     if mode("write") {
         conn.execute(CLOSED_TABLE, ()).await.unwrap();
-        // Twice: the second pass must close nothing, since the first marked
-        // every incarnation it swept.
         for pass in 1..=2 {
             let started = Instant::now();
             let mut closed = HashSet::new();

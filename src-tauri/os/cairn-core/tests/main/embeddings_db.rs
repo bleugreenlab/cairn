@@ -1,6 +1,3 @@
-//! Integration tests for the Cohere embedding storage model
-//! (resource_embeddings + event_vibes).
-
 use crate::common;
 
 use cairn_core::internal::embeddings::{queries, vector, EmbedJob};
@@ -65,8 +62,6 @@ async fn create_test_event_with_session(
     id
 }
 
-// ===== resource_embeddings =====
-
 #[tokio::test]
 async fn upsert_replaces_resource_embedding() {
     let (_temp, db) = common::migrated_db().await;
@@ -90,10 +85,6 @@ async fn upsert_replaces_resource_embedding() {
     );
 }
 
-/// The worker routes a blank-text resource job to a delete. Simulate the path:
-/// seed a row, then apply the job `EmbedJob::resource` produces for empty text
-/// and confirm the row is gone. This is what an issue updated to a blank
-/// description does end-to-end (minus the network embed call).
 #[tokio::test]
 async fn blank_resource_text_deletes_existing_row() {
     let (_temp, db) = common::migrated_db().await;
@@ -117,7 +108,6 @@ async fn blank_resource_text_deletes_existing_row() {
         .is_none());
 }
 
-/// A non-empty resource job upserts the vector under its URI.
 #[tokio::test]
 async fn nonempty_resource_text_upserts_row() {
     let (_temp, db) = common::migrated_db().await;
@@ -125,7 +115,6 @@ async fn nonempty_resource_text_upserts_row() {
     match EmbedJob::resource(uri, "a real description".to_string()) {
         EmbedJob::Resource { uri, text } => {
             assert_eq!(text, "a real description");
-            // The worker would embed `text`; here we persist a stand-in vector.
             queries::upsert_resource_embedding_async(&db, &uri, &vector::to_bytes(&[0.5]), "m", 1)
                 .await
                 .unwrap();
@@ -137,8 +126,6 @@ async fn nonempty_resource_text_upserts_row() {
         .unwrap()
         .is_some());
 }
-
-// ===== event_vibes =====
 
 #[tokio::test]
 async fn upsert_and_read_event_vibe() {
@@ -240,8 +227,6 @@ async fn get_event_vibes_for_session_filters_and_orders() {
         Some(session_a),
     )
     .await;
-    // `sequence` is scoped to the RUN, not the session, so the second session's
-    // event takes the next free slot on this run rather than restarting at 1.
     let eb = create_test_event_with_session(
         &db,
         &run_id,
@@ -252,10 +237,8 @@ async fn get_event_vibes_for_session_filters_and_orders() {
     )
     .await;
 
-    // Pin the primary ordering key so this test actually exercises the
-    // documented sequence tie-breaker. Millisecond wall-clock timestamps may
-    // differ under the full parallel suite even though isolated inserts often
-    // land in the same tick.
+    // WHY: inserts can straddle a clock tick under the parallel suite, so `created_at`
+    // is pinned to make the sequence tie-breaker decide the order.
     db.execute(
         "UPDATE events SET created_at = 1 WHERE id IN (?1, ?2)",
         cairn_db::turso::params![e1.as_str(), e2.as_str()],
@@ -273,7 +256,6 @@ async fn get_event_vibes_for_session_filters_and_orders() {
         .await
         .unwrap();
     assert_eq!(a.len(), 2);
-    // ordered by created_at then sequence; e1 (seq 1) before e2 (seq 2)
     assert_eq!(a[0].event_id, e1);
     assert_eq!(a[1].event_id, e2);
 
@@ -334,9 +316,6 @@ async fn get_event_vibes_for_events_returns_only_requested_ids() {
     assert_eq!(vibes[1].event_id, e1);
 }
 
-/// Verify the recommender's query path: `vector_distance_cos` over plain f32
-/// BLOBs, with the query vector built by `vector32`, executes on the live Turso
-/// engine and ranks the nearest vector first.
 #[tokio::test]
 async fn vector_distance_cos_executes_and_ranks() {
     use cairn_core_base::storage::{DbError, RowExt};
@@ -360,7 +339,6 @@ async fn vector_distance_cos_executes_and_ranks() {
     )
     .await
     .unwrap();
-    // Nearer still, but another model's: never a candidate.
     queries::upsert_resource_embedding_async(
         &db,
         "cairn://other-model",
@@ -371,7 +349,6 @@ async fn vector_distance_cos_executes_and_ranks() {
     .await
     .unwrap();
 
-    // Query vector closest to "cairn://a" in its own space.
     let q = vector::to_bytes(&[0.9, 0.1, 0.0]);
     let nearest = db
         .read(|conn| {

@@ -1,16 +1,3 @@
-//! CAIRN-3291: a run row nothing stands behind must not keep reading as a live
-//! one.
-//!
-//! The incident's run sat in `status='starting'` for two hours with no process
-//! registered anywhere. `latest_run_for_job` kept handing it out as the job's
-//! current run and `is_active` kept saying false, so every delivery-ladder
-//! decision that asks "is this recipient busy?" answered *idle* — permanently,
-//! because the only thing that settled such a row was the startup sweep.
-//!
-//! These pin both halves of the in-session reaper: that it settles a row with
-//! nothing behind it, and — the half that matters more — that it leaves alone
-//! every run that is legitimately alive or legitimately mid-spawn.
-
 use crate::common;
 
 use std::io::Write;
@@ -26,8 +13,6 @@ use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use cairn_models::session::claude::ClaudeControl;
 
-/// A job with an open session and no runs yet. Runs and turns are added per test
-/// so each one states the exact shape it is about.
 async fn seed_job(db: &LocalDb) {
     let project_id = common::create_project(db, "reap").await;
     db.write(|conn| {
@@ -70,7 +55,6 @@ async fn seed_job(db: &LocalDb) {
     .unwrap();
 }
 
-/// Seconds before now, as a run's `created_at` — how old this run looks.
 fn seconds_ago(age: i64) -> i64 {
     chrono::Utc::now().timestamp() - age
 }
@@ -106,8 +90,6 @@ async fn insert_turn(db: &LocalDb, turn_id: &str, run_id: &str, state: &str, hea
         let run_id = run_id.clone();
         let state = state.clone();
         Box::pin(async move {
-            // `sequence` is unique per session, so derive it rather than
-            // pinning it: a stale run can strand more than one turn.
             conn.execute(
                 "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
                                     created_at, updated_at)
@@ -131,8 +113,6 @@ async fn insert_turn(db: &LocalDb, turn_id: &str, run_id: &str, state: &str, hea
     .unwrap();
 }
 
-/// The agent's stdin, standing in for a live process so a resume takes the warm
-/// path instead of spawning a CLI.
 struct DiscardingStdin;
 
 impl Write for DiscardingStdin {
@@ -170,8 +150,6 @@ async fn turn_state(db: &LocalDb, turn_id: &str) -> Option<String> {
     common::scalar_text_by_id(db, "SELECT state FROM turns WHERE id = ?1", turn_id).await
 }
 
-/// The incident shape: a `starting` run, no process, a settled head turn. The
-/// reaper must give the row a terminal status that says why.
 #[tokio::test(flavor = "current_thread")]
 async fn settles_a_run_no_process_stands_behind() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -200,8 +178,6 @@ async fn settles_a_run_no_process_stands_behind() {
     );
 }
 
-/// A run inserted moments ago is mid-spawn, not stale. Reaping it would convert
-/// every launch slower than this read into an invented crash.
 #[tokio::test(flavor = "current_thread")]
 async fn leaves_a_just_inserted_run_alone() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -218,10 +194,6 @@ async fn leaves_a_just_inserted_run_alone() {
     assert_eq!(turn_state(&db, "turn-1").await.as_deref(), Some("pending"));
 }
 
-/// A workflow run's process is its Bun runtime, which holds no agent handle.
-/// Its bound residency lease is what stands behind the row, however long the
-/// script runs (CAIRN-5367: a two-wave workflow was settled as crashed between
-/// its waves).
 #[tokio::test(flavor = "current_thread")]
 async fn leaves_a_live_workflow_runtime_alone_however_old() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -247,8 +219,6 @@ async fn leaves_a_live_workflow_runtime_alone_however_old() {
     );
     assert_eq!(turn_state(&db, "turn-1").await.as_deref(), Some("running"));
 
-    // The supervisor clears the lease only after it has finalized the run, so a
-    // row still live once the lease is gone has nothing behind it.
     orch.process_state.clear_workflow_lease("run-workflow");
     assert_eq!(reap_stale_runs(&orch), 1);
     assert_eq!(
@@ -257,9 +227,6 @@ async fn leaves_a_live_workflow_runtime_alone_however_old() {
     );
 }
 
-/// A workflow spawn has a run row and no lease until residency acquisition
-/// finishes, which on a cold machine outlasts the grace. Its launch claim is
-/// the cover; this run is a re-dispatched one whose row is old.
 #[tokio::test(flavor = "current_thread")]
 async fn leaves_a_workflow_spawn_awaiting_its_lease_alone() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -283,8 +250,6 @@ async fn leaves_a_workflow_spawn_awaiting_its_lease_alone() {
     );
 }
 
-/// A crashed run must not leave live turns behind it: `running` was interrupted
-/// by the loss, `pending` never got to start.
 #[tokio::test(flavor = "current_thread")]
 async fn settles_the_turns_a_stale_run_stranded() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -305,9 +270,6 @@ async fn settles_the_turns_a_stale_run_stranded() {
     );
 }
 
-/// The unattended sweep must not race a launch. A resume holds the job's launch
-/// lock from run insert through process registration, and a slow one can outlast
-/// the grace — so a locked job is skipped this tick, not reaped.
 #[tokio::test(flavor = "current_thread")]
 async fn sweep_skips_a_job_whose_launch_is_in_flight() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -334,8 +296,6 @@ async fn sweep_skips_a_job_whose_launch_is_in_flight() {
     );
 }
 
-/// An ordinary-admission row for `run_id` in `state`, with the prepared launch
-/// snapshot that makes a queued row relaunchable when `prepared` is set.
 async fn insert_admission(db: &LocalDb, run_id: &str, state: &str, prepared: bool) {
     let owner = if state == "queued" {
         "NULL"
@@ -367,11 +327,6 @@ async fn admission_state(db: &LocalDb, run_id: &str) -> Option<String> {
     .await
 }
 
-/// A durably admitted call is promoted with no launch lock and no in-memory
-/// claim: it registers its process, then moves its row from `starting` to
-/// `active`. If both happen after the reaper's first process check and before
-/// its durable read, the read no longer covers the run, and only a process
-/// check after that read keeps a live call from being settled and stopped.
 #[tokio::test(flavor = "current_thread")]
 async fn a_call_that_registers_between_the_reapers_checks_is_left_alone() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -389,7 +344,6 @@ async fn a_call_that_registers_between_the_reapers_checks_is_left_alone() {
     .unwrap();
 
     let settled = reap_stale_runs_for_job_reading_claims(&orch, &db, "job-1", |orch| {
-        // The promoter finishes the start while the reaper is between looks.
         register_process(orch, "run-call");
         cairn_core_base::storage::run_db_blocking({
             let db = orch.db.local.clone();
@@ -421,15 +375,11 @@ async fn a_call_that_registers_between_the_reapers_checks_is_left_alone() {
     );
 }
 
-/// An `active` row means a process registered. With no handle behind it the
-/// process is gone, so the run really is stale, and settling it re-derives the
-/// job so the next message resumes it rather than steering a dead turn.
 #[tokio::test(flavor = "current_thread")]
 async fn settles_a_run_whose_admission_is_active_but_has_no_process() {
     let (_temp, orch) = common::test_orchestrator().await;
     let db = orch.db.local.clone();
     seed_job(&db).await;
-    // Re-deriving a job reads its recipe, so this one needs a real snapshot.
     let project_id =
         common::scalar_text_by_id(&db, "SELECT project_id FROM jobs WHERE id = ?1", "job-1")
             .await
@@ -479,9 +429,6 @@ async fn settles_a_run_whose_admission_is_active_but_has_no_process() {
     );
 }
 
-/// A queued row with no prepared snapshot cannot be relaunched, so it is no
-/// claim. Settling its run withdraws it in the same write and fails the pending
-/// turn bound to the run, rather than leaving a head that reads mid-turn.
 #[tokio::test(flavor = "current_thread")]
 async fn settling_withdraws_the_queued_row_and_fails_its_prepared_turn() {
     let (_temp, orch) = common::test_orchestrator().await;

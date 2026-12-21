@@ -58,8 +58,6 @@ async fn create_detects_and_persists_repo_default_branch() {
     .await
     .unwrap();
 
-    // The returned project and the stored row both reflect the real trunk,
-    // not the hardcoded "main".
     assert_eq!(project.default_branch.as_deref(), Some("develop"));
     let stored = cairn_core_base::projects::crud::get_db(&db, "proj-dev")
         .await
