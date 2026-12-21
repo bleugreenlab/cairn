@@ -1,4 +1,4 @@
-use crate::link_clock;
+use crate::{link_clock, publishers::EffectivePublishIsolation};
 use crate::{
     preparation::{applicable_refusal, refused, PreparationRefusal},
     queue, unix_time_ms,
@@ -42,19 +42,24 @@ pub fn project_config_refusal(error: &str) -> String {
     )
 }
 
+pub struct PublicationIsolation<'a> {
+    pub raw: Option<&'a PublishIsolationEvidence>,
+    pub effective: Option<&'a EffectivePublishIsolation>,
+}
+
 /// Publication eligibility over the facts the runner reads, so a caller asking before a
 /// request exists (the publication actor choosing a target's builders) gets
 /// placement's own answer and its own words.
 pub fn publication_role_rejection(
     role: MachineRole,
-    publish_isolation: Option<&PublishIsolationEvidence>,
+    isolation: PublicationIsolation<'_>,
     publish_kinds: &[PublicationKind],
     publication: Option<PublicationCustody>,
     work_class: PlacementWorkClass,
     pinned_here: bool,
     now_unix_ms: u64,
 ) -> Option<PlacementRejectionReason> {
-    if publish_isolation.is_some() && role != MachineRole::PublishOnly {
+    if isolation.raw.is_some() && role != MachineRole::PublishOnly {
         return Some(PlacementRejectionReason::NotPublishEligible {
             why: format!(
                 "started as a publisher but enrolled as {}; re-enrol it with --role publishOnly",
@@ -80,8 +85,15 @@ pub fn publication_role_rejection(
             if let Some(why) = publish_kind_refusal(role, publish_kinds, custody.kind) {
                 Some(PlacementRejectionReason::NotPublishEligible { why })
             } else if custody.publisher_required {
-                publisher_ineligibility(role, publish_isolation, now_unix_ms)
-                    .map(|why| PlacementRejectionReason::NotPublishEligible { why })
+                let refusal = match isolation.effective {
+                    Some(
+                        EffectivePublishIsolation::LocalPass
+                        | EffectivePublishIsolation::WindowsCrossCheckPass,
+                    ) => None,
+                    Some(EffectivePublishIsolation::Refused(reason)) => Some(reason.clone()),
+                    None => publisher_ineligibility(role, isolation.raw, now_unix_ms),
+                };
+                refusal.map(|why| PlacementRejectionReason::NotPublishEligible { why })
             } else if !role.takes_publication_legs() && !pinned_here {
                 Some(PlacementRejectionReason::RoleExcluded {
                     role,
@@ -1026,6 +1038,7 @@ pub struct CandidateFacts<'a> {
     pub executor_id: &'a str,
     pub advertised_at_unix_ms: u64,
     pub capabilities: &'a ExecutorCapabilities,
+    pub isolation: Option<&'a EffectivePublishIsolation>,
     pub role: MachineRole,
     pub publish_kinds: &'a [PublicationKind],
     pub preparation_refusals: &'a HashMap<String, PreparationRefusal>,
@@ -1097,7 +1110,10 @@ pub fn structural_candidate_rejection(
     let pinned_here = scope.pinned_executor_id == Some(facts.executor_id);
     let role_rejection = publication_role_rejection(
         facts.role,
-        facts.capabilities.publish_isolation.as_ref(),
+        PublicationIsolation {
+            raw: facts.capabilities.publish_isolation.as_ref(),
+            effective: facts.isolation,
+        },
         facts.publish_kinds,
         scope.publication,
         scope.work_class,

@@ -91,6 +91,11 @@ pub(super) fn fleet_entry_at(
             publish_kinds: PublicationKind::PUBLISHER_DEFAULT.to_vec(),
             model_residents: Vec::new(),
             identity: identity.clone(),
+            windows_sample_received_at: None,
+            windows_probe_received_at: None,
+            windows_probe_watermark: 0,
+            windows_sample_boot_id: None,
+            windows_sample_watermark: 0,
             advertisement: Arc::new(ExecutorAdvertisement {
                 identity,
                 capabilities: ExecutorCapabilities {
@@ -109,6 +114,7 @@ pub(super) fn fleet_entry_at(
                     page_call_programs: None,
                     github_credential: None,
                     publish_isolation: None,
+                    windows_isolation: None,
                     machine_services: Vec::new(),
                     credential_floor_service_residents: false,
                     resident_output_end: false,

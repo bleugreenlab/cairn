@@ -1051,6 +1051,14 @@ impl FleetConfig {
             .collect()
     }
 
+    pub fn enrolled_host_identities(&self) -> BTreeMap<String, String> {
+        self.remote_host_identities
+            .iter()
+            .filter(|(id, host)| self.remote_executors.contains_key(*id) && !host.is_empty())
+            .map(|(id, host)| (id.clone(), host.clone()))
+            .collect()
+    }
+
     pub fn publisher_hosts(&self) -> Vec<(String, String)> {
         let identities = &self.remote_host_identities;
         let is_publisher = |id: &str| self.machine_role(id) == MachineRole::PublishOnly;

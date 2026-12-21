@@ -1,0 +1,7 @@
+{
+  "description": "Derived from v206: v207 executor-private-roots adds optional containment evidence, not required fields on these frames.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v207"
+  }
+}

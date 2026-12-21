@@ -2544,7 +2544,7 @@ pub fn mutate_fleet<T>(
             .hydrate_publish_kinds(config.publish_kind_executor_ids());
         orch.fleet
             .hydrate_weight_roots(config.weight_root_executor_ids());
-        orch.fleet.hydrate_publisher_hosts(config.publisher_hosts());
+        orch.fleet.hydrate_publisher_hosts(config);
         orch.fleet.hydrate_object_mirrors(config);
         orch.fleet.publish_drain_projection(config);
     })
@@ -3734,6 +3734,7 @@ mod tests {
                 page_call_programs: None,
                 github_credential: None,
                 publish_isolation: None,
+                windows_isolation: None,
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,

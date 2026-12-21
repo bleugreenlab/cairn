@@ -62,6 +62,7 @@ pub mod occupancy;
 pub mod pools;
 pub mod preference_inputs;
 pub mod preparation;
+pub mod publishers;
 pub mod reliability;
 pub mod repair;
 pub mod reservation_plan;

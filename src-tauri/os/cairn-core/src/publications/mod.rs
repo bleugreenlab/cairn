@@ -2169,9 +2169,11 @@ mod tests {
                     PublishIsolationEvidence {
                         verdict: PublishIsolationVerdict::Pass,
                         measured_at_unix_ms: now_unix_ms(),
+                        windows_owner_gap: None,
                         lines: Vec::new(),
                     }
                 }),
+                effective_isolation: None,
                 publish_kinds: cairn_common::executor_protocol::PublicationKind::PUBLISHER_DEFAULT
                     .to_vec(),
             }
@@ -2304,6 +2306,7 @@ mod tests {
             machine.publish_isolation = Some(PublishIsolationEvidence {
                 verdict,
                 measured_at_unix_ms: at,
+                windows_owner_gap: None,
                 lines: Vec::new(),
             });
         }
@@ -2469,6 +2472,7 @@ mod tests {
             machine.publish_isolation = Some(PublishIsolationEvidence {
                 verdict,
                 measured_at_unix_ms: at,
+                windows_owner_gap: None,
                 lines: Vec::new(),
             });
         }

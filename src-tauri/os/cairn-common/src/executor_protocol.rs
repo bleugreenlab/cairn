@@ -12518,7 +12518,7 @@ pub struct LearnedResourceEstimate {
 /// still lets any cell read a running inference server's keys and reports no
 /// edge for it, which reads as merely unmeasured; the containment gate says
 /// such a machine predates the boundary.
-/// Older executors: gated by [`PeerFeature::ExecutorPrivateRoots`].
+/// Older executors: raises the minimum to this version, because the protocol span no longer includes earlier peers.
 ///
 /// Version 208 (cairn/9890) adds a Linux kernel floor and the containment
 /// edge [`EdgeId::KernelTlsAttach`] that measures it. Every non-operator
@@ -12680,7 +12680,11 @@ pub struct LearnedResourceEstimate {
 /// charge until they observe the test phase. An older executor may still
 /// serialize a literal jobs count behind `env`; it enforces the conservative
 /// hold locally rather than granting unpriced parallelism.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
+///
+/// Version 215 (cairn/9942) carries Windows process-token and inventory evidence
+/// used to corroborate publisher isolation. Older executors still take ordinary work.
+/// Older executors: gated by [`PeerFeature::WindowsPublisherCorroboration`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 215;
 
 #[cfg(test)]
 #[test]
@@ -12795,10 +12799,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// Cells refused the executor's inference directory, and the
-    /// [`EdgeId::ExecutorInferenceRead`] edge that measures it. An older peer
-    /// still lets any cell read a running server's keys.
-    ExecutorPrivateRoots,
     /// The Linux kernel floor on every non-operator spawn and the
     /// [`EdgeId::KernelTlsAttach`] edge that measures it. An older peer runs
     /// unfenced spawns with no floor and never reports the edge.
@@ -12809,11 +12809,11 @@ pub enum PeerFeature {
     NativeDevHomeClaim,
     WorkPolicy,
     WarmCellRoom,
+    WindowsPublisherCorroboration,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::ExecutorPrivateRoots,
         Self::KernelFloor,
         Self::ExactScratchContention,
         Self::AdapterStaging,
@@ -12821,6 +12821,7 @@ impl PeerFeature {
         Self::NativeDevHomeClaim,
         Self::WorkPolicy,
         Self::WarmCellRoom,
+        Self::WindowsPublisherCorroboration,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12831,7 +12832,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::ExecutorPrivateRoots => "ExecutorPrivateRoots",
             Self::KernelFloor => "KernelFloor",
             Self::ExactScratchContention => "ExactScratchContention",
             Self::AdapterStaging => "AdapterStaging",
@@ -12839,13 +12839,13 @@ impl PeerFeature {
             Self::NativeDevHomeClaim => "NativeDevHomeClaim",
             Self::WorkPolicy => "WorkPolicy",
             Self::WarmCellRoom => "WarmCellRoom",
+            Self::WindowsPublisherCorroboration => "WindowsPublisherCorroboration",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::ExecutorPrivateRoots => "cells refused the executor's inference directory",
             Self::KernelFloor => {
                 "the Linux kernel floor that refuses kernel TLS attach to every non-operator spawn"
             }
@@ -12855,6 +12855,7 @@ impl PeerFeature {
             Self::NativeDevHomeClaim => "executor-side native dev home claims",
             Self::WorkPolicy => "executor work policy reconciliation",
             Self::WarmCellRoom => "warm-cell admission room",
+            Self::WindowsPublisherCorroboration => "Windows publisher isolation corroboration",
         }
     }
 }
@@ -12973,24 +12974,80 @@ mod peer_protocol_tests {
         }
     }
 
-    /// The frames a v206 executor sends without a containment
-    /// observation, read by today's decoder. A field this build added to a frame
-    /// an executor sends must default, or the oldest accepted executor stops
-    /// decoding; re-recorded from the binding commit whenever the minimum rises.
+    fn captured_frame(document: &str) -> String {
+        let document: serde_json::Value = serde_json::from_str(document).unwrap();
+        document["frame"].to_string()
+    }
+
     #[test]
-    fn the_oldest_accepted_executors_frames_decode() {
-        fn frame(document: &str) -> String {
-            let document: serde_json::Value = serde_json::from_str(document).unwrap();
-            document["frame"].to_string()
+    fn peer_wire_boundary_admits_v207_and_decodes_frames() {
+        let hello = captured_frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v207/hello.json"
+        ));
+        let claim = captured_frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v207/claim_report.json"
+        ));
+        let result = captured_frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v207/process_batch_result.json"
+        ));
+        let ExecutorMessage::Hello {
+            protocol_version, ..
+        } = decode_executor_message(&hello).unwrap()
+        else {
+            panic!("a v207 Hello decodes as a Hello");
+        };
+        assert_eq!(protocol_version, 207);
+        assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
+        let peer = PeerProtocol::accept(protocol_version).unwrap();
+        assert_eq!(peer.version(), protocol_version);
+        let introduced = PeerFeature::WindowsPublisherCorroboration.since();
+        assert!(MIN_SUPPORTED_EXECUTOR_PROTOCOL < introduced);
+        for version in MIN_SUPPORTED_EXECUTOR_PROTOCOL..introduced {
+            let peer = PeerProtocol::accept(version).unwrap();
+            assert!(!peer.supports(PeerFeature::WindowsPublisherCorroboration));
         }
-        let hello = frame(include_str!(
+        for version in [210, 211, 212] {
+            assert!(!PeerProtocol::accept(version)
+                .unwrap()
+                .supports(PeerFeature::WorkPolicy));
+        }
+        assert!(PeerProtocol::CURRENT.supports(PeerFeature::WorkPolicy));
+        assert!(PeerProtocol::CURRENT.supports(PeerFeature::WindowsPublisherCorroboration));
+        assert!(matches!(
+            decode_executor_message(&claim).unwrap(),
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v207"
+        ));
+        let ExecutorMessage::Result {
+            outcome: CellOutcome::Completed { output, .. },
+            ..
+        } = decode_executor_message(&result).unwrap()
+        else {
+            panic!("a v207 batch Result decodes as a completed outcome");
+        };
+        let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].succeeded);
+    }
+
+    #[test]
+    fn peer_wire_boundary_rejects_retired_v205_hello() {
+        let hello = captured_frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v205/hello.json"
+        ));
+        let ExecutorMessage::Hello {
+            protocol_version, ..
+        } = decode_executor_message(&hello).unwrap()
+        else {
+            panic!("a v205 Hello decodes as a Hello");
+        };
+        assert_eq!(protocol_version, 205);
+        assert!(PeerProtocol::accept(protocol_version).is_none());
+    }
+
+    #[test]
+    fn peer_wire_boundary_rejects_retired_v206_hello() {
+        let hello = captured_frame(include_str!(
             "../../../../fixtures/executor-protocol-peers/v206/hello.json"
-        ));
-        let claim = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v206/claim_report.json"
-        ));
-        let result = frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v206/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
@@ -12998,28 +13055,8 @@ mod peer_protocol_tests {
         else {
             panic!("a v206 Hello decodes as a Hello");
         };
-        assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
-        assert!(PeerProtocol::accept(protocol_version).is_some());
-        for version in [210, 211, 212] {
-            assert!(!PeerProtocol::accept(version)
-                .unwrap()
-                .supports(PeerFeature::WorkPolicy));
-        }
-        assert!(PeerProtocol::CURRENT.supports(PeerFeature::WorkPolicy));
-        assert!(matches!(
-            decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v206"
-        ));
-        let ExecutorMessage::Result {
-            outcome: CellOutcome::Completed { output, .. },
-            ..
-        } = decode_executor_message(&result).unwrap()
-        else {
-            panic!("a v206 batch Result decodes as a completed outcome");
-        };
-        let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
-        assert_eq!(items.len(), 1);
-        assert!(items[0].succeeded);
+        assert_eq!(protocol_version, 206);
+        assert!(PeerProtocol::accept(protocol_version).is_none());
     }
 
     /// What an executor does with a runner frame it cannot decode, read from
@@ -14626,6 +14663,8 @@ pub struct ExecutorCapabilities {
     /// which refuses a secret-bearing publication leg and gates nothing else.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_isolation: Option<PublishIsolationEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_isolation: Option<WindowsIsolationSample>,
     /// Each machine-service artifact the runner's selection named, as this
     /// executor holds it. Absent from an executor that predates machine
     /// services, which the runner reads as nothing installed.
@@ -14737,9 +14776,74 @@ impl GithubCredentialEvidence {
 pub struct PublishIsolationEvidence {
     pub verdict: PublishIsolationVerdict,
     pub measured_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_owner_gap: Option<WindowsOwnerGap>,
     /// The probe's report lines, its verdict line last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "reason", rename_all = "camelCase")]
+pub enum EffectivePublishIsolation {
+    LocalPass,
+    WindowsCrossCheckPass,
+    Refused(String),
+}
+
+pub const WINDOWS_ISOLATION_POLICY_VERSION: u32 = 1;
+pub const WINDOWS_ISOLATION_SAMPLE_INTERVAL_MS: u64 = 10_000;
+pub const WINDOWS_ISOLATION_SAMPLE_BUDGET_MS: u64 = 8_000;
+pub const WINDOWS_ISOLATION_MAX_PROCESSES: usize = 256;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowsProcessInstance {
+    pub pid: u32,
+    pub creation_filetime: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowsExecutorInventory {
+    pub boot_id: String,
+    pub processes: Vec<WindowsProcessInstance>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowsOwnerGap {
+    pub policy_version: u32,
+    pub self_pid: u32,
+    pub other_executor_pids: Vec<u32>,
+    pub inventory: WindowsExecutorInventory,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowsPrivilegeVerdict {
+    CannotEscalate,
+    CanEscalate,
+    Unmeasured,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowsProcessClaim {
+    pub instance: WindowsProcessInstance,
+    pub token: WindowsPrivilegeVerdict,
+    pub measured_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowsIsolationSample {
+    pub policy_version: u32,
+    pub measured_at_unix_ms: u64,
+    pub inventory: WindowsExecutorInventory,
+    pub daemon: WindowsProcessClaim,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<WindowsProcessClaim>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -28043,6 +28147,8 @@ pub struct ExecutorHealthSnapshot {
     #[serde(default)]
     pub telemetry_stale: bool,
     pub advertisement: ExecutorAdvertisement,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_publish_isolation: Option<EffectivePublishIsolation>,
     pub admission: AdmissionHealth,
     pub queues: Vec<QueueClassHealth>,
     pub host: HostHealth,
@@ -37700,6 +37806,7 @@ mod tests {
             let evidence = PublishIsolationEvidence {
                 verdict,
                 measured_at_unix_ms: 7,
+                windows_owner_gap: None,
                 lines: vec!["verdict: fedora PASS: x".into()],
             };
             let golden = serde_json::json!({
@@ -37996,6 +38103,7 @@ mod tests {
                 page_call_programs: None,
                 github_credential: None,
                 publish_isolation: None,
+                windows_isolation: None,
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,
@@ -39567,6 +39675,7 @@ mod tests {
                 build_volume: None,
                 model_residents: Vec::new(),
                 publish_kinds: Vec::new(),
+                effective_publish_isolation: None,
                 identity: sample_advertisement().identity,
                 public_name: "local".into(),
                 colocated: true,

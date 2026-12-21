@@ -22,7 +22,10 @@ use std::sync::Arc;
 /// refused only for a resident's room, with measured demand, is noted for
 /// the model pass, which may evict an idle resident there.
 fn admit_pair(
-    connections: &HashMap<String, ExecutorConnectionState>,
+    (connections, groups): (
+        &HashMap<String, ExecutorConnectionState>,
+        &std::collections::BTreeMap<String, String>,
+    ),
     pending: &HashMap<String, Pending>,
     entry_id: &str,
     executor_id: &str,
@@ -41,7 +44,25 @@ fn admit_pair(
         .as_ref()
         .and_then(|_| release_form(&pending.request));
     let scope = PlacementScope::of(released.as_ref().unwrap_or(&pending.request));
-    if candidate_rejection(machine, scope, now_unix_ms).is_some() {
+    let isolation = scope
+        .publication
+        .filter(|custody| custody.publisher_required)
+        .map(|_| {
+            crate::publishers::effective_publish_isolation(
+                machine,
+                connections,
+                groups,
+                now_unix_ms,
+            )
+        });
+    if crate::connection::candidate_rejection_with_isolation(
+        machine,
+        scope,
+        now_unix_ms,
+        isolation.as_ref(),
+    )
+    .is_some()
+    {
         refused_on.push(executor_id.to_string());
         return false;
     }
@@ -164,6 +185,7 @@ fn carry_out<H>(
 /// Run one dispatcher mutator with `admit` reading `connections`.
 fn decide<H>(
     connections: &HashMap<String, ExecutorConnectionState>,
+    groups: &std::collections::BTreeMap<String, String>,
     placing: &mut PlacementState<H>,
     now: u64,
     room_refusals: &mut Vec<String>,
@@ -173,7 +195,7 @@ fn decide<H>(
     let PlacementState { core, pending, .. } = placing;
     let mut admit = |entry_id: &str, executor_id: &str| {
         admit_pair(
-            connections,
+            (connections, groups),
             pending,
             entry_id,
             executor_id,
@@ -230,8 +252,10 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         self.refresh_shared_host_budgets(connections, &mut placing.core, now);
         let mut room_refusals = Vec::new();
         let mut refused_on = Vec::new();
+        let groups = self.windows_publish_hosts.lock().unwrap();
         let mut effects = decide(
             connections,
+            &groups,
             placing,
             now,
             &mut room_refusals,
@@ -248,6 +272,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             }
             effects = decide(
                 connections,
+                &groups,
                 placing,
                 now,
                 &mut room_refusals,
@@ -913,6 +938,10 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         // WHY: The credential-floor waiver applies only when no eligible Mac can nest.
         let ordered: Vec<&ExecutorConnectionState> = connections.values().collect();
         let nests_elsewhere = !nested_sandbox_preference(&ordered, scope, now).is_empty();
+        let publisher_groups = scope
+            .publication
+            .filter(|custody| custody.publisher_required)
+            .map(|_| self.windows_publish_hosts.lock().unwrap());
         let machines = connections
             .values()
             .filter(|entry| only.is_none_or(|id| id == entry.identity.executor_id))
@@ -923,13 +952,25 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                             != NestedSandboxFit::Waivable
                     })
             })
-            .filter_map(|entry| match candidate_rejection(entry, scope, now) {
-                None => Some((entry.clone(), false, false)),
-                Some(reason) if clears_with_time(&reason) => Some((entry.clone(), false, false)),
-                Some(reason) if away_for_now(&reason) => {
-                    Some((entry.clone(), true, waits_on_machine(&reason)))
+            .filter_map(|entry| {
+                let isolation = publisher_groups.as_ref().map(|groups| {
+                    crate::publishers::effective_publish_isolation(entry, &connections, groups, now)
+                });
+                match crate::connection::candidate_rejection_with_isolation(
+                    entry,
+                    scope,
+                    now,
+                    isolation.as_ref(),
+                ) {
+                    None => Some((entry.clone(), false, false)),
+                    Some(reason) if clears_with_time(&reason) => {
+                        Some((entry.clone(), false, false))
+                    }
+                    Some(reason) if away_for_now(&reason) => {
+                        Some((entry.clone(), true, waits_on_machine(&reason)))
+                    }
+                    Some(_) => None,
                 }
-                Some(_) => None,
             })
             .collect();
         PlacementSnapshot { machines, seen }
@@ -2572,7 +2613,12 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             ) {
                 Ok(()) => true,
                 Err(error) => {
-                    if !error.blockers.is_empty() {
+                    if !error.blockers.is_empty()
+                        || matches!(
+                            &error.reason,
+                            PlacementRejectionReason::NotPublishEligible { .. }
+                        )
+                    {
                         decision.outcome = PlacementOutcome::Refused {
                             diagnostic: error.diagnostic,
                         };
@@ -2833,19 +2879,26 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         let unattached = self.unattached_enrolled_remotes();
         let (surveyed, outside) = {
             let connections = self.connections.lock();
-            let surveyed =
-                survey_candidates(&connections, &unattached, request, now).map(|survey| {
-                    let waits = survey
-                        .rejected
-                        .iter()
-                        .any(|rejection| waits_on_machine(&rejection.reason));
-                    let colocated_refused = survey.rejected.iter().any(|rejection| {
-                        connections
-                            .get(&rejection.executor_id)
-                            .is_some_and(|entry| entry.colocated)
-                    });
-                    (waits, colocated_refused.then_some(survey.rejected))
+            let groups = self.windows_publish_hosts.lock().unwrap();
+            let surveyed = crate::candidate_survey::survey_candidates_with_publish_hosts(
+                &connections,
+                &unattached,
+                request,
+                now,
+                Some(&groups),
+            )
+            .map(|survey| {
+                let waits = survey
+                    .rejected
+                    .iter()
+                    .any(|rejection| waits_on_machine(&rejection.reason));
+                let colocated_refused = survey.rejected.iter().any(|rejection| {
+                    connections
+                        .get(&rejection.executor_id)
+                        .is_some_and(|entry| entry.colocated)
                 });
+                (waits, colocated_refused.then_some(survey.rejected))
+            });
             let refused: Vec<&PlacementRejection> = match &surveyed {
                 Ok((_, Some(rejected))) => rejected.iter().collect(),
                 Ok((_, None)) => Vec::new(),

@@ -73,7 +73,17 @@ pub(crate) struct AttachedExecutor<'a> {
     containment: Option<Containment<'a>>,
     occupancy: Occupancy<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    publish_isolation: Option<PublicationIsolation<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     object_mirror: Option<&'a cairn_common::executor_protocol::ObjectMirrorCounters>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicationIsolation<'a> {
+    local_probe: &'a cairn_common::executor_protocol::PublishIsolationEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effective: Option<&'a cairn_common::executor_protocol::EffectivePublishIsolation>,
 }
 
 impl<'a> AttachedExecutor<'a> {
@@ -142,6 +152,12 @@ impl<'a> AttachedExecutor<'a> {
                 room: executor.room.as_ref(),
             },
             storage: Storage::of(executor),
+            publish_isolation: capabilities.publish_isolation.as_ref().map(|local_probe| {
+                PublicationIsolation {
+                    local_probe,
+                    effective: health.effective_publish_isolation.as_ref(),
+                }
+            }),
             containment: capabilities.containment.as_ref().map(Containment::of),
             occupancy: Occupancy {
                 cells: &health.inventory,

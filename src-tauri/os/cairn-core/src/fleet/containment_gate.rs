@@ -29,7 +29,6 @@ impl EdgeWitness {
 
 fn gate_of(edge: EdgeId) -> Option<PeerFeature> {
     match edge {
-        EdgeId::ExecutorInferenceRead => Some(PeerFeature::ExecutorPrivateRoots),
         EdgeId::KernelTlsAttach => Some(PeerFeature::KernelFloor),
         _ => None,
     }
@@ -221,9 +220,6 @@ mod tests {
         assert!(edge_refused(&stale, EDGE)
             .unwrap_err()
             .contains("no containment evidence"));
-        let mut older = head(refused("b", "f"), "f");
-        older.protocol_version = Some(PeerFeature::ExecutorPrivateRoots.since() - 1);
-        assert!(edge_refused(&older, EDGE).unwrap_err().contains("predates"));
         let mut uncomputable = head(refused("b", "f"), "f");
         if let Some(containment) = uncomputable
             .health

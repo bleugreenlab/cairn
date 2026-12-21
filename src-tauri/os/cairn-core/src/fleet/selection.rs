@@ -126,9 +126,12 @@ impl Fleet {
                 arch: machine.arch.to_ascii_lowercase(),
                 toolchains: None,
                 publish_isolation: None,
+                effective_isolation: None,
             })
             .collect();
         let connections = self.lock_connections();
+        let groups = self.windows_publish_hosts.lock().unwrap();
+        let now = unix_time_ms();
         for (executor_id, entry) in connections.iter() {
             let capabilities = &entry.advertisement.capabilities;
             machines.push(KnownMachinePlatform {
@@ -139,6 +142,16 @@ impl Fleet {
                 toolchains: Some(capabilities.toolchains.clone()),
                 role: entry.machine_role,
                 publish_isolation: capabilities.publish_isolation.clone(),
+                effective_isolation: (entry.machine_role == super::MachineRole::PublishOnly).then(
+                    || {
+                        cairn_fleet::publishers::effective_publish_isolation(
+                            entry,
+                            &connections,
+                            &groups,
+                            now,
+                        )
+                    },
+                ),
                 publish_kinds: entry.publish_kinds.clone(),
             });
         }

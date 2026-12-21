@@ -128,8 +128,9 @@ impl Fleet {
         let Some(changes) = changes else {
             return false;
         };
-        if changes.isolation_changed {
+        if changes.isolation_changed || changes.recovered {
             self.publisher_changes.bump();
+            self.windows_publisher_facts_posted(executor_id);
         }
         if changes.containment_changed || changes.recovered {
             crate::operator_requests::republish::signal(
@@ -477,9 +478,18 @@ impl Fleet {
     pub fn executor_health(&self, captured_at_unix_ms: u64) -> Vec<ExecutorHealthSnapshot> {
         let connections = self.lock_connections();
         let expected_build_ids = self.expected_build_ids(&connections);
+        let groups = self.windows_publish_hosts.lock().unwrap();
         let mut values: Vec<_> = connections
             .values()
-            .map(|entry| executor_health_snapshot(entry, captured_at_unix_ms, &expected_build_ids))
+            .map(|entry| {
+                cairn_fleet::health_snapshot::with_publish_isolation(
+                    executor_health_snapshot(entry, captured_at_unix_ms, &expected_build_ids),
+                    entry,
+                    &connections,
+                    &groups,
+                    captured_at_unix_ms,
+                )
+            })
             .collect();
         values.sort_by(|a, b| a.identity.executor_id.cmp(&b.identity.executor_id));
         values
@@ -545,6 +555,7 @@ impl Fleet {
             let artifacts = self.executor_artifact_builds.lock().unwrap().clone();
             let self_update = self.self_update.lock().unwrap();
             let enrolled_remotes = self.enrolled_remotes.lock().unwrap();
+            let groups = self.windows_publish_hosts.lock().unwrap();
             connections
                 .values()
                 .map(|entry| ExecutorInspection {
@@ -560,10 +571,12 @@ impl Fleet {
                     link_path: entry.link_path,
                     recent_placements: Vec::new(),
                     colocated: entry.colocated,
-                    health: executor_health_snapshot(
+                    health: cairn_fleet::health_snapshot::with_publish_isolation(
+                        executor_health_snapshot(entry, captured_at_unix_ms, &expected_build_ids),
                         entry,
+                        &connections,
+                        &groups,
                         captured_at_unix_ms,
-                        &expected_build_ids,
                     ),
                     executor_build_id: entry.executor_build_id.clone(),
                     protocol_version: Some(entry.peer_protocol.version()),

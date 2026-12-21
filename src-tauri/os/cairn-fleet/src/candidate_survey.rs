@@ -160,6 +160,7 @@ pub fn survey<'a, T: SurveyMachine>(
     now_unix_ms: u64,
     is_immobile_home: impl Fn(&str) -> bool,
     no_matching_executor: impl FnOnce(&[PlacementRejection]) -> String,
+    rejection: impl Fn(&T, PlacementScope<'_>, u64) -> Option<PlacementRejectionReason>,
 ) -> Result<CandidateSurvey<'a, T>, PlacementFailure> {
     let scope = PlacementScope::of(request);
     let targeted = scope.targeted();
@@ -178,8 +179,7 @@ pub fn survey<'a, T: SurveyMachine>(
             && scope.selector.is_some_and(|selector| {
                 nested_sandbox_fit(entry.capabilities(), selector) == NestedSandboxFit::Waivable
             });
-        let reason = entry
-            .rejection(scope, now_unix_ms)
+        let reason = rejection(entry, scope, now_unix_ms)
             .or_else(|| {
                 waived_needlessly.then(|| PlacementRejectionReason::NestedSandboxCapableElsewhere {
                     capable: nests_elsewhere.clone(),
@@ -335,6 +335,16 @@ pub fn survey_candidates<'a>(
     request: &CellRequest,
     now_unix_ms: u64,
 ) -> Result<CandidateSurvey<'a, ExecutorConnectionState>, PlacementFailure> {
+    survey_candidates_with_publish_hosts(connections, unattached, request, now_unix_ms, None)
+}
+
+pub fn survey_candidates_with_publish_hosts<'a>(
+    connections: &'a HashMap<String, ExecutorConnectionState>,
+    unattached: &[EnrolledRemote],
+    request: &CellRequest,
+    now_unix_ms: u64,
+    groups: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<CandidateSurvey<'a, ExecutorConnectionState>, PlacementFailure> {
     let detached = unattached
         .iter()
         .filter(|machine| !connections.contains_key(&machine.executor_id))
@@ -353,6 +363,23 @@ pub fn survey_candidates<'a>(
         now_unix_ms,
         |executor_id| is_immobile_home(request, connections, executor_id),
         |rejected| no_matching_executor_diagnostic(connections, unattached, request, rejected),
+        |entry, scope, now| {
+            let isolation = groups
+                .filter(|_| {
+                    scope
+                        .publication
+                        .is_some_and(|custody| custody.publisher_required)
+                })
+                .map(|groups| {
+                    crate::publishers::effective_publish_isolation(entry, connections, groups, now)
+                });
+            crate::connection::candidate_rejection_with_isolation(
+                entry,
+                scope,
+                now,
+                isolation.as_ref(),
+            )
+        },
     )
 }
 fn is_immobile_home(

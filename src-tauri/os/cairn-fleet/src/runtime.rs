@@ -99,6 +99,7 @@ pub struct FleetRuntime<const START_OPEN: bool, H = ()> {
     /// [`FleetConfig::publisher_hosts`], replaced whole beside the roles. Read
     /// only by the surfaces that list machines, never by placement.
     pub publisher_hosts: Arc<Mutex<HashMap<String, String>>>,
+    pub windows_publish_hosts: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     /// Every recorded preparation refusal, by executor id then project id.
     ///
     /// The in-memory face of `executor_preparation_refusals`, hydrated when the
@@ -277,6 +278,7 @@ impl<const START_OPEN: bool, H> Default for FleetRuntime<START_OPEN, H> {
             desired_runtime_policies: Default::default(),
             object_mirror_refresh: Default::default(),
             publisher_hosts: Default::default(),
+            windows_publish_hosts: Default::default(),
             preparation_refusals: Default::default(),
             learned_requirements: Default::default(),
             known_project_requirements: Default::default(),
@@ -451,6 +453,35 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             drop(projection);
             self.record_admission_refusal(executor_id, request, &error);
             return Err(error);
+        }
+        let publisher_groups = request
+            .publication
+            .filter(|custody| custody.publisher_required)
+            .map(|_| self.windows_publish_hosts.lock().unwrap());
+        if let Some(groups) = publisher_groups.as_ref() {
+            let now = unix_time_ms();
+            let isolation =
+                crate::publishers::effective_publish_isolation(entry, &connections, groups, now);
+            let scope = crate::eligibility::PlacementScope::of(request);
+            if let Some(reason) = crate::eligibility::publication_role_rejection(
+                entry.machine_role,
+                crate::eligibility::PublicationIsolation {
+                    raw: entry.advertisement.capabilities.publish_isolation.as_ref(),
+                    effective: Some(&isolation),
+                },
+                &entry.publish_kinds,
+                scope.publication,
+                scope.work_class,
+                scope.pinned_executor_id == Some(executor_id),
+                now,
+            ) {
+                return Err(Box::new(AdmissionSendError {
+                    invalid_launch: false,
+                    diagnostic: reason.describe(),
+                    blockers: Vec::new(),
+                    reason,
+                }));
+            }
         }
         sender.send(message).map_err(|_| {
             Box::new(AdmissionSendError {

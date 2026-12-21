@@ -437,6 +437,7 @@ pub(crate) struct KnownMachinePlatform {
     pub role: MachineRole,
     /// Its publisher isolation verdict, once attached and advertising one.
     pub publish_isolation: Option<PublishIsolationEvidence>,
+    pub effective_isolation: Option<cairn_fleet::publishers::EffectivePublishIsolation>,
     /// The publication kinds a publisher was enrolled for.
     pub publish_kinds: Vec<cairn_common::executor_protocol::PublicationKind>,
 }
@@ -1236,6 +1237,7 @@ impl Fleet {
                 page_call_programs: None,
                 github_credential: None,
                 publish_isolation: None,
+                windows_isolation: None,
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,

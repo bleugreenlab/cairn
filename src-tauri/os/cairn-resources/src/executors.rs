@@ -886,6 +886,7 @@ pub(crate) fn render_fleet(
         if let Some(summary) = publish_isolation_summary(
             executor.health.role,
             capabilities,
+            executor.health.effective_publish_isolation.as_ref(),
             executor.captured_at_unix_ms,
         ) {
             out.push_str(&format!("- Publish isolation: {summary}\n"));
@@ -2358,9 +2359,12 @@ pub(crate) fn render_executor_with_kills(
         }
     }
     out.push_str(&publishes_line(health.role, &health.publish_kinds));
-    if let Some(summary) =
-        publish_isolation_summary(health.role, capabilities, executor.captured_at_unix_ms)
-    {
+    if let Some(summary) = publish_isolation_summary(
+        health.role,
+        capabilities,
+        health.effective_publish_isolation.as_ref(),
+        executor.captured_at_unix_ms,
+    ) {
         out.push_str(&format!("- Publish isolation: {summary}\n"));
         out.push_str(PUBLISH_CUSTODY_LINE);
         for line in capabilities
@@ -8928,9 +8932,22 @@ fn publishes_line(
 fn publish_isolation_summary(
     role: MachineRole,
     capabilities: &ExecutorCapabilities,
+    effective: Option<&cairn_common::executor_protocol::EffectivePublishIsolation>,
     captured_at_unix_ms: u64,
 ) -> Option<String> {
-    use cairn_common::executor_protocol::PublishIsolationVerdict;
+    use cairn_common::executor_protocol::{EffectivePublishIsolation, PublishIsolationVerdict};
+    match effective {
+        Some(EffectivePublishIsolation::WindowsCrossCheckPass) => {
+            return Some("PASS (same-host cross-check; local probe UNMEASURED)".into());
+        }
+        Some(EffectivePublishIsolation::Refused(why)) => {
+            return Some(format!(
+                "UNMEASURED (local probe); refused: {}",
+                one_line(why)
+            ));
+        }
+        _ => {}
+    }
     let evidence = capabilities.publish_isolation.as_ref();
     if role != MachineRole::PublishOnly && evidence.is_none() {
         return None;
@@ -11441,6 +11458,40 @@ pub(crate) mod tests {
     /// why placement refuses it anyway, and where the secret is guarded; a
     /// machine that is no publisher says nothing about it.
     #[test]
+    fn a_windows_publishers_effective_cross_check_does_not_replace_its_local_report() {
+        use cairn_common::executor_protocol::{
+            EffectivePublishIsolation, PublishIsolationEvidence, PublishIsolationVerdict,
+        };
+        let mut executor = inspection("cairn-publish-win", false);
+        executor.health.role = MachineRole::PublishOnly;
+        executor.health.advertisement.capabilities.publish_isolation =
+            Some(PublishIsolationEvidence {
+                verdict: PublishIsolationVerdict::Unmeasured {
+                    reason: "pid 17 owner unreadable".into(),
+                },
+                measured_at_unix_ms: CAPTURED_AT,
+                windows_owner_gap: None,
+                lines: vec!["verdict: host UNMEASURED: pid 17 owner unreadable".into()],
+            });
+        executor.health.effective_publish_isolation =
+            Some(EffectivePublishIsolation::WindowsCrossCheckPass);
+        let pass = render_executor(&executor);
+        assert!(
+            pass.contains("PASS (same-host cross-check; local probe UNMEASURED)"),
+            "{pass}"
+        );
+        assert!(
+            pass.contains("verdict: host UNMEASURED: pid 17 owner unreadable"),
+            "{pass}"
+        );
+        executor.health.effective_publish_isolation = Some(EffectivePublishIsolation::Refused(
+            "pid 17 has no claimant".into(),
+        ));
+        assert!(render_executor(&executor)
+            .contains("UNMEASURED (local probe); refused: pid 17 has no claimant"));
+    }
+
+    #[test]
     fn a_publisher_page_names_its_isolation_verdict_and_where_the_secret_is_guarded() {
         use cairn_common::executor_protocol::{PublishIsolationEvidence, PublishIsolationVerdict};
         // Later than CAPTURED_AT, so a stale verdict's age fits before it.
@@ -11453,6 +11504,7 @@ pub(crate) mod tests {
                 verdict.map(|verdict| PublishIsolationEvidence {
                     verdict,
                     measured_at_unix_ms: NOW - age_ms,
+                    windows_owner_gap: None,
                     lines: vec![
                         "sudo: fedora user cairn-publish uid 1002: cannot escalate".into(),
                         "verdict: fedora PASS: publisher uid 1002".into(),
@@ -12114,6 +12166,7 @@ pub(crate) mod tests {
             .publish_isolation = Some(PublishIsolationEvidence {
             verdict: PublishIsolationVerdict::Pass,
             measured_at_unix_ms: CAPTURED_AT,
+            windows_owner_gap: None,
             lines: Vec::new(),
         });
         let ready = listing(&[fedora.clone(), publisher], &[]);

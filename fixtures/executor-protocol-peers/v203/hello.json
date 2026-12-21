@@ -1,0 +1,46 @@
+{
+  "description": "Derived from the v202 frame: v203 adds standing-grant widening on runner frames and reportable signed-in accounts to containment observations. This executor advertises no containment observations.",
+  "frame": {
+    "type": "hello",
+    "protocol_version": 203,
+    "advertisement": {
+      "identity": {
+        "deviceId": "d",
+        "executorId": "e",
+        "displayName": "Executor"
+      },
+      "capabilities": {
+        "os": "linux",
+        "arch": "x86_64",
+        "logicalCores": 8,
+        "toolchains": [
+          "rust"
+        ],
+        "projectsServed": [
+          "p"
+        ],
+        "diskBudgetBytes": 10
+      },
+      "currentLoad": 1,
+      "observedAtUnixMs": 4,
+      "livenessObservedAtUnixMs": null,
+      "factsStaleRefreshBlocked": null
+    },
+    "warm_roots": {
+      "revision": 0,
+      "repositories": []
+    },
+    "enrollment": {
+      "mode": "colocated",
+      "supervision_nonce": "nonce"
+    },
+    "executor_build_id": "v198-build",
+    "last_update": {
+      "state": "succeeded",
+      "fromBuild": "old-build",
+      "toDistributionId": "release-v92",
+      "toBuild": "new-build",
+      "atUnixMs": 42
+    }
+  }
+}

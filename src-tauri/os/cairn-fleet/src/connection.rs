@@ -37,6 +37,11 @@ pub struct ExecutorConnectionState {
     /// connection table, and each copy would otherwise clone every machine's
     /// capabilities and scratch replicas.
     pub advertisement: Arc<ExecutorAdvertisement>,
+    pub windows_sample_received_at: Option<crate::publishers::WindowsEvidenceReceipt>,
+    pub windows_probe_received_at: Option<crate::publishers::WindowsEvidenceReceipt>,
+    pub windows_probe_watermark: u64,
+    pub windows_sample_boot_id: Option<String>,
+    pub windows_sample_watermark: u64,
     /// The warm roots this link's Hello carried, moved by each change frame
     /// since. Shared for the reason `advertisement` is.
     pub warm_roots: Arc<warm_roots::WarmRootSet>,
@@ -366,8 +371,48 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         // link back on the same connection is the only event that says so.
         let containment_changed =
             advertisement.capabilities.containment != entry.advertisement.capabilities.containment;
-        let isolation_changed = advertisement.capabilities.publish_isolation
-            != entry.advertisement.capabilities.publish_isolation;
+        let receipt = crate::publishers::WindowsEvidenceReceipt {
+            received_at: std::time::Instant::now(),
+            received_at_unix_ms: unix_time_ms(),
+            observed_at_unix_ms: advertisement.observed_at_unix_ms,
+        };
+        let probe = advertisement.capabilities.publish_isolation.as_ref();
+        let probe_changed = probe != entry.advertisement.capabilities.publish_isolation.as_ref();
+        let previous_probe_receipt = entry.windows_probe_received_at;
+        if let Some(probe) = probe.filter(|probe| probe.windows_owner_gap.is_some()) {
+            if probe.measured_at_unix_ms > entry.windows_probe_watermark {
+                entry.windows_probe_watermark = probe.measured_at_unix_ms;
+                entry.windows_probe_received_at = Some(receipt);
+            } else if probe_changed {
+                entry.windows_probe_received_at = None;
+            }
+        } else {
+            entry.windows_probe_received_at = None;
+        }
+        let windows_sample = advertisement.capabilities.windows_isolation.as_ref();
+        let windows_changed =
+            windows_sample != entry.advertisement.capabilities.windows_isolation.as_ref();
+        let previous_receipt = entry.windows_sample_received_at;
+        if let Some(sample) = windows_sample {
+            let boot = entry
+                .windows_sample_boot_id
+                .get_or_insert_with(|| sample.inventory.boot_id.clone());
+            if *boot != sample.inventory.boot_id {
+                boot.clear();
+                entry.windows_sample_received_at = None;
+            } else if sample.measured_at_unix_ms > entry.windows_sample_watermark {
+                entry.windows_sample_watermark = sample.measured_at_unix_ms;
+                entry.windows_sample_received_at = Some(receipt);
+            } else if windows_changed {
+                entry.windows_sample_received_at = None;
+            }
+        } else {
+            entry.windows_sample_received_at = None;
+        }
+        let isolation_changed = probe_changed
+            || previous_probe_receipt != entry.windows_probe_received_at
+            || windows_changed
+            || previous_receipt != entry.windows_sample_received_at;
         let was_stale =
             executor_link_status(&entry.link_clock, &entry.advertisement, unix_time_ms())
                 == ExecutorHealthStatus::Stale;
@@ -646,6 +691,15 @@ pub fn candidate_rejection(
     scope: PlacementScope<'_>,
     now_unix_ms: u64,
 ) -> Option<PlacementRejectionReason> {
+    candidate_rejection_with_isolation(entry, scope, now_unix_ms, None)
+}
+
+pub fn candidate_rejection_with_isolation(
+    entry: &ExecutorConnectionState,
+    scope: PlacementScope<'_>,
+    now_unix_ms: u64,
+    isolation: Option<&crate::publishers::EffectivePublishIsolation>,
+) -> Option<PlacementRejectionReason> {
     let pinned_here = scope.pinned_executor_id == Some(entry.identity.executor_id.as_str());
     if scope.work_class == PlacementWorkClass::DevInstances
         && scope.mobility == cairn_common::executor_protocol::PlacementMobility::SpillEligible
@@ -662,6 +716,7 @@ pub fn candidate_rejection(
             executor_id: &entry.identity.executor_id,
             advertised_at_unix_ms: entry.advertisement.observed_at_unix_ms,
             capabilities: &entry.advertisement.capabilities,
+            isolation,
             role: entry.machine_role,
             publish_kinds: &entry.publish_kinds,
             preparation_refusals: &entry.preparation_refusals,

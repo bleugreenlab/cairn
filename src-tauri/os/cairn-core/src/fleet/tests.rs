@@ -3469,6 +3469,7 @@ fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
         page_call_programs: None,
         github_credential: None,
         publish_isolation: None,
+        windows_isolation: None,
         machine_services: Vec::new(),
         credential_floor_service_residents: false,
         resident_output_end: false,
@@ -3604,6 +3605,7 @@ fn containment_capabilities(
         page_call_programs: None,
         github_credential: None,
         publish_isolation: None,
+        windows_isolation: None,
         machine_services: Vec::new(),
         credential_floor_service_residents: false,
         resident_output_end: false,
@@ -9255,6 +9257,7 @@ fn publisher_changes_moves_on_attach_and_on_a_new_isolation_verdict_only() {
     advertisement.capabilities.publish_isolation = Some(PublishIsolationEvidence {
         verdict: PublishIsolationVerdict::Pass,
         measured_at_unix_ms: advertisement.observed_at_unix_ms,
+        windows_owner_gap: None,
         lines: Vec::new(),
     });
     assert!(fleet.handle_executor_message(
@@ -12185,8 +12188,256 @@ fn isolation(verdict: PublishIsolationVerdict, age_ms: u64) -> PublishIsolationE
     PublishIsolationEvidence {
         verdict,
         measured_at_unix_ms: NOW - age_ms,
+        windows_owner_gap: None,
         lines: Vec::new(),
     }
+}
+
+#[test]
+fn a_selected_windows_publisher_loses_custody_when_a_live_peers_claim_expires() {
+    for probe_first in [false, true] {
+        check_windows_claim_expiry(probe_first);
+    }
+}
+
+fn check_windows_claim_expiry(probe_first: bool) {
+    use cairn_common::executor_protocol::{
+        EffectivePublishIsolation, WindowsExecutorInventory, WindowsIsolationSample,
+        WindowsOwnerGap, WindowsPrivilegeVerdict, WindowsProcessClaim, WindowsProcessInstance,
+        WINDOWS_ISOLATION_POLICY_VERSION,
+    };
+    use cairn_fleet::publishers::{effective_publish_isolation, WINDOWS_TOKEN_FRESH_MS};
+    use std::time::{Duration, Instant};
+    let now = cairn_fleet::unix_time_ms();
+    let fleet = Fleet::default();
+    let publisher = WindowsProcessInstance {
+        pid: 9,
+        creation_filetime: 1234,
+    };
+    let general = WindowsProcessInstance {
+        pid: 17,
+        creation_filetime: 5678,
+    };
+    let inventory = WindowsExecutorInventory {
+        boot_id: "7ce406fa-921d-4bb5-b0f3-aa7a30c675fc".into(),
+        processes: vec![publisher, general],
+    };
+    for (id, instance, role) in [
+        ("publisher", publisher, MachineRole::PublishOnly),
+        ("general", general, MachineRole::General),
+    ] {
+        let (_, mut entry) = super::testing::fleet_entry_at(id, "windows", 0, &[], now);
+        entry.machine_role = role;
+        let capabilities = &mut Arc::make_mut(&mut entry.advertisement).capabilities;
+        capabilities.windows_isolation = Some(WindowsIsolationSample {
+            policy_version: WINDOWS_ISOLATION_POLICY_VERSION,
+            measured_at_unix_ms: now,
+            inventory: inventory.clone(),
+            daemon: WindowsProcessClaim {
+                instance,
+                token: WindowsPrivilegeVerdict::CannotEscalate,
+                measured_at_unix_ms: now,
+            },
+            supervisor: None,
+        });
+        if role == MachineRole::PublishOnly {
+            capabilities.publish_isolation = Some(PublishIsolationEvidence {
+                verdict: PublishIsolationVerdict::Unmeasured {
+                    reason: "pid 17 owner unreadable".into(),
+                },
+                measured_at_unix_ms: now,
+                windows_owner_gap: Some(WindowsOwnerGap {
+                    policy_version: WINDOWS_ISOLATION_POLICY_VERSION,
+                    self_pid: publisher.pid,
+                    other_executor_pids: vec![general.pid],
+                    inventory: inventory.clone(),
+                }),
+                lines: Vec::new(),
+            });
+        }
+        let mut ad = (*entry.advertisement).clone();
+        ad.observed_at_unix_ms = now - 2_000;
+        let sample = ad.capabilities.windows_isolation.as_mut().unwrap();
+        sample.measured_at_unix_ms = now - 3_000;
+        sample.daemon.measured_at_unix_ms = now - 3_000;
+        let native = ad.capabilities.windows_isolation.take();
+        let probe = ad.capabilities.publish_isolation.take();
+        let generation = entry.generation;
+        fleet.lock_connections().insert(id.to_string(), entry);
+        let post = |ad| {
+            assert!(fleet
+                .runtime
+                .update_advertisement_with(id, generation, ad, |_| {})
+                .is_some());
+        };
+        if role == MachineRole::PublishOnly && probe_first {
+            ad.observed_at_unix_ms = now;
+            ad.capabilities.publish_isolation = probe;
+            post(ad.clone());
+            ad.observed_at_unix_ms += 1;
+            ad.capabilities.windows_isolation = native;
+            post(ad.clone());
+        } else {
+            ad.capabilities.windows_isolation = native;
+            post(ad.clone());
+            ad.observed_at_unix_ms = now;
+            ad.capabilities.publish_isolation = probe;
+            post(ad.clone());
+        }
+        if role == MachineRole::PublishOnly {
+            let first = fleet.lock_connections()[id]
+                .windows_probe_received_at
+                .unwrap();
+            assert_eq!(first.observed_at_unix_ms, now);
+            ad.observed_at_unix_ms += 2_000;
+            post(ad);
+            assert_eq!(
+                fleet.lock_connections()[id].windows_probe_received_at,
+                Some(first)
+            );
+        }
+        fleet
+            .windows_publish_hosts
+            .lock()
+            .unwrap()
+            .insert(id.into(), "host".into());
+    }
+    let (generation, sender) = {
+        let connections = fleet.lock_connections();
+        (
+            connections["publisher"].generation,
+            connections["publisher"].sender.clone(),
+        )
+    };
+    let request = publication_leg(true);
+    let send = || {
+        fleet.runtime.send_new_admission(
+            "publisher",
+            generation,
+            &sender,
+            &request,
+            false,
+            ExecutorMessage::DrainModeRequest {
+                correlation_id: "publication-test".into(),
+                enabled: false,
+            },
+        )
+    };
+    let health = || {
+        fleet
+            .executor_health(cairn_fleet::unix_time_ms())
+            .into_iter()
+            .find(|entry| entry.identity.executor_id == "publisher")
+            .unwrap()
+    };
+    assert_eq!(
+        health().effective_publish_isolation,
+        Some(EffectivePublishIsolation::WindowsCrossCheckPass)
+    );
+    assert!(send().is_ok());
+    {
+        let mut entries = fleet.lock_connections();
+        let entry = entries.get_mut("general").unwrap();
+        let receipt = entry.windows_sample_received_at.as_mut().unwrap();
+        receipt.received_at = Instant::now() - Duration::from_millis(WINDOWS_TOKEN_FRESH_MS);
+        receipt.received_at_unix_ms = now - WINDOWS_TOKEN_FRESH_MS;
+    }
+    let Some(EffectivePublishIsolation::Refused(shown)) = health().effective_publish_isolation
+    else {
+        panic!("executor health still allows the publisher");
+    };
+    {
+        let entries = fleet.lock_connections();
+        let hosts = fleet.windows_publish_hosts.lock().unwrap();
+        let rolled_back =
+            effective_publish_isolation(&entries["publisher"], &entries, &hosts, now - 5_000);
+        assert_eq!(
+            rolled_back,
+            EffectivePublishIsolation::Refused(shown.clone())
+        );
+    }
+    let rejected = send().expect_err("expired claim still admitted");
+    assert_eq!(
+        rejected.reason,
+        PlacementRejectionReason::NotPublishEligible { why: shown.clone() }
+    );
+    assert!(shown.contains("pid 17 claim by general"), "{shown}");
+}
+
+#[test]
+fn windows_evidence_receipt_follows_the_authenticated_link_lifetime() {
+    use super::listener::ExecutorHello;
+    use cairn_common::executor_protocol::{
+        WindowsExecutorInventory, WindowsIsolationSample, WindowsPrivilegeVerdict,
+        WindowsProcessClaim, WindowsProcessInstance, WINDOWS_ISOLATION_POLICY_VERSION,
+    };
+    let fleet = Fleet::default();
+    let now = cairn_fleet::unix_time_ms();
+    let (_, entry) = super::testing::fleet_entry_at("win", "windows", 0, &[], now);
+    let mut ad = (*entry.advertisement).clone();
+    let instance = WindowsProcessInstance {
+        pid: 17,
+        creation_filetime: 5678,
+    };
+    ad.capabilities.windows_isolation = Some(WindowsIsolationSample {
+        policy_version: WINDOWS_ISOLATION_POLICY_VERSION,
+        measured_at_unix_ms: now - 8_000,
+        inventory: WindowsExecutorInventory {
+            boot_id: "7ce406fa-921d-4bb5-b0f3-aa7a30c675fc".into(),
+            processes: vec![instance],
+        },
+        daemon: WindowsProcessClaim {
+            instance,
+            token: WindowsPrivilegeVerdict::CannotEscalate,
+            measured_at_unix_ms: now - 8_000,
+        },
+        supervisor: None,
+    });
+    let receipt = || fleet.lock_connections()["win"].windows_sample_received_at;
+    let attach = |advertisement| {
+        let (sender, inbox) = mpsc::unbounded_channel();
+        let generation = fleet
+            .attach_advertised_executor(ExecutorHello::current(advertisement), sender, false)
+            .unwrap();
+        (generation, inbox)
+    };
+    let (generation, _inbox) = attach(ad.clone());
+    assert_eq!(receipt(), None);
+    let publish = |generation, ad| {
+        fleet
+            .runtime
+            .update_advertisement_with("win", generation, ad, |_| {})
+            .is_some()
+    };
+    assert!(publish(generation, ad.clone()));
+    let first = receipt().unwrap();
+    assert_eq!(first.observed_at_unix_ms, now);
+    let mut beat = ad.clone();
+    beat.observed_at_unix_ms += 30_000;
+    assert!(publish(generation, beat));
+    assert_eq!(receipt(), Some(first));
+    let mut no_sample = ad.clone();
+    no_sample.capabilities.windows_isolation = None;
+    assert!(publish(generation, no_sample));
+    assert!(publish(generation, ad.clone()));
+    assert_eq!(receipt(), None, "an old sample must not regain its receipt");
+    let mut different_boot = ad.clone();
+    different_boot
+        .capabilities
+        .windows_isolation
+        .as_mut()
+        .unwrap()
+        .inventory
+        .boot_id = "1ce406fa-921d-4bb5-b0f3-aa7a30c675fc".into();
+    assert!(publish(generation, different_boot.clone()));
+    assert_eq!(receipt(), None);
+    assert!(fleet.disconnect_advertised_executor("win", generation));
+    let (new_generation, _inbox) = attach(different_boot.clone());
+    assert_ne!(generation, new_generation);
+    assert_eq!(receipt(), None, "Hello is not sampled evidence");
+    assert!(!publish(generation, ad));
+    assert!(publish(new_generation, different_boot));
+    assert!(receipt().is_some());
 }
 
 fn publication_leg(publisher_required: bool) -> CellRequest {

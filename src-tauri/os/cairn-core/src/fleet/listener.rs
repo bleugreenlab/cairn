@@ -297,6 +297,7 @@ impl Fleet {
                 page_call_programs: None,
                 github_credential: None,
                 publish_isolation: None,
+                windows_isolation: None,
                 machine_services: Vec::new(),
                 credential_floor_service_residents: false,
                 resident_output_end: false,
@@ -402,6 +403,11 @@ impl Fleet {
             identity,
             host_memory_history: self.host_memory_history.clone(),
             advertisement: Arc::new(advertisement),
+            windows_sample_received_at: None,
+            windows_probe_received_at: None,
+            windows_probe_watermark: 0,
+            windows_sample_boot_id: None,
+            windows_sample_watermark: 0,
             warm_roots: Arc::new(warm_roots::WarmRootSet::from_inventory(warm_roots)),
             warm_roots_resync_requested: false,
             object_link: Arc::default(),
@@ -608,6 +614,7 @@ impl Fleet {
         self.dispatcher_attached(&executor_id, generation);
         self.connection_ready.notify_waiters();
         self.publisher_changes.bump();
+        self.windows_publisher_facts_posted(&executor_id);
         Ok(generation)
     }
 
@@ -819,6 +826,7 @@ impl Fleet {
         }
         self.connection_ready.notify_waiters();
         self.publisher_changes.bump();
+        self.windows_publisher_facts_posted(executor_id);
     }
 
     /// State where this runner's executor listener answers. Re-publishing sends

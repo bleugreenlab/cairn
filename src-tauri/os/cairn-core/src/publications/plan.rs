@@ -115,7 +115,10 @@ pub(crate) fn builders_for(
         }
         match cairn_fleet::eligibility::publication_role_rejection(
             machine.role,
-            machine.publish_isolation.as_ref(),
+            cairn_fleet::eligibility::PublicationIsolation {
+                raw: machine.publish_isolation.as_ref(),
+                effective: machine.effective_isolation.as_ref(),
+            },
             &machine.publish_kinds,
             Some(custody),
             PlacementWorkClass::ReviewChecks,
@@ -488,6 +491,7 @@ mod tests {
             toolchains: toolchains.map(|t| t.iter().map(|s| s.to_string()).collect()),
             role: crate::fleet::MachineRole::General,
             publish_isolation: None,
+            effective_isolation: None,
             publish_kinds: PublicationKind::PUBLISHER_DEFAULT.to_vec(),
         }
     }
@@ -557,6 +561,7 @@ mod tests {
             publisher.publish_isolation = Some(PublishIsolationEvidence {
                 verdict: PublishIsolationVerdict::Pass,
                 measured_at_unix_ms: now - 60_000,
+                windows_owner_gap: None,
                 lines: Vec::new(),
             });
             let fleet = [
@@ -583,6 +588,7 @@ mod tests {
             Some(PublishIsolationEvidence {
                 verdict,
                 measured_at_unix_ms: at,
+                windows_owner_gap: None,
                 lines: Vec::new(),
             })
         };

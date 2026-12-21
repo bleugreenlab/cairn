@@ -1193,6 +1193,7 @@ pub mod resident_callback_testing {
                         page_call_programs: None,
                         github_credential: None,
                         publish_isolation: None,
+                        windows_isolation: None,
                         machine_services: Vec::new(),
                         credential_floor_service_residents: false,
                         resident_output_end: false,

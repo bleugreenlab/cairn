@@ -46,6 +46,7 @@ pub fn executor_health_snapshot(
         liveness_age_ms,
         telemetry_stale,
         advertisement: input.advertisement.clone(),
+        effective_publish_isolation: None,
         admission: input.health.admission.clone(),
         queues: input.health.queues.clone(),
         host: input.health.host.clone(),
@@ -293,6 +294,30 @@ pub fn resident_live_usage(
 use cairn_common::executor_protocol::FleetSnapshot;
 use cairn_common::wire_vocabulary::CellPriority;
 use std::collections::HashSet;
+
+pub fn with_publish_isolation(
+    mut health: ExecutorHealthSnapshot,
+    entry: &crate::connection::ExecutorConnectionState,
+    connections: &HashMap<String, crate::connection::ExecutorConnectionState>,
+    groups: &std::collections::BTreeMap<String, String>,
+    now: u64,
+) -> ExecutorHealthSnapshot {
+    if entry
+        .advertisement
+        .capabilities
+        .publish_isolation
+        .as_ref()
+        .is_some_and(|evidence| evidence.windows_owner_gap.is_some())
+    {
+        health.effective_publish_isolation = Some(crate::publishers::effective_publish_isolation(
+            entry,
+            connections,
+            groups,
+            now,
+        ));
+    }
+    health
+}
 
 impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     pub fn snapshot_with_subscribers(
