@@ -286,7 +286,7 @@ async fn round_document(
     let id = &filing.contribution.contribution_id;
     let branch = filing.contribution.head_ref.clone();
     let approval = crate::execution::review_verdicts::require_approval(
-        &db,
+        db,
         &repo.store,
         &filing.execution_id,
         &filing.project_id,
