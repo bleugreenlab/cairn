@@ -35,3 +35,18 @@ mod test_repo;
 
 pub use crate::config::project_settings::{BatchSizing, SizingSignal};
 pub use ports::note_base_advance;
+
+pub fn install_issue_projection() {
+    cairn_db::storage::merge_queue::on_entry_activity(recompute_issue_projection);
+}
+
+fn recompute_issue_projection<'a>(
+    conn: &'a cairn_db::storage::TrackedConnection,
+    issue_id: &'a str,
+) -> futures_util::future::BoxFuture<'a, cairn_db::storage::DbResult<()>> {
+    Box::pin(async move {
+        crate::transitions::outcome::recompute_issue_status_conn(conn, issue_id)
+            .await
+            .map(|_| ())
+    })
+}

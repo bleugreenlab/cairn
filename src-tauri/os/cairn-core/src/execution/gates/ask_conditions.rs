@@ -346,6 +346,7 @@ async fn defer_inner(
                 .await?;
                 let _ = cairn_db::stored_status::notifications::review_deferred(conn, &ask_id, &id)
                     .await?;
+                crate::transitions::outcome::recompute_issue_status_conn(conn, &issue_id).await?;
                 if let Some(appearance) = appearance {
                     crate::execution::checkpoints::record_remote_gate_decision(
                         conn,
@@ -732,18 +733,22 @@ async fn latch(
                         SET fired_at = ?1, fired_kind = ?2, fired_reason = ?3, delivered_at = ?4
                       WHERE id = ?5 AND fired_at IS NULL
                      RETURNING ask_kind, ask_id,
-                               (SELECT a.created_at FROM artifacts a WHERE a.id = ask_conditions.ask_id)",
+                               (SELECT a.created_at FROM artifacts a WHERE a.id = ask_conditions.ask_id),
+                               issue_id",
                     params![now, kind, reason.as_str(), delivered, id.as_str()],
                 )
                 .await?;
             let latched = match rows.next().await? {
-                Some(row) => Some((row.text(0)?, row.text(1)?, row.opt_i64(2)?)),
+                Some(row) => Some((row.text(0)?, row.text(1)?, row.opt_i64(2)?, row.opt_text(3)?)),
                 None => None,
             };
             drop(rows);
-            let Some((ask_kind, ask_id, written_at)) = latched else {
+            let Some((ask_kind, ask_id, written_at, issue_id)) = latched else {
                 return Ok(false);
             };
+            if let (ASK_KIND_ARTIFACT, Some(issue_id)) = (ask_kind.as_str(), issue_id.as_deref()) {
+                crate::transitions::outcome::recompute_issue_status_conn(conn, issue_id).await?;
+            }
             if let (ASK_KIND_ARTIFACT, Some(written_at)) = (ask_kind.as_str(), written_at) {
                 use cairn_db::stored_status::notifications as stored;
                 let _ = stored::review_deferral_fired(
@@ -1008,14 +1013,44 @@ mod tests {
         assert_eq!(count(&env, WAKES).await, 1, "exactly once");
     }
 
+    async fn attention(env: &Env, issue: &str) -> String {
+        env.db
+            .query_opt_text(
+                "SELECT attention FROM issues WHERE id = ?1",
+                (issue.to_string(),),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn a_deferral_that_can_never_come_true_rewakes_once_with_the_reason() {
         let env = env("ask-conditions-foreclose.db").await;
         pending_plan(&env, "i2", 2).await;
+        env.db
+            .write(|conn| {
+                Box::pin(async move {
+                    crate::transitions::outcome::recompute_issue_status_conn(conn, "i2").await
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(attention(&env, "i2").await, "needs_approval");
         defer_on(&env, "i2", merged(1)).await.unwrap();
+        assert_eq!(
+            attention(&env, "i2").await,
+            "none",
+            "a deferred approval owes nothing until it fires"
+        );
         resolve_issue(&env, 1, "closed").await;
 
         sweep_at(&env.orch, now()).await.unwrap();
+        assert_eq!(
+            attention(&env, "i2").await,
+            "needs_approval",
+            "a fired deferral is owed again"
+        );
         sweep_at(&env.orch, now()).await.unwrap();
         let messages = wake_messages(&env).await;
         assert_eq!(messages.len(), 1, "{messages:?}");

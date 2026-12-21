@@ -90,6 +90,25 @@ impl EntryState {
     }
 }
 
+pub type EntryActivityHook =
+    for<'a> fn(&'a TrackedConnection, &'a str) -> futures_util::future::BoxFuture<'a, DbResult<()>>;
+
+static ENTRY_ACTIVITY: std::sync::OnceLock<EntryActivityHook> = std::sync::OnceLock::new();
+
+// WHY: an issue's stored attention reads whether its PR is actively queued, and the
+// projection that writes it lives above this crate; the hook runs inside the writer's
+// transaction so the issue's attention commits with the entry state that changed it.
+pub fn on_entry_activity(hook: EntryActivityHook) {
+    let _ = ENTRY_ACTIVITY.set(hook);
+}
+
+async fn entry_activity_changed(conn: &TrackedConnection, issue_id: &str) -> DbResult<()> {
+    match ENTRY_ACTIVITY.get() {
+        Some(hook) => hook(conn, issue_id).await,
+        None => Ok(()),
+    }
+}
+
 text_enum!(
     /// Why an entry left the queue without landing or being ejected.
     WithdrawReason {
@@ -899,7 +918,13 @@ async fn set_entry_state_conn(
         reason,
         now_ms,
     )
-    .await
+    .await?;
+    // WHY: a landed PR is still open until the landing receipt resolves it after this
+    // transaction; recomputing here would project needs_approval for an issue about to merge.
+    if entry.state.is_active() != to.is_active() && to != EntryState::Landed {
+        entry_activity_changed(conn, &entry.issue_id).await?;
+    }
+    Ok(())
 }
 
 /// Check an authorized exact head into the queue in its own transaction.
@@ -996,6 +1021,7 @@ pub async fn check_in_tx(conn: &TrackedConnection, entry: &NewEntry) -> DbResult
         entry.now_ms,
     )
     .await?;
+    entry_activity_changed(conn, &entry.issue_id).await?;
     Ok(CheckIn::Inserted(id))
 }
 

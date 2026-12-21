@@ -401,6 +401,7 @@ impl OrchestratorBuilder {
         // Stored status announces on the host's own emitter, as the caches'
         // publications do: an announcement is not a write.
         stored_status_announcements::install(&db, &services.emitter);
+        merge_queue::install_issue_projection();
         let services = Arc::new(Services {
             process: services.process.clone(),
             git: services.git.clone(),

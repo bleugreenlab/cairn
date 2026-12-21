@@ -638,10 +638,53 @@ macro_rules! pending_approval_jobs_sql {
               WHERE j.issue_id = ?1
                 AND EXISTS (SELECT 1 FROM artifacts a WHERE ",
             cairn_db::pending_approval_artifact_sql!(),
-            ")"
+            " AND NOT EXISTS (SELECT 1 FROM ask_conditions c
+                               WHERE c.ask_kind = 'artifact' AND c.ask_id = a.id
+                                 AND c.fired_at IS NULL))"
         )
     };
 }
+
+macro_rules! unqueued_open_merge_requests_sql {
+    () => {
+        "SELECT COUNT(*) FROM merge_requests mr
+          WHERE mr.issue_id = ?1 AND mr.status NOT IN ('merged', 'closed')
+            AND NOT EXISTS (SELECT 1 FROM merge_queue_entries q
+                             WHERE q.project_id = mr.project_id AND q.issue_id = mr.issue_id
+                               AND q.state IN ('queued', 'batched'))"
+    };
+}
+
+macro_rules! owed_blocked_action_runs_sql {
+    () => {
+        "SELECT COUNT(*) FROM action_runs ar
+          WHERE ar.issue_id = ?1 AND ar.status = 'blocked'
+            AND NOT (ar.action_config_id = 'builtin:pr'
+                     AND EXISTS (SELECT 1 FROM merge_queue_entries q
+                                  WHERE q.project_id = ar.project_id AND q.issue_id = ar.issue_id
+                                    AND q.state IN ('queued', 'batched')))"
+    };
+}
+
+pub(crate) const NEEDS_APPROVAL_SQL: &str = concat!(
+    "SELECT (",
+    pending_approval_jobs_sql!(),
+    ")
+      + (",
+    owed_blocked_action_runs_sql!(),
+    ")
+      + (SELECT COUNT(*)
+         FROM condition_evaluations ce
+         JOIN executions e ON e.id = ce.execution_id
+         WHERE e.issue_id = ?1 AND ",
+    cairn_db::live_execution_sql!(),
+    " AND ",
+    cairn_db::still_blocked_condition_sql!(),
+    ")
+      + (",
+    unqueued_open_merge_requests_sql!(),
+    ")"
+);
 
 async fn issue_progress_attention(
     conn: &cairn_db::storage::TrackedConnection,
@@ -722,33 +765,21 @@ async fn issue_progress_attention(
         conn,
         issue_id,
         // WHY: counts jobs by cairn_db's pending-approval census rule, not by status, so the
-        // issue needs approval exactly when the approvals list shows one.
-        concat!(
-            "SELECT (",
-            pending_approval_jobs_sql!(),
-            ")
-              + (SELECT COUNT(*) FROM action_runs WHERE issue_id = ?1 AND status = 'blocked')
-              + (SELECT COUNT(*)
-                 FROM condition_evaluations ce
-                 JOIN executions e ON e.id = ce.execution_id
-                 WHERE e.issue_id = ?1 AND ",
-            cairn_db::live_execution_sql!(),
-            " AND ",
-            cairn_db::still_blocked_condition_sql!(),
-            ")
-              + (SELECT COUNT(*) FROM merge_requests WHERE issue_id = ?1 AND status NOT IN ('merged', 'closed'))"
-        ),
+        // issue needs approval when the approvals list shows one that is owed now. A deferred
+        // version is listed but owes nothing until its deferral fires, and an open PR the merge
+        // queue holds (queued or batched) is already approved; neither needs anyone.
+        NEEDS_APPROVAL_SQL,
     )
     .await?
         > 0
     {
         IssueAttention::NeedsApproval
     } else if issue_count(
-            conn,
-            issue_id,
-            "SELECT COUNT(*) FROM jobs WHERE issue_id = ?1 AND status IN ('idle', 'blocked')",
-        )
-        .await?
+        conn,
+        issue_id,
+        "SELECT COUNT(*) FROM jobs WHERE issue_id = ?1 AND status IN ('idle', 'blocked')",
+    )
+    .await?
         > 0
     {
         IssueAttention::Idle
@@ -1183,8 +1214,49 @@ mod tests {
                     line.contains("COVERING INDEX"),
                     "an artifact row is read:\n{plan}"
                 ),
+                Some("c") => assert!(
+                    line.contains("idx_ask_conditions_open") && !line.contains("SCAN"),
+                    "the deferral probe does not seek the open-condition index:\n{plan}"
+                ),
                 _ => {}
             }
+        }
+        assert!(plan.contains("idx_ask_conditions_open"), "{plan}");
+    }
+
+    #[tokio::test]
+    async fn the_pr_approval_counts_seek_the_active_queue_entry() {
+        let db = migrated_db().await;
+        for (sql, index) in [
+            (
+                concat!("EXPLAIN QUERY PLAN ", unqueued_open_merge_requests_sql!()),
+                "idx_mr_issue",
+            ),
+            (
+                concat!("EXPLAIN QUERY PLAN ", owed_blocked_action_runs_sql!()),
+                "idx_action_runs_issue_id",
+            ),
+        ] {
+            let plan = db
+                .read(move |conn| {
+                    Box::pin(async move {
+                        let mut rows = conn.query(sql, ("i",)).await?;
+                        let mut plan = Vec::new();
+                        while let Some(row) = rows.next().await? {
+                            plan.push(row.text(3)?);
+                        }
+                        Ok(plan.join("\n"))
+                    })
+                })
+                .await
+                .unwrap();
+            assert!(!plan.contains("AUTOMATIC"), "{plan}");
+            assert!(!plan.contains("SCAN"), "{plan}");
+            assert!(plan.contains(index), "{plan}");
+            assert!(
+                plan.contains("idx_merge_queue_entries_one_active"),
+                "{plan}"
+            );
         }
     }
 
