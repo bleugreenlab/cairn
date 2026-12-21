@@ -1,0 +1,25 @@
+{
+  "description": "Derived from the v203 frame. Version 204 adds exact scratch input admission and its typed refusal; neither changes this frame.",
+  "frame": {
+    "type": "result",
+    "request_id": "request-v198",
+    "attempt_id": "attempt-v198",
+    "outcome": {
+      "status": "completed",
+      "request_id": "request-v198",
+      "attempt_id": "attempt-v198",
+      "exit_code": 0,
+      "output": "[{\"header\":\"cargo test\",\"body\":\"test result: ok. 3 passed\",\"succeeded\":true,\"suspended\":false,\"images\":[],\"exitCode\":0,\"timedOut\":false,\"startedAtUnixMs\":10,\"finishedAtUnixMs\":30,\"durationMs\":20,\"environmentFingerprint\":\"env-v198\",\"verdictPlatform\":\"linux\",\"verdictArch\":\"x86_64\"}]",
+      "timed_out": false,
+      "metadata": {
+        "executorId": "e",
+        "executorDeviceId": "d",
+        "executorConnectionGeneration": 1,
+        "slotId": "s",
+        "cellEpoch": 2,
+        "startedAtUnixMs": 3,
+        "finishedAtUnixMs": 4
+      }
+    }
+  }
+}

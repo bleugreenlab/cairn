@@ -3613,11 +3613,11 @@ async fn an_executor_role_patch_is_described_applied_and_validated() {
         false,
     )
     .await
-    .unwrap_or_else(|failure| panic!("{}", failure.error));
+    .expect_err("the inference-only role requires enrollment");
     assert_eq!(
         orch.fleet
             .machine_role(cairn_core::internal::fleet::COLOCATED_EXECUTOR_ID),
-        cairn_core::internal::fleet::MachineRole::InferenceOnly
+        cairn_core::internal::fleet::MachineRole::General
     );
 
     dispatch_resource_change(

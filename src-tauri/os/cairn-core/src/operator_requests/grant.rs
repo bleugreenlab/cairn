@@ -753,9 +753,9 @@ mod tests {
 
     #[test]
     fn an_unobservable_account_is_refused() {
-        let overridden = live(
-            Err("the environment variable GH_TOKEN carries a token that overrides gh's own configuration"),
-        );
+        let reason =
+            "the environment variable GH_TOKEN carries a token that overrides gh's own configuration";
+        let overridden = live(Err(reason));
         let refused = resolve_reach(
             &overridden,
             &executor(),

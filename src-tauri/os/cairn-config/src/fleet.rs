@@ -234,6 +234,15 @@ impl Default for ObjectMirrorSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InferenceHostBinding {
+    pub general_device_id: String,
+    pub inference_executor_id: String,
+    pub inference_device_id: String,
+    pub host_identity: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetConfig {
@@ -259,6 +268,8 @@ pub struct FleetConfig {
     pub remote_executors: BTreeMap<String, RemoteExecutorConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remote_host_identities: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inference_host_bindings: BTreeMap<String, InferenceHostBinding>,
     #[serde(default, skip_serializing_if = "MachineServicesConfig::is_empty")]
     pub machine_services: MachineServicesConfig,
     #[serde(default, rename = "desktopAutomation", skip_serializing)]
@@ -617,6 +628,8 @@ pub struct RemoteExecutorDeclaration {
     pub role: MachineRole,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publish_kinds: Vec<PublicationKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inference_host: Option<String>,
 }
 
 impl RemoteExecutorDeclaration {
@@ -986,6 +999,17 @@ impl FleetConfig {
         {
             return Err(PUBLISH_ONLY_IS_FIXED.to_string());
         }
+        let fixed_inference = self
+            .inference_host_bindings
+            .values()
+            .any(|binding| binding.inference_executor_id == Self::executor_id_for_key(executor_id));
+        if current != role
+            && (role == MachineRole::InferenceOnly
+                || (current == MachineRole::InferenceOnly
+                    && (fixed_inference || role != MachineRole::General)))
+        {
+            return Err("inferenceOnly is fixed at enrolment: enrol a dedicated inference account with --role inferenceOnly. An unpaired legacy inferenceOnly executor can return to general.".into());
+        }
         Ok(self.set_machine_role(executor_id, role))
     }
 
@@ -1049,6 +1073,86 @@ impl FleetConfig {
             .iter()
             .map(|(key, kinds)| (Self::executor_id_for_key(key), kinds.clone()))
             .collect()
+    }
+
+    pub fn record_inference_host(
+        &mut self,
+        general: &RemoteExecutorConfig,
+        inference: &RemoteExecutorConfig,
+        host_identity: String,
+    ) -> Result<(), String> {
+        let general_id = &general.executor_id;
+        let inference_id = &inference.executor_id;
+        let group = self
+            .host_memory_groups
+            .values_mut()
+            .find(|group| group.member_executor_ids.contains(general_id));
+        if let Some(group) = group {
+            if !group.member_executor_ids.contains(inference_id) {
+                group.member_executor_ids.push(inference_id.clone());
+            }
+        } else {
+            let key = (1..)
+                .map(|index| format!("inference-host-{index}"))
+                .find(|key| !self.host_memory_groups.contains_key(key))
+                .expect("a finite fleet leaves an unused group key");
+            self.host_memory_groups.insert(
+                key,
+                HostMemoryGroup {
+                    member_executor_ids: vec![general_id.clone(), inference_id.clone()],
+                    this_runner_is_admission_authority: true,
+                },
+            );
+        }
+        self.validate_host_memory_groups()?;
+        self.inference_host_bindings.insert(
+            general_id.clone(),
+            InferenceHostBinding {
+                general_device_id: general.device_id.clone(),
+                inference_executor_id: inference_id.clone(),
+                inference_device_id: inference.device_id.clone(),
+                host_identity,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn rollback_inference_host(&mut self, inference_id: &str) {
+        let before = self.inference_host_bindings.len();
+        self.inference_host_bindings
+            .retain(|_, binding| binding.inference_executor_id != inference_id);
+        if before != self.inference_host_bindings.len() {
+            self.host_memory_groups.retain(|_, group| {
+                group.member_executor_ids.retain(|id| id != inference_id);
+                group.member_executor_ids.len() >= 2
+            });
+        }
+    }
+
+    pub fn bound_inference_executor(&self, host: &str) -> Result<Option<&str>, String> {
+        let Some(binding) = self.inference_host_bindings.get(host) else {
+            return Ok(None);
+        };
+        let inference = binding.inference_executor_id.as_str();
+        let matches_enrollment = |id: &str, device: &str| {
+            self.remote_executors
+                .get(id)
+                .is_some_and(|config| config.device_id == device && config.platform.os() == "linux")
+                && self.remote_host_identities.get(id) == Some(&binding.host_identity)
+        };
+        if host == inference
+            || binding.host_identity.is_empty()
+            || binding.general_device_id == binding.inference_device_id
+            || !matches_enrollment(host, &binding.general_device_id)
+            || !matches_enrollment(inference, &binding.inference_device_id)
+            || self.machine_role(host) != MachineRole::General
+            || self.machine_role(inference) != MachineRole::InferenceOnly
+        {
+            return Err(format!(
+                "inference enrollment binding for {host} is no longer valid"
+            ));
+        }
+        Ok(Some(inference))
     }
 
     pub fn enrolled_host_identities(&self) -> BTreeMap<String, String> {
@@ -1365,6 +1469,7 @@ impl Default for FleetConfig {
             executor_policies: HashMap::new(),
             remote_executors: BTreeMap::new(),
             remote_host_identities: BTreeMap::new(),
+            inference_host_bindings: BTreeMap::new(),
             machine_services: MachineServicesConfig::default(),
             legacy_desktop_automation: None,
             executor_listener: None,
@@ -1419,6 +1524,40 @@ mod tests {
             },
         );
         config
+    }
+
+    #[test]
+    fn inference_host_binding_is_not_inferred_or_inherited() {
+        let mut config = host_memory_fixture();
+        for id in ["account-a", "account-b"] {
+            config.remote_executors.get_mut(id).unwrap().platform = RemotePlatform::LinuxX86_64;
+            config
+                .remote_host_identities
+                .insert(id.into(), "host".into());
+        }
+        config.set_machine_role("account-b", MachineRole::InferenceOnly);
+        assert_eq!(config.bound_inference_executor("account-a"), Ok(None));
+        config.inference_host_bindings.insert(
+            "account-a".into(),
+            InferenceHostBinding {
+                general_device_id: "account-a-device".into(),
+                inference_executor_id: "account-b".into(),
+                inference_device_id: "account-b-device".into(),
+                host_identity: "host".into(),
+            },
+        );
+        assert_eq!(
+            config.bound_inference_executor("account-a"),
+            Ok(Some("account-b"))
+        );
+        config
+            .remote_executors
+            .get_mut("account-b")
+            .unwrap()
+            .device_id = "replacement".into();
+        assert!(config.bound_inference_executor("account-a").is_err());
+        config.remote_executors.remove("account-b");
+        assert!(config.bound_inference_executor("account-a").is_err());
     }
 
     #[test]
@@ -1576,11 +1715,17 @@ mod tests {
                 Err(PUBLISH_ONLY_IS_FIXED.to_string()),
                 "{role:?}"
             );
-            assert_eq!(
-                config.change_machine_role("dev", role).map(|_| ()),
-                Ok(()),
-                "{role:?}"
-            );
+            if role == MachineRole::InferenceOnly {
+                assert!(config.change_machine_role("dev", role).is_err());
+                config.set_machine_role("inference", role);
+                assert_eq!(config.change_machine_role("inference", role), Ok(false));
+                assert_eq!(
+                    config.change_machine_role("inference", MachineRole::General),
+                    Ok(true)
+                );
+            } else {
+                assert_eq!(config.change_machine_role("dev", role).map(|_| ()), Ok(()));
+            }
             assert_eq!(
                 config.change_machine_role("dev", MachineRole::PublishOnly),
                 Err(PUBLISH_ONLY_IS_FIXED.to_string()),

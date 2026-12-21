@@ -8,47 +8,7 @@ use std::process::{Output, Stdio};
 #[derive(clap::Subcommand, Clone, Debug)]
 pub(crate) enum ExecutorCommand {
     /// Enroll and attach an SSH-reachable executor.
-    Add {
-        /// SSH target in user@host form.
-        target: String,
-        #[arg(long)]
-        binary_path: Option<String>,
-        #[arg(long)]
-        remote_home: Option<String>,
-        #[arg(long)]
-        executor_id: Option<String>,
-        #[arg(long)]
-        device_id: Option<String>,
-        #[arg(long)]
-        display_name: Option<String>,
-        /// Restrict this executor to a project key. Repeat for multiple projects.
-        #[arg(long = "project")]
-        projects: Vec<String>,
-        /// Extra argument passed to ssh. Repeat once per argument.
-        #[arg(long = "ssh-arg", allow_hyphen_values = true)]
-        extra_ssh_args: Vec<String>,
-        /// What the machine is for. Omitted means general for a new machine
-        /// and the role it already holds for one enrolled again.
-        #[arg(
-            long,
-            value_parser = clap::builder::PossibleValuesParser::new(
-                cairn_common::executor_protocol::MachineRole::ALL
-                    .map(cairn_common::executor_protocol::MachineRole::as_str)
-            )
-        )]
-        role: Option<String>,
-        /// What a publishOnly machine publishes, comma-separated. Omitted
-        /// means executor,toolPin; fixed at enrolment like the role.
-        #[arg(
-            long,
-            value_delimiter = ',',
-            value_parser = clap::builder::PossibleValuesParser::new(
-                cairn_common::executor_protocol::PublicationKind::ALL
-                    .map(cairn_common::executor_protocol::PublicationKind::as_str)
-            )
-        )]
-        publish_kinds: Vec<String>,
-    },
+    Add(Box<ExecutorAddArgs>),
     /// Tear down an executor and revoke its enrollment, by public name.
     Remove {
         name: String,
@@ -70,6 +30,52 @@ pub(crate) enum ExecutorCommand {
     Rename { name: String, new_name: String },
     /// List configured remote executors and their live fleet status.
     List,
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(crate) struct ExecutorAddArgs {
+    /// SSH target in user@host form.
+    pub(crate) target: String,
+    #[arg(long)]
+    binary_path: Option<String>,
+    #[arg(long)]
+    remote_home: Option<String>,
+    #[arg(long)]
+    executor_id: Option<String>,
+    #[arg(long)]
+    device_id: Option<String>,
+    #[arg(long)]
+    display_name: Option<String>,
+    /// Restrict this executor to a project key. Repeat for multiple projects.
+    #[arg(long = "project")]
+    pub(crate) projects: Vec<String>,
+    /// Extra argument passed to ssh. Repeat once per argument.
+    #[arg(long = "ssh-arg", allow_hyphen_values = true)]
+    pub(crate) extra_ssh_args: Vec<String>,
+    /// What the machine is for. Omitted means general for a new machine
+    /// and the role it already holds for one enrolled again.
+    #[arg(
+        long,
+        value_parser = clap::builder::PossibleValuesParser::new(
+            cairn_common::executor_protocol::MachineRole::ALL
+                .map(cairn_common::executor_protocol::MachineRole::as_str)
+        )
+    )]
+    role: Option<String>,
+    /// What a publishOnly machine publishes, comma-separated. Omitted
+    /// means executor,toolPin; fixed at enrolment like the role.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_parser = clap::builder::PossibleValuesParser::new(
+            cairn_common::executor_protocol::PublicationKind::ALL
+                .map(cairn_common::executor_protocol::PublicationKind::as_str)
+        )
+    )]
+    publish_kinds: Vec<String>,
+    /// Enrollment ID of the General executor on the same Linux host.
+    #[arg(long)]
+    inference_host: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -337,6 +343,8 @@ struct AddRequest {
     role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     publish_kinds: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inference_host: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -474,7 +482,10 @@ fn parse_target(target: &str) -> Result<(String, String), String> {
 }
 
 fn add_request(command: ExecutorCommand) -> Result<AddRequest, String> {
-    let ExecutorCommand::Add {
+    let ExecutorCommand::Add(args) = command else {
+        unreachable!()
+    };
+    let ExecutorAddArgs {
         target,
         binary_path,
         remote_home,
@@ -485,10 +496,8 @@ fn add_request(command: ExecutorCommand) -> Result<AddRequest, String> {
         extra_ssh_args,
         role,
         publish_kinds,
-    } = command
-    else {
-        unreachable!()
-    };
+        inference_host,
+    } = *args;
     let (ssh_user, host) = parse_target(&target)?;
     let publisher = cairn_common::executor_protocol::MachineRole::PublishOnly.as_str();
     if !publish_kinds.is_empty() && role.as_deref() != Some(publisher) {
@@ -508,13 +517,14 @@ fn add_request(command: ExecutorCommand) -> Result<AddRequest, String> {
         extra_ssh_args,
         role,
         publish_kinds: (!publish_kinds.is_empty()).then_some(publish_kinds),
+        inference_host,
     })
 }
 
 pub(crate) async fn run(command: ExecutorCommand) -> bool {
     let client = InvokeClient::from_environment();
     let result = match command {
-        command @ ExecutorCommand::Add { .. } => {
+        command @ ExecutorCommand::Add(_) => {
             let request = match add_request(command) {
                 Ok(request) => request,
                 Err(error) => return emit_error("add", &error),
@@ -658,7 +668,7 @@ mod tests {
 
     #[test]
     fn parses_target_and_builds_minimal_unrestricted_request() {
-        let request = add_request(ExecutorCommand::Add {
+        let request = add_request(ExecutorCommand::Add(Box::new(ExecutorAddArgs {
             target: "dev@builder.local".into(),
             binary_path: None,
             remote_home: None,
@@ -669,7 +679,8 @@ mod tests {
             extra_ssh_args: vec![],
             role: None,
             publish_kinds: vec![],
-        })
+            inference_host: None,
+        })))
         .unwrap();
         assert_eq!(request.host, "builder.local");
         assert_eq!(request.ssh_user, "dev");
@@ -782,7 +793,7 @@ mod tests {
 
     #[test]
     fn preserves_spaced_ssh_username_as_one_target_component() {
-        let request = add_request(ExecutorCommand::Add {
+        let request = add_request(ExecutorCommand::Add(Box::new(ExecutorAddArgs {
             target: "dell workstation@192.168.1.18".into(),
             binary_path: None,
             remote_home: None,
@@ -793,7 +804,8 @@ mod tests {
             extra_ssh_args: vec!["-4".into()],
             role: None,
             publish_kinds: vec![],
-        })
+            inference_host: None,
+        })))
         .unwrap();
         assert_eq!(request.ssh_user, "dell workstation");
         assert_eq!(request.host, "192.168.1.18");
@@ -914,7 +926,7 @@ mod tests {
 
     #[test]
     fn non_interactive_guidance_names_exact_copy_and_retry_commands() {
-        let request = add_request(ExecutorCommand::Add {
+        let request = add_request(ExecutorCommand::Add(Box::new(ExecutorAddArgs {
             target: "dev@builder.local".into(),
             binary_path: None,
             remote_home: None,
@@ -925,14 +937,15 @@ mod tests {
             extra_ssh_args: vec![],
             role: None,
             publish_kinds: vec![],
-        })
+            inference_host: None,
+        })))
         .unwrap();
         assert_eq!(ssh_copy_id_guidance(&request), "SSH key authentication is not ready for dev@builder.local. Run `ssh-copy-id dev@builder.local`, then re-run `cairn executor add dev@builder.local`. Verify the SSH username if the copy command rejects it.");
     }
 
     #[test]
     fn copy_id_uses_the_same_custom_ssh_endpoint() {
-        let request = add_request(ExecutorCommand::Add {
+        let request = add_request(ExecutorCommand::Add(Box::new(ExecutorAddArgs {
             target: "dev@builder.local".into(),
             binary_path: None,
             remote_home: None,
@@ -943,7 +956,8 @@ mod tests {
             extra_ssh_args: vec!["-p".into(), "2222".into(), "-J".into(), "jump host".into()],
             role: None,
             publish_kinds: vec![],
-        })
+            inference_host: None,
+        })))
         .unwrap();
         assert_eq!(
             ssh_copy_id_command(&request),

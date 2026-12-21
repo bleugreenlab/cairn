@@ -290,7 +290,7 @@ pub(crate) const EXECUTOR_CONTRACT: ResourceContract =
         name: "Executor",
         description: "Compact operational status for one enrolled machine: identity and platform, link/build/protocol state, placement telemetry, admission and queue state, occupancy, and every drain record with its owner. write patches its configuration (public name, runtime policy, drain, role, machine services, storage roots); delete removes it and revokes its enrollment, refused while work remains unless confirm:true. Design: docs/executor.md.",
         read_projections: &[
-            ProjectionSpec { key: "view", values: "placements (compact decision list) | placement (one full decision; requires request) | attach-log (full latest attach-session diagnostic) | storage (volumes, owned bytes by category, storage guard, verdict, pressure and reclamation only)" },
+            ProjectionSpec { key: "view", values: "placements (compact decision list) | placement (one full decision; requires request) | attach-log (full latest attach-session diagnostic) | storage (volumes, owned bytes by category, storage guard, verdict, pressure and reclamation only) | inference-containment (Markdown; reads the latest paired Linux containment observation)" },
             ProjectionSpec { key: "request", values: "request id from view=placements; valid with view=placement" },
             ProjectionSpec { key: "format", values: "json (typed projection of the page's facts, or with view=storage of its storage slice; addressed by name, never by executor or device id)" },
         ],

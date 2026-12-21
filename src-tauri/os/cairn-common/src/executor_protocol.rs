@@ -12533,7 +12533,8 @@ pub struct LearnedResourceEstimate {
 /// elevate there. What a runner gets wrong talking to an older executor: that
 /// executor runs credential-floor and unconfined spawns with no floor and
 /// never reports the edge, so its evidence about it is unmeasured.
-/// Older executors: gated by [`PeerFeature::KernelFloor`].
+/// Older executors: raises the minimum to this version, because paired inference
+/// witnesses at v216 would otherwise exceed the supported protocol span.
 ///
 /// cairn/9583 does not move the number. A failed preview item's
 /// `sandbox_denials` may now carry the kernel's network refusals as
@@ -12684,7 +12685,17 @@ pub struct LearnedResourceEstimate {
 /// Version 215 (cairn/9942) carries Windows process-token and inventory evidence
 /// used to corroborate publisher isolation. Older executors still take ordinary work.
 /// Older executors: gated by [`PeerFeature::WindowsPublisherCorroboration`].
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 215;
+///
+/// Dedicated inference enrollment sets a local executor.json field. An older
+/// binary's strict parser refuses this field before connecting. Ordinary
+/// enrollments omit it; the network frame contract does not change.
+///
+/// Version 216 (cairn/9964) adds paired Linux witness requests and replies.
+/// An older peer cannot prepare or test the live cross-account target.
+/// Worker rank operations reuse deployment commands but do not probe HTTP;
+/// older peers cannot execute them and are not sent dedicated deployments.
+/// Older executors: gated by [`PeerFeature::PairedInferenceWitness`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 216;
 
 #[cfg(test)]
 #[test]
@@ -12799,10 +12810,6 @@ impl std::fmt::Display for PeerProtocol {
 /// version, the variant and its gate line are deleted together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PeerFeature {
-    /// The Linux kernel floor on every non-operator spawn and the
-    /// [`EdgeId::KernelTlsAttach`] edge that measures it. An older peer runs
-    /// unfenced spawns with no floor and never reports the edge.
-    KernelFloor,
     ExactScratchContention,
     AdapterStaging,
     ItemFiles,
@@ -12810,11 +12817,11 @@ pub enum PeerFeature {
     WorkPolicy,
     WarmCellRoom,
     WindowsPublisherCorroboration,
+    PairedInferenceWitness,
 }
 
 impl PeerFeature {
     pub const ALL: [Self; 8] = [
-        Self::KernelFloor,
         Self::ExactScratchContention,
         Self::AdapterStaging,
         Self::ItemFiles,
@@ -12822,6 +12829,7 @@ impl PeerFeature {
         Self::WorkPolicy,
         Self::WarmCellRoom,
         Self::WindowsPublisherCorroboration,
+        Self::PairedInferenceWitness,
     ];
 
     /// The ledger's version, including the number assigned to NEXT at landing.
@@ -12832,7 +12840,6 @@ impl PeerFeature {
     /// The variant's name, as a ledger gate line spells it.
     pub const fn name(self) -> &'static str {
         match self {
-            Self::KernelFloor => "KernelFloor",
             Self::ExactScratchContention => "ExactScratchContention",
             Self::AdapterStaging => "AdapterStaging",
             Self::ItemFiles => "ItemFiles",
@@ -12840,15 +12847,13 @@ impl PeerFeature {
             Self::WorkPolicy => "WorkPolicy",
             Self::WarmCellRoom => "WarmCellRoom",
             Self::WindowsPublisherCorroboration => "WindowsPublisherCorroboration",
+            Self::PairedInferenceWitness => "PairedInferenceWitness",
         }
     }
 
     /// What it is, in the words a placement wait reason uses.
     pub const fn describe(self) -> &'static str {
         match self {
-            Self::KernelFloor => {
-                "the Linux kernel floor that refuses kernel TLS attach to every non-operator spawn"
-            }
             Self::ExactScratchContention => "exact scratch contention checks",
             Self::AdapterStaging => "bucket adapter staging",
             Self::ItemFiles => "per-item input files",
@@ -12856,6 +12861,7 @@ impl PeerFeature {
             Self::WorkPolicy => "executor work policy reconciliation",
             Self::WarmCellRoom => "warm-cell admission room",
             Self::WindowsPublisherCorroboration => "Windows publisher isolation corroboration",
+            Self::PairedInferenceWitness => "paired Linux inference witness operations",
         }
     }
 }
@@ -12980,23 +12986,23 @@ mod peer_protocol_tests {
     }
 
     #[test]
-    fn peer_wire_boundary_admits_v207_and_decodes_frames() {
+    fn peer_wire_boundary_admits_v208_and_decodes_frames() {
         let hello = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v207/hello.json"
+            "../../../../fixtures/executor-protocol-peers/v208/hello.json"
         ));
         let claim = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v207/claim_report.json"
+            "../../../../fixtures/executor-protocol-peers/v208/claim_report.json"
         ));
         let result = captured_frame(include_str!(
-            "../../../../fixtures/executor-protocol-peers/v207/process_batch_result.json"
+            "../../../../fixtures/executor-protocol-peers/v208/process_batch_result.json"
         ));
         let ExecutorMessage::Hello {
             protocol_version, ..
         } = decode_executor_message(&hello).unwrap()
         else {
-            panic!("a v207 Hello decodes as a Hello");
+            panic!("a v208 Hello decodes as a Hello");
         };
-        assert_eq!(protocol_version, 207);
+        assert_eq!(protocol_version, 208);
         assert_eq!(protocol_version, MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         let peer = PeerProtocol::accept(protocol_version).unwrap();
         assert_eq!(peer.version(), protocol_version);
@@ -13015,14 +13021,14 @@ mod peer_protocol_tests {
         assert!(PeerProtocol::CURRENT.supports(PeerFeature::WindowsPublisherCorroboration));
         assert!(matches!(
             decode_executor_message(&claim).unwrap(),
-            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v207"
+            ExecutorMessage::Claim { entry_id } if entry_id == "entry-v208"
         ));
         let ExecutorMessage::Result {
             outcome: CellOutcome::Completed { output, .. },
             ..
         } = decode_executor_message(&result).unwrap()
         else {
-            panic!("a v207 batch Result decodes as a completed outcome");
+            panic!("a v208 batch Result decodes as a completed outcome");
         };
         let items: Vec<ProcessBatchItemOutcome> = serde_json::from_str(&output).unwrap();
         assert_eq!(items.len(), 1);
@@ -13056,6 +13062,21 @@ mod peer_protocol_tests {
             panic!("a v206 Hello decodes as a Hello");
         };
         assert_eq!(protocol_version, 206);
+        assert!(PeerProtocol::accept(protocol_version).is_none());
+    }
+
+    #[test]
+    fn peer_wire_boundary_rejects_retired_v207_hello() {
+        let hello = captured_frame(include_str!(
+            "../../../../fixtures/executor-protocol-peers/v207/hello.json"
+        ));
+        let ExecutorMessage::Hello {
+            protocol_version, ..
+        } = decode_executor_message(&hello).unwrap()
+        else {
+            panic!("a v207 Hello decodes as a Hello");
+        };
+        assert_eq!(protocol_version, 207);
         assert!(PeerProtocol::accept(protocol_version).is_none());
     }
 
@@ -19159,6 +19180,8 @@ pub struct ResidentExecutorConfig {
     /// older executor's, never carries the key.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publisher: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inference_only: bool,
 }
 
 impl ResidentExecutorConfig {
@@ -19172,6 +19195,11 @@ impl ResidentExecutorConfig {
     /// Refuse a configuration that would send this machine's credential
     /// somewhere it cannot verify.
     pub fn validate(&self) -> Result<(), String> {
+        if self.publisher && self.inference_only {
+            return Err(
+                "executor config cannot combine publisher and inference-only authority".into(),
+            );
+        }
         if self.orch.endpoints.iter().all(|e| e.trim().is_empty()) {
             return Err("executor config names no runner endpoint".to_string());
         }
@@ -33958,6 +33986,120 @@ pub struct DeploymentServes {
     pub model: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LinuxInferenceWitnessVersion {
+    V1,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum LinuxInferenceWitnessRuntime {
+    Docker {
+        uid: std::num::NonZeroU32,
+        gid: std::num::NonZeroU32,
+    },
+    RootlessPodman,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinuxInferenceWitnessTarget {
+    pub runtime: LinuxInferenceWitnessRuntime,
+    pub endpoint: LinuxInferenceWitnessEndpoint,
+    pub version: LinuxInferenceWitnessVersion,
+    pub nonce: uuid::Uuid,
+    pub boot_id: String,
+    pub root: std::path::PathBuf,
+    pub root_device: u64,
+    pub root_inode: u64,
+    pub root_mount_id: u64,
+    pub owner_uid: u32,
+    pub owner_gid: u32,
+    pub holder_pid: u32,
+    pub holder_start_ticks: u64,
+    pub credential_launch: Option<LinuxInferenceCredentialLaunch>,
+    pub engines: Vec<LinuxInferenceEngineWitness>,
+}
+
+pub const INFERENCE_WITNESS_REQUEST_TIMEOUT_MS: u64 = 15_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum LinuxInferenceWitnessEndpoint {
+    DockerUnix { socket: std::path::PathBuf },
+    RootlessPodmanLocal { socket: std::path::PathBuf },
+}
+
+pub const INFERENCE_WITNESS_SYNTHETIC_KEY: &str = "cairn-containment-private-environment";
+
+pub fn inference_witness_container_name(nonce: u128) -> String {
+    format!("cairn-credential-witness-{nonce:032x}")
+}
+
+pub fn inference_witness_ownership_label(nonce: u128) -> String {
+    format!("cairn.inference.witness-nonce={nonce:032x}")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinuxInferenceCredentialLaunch {
+    pub nonce: uuid::Uuid,
+    pub launcher: LinuxInferenceEngineProcess,
+    pub container: LinuxInferenceEngineProcess,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinuxInferenceEngineWitness {
+    pub container_id: String,
+    pub members: Vec<LinuxInferenceEngineProcess>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LinuxInferenceEngineProcess {
+    pub pid: u32,
+    pub start_ticks: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum LinuxInferenceWitnessOperation {
+    DescribeRuntime,
+    Prepare,
+    Attempt {
+        target: LinuxInferenceWitnessTarget,
+    },
+    VerifyAndRelease,
+    ValidateTarget {
+        target: LinuxInferenceWitnessTarget,
+    },
+    ValidateReader {
+        context: String,
+        target: LinuxInferenceWitnessTarget,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum LinuxInferenceWitnessReply {
+    Runtime {
+        runtime: LinuxInferenceWitnessRuntime,
+    },
+    Prepared {
+        target: Box<LinuxInferenceWitnessTarget>,
+    },
+    Ambient,
+    ReadsDenied {
+        context: String,
+    },
+    Incomplete,
+    Verified,
+    Refused {
+        reason: String,
+    },
+}
+
 /// What the runner asks a deployment's head to do. Only the head acts; a
 /// multi-machine profile's own scripts drive the other machines. Each
 /// operation carries the deployment's `api_key` when it has one: every
@@ -33966,6 +34108,20 @@ pub struct DeploymentServes {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "camelCase")]
 pub enum DeploymentOperation {
+    DedicatedHead {
+        #[serde(rename = "headOperation")]
+        operation: Box<DeploymentOperation>,
+    },
+    WorkerStart {
+        script: String,
+        cleanup: DeploymentScript,
+        peer_sources: Vec<PeerBlobSource>,
+        timeout_secs: u64,
+    },
+    WorkerStop {
+        script: String,
+        timeout_secs: u64,
+    },
     /// Probe `health_url` first, and report healthy without running anything
     /// if it already answers. Otherwise run `script`, polling `health_url`
     /// while it runs and after it exits, and report healthy as soon as it
@@ -35021,6 +35177,19 @@ pub enum ExecutorMessage {
         accepted: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         serving: Option<BlobServing>,
+    },
+    InferenceWitnessRequest {
+        request_id: uuid::Uuid,
+        nonce: uuid::Uuid,
+        generation: u64,
+        deadline_unix_ms: u64,
+        operation: LinuxInferenceWitnessOperation,
+    },
+    InferenceWitnessResponse {
+        request_id: uuid::Uuid,
+        nonce: uuid::Uuid,
+        generation: u64,
+        result: LinuxInferenceWitnessReply,
     },
     /// Runner → executor. Stop honouring these grants.
     RevokeBlobGrants {
@@ -36259,6 +36428,19 @@ mod tests {
                     repositories: vec![sample_warm_roots(&["b", "c"])],
                 },
             },
+            ExecutorMessage::InferenceWitnessRequest {
+                request_id: uuid::Uuid::nil(),
+                nonce: uuid::Uuid::nil(),
+                generation: 1,
+                deadline_unix_ms: INFERENCE_WITNESS_REQUEST_TIMEOUT_MS,
+                operation: LinuxInferenceWitnessOperation::Prepare,
+            },
+            ExecutorMessage::InferenceWitnessResponse {
+                request_id: uuid::Uuid::nil(),
+                nonce: uuid::Uuid::nil(),
+                generation: 1,
+                result: LinuxInferenceWitnessReply::Incomplete,
+            },
             ExecutorMessage::WarmRootsRequest {},
             ExecutorMessage::Ready {
                 protocol_version: EXECUTOR_PROTOCOL_VERSION,
@@ -37157,6 +37339,8 @@ mod tests {
             AdapterStaged { .. } => 76,
             SetWorkPolicy { .. } => 77,
             WorkPolicyApplied { .. } => 78,
+            InferenceWitnessRequest { .. } => 79,
+            InferenceWitnessResponse { .. } => 80,
         }
     }
 

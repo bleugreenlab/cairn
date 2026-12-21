@@ -2997,7 +2997,13 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 deployment,
                 phase,
             } => {
-                self.deliver_deployment_report(executor_id, command_id, deployment, phase);
+                self.deliver_deployment_report(
+                    executor_id,
+                    generation,
+                    command_id,
+                    deployment,
+                    phase,
+                );
                 false
             }
             ExecutorMessage::WeightHoldings {
@@ -3007,6 +3013,23 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 roots,
             } => {
                 self.record_weight_holdings(executor_id, files, refs, local, roots);
+                false
+            }
+            ExecutorMessage::InferenceWitnessResponse {
+                request_id,
+                nonce,
+                generation: reported_generation,
+                result,
+            } => {
+                if reported_generation == generation {
+                    self.deliver_inference_witness(
+                        executor_id,
+                        generation,
+                        request_id,
+                        nonce,
+                        result,
+                    );
+                }
                 false
             }
             ExecutorMessage::BlobGrantsAck {

@@ -334,13 +334,32 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     pub fn deliver_deployment_report(
         &self,
         executor_id: &str,
+        generation: u64,
         command_id: String,
         deployment: String,
         phase: DeploymentPhaseReport,
     ) {
-        let executor = self
-            .executor_public_name(executor_id)
-            .unwrap_or_else(|| executor_id.to_string());
+        if command_id.starts_with(INFERENCE_WORKER_COMMAND_PREFIX) {
+            let mut waiters = self.inference_worker_waiters.lock().unwrap();
+            if matches!(
+                phase,
+                DeploymentPhaseReport::Healthy { .. }
+                    | DeploymentPhaseReport::Stopped
+                    | DeploymentPhaseReport::Failed { .. }
+            ) && waiters.get(&command_id).is_some_and(|waiter| {
+                waiter.session.executor_id == executor_id
+                    && waiter.session.generation == generation
+                    && waiter.deployment == deployment
+            }) {
+                if let Some(waiter) = waiters.remove(&command_id) {
+                    let _ = waiter.reply.send(phase);
+                }
+            }
+            return;
+        }
+        let Some(executor) = self.inference_report_host(executor_id, generation) else {
+            return;
+        };
         let delivered = self
             .deployment_reports
             .lock()
@@ -373,6 +392,125 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct InferenceRoute {
+    executor_id: String,
+    device_id: String,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct InferenceHostRoute {
+    public_name: String,
+    general_device_id: String,
+    target: Option<InferenceRoute>,
+}
+
+pub(crate) type InferenceRoutes = HashMap<String, InferenceHostRoute>;
+
+use cairn_common::executor_protocol::{
+    LinuxInferenceWitnessOperation, LinuxInferenceWitnessReply, LinuxInferenceWitnessTarget,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InferenceWitnessSession {
+    pub executor_id: String,
+    pub device_id: String,
+    pub generation: u64,
+    pub build: String,
+}
+
+impl InferenceWitnessSession {
+    fn from_connection(entry: &crate::connection::ExecutorConnectionState) -> Option<Self> {
+        if !entry
+            .peer_protocol
+            .supports(PeerFeature::PairedInferenceWitness)
+        {
+            return None;
+        }
+        Some(Self {
+            executor_id: entry.identity.executor_id.clone(),
+            device_id: entry.identity.device_id.clone(),
+            generation: entry.generation,
+            build: entry
+                .executor_build_id
+                .as_ref()
+                .filter(|id| !id.is_empty())?
+                .clone(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct PairedLinuxReadEvidence {
+    pub general: InferenceWitnessSession,
+    pub inference: InferenceWitnessSession,
+    pub target: LinuxInferenceWitnessTarget,
+    pub reads: LinuxInferenceWitnessReply,
+}
+
+#[derive(Clone)]
+pub struct PairedLinuxObservation {
+    pub evidence: PairedLinuxReadEvidence,
+    pub deployment_scope: String,
+    pub floor_scope: (String, String),
+    pub measured_at_unix_ms: u64,
+}
+
+pub(crate) struct InferenceWitnessWaiter {
+    nonce: uuid::Uuid,
+    session: InferenceWitnessSession,
+    reply: oneshot::Sender<LinuxInferenceWitnessReply>,
+}
+
+pub(crate) type InferenceWitnessWaiters = HashMap<uuid::Uuid, InferenceWitnessWaiter>;
+
+const INFERENCE_WORKER_COMMAND_PREFIX: &str = "dedicated-worker-";
+
+pub(crate) struct InferenceWorkerWaiter {
+    session: InferenceWitnessSession,
+    deployment: String,
+    reply: oneshot::Sender<DeploymentPhaseReport>,
+}
+
+pub(crate) type InferenceWorkerWaiters = HashMap<String, InferenceWorkerWaiter>;
+pub(crate) type DedicatedRuntimeCache = HashMap<
+    String,
+    (
+        InferenceWitnessSession,
+        cairn_common::executor_protocol::LinuxInferenceWitnessRuntime,
+    ),
+>;
+
+struct InferenceWorkerRegistration<'a> {
+    waiters: &'a Mutex<InferenceWorkerWaiters>,
+    command_id: String,
+}
+
+impl Drop for InferenceWorkerRegistration<'_> {
+    fn drop(&mut self) {
+        self.waiters.lock().unwrap().remove(&self.command_id);
+    }
+}
+
+struct InferenceWitnessRegistration<'a> {
+    waiters: &'a Mutex<InferenceWitnessWaiters>,
+    id: uuid::Uuid,
+}
+
+impl Drop for InferenceWitnessRegistration<'_> {
+    fn drop(&mut self) {
+        self.waiters.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl InferenceRoute {
+    fn matches(&self, entry: &crate::connection::ExecutorConnectionState) -> bool {
+        entry.identity.executor_id == self.executor_id
+            && entry.identity.device_id == self.device_id
+            && entry.machine_role == MachineRole::InferenceOnly
+    }
+}
 
 const UNREACHABLE_FOR_MS: u64 = 60 * 60 * 1_000;
 
@@ -667,12 +805,12 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
             unreachable.retain(|_, until| *until > now);
             unreachable.clone()
         };
-        let connections = self.connections.lock();
+        let connections = self.inference_connections();
         let mut own = None;
         let mut target_present = false;
         let mut holders = Vec::new();
-        for (id, entry) in connections.iter() {
-            let name = executor_public_name(entry);
+        for (name, entry) in connections {
+            let id = &entry.identity.executor_id;
             if executor_names_match(target, &name) {
                 target_present = true;
                 own = holdings.get(id).cloned();
@@ -698,16 +836,7 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         holder: &str,
         grants: Vec<BlobGrant>,
     ) -> Result<oneshot::Receiver<BlobAck>, String> {
-        let sender = {
-            let connections = self.connections.lock();
-            connections
-                .values()
-                .find(|entry| executor_names_match(holder, &executor_public_name(entry)))
-                .map(|entry| entry.sender.clone())
-        };
-        let Some(sender) = sender else {
-            return Err(format!("executor {holder} is not attached"));
-        };
+        let sender = self.inference_sender(holder)?;
         let correlation_id = format!("blob-grants-{}", uuid::Uuid::new_v4());
         let (tx, rx) = oneshot::channel();
         self.peer_weights
@@ -851,17 +980,536 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         let Some(grants) = self.peer_weights.grants.lock().unwrap().remove(command_id) else {
             return;
         };
-        let connections = self.connections.lock();
         for (holder, grant_ids) in grants {
-            if let Some(entry) = connections
-                .values()
-                .find(|entry| executor_names_match(&holder, &executor_public_name(entry)))
-            {
-                let _ = entry
-                    .sender
-                    .send(ExecutorMessage::RevokeBlobGrants { grant_ids });
+            if let Ok(sender) = self.inference_sender(&holder) {
+                let _ = sender.send(ExecutorMessage::RevokeBlobGrants { grant_ids });
             }
         }
+    }
+
+    pub fn hydrate_inference_routes(&self, config: &cairn_config::fleet::FleetConfig) {
+        let mut routes = self.inference_routes.lock().unwrap();
+        let previous = std::mem::take(&mut *routes);
+        for (host, binding) in &config.inference_host_bindings {
+            let route = config
+                .bound_inference_executor(host)
+                .ok()
+                .flatten()
+                .map(|id| InferenceRoute {
+                    executor_id: id.into(),
+                    device_id: binding.inference_device_id.clone(),
+                });
+            routes.insert(
+                host.clone(),
+                InferenceHostRoute {
+                    public_name: config
+                        .remote_executors
+                        .get(host)
+                        .and_then(|general| {
+                            cairn_uri::normalize_executor_name(&general.display_name)
+                        })
+                        .or_else(|| cairn_uri::normalize_executor_name(host))
+                        .unwrap_or_else(|| host.clone()),
+                    general_device_id: binding.general_device_id.clone(),
+                    target: route,
+                },
+            );
+        }
+        if *routes != previous {
+            self.paired_linux_observations.lock().unwrap().clear();
+            self.dedicated_runtime_cache.lock().unwrap().clear();
+        }
+    }
+
+    fn inference_report_host(&self, executor_id: &str, generation: u64) -> Option<String> {
+        let routes = self.inference_routes.lock().unwrap();
+        let connections = self.connections.lock();
+        let entry = connections.get(executor_id)?;
+        if entry.generation != generation {
+            return None;
+        }
+        match entry.machine_role {
+            MachineRole::InferenceOnly => routes.values().find_map(|route| {
+                let target = route.target.as_ref()?;
+                (target.executor_id == executor_id && target.matches(entry))
+                    .then(|| route.public_name.clone())
+            }),
+            MachineRole::PublishOnly | MachineRole::ExplicitOnly => None,
+            _ if routes.contains_key(executor_id) => None,
+            _ => Some(executor_public_name(entry)),
+        }
+    }
+
+    pub fn inference_connections(
+        &self,
+    ) -> Vec<(String, crate::connection::ExecutorConnectionState)> {
+        let routes = self.inference_routes.lock().unwrap();
+        let connections = self.connections.lock();
+        let mut projected: Vec<_> = routes
+            .values()
+            .filter_map(|route| {
+                let target = route.target.as_ref()?;
+                let entry = connections.get(&target.executor_id)?;
+                target
+                    .matches(entry)
+                    .then(|| (route.public_name.clone(), entry.clone()))
+            })
+            .collect();
+        projected.extend(connections.iter().filter_map(|(id, entry)| {
+            if matches!(
+                entry.machine_role,
+                MachineRole::PublishOnly | MachineRole::InferenceOnly | MachineRole::ExplicitOnly
+            ) || routes.contains_key(id)
+            {
+                return None;
+            }
+            Some((executor_public_name(entry), entry.clone()))
+        }));
+        projected
+    }
+
+    fn inference_witness_pair(
+        &self,
+        host: &str,
+    ) -> Result<(InferenceWitnessSession, InferenceWitnessSession), String> {
+        let routes = self.inference_routes.lock().unwrap();
+        let (host_id, route) = routes
+            .iter()
+            .find(|(id, route)| {
+                executor_names_match(id, host) || executor_names_match(&route.public_name, host)
+            })
+            .ok_or_else(|| format!("{host} has no enrolled inference pair"))?;
+        let target = route.target.as_ref().ok_or("invalid inference pair")?;
+        let connections = self.connections.lock();
+        let general = connections
+            .get(host_id)
+            .filter(|entry| {
+                entry.machine_role == MachineRole::General
+                    && entry.identity.device_id == route.general_device_id
+            })
+            .and_then(InferenceWitnessSession::from_connection)
+            .ok_or("General witness peer is offline, replaced or too old")?;
+        let inference = connections
+            .get(&target.executor_id)
+            .filter(|entry| target.matches(entry))
+            .and_then(InferenceWitnessSession::from_connection)
+            .ok_or("inference witness peer is offline, replaced or too old")?;
+        Ok((general, inference))
+    }
+
+    fn dedicated_inference_session(&self, host: &str) -> Result<InferenceWitnessSession, String> {
+        let routes = self.inference_routes.lock().unwrap();
+        let target = routes
+            .iter()
+            .find(|(id, route)| {
+                executor_names_match(id, host) || executor_names_match(&route.public_name, host)
+            })
+            .and_then(|(_, route)| route.target.as_ref())
+            .ok_or_else(|| format!("{host} has no valid inference binding"))?;
+        self.connections
+            .lock()
+            .get(&target.executor_id)
+            .filter(|entry| target.matches(entry))
+            .and_then(InferenceWitnessSession::from_connection)
+            .ok_or_else(|| "inference executor is offline, replaced or too old".into())
+    }
+
+    async fn send_inference_witness(
+        &self,
+        session: &InferenceWitnessSession,
+        nonce: uuid::Uuid,
+        operation: LinuxInferenceWitnessOperation,
+    ) -> Result<LinuxInferenceWitnessReply, String> {
+        let sender = {
+            let connections = self.connections.lock();
+            connections
+                .get(&session.executor_id)
+                .filter(|entry| {
+                    InferenceWitnessSession::from_connection(entry).as_ref() == Some(session)
+                })
+                .map(|entry| entry.sender.clone())
+                .ok_or("inference witness session changed before dispatch")?
+        };
+        let id = uuid::Uuid::new_v4();
+        let (reply, receive) = oneshot::channel();
+        let _registration = InferenceWitnessRegistration {
+            waiters: &self.inference_witness_waiters,
+            id,
+        };
+        self.inference_witness_waiters.lock().unwrap().insert(
+            id,
+            InferenceWitnessWaiter {
+                nonce,
+                session: session.clone(),
+                reply,
+            },
+        );
+        let timeout = std::time::Duration::from_millis(
+            cairn_common::executor_protocol::INFERENCE_WITNESS_REQUEST_TIMEOUT_MS,
+        );
+        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline_unix_ms = crate::unix_time_ms()
+            .saturating_add(cairn_common::executor_protocol::INFERENCE_WITNESS_REQUEST_TIMEOUT_MS);
+        sender
+            .send(ExecutorMessage::InferenceWitnessRequest {
+                request_id: id,
+                nonce,
+                generation: session.generation,
+                deadline_unix_ms,
+                operation,
+            })
+            .map_err(|_| "inference witness session disconnected")?;
+        receive_inference_witness(deadline, receive).await
+    }
+
+    pub(crate) fn deliver_inference_witness(
+        &self,
+        executor_id: &str,
+        link_generation: u64,
+        request_id: uuid::Uuid,
+        nonce: uuid::Uuid,
+        reply: LinuxInferenceWitnessReply,
+    ) {
+        let mut waiters = self.inference_witness_waiters.lock().unwrap();
+        if waiters.get(&request_id).is_some_and(|waiter| {
+            waiter.session.executor_id == executor_id
+                && waiter.session.generation == link_generation
+                && waiter.nonce == nonce
+        }) {
+            if let Some(waiter) = waiters.remove(&request_id) {
+                let _ = waiter.reply.send(reply);
+            }
+        }
+    }
+
+    pub async fn dedicated_inference_runtime(
+        &self,
+        host: &str,
+    ) -> Result<cairn_common::executor_protocol::LinuxInferenceWitnessRuntime, String> {
+        let inference = self.dedicated_inference_session(host)?;
+        if let Some((session, runtime)) = self.dedicated_runtime_cache.lock().unwrap().get(host) {
+            if session == &inference {
+                return Ok(*runtime);
+            }
+        }
+        let runtime = self
+            .send_inference_witness(
+                &inference,
+                uuid::Uuid::new_v4(),
+                LinuxInferenceWitnessOperation::DescribeRuntime,
+            )
+            .await?;
+        if self.dedicated_inference_session(host)? != inference {
+            return Err("dedicated runtime session changed".into());
+        }
+        match runtime {
+            LinuxInferenceWitnessReply::Runtime { runtime } => {
+                self.dedicated_runtime_cache
+                    .lock()
+                    .unwrap()
+                    .insert(host.into(), (inference, runtime));
+                Ok(runtime)
+            }
+            LinuxInferenceWitnessReply::Refused { reason } => Err(reason),
+            _ => Err("executor did not declare a dedicated runtime".into()),
+        }
+    }
+
+    pub async fn measure_paired_linux_reads(
+        &self,
+        host: &str,
+    ) -> Result<PairedLinuxReadEvidence, String> {
+        let (general, inference) = self.inference_witness_pair(host)?;
+        let nonce = uuid::Uuid::new_v4();
+        let LinuxInferenceWitnessReply::Prepared { target } = self
+            .send_inference_witness(&inference, nonce, LinuxInferenceWitnessOperation::Prepare)
+            .await?
+        else {
+            return Err("inference executor did not prepare a witness".into());
+        };
+        let target = *target;
+        if target.nonce != nonce {
+            return Err("inference witness nonce does not match".into());
+        }
+        let reads = self
+            .send_inference_witness(
+                &general,
+                nonce,
+                LinuxInferenceWitnessOperation::Attempt {
+                    target: target.clone(),
+                },
+            )
+            .await;
+        let verified = self
+            .send_inference_witness(
+                &inference,
+                nonce,
+                LinuxInferenceWitnessOperation::VerifyAndRelease,
+            )
+            .await?;
+        if verified != LinuxInferenceWitnessReply::Verified
+            || self.inference_witness_pair(host)? != (general.clone(), inference.clone())
+        {
+            return Err("inference witness changed while it was being measured".into());
+        }
+        Ok(PairedLinuxReadEvidence {
+            general,
+            inference,
+            target,
+            reads: reads?,
+        })
+    }
+
+    pub fn paired_inference_hosts(&self) -> Vec<String> {
+        self.inference_routes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|route| route.target.is_some())
+            .map(|route| route.public_name.clone())
+            .collect()
+    }
+
+    pub fn record_paired_linux_observation(&self, host: &str, observation: PairedLinuxObservation) {
+        self.paired_linux_observations
+            .lock()
+            .unwrap()
+            .insert(host.into(), observation);
+    }
+
+    pub fn paired_linux_observation(&self, host: &str) -> Option<PairedLinuxObservation> {
+        self.paired_linux_observations
+            .lock()
+            .unwrap()
+            .get(host)
+            .cloned()
+    }
+
+    pub fn clear_paired_linux_observation(&self, host: &str) {
+        self.paired_linux_observations.lock().unwrap().remove(host);
+    }
+
+    pub async fn validate_paired_linux_target(
+        &self,
+        host: &str,
+        evidence: &PairedLinuxReadEvidence,
+    ) -> Result<(), String> {
+        self.validate_paired_linux_sessions(host, evidence)?;
+        let LinuxInferenceWitnessReply::ReadsDenied { context } = &evidence.reads else {
+            return Err("paired inference reader proof is absent".into());
+        };
+        let (reader, target) = tokio::try_join!(
+            self.send_inference_witness(
+                &evidence.general,
+                uuid::Uuid::new_v4(),
+                LinuxInferenceWitnessOperation::ValidateReader {
+                    context: context.clone(),
+                    target: evidence.target.clone(),
+                },
+            ),
+            self.send_inference_witness(
+                &evidence.inference,
+                uuid::Uuid::new_v4(),
+                LinuxInferenceWitnessOperation::ValidateTarget {
+                    target: evidence.target.clone(),
+                },
+            ),
+        )?;
+        match reader {
+            LinuxInferenceWitnessReply::Verified => {}
+            LinuxInferenceWitnessReply::Refused { reason } => return Err(reason),
+            _ => return Err("paired inference reader context changed after measurement".into()),
+        }
+        match target {
+            LinuxInferenceWitnessReply::Verified => {
+                self.validate_paired_linux_sessions(host, evidence)
+            }
+            LinuxInferenceWitnessReply::Refused { reason } => Err(reason),
+            _ => Err("inference witness target could not be revalidated".into()),
+        }
+    }
+
+    pub fn validate_paired_linux_sessions(
+        &self,
+        host: &str,
+        evidence: &PairedLinuxReadEvidence,
+    ) -> Result<(), String> {
+        let (general, inference) = self.inference_witness_pair(host)?;
+        if general != evidence.general || inference != evidence.inference {
+            return Err("paired inference sessions changed after measurement".into());
+        }
+        Ok(())
+    }
+
+    pub fn has_inference_binding(&self, machine: &str) -> bool {
+        self.inference_routes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(host, route)| {
+                executor_names_match(host, machine)
+                    || executor_names_match(&route.public_name, machine)
+            })
+    }
+
+    fn inference_sender(
+        &self,
+        executor_name: &str,
+    ) -> Result<mpsc::UnboundedSender<ExecutorMessage>, String> {
+        let routes = self.inference_routes.lock().unwrap();
+        let route = routes.iter().find(|(host, route)| {
+            executor_names_match(host, executor_name)
+                || executor_names_match(&route.public_name, executor_name)
+        });
+        let connections = self.connections.lock();
+        let sender = match route {
+            Some((_, route)) => {
+                let target = route
+                    .target
+                    .as_ref()
+                    .ok_or_else(|| format!("invalid inference binding for {executor_name}"))?;
+                connections
+                    .get(&target.executor_id)
+                    .filter(|entry| target.matches(entry))
+            }
+            None => connections.values().find(|entry| {
+                entry.machine_role != MachineRole::InferenceOnly
+                    && executor_names_match(executor_name, &executor_public_name(entry))
+            }),
+        }
+        .map(|entry| entry.sender.clone());
+        sender.ok_or_else(|| format!("executor {executor_name} is not attached"))
+    }
+
+    pub fn reserve_inference_startup(
+        &self,
+        deployment: &str,
+        public_hosts: &[String],
+        bytes_per_host: u64,
+    ) -> Result<(), String> {
+        let pairs = public_hosts
+            .iter()
+            .map(|host| self.inference_witness_pair(host))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut placing = self.lock_placing();
+        let ledger = &mut placing.core.shared_memory;
+        let entry = format!("inference-startup:{deployment}");
+        if ledger.obligations().any(|hold| hold.entry_id == entry) {
+            return Err("an earlier inference startup reservation has not settled".into());
+        }
+        if pairs.iter().any(|(general, inference)| {
+            !ledger.shares_group(&general.executor_id, &inference.executor_id)
+        }) {
+            return Err("paired accounts do not share one authoritative host-memory group".into());
+        }
+        let ranks: Vec<_> = pairs
+            .into_iter()
+            .map(|(_, inference)| (inference.executor_id, inference.generation, bytes_per_host))
+            .collect();
+        ledger
+            .charge_inference_gang(&entry, &ranks, crate::unix_time_ms())
+            .map_err(|_| {
+                "the authoritative host-memory ledger cannot admit every inference rank".to_string()
+            })?;
+        Ok(())
+    }
+
+    pub fn release_inference_startup(&self, deployment: &str) {
+        self.lock_placing()
+            .core
+            .shared_memory
+            .resolve_inference_gang(&format!("inference-startup:{deployment}"));
+    }
+
+    fn inference_startup_reserved(
+        &self,
+        deployment: &str,
+        inference: &InferenceWitnessSession,
+    ) -> bool {
+        let entry = format!("inference-startup:{deployment}");
+        let placing = self.lock_placing();
+        let ledger = &placing.core.shared_memory;
+        ledger.tracks_executor(&inference.executor_id)
+            && ledger.obligations().any(|hold| {
+                hold.entry_id == entry
+                    && hold.executor_id == inference.executor_id
+                    && hold.generation == inference.generation
+            })
+    }
+
+    pub async fn run_inference_worker(
+        &self,
+        host: &str,
+        deployment: &str,
+        operation: DeploymentOperation,
+    ) -> Result<(), String> {
+        let (starting, timeout) = match &operation {
+            DeploymentOperation::WorkerStart { timeout_secs, .. } => {
+                (true, (*timeout_secs).min(1800))
+            }
+            DeploymentOperation::WorkerStop { timeout_secs, .. } => {
+                (false, (*timeout_secs).min(120))
+            }
+            _ => return Err("worker dispatch requires a worker operation".into()),
+        };
+        let inference = self.dedicated_inference_session(host)?;
+        if starting && !self.inference_startup_reserved(deployment, &inference) {
+            return Err("dedicated worker has no reservation on its current host session".into());
+        }
+        let sender = self.inference_session_sender(&inference)?;
+        let command_id = format!("{INFERENCE_WORKER_COMMAND_PREFIX}{}", uuid::Uuid::new_v4());
+        let (reply, receive) = oneshot::channel();
+        let _registration = InferenceWorkerRegistration {
+            waiters: &self.inference_worker_waiters,
+            command_id: command_id.clone(),
+        };
+        self.inference_worker_waiters.lock().unwrap().insert(
+            command_id.clone(),
+            InferenceWorkerWaiter {
+                session: inference.clone(),
+                deployment: deployment.into(),
+                reply,
+            },
+        );
+        sender
+            .send(ExecutorMessage::DeploymentCommand {
+                command_id,
+                deployment: deployment.into(),
+                operation,
+            })
+            .map_err(|_| "inference worker disconnected")?;
+        let phase = tokio::time::timeout(std::time::Duration::from_secs(timeout + 30), receive)
+            .await
+            .map_err(|_| "inference worker did not reconcile before its deadline")?
+            .map_err(|_| "inference worker reply was lost")?;
+        if self.dedicated_inference_session(host)? != inference {
+            return Err("inference worker session changed before reconciliation".into());
+        }
+        match (starting, phase) {
+            (
+                true,
+                DeploymentPhaseReport::Healthy {
+                    ran_start: true, ..
+                },
+            )
+            | (false, DeploymentPhaseReport::Stopped) => Ok(()),
+            (_, DeploymentPhaseReport::Failed { reason, .. }) => Err(reason),
+            _ => Err("unexpected inference worker completion".into()),
+        }
+    }
+
+    fn inference_session_sender(
+        &self,
+        session: &InferenceWitnessSession,
+    ) -> Result<mpsc::UnboundedSender<ExecutorMessage>, String> {
+        self.connections
+            .lock()
+            .get(&session.executor_id)
+            .filter(|entry| {
+                InferenceWitnessSession::from_connection(entry).as_ref() == Some(session)
+            })
+            .map(|entry| entry.sender.clone())
+            .ok_or_else(|| "inference session changed before dispatch".into())
     }
 
     pub fn send_deployment_command(
@@ -871,15 +1519,16 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         deployment: &str,
         operation: DeploymentOperation,
     ) -> Result<(), String> {
-        let sender = {
-            let connections = self.connections.lock();
-            connections
-                .values()
-                .find(|entry| executor_names_match(executor_name, &executor_public_name(entry)))
-                .map(|entry| entry.sender.clone())
-        };
-        let Some(sender) = sender else {
-            return Err(format!("executor {executor_name} is not attached"));
+        let sender = if let DeploymentOperation::DedicatedHead { operation } = &operation {
+            let inference = self.dedicated_inference_session(executor_name)?;
+            if matches!(operation.as_ref(), DeploymentOperation::Start { .. })
+                && !self.inference_startup_reserved(deployment, &inference)
+            {
+                return Err("dedicated head has no reservation on its current host session".into());
+            }
+            self.inference_session_sender(&inference)?
+        } else {
+            self.inference_sender(executor_name)?
         };
         sender
             .send(ExecutorMessage::DeploymentCommand {
@@ -891,4 +1540,79 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
                 format!("executor {executor_name}'s link closed before the command was sent")
             })
     }
+}
+
+async fn receive_inference_witness(
+    deadline: tokio::time::Instant,
+    receive: oneshot::Receiver<LinuxInferenceWitnessReply>,
+) -> Result<LinuxInferenceWitnessReply, String> {
+    let result = tokio::time::timeout_at(deadline, receive).await;
+    if tokio::time::Instant::now() >= deadline {
+        return Err("inference witness operation timed out".into());
+    }
+    result
+        .map_err(|_| "inference witness operation timed out")?
+        .map_err(|_| "inference witness response was lost".into())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn inference_witness_rejects_a_ready_reply_at_the_deadline() {
+    let deadline = tokio::time::Instant::now();
+    let (reply, receive) = oneshot::channel();
+    reply.send(LinuxInferenceWitnessReply::Verified).unwrap();
+    assert!(matches!(
+        receive_inference_witness(deadline, receive).await,
+        Err(reason) if reason == "inference witness operation timed out"
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn inference_witness_reply_is_consumed_only_by_its_exact_session() {
+    let fleet = crate::runtime::FleetRuntime::<true>::default();
+    let request_id = uuid::Uuid::new_v4();
+    let nonce = uuid::Uuid::new_v4();
+    let (reply, mut receive) = oneshot::channel();
+    fleet.inference_witness_waiters.lock().unwrap().insert(
+        request_id,
+        InferenceWitnessWaiter {
+            nonce,
+            session: InferenceWitnessSession {
+                executor_id: "dev".into(),
+                device_id: "dev-device".into(),
+                generation: 4,
+                build: "build".into(),
+            },
+            reply,
+        },
+    );
+    for (executor, generation, claim) in [
+        ("inference", 4, nonce),
+        ("dev", 3, nonce),
+        ("dev", 4, uuid::Uuid::new_v4()),
+    ] {
+        fleet.deliver_inference_witness(
+            executor,
+            generation,
+            request_id,
+            claim,
+            LinuxInferenceWitnessReply::ReadsDenied {
+                context: "reader-context".into(),
+            },
+        );
+        assert_eq!(receive.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    }
+    fleet.deliver_inference_witness(
+        "dev",
+        4,
+        request_id,
+        nonce,
+        LinuxInferenceWitnessReply::Ambient,
+    );
+    assert_eq!(
+        receive.try_recv().unwrap(),
+        LinuxInferenceWitnessReply::Ambient
+    );
+    assert!(fleet.inference_witness_waiters.lock().unwrap().is_empty());
 }

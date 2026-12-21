@@ -665,6 +665,8 @@ pub struct HostOptions {
     pub network_host: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_host_ram_bytes: Option<std::num::NonZeroU64>,
     #[serde(default)]
     pub gpus: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

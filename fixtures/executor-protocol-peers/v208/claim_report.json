@@ -1,0 +1,7 @@
+{
+  "description": "Derived from v207: v208 kernel-floor adds an optional containment edge, not required fields on these frames.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v208"
+  }
+}

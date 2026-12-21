@@ -34,7 +34,10 @@ use cairn_inference::control::{
     Request, START_TIMEOUT_SECS, STOPPED_HEALTH_WAIT_SECS, STOP_TIMEOUT_SECS,
 };
 use cairn_inference::fit::{predict_need, DeploymentNeed, DeploymentNeedBasis};
-use cairn_inference::render::render;
+use cairn_inference::render::{
+    dedicated_rank_stop, rank_order, render, render_dedicated_ranks, DedicatedContainerRuntime,
+    RenderedRank,
+};
 use cairn_inference::{
     unknown_address, AcceleratorFamily, Address, Addresses, Deployment, DeploymentId,
     InferenceProfile, Inventory, MachineName, Network,
@@ -166,7 +169,36 @@ impl MachineReading {
 /// What the act side and placement's model pass need of the fleet: sending to
 /// a head, reading the attached machines and the batches on them, and stopping
 /// one to make room.
+#[async_trait::async_trait]
 pub trait Heads: Send + Sync {
+    fn reserve_startup(
+        &self,
+        _deployment: &str,
+        _hosts: &[String],
+        _bytes: u64,
+    ) -> Result<(), String> {
+        Err("shared startup admission is unavailable".into())
+    }
+
+    fn release_startup(&self, _deployment: &str) {}
+
+    async fn dedicated_runtime(&self, _machine: &str) -> Result<DedicatedContainerRuntime, String> {
+        Err("no authenticated dedicated runtime is available".into())
+    }
+
+    async fn run_worker(
+        &self,
+        _machine: &str,
+        _deployment: &str,
+        _operation: DeploymentOperation,
+    ) -> Result<(), String> {
+        Err("no authenticated worker session is available".into())
+    }
+
+    fn has_inference_binding(&self, _machine: &str) -> bool {
+        false
+    }
+
     fn send(
         &self,
         executor: &str,
@@ -203,7 +235,47 @@ pub trait Heads: Send + Sync {
     fn revoke_grants(&self, _command_id: &str) {}
 }
 
+#[async_trait::async_trait]
 impl Heads for Fleet {
+    fn reserve_startup(
+        &self,
+        deployment: &str,
+        hosts: &[String],
+        bytes: u64,
+    ) -> Result<(), String> {
+        self.reserve_inference_startup(deployment, hosts, bytes)
+    }
+
+    fn release_startup(&self, deployment: &str) {
+        self.release_inference_startup(deployment);
+    }
+
+    async fn dedicated_runtime(&self, machine: &str) -> Result<DedicatedContainerRuntime, String> {
+        use cairn_common::executor_protocol::LinuxInferenceWitnessRuntime;
+        Ok(match self.dedicated_inference_runtime(machine).await? {
+            LinuxInferenceWitnessRuntime::Docker { uid, gid } => {
+                DedicatedContainerRuntime::Docker { uid, gid }
+            }
+            LinuxInferenceWitnessRuntime::RootlessPodman => {
+                DedicatedContainerRuntime::RootlessPodman
+            }
+        })
+    }
+
+    async fn run_worker(
+        &self,
+        machine: &str,
+        deployment: &str,
+        operation: DeploymentOperation,
+    ) -> Result<(), String> {
+        self.run_inference_worker(machine, deployment, operation)
+            .await
+    }
+
+    fn has_inference_binding(&self, machine: &str) -> bool {
+        cairn_fleet::runtime::FleetRuntime::has_inference_binding(self, machine)
+    }
+
     fn send(
         &self,
         executor: &str,
@@ -215,25 +287,35 @@ impl Heads for Fleet {
     }
 
     fn readings(&self) -> BTreeMap<String, MachineReading> {
-        let mut readings: BTreeMap<_, _> = self
-            .executor_health(cairn_fleet::unix_time_ms())
-            .iter()
-            .map(|snapshot| (snapshot.public_name.clone(), MachineReading::of(snapshot)))
+        let names: BTreeMap<_, _> = self
+            .inference_connections()
+            .into_iter()
+            .map(|(name, entry)| (entry.identity.executor_id, name))
             .collect();
-        for capacity in self.capacity_memory_readings() {
-            if let Some(reading) = readings
-                .get_mut(&capacity.machine)
-                .filter(|r| r.free_is_host_memory)
-            {
-                reading.capacity_limited = true;
-                reading.free_bytes = capacity.remaining_bytes;
-                reading.usable_bytes = reading
-                    .usable_bytes
-                    .zip(capacity.ceiling_bytes)
-                    .map(|(configured, ceiling)| configured.min(ceiling));
-            }
-        }
-        readings
+        let capacity: BTreeMap<_, _> = self
+            .capacity_memory_readings()
+            .into_iter()
+            .map(|capacity| (capacity.machine.clone(), capacity))
+            .collect();
+        self.executor_health(cairn_fleet::unix_time_ms())
+            .iter()
+            .filter_map(|snapshot| {
+                let name = names.get(&snapshot.identity.executor_id)?;
+                let mut reading = MachineReading::of(snapshot);
+                if let Some(capacity) = capacity
+                    .get(&snapshot.public_name)
+                    .filter(|_| reading.free_is_host_memory)
+                {
+                    reading.capacity_limited = true;
+                    reading.free_bytes = capacity.remaining_bytes;
+                    reading.usable_bytes = reading
+                        .usable_bytes
+                        .zip(capacity.ceiling_bytes)
+                        .map(|(configured, ceiling)| configured.min(ceiling));
+                }
+                Some((name.clone(), reading))
+            })
+            .collect()
     }
 
     fn running(&self, machines: &BTreeSet<String>) -> BTreeMap<String, Vec<RunningBatch>> {
@@ -822,6 +904,8 @@ pub(crate) async fn deployment_phases(
 
 /// What the head runs for one deployment.
 struct Plan {
+    dedicated: bool,
+    workers: Vec<RenderedRank>,
     start: String,
     stop: Option<String>,
     cleanup: Option<String>,
@@ -836,11 +920,43 @@ struct Plan {
 }
 
 impl Plan {
+    async fn of_heads(
+        inventory: &Inventory,
+        deployment: &Deployment,
+        heads: &dyn Heads,
+        api_key: Option<DeploymentApiKey>,
+    ) -> Result<Self, String> {
+        let mut runtimes = BTreeMap::new();
+        if deployment
+            .machines
+            .iter()
+            .any(|host| heads.has_inference_binding(host.as_str()))
+        {
+            for host in &deployment.machines {
+                if !heads.has_inference_binding(host.as_str()) {
+                    return Err("a deployment cannot mix dedicated and legacy ranks".into());
+                }
+                runtimes.insert(host.clone(), heads.dedicated_runtime(host.as_str()).await?);
+            }
+        }
+        Self::render_plan(inventory, deployment, &heads.network(), api_key, &runtimes)
+    }
+
     fn of(
         inventory: &Inventory,
         deployment: &Deployment,
         network: &Network,
         api_key: Option<DeploymentApiKey>,
+    ) -> Result<Self, String> {
+        Self::render_plan(inventory, deployment, network, api_key, &BTreeMap::new())
+    }
+
+    fn render_plan(
+        inventory: &Inventory,
+        deployment: &Deployment,
+        network: &Network,
+        api_key: Option<DeploymentApiKey>,
+        runtimes: &BTreeMap<MachineName, DedicatedContainerRuntime>,
     ) -> Result<Self, String> {
         let profile = inventory
             .profiles
@@ -848,25 +964,27 @@ impl Plan {
             .ok_or_else(|| format!("its profile {} is missing", deployment.profile))?;
         let addresses = Addresses::new(inventory, network);
         let machines = addresses.machines_at(deployment);
-        let rendered = render(profile, deployment, &machines).map_err(|refusal| refusal.0)?;
-        let head = addresses.from_orch(&deployment.head).ok_or_else(|| {
-            format!(
-                "its health URL cannot be formed because the head {}",
-                unknown_address(&deployment.head)
-            )
-        })?;
-        let serves = profile
-            .engine
-            .server()
-            .and_then(|server| server.models_path())
-            .map(|path| DeploymentServes {
-                url: deployment.url(&head.address, path),
-                model: profile.served_name.clone(),
-            });
+        let dedicated = !runtimes.is_empty();
+        let (start, stop, cleanup, workers) = if dedicated {
+            let mut ranks = render_dedicated_ranks(profile, deployment, &machines, runtimes)
+                .map_err(|refusal| refusal.0)?;
+            let index = ranks
+                .iter()
+                .position(|rank| rank.machine == deployment.head)
+                .ok_or("the dedicated plan has no head rank")?;
+            let head = ranks.remove(index);
+            (head.start, Some(head.stop.clone()), Some(head.stop), ranks)
+        } else {
+            let rendered = render(profile, deployment, &machines).map_err(|refusal| refusal.0)?;
+            (rendered.start, rendered.stop, rendered.cleanup, Vec::new())
+        };
+        let (head, serves) = head_health(deployment, profile, &addresses)?;
         Ok(Self {
-            start: rendered.start,
-            stop: rendered.stop,
-            cleanup: rendered.cleanup,
+            dedicated,
+            workers,
+            start,
+            stop,
+            cleanup,
             health_url: deployment.health_url(&head.address),
             head,
             api_key,
@@ -874,8 +992,18 @@ impl Plan {
         })
     }
 
+    fn head_operation(&self, operation: DeploymentOperation) -> DeploymentOperation {
+        if self.dedicated {
+            DeploymentOperation::DedicatedHead {
+                operation: Box::new(operation),
+            }
+        } else {
+            operation
+        }
+    }
+
     fn start_operation(&self, peer_sources: Vec<PeerBlobSource>) -> DeploymentOperation {
-        DeploymentOperation::Start {
+        self.head_operation(DeploymentOperation::Start {
             script: self.start.clone(),
             timeout_secs: START_TIMEOUT_SECS,
             health_url: self.health_url.clone(),
@@ -886,27 +1014,41 @@ impl Plan {
             api_key: self.api_key.clone(),
             peer_sources,
             serves: self.serves.clone(),
-        }
+        })
     }
 
     fn stop_operation(&self) -> Option<DeploymentOperation> {
-        Some(DeploymentOperation::Stop {
+        Some(self.head_operation(DeploymentOperation::Stop {
             script: self.stop.clone()?,
             health_url: self.health_url.clone(),
             timeout_secs: STOP_TIMEOUT_SECS,
             stopped_health_wait_secs: STOPPED_HEALTH_WAIT_SECS,
             api_key: self.api_key.clone(),
             serves: self.serves.clone(),
-        })
+        }))
     }
+}
 
-    fn probe_operation(&self) -> DeploymentOperation {
-        DeploymentOperation::Probe {
-            health_url: self.health_url.clone(),
-            api_key: self.api_key.clone(),
-            serves: self.serves.clone(),
-        }
-    }
+fn head_health(
+    deployment: &Deployment,
+    profile: &cairn_inference::profile::InferenceProfile,
+    addresses: &Addresses<'_>,
+) -> Result<(Address, Option<DeploymentServes>), String> {
+    let head = addresses.from_orch(&deployment.head).ok_or_else(|| {
+        format!(
+            "its health URL cannot be formed because the head {}",
+            unknown_address(&deployment.head)
+        )
+    })?;
+    let serves = profile
+        .engine
+        .server()
+        .and_then(|server| server.models_path())
+        .map(|path| DeploymentServes {
+            url: deployment.url(&head.address, path),
+            model: profile.served_name.clone(),
+        });
+    Ok((head, serves))
 }
 
 /// Where Cairn reaches `deployment`'s head once its start and stop render, or
@@ -1077,14 +1219,50 @@ pub(crate) async fn request(
             format!("there is no deployment {id}; cairn://inference/deployments lists them")
         })?
         .clone();
-    let plan = Plan::of(
-        &inventory,
-        &deployment,
-        &heads.network(),
-        inference_keys::key(&id),
-    )
-    .map_err(|why| format!("Cairn cannot {} {id}: {why}", request.as_str()))?;
-    if request == Request::Stop && plan.stop.is_none() {
+    let key = inference_keys::key(&id);
+    let dedicated = deployment
+        .machines
+        .iter()
+        .any(|host| heads.has_inference_binding(host.as_str()));
+    let (stop, workers) = if request == Request::Stop && dedicated {
+        if !deployment
+            .machines
+            .iter()
+            .all(|host| heads.has_inference_binding(host.as_str()))
+        {
+            return Err("a deployment cannot mix dedicated and legacy ranks".into());
+        }
+        let profile = inventory
+            .profiles
+            .get(&deployment.profile)
+            .ok_or("missing deployment profile")?;
+        let network = heads.network();
+        let (head, serves) =
+            head_health(&deployment, profile, &Addresses::new(&inventory, &network))?;
+        let stop = DeploymentOperation::DedicatedHead {
+            operation: Box::new(DeploymentOperation::Stop {
+                script: dedicated_rank_stop(&deployment, 0),
+                health_url: deployment.health_url(&head.address),
+                timeout_secs: STOP_TIMEOUT_SECS,
+                stopped_health_wait_secs: STOPPED_HEALTH_WAIT_SECS,
+                api_key: key,
+                serves,
+            }),
+        };
+        let workers = rank_order(&deployment)
+            .into_iter()
+            .enumerate()
+            .skip(1)
+            .map(|(rank, machine)| (machine.clone(), dedicated_rank_stop(&deployment, rank)))
+            .collect();
+        (Some(stop), workers)
+    } else {
+        let plan = Plan::of_heads(&inventory, &deployment, heads, key)
+            .await
+            .map_err(|why| format!("Cairn cannot {} {id}: {why}", request.as_str()))?;
+        (plan.stop_operation(), Vec::new())
+    };
+    if request == Request::Stop && stop.is_none() {
         return Err(format!(
             "Cairn cannot stop {id}: its profile {} has no stop command",
             deployment.profile
@@ -1100,6 +1278,14 @@ pub(crate) async fn request(
             &id,
             now_ms,
             Arc::new(move |current| {
+                if dedicated
+                    && request == Request::Start
+                    && current.is_some_and(|row| matches!(row.phase, Phase::Failed { .. }))
+                {
+                    *refused.lock().unwrap() =
+                        Some("the failed dedicated gang is still being reconciled".into());
+                    return None;
+                }
                 match control::request(current.map(|row| &row.phase), request, now_ms) {
                     Ok(next) => {
                         *refused.lock().unwrap() = None;
@@ -1132,9 +1318,12 @@ pub(crate) async fn request(
             deployment.head
         )),
         Phase::Stopping { .. } => {
-            let operation = plan.stop_operation().expect("checked above");
+            let operation = stop.expect("checked above");
             withdraw_calls(&id).await;
-            if let Err(why) = heads.send(deployment.head.as_str(), &stop_command, id.as_str(), operation) {
+            let result = stop_worker_scripts(heads, &id, workers.iter().map(|(machine, script)| (machine, script.as_str()))).await.and_then(|()| {
+                heads.send(deployment.head.as_str(), &stop_command, id.as_str(), operation)
+            });
+            if let Err(why) = result {
                 let reason = format!("the stop could not be sent: {why}");
                 apply(
                     db,
@@ -1189,9 +1378,17 @@ pub(crate) async fn on_report(
     db: &LocalDb,
     report: DeploymentReportReceived,
     now_ms: i64,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let inventory = load_inventory(db).await?;
     let id = DeploymentId::new(report.deployment.as_str());
+    if !inventory.deployments.get(&id).is_some_and(|deployment| {
+        cairn_common::executor_protocol::executor_names_match(
+            deployment.head.as_str(),
+            &report.executor,
+        )
+    }) {
+        return Ok(false);
+    }
     let timing = match &report.phase {
         DeploymentPhaseReport::Healthy {
             ran_start: true,
@@ -1216,21 +1413,21 @@ pub(crate) async fn on_report(
     } else {
         let phase = report_of(report.phase);
         if note_late_start_failure(db, &id, &report.command_id, &phase, now_ms).await? {
-            return Ok(());
+            return Ok(false);
         }
         (
             Observation::Report(phase),
             Matching::Command(report.command_id),
         )
     };
-    apply(db, &inventory, &id, observation, matching, None, now_ms).await?;
+    let applied = apply(db, &inventory, &id, observation, matching, None, now_ms).await?;
     if let Some(timing) = timing {
         record_timing(db, &id, &command_id, &timing).await?;
     }
     if let Some(progress) = progress {
         record_progress(db, &id, &command_id, &progress).await?;
     }
-    Ok(())
+    Ok(matches!(applied, Some(Phase::Stopped { .. })))
 }
 
 /// A start script that ended badly after its deployment was already healthy:
@@ -1301,19 +1498,39 @@ fn probe(
     heads: &dyn Heads,
     probes: &mut Probes,
     deployment: &Deployment,
-    plan: &Plan,
+    inventory: &Inventory,
     readings: &BTreeMap<String, MachineReading>,
     now_ms: i64,
 ) -> bool {
     if !readings.contains_key(deployment.head.as_str()) || !probes.due(&deployment.id, now_ms) {
         return false;
     }
+    let Some(profile) = inventory.profiles.get(&deployment.profile) else {
+        return false;
+    };
+    let network = heads.network();
+    let Ok((head, serves)) = head_health(deployment, profile, &Addresses::new(inventory, &network))
+    else {
+        return false;
+    };
+    let operation = DeploymentOperation::Probe {
+        health_url: deployment.health_url(&head.address),
+        api_key: inference_keys::key(&deployment.id),
+        serves,
+    };
+    let operation = if heads.has_inference_binding(deployment.head.as_str()) {
+        DeploymentOperation::DedicatedHead {
+            operation: Box::new(operation),
+        }
+    } else {
+        operation
+    };
     let command = new_command_id(PROBE_PREFIX.trim_end_matches('-'));
     match heads.send(
         deployment.head.as_str(),
         &command,
         deployment.id.as_str(),
-        plan.probe_operation(),
+        operation,
     ) {
         Ok(()) => true,
         Err(why) => {
@@ -1434,29 +1651,6 @@ pub(crate) async fn tick(
             .await?;
             continue;
         }
-        let plan = match Plan::of(
-            &inventory,
-            deployment,
-            &heads.network(),
-            inference_keys::key(id),
-        ) {
-            Ok(plan) => plan,
-            Err(why) => {
-                if matches!(row.phase, Phase::Reserving { .. }) {
-                    apply(
-                        db,
-                        &inventory,
-                        id,
-                        Observation::NotSent { reason: why },
-                        Matching::Any,
-                        None,
-                        now_ms,
-                    )
-                    .await?;
-                }
-                continue;
-            }
-        };
         if !matches!(row.phase, Phase::Starting { .. } | Phase::Healthy { .. }) {
             probes.allocations.remove(id);
         }
@@ -1465,12 +1659,12 @@ pub(crate) async fn tick(
             // already answers while it waits is adopted as it stands, rather
             // than waiting for memory it is itself using.
             Phase::Reserving { .. } => {
-                probe(heads, probes, deployment, &plan, &readings, now_ms);
+                probe(heads, probes, deployment, &inventory, &readings, now_ms);
             }
             Phase::Starting { .. } | Phase::Healthy { .. } => {
                 // Probed while starting too: health answering is what makes
                 // it healthy, whether or not the start script has ended.
-                probe(heads, probes, deployment, &plan, &readings, now_ms);
+                probe(heads, probes, deployment, &inventory, &readings, now_ms);
                 let allocations = allocations_of(
                     &inventory,
                     deployment,
@@ -1535,8 +1729,22 @@ pub(crate) async fn tick(
                     }
                 }
             }
+            Phase::Failed { .. }
+                if deployment
+                    .machines
+                    .iter()
+                    .any(|host| heads.has_inference_binding(host.as_str())) =>
+            {
+                if probes.due(id, now_ms) {
+                    if let Err(reason) =
+                        request(db, heads, id.as_str(), Request::Stop, now_ms).await
+                    {
+                        log::debug!("inference: cleanup for {id} is still pending: {reason}");
+                    }
+                }
+            }
             Phase::Stopped { .. } | Phase::Failed { .. } => {
-                probe(heads, probes, deployment, &plan, &readings, now_ms);
+                probe(heads, probes, deployment, &inventory, &readings, now_ms);
             }
             Phase::Stopping { .. } => {}
         }
@@ -1571,15 +1779,8 @@ pub(crate) async fn probe_unknown(
         if probes.unknown_probed.contains(id) {
             continue;
         }
-        if let Ok(plan) = Plan::of(
-            &inventory,
-            deployment,
-            &heads.network(),
-            inference_keys::key(id),
-        ) {
-            if probe(heads, probes, deployment, &plan, &readings, now_ms) {
-                probes.unknown_probed.insert(id.clone());
-            }
+        if probe(heads, probes, deployment, &inventory, &readings, now_ms) {
+            probes.unknown_probed.insert(id.clone());
         }
     }
     Ok(())
@@ -1668,9 +1869,10 @@ pub(crate) async fn launch(
     }
     // The key the server will hold: the one kept for the deployment, else a
     // fresh one. A start with no key is not sent.
-    let plan = inference_keys::ensure(id)
-        .map_err(|why| format!("its API key could not be kept: {why}"))
-        .and_then(|key| Plan::of(&inventory, deployment, &heads.network(), Some(key)));
+    let plan = match inference_keys::ensure(id) {
+        Ok(key) => Plan::of_heads(&inventory, deployment, heads, Some(key)).await,
+        Err(why) => Err(format!("its API key could not be kept: {why}")),
+    };
     let plan = match plan {
         Ok(plan) => plan,
         Err(why) => {
@@ -1687,6 +1889,27 @@ pub(crate) async fn launch(
             return Ok(());
         }
     };
+    if plan.dedicated {
+        let hosts: Vec<_> = deployment
+            .machines
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let ram = inventory
+            .profiles
+            .get(&deployment.profile)
+            .and_then(|profile| match &profile.engine {
+                cairn_inference::profile::Engine::Container(container) => {
+                    container.host.startup_host_ram_bytes
+                }
+                _ => None,
+            })
+            .ok_or("dedicated ranks require a startup host-RAM declaration")?;
+        if let Err(reason) = heads.reserve_startup(id.as_str(), &hosts, ram.get()) {
+            note_waiting(db, id, reason, now_ms).await?;
+            return Ok(());
+        }
+    }
     let command = new_command_id("start");
     let sent = apply(
         db,
@@ -1697,11 +1920,69 @@ pub(crate) async fn launch(
         Some(command.clone()),
         now_ms,
     )
-    .await?;
-    if sent.is_none() {
-        return Ok(());
+    .await;
+    match sent {
+        Ok(Some(_)) => {}
+        outcome => {
+            if plan.dedicated {
+                heads.release_startup(id.as_str());
+            }
+            return outcome.map(|_| ());
+        }
     }
     log::info!("inference: starting {id} on {}", deployment.head);
+    let worker_starts = futures_util::future::join_all(plan.workers.iter().map(|rank| async {
+        let grants = new_command_id("worker-weights");
+        let sources = match inventory.profiles.get(&deployment.profile) {
+            Some(profile) => {
+                super::weight_peers::sources_for(
+                    heads,
+                    profile,
+                    rank.machine.as_str(),
+                    &starting_machines(db, &inventory, id).await,
+                    &grants,
+                    START_TIMEOUT_SECS,
+                    u64::try_from(now_ms).unwrap_or(0),
+                )
+                .await
+            }
+            None => Vec::new(),
+        };
+        let result = heads
+            .run_worker(
+                rank.machine.as_str(),
+                id.as_str(),
+                DeploymentOperation::WorkerStart {
+                    script: rank.start.clone(),
+                    cleanup: DeploymentScript {
+                        script: rank.stop.clone(),
+                        timeout_secs: STOP_TIMEOUT_SECS,
+                    },
+                    peer_sources: sources,
+                    timeout_secs: START_TIMEOUT_SECS,
+                },
+            )
+            .await;
+        heads.revoke_grants(&grants);
+        result
+    }))
+    .await;
+    if let Some(reason) = worker_starts.into_iter().find_map(Result::err) {
+        if stop_workers(heads, id, &plan).await.is_ok() {
+            heads.release_startup(id.as_str());
+        }
+        apply(
+            db,
+            &inventory,
+            id,
+            Observation::NotSent { reason },
+            Matching::Command(command),
+            None,
+            now_ms,
+        )
+        .await?;
+        return Ok(());
+    }
     let peer_sources = match inventory.profiles.get(&deployment.profile) {
         Some(profile) => {
             super::weight_peers::sources_for(
@@ -1727,6 +2008,18 @@ pub(crate) async fn launch(
                 .len()
         );
     }
+    if plan.dedicated {
+        let states = load_states(db).await;
+        if !states.as_ref().is_ok_and(|states| {
+            states.get(id).is_some_and(|row| {
+                row.command_id.as_deref() == Some(command.as_str())
+                    && matches!(row.phase, Phase::Starting { .. })
+            })
+        }) {
+            heads.revoke_grants(&command);
+            return states.map(|_| ());
+        }
+    }
     if let Err(why) = heads.send(
         deployment.head.as_str(),
         &command,
@@ -1734,6 +2027,9 @@ pub(crate) async fn launch(
         plan.start_operation(peer_sources),
     ) {
         heads.revoke_grants(&command);
+        if plan.dedicated && stop_workers(heads, id, &plan).await.is_ok() {
+            heads.release_startup(id.as_str());
+        }
         apply(
             db,
             &inventory,
@@ -1748,6 +2044,37 @@ pub(crate) async fn launch(
         .await?;
     }
     Ok(())
+}
+
+async fn stop_workers(heads: &dyn Heads, id: &DeploymentId, plan: &Plan) -> Result<(), String> {
+    stop_worker_scripts(
+        heads,
+        id,
+        plan.workers
+            .iter()
+            .map(|rank| (&rank.machine, rank.stop.as_str())),
+    )
+    .await
+}
+
+async fn stop_worker_scripts<'a>(
+    heads: &dyn Heads,
+    id: &DeploymentId,
+    workers: impl Iterator<Item = (&'a MachineName, &'a str)>,
+) -> Result<(), String> {
+    futures_util::future::join_all(workers.map(|(machine, script)| {
+        heads.run_worker(
+            machine.as_str(),
+            id.as_str(),
+            DeploymentOperation::WorkerStop {
+                script: script.to_owned(),
+                timeout_secs: STOP_TIMEOUT_SECS,
+            },
+        )
+    }))
+    .await
+    .into_iter()
+    .collect()
 }
 
 /// The machines of every other deployment that is starting now: their disks
@@ -1795,6 +2122,7 @@ pub async fn load_control_view(orch: &Orchestrator) -> Result<ControlView, Strin
 /// moved. Every deployment Cairn has never acted on is probed once each time
 /// its head attaches, so a model left running is adopted.
 pub fn spawn_deployment_control(orch: Orchestrator) {
+    crate::fleet::containment_gate::spawn_paired_linux_refresh(orch.clone());
     cairn_common::task::spawn(async move {
         // Before the first tick, so a profile generated before ownership was
         // recorded, or a pass a stopped orch did not promote, is settled
@@ -1816,8 +2144,11 @@ pub fn spawn_deployment_control(orch: Orchestrator) {
                     ) {
                         orch.fleet.revoke_start_grants(&report.command_id);
                     }
-                    if let Err(error) = on_report(&orch.db.local, report, now_ms()).await {
-                        log::warn!("inference: a deployment report was not applied: {error}");
+                    let deployment = report.deployment.clone();
+                    match on_report(&orch.db.local, report, now_ms()).await {
+                        Ok(true) => heads.release_startup(&deployment),
+                        Ok(false) => {}
+                        Err(error) => log::warn!("inference: a deployment report was not applied: {error}"),
                     }
                     orch.fleet.wake_model_pass();
                 }

@@ -35,6 +35,7 @@ fn load(
             fleet.hydrate_weight_roots(config.weight_root_executor_ids());
             fleet.hydrate_object_mirrors(config);
             fleet.hydrate_publisher_hosts(config);
+            fleet.hydrate_inference_routes(config);
             fleet.publish_drain_projection(config);
         },
     );

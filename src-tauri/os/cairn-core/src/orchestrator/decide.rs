@@ -1131,27 +1131,14 @@ impl Orchestrator {
                 .handle
                 .block_on(super::inference_route::adapter_host(self, selected))
                 .map_err(DecisionFailure::Unanswerable)?;
-            decide_adapters::admit(&host, &adapters.resolved)
-                .map_err(DecisionFailure::Unanswerable)?;
-            let containment = self
-                .head_containment(&host.executor)
-                .map_err(DecisionFailure::Unanswerable)?;
             let stager = FleetStager {
                 orch: self,
                 route: &route,
                 handle: &adapters.handle,
             };
-            let call = AdapterCall {
-                orch: self,
-                adapters,
-                host: &host,
-                endpoint: &endpoint,
-                stager: &stager,
-                deadline: ask.deadline,
-                containment: &containment,
-            };
-            adapter_uses = call.journal()?;
-            call.ensure(&mut adapter_uses, &HashSet::new())?;
+            let (uses, containment) =
+                self.stage_bucket_adapters(adapters, &host, &endpoint, &stager, ask.deadline)?;
+            adapter_uses = uses;
             staging = Some((adapters, host, endpoint, containment));
         }
         let send = || {

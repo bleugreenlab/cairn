@@ -1,0 +1,7 @@
+{
+  "description": "Derived from the v203 frame. Version 204 adds exact scratch input admission and its typed refusal; neither changes this frame.",
+  "frame": {
+    "type": "claim",
+    "entry_id": "entry-v204"
+  }
+}

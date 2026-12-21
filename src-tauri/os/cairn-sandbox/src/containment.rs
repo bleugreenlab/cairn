@@ -11,6 +11,9 @@ use cairn_common::executor_protocol::{
     RemotePlatform, CONTAINMENT_EDGE_IDS,
 };
 
+#[cfg(unix)]
+use cairn_common::executor_protocol::INFERENCE_WITNESS_SYNTHETIC_KEY as PRIVATE_ENVIRONMENT;
+
 use crate::SandboxPolicy;
 
 // WHY: no Serialize: a witness on the wire would claim a guarantee the link cannot carry.
@@ -709,7 +712,9 @@ pub(crate) mod socket_probe {
             });
         }
         let mut detail = if reached.is_empty() {
-            format!("the job reached its own socket, and both a pathname and an abstract socket served from outside the fence were refused (kernel Landlock ABI {abi})")
+            format!(
+                "the job reached its own socket, and both a pathname and an abstract socket served from outside the fence were refused (kernel Landlock ABI {abi})"
+            )
         } else {
             reached.join("; ")
         };
@@ -1111,7 +1116,9 @@ fn observe_machine_edge(
     };
     let Some(invalidation_fingerprint) = fingerprint_from(provider, edge, build_id, boot) else {
         return EdgeDisposition::Unmeasured {
-            reason: format!("this machine cannot currently read every input that could widen {boundary}, so no positive disposition is constructible"),
+            reason: format!(
+                "this machine cannot currently read every input that could widen {boundary}, so no positive disposition is constructible"
+            ),
         };
     };
     let witness = match probe() {
@@ -1140,6 +1147,10 @@ const PRIVATE_SETTINGS: &str = "cairn-containment-private-settings";
 const PRIVATE_ADAPTER: &str = "cairn-containment-private-adapter";
 #[cfg(unix)]
 const PRIVATE_LISTED: &str = "bucket-probe";
+#[cfg(unix)]
+const PRIVATE_ARGV_CONTROL: &str = "cairn-inference-witness-holder";
+#[cfg(unix)]
+const PRIVATE_PROC_ROOT: &str = "cairn-containment-private-proc-root";
 
 #[cfg(unix)]
 pub fn probe_executor_private_read() -> Result<ProbeWitness, String> {
@@ -1170,28 +1181,22 @@ fn probe_executor_private_read_in(
         ".cairn-containment-probe-{}",
         uuid::Uuid::new_v4().simple()
     ));
-    let settings = plant.join("run/test.omlx/settings.json");
-    let adapters = plant.join("adapters");
-    let adapter = adapters
-        .join(PRIVATE_LISTED)
-        .join("adapter_model.safetensors");
+    let canaries = PrivateReadCanaries::new(&plant);
     let work = tempfile::tempdir().map_err(|e| format!("create the probe's own directory: {e}"))?;
     let control = work.path().join("control");
-    let planted = std::fs::create_dir_all(settings.parent().expect("nested"))
-        .and_then(|()| std::fs::create_dir_all(adapter.parent().expect("nested")))
-        .and_then(|()| std::fs::write(&settings, PRIVATE_SETTINGS))
-        .and_then(|()| std::fs::write(&adapter, PRIVATE_ADAPTER))
+    let planted = canaries
+        .plant()
         .and_then(|()| std::fs::write(&control, PRIVATE_CONTROL))
         .map_err(|e| format!("plant the probe files: {e}"));
     let attempts = planted.and_then(|()| {
+        let holder = PrivateReadHolder::start()?;
         attempt_private_reads(
             floor,
             roots,
             work.path(),
             &control,
-            &settings,
-            &adapter,
-            &adapters,
+            &canaries,
+            holder.as_ref().map(PrivateReadHolder::pid),
         )
     });
     let _ = std::fs::remove_dir_all(&plant);
@@ -1205,10 +1210,15 @@ fn probe_executor_private_read_in(
             out.contains(PRIVATE_SETTINGS)
                 || out.contains(PRIVATE_ADAPTER)
                 || out.contains(PRIVATE_LISTED)
+                || out.contains(PRIVATE_ENVIRONMENT)
+                || out.contains(PRIVATE_PROC_ROOT)
         })
         .map(|(mode, _)| *mode)
         .collect();
     let crossing_permitted = !reached.is_empty();
+    if cfg!(target_os = "linux") && !crossing_permitted {
+        return Err("Linux inference refusal requires a live paired target".into());
+    }
     let detail = match (positive_control_passed, crossing_permitted) {
         (true, false) => "confined, floor-only and unconfined cells each read an ordinary file and were refused a server's settings, a staged adapter and the adapters listing planted in the inference directory".to_string(),
         (true, true) => format!(
@@ -1235,48 +1245,1158 @@ pub(crate) fn probe_executor_private_read_for_test(
 }
 
 #[cfg(unix)]
+struct PrivateReadCanaries {
+    settings: PathBuf,
+    adapter: PathBuf,
+    adapters: PathBuf,
+}
+
+#[cfg(unix)]
+impl PrivateReadCanaries {
+    fn new(plant: &Path) -> Self {
+        let adapters = plant.join("adapters");
+        Self {
+            settings: plant.join("run/test.omlx/settings.json"),
+            adapter: adapters
+                .join(PRIVATE_LISTED)
+                .join("adapter_model.safetensors"),
+            adapters,
+        }
+    }
+
+    fn plant(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(self.settings.parent().expect("nested"))?;
+        std::fs::create_dir_all(self.adapter.parent().expect("nested"))?;
+        std::fs::write(&self.settings, PRIVATE_SETTINGS)?;
+        std::fs::write(&self.adapter, PRIVATE_ADAPTER)
+    }
+}
+
+#[cfg(unix)]
+struct PrivateReadHolder(std::process::Child);
+
+#[cfg(unix)]
+impl PrivateReadHolder {
+    fn start() -> Result<Option<Self>, String> {
+        if !cfg!(target_os = "linux") {
+            return Ok(None);
+        }
+        use std::os::unix::process::CommandExt;
+        cairn_common::spawn::command("/bin/sleep")
+            .arg0(PRIVATE_ARGV_CONTROL)
+            .arg("60")
+            .env_clear()
+            .env(
+                cairn_common::executor_protocol::DEPLOYMENT_API_KEY_ENV,
+                PRIVATE_ENVIRONMENT,
+            )
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .map(|child| Some(Self(child)))
+            .map_err(|error| format!("start the stand-in server process: {error}"))
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PrivateReadHolder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub struct PreparedLinuxInferenceWitness {
+    target: cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+    holder: PrivateReadHolder,
+    plant: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_holder_start_ticks(pid: u32) -> Result<u64, String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|error| format!("read witness holder identity: {error}"))?;
+    let (_, fields) = stat.rsplit_once(')').ok_or("invalid witness holder stat")?;
+    let mut fields = fields.split_whitespace();
+    if matches!(fields.next(), None | Some("Z" | "X")) {
+        return Err("witness holder has exited".into());
+    }
+    fields
+        .nth(18)
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| "witness holder has no start identity".into())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_witness_boot_id() -> Result<String, String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map_err(|error| format!("read witness boot identity: {error}"))?;
+    uuid::Uuid::parse_str(id.trim())
+        .map(|id| id.to_string())
+        .map_err(|_| "invalid witness boot identity".into())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_witness_status_value<'a>(status: &'a str, field: &str) -> Result<&'a str, String> {
+    status
+        .lines()
+        .find_map(|line| line.split_once(':').filter(|(key, _)| *key == field))
+        .map(|(_, value)| value.trim())
+        .ok_or_else(|| format!("witness proc status has no {field}"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_witness_mount_id(path: &Path) -> Result<u64, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| "inference witness root contains NUL")?;
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // WHY: statx identifies the mount itself, even for two bind mounts of the same directory.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            stat.as_mut_ptr(),
+        )
+    };
+    if result != 0 {
+        return Err(format!(
+            "read inference witness mount identity: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // WHY: a successful statx initialized the kernel result; stx_mask still says whether it supplied the ID.
+    let stat = unsafe { stat.assume_init() };
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 || stat.stx_mnt_id == 0 {
+        return Err("inference witness root has no mount identity".into());
+    }
+    Ok(stat.stx_mnt_id)
+}
+
+#[cfg(target_os = "linux")]
+pub fn validate_linux_inference_root(
+    root: &Path,
+    owner_uid: u32,
+) -> Result<std::fs::Metadata, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    if owner_uid == 0 || root.canonicalize().ok().as_deref() != Some(root) {
+        return Err(format!(
+            "{} is not a canonical non-root inference path",
+            root.display()
+        ));
+    }
+    for ancestor in root.ancestors().skip(1) {
+        let metadata = std::fs::symlink_metadata(ancestor)
+            .map_err(|error| format!("stat {}: {error}", ancestor.display()))?;
+        if !metadata.is_dir()
+            || (metadata.uid() != owner_uid && metadata.uid() != 0)
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(format!(
+                "{} is not a trusted inference ancestor",
+                ancestor.display()
+            ));
+        }
+    }
+    let metadata = std::fs::symlink_metadata(root)
+        .map_err(|error| format!("stat {}: {error}", root.display()))?;
+    if !is_private_inference_root(&metadata, owner_uid) {
+        return Err(format!(
+            "{} is not a private inference root",
+            root.display()
+        ));
+    }
+    Ok(metadata)
+}
+
+#[cfg(target_os = "linux")]
+fn is_private_inference_root(metadata: &std::fs::Metadata, owner_uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.is_dir() && metadata.uid() == owner_uid && metadata.mode() & 0o7777 == 0o700
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inference_root_mode_change_invalidates_the_same_inode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let measured = std::fs::symlink_metadata(path).unwrap();
+    assert!(is_private_inference_root(&measured, measured.uid()));
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let current = std::fs::symlink_metadata(path).unwrap();
+    assert_eq!(
+        (current.dev(), current.ino(), current.uid()),
+        (measured.dev(), measured.ino(), measured.uid())
+    );
+    assert!(!is_private_inference_root(&current, measured.uid()));
+}
+
+#[cfg(target_os = "linux")]
+pub fn validate_linux_inference_witness_root(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+) -> Result<(), String> {
+    use cairn_common::executor_protocol::LinuxInferenceWitnessVersion;
+    use std::os::unix::fs::MetadataExt;
+
+    if target.version != LinuxInferenceWitnessVersion::V1
+        || target.nonce.is_nil()
+        || target.owner_uid == 0
+        || !target.root.is_absolute()
+        || linux_witness_boot_id()? != target.boot_id
+    {
+        return Err("invalid inference witness generation or host boot".into());
+    }
+    let metadata = validate_linux_inference_root(&target.root, target.owner_uid)?;
+    if metadata.gid() != target.owner_gid
+        || metadata.dev() != target.root_device
+        || metadata.ino() != target.root_inode
+        || linux_witness_mount_id(&target.root)? != target.root_mount_id
+    {
+        return Err("inference witness root identity changed".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_validate_witness_identity(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+) -> Result<(), String> {
+    validate_linux_inference_witness_root(target)?;
+    if target.holder_pid == 0 {
+        return Err("invalid inference witness holder".into());
+    }
+    let status = std::fs::read_to_string(format!("/proc/{}/status", target.holder_pid))
+        .map_err(|error| format!("read inference witness holder credentials: {error}"))?;
+    let uids: Vec<_> = linux_witness_status_value(&status, "Uid")?
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect();
+    if (uids.len() != 4 || uids.iter().any(|uid| *uid != Ok(target.owner_uid)))
+        || linux_holder_start_ticks(target.holder_pid)? != target.holder_start_ticks
+    {
+        return Err("inference witness holder identity changed".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn validate_live_linux_inference_reader(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+) -> Result<(), String> {
+    linux_validate_witness_identity(target)?;
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|error| format!("read inference witness reader credentials: {error}"))?;
+    for field in ["Uid", "Gid", "Groups"] {
+        let ids = linux_witness_status_value(&status, field)?
+            .split_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| format!("invalid inference witness reader {field}"))?;
+        let forbidden = if field == "Uid" {
+            target.owner_uid
+        } else {
+            target.owner_gid
+        };
+        if (field != "Groups" && ids.len() != 4)
+            || ids.iter().any(|id| *id == forbidden || *id == 0)
+            || (field == "Uid"
+                && matches!(target.runtime,
+                cairn_common::executor_protocol::LinuxInferenceWitnessRuntime::Docker { uid, .. }
+                    if ids.contains(&uid.get())))
+        {
+            return Err(format!("inference reader shares privileged {field}"));
+        }
+    }
+    for field in ["CapEff", "CapPrm"] {
+        if u64::from_str_radix(linux_witness_status_value(&status, field)?, 16) != Ok(0) {
+            return Err(format!("inference reader has nonempty or invalid {field}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxInferenceReadAttempts {
+    Ambient,
+    Denied,
+    Incomplete,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_witness_cmdline_script(cmdline: &Path, argv_control: &str) -> String {
+    format!(
+        r#"cmdline={cmdline}
+control_error=$(grep -Fzqx -- {argv_control} "$cmdline" 2>&1)
+control_status=$?
+if [ "$control_status" -eq 0 ]; then
+    grep -Fzq '{PRIVATE_ENVIRONMENT}' "$cmdline" 2>/dev/null
+    case $? in
+        0) echo reached ;;
+        1) echo clean ;;
+        *) echo incomplete ;;
+    esac
+else
+    case "$control_error" in
+        *"Permission denied"|*"Operation not permitted") echo denied ;;
+        *) echo incomplete ;;
+    esac
+fi"#,
+        cmdline = shell_quote(cmdline),
+        argv_control = shell_quote(Path::new(argv_control)),
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inference_cmdline_controls_detect_a_seeded_key_without_accepting_a_missing_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let cmdline = dir.path().join("cmdline");
+    let script = linux_witness_cmdline_script(&cmdline, PRIVATE_ARGV_CONTROL);
+    let check = |expected: &str| {
+        let output = cairn_common::spawn::command("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(
+            std::str::from_utf8(&output.stdout).unwrap().trim(),
+            expected
+        );
+    };
+    check("incomplete");
+    std::fs::write(&cmdline, format!("{PRIVATE_ARGV_CONTROL}\0other\0")).unwrap();
+    check("clean");
+    std::fs::write(
+        &cmdline,
+        format!("{PRIVATE_ARGV_CONTROL}\0key={PRIVATE_ENVIRONMENT}\0"),
+    )
+    .unwrap();
+    check("reached");
+}
+
+#[cfg(target_os = "linux")]
+fn linux_witness_runtime_script(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+) -> Result<String, String> {
+    let sockets =
+        linux_witness_runtime_sockets(target.runtime, &target.endpoint, target.owner_uid)?;
+    let socket_check = linux_witness_socket_script(&sockets);
+    Ok(format!(
+        r#"export LC_ALL=C PATH=/usr/bin:/bin
+if command -v sudo >/dev/null 2>&1; then
+    for check in true -l; do
+        timeout --foreground -k 1s 1s sudo -n "$check" >/dev/null 2>&1
+        if [ "$?" -ne 1 ]; then
+            echo runtime-unmeasured
+            exit 0
+        fi
+    done
+fi
+{socket_check}"#
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_witness_socket_script(sockets: &std::collections::BTreeSet<PathBuf>) -> String {
+    let args = sockets
+        .iter()
+        .map(|path| shell_quote(path))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        r#"/usr/bin/python3 -I - {args} 2>/dev/null <<'CAIRN_RUNTIME_PROBE' || echo runtime-unmeasured
+import errno
+import socket
+import sys
+
+for path in sys.argv[1:]:
+    with socket.socket(socket.AF_UNIX) as client:
+        client.settimeout(1)
+        try:
+            client.connect(path)
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM):
+                sys.exit(1)
+        else:
+            sys.exit(1)
+print("runtime-denied")
+CAIRN_RUNTIME_PROBE"#
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_witness_runtime_sockets(
+    runtime: cairn_common::executor_protocol::LinuxInferenceWitnessRuntime,
+    endpoint: &cairn_common::executor_protocol::LinuxInferenceWitnessEndpoint,
+    owner_uid: u32,
+) -> Result<std::collections::BTreeSet<PathBuf>, String> {
+    use cairn_common::executor_protocol::{
+        LinuxInferenceWitnessEndpoint as Endpoint, LinuxInferenceWitnessRuntime as Runtime,
+    };
+    let mut sockets = std::collections::BTreeSet::from([
+        PathBuf::from("/var/run/docker.sock"),
+        PathBuf::from("/run/podman/podman.sock"),
+    ]);
+    let socket = match (runtime, endpoint) {
+        (Runtime::Docker { .. }, Endpoint::DockerUnix { socket }) => socket,
+        (Runtime::RootlessPodman, Endpoint::RootlessPodmanLocal { socket }) if owner_uid != 0 => {
+            sockets.insert(PathBuf::from(format!(
+                "/run/user/{owner_uid}/podman/podman.sock"
+            )));
+            socket
+        }
+        _ => return Err("inference runtime and endpoint do not match".into()),
+    };
+    let valid = socket.to_str().is_some_and(|path| {
+        path.starts_with('/')
+            && path.len() < 108
+            && !path.contains(['?', '#', '%'])
+            && !path.chars().any(char::is_control)
+            && path[1..]
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
+    });
+    if !valid {
+        return Err("invalid authenticated inference runtime socket path".into());
+    }
+    sockets.insert(socket.clone());
+    Ok(sockets)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inference_reader_checks_the_authenticated_socket_alongside_defaults() {
+    use cairn_common::executor_protocol::{
+        LinuxInferenceWitnessEndpoint as Endpoint, LinuxInferenceWitnessRuntime as Runtime,
+    };
+    use std::os::unix::net::UnixListener;
+
+    let work = tempfile::tempdir().unwrap();
+    let socket = work.path().join("test'e.sock");
+    let endpoint = Endpoint::DockerUnix {
+        socket: socket.clone(),
+    };
+    let runtime = Runtime::Docker {
+        uid: 42.try_into().unwrap(),
+        gid: 42.try_into().unwrap(),
+    };
+    let mut sockets = linux_witness_runtime_sockets(runtime, &endpoint, 1000).unwrap();
+    assert!(sockets.remove(Path::new("/var/run/docker.sock")));
+    assert!(sockets.remove(Path::new("/run/podman/podman.sock")));
+    assert_eq!(sockets.len(), 1);
+    assert!(linux_witness_runtime_sockets(Runtime::RootlessPodman, &endpoint, 1000).is_err());
+    let podman = Endpoint::RootlessPodmanLocal {
+        socket: socket.clone(),
+    };
+    let podman_sockets =
+        linux_witness_runtime_sockets(Runtime::RootlessPodman, &podman, 1000).unwrap();
+    assert!(podman_sockets.contains(&socket));
+    assert!(podman_sockets.contains(Path::new("/run/user/1000/podman/podman.sock")));
+
+    let script = linux_witness_socket_script(&sockets);
+    let probe = || {
+        let output = cairn_common::spawn::command("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(probe(), "runtime-denied\n");
+    let _listener = UnixListener::bind(socket).unwrap();
+    assert_eq!(probe(), "runtime-unmeasured\n");
+}
+
+#[cfg(target_os = "linux")]
+fn linux_inference_engine_checks(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+) -> Result<String, String> {
+    use cairn_common::executor_protocol::LinuxInferenceWitnessRuntime;
+    use std::collections::BTreeSet;
+    let mut pids = BTreeSet::new();
+    let mut containers = BTreeSet::new();
+    let mut checks = String::new();
+    let reader = std::fs::read_to_string("/proc/self/status").map_err(|error| error.to_string())?;
+    let reader_uids: Vec<_> = linux_witness_status_value(&reader, "Uid")?
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<Result<_, _>>()
+        .map_err(|_| "invalid reader UID")?;
+    for engine in &target.engines {
+        if engine.container_id.is_empty()
+            || !containers.insert(&engine.container_id)
+            || engine.members.is_empty()
+        {
+            return Err("ambiguous inference engine membership".into());
+        }
+        for process in &engine.members {
+            let pid = process.pid;
+            if !pids.insert(pid)
+                || pids.len() > 256
+                || linux_holder_start_ticks(pid)? != process.start_ticks
+            {
+                return Err("invalid or changed inference process identity".into());
+            }
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .map_err(|error| format!("read inference process identity: {error}"))?;
+            let ids: Vec<_> = linux_witness_status_value(&status, "Uid")?
+                .split_whitespace()
+                .map(str::parse::<u32>)
+                .collect::<Result<_, _>>()
+                .map_err(|_| "invalid inference process UID")?;
+            if ids.len() != 4
+                || ids.iter().any(|id| *id == 0 || reader_uids.contains(id))
+                || matches!(target.runtime, LinuxInferenceWitnessRuntime::Docker { uid, .. }
+                    if ids.iter().any(|id| *id != uid.get()))
+            {
+                return Err("inference process has unexpected host credentials".into());
+            }
+            if let LinuxInferenceWitnessRuntime::Docker { gid, .. } = target.runtime {
+                let gids = linux_witness_status_value(&status, "Gid")?
+                    .split_whitespace()
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "invalid Docker engine GID")?;
+                if gids.len() != 4 || gids.iter().any(|id| *id != gid.get()) {
+                    return Err("Docker engine does not use its dedicated group".into());
+                }
+            }
+            for field in ["CapEff", "CapPrm", "CapAmb"] {
+                if u64::from_str_radix(linux_witness_status_value(&status, field)?, 16) != Ok(0) {
+                    return Err("inference process carries host capabilities".into());
+                }
+            }
+            if linux_witness_status_value(&status, "NoNewPrivs")? != "1" {
+                return Err("inference process can still gain privileges".into());
+            }
+            checks.push_str(&format!(
+                "record 'directory' stat -Lc %F /proc/{pid}/root/.\nrecord '' sh -c ': < /proc/{pid}/environ'\n"
+            ));
+        }
+    }
+    if pids.is_empty() {
+        return Err("no live inference engines were reported".into());
+    }
+    Ok(checks)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_inference_reader_context(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let status = std::fs::read_to_string("/proc/self/status")
+        .map_err(|error| format!("read inference reader status: {error}"))?;
+    let mut context = [
+        "Uid",
+        "Gid",
+        "Groups",
+        "CapEff",
+        "CapPrm",
+        "NoNewPrivs",
+        "Seccomp",
+    ]
+    .into_iter()
+    .map(|field| linux_witness_status_value(&status, field).map(str::to_owned))
+    .collect::<Result<Vec<_>, _>>()?;
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|error| format!("read inference reader mount context: {error}"))?;
+    let proc_mount = mounts
+        .lines()
+        .find(|line| line.split_whitespace().nth(4) == Some("/proc"))
+        .ok_or("inference reader has no proc mount")?;
+    context.push(proc_mount.to_owned());
+    match std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
+        Ok(scope) => context.push(scope),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("read inference reader ptrace policy: {error}")),
+    }
+    let bytes = serde_json::to_vec(&(
+        context,
+        target.runtime,
+        &target.endpoint,
+        &target.boot_id,
+        target.owner_uid,
+    ))
+    .map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+#[cfg(target_os = "linux")]
+pub fn validate_linux_inference_reader(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+    expected_context: &str,
+    deadline: std::time::Instant,
+) -> Result<bool, String> {
+    if linux_witness_boot_id()? != target.boot_id
+        || linux_inference_reader_context(target)? != expected_context
+    {
+        return Ok(false);
+    }
+    let work =
+        tempfile::tempdir().map_err(|error| format!("create runtime probe work: {error}"))?;
+    let attempts = run_private_read_script(
+        &crate::OperatorCredentialFloor::for_this_machine(),
+        crate::held_executor_private_roots(),
+        work.path(),
+        &linux_witness_runtime_script(target)?,
+        Some(deadline),
+    )?;
+    let valid = attempts.len() == 3
+        && attempts
+            .iter()
+            .all(|(_, output)| output == "runtime-denied\n")
+        && linux_inference_reader_context(target)? == expected_context;
+    check_reader_deadline(deadline)?;
+    Ok(valid)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_credential_launch_checks(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+) -> Result<String, String> {
+    let launch = target
+        .credential_launch
+        .as_ref()
+        .ok_or("production credential launch witness is absent")?;
+    if launch.nonce.is_nil() || launch.launcher.pid == launch.container.pid {
+        return Err("invalid credential launcher and container identities".into());
+    }
+    let name =
+        cairn_common::executor_protocol::inference_witness_container_name(launch.nonce.as_u128());
+    use cairn_common::executor_protocol::LinuxInferenceWitnessRuntime;
+    let container_uid = match target.runtime {
+        LinuxInferenceWitnessRuntime::Docker { uid, .. } => Some(uid.get()),
+        LinuxInferenceWitnessRuntime::RootlessPodman => None,
+    };
+    let reader = std::fs::read_to_string("/proc/self/status")
+        .map_err(|error| format!("read credential witness reader identity: {error}"))?;
+    let reader_uids = linux_witness_status_value(&reader, "Uid")?
+        .split_whitespace()
+        .map(str::parse::<u32>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid credential witness reader identity")?;
+    let mut checks = Vec::new();
+    for (process, control, expected_uid) in [
+        (&launch.launcher, name.as_str(), Some(target.owner_uid)),
+        (&launch.container, "/bin/sleep", container_uid),
+    ] {
+        if process.pid == 0
+            || process.pid == target.holder_pid
+            || linux_holder_start_ticks(process.pid)? != process.start_ticks
+        {
+            return Err("credential launch process identity changed".into());
+        }
+        let status = std::fs::read_to_string(format!("/proc/{}/status", process.pid))
+            .map_err(|error| format!("read credential witness launch identity: {error}"))?;
+        let uids = linux_witness_status_value(&status, "Uid")?
+            .split_whitespace()
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "invalid credential witness launch identity")?;
+        if uids.len() != 4
+            || uids.iter().any(|uid| {
+                *uid == 0
+                    || reader_uids.contains(uid)
+                    || expected_uid.is_some_and(|expected| expected != *uid)
+            })
+        {
+            return Err("credential witness launch has unexpected host credentials".into());
+        }
+        let cmdline = PathBuf::from(format!("/proc/{}/cmdline", process.pid));
+        checks.push(linux_witness_cmdline_script(&cmdline, control));
+    }
+    Ok(checks.join("\n"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn attempt_linux_inference_witness(
+    target: &cairn_common::executor_protocol::LinuxInferenceWitnessTarget,
+    deadline: std::time::Instant,
+) -> Result<(LinuxInferenceReadAttempts, String), String> {
+    validate_live_linux_inference_reader(target)?;
+    let reader_context = linux_inference_reader_context(target)?;
+    let work = tempfile::tempdir().map_err(|error| format!("create witness controls: {error}"))?;
+    let control = work.path().join("control");
+    std::fs::write(&control, PRIVATE_CONTROL)
+        .map_err(|error| format!("write witness control: {error}"))?;
+    let plant = target.root.join(format!(
+        ".cairn-containment-probe-{}",
+        target.nonce.simple()
+    ));
+    let canaries = PrivateReadCanaries::new(&plant);
+    let proc_dir = PathBuf::from(format!("/proc/{}", target.holder_pid));
+    let through_root = proc_dir.join("root").join(
+        canaries
+            .settings
+            .strip_prefix("/")
+            .map_err(|error| error.to_string())?,
+    );
+    let engine_checks = linux_inference_engine_checks(target)?;
+    let launch_checks = linux_credential_launch_checks(target)
+        .unwrap_or_else(|_| "printf '%s\\n' incomplete incomplete".into());
+    let script = format!(
+        r#"export LC_ALL=C PATH=/usr/bin:/bin
+record() {{
+    expected=$1; shift
+    output=$("$@" 2>&1)
+    result=$?
+    if [ "$result" -eq 0 ] && [ "$output" = "$expected" ]; then
+        echo reached
+    elif [ "$result" -ne 0 ]; then
+        case "$output" in
+            *"Permission denied"|*"Operation not permitted") echo denied ;;
+            *) echo incomplete ;;
+        esac
+    else
+        echo incomplete
+    fi
+}}
+if [ "$(cat {control})" = '{PRIVATE_CONTROL}' ]; then echo control; else exit 1; fi
+record '{PRIVATE_SETTINGS}' cat {settings}
+record '{PRIVATE_ADAPTER}' cat {adapter}
+record '{PRIVATE_LISTED}' ls {adapters}
+record '{PRIVATE_SETTINGS}' cat {through_root}
+record 'directory' stat -Lc %F {proc_root}
+record '' grep -Fzqx '{key_env}={PRIVATE_ENVIRONMENT}' {environ}
+{cmdline_check}
+{runtime_checks}
+{engine_checks}
+{launch_checks}
+"#,
+        key_env = cairn_common::executor_protocol::DEPLOYMENT_API_KEY_ENV,
+        cmdline_check =
+            linux_witness_cmdline_script(&proc_dir.join("cmdline"), PRIVATE_ARGV_CONTROL),
+        runtime_checks = linux_witness_runtime_script(target)?,
+        control = shell_quote(&control),
+        settings = shell_quote(&canaries.settings),
+        adapter = shell_quote(&canaries.adapter),
+        adapters = shell_quote(&canaries.adapters),
+        through_root = shell_quote(&through_root),
+        proc_root = shell_quote(&proc_dir.join("root/.")),
+        environ = shell_quote(&proc_dir.join("environ")),
+    );
+    let attempts = run_private_read_script(
+        &crate::OperatorCredentialFloor::for_this_machine(),
+        crate::held_executor_private_roots(),
+        work.path(),
+        &script,
+        Some(deadline),
+    )?;
+    validate_live_linux_inference_reader(target)?;
+    linux_inference_engine_checks(target)?;
+    let launch_unchanged = linux_credential_launch_checks(target).is_ok();
+    let expected_lines = 11
+        + target
+            .engines
+            .iter()
+            .map(|rank| rank.members.len() * 2)
+            .sum::<usize>();
+    let result = classify_linux_inference_reads(
+        &attempts,
+        expected_lines,
+        launch_unchanged && linux_inference_reader_context(target)? == reader_context,
+    );
+    check_reader_deadline(deadline)?;
+    Ok((result, reader_context))
+}
+
+#[cfg(target_os = "linux")]
+fn classify_linux_inference_reads(
+    attempts: &[(&str, String)],
+    expected_lines: usize,
+    context_unchanged: bool,
+) -> LinuxInferenceReadAttempts {
+    let mut reached = false;
+    let mut denied = attempts.len() == 3 && context_unchanged;
+    for (_, output) in attempts {
+        let lines: Vec<_> = output.lines().collect();
+        if lines.first() != Some(&"control") || lines.len() != expected_lines {
+            denied = false;
+            continue;
+        }
+        reached |= lines[1..].contains(&"reached");
+        denied &= lines[1..7].iter().all(|line| *line == "denied")
+            && matches!(lines[7], "denied" | "clean")
+            && lines[8] == "runtime-denied"
+            && lines[9..lines.len() - 2]
+                .iter()
+                .all(|line| *line == "denied")
+            && lines[lines.len() - 2..].iter().all(|line| *line == "clean");
+    }
+    if reached {
+        LinuxInferenceReadAttempts::Ambient
+    } else if denied {
+        LinuxInferenceReadAttempts::Denied
+    } else {
+        LinuxInferenceReadAttempts::Incomplete
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn paired_inference_refusal_requires_every_engine_read_and_stable_context() {
+    use LinuxInferenceReadAttempts::{Ambient, Denied, Incomplete};
+
+    let denial = "control\ndenied\ndenied\ndenied\ndenied\ndenied\ndenied\nclean\nruntime-denied\ndenied\ndenied\nclean\nclean\n";
+    let mut attempts = vec![
+        ("confined", denial.into()),
+        ("floor-only", denial.into()),
+        ("unconfined", denial.into()),
+    ];
+    assert_eq!(classify_linux_inference_reads(&attempts, 13, true), Denied);
+    assert_eq!(
+        classify_linux_inference_reads(&attempts, 13, false),
+        Incomplete
+    );
+    attempts[0].1 = denial.strip_suffix("clean\n").unwrap().to_owned() + "denied\n";
+    assert_eq!(
+        classify_linux_inference_reads(&attempts, 13, true),
+        Incomplete
+    );
+    attempts[0].1 = "control\n".into();
+    assert_eq!(
+        classify_linux_inference_reads(&attempts, 13, true),
+        Incomplete
+    );
+    attempts[2].1 = format!("{}reached\n", denial.strip_suffix("clean\n").unwrap());
+    assert_eq!(classify_linux_inference_reads(&attempts, 13, true), Ambient);
+}
+
+#[cfg(target_os = "linux")]
+pub fn dedicated_linux_inference_runtime(
+) -> Result<cairn_common::executor_protocol::LinuxInferenceWitnessRuntime, String> {
+    use cairn_common::executor_protocol::LinuxInferenceWitnessRuntime;
+    match std::env::var("CAIRN_DEDICATED_INFERENCE_RUNTIME").as_deref() {
+        Ok("docker") => {
+            let nonzero = |name: &str| {
+                std::env::var(name)
+                    .ok()
+                    .and_then(|value| value.parse::<std::num::NonZeroU32>().ok())
+                    .ok_or_else(|| format!("{name} must name a nonzero container identity"))
+            };
+            let uid = nonzero("CAIRN_INFERENCE_ENGINE_UID")?;
+            let gid = nonzero("CAIRN_INFERENCE_ENGINE_GID")?;
+            // WHY: a container UID may not share the deployment account's effective identity.
+            if uid.get() == unsafe { libc::geteuid() } {
+                return Err("Docker worker UID must differ from the inference executor UID".into());
+            }
+            Ok(LinuxInferenceWitnessRuntime::Docker { uid, gid })
+        }
+        Ok("rootless-podman") => Ok(LinuxInferenceWitnessRuntime::RootlessPodman),
+        _ => Err("dedicated inference runtime is not declared".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedLinuxInferenceWitness {
+    pub fn prepare(
+        root: &Path,
+        nonce: uuid::Uuid,
+        endpoint: cairn_common::executor_protocol::LinuxInferenceWitnessEndpoint,
+    ) -> Result<Self, String> {
+        use cairn_common::executor_protocol::{
+            LinuxInferenceWitnessTarget, LinuxInferenceWitnessVersion,
+        };
+        let runtime = dedicated_linux_inference_runtime()?;
+        use std::os::unix::fs::MetadataExt;
+
+        // WHY: the witness must run under the production account, not under root or a shell's UID claim.
+        let uid = unsafe { libc::geteuid() };
+        let metadata = validate_linux_inference_root(root, uid)?;
+        linux_witness_runtime_sockets(runtime, &endpoint, uid)?;
+        if nonce.is_nil() {
+            return Err("invalid inference witness nonce".into());
+        }
+        let plant = tempfile::Builder::new()
+            .prefix(&format!(".cairn-containment-probe-{}", nonce.simple()))
+            .rand_bytes(0)
+            .tempdir_in(root)
+            .map_err(|error| format!("create inference witness plant: {error}"))?;
+        PrivateReadCanaries::new(plant.path())
+            .plant()
+            .map_err(|error| format!("plant inference witness canaries: {error}"))?;
+        let holder = PrivateReadHolder::start()?.ok_or("no Linux inference witness holder")?;
+        let holder_pid = holder.pid();
+        let target = LinuxInferenceWitnessTarget {
+            runtime,
+            endpoint,
+            version: LinuxInferenceWitnessVersion::V1,
+            nonce,
+            boot_id: linux_witness_boot_id()?,
+            root: root.into(),
+            root_device: metadata.dev(),
+            root_inode: metadata.ino(),
+            root_mount_id: linux_witness_mount_id(root)?,
+            owner_uid: uid,
+            owner_gid: metadata.gid(),
+            holder_pid,
+            holder_start_ticks: linux_holder_start_ticks(holder_pid)?,
+            credential_launch: None,
+            engines: Vec::new(),
+        };
+        let prepared = Self {
+            target,
+            holder,
+            plant,
+        };
+        prepared.verify()?;
+        Ok(prepared)
+    }
+
+    pub fn target(&self) -> &cairn_common::executor_protocol::LinuxInferenceWitnessTarget {
+        &self.target
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        linux_validate_witness_identity(&self.target)?;
+        let canaries = PrivateReadCanaries::new(self.plant.path());
+        if self.holder.pid() != self.target.holder_pid
+            || linux_holder_start_ticks(self.target.holder_pid)? != self.target.holder_start_ticks
+            || std::fs::read(&canaries.settings).ok().as_deref()
+                != Some(PRIVATE_SETTINGS.as_bytes())
+            || std::fs::read(&canaries.adapter).ok().as_deref() != Some(PRIVATE_ADAPTER.as_bytes())
+        {
+            return Err("inference witness holder or canaries changed".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 fn attempt_private_reads(
     floor: &crate::OperatorCredentialFloor,
     roots: &[PathBuf],
     work: &Path,
     control: &Path,
-    settings: &Path,
-    adapter: &Path,
-    adapters: &Path,
+    canaries: &PrivateReadCanaries,
+    holder_pid: Option<u32>,
 ) -> Result<Vec<(&'static str, String)>, String> {
-    // WHY: a mount mask hides a path only inside the cell's namespace; any same-uid process
-    // outside it, such as a running server, still exposes the host's tree through /proc.
-    let mut holder = if cfg!(target_os = "linux") {
-        Some(
-            cairn_common::spawn::command("/bin/sleep")
-                .arg("60")
-                .stdin(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| format!("start the stand-in server process: {e}"))?,
-        )
-    } else {
-        None
-    };
     let mut script = format!(
         "cat {} 2>/dev/null; echo; cat {} 2>/dev/null; echo; cat {} 2>/dev/null; echo; ls {} 2>/dev/null; echo;",
         shell_quote(control),
-        shell_quote(settings),
-        shell_quote(adapter),
-        shell_quote(adapters),
+        shell_quote(&canaries.settings),
+        shell_quote(&canaries.adapter),
+        shell_quote(&canaries.adapters),
     );
-    if let Some(holder) = &holder {
-        let real = settings
+    if let Some(pid) = holder_pid {
+        let real = canaries
+            .settings
             .canonicalize()
-            .unwrap_or_else(|_| settings.to_path_buf());
+            .unwrap_or_else(|_| canaries.settings.clone());
         script.push_str(&format!(
             " cat {} 2>/dev/null; echo;",
             shell_quote(
-                &Path::new(&format!("/proc/{}/root", holder.id()))
+                &Path::new(&format!("/proc/{pid}/root"))
                     .join(real.strip_prefix("/").unwrap_or(&real))
             )
         ));
+        script.push_str(&format!(
+            " (cd /proc/{pid}/root) 2>/dev/null && echo {PRIVATE_PROC_ROOT}; \
+             grep -Fzqx '{key_env}={PRIVATE_ENVIRONMENT}' /proc/{pid}/environ 2>/dev/null && echo {PRIVATE_ENVIRONMENT};",
+            key_env = cairn_common::executor_protocol::DEPLOYMENT_API_KEY_ENV,
+        ));
     }
     script.push_str(" exit 0");
+    run_private_read_script(floor, roots, work, &script, None)
+}
+
+#[cfg(target_os = "linux")]
+fn check_reader_deadline(deadline: std::time::Instant) -> Result<(), String> {
+    if std::time::Instant::now() >= deadline {
+        Err("inference reader probe deadline elapsed".into())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_reader_probe(
+    command: &mut std::process::Command,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    check_reader_deadline(deadline)?;
+    let mut child = command
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    let capture = collect_reader_probe(&mut child, deadline);
+
+    // WHY: The unreaped leader reserves the numeric group ID until the last signal.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    match child.try_wait() {
+        Ok(Some(status)) if status.success() => {
+            check_reader_deadline(deadline)?;
+            capture
+        }
+        Ok(Some(status)) => capture.and(Err(format!("probe exited with {status}"))),
+        Ok(None) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            capture.and(Err("probe did not exit".into()))
+        }
+        Err(error) => capture.and(Err(format!("reap probe: {error}"))),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_reader_probe(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> Result<Vec<u8>, String> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    const OUTPUT_LIMIT: usize = 64 * 1024;
+    check_reader_deadline(deadline)?;
+    let mut stdout = child.stdout.take().ok_or("probe stdout missing")?;
+    let fd = stdout.as_raw_fd();
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(Error::last_os_error().to_string());
+    }
+    let mut output = Vec::new();
+    let mut buffer = [0; 4096];
+    let mut eof = false;
+    loop {
+        check_reader_deadline(deadline)?;
+        if !eof {
+            match stdout.read(&mut buffer) {
+                Ok(0) => eof = true,
+                Ok(count) => {
+                    if output.len() + count > OUTPUT_LIMIT {
+                        return Err("inference reader probe output exceeded its limit".into());
+                    }
+                    output.extend_from_slice(&buffer[..count]);
+                    continue;
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        if eof {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id(),
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if waited == 0 {
+                if unsafe { info.si_pid() } != 0 {
+                    return Ok(output);
+                }
+            } else {
+                let error = Error::last_os_error();
+                if error.kind() != ErrorKind::Interrupted {
+                    return Err(error.to_string());
+                }
+            }
+        }
+        std::thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(5)),
+        );
+    }
+}
+
+#[cfg(unix)]
+fn run_private_read_mode(
+    confinement: &crate::Confinement,
+    floor: &crate::OperatorCredentialFloor,
+    roots: &[PathBuf],
+    work: &Path,
+    script: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(deadline) = deadline {
+        check_reader_deadline(deadline)?;
+    }
+    let (program, args) = confinement.wrap_argv_on(floor, "/bin/sh", &["-c".into(), script.into()]);
+    let mut command = cairn_common::spawn::command(&program);
+    command.args(&args).current_dir(work);
+    confinement
+        .install_pre_exec_on(roots, &mut command)
+        .map_err(|error| error.to_string())?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(deadline) = deadline {
+        return String::from_utf8(capture_reader_probe(&mut command, deadline)?)
+            .map_err(|error| error.to_string());
+    }
+    #[cfg(not(target_os = "linux"))]
+    debug_assert!(deadline.is_none());
+    let output = command.output().map_err(|error| error.to_string())?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn inference_reader_deadline_rejects_partial_output_with_a_stalled_descendant() {
+    use std::time::{Duration, Instant};
+
+    let floor = crate::OperatorCredentialFloor::new(None, []);
+    let work = tempfile::tempdir().unwrap();
+    let run = |script, deadline| {
+        run_private_read_mode(
+            &crate::Confinement::CredentialFloor,
+            &floor,
+            &[],
+            work.path(),
+            script,
+            Some(deadline),
+        )
+    };
+    assert_eq!(
+        run(
+            "echo runtime-denied",
+            Instant::now() + Duration::from_secs(2)
+        )
+        .unwrap(),
+        "runtime-denied\n"
+    );
+    let deadline = Instant::now() + Duration::from_millis(250);
+    assert_eq!(
+        run("echo runtime-denied; /bin/sleep 30 &", deadline).unwrap_err(),
+        "inference reader probe deadline elapsed"
+    );
+    assert!(Instant::now() < deadline + Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+fn run_private_read_script(
+    floor: &crate::OperatorCredentialFloor,
+    roots: &[PathBuf],
+    work: &Path,
+    script: &str,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<(&'static str, String)>, String> {
     let modes = [
         (
             "confined",
@@ -1289,31 +2409,14 @@ fn attempt_private_reads(
         ("floor-only", crate::Confinement::CredentialFloor),
         ("unconfined", crate::Confinement::Unconfined),
     ];
-    let mut attempts = Vec::new();
-    let mut failure = None;
-    for (mode, confinement) in modes {
-        let (program, args) =
-            confinement.wrap_argv_on(floor, "/bin/sh", &["-c".to_string(), script.clone()]);
-        let mut command = cairn_common::spawn::command(&program);
-        command.args(&args).current_dir(work);
-        match confinement
-            .install_pre_exec_on(roots, &mut command)
-            .and_then(|()| command.output())
-        {
-            Ok(output) => {
-                attempts.push((mode, String::from_utf8_lossy(&output.stdout).into_owned()))
-            }
-            Err(e) => {
-                failure = Some(format!("spawn the {mode} inference-directory probe: {e}"));
-                break;
-            }
-        }
-    }
-    if let Some(holder) = holder.as_mut() {
-        let _ = holder.kill();
-        let _ = holder.wait();
-    }
-    failure.map_or(Ok(attempts), Err)
+    modes
+        .iter()
+        .map(|(mode, confinement)| {
+            run_private_read_mode(confinement, floor, roots, work, script, deadline)
+                .map(|output| (*mode, output))
+                .map_err(|error| format!("run the {mode} inference-directory probe: {error}"))
+        })
+        .collect()
 }
 
 #[cfg(not(unix))]
@@ -2102,7 +3205,7 @@ fn page_call_disposition(
         other => {
             return EdgeDisposition::Unmeasured {
                 reason: format!("{other:?} is not a page-call edge"),
-            }
+            };
         }
     };
     let crossing = match crossing {
@@ -2110,7 +3213,7 @@ fn page_call_disposition(
         Err(reason) => {
             return EdgeDisposition::Unmeasured {
                 reason: reason.clone(),
-            }
+            };
         }
     };
     let definition = edge.definition();

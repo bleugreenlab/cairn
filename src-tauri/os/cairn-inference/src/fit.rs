@@ -639,6 +639,7 @@ fn container_engine(template: &Template, command: Vec<String>, k: u32, mount_to:
             ipc_host: true,
             network_host: true,
             shm_size: None,
+            startup_host_ram_bytes: None,
             gpus: true,
             devices: Vec::new(),
             ulimits: BTreeMap::new(),

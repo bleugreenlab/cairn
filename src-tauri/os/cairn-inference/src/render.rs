@@ -18,6 +18,31 @@ pub struct Rendered {
     pub cleanup: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedicatedContainerRuntime {
+    Docker {
+        uid: std::num::NonZeroU32,
+        gid: std::num::NonZeroU32,
+    },
+    RootlessPodman,
+}
+
+impl DedicatedContainerRuntime {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Docker { .. } => "docker",
+            Self::RootlessPodman => "podman",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedRank {
+    pub machine: MachineName,
+    pub start: String,
+    pub stop: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineAt {
     pub name: MachineName,
@@ -123,22 +148,7 @@ pub fn render(
     deployment: &Deployment,
     machines: &[MachineAt],
 ) -> Result<Rendered, Refusal> {
-    for (index, weight) in profile.model.weights.iter().enumerate() {
-        if let Some(problem) = weight.problem() {
-            return Err(Refusal(format!(
-                "profile {} weight file {index}: {problem}",
-                profile.id
-            )));
-        }
-    }
-    for (index, file) in profile.model.config_files.iter().enumerate() {
-        if let Some(problem) = file.problem() {
-            return Err(Refusal(format!(
-                "profile {} config file {index}: {problem}",
-                profile.id
-            )));
-        }
-    }
+    validate_weight_pins(profile)?;
     match &profile.engine {
         Engine::Command { start, stop, .. } => {
             let start = if listen_where(start, "") == *start {
@@ -247,6 +257,103 @@ pub fn render(
             })
         }
     }
+}
+
+fn validate_weight_pins(profile: &InferenceProfile) -> Result<(), Refusal> {
+    for (index, weight) in profile.model.weights.iter().enumerate() {
+        if let Some(problem) = weight.problem() {
+            return Err(Refusal(format!(
+                "profile {} weight file {index}: {problem}",
+                profile.id
+            )));
+        }
+    }
+    for (index, file) in profile.model.config_files.iter().enumerate() {
+        if let Some(problem) = file.problem() {
+            return Err(Refusal(format!(
+                "profile {} config file {index}: {problem}",
+                profile.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn render_dedicated_ranks(
+    profile: &InferenceProfile,
+    deployment: &Deployment,
+    machines: &[MachineAt],
+    runtimes: &BTreeMap<MachineName, DedicatedContainerRuntime>,
+) -> Result<Vec<RenderedRank>, Refusal> {
+    let Engine::Container(container) = &profile.engine else {
+        return Err(Refusal(
+            "dedicated Linux deployment requires a container profile".into(),
+        ));
+    };
+    if container.server.is_mlx()
+        || (container.server == Server::Vllm
+            && mounts_cache(container)
+            && profile.model.config_files.is_empty())
+    {
+        return Err(Refusal(
+            "dedicated Linux deployment requires a supported pinned container profile".into(),
+        ));
+    }
+    validate_weight_pins(profile)?;
+    let ranks = Ranks::of(profile, deployment, machines)?;
+    ranks
+        .machines
+        .iter()
+        .enumerate()
+        .map(|(rank, machine)| {
+            let runtime = *runtimes.get(&machine.name).ok_or_else(|| {
+                Refusal(format!(
+                    "{} has no dedicated container runtime",
+                    machine.name
+                ))
+            })?;
+            let mut start = String::from("#!/usr/bin/env bash\nset -euo pipefail\n");
+            if rank == 0 {
+                start.push_str(REQUIRE_KEY);
+            }
+            if mounts_cache(container) {
+                fetch_plan(&mut start, profile, rank);
+            }
+            start.push_str(&rank_script(
+                profile,
+                container,
+                deployment,
+                &ranks,
+                rank,
+                Some(runtime),
+            )?);
+            let stop = dedicated_rank_stop(deployment, rank);
+            Ok(RenderedRank {
+                machine: machine.name.clone(),
+                start,
+                stop,
+            })
+        })
+        .collect()
+}
+
+pub fn dedicated_rank_stop(deployment: &Deployment, rank: usize) -> String {
+    let name = quote(&container_name(deployment.id.as_str(), rank));
+    format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+case "$CAIRN_DEDICATED_INFERENCE_RUNTIME" in
+    docker) rt=docker ;;
+    rootless-podman) rt=podman ;;
+    *) exit 1 ;;
+esac
+name={name}
+names=$("$rt" ps -a --format '{{{{.Names}}}}')
+if grep -Fxq -- "$name" <<<"$names"; then
+    "$rt" rm -f "$name"
+fi
+"#
+    )
 }
 
 struct Ranks<'a> {
@@ -743,20 +850,114 @@ fn fetch_pinned(out: &mut String, profile: &InferenceProfile, rank: usize) -> Re
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub enum ContainerWitnessEngine {
+    Vllm,
+    LlamaCpp,
+}
+
+pub const CONTAINER_WITNESS_ARGV_MARKER: &str = "cairn.inference.credential-witness=true";
+pub const CONTAINER_WITNESS_READY_MARKER: &str = "cairn-credential-witness-ready";
+
+pub struct ContainerCredentialWitness {
+    pub name: String,
+    pub start: String,
+}
+
+pub fn render_container_credential_witness(
+    runtime: DedicatedContainerRuntime,
+    engine: ContainerWitnessEngine,
+    trusted_local_image_id: [u8; 32],
+    name: &str,
+    ownership_label: &str,
+) -> ContainerCredentialWitness {
+    let server = match engine {
+        ContainerWitnessEngine::Vllm => Server::Vllm,
+        ContainerWitnessEngine::LlamaCpp => Server::LlamaCpp,
+    };
+    let mut image = String::from("sha256:");
+    for byte in trusted_local_image_id {
+        let _ = write!(image, "{byte:02x}");
+    }
+    let identity = match runtime {
+        DedicatedContainerRuntime::Docker { uid, gid } => format!("{uid}:{gid}"),
+        DedicatedContainerRuntime::RootlessPodman => String::from("65534:65534"),
+    };
+    let mut flags = vec![
+        format!("--pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges --memory=64m --pids-limit=16 --user={identity}"),
+        format!(
+            "--name {} --label {CONTAINER_WITNESS_ARGV_MARKER} --label {} --entrypoint /cairn-credential-witness",
+            quote(name),
+            quote(ownership_label)
+        ),
+    ];
+    let carrier = ContainerKeyCarrier::for_rank(server, 0);
+    carrier.append_env_flag(&mut flags);
+    let mut start = format!("set -euo pipefail\n{REQUIRE_KEY}rt={}\n", runtime.command());
+    let key_name = server
+        .api_key_env()
+        .expect("credential witness engine API key");
+    carrier.write_run(&mut start, true, &flags, &image, &[key_name.into()]);
+    ContainerCredentialWitness {
+        name: name.into(),
+        start,
+    }
+}
+
+struct ContainerKeyCarrier(Option<&'static str>);
+
+impl ContainerKeyCarrier {
+    fn for_rank(server: Server, rank: usize) -> Self {
+        Self(server.api_key_env().filter(|_| rank == 0))
+    }
+
+    fn append_env_flag(&self, flags: &mut Vec<String>) {
+        if let Some(name) = self.0 {
+            flags.extend(["-e".into(), name.into()]);
+        }
+    }
+
+    fn write_run(
+        &self,
+        out: &mut String,
+        foreground_exec: bool,
+        flags: &[String],
+        image: &str,
+        command: &[String],
+    ) {
+        if let Some(name) = self.0 {
+            let _ = write!(out, "{name}=\"${API_KEY_ENV}\" ");
+        }
+        if foreground_exec {
+            out.push_str("exec ");
+        }
+        let _ = write!(out, "\"$rt\" run {} {}", flags.join(" "), quote(image));
+        for part in command {
+            let _ = write!(out, " {part}");
+        }
+        out.push('\n');
+    }
+}
+
 fn rank_script(
     profile: &InferenceProfile,
     container: &Container,
     deployment: &Deployment,
     ranks: &Ranks<'_>,
     rank: usize,
+    runtime: Option<DedicatedContainerRuntime>,
 ) -> Result<String, Refusal> {
     let values = values(profile, container_cache(container), deployment, ranks, rank);
     let fill = |text: &str| fill(profile, text, &values, ranks, rank);
     let name = container_name(deployment.id.as_str(), rank);
     let mut out = String::new();
     out.push_str("set -euo pipefail\n");
-    out.push_str(RUNTIME);
-    out.push('\n');
+    if let Some(runtime) = runtime {
+        let _ = writeln!(out, "rt={}", runtime.command());
+    } else {
+        out.push_str(RUNTIME);
+        out.push('\n');
+    }
     events_prelude(&mut out);
     let cache = mounts_cache(container);
     if cache {
@@ -798,6 +999,34 @@ fn rank_script(
         "--name".into(),
         quote(&name),
     ];
+    if let Some(runtime) = runtime {
+        let ram = container.host.startup_host_ram_bytes.ok_or_else(|| {
+            Refusal("dedicated inference requires explicit startup host RAM bytes".into())
+        })?;
+        flags.extend(["--memory".into(), ram.to_string()]);
+        flags.extend([
+            "--cap-drop".into(),
+            "ALL".into(),
+            "--security-opt".into(),
+            "no-new-privileges".into(),
+            "--read-only".into(),
+            "--env".into(),
+            "HOME=/tmp".into(),
+        ]);
+        match runtime {
+            DedicatedContainerRuntime::Docker { uid, gid } => {
+                flags.extend([
+                    "--user".into(),
+                    format!("{uid}:{gid}"),
+                    "--tmpfs".into(),
+                    quote(&format!("/tmp:uid={uid},gid={gid},mode=0700")),
+                ]);
+            }
+            DedicatedContainerRuntime::RootlessPodman => {
+                flags.extend(["--tmpfs".into(), "'/tmp:mode=1777'".into()]);
+            }
+        }
+    }
     let host = &container.host;
     if host.ipc_host {
         flags.extend(["--ipc".into(), "host".into()]);
@@ -855,6 +1084,14 @@ fn rank_script(
     }
     for device in &host.devices {
         no_newline(profile, device)?;
+        if runtime.is_some()
+            && !matches!(device.as_str(), "/dev/infiniband" | "/dev/dri" | "/dev/kfd")
+        {
+            return Err(Refusal(format!(
+                "{} is not an allowed accelerator device",
+                device
+            )));
+        }
         flags.extend(["--device".into(), quote(device)]);
     }
     for (name, limit) in &host.ulimits {
@@ -868,6 +1105,9 @@ fn rank_script(
     flags.push("\"${extra[@]}\"".into());
     for mount in &container.mounts {
         no_newline(profile, &mount.to)?;
+        if runtime.is_some() && !mount.read_only {
+            return Err(Refusal("dedicated inference mounts are read-only".into()));
+        }
         let host_side = match &mount.from {
             MountSource::HfCache => {
                 // WHY: only each repository's directory is mounted, because the cache root
@@ -928,10 +1168,8 @@ fn rank_script(
     }
     // WHY: placed after the profile's env so it cannot override the key, offline mode or the
     // read-only cache.
-    let key_env = container.server.api_key_env().filter(|_| rank == 0);
-    if let Some(name) = key_env {
-        flags.extend(["-e".into(), name.into()]);
-    }
+    let carrier = ContainerKeyCarrier::for_rank(container.server, rank);
+    carrier.append_env_flag(&mut flags);
     if cache {
         flags.extend(["-e".into(), quote("HF_HUB_OFFLINE=1")]);
     }
@@ -954,17 +1192,7 @@ fn rank_script(
     }
     out.push_str(&runtime_flags);
     let _ = writeln!(out, "cairn_event engineStart {rank}");
-    let _ = writeln!(
-        out,
-        "{}\"$rt\" run {} {}{}",
-        key_env.map_or(String::new(), |name| format!("{name}=\"${API_KEY_ENV}\" ")),
-        flags.join(" "),
-        quote(&container.image),
-        command
-            .iter()
-            .map(|part| format!(" {part}"))
-            .collect::<String>()
-    );
+    carrier.write_run(&mut out, false, &flags, &container.image, &command);
     Ok(out)
 }
 
@@ -986,7 +1214,7 @@ fn start_script(
         }
     }
     for (rank, peer) in ranks.machines.iter().enumerate().skip(1) {
-        let script = rank_script(profile, container, deployment, ranks, rank)?;
+        let script = rank_script(profile, container, deployment, ranks, rank, None)?;
         let address = peer.address.as_deref().expect("checked by Ranks::of");
         no_newline(profile, address)?;
         let mut delimiter = format!("CAIRN_RANK_{rank}");
@@ -1001,7 +1229,9 @@ fn start_script(
         );
     }
     let _ = writeln!(out, "# rank 0 on {}", ranks.machines[0].name);
-    out.push_str(&rank_script(profile, container, deployment, ranks, 0)?);
+    out.push_str(&rank_script(
+        profile, container, deployment, ranks, 0, None,
+    )?);
     let name = quote(&container_name(deployment.id.as_str(), 0));
     no_newline(profile, &deployment.health_path)?;
     let health = quote(&deployment.health_url(listening(ranks, 0)?));
@@ -1140,10 +1370,7 @@ fn native_start_script(
     native_prelude(&mut out, native, deployment);
     install_artifact(&mut out, native);
 
-    let mut command: Vec<String> = [
-        "nohup",
-        "env",
-        "-i",
+    let mut environment: Vec<String> = [
         "'HOME='\"$HOME\"",
         "'PATH=/usr/bin:/bin:/usr/sbin:/sbin'",
         "'TMPDIR='\"${TMPDIR:-/tmp}\"",
@@ -1165,15 +1392,16 @@ fn native_start_script(
                 .to_string(),
             ));
         }
-        command.push(native_word(&format!("{key}={}", fill(value)?)));
+        environment.push(native_word(&format!("{key}={}", fill(value)?)));
     }
     // WHY: placed after the profile's env so it cannot override the key, offline mode or the
     // read-only cache.
     if let Some(name) = native.server.api_key_env() {
-        command.push(format!("'{name}='\"${API_KEY_ENV}\""));
+        environment.push(format!("'{name}='\"${API_KEY_ENV}\""));
     }
-    command.push("'HF_HOME='\"$hf\"".to_string());
-    command.push(quote("HF_HUB_OFFLINE=1"));
+    environment.push("'HF_HOME='\"$hf\"".to_string());
+    environment.push(quote("HF_HUB_OFFLINE=1"));
+    let mut command = Vec::new();
     match (&native.artifact.packaging, native.server) {
         (Packaging::Wheel { .. }, Server::MlxLm) => {
             command.push("\"$art/env/bin/python\"".into());
@@ -1216,7 +1444,8 @@ fn native_start_script(
     let health = quote(&deployment.health_url(address));
     let _ = writeln!(
         out,
-        "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}cairn_event engineStart 0\n{} >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\n{RECORD_PID}",
+        "stop_server\nmkdir -p \"$run\"\ncd \"$run\"\n{setup}cairn_event engineStart 0\n(\n  set +x\n  trap '' HUP\n  while IFS= read -r variable; do export -n -- \"$variable\"; done < <(compgen -e)\n  export {}\n  exec {}\n) >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\n{RECORD_PID}",
+        environment.join(" "),
         command.join(" "),
     );
     let answered = match native.server {
@@ -1481,6 +1710,7 @@ mod tests {
                     ipc_host: true,
                     network_host: true,
                     shm_size: Some("64gb".into()),
+                    startup_host_ram_bytes: std::num::NonZeroU64::new(8 << 30),
                     gpus: true,
                     devices: vec![],
                     ulimits: BTreeMap::from([("memlock".to_string(), "-1:-1".to_string())]),
@@ -1571,6 +1801,232 @@ mod tests {
             )
         });
         assert_eq!(actual, expected, "rendering of {name} changed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rendered_linux_start_keeps_the_key_out_of_launch_argv() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = format!("synthetic launch credential {}", dir.path().display());
+        let runtime_shim = r#"#!/bin/bash
+set -eu
+printf '%s\0' "$0" "$@" >> runtime.argv
+case "$1" in
+  image|rm) exit 0 ;;
+  run) ;;
+  *) exit 2 ;;
+esac
+key_name=
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -e)
+      case "$2" in VLLM_API_KEY|LLAMA_API_KEY) key_name=$2 ;; esac
+      shift ;;
+    *@sha256:*|sha256:*) shift; break ;;
+  esac
+  shift
+done
+printf '%s' "${!EXPECTED_KEY_NAME-}" > runtime.key
+if [[ -n "$key_name" ]]; then
+  export "$key_name"
+else
+  unset "$EXPECTED_KEY_NAME"
+fi
+unset CAIRN_INFERENCE_API_KEY
+exec ./engine "$@"
+"#;
+        for (name, script) in [
+            ("docker", runtime_shim),
+            ("podman", runtime_shim),
+            (
+                "engine",
+                r#"#!/bin/bash
+set -eu
+printf '%s\0' "$0" "$@" > engine.argv
+printf '%s' "${!EXPECTED_KEY_NAME-}" > engine.key
+"#,
+            ),
+            (
+                "curl",
+                r#"#!/bin/bash
+set -eu
+printf '%s\0' "$0" "$@" > curl.argv
+while [[ $# -gt 1 ]]; do
+  if [[ "$1" == -H && "$2" == @/dev/fd/* ]]; then
+    IFS= read -r header < "${2#@}"
+    printf '%s\n' "$header" > curl.header
+    exit 0
+  fi
+  shift
+done
+exit 2
+"#,
+            ),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let run = |start: &str, key_name: &str, expected: &str, health: bool| {
+            for name in [
+                "runtime.argv",
+                "runtime.key",
+                "engine.argv",
+                "engine.key",
+                "curl.argv",
+                "curl.header",
+            ] {
+                let path = dir.path().join(name);
+                if path.exists() {
+                    fs::remove_file(path).unwrap();
+                }
+            }
+            let read = |name| fs::read_to_string(dir.path().join(name)).unwrap();
+            let script = dir.path().join("start.sh");
+            fs::write(&script, start).unwrap();
+            let output = Command::new("/bin/bash")
+                .arg(script)
+                .current_dir(dir.path())
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env(API_KEY_ENV, &key)
+                .env("EXPECTED_KEY_NAME", key_name)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            for name in ["runtime.argv", "engine.argv"] {
+                let argv = read(name);
+                assert!(!argv.is_empty());
+                assert!(
+                    !argv.split('\0').any(|arg| arg.contains(&key)),
+                    "key in {name}"
+                );
+            }
+            let runtime_argv = read("runtime.argv");
+            let args: Vec<_> = runtime_argv.split('\0').collect();
+            assert_eq!(
+                args.windows(2).any(|pair| pair == ["-e", key_name]),
+                !expected.is_empty(),
+            );
+            assert_eq!(read("runtime.key"), expected);
+            assert_eq!(read("engine.key"), expected);
+            if health {
+                assert!(!read("curl.argv").split('\0').any(|arg| arg.contains(&key)));
+                assert_eq!(
+                    read("curl.header"),
+                    format!("Authorization: Bearer {key}\n")
+                );
+            }
+        };
+
+        let mut profile = dspark();
+        let Engine::Container(container) = &mut profile.engine else {
+            unreachable!();
+        };
+        container.mounts.clear();
+        container.files = None;
+        let machines = sparks();
+        let deployment_spec = deployment("dsv4f", &["bginf-sp1", "bginf-sp2"], 8888);
+        for runtime in [
+            DedicatedContainerRuntime::Docker {
+                uid: std::num::NonZeroU32::new(1200).unwrap(),
+                gid: std::num::NonZeroU32::new(1200).unwrap(),
+            },
+            DedicatedContainerRuntime::RootlessPodman,
+        ] {
+            let runtimes = machines
+                .iter()
+                .map(|machine| (machine.name.clone(), runtime))
+                .collect();
+            let ranks =
+                render_dedicated_ranks(&profile, &deployment_spec, &machines, &runtimes).unwrap();
+            run(&ranks[0].start, "VLLM_API_KEY", &key, false);
+            run(&ranks[1].start, "VLLM_API_KEY", "", false);
+            for (engine, key_name) in [
+                (ContainerWitnessEngine::Vllm, "VLLM_API_KEY"),
+                (ContainerWitnessEngine::LlamaCpp, "LLAMA_API_KEY"),
+            ] {
+                let witness = render_container_credential_witness(
+                    runtime,
+                    engine,
+                    [42; 32],
+                    &cairn_common::executor_protocol::inference_witness_container_name(1),
+                    &cairn_common::executor_protocol::inference_witness_ownership_label(1),
+                );
+                assert!(!witness.start.contains(&key));
+                run(&witness.start, key_name, &key, false);
+                let recorded = fs::read_to_string(dir.path().join("runtime.argv")).unwrap();
+                let argv: Vec<_> = recorded.split('\0').collect();
+                for required in [
+                    "--pull=never",
+                    "--network=none",
+                    "--read-only",
+                    "/cairn-credential-witness",
+                    key_name,
+                    CONTAINER_WITNESS_ARGV_MARKER,
+                    witness.name.as_str(),
+                ] {
+                    assert!(argv.contains(&required), "missing {required}");
+                }
+                for forbidden in ["-d", "--device", "--privileged", "-v", "--mount", "--rm"] {
+                    assert!(!argv.contains(&forbidden), "unexpected {forbidden}");
+                }
+            }
+        }
+
+        let mut profile = embedder();
+        let Engine::Container(container) = &mut profile.engine else {
+            unreachable!();
+        };
+        container.mounts.clear();
+        container
+            .args
+            .retain(|arg| arg != "{weights}" && arg != "-m");
+        let rendered =
+            render(&profile, &deployment("embed", &["fedora"], 8090), &fedora()).unwrap();
+        run(&rendered.start, "LLAMA_API_KEY", &key, true);
+    }
+
+    #[test]
+    fn dedicated_docker_ranks_use_fixed_non_root_authority_without_ssh() {
+        let runtime = DedicatedContainerRuntime::Docker {
+            uid: std::num::NonZeroU32::new(1200).unwrap(),
+            gid: std::num::NonZeroU32::new(1200).unwrap(),
+        };
+        let machines = sparks();
+        let runtimes = machines
+            .iter()
+            .map(|rank| (rank.name.clone(), runtime))
+            .collect();
+        let mut profile = dspark();
+        let deployment = deployment("dsv4f", &["bginf-sp1", "bginf-sp2"], 8888);
+        assert!(render_dedicated_ranks(&profile, &deployment, &machines, &runtimes).is_err());
+        let Engine::Container(container) = &mut profile.engine else {
+            panic!("expected container fixture");
+        };
+        for mount in &mut container.mounts {
+            mount.read_only = true;
+        }
+        let ranks = render_dedicated_ranks(&profile, &deployment, &machines, &runtimes).unwrap();
+        assert_eq!(ranks.len(), 2);
+        for rank in ranks {
+            assert!(rank.start.contains("rt=docker"));
+            assert!(rank.start.contains("--user 1200:1200"));
+            assert!(rank.start.contains("--cap-drop ALL"));
+            assert!(rank.start.contains("--read-only"));
+            assert!(rank.start.contains("--security-opt no-new-privileges"));
+            assert!(!rank.start.contains("ssh "));
+            assert!(!rank.start.contains("--privileged"));
+            assert!(!rank.start.contains("--cap-add"));
+            assert!(!rank.start.contains("docker.sock"));
+        }
+        assert!(
+            render_dedicated_ranks(&metal_embedder(), &deployment, &machines, &runtimes).is_err()
+        );
     }
 
     #[test]
@@ -2166,6 +2622,32 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn native_launch_passes_the_key_in_the_allowlisted_environment() {
+        let rendered = render(
+            &metal_embedder(),
+            &deployment("embed", &["studio"], 8090),
+            &studio(),
+        )
+        .unwrap();
+        let (_, launch) = rendered
+            .start
+            .split_once("cairn_event engineStart 0\n")
+            .unwrap();
+        let (setup, _) = launch.split_once("\n  exec ").unwrap();
+        let script = format!(
+            "hf=/test/cache\n{setup}\n  exec /bin/bash -c '[[ $LLAMA_API_KEY == \"synthetic key\" && $HF_HOME == /test/cache && ${{CAIRN_INFERENCE_API_KEY+x}} != x && ${{CAIRN_TEST_UNRELATED+x}} != x ]]'\n)"
+        );
+        let output = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .env("CAIRN_INFERENCE_API_KEY", "synthetic key")
+            .env("CAIRN_TEST_UNRELATED", "not for the engine")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output);
+    }
+
     #[test]
     fn a_native_llama_cpp_fetches_its_build_and_runs_detached_under_its_name() {
         let rendered = render(
@@ -2192,7 +2674,9 @@ mod tests {
         );
         assert!(start.contains("cairn_begin 0 runtime\nif [ ! -f \"$art/.complete\" ]; then"));
         assert!(
-            start.find("cairn_event engineStart 0\nnohup env").unwrap()
+            start
+                .find("cairn_event engineStart 0\n(\n  set +x")
+                .unwrap()
                 > start.find("stop_server\n").unwrap(),
             "the engine's load is timed from its launch"
         );
@@ -2202,7 +2686,7 @@ mod tests {
         );
         assert!(start.contains("'HF_HOME='\"$hf\" 'HF_HUB_OFFLINE=1'"));
         assert!(
-            start.contains("nohup env -i 'HOME='\"$HOME\" 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' 'TMPDIR='\"${TMPDIR:-/tmp}\" 'LLAMA_API_KEY='\"$CAIRN_INFERENCE_API_KEY\" 'HF_HOME='"),
+            start.contains("export 'HOME='\"$HOME\" 'PATH=/usr/bin:/bin:/usr/sbin:/sbin' 'TMPDIR='\"${TMPDIR:-/tmp}\" 'LLAMA_API_KEY='\"$CAIRN_INFERENCE_API_KEY\" 'HF_HOME='"),
             "the server inherits nothing of the executor's environment, its token included"
         );
         assert!(start.contains("name='cairn-embed-r0'"));
@@ -2213,7 +2697,7 @@ mod tests {
             start.contains("--max-time 5 -H @<(printf 'Authorization: Bearer %s\\n' \"$CAIRN_INFERENCE_API_KEY\") 'http://10.20.20.60:8090/v1/models'")
         );
         assert!(
-            start.find("stop_server\n").unwrap() < start.find("nohup env").unwrap(),
+            start.find("stop_server\n").unwrap() < start.find("(\n  set +x").unwrap(),
             "a server left under the name is stopped first"
         );
         assert!(stop.contains("kill -TERM \"$pid\"") && stop.contains("*\"$art\"*)"));
@@ -2301,7 +2785,7 @@ mod tests {
             "the model is pinned, so oMLX loads it before /health answers: {start}"
         );
         assert!(
-            start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '10.20.20.60' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--paged-ssd-cache-max-size' '8589934592' '--no-hf-cache' >\"$run/$name.log\""),
+            start.contains("\"$art/env/bin\"/'omlx' 'serve' '--host' '10.20.20.60' '--port' '8000' '--headless' '--model-dir' \"$models\" '--base-path' \"$base\" '--paged-ssd-cache-max-size' '8589934592' '--no-hf-cache'\n) >\"$run/$name.log\""),
             "{start}"
         );
         assert!(
@@ -2318,9 +2802,10 @@ mod tests {
             start.contains("grep -Eq '\"loaded_count\": *[1-9]'"),
             "a health answer with nothing loaded is a failed load"
         );
-        assert!(start.find("ln -s").unwrap() < start.find("nohup env").unwrap());
+        assert!(start.find("ln -s").unwrap() < start.find("(\n  set +x").unwrap());
         assert!(
-            start.find("rm -f \"$base/settings.json\"").unwrap() < start.find("nohup env").unwrap(),
+            start.find("rm -f \"$base/settings.json\"").unwrap()
+                < start.find("(\n  set +x").unwrap(),
             "a restart never serves the keys the last start persisted: {start}"
         );
         assert!(
@@ -2330,10 +2815,13 @@ mod tests {
         // WHY: the server is exec'd, never wrapped, so `$!` is the engine whose memory the
         // executor attributes through this pid file.
         assert!(
-            start.contains("'--no-hf-cache' >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" \"$art\" >\"$run/$name.pid\""),
+            start.contains("'--no-hf-cache'\n) >\"$run/$name.log\" 2>&1 </dev/null &\npid=$!\nprintf '%s\\n%s\\n%s\\n' \"$pid\" \"$(launched_at \"$pid\")\" \"$art\" >\"$run/$name.pid\""),
             "{start}"
         );
-        assert!(start.contains("nohup env -i "), "nohup and env both exec");
+        assert!(
+            start.contains("  exec "),
+            "the launch subshell execs the server"
+        );
         assert!(start.contains(
             "launched_at() { LC_ALL=C ps -p \"$1\" -o lstart= 2>/dev/null | tr -s ' ' || true; }"
         ));

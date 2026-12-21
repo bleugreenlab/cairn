@@ -987,6 +987,7 @@ pub struct EnrollmentRequest {
     /// enrolled again; named for any other role, it is refused.
     #[serde(alias = "publish_kinds")]
     pub publish_kinds: Option<Vec<cairn_common::executor_protocol::PublicationKind>>,
+    pub inference_host: Option<String>,
 }
 
 /// What starting an enrollment answers with, immediately.
@@ -1041,6 +1042,11 @@ pub fn declaration_defaults(
             legacy_tunnel_port: None,
             extra_ssh_args: existing.extra_ssh_args.clone(),
             role: configured.machine_role(&existing.executor_id),
+            inference_host: configured
+                .inference_host_bindings
+                .iter()
+                .find(|(_, binding)| binding.inference_executor_id == existing.executor_id)
+                .map(|(host, _)| host.clone()),
             publish_kinds: configured
                 .publish_kinds
                 .get(FleetConfig::drain_key(&existing.executor_id))
@@ -1061,6 +1067,7 @@ pub fn declaration_defaults(
         extra_ssh_args: Vec::new(),
         role: crate::fleet::MachineRole::General,
         publish_kinds: Vec::new(),
+        inference_host: None,
     })
 }
 
@@ -1146,6 +1153,7 @@ pub async fn build_declaration(
         extra_ssh_args: request.extra_ssh_args.unwrap_or(defaults.extra_ssh_args),
         role,
         publish_kinds,
+        inference_host: request.inference_host.or(defaults.inference_host),
     })
 }
 
@@ -2545,6 +2553,9 @@ pub fn mutate_fleet<T>(
         orch.fleet
             .hydrate_weight_roots(config.weight_root_executor_ids());
         orch.fleet.hydrate_publisher_hosts(config);
+        orch.fleet
+            .hydrate_host_memory_groups(config.host_memory_groups.clone());
+        orch.fleet.hydrate_inference_routes(config);
         orch.fleet.hydrate_object_mirrors(config);
         orch.fleet.publish_drain_projection(config);
     })
@@ -5026,7 +5037,7 @@ mod tests {
             crate::fleet::MachineRole::ExplicitOnly,
             crate::fleet::MachineRole::BuildsOnly,
             crate::fleet::MachineRole::ExplicitOnly,
-            crate::fleet::MachineRole::InferenceOnly,
+            crate::fleet::MachineRole::BuildsOnly,
         ] {
             set_machine_role(&orch, crate::fleet::LOCAL_EXECUTOR_NAME, role).unwrap();
             assert_eq!(
@@ -5043,17 +5054,17 @@ mod tests {
         let reloaded = crate::config::settings::load_fleet(&orch.config_dir);
         assert_eq!(
             reloaded.machine_role(crate::fleet::COLOCATED_EXECUTOR_ID),
-            crate::fleet::MachineRole::InferenceOnly,
+            crate::fleet::MachineRole::BuildsOnly,
             "the role has to be on disk, or the next runner does not know about it"
         );
         assert_eq!(
             orch.fleet.machine_role(crate::fleet::COLOCATED_EXECUTOR_ID),
-            crate::fleet::MachineRole::InferenceOnly
+            crate::fleet::MachineRole::BuildsOnly
         );
         assert!(
             orch.fleet
                 .live_machine_role_for_test(crate::fleet::COLOCATED_EXECUTOR_ID)
-                == Some(crate::fleet::MachineRole::InferenceOnly),
+                == Some(crate::fleet::MachineRole::BuildsOnly),
             "the attached entry placement reads is restamped"
         );
 

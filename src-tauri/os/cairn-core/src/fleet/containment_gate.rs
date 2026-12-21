@@ -1,5 +1,5 @@
 use cairn_common::executor_protocol::{
-    EdgeId, EdgeRequirement, ExecutorInspection, MaximumDisposition, PeerFeature, WorkloadEnvelope,
+    EdgeId, EdgeRequirement, ExecutorInspection, MaximumDisposition, WorkloadEnvelope,
 };
 
 use crate::orchestrator::Orchestrator;
@@ -27,24 +27,8 @@ impl EdgeWitness {
     }
 }
 
-fn gate_of(edge: EdgeId) -> Option<PeerFeature> {
-    match edge {
-        EdgeId::KernelTlsAttach => Some(PeerFeature::KernelFloor),
-        _ => None,
-    }
-}
-
 pub fn edge_refused(inspection: &ExecutorInspection, edge: EdgeId) -> Result<EdgeWitness, String> {
     let name = &inspection.name;
-    if let (Some(feature), Some(version)) = (gate_of(edge), inspection.protocol_version) {
-        if version < feature.since() {
-            return Err(format!(
-                "{name} speaks executor protocol v{version}, which predates {} (v{}), so its {edge:?} edge is not refused",
-                feature.describe(),
-                feature.since()
-            ));
-        }
-    }
     let containment = inspection
         .health
         .advertisement
@@ -54,6 +38,15 @@ pub fn edge_refused(inspection: &ExecutorInspection, edge: EdgeId) -> Result<Edg
         .ok_or_else(|| {
             format!("{name} reports no containment evidence, so its {edge:?} edge has none")
         })?;
+    if edge == EdgeId::ExecutorInferenceRead
+        && !containment
+            .platform
+            .is_some_and(|platform| platform.os() == "macos")
+    {
+        return Err(format!(
+            "{name}: inference reads require a verified witness from the paired dev executor"
+        ));
+    }
     containment
         .satisfies(&WorkloadEnvelope {
             process_class: edge.definition().key.process_class,
@@ -81,11 +74,14 @@ pub fn edge_refused(inspection: &ExecutorInspection, edge: EdgeId) -> Result<Edg
     })
 }
 
-pub fn executor_edge_refused(
+pub async fn executor_edge_refused(
     orch: &Orchestrator,
     executor_name: &str,
     edge: EdgeId,
 ) -> Result<EdgeWitness, String> {
+    if edge == EdgeId::ExecutorInferenceRead && orch.fleet.has_inference_binding(executor_name) {
+        return paired_linux_refused(orch, executor_name).await;
+    }
     let inspection = orch
         .fleet
         .inspect_executors(cairn_fleet::unix_time_ms())
@@ -97,6 +93,187 @@ pub fn executor_edge_refused(
             )
         })?;
     edge_refused(&inspection, edge)
+}
+
+const PAIRED_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const PAIRED_MAX_AGE_MS: u64 = 180_000;
+
+async fn paired_deployment_scope(orch: &Orchestrator, host: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let inventory = crate::orchestrator::inference::load_inventory(&orch.db.local).await?;
+    let states = crate::orchestrator::inference_control::load_states(&orch.db.local).await?;
+    let scope: Vec<_> = inventory
+        .deployments
+        .values()
+        .filter(|deployment| {
+            deployment
+                .machines
+                .iter()
+                .any(|machine| machine.as_str() == host)
+        })
+        .map(|deployment| {
+            let generation = states
+                .get(&deployment.id)
+                .map(|row| (row.updated_at, row.command_id.as_deref()));
+            (
+                deployment.id.as_str(),
+                deployment.profile.as_str(),
+                deployment.head.as_str(),
+                &deployment.machines,
+                generation,
+            )
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&scope).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn reader_floor(
+    orch: &Orchestrator,
+    host: &str,
+    evidence: Option<&cairn_fleet::model_room::PairedLinuxReadEvidence>,
+) -> Result<EdgeWitness, String> {
+    let inspection = orch
+        .fleet
+        .inspect_executors(cairn_fleet::unix_time_ms())
+        .into_iter()
+        .find(|inspection| match evidence {
+            Some(evidence) => {
+                inspection.health.identity.executor_id == evidence.general.executor_id
+                    && inspection.health.identity.device_id == evidence.general.device_id
+                    && inspection.executor_build_id.as_deref()
+                        == Some(evidence.general.build.as_str())
+            }
+            None => inspection.name == host,
+        })
+        .ok_or_else(|| {
+            format!("{host}: the paired reader's current containment evidence is absent")
+        })?;
+    edge_refused(&inspection, EdgeId::KernelTlsAttach)
+}
+
+pub(crate) fn spawn_paired_linux_refresh(orch: Orchestrator) {
+    cairn_common::task::spawn(async move {
+        let mut ticks = tokio::time::interval(PAIRED_REFRESH_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            for host in orch.fleet.paired_inference_hosts() {
+                if let Err(reason) = refresh_paired_linux(&orch, &host).await {
+                    orch.fleet.clear_paired_linux_observation(&host);
+                    log::debug!("paired inference witness for {host}: {reason}");
+                }
+            }
+        }
+    });
+}
+
+async fn refresh_paired_linux(orch: &Orchestrator, host: &str) -> Result<(), String> {
+    let deployment_scope = paired_deployment_scope(orch, host).await?;
+    let floor_before = reader_floor(orch, host, None)?;
+    let evidence = orch.fleet.measure_paired_linux_reads(host).await?;
+    let floor_after = reader_floor(orch, host, Some(&evidence))?;
+    if paired_deployment_scope(orch, host).await? != deployment_scope
+        || floor_before.boot_generation != floor_after.boot_generation
+        || floor_before.fingerprint != floor_after.fingerprint
+    {
+        return Err(
+            "paired inference deployment or reader floor changed during measurement".into(),
+        );
+    }
+    orch.fleet.validate_paired_linux_sessions(host, &evidence)?;
+    orch.fleet.record_paired_linux_observation(
+        host,
+        cairn_fleet::model_room::PairedLinuxObservation {
+            evidence,
+            deployment_scope,
+            floor_scope: (floor_after.boot_generation, floor_after.fingerprint),
+            measured_at_unix_ms: cairn_fleet::unix_time_ms(),
+        },
+    );
+    Ok(())
+}
+
+async fn paired_linux_refused(orch: &Orchestrator, host: &str) -> Result<EdgeWitness, String> {
+    use cairn_common::executor_protocol::LinuxInferenceWitnessReply;
+    use sha2::{Digest, Sha256};
+
+    let observation = orch
+        .fleet
+        .paired_linux_observation(host)
+        .ok_or_else(|| format!("{host}: no current paired inference read observation"))?;
+    if cairn_fleet::unix_time_ms().saturating_sub(observation.measured_at_unix_ms)
+        > PAIRED_MAX_AGE_MS
+        || paired_deployment_scope(orch, host).await? != observation.deployment_scope
+    {
+        return Err(format!(
+            "{host}: paired inference read observation is stale"
+        ));
+    }
+    let evidence = observation.evidence;
+    let floor = reader_floor(orch, host, Some(&evidence))?;
+    if (floor.boot_generation.clone(), floor.fingerprint.clone()) != observation.floor_scope {
+        return Err(format!(
+            "{host}: the paired reader's kernel-floor scope has changed"
+        ));
+    }
+    let reader_context = match &evidence.reads {
+        LinuxInferenceWitnessReply::ReadsDenied { context } => context,
+        LinuxInferenceWitnessReply::Ambient => {
+            return Err(format!("{host}: inference reads reached their target"))
+        }
+        _ => {
+            return Err(format!(
+                "{host}: paired inference read evidence is incomplete"
+            ))
+        }
+    };
+    if evidence.target.credential_launch.is_none() {
+        return Err(format!(
+            "{host}: production credential launch evidence is absent"
+        ));
+    }
+    orch.fleet
+        .validate_paired_linux_target(host, &evidence)
+        .await?;
+    if cairn_fleet::unix_time_ms().saturating_sub(observation.measured_at_unix_ms)
+        > PAIRED_MAX_AGE_MS
+        || paired_deployment_scope(orch, host).await? != observation.deployment_scope
+    {
+        return Err(format!(
+            "{host}: the paired observation expired or its deployment changed during validation"
+        ));
+    }
+    let floor = reader_floor(orch, host, Some(&evidence))?;
+    if (floor.boot_generation.clone(), floor.fingerprint.clone()) != observation.floor_scope {
+        return Err(format!(
+            "{host}: the paired reader floor changed during validation"
+        ));
+    }
+    let measured_at_unix_ms = observation.measured_at_unix_ms;
+    let scope = serde_json::to_vec(&(
+        &evidence.general.executor_id,
+        &evidence.general.device_id,
+        evidence.general.generation,
+        &evidence.general.build,
+        &evidence.inference.executor_id,
+        &evidence.inference.device_id,
+        evidence.inference.generation,
+        &evidence.inference.build,
+        &evidence.target,
+        reader_context,
+        &floor.boot_generation,
+        &floor.fingerprint,
+    ))
+    .map_err(|error| format!("encode paired witness scope: {error}"))?;
+    orch.fleet.validate_paired_linux_sessions(host, &evidence)?;
+    Ok(EdgeWitness {
+        edge: EdgeId::ExecutorInferenceRead,
+        executor_build_id: evidence.general.build,
+        boot_generation: evidence.target.boot_id,
+        fingerprint: format!("{:x}", Sha256::digest(scope)),
+        measured_at_unix_ms,
+    })
 }
 
 #[cfg(test)]
@@ -175,6 +352,22 @@ mod tests {
             scope: scope(build, digest),
             observed: observed(),
         }
+    }
+
+    #[test]
+    fn a_linux_self_observation_is_not_a_paired_witness() {
+        let mut inspection = head(refused("b", "f"), "f");
+        inspection
+            .health
+            .advertisement
+            .capabilities
+            .containment
+            .as_mut()
+            .unwrap()
+            .platform = Some(RemotePlatform::LinuxX86_64);
+        assert!(edge_refused(&inspection, EDGE)
+            .unwrap_err()
+            .contains("paired dev"));
     }
 
     #[test]

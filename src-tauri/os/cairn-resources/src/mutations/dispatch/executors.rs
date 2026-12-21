@@ -207,6 +207,15 @@ pub(super) async fn dispatch(
                 .map_err(|error| {
                     build_failure(index, item, format!("invalid enrollment request: {error}"))
                 })?;
+            if request.inference_host.is_some()
+                || request.role == Some(cairn_common::executor_protocol::MachineRole::InferenceOnly)
+            {
+                return Err(build_failure(
+                    index,
+                    item,
+                    "Dedicated inference enrollment requires an operator-authorized executor add",
+                ));
+            }
             if request.host.trim().is_empty() || request.ssh_user.trim().is_empty() {
                 return Err(build_failure(
                     index,

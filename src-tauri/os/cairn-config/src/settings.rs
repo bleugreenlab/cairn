@@ -175,6 +175,7 @@ pub fn set_fleet(
         next.carry_publish_kinds(held.publish_kinds);
         next.colocated_build_root = held_build_root;
         next.host_memory_groups = held.host_memory_groups;
+        next.inference_host_bindings = held.inference_host_bindings;
         next.machine_services = held.machine_services;
         next.weight_roots = held.weight_roots;
         next.drains = held.drains;

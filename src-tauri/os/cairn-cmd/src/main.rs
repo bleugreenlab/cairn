@@ -244,20 +244,14 @@ mod cli_parse_tests {
         ])
         .unwrap();
         let Some(Command::Executor {
-            command:
-                executor::ExecutorCommand::Add {
-                    target,
-                    projects,
-                    extra_ssh_args,
-                    ..
-                },
+            command: executor::ExecutorCommand::Add(args),
         }) = args.command
         else {
             panic!("expected executor add")
         };
-        assert_eq!(target, "dev@builder.local");
-        assert_eq!(projects, ["CAIRN", "WEB"]);
-        assert_eq!(extra_ssh_args, ["-4"]);
+        assert_eq!(args.target, "dev@builder.local");
+        assert_eq!(args.projects, ["CAIRN", "WEB"]);
+        assert_eq!(args.extra_ssh_args, ["-4"]);
     }
 
     #[test]

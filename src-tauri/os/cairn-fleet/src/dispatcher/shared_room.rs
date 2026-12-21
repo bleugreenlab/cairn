@@ -1042,6 +1042,59 @@ impl SharedRoomLedger {
         )
     }
 
+    pub fn shares_group(&self, first: &str, second: &str) -> bool {
+        self.group(first)
+            .is_some_and(|group| self.group(second) == Some(group))
+    }
+
+    pub fn resolve_inference_gang(&mut self, entry: &str) {
+        self.obligations
+            .retain(|_, obligation| obligation.entry_id != entry);
+    }
+
+    pub fn charge_inference_gang(
+        &mut self,
+        entry: &str,
+        ranks: &[(String, u64, u64)],
+        now: u64,
+    ) -> Result<Vec<u64>, SharedRoomHold> {
+        let mut groups = BTreeSet::new();
+        for (executor, generation, bytes) in ranks {
+            let group = self.group(executor).ok_or(SharedRoomHold)?;
+            if *bytes == 0
+                || !groups.insert(group.to_owned())
+                || !self.can_offer(entry, executor, *generation, *bytes, *bytes, false, now)
+            {
+                return Err(SharedRoomHold);
+            }
+        }
+        if ranks.is_empty() || u64::MAX.saturating_sub(self.next_id) < ranks.len() as u64 {
+            return Err(SharedRoomHold);
+        }
+        let mut charged = Vec::with_capacity(ranks.len());
+        for (executor, generation, bytes) in ranks {
+            match self.charge_offer(
+                entry,
+                executor,
+                *generation,
+                *bytes,
+                *bytes,
+                false,
+                false,
+                now,
+            ) {
+                Ok(Some(id)) => charged.push(id),
+                _ => {
+                    for id in charged {
+                        self.resolve(id);
+                    }
+                    return Err(SharedRoomHold);
+                }
+            }
+        }
+        Ok(charged)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn charge_offer(
         &mut self,
@@ -1120,6 +1173,22 @@ mod tests {
             },
         );
         ledger
+    }
+
+    #[test]
+    fn inference_start_and_dev_admission_spend_the_same_host_room() {
+        let mut ledger = ledger();
+        let charged = ledger
+            .charge_inference_gang("inference-start", &[("b".into(), 1, 60)], 0)
+            .unwrap();
+        assert!(!ledger.can_charge("dev-batch", "a", 1, 31, 0));
+        assert!(ledger.can_charge("dev-batch", "a", 1, 30, 0));
+        assert!(ledger
+            .charge_inference_gang("second-start", &[("a".into(), 1, 1), ("b".into(), 1, 1)], 0,)
+            .is_err());
+        assert_eq!(ledger.obligations().count(), 1);
+        assert!(ledger.resolve(charged[0]));
+        assert!(ledger.can_charge("dev-batch", "a", 1, 90, 0));
     }
 
     #[test]

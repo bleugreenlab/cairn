@@ -4907,6 +4907,18 @@ async fn executor_page(
         Ok(json) => {
             let view = find_query_value(params, "view");
             let request_id = find_query_value(params, "request");
+            if view == Some("inference-containment") {
+                if json || request_id.is_some() {
+                    return Err("Executor view=inference-containment renders Markdown and does not accept request.".into());
+                }
+                let edge = cairn_common::executor_protocol::EdgeId::ExecutorInferenceRead;
+                return cairn_core::internal::fleet::containment_gate::executor_edge_refused(
+                    orch, &name, edge,
+                ).await.map(|witness| format!(
+                        "# Inference containment: {name}\n\nExecutorInferenceRead: Refused\n\nMeasured at: {} (Unix milliseconds)\n\nWitness scope: `{}`",
+                        witness.measured_at_unix_ms, witness.fingerprint,
+                    ));
+            }
             let projection_error = match (view, request_id) {
             (None | Some("storage"), None) => None,
             (Some("placements" | "placement" | "attach-log"), _) if json => Some(
@@ -4928,7 +4940,7 @@ async fn executor_page(
                 "Executor view=storage does not accept request; use view=placement.",
             ),
             (Some(_), _) => Some(
-                "Unsupported executor view. Expected placements, placement, attach-log, or storage.",
+                "Unsupported executor view. Expected placements, placement, attach-log, storage, or inference-containment.",
             ),
         };
             if let Some(error) = projection_error {

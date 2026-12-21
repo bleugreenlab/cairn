@@ -503,7 +503,38 @@ pub(crate) fn inference_containment(
 }
 
 impl Orchestrator {
-    pub(crate) fn head_containment(&self, head: &str) -> Result<Vec<EdgeWitness>, String> {
+    pub(crate) fn stage_bucket_adapters(
+        &self,
+        adapters: &BucketAdapters,
+        host: &AdapterHost,
+        endpoint: &str,
+        stager: &dyn AdapterStager,
+        deadline: Option<Instant>,
+    ) -> Result<(Vec<AdapterUse>, Vec<EdgeWitness>), DecisionFailure> {
+        admit(host, &adapters.resolved).map_err(DecisionFailure::Unanswerable)?;
+        let containment = self
+            .head_containment(&host.executor)
+            .map_err(DecisionFailure::Unanswerable)?;
+        let call = AdapterCall {
+            orch: self,
+            adapters,
+            host,
+            endpoint,
+            stager,
+            deadline,
+            containment: &containment,
+        };
+        let mut uses = call.journal()?;
+        call.ensure(&mut uses, &HashSet::new())?;
+        Ok((uses, containment))
+    }
+
+    fn head_containment(&self, head: &str) -> Result<Vec<EdgeWitness>, String> {
+        if self.fleet.has_inference_binding(head) {
+            return Err(format!(
+                "{head} uses a dedicated inference executor; bucket adapters require dedicated staging support"
+            ));
+        }
         let inspection = self
             .fleet
             .inspect_executors(cairn_fleet::unix_time_ms())
@@ -1324,6 +1355,68 @@ mod tests {
                 vec![content_key.to_string()]
             })
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bucket_adapter_on_a_paired_linux_head_is_refused_without_staging() {
+        use cairn_common::executor_protocol::{MachineRole, RemotePlatform};
+        use cairn_config::fleet::{FleetConfig, InferenceHostBinding, RemoteExecutorConfig};
+
+        let (orch, _) = fixture().await;
+        bundle(&orch, "gate", b"weights").await;
+        let adapters = resolved(&orch, "thread-run", URI).await.unwrap();
+        let issued = events(&orch, "issued").await.len();
+        let used = events(&orch, "used").await.len();
+
+        let mut config = FleetConfig::default();
+        for (id, account) in [("linux-head", "general"), ("linux-serving", "inference")] {
+            let mut executor: RemoteExecutorConfig = serde_json::from_value(serde_json::json!({
+                "host": "linux-head", "sshUser": account,
+                "binaryPath": "/opt/cairn-exec", "cairnHome": format!("/home/{account}/.cairn"),
+                "executorId": id, "deviceId": format!("{id}-device"),
+                "displayName": id, "projectIds": []
+            }))
+            .unwrap();
+            executor.platform = RemotePlatform::LinuxX86_64;
+            config.remote_executors.insert(id.into(), executor);
+            config
+                .remote_host_identities
+                .insert(id.into(), "physical-host".into());
+        }
+        config.set_machine_role("linux-serving", MachineRole::InferenceOnly);
+        config.inference_host_bindings.insert(
+            "linux-head".into(),
+            InferenceHostBinding {
+                general_device_id: "linux-head-device".into(),
+                inference_executor_id: "linux-serving".into(),
+                inference_device_id: "linux-serving-device".into(),
+                host_identity: "physical-host".into(),
+            },
+        );
+        assert_eq!(
+            config.bound_inference_executor("linux-head"),
+            Ok(Some("linux-serving"))
+        );
+        orch.fleet.hydrate_inference_routes(&config);
+
+        let mut target = host(Some(cairn_inference::profile::Server::Omlx), true);
+        target.executor = "linux-head".into();
+        let worker = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            let stager = Scripted::default();
+            let result = worker.stage_bucket_adapters(&adapters, &target, ENDPOINT, &stager, None);
+            assert!(stager.staged.lock().unwrap().is_empty());
+            assert!(stager.reloads.lock().unwrap().is_empty());
+            assert!(
+                matches!(&result, Err(DecisionFailure::Unanswerable(reason))
+                    if reason == "linux-head uses a dedicated inference executor; bucket adapters require dedicated staging support"),
+                "{result:?}"
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(events(&orch, "issued").await.len(), issued);
+        assert_eq!(events(&orch, "used").await.len(), used);
     }
 
     const ENDPOINT: &str = "http://10.20.20.42:8000/v1/systemone";

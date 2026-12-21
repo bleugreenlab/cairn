@@ -866,7 +866,7 @@ pub(crate) const EXECUTOR_DRAIN_REASON: KeySpec = KeySpec::new(
 pub(crate) const EXECUTOR_ROLE: KeySpec = KeySpec::new(
     "role",
     KeyType::Str,
-    "buildsOnly | explicitOnly | general | inferenceOnly | publishOnly | servicesOnly; omitted means general (or the held role); publishOnly is fixed at enrolment",
+    "buildsOnly | explicitOnly | general | inferenceOnly | publishOnly | servicesOnly; omitted means general (or the held role); publishOnly and paired inferenceOnly are fixed at enrolment; an unpaired legacy inferenceOnly executor can return to general",
 );
 pub(crate) const EXECUTOR_PUBLISH_KINDS: KeySpec = KeySpec::with_aliases(
     "publishKinds",

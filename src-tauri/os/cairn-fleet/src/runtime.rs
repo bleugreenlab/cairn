@@ -99,6 +99,12 @@ pub struct FleetRuntime<const START_OPEN: bool, H = ()> {
     /// [`FleetConfig::publisher_hosts`], replaced whole beside the roles. Read
     /// only by the surfaces that list machines, never by placement.
     pub publisher_hosts: Arc<Mutex<HashMap<String, String>>>,
+    pub(crate) inference_routes: Mutex<crate::model_room::InferenceRoutes>,
+    pub(crate) inference_witness_waiters: Mutex<crate::model_room::InferenceWitnessWaiters>,
+    pub(crate) paired_linux_observations:
+        Mutex<HashMap<String, crate::model_room::PairedLinuxObservation>>,
+    pub(crate) inference_worker_waiters: Mutex<crate::model_room::InferenceWorkerWaiters>,
+    pub(crate) dedicated_runtime_cache: Mutex<crate::model_room::DedicatedRuntimeCache>,
     pub windows_publish_hosts: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     /// Every recorded preparation refusal, by executor id then project id.
     ///
@@ -278,6 +284,11 @@ impl<const START_OPEN: bool, H> Default for FleetRuntime<START_OPEN, H> {
             desired_runtime_policies: Default::default(),
             object_mirror_refresh: Default::default(),
             publisher_hosts: Default::default(),
+            inference_routes: Default::default(),
+            inference_witness_waiters: Default::default(),
+            paired_linux_observations: Default::default(),
+            inference_worker_waiters: Default::default(),
+            dedicated_runtime_cache: Default::default(),
             windows_publish_hosts: Default::default(),
             preparation_refusals: Default::default(),
             learned_requirements: Default::default(),
