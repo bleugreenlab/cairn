@@ -202,8 +202,8 @@ pub(crate) async fn perform_action(
                 if let Some(frozen) = action.release_version.as_deref() {
                     if frozen != derived {
                         return Err(format!(
-                                "the approved snapshot now derives dev version {derived}, not the {frozen} the card named; nothing was started"
-                            ));
+                            "the approved snapshot now derives dev version {derived}, not the {frozen} the card named; nothing was started"
+                        ));
                     }
                 }
                 derived
@@ -573,10 +573,8 @@ fn apply_observed(
             let stopped_by_cairn = stopped.as_deref().is_some_and(CommandStop::is_cairns_own);
             report.stopped = stopped.map(|stop| *stop);
             report.teardown = teardown.map(|teardown| *teardown);
-            if retargeted {
+            if retargeted || stopped_by_cairn {
                 RequestAttemptOutcome::Inconclusive
-            } else if stopped_by_cairn {
-                RequestAttemptOutcome::Failed
             } else {
                 RequestAttemptOutcome::Done
             }
@@ -625,6 +623,62 @@ fn report_for(
         settled: true,
         built_commit: None,
     }
+}
+
+fn record_recovery_error(
+    first_error: &mut Option<String>,
+    attempt_id: &str,
+    stage: &str,
+    error: impl std::fmt::Display,
+) {
+    let error = operator_requests::scrub_text(error.to_string());
+    tracing::warn!(attempt = %attempt_id, stage, %error, "fenced_command recovery failed");
+    first_error.get_or_insert_with(|| format!("attempt {attempt_id}: {error}"));
+}
+
+pub(in crate::operator_requests) async fn settle_raw_report(
+    orch: &Orchestrator,
+    context: &AcceptedRequestContext,
+    report: ConsumerReport,
+) -> Result<(), String> {
+    let attempt_id = &context.acceptance().attempt_id;
+    let receipt = receipt_id(attempt_id);
+    let evidence = serde_json::from_value::<FencedCommandReport>(report.document.clone()).ok();
+    let verified = match context.prepare_report(orch, report).await {
+        Ok(verified) => verified,
+        Err(_) => {
+            let reason = "The executor report did not pass validation";
+            tracing::warn!(attempt = %attempt_id, reason, "settling fenced_command as inconclusive");
+            let mut fallback = empty_report(attempt_id);
+            if let Some(evidence) = evidence.filter(|evidence| {
+                evidence.cell_request_id == receipt && evidence.cell_attempt_id == *attempt_id
+            }) {
+                fallback.ran = evidence.ran;
+                fallback.output = evidence.output;
+                fallback.output_bytes = evidence.output_bytes;
+                if evidence.ran {
+                    fallback.stopped = evidence.stopped;
+                    fallback.teardown = evidence.teardown;
+                    fallback.duration_ms = evidence.duration_ms;
+                    fallback.started_at_ms = evidence.started_at_ms;
+                    fallback.exit_code = evidence.exit_code;
+                    fallback.timed_out = evidence.timed_out;
+                }
+            }
+            context
+                .prepare_report(
+                    orch,
+                    ConsumerReport {
+                        outcome: RequestAttemptOutcome::Inconclusive,
+                        document: document(&fallback, vec![reason.into()]),
+                        settled: true,
+                        built_commit: None,
+                    },
+                )
+                .await?
+        }
+    };
+    context.persist_report(orch, &receipt, verified).await
 }
 
 fn lost_report(accepted: &FencedCommandAcceptance, attempt_id: &str) -> ConsumerReport {
@@ -848,7 +902,9 @@ pub async fn perform_lands(
 
 fn unclean(observed: &Observed, accepted_device: &str) -> Option<LandsEnd> {
     match observed {
-        Observed::Ran { device_id, .. } if !device_id.is_empty() && device_id != accepted_device => {
+        Observed::Ran { device_id, .. }
+            if !device_id.is_empty() && device_id != accepted_device =>
+        {
             Some(LandsEnd::Inconclusive(format!(
                 "the command ran on device {device_id}, not the accepted {accepted_device}; nothing lands"
             )))
@@ -1535,11 +1591,7 @@ impl ActRunner for FleetAct {
                 crate::fleet::management::public_name(&self.orch, &self.accepted.act.executor_id);
             report = inconclusive_report(&self.accepted, &name, &self.attempt_id, detail, output);
         }
-        match self
-            .context
-            .report(&self.orch, &receipt_id(&self.attempt_id), report)
-            .await
-        {
+        match settle_raw_report(&self.orch, &self.context, report).await {
             Ok(()) => self.orch.fleet.finish_operator_act(&self.attempt_id),
             Err(error) => {
                 tracing::warn!(attempt = %self.attempt_id, %error, "fenced_command outcome could not be reported; reconciliation retains executor custody");
@@ -1619,6 +1671,14 @@ impl FencedCommandConsumer {
     }
 
     pub(crate) async fn recover(&self, orch: &Orchestrator) -> Result<(), String> {
+        self.recover_at(orch, operator_requests::now()).await
+    }
+
+    pub(in crate::operator_requests) async fn recover_at(
+        &self,
+        orch: &Orchestrator,
+        now: i64,
+    ) -> Result<(), String> {
         orch.fleet.await_restart_adoptions_loaded().await;
         let _gate = self.gate.lock().await;
         let attempts = store::unresolved_claims(&orch.db.local, RequestKind::FencedCommand)
@@ -1637,7 +1697,7 @@ impl FencedCommandConsumer {
                 .is_some_and(|fenced| action(&fenced.act).is_some())
             {
                 if let Err(error) = self.recover_action(orch, &attempt).await {
-                    first_error.get_or_insert(format!("attempt {attempt_id}: {error}"));
+                    record_recovery_error(&mut first_error, &attempt_id, "action", error);
                 }
                 continue;
             }
@@ -1652,7 +1712,7 @@ impl FencedCommandConsumer {
                 }
                 Ok(true) => {}
                 Err(error) => {
-                    first_error.get_or_insert(format!("attempt {attempt_id}: {error}"));
+                    record_recovery_error(&mut first_error, &attempt_id, "grant lookup", error);
                     continue;
                 }
             }
@@ -1675,7 +1735,41 @@ impl FencedCommandConsumer {
                     use crate::fleet::OperatorActRecovery;
                     let name = crate::fleet::management::public_name(orch, &accepted.act.executor_id);
                     match orch.fleet.operator_act_recovery(&attempt_id, &accepted.act.executor_id) {
-                        OperatorActRecovery::Pending | OperatorActRecovery::RunnerStopping => return Ok(()),
+                        OperatorActRecovery::RunnerStopping => return Ok(()),
+                        OperatorActRecovery::Pending => {
+                            if accepted.act.executor_id != crate::fleet::desktop_executor()
+                            {
+                                return Ok(());
+                            }
+                            let live_until = orch.fleet.operator_act_live_until_ms(&attempt_id);
+                            let deadline = store::observe_fenced_recovery(
+                                &orch.db.local,
+                                &attempt_id,
+                                &context.claim_id,
+                                now + 300,
+                                live_until.and_then(|until| i64::try_from(until).ok()),
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                            if live_until.is_some()
+                                || deadline.is_none_or(|deadline| now < deadline)
+                            {
+                                return Ok(());
+                            }
+                            let Some(timeout) = orch.fleet.reserve_operator_timeout(
+                                &attempt_id,
+                                &accepted.act.executor_id,
+                            ) else {
+                                return Ok(());
+                            };
+                            let reason = "No authoritative executor account or retained outcome resolved the command within five minutes of recovery";
+                            let output = orch.fleet.operator_act_output(&attempt_id).unwrap_or_default();
+                            let report = inconclusive_report(accepted, &name, &attempt_id, reason.into(), output);
+                            settle_raw_report(orch, &context, report).await?;
+                            timeout.commit();
+                            tracing::warn!(attempt = %attempt_id, reason, "settled fenced_command as inconclusive");
+                            return Ok(());
+                        }
                         OperatorActRecovery::Finished { first, rerun } => {
                             let mut notes = vec!["recovered the existing executor cell; no command was relaunched".into()];
                             let first = match first {
@@ -1709,13 +1803,17 @@ impl FencedCommandConsumer {
                         }
                     }
                 };
-                context.report(orch, &receipt_id(&attempt_id), report).await?;
+                if lands(&accepted.act) {
+                    context.report(orch, &receipt_id(&attempt_id), report).await?;
+                } else {
+                    settle_raw_report(orch, &context, report).await?;
+                }
                 orch.fleet.finish_operator_act(&attempt_id);
                 Ok(())
             }
             .await;
             if let Err(error) = result {
-                first_error.get_or_insert(format!("attempt {attempt_id}: {error}"));
+                record_recovery_error(&mut first_error, &attempt_id, "claim settlement", error);
             }
         }
         first_error.map_or(Ok(()), Err)
@@ -2225,7 +2323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_act_its_executor_stopped_is_a_failed_run_saying_so() {
+    async fn an_act_its_executor_stopped_is_inconclusive_with_teardown_evidence() {
         use cairn_common::executor_protocol::TeardownSignal;
         let cause = CommandStop::ExecutorStopping {
             reason: "Cairn's runner is stopping or restarting".into(),
@@ -2264,7 +2362,7 @@ mod tests {
             *exit_code = None;
         }
         let (_, report) = perform(&accepted(), vec![act_run(stopped)], Ok(())).await;
-        assert_eq!(report.outcome, RequestAttemptOutcome::Failed);
+        assert_eq!(report.outcome, RequestAttemptOutcome::Inconclusive);
         let body = read(&report);
         assert!(body.ran);
         assert!(body.stopped.is_some() && body.teardown.is_some());
@@ -2284,7 +2382,14 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("flashing bench image"), "{text}");
-        assert!(!text.contains("unknown"), "{text}");
+        assert!(
+            !text.contains("whether the command ran is unknown"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Whether the command took effect is unknown"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

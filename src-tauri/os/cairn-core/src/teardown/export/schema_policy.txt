@@ -287,7 +287,7 @@ replay_cost_samples id:0o project_id:0o store_path:0o branch:0o engine_version:0
 replay_timeout_blockers project_id:0o store_path:0o branch:0o head:0o base:0o mode:0o resolution:0o engine_version:0o base_branch:0o recorded_at:0o evidence_json:0o
 request_attempt_carries parent_attempt_id:0o child_attempt_id:0o root_event_id:0o created_at:0o
 request_attempt_members attempt_id:0o request_id:0o contributions_json:0o
-request_attempts id:0o cohort_id:0o authorization_event_id:0o acceptance_json:0o state:0o claim_id:0o outcome:0o report_json:0o updated_at:0o settled:0o granted_at:0o held_run_inputs:0o
+request_attempts id:0o cohort_id:0o authorization_event_id:0o acceptance_json:0o state:0o claim_id:0o outcome:0o report_json:0o updated_at:0o settled:0o granted_at:0o held_run_inputs:0o recovery_deadline:0o recovery_live_until_ms:0o
 request_chains parent_attempt_id:0o ordinal:0o kind:0o commit_id:0o deadline_unix_ms:0o state:0o child_request_id:0o child_attempt_id:0o child_uri:0o refusal:0o wake_destinations_json:0o created_at:0o updated_at:0o
 request_cohort_members cohort_id:0o request_id:0o
 request_cohorts id:0o workspace_id:0o coalescing_key:0o kind:0o state:0o revision:0o created_at:0o updated_at:0o

@@ -12746,6 +12746,11 @@ pub struct LearnedResourceEstimate {
 /// Service resident recovery adds a request and reply used only with an
 /// executor advertising service_recovery. Earlier executors omit the flag;
 /// the runner reads their resident state using the existing renewal request.
+///
+/// Fenced command reconciliation uses the existing ordered account and
+/// retained Result. The runner alone records a recovery deadline and decides
+/// how to settle the request; older executors send the same evidence and
+/// receive the same acknowledgement after a durable result report.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 217;
 
 #[cfg(test)]

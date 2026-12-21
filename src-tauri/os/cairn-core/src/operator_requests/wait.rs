@@ -703,6 +703,7 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
         })
         .flatten()
         .and_then(Result::ok);
+    let has_fenced_report = fenced.is_some();
     let mut text = match (fenced, evidence) {
         (Some(fenced), _) => {
             render_fenced_command(uri, &fenced, outcome, FencedCommandOutput::Window)
@@ -731,7 +732,7 @@ pub(crate) fn render_outcome(request: &OperatorRequest) -> String {
             }
         }
     };
-    if *outcome == RequestAttemptOutcome::Inconclusive {
+    if *outcome == RequestAttemptOutcome::Inconclusive && !has_fenced_report {
         text.push_str(
             "\nThe attempt is inconclusive: whether the act took effect is unknown, and it is never retried automatically.",
         );
@@ -809,6 +810,13 @@ pub fn render_fenced_command(
         }
     };
     let mut lines = vec![format!("Operator request {uri}: {headline}.")];
+    if *outcome == RequestAttemptOutcome::Inconclusive {
+        lines.push(if report.ran {
+            "Whether the command took effect is unknown. It is never retried automatically.".into()
+        } else {
+            "It is never retried automatically.".into()
+        });
+    }
     if let Some(ms) = report.duration_ms {
         lines.push(format!("Duration: {}", duration(ms)));
     }

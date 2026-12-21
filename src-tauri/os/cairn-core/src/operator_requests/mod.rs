@@ -2360,6 +2360,15 @@ impl AcceptedRequestContext {
         receipt_id: &str,
         report: ConsumerReport,
     ) -> Result<(), String> {
+        let verified = self.prepare_report(orch, report).await?;
+        self.persist_report(orch, receipt_id, verified).await
+    }
+
+    async fn prepare_report(
+        &self,
+        orch: &Orchestrator,
+        report: ConsumerReport,
+    ) -> Result<ConsumerReport, String> {
         let mut verified = self.adapter.verify_report(orch, self, report).await?;
         verified.document = scrub_document(
             json!({"evidence":verified.document,"builtCommit":verified.built_commit}),
@@ -2377,6 +2386,15 @@ impl AcceptedRequestContext {
                 );
             }
         }
+        Ok(verified)
+    }
+
+    async fn persist_report(
+        &self,
+        orch: &Orchestrator,
+        receipt_id: &str,
+        verified: ConsumerReport,
+    ) -> Result<(), String> {
         let _resolution = resolution::reconcile_target(
             orch,
             self.acceptance.kind,

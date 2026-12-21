@@ -1662,7 +1662,9 @@ impl Fleet {
         for debt in warnings {
             log::warn!(
                 "regeneration pin {owner} still holds request {} attempt {} {} until executor settlement",
-                debt.request.0, debt.request.1, self.purpose_debt_machine(&debt)
+                debt.request.0,
+                debt.request.1,
+                self.purpose_debt_machine(&debt)
             );
         }
         if active {
@@ -2025,6 +2027,16 @@ impl Fleet {
             first_of_connection,
             &listed,
             &snapshot.recent_completions,
+            |key| {
+                snapshot
+                    .executing_requests
+                    .iter()
+                    .any(|cell| cell.request_id == key.0 && cell.attempt_id == key.1)
+                    || snapshot
+                        .preparing_requests
+                        .iter()
+                        .any(|cell| cell.request_id == key.0 && cell.attempt_id == key.1)
+            },
         );
         let mut protected_checks = self.protected_check_claims(executor_id);
         let (post_boot, completions, superseded) = {

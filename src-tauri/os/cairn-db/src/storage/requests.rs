@@ -3882,6 +3882,41 @@ pub async fn clear_attempt_granted(
     .await
 }
 
+pub async fn observe_fenced_recovery(
+    db: &LocalDb,
+    attempt: &str,
+    claim: &str,
+    deadline: i64,
+    live_until_ms: Option<i64>,
+) -> DbResult<Option<i64>> {
+    let (attempt, claim) = (attempt.to_string(), claim.to_string());
+    db.write(move |conn| {
+        let (attempt, claim) = (attempt.clone(), claim.clone());
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "UPDATE request_attempts
+                     SET recovery_deadline=COALESCE(recovery_deadline,CASE WHEN ?4 IS NULL THEN ?3 END),
+                         recovery_live_until_ms=?4
+                     WHERE id=?1 AND claim_id=?2 AND state IN ('acting','failed')
+                       AND settled=0 AND granted_at IS NOT NULL
+                       AND json_extract(acceptance_json,'$.kind')='fenced_command'
+                       AND (recovery_deadline IS NOT NULL OR ?4 IS NULL)
+                     RETURNING recovery_deadline",
+                    params![attempt, claim, deadline, live_until_ms],
+                )
+                .await?;
+            let deadline = match rows.next().await? {
+                Some(row) => Some(row.get::<i64>(0)?),
+                None => None,
+            };
+            while rows.next().await?.is_some() {}
+            Ok(deadline)
+        })
+    })
+    .await
+}
+
 pub async fn attempt_granted(db: &LocalDb, attempt: &str) -> DbResult<bool> {
     let attempt = attempt.to_string();
     db.read(move |conn| {

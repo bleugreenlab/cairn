@@ -41,6 +41,8 @@ pub(super) struct OperatorAdoptions {
 struct OperatorClaim {
     executor_id: String,
     awaiting_account: bool,
+    live_account_generation: Option<u64>,
+    timeout: TimeoutState,
     generation: Option<u64>,
     /// The cell attempt of the act's later run, once one was registered: the
     /// rerun with no sandbox, or a `lands` act's run on a moved tip. `None`
@@ -56,6 +58,41 @@ struct OperatorClaim {
     /// from its start. A claim reloaded after a restart has heard none of what
     /// ran before it, so its empty buffer is not "printed nothing".
     relayed_from_start: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum TimeoutState {
+    Available,
+    Reserved,
+    Committed,
+}
+
+pub(crate) struct OperatorTimeoutReservation<'a> {
+    fleet: &'a Fleet,
+    attempt_id: &'a str,
+}
+
+impl OperatorTimeoutReservation<'_> {
+    pub(crate) fn commit(self) {
+        let mut state = self.fleet.operator_adoptions.lock().unwrap();
+        if let Some(claim) = state.acts.get_mut(self.attempt_id) {
+            claim.timeout = TimeoutState::Committed;
+        }
+    }
+}
+
+impl Drop for OperatorTimeoutReservation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.fleet.operator_adoptions.lock().unwrap();
+        if let Some(claim) = state
+            .acts
+            .get_mut(self.attempt_id)
+            .filter(|claim| claim.timeout == TimeoutState::Reserved)
+        {
+            claim.timeout = TimeoutState::Available;
+            state.changed.notify_waiters();
+        }
+    }
 }
 
 /// How much of an act's live output the orchestrator keeps while it runs.
@@ -309,6 +346,8 @@ impl OperatorAdoptions {
                 executor_id: executor_id.into(),
                 awaiting_account: reloaded && gone.is_none(),
                 generation: None,
+                live_account_generation: None,
+                timeout: TimeoutState::Available,
                 later: None,
                 rerun: false,
                 first: None,
@@ -412,6 +451,7 @@ impl Fleet {
             claim.later = Some(cell.into());
             claim.rerun = true;
             claim.generation = None;
+            claim.live_account_generation = None;
             claim.partial_output.clear();
             claim.relayed_from_start = true;
             superseded
@@ -456,6 +496,9 @@ impl Fleet {
         if key.1 == attempt {
             claim.first = Some(outcome.clone());
         } else {
+            if !claim.rerun {
+                claim.live_account_generation = None;
+            }
             claim.rerun = true;
             claim.second = Some(outcome.clone());
         }
@@ -728,6 +771,61 @@ impl Fleet {
         }
     }
 
+    fn live_account_until_ms(
+        claim: &OperatorClaim,
+        connections: &ConnectionsGuard<'_>,
+    ) -> Option<u64> {
+        if claim.awaiting_account || claim.gone.is_some() {
+            return None;
+        }
+        let generation = claim.generation?;
+        if claim.live_account_generation != Some(generation) {
+            return None;
+        }
+        let entry = connections
+            .get(&claim.executor_id)
+            .filter(|entry| entry.generation == generation)?;
+        let now = unix_time_ms();
+        matches!(
+            cairn_fleet::connection::judge_link(entry, now, EXECUTOR_PROGRESS_FRESHNESS_MS),
+            link_clock::LinkJudgement::Fresh
+        )
+        .then(|| now.saturating_add(EXECUTOR_PROGRESS_FRESHNESS_MS))
+    }
+
+    pub(crate) fn operator_act_live_until_ms(&self, attempt_id: &str) -> Option<u64> {
+        let connections = self.lock_connections();
+        let state = self.operator_adoptions.lock().unwrap();
+        Self::live_account_until_ms(state.acts.get(attempt_id)?, &connections)
+    }
+
+    pub(crate) fn reserve_operator_timeout<'a>(
+        &'a self,
+        attempt_id: &'a str,
+        executor_id: &str,
+    ) -> Option<OperatorTimeoutReservation<'a>> {
+        // WHY: Take the connection guard first so the claim decision sees the
+        // current link, ordered account, and retained results together.
+        let connections = self.lock_connections();
+        let mut state = self.operator_adoptions.lock().unwrap();
+        let claim = state.acts.get_mut(attempt_id)?;
+        if claim.executor_id != executor_id
+            || claim.timeout != TimeoutState::Available
+            || self.runner_stop.at().is_some()
+            || claim.gone.is_some()
+            || claim.first.is_some()
+            || claim.second.is_some()
+            || Self::live_account_until_ms(claim, &connections).is_some()
+        {
+            return None;
+        }
+        claim.timeout = TimeoutState::Reserved;
+        Some(OperatorTimeoutReservation {
+            fleet: self,
+            attempt_id,
+        })
+    }
+
     pub(super) fn operator_act_request_ids(&self, executor_id: &str) -> Vec<String> {
         self.operator_adoptions
             .lock()
@@ -837,6 +935,7 @@ impl Fleet {
         first: bool,
         listed: &HashSet<RequestIdentity>,
         completions: &[cairn_common::executor_protocol::CellCompletion],
+        is_live: impl Fn(&RequestIdentity) -> bool,
     ) {
         let completed: HashSet<_> = completions
             .iter()
@@ -849,10 +948,14 @@ impl Fleet {
                 continue;
             }
             let keys = claim.cells(attempt);
-            let rerun_seen =
-                listed.contains(&keys[1]) || completed.contains(&keys[1]) || claim.second.is_some();
+            let rerun_seen = listed.contains(&keys[1])
+                || completed.contains(&keys[1])
+                || is_live(&keys[1])
+                || claim.second.is_some();
             claim.rerun |= rerun_seen;
             let active = &keys[usize::from(claim.rerun)];
+            let live = is_live(active);
+            claim.live_account_generation = live.then_some(generation);
             let completion = completions.iter().find(|completion| {
                 completion.request_id == active.0 && completion.attempt_id == active.1
             });
@@ -873,10 +976,16 @@ impl Fleet {
             if authoritative {
                 claim.awaiting_account = false;
                 claim.generation = Some(generation);
-                if !received && !listed.contains(active) {
+                if !received && !listed.contains(active) && !live {
                     claim.gone = Some(match completion {
-                        Some(_) => format!("executor {executor_id}'s ordered account at generation {generation} reports request {} attempt {} completed, but it resent no retained outcome", active.0, active.1),
-                        None => format!("executor {executor_id}'s ordered account at generation {generation} omits request {} attempt {}; no retained result was received", active.0, active.1),
+                        Some(_) => format!(
+                            "executor {executor_id}'s ordered account at generation {generation} reports request {} attempt {} completed, but it resent no retained outcome",
+                            active.0, active.1
+                        ),
+                        None => format!(
+                            "executor {executor_id}'s ordered account at generation {generation} omits request {} attempt {}; no retained result was received",
+                            active.0, active.1
+                        ),
                     });
                 }
             }
@@ -925,7 +1034,10 @@ impl Fleet {
                 claim.second.is_none()
             })
         {
-            claim.gone = Some(format!("executor {executor_id}'s ordered report no longer lists witnessed request {} attempt {}", key.0, key.1));
+            claim.gone = Some(format!(
+                "executor {executor_id}'s ordered report no longer lists witnessed request {} attempt {}",
+                key.0, key.1
+            ));
             claim.awaiting_account = false;
         }
     }
@@ -1191,6 +1303,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn timeout_arbitrates_result_and_ordered_account_publication() {
+        let [key, _] = identities("attempt");
+        for result_first in [true, false] {
+            let fleet = fleet(true);
+            let reserve = || fleet.reserve_operator_timeout("attempt", "executor");
+            let publish =
+                || assert!(fleet.hold_operator_act_result(&key, "executor", &result(&key)));
+            if result_first {
+                publish();
+                assert!(reserve().is_none());
+            } else {
+                let timeout = reserve().unwrap();
+                assert!(reserve().is_none());
+                publish();
+                drop(timeout);
+            }
+            fleet.account_operator_acts("executor", 1, true, &HashSet::new(), &[], |_| false);
+            assert!(matches!(
+                fleet.operator_act_recovery("attempt", "executor"),
+                OperatorActRecovery::Finished { .. }
+            ));
+            assert!(reserve().is_none());
+        }
+
+        let fleet = fleet(true);
+        fleet.account_operator_acts("executor", 1, true, &HashSet::new(), &[], |_| false);
+        assert!(fleet
+            .reserve_operator_timeout("attempt", "executor")
+            .is_none());
+
+        let fleet = self::fleet(true);
+        let timeout = fleet
+            .reserve_operator_timeout("attempt", "executor")
+            .unwrap();
+        timeout.commit();
+        assert!(fleet.hold_operator_act_result(&key, "executor", &result(&key)));
+        assert!(fleet
+            .reserve_operator_timeout("attempt", "executor")
+            .is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn operator_claim_has_no_silence_deadline_and_survives_closed_live_channel() {
         let fleet = fleet(false);
@@ -1233,19 +1387,19 @@ mod tests {
         let key = identities("attempt")[0].clone();
         fleet.operator_act_granted(&key, 4);
         let empty = HashSet::new();
-        fleet.account_operator_acts("executor", 4, true, &empty, &[]);
-        fleet.account_operator_acts("executor", 5, false, &empty, &[]);
+        fleet.account_operator_acts("executor", 4, true, &empty, &[], |_| false);
+        fleet.account_operator_acts("executor", 5, false, &empty, &[], |_| false);
         assert!(matches!(
             fleet.operator_act_recovery("attempt", "executor"),
             OperatorActRecovery::Pending
         ));
         fleet.note_operator_output("fenced_command:attempt:item-0", "partial output");
-        fleet.account_operator_acts("executor", 5, true, &empty, &[]);
+        fleet.account_operator_acts("executor", 5, true, &empty, &[], |_| false);
         assert!(
             matches!(fleet.operator_act_recovery("attempt", "executor"), OperatorActRecovery::Gone { output, .. } if output == "partial output")
         );
         fleet.hold_operator_act_result(&key, "executor", &result(&key));
-        fleet.account_operator_acts("executor", 6, true, &empty, &[]);
+        fleet.account_operator_acts("executor", 6, true, &empty, &[], |_| false);
         assert!(matches!(
             fleet.operator_act_recovery("attempt", "executor"),
             OperatorActRecovery::Finished { .. }
@@ -1283,7 +1437,7 @@ mod tests {
                 bound_bytes: 1024,
             }),
         };
-        fleet.account_operator_acts("executor", 7, true, &empty, &[completion]);
+        fleet.account_operator_acts("executor", 7, true, &empty, &[completion], |_| false);
         assert!(matches!(
             fleet.operator_act_recovery("evicted", "executor"),
             OperatorActRecovery::Gone { output, detail } if output == "retained failure tail" && detail.contains("completed")
@@ -1294,12 +1448,19 @@ mod tests {
             .unwrap()
             .register("reconnect", "executor", true);
         let reconnect = identities("reconnect")[0].clone();
-        fleet.account_operator_acts("executor", 8, true, &HashSet::from([reconnect]), &[]);
+        fleet.account_operator_acts(
+            "executor",
+            8,
+            true,
+            &HashSet::from([reconnect]),
+            &[],
+            |_| false,
+        );
         assert!(matches!(
             fleet.operator_act_recovery("reconnect", "executor"),
             OperatorActRecovery::Pending
         ));
-        fleet.account_operator_acts("executor", 9, true, &empty, &[]);
+        fleet.account_operator_acts("executor", 9, true, &empty, &[], |_| false);
         assert!(matches!(
             fleet.operator_act_recovery("reconnect", "executor"),
             OperatorActRecovery::Gone { .. }
@@ -1321,7 +1482,7 @@ mod tests {
             OperatorActRecovery::Pending
         ));
         let listed = HashSet::from([second.clone()]);
-        fleet.account_operator_acts("executor", 1, true, &listed, &[]);
+        fleet.account_operator_acts("executor", 1, true, &listed, &[], |_| false);
         assert!(matches!(
             fleet.operator_act_recovery("attempt", "executor"),
             OperatorActRecovery::Pending

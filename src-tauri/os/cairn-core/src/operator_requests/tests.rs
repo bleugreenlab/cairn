@@ -246,7 +246,9 @@ async fn capturing_fixture_with_subscriptions(
         "INSERT INTO runs(id,project_id,issue_id,job_id,status,created_at,updated_at,start_mode) VALUES('child-run','project','issue','child','live',1,1,'resume')",
         "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('thread-run','project','thread-job','live',1,1,'resume')",
         "INSERT INTO runs(id,project_id,job_id,status,created_at,updated_at,start_mode) VALUES('service-run','project','service-job','live',1,1,'resume')",
-    ] { sql(&orch, statement).await; }
+    ] {
+        sql(&orch, statement).await;
+    }
     (orch, emitter)
 }
 fn callback(run: &str) -> CallbackRequest {
@@ -5279,7 +5281,9 @@ mod raw_act_recovery {
 
     async fn restart_process(phase: &str, claim: Option<&str>) -> std::process::Output {
         let module = module_path!().split_once("::").unwrap().1;
-        let test = format!("{module}::a_replacement_runner_follows_the_running_cell_and_adopts_an_offline_completion");
+        let test = format!(
+            "{module}::a_replacement_runner_follows_the_running_cell_and_adopts_an_offline_completion"
+        );
         let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
         command
             .kill_on_drop(true)
@@ -5431,6 +5435,245 @@ mod raw_act_recovery {
         assert!(told.contains("never retried automatically"), "{told}");
         assert!(!told.contains("did not run"), "{told}");
         assert!(orch.fleet.operator_act_state(&attempt).is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_result_waits_for_account_and_settles_with_teardown() {
+        for result_first in [true, false] {
+            let executor_id = crate::fleet::desktop_executor();
+            let (orch, card, attempt) = started_on(executor_id).await;
+            orch.fleet.begin_runner_shutdown();
+            let (orch, consumer) = restart(orch).await;
+            let mut executor = orch.fleet.attach_unreported_machine_for_test(executor_id);
+            let request_id = format!("fenced_command:{attempt}");
+            let send_result = || {
+                orch.fleet.handle_executor_message(
+                executor_id,
+                orch.fleet.link_generation(executor_id).unwrap(),
+                ExecutorMessage::Result {
+                    request_id: request_id.clone(),
+                    attempt_id: attempt.clone(),
+                    outcome: CellOutcome::Completed {
+                        request_id: request_id.clone(),
+                        attempt_id: attempt.clone(),
+                        exit_code: None,
+                        output: json!([{
+                            "header": "fenced_command", "body": "fixture was interrupted\n",
+                            "succeeded": false, "suspended": false,
+                            "startedAtUnixMs": 1, "finishedAtUnixMs": 98_001,
+                            "durationMs": 98_000,
+                            "stop": {"cause": "executorStopping", "reason": "runner restarting"},
+                            "teardown": {
+                                "atUnixMs": 1_797_050_032_000_i64, "graceMs": 2_000,
+                                "signals": ["SIGTERM", "SIGKILL"], "exitedWithinGrace": false,
+                                "treeConfirmedGone": true
+                            }
+                        }])
+                        .to_string(),
+                        timed_out: false,
+                        metadata: cairn_common::executor_protocol::CellExecutionMeta {
+                            duration_ms: Some(98_000),
+                            ..orch.fleet.execution_meta_for_test()
+                        },
+                        mutation_delta: None,
+                        sandbox_denials: Vec::new(),
+                        tracked_modifications: None,
+                        node_scratch: None,
+                    },
+                },
+            );
+            };
+            if result_first {
+                send_result();
+                consumer.recover(&orch).await.unwrap();
+                assert_eq!(
+                    get(&orch, &card.id).await.unwrap().unwrap().state,
+                    RequestState::Acting
+                );
+                account_on(&orch, executor_id, None);
+            } else {
+                account_running_on(&orch, executor_id, &attempt);
+                send_result();
+            }
+            send_result();
+            while let Ok(frame) = executor.try_recv() {
+                assert!(!matches!(
+                    frame,
+                    ExecutorMessage::Granted { .. } | ExecutorMessage::ResultAck { .. }
+                ));
+            }
+            orch.db
+                .local
+                .execute(
+                    "CREATE TRIGGER refuse_raw_report BEFORE INSERT ON request_report_receipts
+             BEGIN SELECT RAISE(ABORT, 'report unavailable'); END",
+                    (),
+                )
+                .await
+                .unwrap();
+            assert!(consumer.recover(&orch).await.is_err());
+            assert_eq!(
+                get(&orch, &card.id).await.unwrap().unwrap().state,
+                RequestState::Acting
+            );
+            assert_eq!(
+                orch.fleet.operator_act_state(&attempt).unwrap()["state"],
+                "completed"
+            );
+            assert!(!std::iter::from_fn(|| executor.try_recv().ok())
+                .any(|frame| matches!(frame, ExecutorMessage::ResultAck { .. })));
+            orch.db
+                .local
+                .execute("DROP TRIGGER refuse_raw_report", ())
+                .await
+                .unwrap();
+            consumer.recover(&orch).await.unwrap();
+            let request = get(&orch, &card.id).await.unwrap().unwrap();
+            assert_eq!(request.attempts.len(), 1);
+            assert_eq!(
+                request.attempts[0].outcome,
+                Some(RequestAttemptOutcome::Inconclusive)
+            );
+            let text = wait::render_outcome(&request);
+            for evidence in [
+                "the act ran and Cairn stopped the command at 04:33:52Z after 98.0 s",
+                "runner restarting",
+                "SIGTERM, then SIGKILL",
+                "fixture was interrupted",
+            ] {
+                assert!(text.contains(evidence), "{text}");
+            }
+            assert!(request.attempts[0].report.as_ref().unwrap()["evidence"]["exitCode"].is_null());
+            assert_eq!(std::iter::from_fn(|| executor.try_recv().ok()).filter(|frame|
+            matches!(frame, ExecutorMessage::ResultAck { attempt_id, .. } if attempt_id == &attempt)
+        ).count(), 1);
+            consumer.recover(&orch).await.unwrap();
+            assert!(orch.fleet.operator_act_state(&attempt).is_none());
+            assert_eq!(
+                store::pending_outbox(&orch.db.local, 200)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|item| item.request_id == card.id
+                        && item.kind == "wake"
+                        && item.payload["requests"][0]["outcome"] == "inconclusive")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_executor_report_settles_immediately_through_the_validator() {
+        let (orch, card, attempt_id) = started().await;
+        let (orch, consumer) = restart(orch).await;
+        let attempt = store::get_attempt(&orch.db.local, &attempt_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let context = recover_claimed_request(
+            &orch,
+            &attempt.authorization_event_id,
+            &attempt.acceptance,
+            consumer,
+        )
+        .await
+        .unwrap();
+        fenced_command::consumer::settle_raw_report(
+            &orch,
+            &context,
+            ConsumerReport {
+                outcome: RequestAttemptOutcome::Done,
+                document: json!({"invalid": true}),
+                settled: true,
+                built_commit: None,
+            },
+        )
+        .await
+        .unwrap();
+        let request = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(
+            request.attempts[0].outcome,
+            Some(RequestAttemptOutcome::Inconclusive)
+        );
+        let evidence = &request.attempts[0].report.as_ref().unwrap()["evidence"];
+        assert_eq!(evidence["ran"], false);
+        assert_eq!(evidence["cellAttemptId"], attempt_id);
+        assert_eq!(
+            evidence["detail"],
+            "The executor report did not pass validation"
+        );
+    }
+
+    #[tokio::test]
+    async fn colocated_recovery_deadline_survives_restart_and_protects_a_live_cell() {
+        let executor_id = crate::fleet::desktop_executor();
+        for (live, fail_write) in [(false, false), (true, false), (false, true)] {
+            let (orch, card, attempt) = started_on(executor_id).await;
+            let (orch, consumer) = restart(orch).await;
+            let start = super::now();
+            consumer.recover_at(&orch, start).await.unwrap();
+            let (orch, consumer) = restart(orch).await;
+            let mut executor = orch.fleet.attach_unreported_machine_for_test(executor_id);
+            consumer.recover_at(&orch, start + 150).await.unwrap();
+            if live {
+                account_running_on(&orch, executor_id, &attempt);
+                let generation = orch.fleet.link_generation(executor_id).unwrap();
+                let clock = orch.fleet.link_clock(executor_id, generation).unwrap();
+                clock.stage_beats(180_000, 180_000, 0);
+                assert!(orch.fleet.operator_act_live_until_ms(&attempt).is_none());
+                clock.stage_beats(0, 0, 0);
+                orch.fleet.handle_executor_message(
+                    executor_id,
+                    generation,
+                    ExecutorMessage::HealthUpdated {
+                        health: ExecutorSubstrateReport::default(),
+                    },
+                );
+            }
+            if live {
+                assert!(orch
+                    .fleet
+                    .reserve_operator_timeout(&attempt, executor_id)
+                    .is_none());
+            }
+            if fail_write {
+                sql(
+                    &orch,
+                    "CREATE TRIGGER refuse_timeout_report BEFORE INSERT ON request_report_receipts
+                     BEGIN SELECT RAISE(ABORT, 'timeout report unavailable'); END",
+                )
+                .await;
+                assert!(consumer.recover_at(&orch, start + 300).await.is_err());
+                assert_eq!(
+                    get(&orch, &card.id).await.unwrap().unwrap().state,
+                    RequestState::Acting
+                );
+                sql(&orch, "DROP TRIGGER refuse_timeout_report").await;
+            }
+            consumer.recover_at(&orch, start + 300).await.unwrap();
+            while let Ok(frame) = executor.try_recv() {
+                assert!(!matches!(
+                    frame,
+                    ExecutorMessage::Granted { .. } | ExecutorMessage::ResultAck { .. }
+                ));
+            }
+            let request = get(&orch, &card.id).await.unwrap().unwrap();
+            if live {
+                assert_eq!(request.state, RequestState::Acting);
+            } else {
+                assert_eq!(
+                    request.attempts[0].outcome,
+                    Some(RequestAttemptOutcome::Inconclusive)
+                );
+                let text = wait::render_outcome(&request);
+                assert!(
+                    text.contains("whether the command ran is unknown"),
+                    "{text}"
+                );
+                assert!(text.contains("within five minutes of recovery"), "{text}");
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
