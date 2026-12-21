@@ -234,8 +234,10 @@ pub async fn compose_read(
             break;
         }
         for (index, target) in rereads {
-            let Produced::Segment(mut smaller) =
-                produce_segment(orch, request, &target, options.fence_ask).await
+            let Produced::Segment(mut smaller) = cairn_platform::stack::off_frame(|| {
+                produce_segment(orch, request, &target, options.fence_ask)
+            })
+            .await
             else {
                 return Composed::Envelope(envelope);
             };
@@ -363,7 +365,9 @@ async fn produce_segment(
             orch,
             request,
             redirect.from,
-            produce_translated_segment(orch, request, &redirect.uri, fence_ask),
+            cairn_platform::stack::off_frame(|| {
+                produce_translated_segment(orch, request, &redirect.uri, fence_ask)
+            }),
         )
         .await;
         if let Produced::Segment(segment) = &mut reply {
@@ -374,7 +378,10 @@ async fn produce_segment(
         }
         return reply;
     }
-    produce_translated_segment(orch, request, target, fence_ask).await
+    cairn_platform::stack::off_frame(|| {
+        produce_translated_segment(orch, request, target, fence_ask)
+    })
+    .await
 }
 
 async fn read_admission_refusal(
@@ -384,22 +391,22 @@ async fn read_admission_refusal(
 ) -> Option<String> {
     let refusal = target_refusal(request, target)?;
     if let Some(origin) = request.api_client() {
-        cairn_core::internal::callback::api_client::journal_refusal(
-            orch,
-            origin,
-            &cairn_core::internal::orchestrator::served_api::clients::read_scope(),
-            &format!(
-                "client {} ({}): read {}",
-                origin.label,
-                cairn_core::internal::callback::api_client::uri(origin),
-                if target.starts_with("cairn://search/web?") {
-                    "cairn://search/web"
-                } else {
-                    target
-                }
-            ),
-            false,
-        )
+        let entry = format!(
+            "client {} ({}): read {}",
+            origin.label,
+            cairn_core::internal::callback::api_client::uri(origin),
+            if target.starts_with("cairn://search/web?") {
+                "cairn://search/web"
+            } else {
+                target
+            }
+        );
+        let scope = cairn_core::internal::orchestrator::served_api::clients::read_scope();
+        cairn_platform::stack::off_frame(|| {
+            cairn_core::internal::callback::api_client::journal_refusal(
+                orch, origin, &scope, &entry, false,
+            )
+        })
         .await;
     }
     Some(refusal)
@@ -415,7 +422,9 @@ async fn produce_translated_segment(
         return Produced::Segment(error_segment(target, refusal));
     }
     if is_web_target(target) {
-        return Produced::Segment(produce_web_segment(orch, request, target).await);
+        return Produced::Segment(
+            cairn_platform::stack::off_frame(|| produce_web_segment(orch, request, target)).await,
+        );
     }
     let requested_target = target;
     let resolved = if cairn_core::internal::resource_support::home::is_home_relative_target(target)
@@ -457,7 +466,9 @@ async fn produce_translated_segment(
                 return Produced::Effectful(effect.to_string());
             }
         }
-        let mut segment = produce_resource_segment(orch, request, target).await;
+        let mut segment =
+            cairn_platform::stack::off_frame(|| produce_resource_segment(orch, request, target))
+                .await;
         if let Some(affordance) = segment.affordance.as_mut() {
             affordance.full_requested = full_affordance;
         }
@@ -532,7 +543,10 @@ async fn produce_file_target(
         limit: None,
         issue_history: None,
     };
-    super::produce_file_segment_with(orch, request, &file_payload, fence_ask).await
+    cairn_platform::stack::off_frame(|| {
+        super::produce_file_segment_with(orch, request, &file_payload, fence_ask)
+    })
+    .await
 }
 
 const BARE_PATH: &str =
@@ -2621,6 +2635,33 @@ omega-24')",
 
         let unscoped = compose_read(&orch, &request, &paths, options).await;
         assert!(matches!(unscoped, Composed::Envelope(_)));
+    }
+
+    #[tokio::test]
+    async fn the_compose_read_future_stays_small_enough_for_a_debug_test_thread() {
+        let orch = seeded_orch().await;
+        let request = McpCallbackRequest {
+            answer_bound_ms: None,
+            thread_id: None,
+            cwd: "/".to_string(),
+            run_id: None,
+            tool: "read_batch".to_string(),
+            payload: serde_json::json!({}),
+            tool_use_id: None,
+            origin: None,
+            callback_id: None,
+        };
+        let options = ReadOptions {
+            budget: view::ReadBudget::Whole,
+            include_bodies: false,
+            fence_ask: FenceAsk::Ask,
+        };
+        let paths = ["file:a.txt".to_string()];
+        let size = std::mem::size_of_val(&compose_read(&orch, &request, &paths, options));
+        assert!(
+            size <= 4096,
+            "compose_read's future is {size} bytes; box the heavy await that grew it"
+        );
     }
 
     async fn compose_one(
