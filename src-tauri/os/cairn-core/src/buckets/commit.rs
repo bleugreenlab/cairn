@@ -1,9 +1,10 @@
 use cairn_common::authorization::{AuthorityAction, AuthorityMutation};
 use cairn_common::buckets::BucketPath;
+use cairn_common::protocol::BucketCompletedPart;
 use sha2::{Digest, Sha256};
 
-use super::authorize::{authorize_commit, Ask};
-use super::events::GrantScope;
+use super::authorize::{authorize_commit, authorize_multipart, Ask};
+use super::events::{self, EventKind, GrantEvent, GrantScope};
 use super::{
     head_conn, int, live_bytes_conn, load_bucket_conn, load_live_bucket, now_ms, opt_text, text,
     Bucket, BucketActor, BucketError, BucketService, Head,
@@ -25,10 +26,27 @@ pub(crate) struct Lease {
     pub staged: bool,
     pub state: String,
     pub authorized_grant_id: Option<String>,
+    pub multipart: Option<MultipartLease>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MultipartLease {
+    pub upload_id: String,
+    pub run_id: Option<String>,
+    pub part_size: i64,
+    pub phase: String,
+}
+
+impl std::fmt::Debug for MultipartLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultipartLease")
+            .field("phase", &self.phase)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Lease {
-    fn scope(&self, bucket_uri: String) -> GrantScope {
+    pub(super) fn scope(&self, bucket_uri: String) -> GrantScope {
         GrantScope {
             bucket_id: self.bucket_id.clone(),
             bucket_uri,
@@ -41,7 +59,7 @@ impl Lease {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Committed {
     pub object_id: String,
     pub path: String,
@@ -93,13 +111,23 @@ pub(crate) async fn load_lease(db: &LocalDb, id: &str) -> Result<Option<Lease>, 
     Ok(db
         .query_opt(
             "SELECT id, bucket_id, path, mutation, sha256, size_bytes, content_type,
-                    principal_json, job_id, expires_at, upload_mode, state, authorized_grant_id
+                    principal_json, job_id, expires_at, upload_mode, state, authorized_grant_id,
+                    multipart_upload_id, multipart_run_id, multipart_part_size, multipart_phase
                FROM bucket_uploads WHERE id = ?1",
             vec![text(&id)],
             |row| {
                 let mutation = match row.text(3)?.as_str() {
                     "create" => AuthorityMutation::Create,
                     _ => AuthorityMutation::Update,
+                };
+                let multipart = match row.opt_text(13)? {
+                    Some(upload_id) => Some(MultipartLease {
+                        upload_id,
+                        run_id: row.opt_text(14)?,
+                        part_size: row.i64(15)?,
+                        phase: row.text(16)?,
+                    }),
+                    None => None,
                 };
                 Ok(Lease {
                     id: row.text(0)?,
@@ -115,6 +143,7 @@ pub(crate) async fn load_lease(db: &LocalDb, id: &str) -> Result<Option<Lease>, 
                     staged: row.text(10)? == "staged",
                     state: row.text(11)?,
                     authorized_grant_id: row.opt_text(12)?,
+                    multipart,
                 })
             },
         )
@@ -122,7 +151,13 @@ pub(crate) async fn load_lease(db: &LocalDb, id: &str) -> Result<Option<Lease>, 
 }
 
 pub(crate) fn check_holder(actor: &BucketActor, lease: &Lease) -> Result<(), BucketError> {
-    if actor.principal_json() == lease.principal_json && actor.job_id() == lease.job_id.as_deref() {
+    let run_matches = lease.multipart.as_ref().is_none_or(|multipart| {
+        actor.run().map(|run| run.run_id.as_str()) == multipart.run_id.as_deref()
+    });
+    if run_matches
+        && actor.principal_json() == lease.principal_json
+        && actor.job_id() == lease.job_id.as_deref()
+    {
         return Ok(());
     }
     Err(BucketError::Refused(format!(
@@ -130,6 +165,69 @@ pub(crate) fn check_holder(actor: &BucketActor, lease: &Lease) -> Result<(), Buc
         lease.id,
         actor.describe()
     )))
+}
+
+pub(crate) async fn reserve_part_attempt(
+    db: &LocalDb,
+    id: &str,
+    geometry: cairn_storage::s3::MultipartGeometry,
+    part_number: u32,
+) -> Result<u8, BucketError> {
+    const MAX_ATTEMPTS: u8 = 4;
+    if geometry.part_length(part_number).is_none() {
+        return Err(BucketError::Invalid("invalid multipart part number".into()));
+    }
+    let index = (part_number - 1) as usize;
+    let id = id.to_string();
+    db.exclusive(move |conn| {
+        let id = id.clone();
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT multipart_redemptions FROM bucket_uploads
+                  WHERE id = ?1 AND state = 'open' AND multipart_phase = 'uploading'
+                    AND expires_at > ?2",
+                    vec![text(&id), int(now_ms())],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(Err(BucketError::Refused(
+                    "multipart upload is not open".into(),
+                )));
+            };
+            let mut counts = row.text(0)?.into_bytes();
+            drop(rows);
+            if counts.len() > geometry.part_count() as usize
+                || !counts
+                    .iter()
+                    .all(|count| (b'0'..=b'0' + MAX_ATTEMPTS).contains(count))
+            {
+                return Ok(Err(BucketError::Unavailable(
+                    "invalid multipart redemption state".into(),
+                )));
+            }
+            counts.resize(counts.len().max(index + 1), b'0');
+            let attempt = counts[index] - b'0' + 1;
+            if attempt > MAX_ATTEMPTS {
+                return Ok(Err(BucketError::Refused(
+                    "this upload part has exhausted its grant attempts".into(),
+                )));
+            }
+            counts[index] = b'0' + attempt;
+            let Ok(counts) = String::from_utf8(counts) else {
+                return Ok(Err(BucketError::Unavailable(
+                    "invalid multipart redemption state".into(),
+                )));
+            };
+            conn.execute(
+                "UPDATE bucket_uploads SET multipart_redemptions = ?2 WHERE id = ?1",
+                vec![text(&id), text(&counts)],
+            )
+            .await?;
+            Ok(Ok(attempt))
+        })
+    })
+    .await?
 }
 
 pub(crate) async fn mark_refused(db: &LocalDb, id: &str) {
@@ -212,6 +310,18 @@ impl BucketService<'_> {
         bucket_id: &str,
         path: &BucketPath,
     ) -> Result<Committed, BucketError> {
+        self.commit_at_with_parts(actor, upload_id, bucket_id, path, None)
+            .await
+    }
+
+    pub async fn commit_at_with_parts(
+        &self,
+        actor: &BucketActor,
+        upload_id: &str,
+        bucket_id: &str,
+        path: &BucketPath,
+        parts: Option<&[BucketCompletedPart]>,
+    ) -> Result<Committed, BucketError> {
         let lease = load_lease(self.db(), upload_id)
             .await?
             .ok_or_else(|| BucketError::NotFound("no upload lease has that id".into()))?;
@@ -229,13 +339,22 @@ impl BucketService<'_> {
                 "upload lease {upload_id} is for {leased}; commit it at that address"
             )));
         }
-        self.commit(actor, upload_id).await
+        self.commit_with_parts(actor, upload_id, parts).await
     }
 
     pub async fn commit(
         &self,
         actor: &BucketActor,
         upload_id: &str,
+    ) -> Result<Committed, BucketError> {
+        self.commit_with_parts(actor, upload_id, None).await
+    }
+
+    async fn commit_with_parts(
+        &self,
+        actor: &BucketActor,
+        upload_id: &str,
+        parts: Option<&[BucketCompletedPart]>,
     ) -> Result<Committed, BucketError> {
         let lease = load_lease(self.db(), upload_id)
             .await?
@@ -255,6 +374,23 @@ impl BucketService<'_> {
         let lease = load_lease(self.db(), upload_id)
             .await?
             .ok_or_else(|| BucketError::NotFound("no upload lease has that id".into()))?;
+        check_holder(actor, &lease)?;
+        if lease.multipart.is_some() && lease.state == "committed" {
+            let result = self
+                .db()
+                .query_opt(
+                    "SELECT multipart_committed_result FROM bucket_uploads WHERE id = ?1",
+                    vec![text(upload_id)],
+                    |row| row.text(0),
+                )
+                .await?;
+            return result
+                .as_deref()
+                .and_then(|result| serde_json::from_str(result).ok())
+                .ok_or_else(|| {
+                    BucketError::Unavailable("the committed upload result is unavailable".into())
+                });
+        }
         if lease.state != "open" {
             let error = BucketError::Conflict(format!(
                 "upload lease {upload_id} is already {}",
@@ -272,20 +408,24 @@ impl BucketService<'_> {
             Ok(bucket) => bucket,
             Err(error) => return Err(self.fail(actor, &lease, &scope, error).await),
         };
-        let authorized = authorize_commit(
-            self.orch,
-            actor,
-            Ask {
+        let path_segments = path.segments();
+        let authorize = || async {
+            let ask = Ask {
                 bucket: &bucket,
-                path: &path.segments(),
+                path: &path_segments,
                 action: AuthorityAction::Write,
                 mutation: Some(lease.mutation),
                 grant_id: &lease.id,
                 scope: &scope,
-            },
-            lease.authorized_grant_id.as_deref(),
-        )
-        .await;
+            };
+            if lease.multipart.is_some() {
+                authorize_multipart(self.orch, actor, ask, lease.authorized_grant_id.as_deref())
+                    .await
+            } else {
+                authorize_commit(self.orch, actor, ask, lease.authorized_grant_id.as_deref()).await
+            }
+        };
+        let authorized = authorize().await;
         match authorized {
             Ok(()) => {}
             Err(BucketError::ApprovalRequired(reason)) => {
@@ -297,16 +437,52 @@ impl BucketService<'_> {
             Err(error @ (BucketError::Unavailable(_) | BucketError::Retry(_))) => {
                 return Err(error)
             }
-            Err(error) => {
+            Err(error) if lease.multipart.is_none() => {
                 mark_refused(self.db(), &lease.id).await;
                 self.delete_staging(&lease).await;
                 return Err(error);
+            }
+            Err(error) => {
+                return Err(self.fail(actor, &lease, &scope, error).await);
             }
         }
         if let Err(error) =
             precheck(self.db(), &bucket, &path, lease.mutation, lease.size_bytes).await
         {
             return Err(self.fail(actor, &lease, &scope, error).await);
+        }
+        if lease.multipart.is_some() {
+            if let Err(error) = self.assemble_multipart(&lease, parts).await {
+                return if error.is_retryable() {
+                    Err(error)
+                } else {
+                    Err(self.fail(actor, &lease, &scope, error).await)
+                };
+            }
+            if lease
+                .multipart
+                .as_ref()
+                .is_some_and(|state| state.phase != "assembled")
+            {
+                events::record_for_run(
+                    self.orch,
+                    GrantEvent {
+                        kind: EventKind::Used,
+                        grant_id: &lease.id,
+                        principal: actor.principal(),
+                        scope: &scope,
+                        expires_at: None,
+                        reason: Some("multipart_assembled"),
+                        bytes: u64::try_from(lease.size_bytes).ok(),
+                    },
+                    actor.run().map(|run| run.run_id.as_str()),
+                )
+                .await;
+            }
+        } else if parts.is_some() {
+            return Err(BucketError::Invalid(
+                "this upload does not take a part manifest".into(),
+            ));
         }
         let verified = if lease.staged {
             self.verify_and_promote(&lease).await
@@ -334,6 +510,15 @@ impl BucketService<'_> {
                 .ok(),
             None => None,
         };
+        if lease.multipart.is_some() {
+            if let Err(error) = authorize().await {
+                return if error.is_retryable() {
+                    Err(error)
+                } else {
+                    Err(self.fail(actor, &lease, &scope, error).await)
+                };
+            }
+        }
         let bound = self.bind(actor, &bucket, &lease, commit_sha).await?;
         match bound {
             Ok(committed) => {
@@ -345,6 +530,122 @@ impl BucketService<'_> {
             }
             Err(error) => Err(self.fail(actor, &lease, &scope, error).await),
         }
+    }
+
+    async fn assemble_multipart(
+        &self,
+        lease: &Lease,
+        parts: Option<&[BucketCompletedPart]>,
+    ) -> Result<(), BucketError> {
+        let multipart = lease
+            .multipart
+            .as_ref()
+            .ok_or_else(|| BucketError::Invalid("missing multipart state".into()))?;
+        if multipart.phase == "assembled" {
+            return Ok(());
+        }
+        let backend = &self
+            .store
+            .presigner()
+            .ok_or_else(|| BucketError::Unavailable("multipart upload requires S3 storage".into()))?
+            .urls;
+        let key = self.store.staging_key(&lease.id);
+        let recoverable = || {
+            BucketError::Retry(
+                "multipart assembly is not confirmed; retry commit on this lease".into(),
+            )
+        };
+        if multipart.phase == "assembling"
+            && self
+                .store
+                .backend()
+                .head(&key)
+                .await
+                .map_err(|_| recoverable())?
+                .is_some()
+        {
+            return self.set_assembled(lease).await;
+        }
+        if !matches!(multipart.phase.as_str(), "uploading" | "assembling") {
+            return Err(BucketError::Refused("multipart upload is not open".into()));
+        }
+        let geometry = cairn_storage::s3::MultipartGeometry::new(
+            lease.size_bytes as u64,
+            multipart.part_size as u64,
+        )
+        .map_err(|_| BucketError::Unavailable("invalid stored multipart geometry".into()))?;
+        let invalid =
+            || BucketError::Invalid("multipart manifest does not match the upload's parts".into());
+        let parts = parts.ok_or_else(invalid)?;
+        if parts.len() != geometry.part_count() as usize {
+            return Err(invalid());
+        }
+        let mut manifest: Vec<Option<&str>> = vec![None; parts.len()];
+        for part in parts {
+            if part.etag.is_empty()
+                || part.etag.len() > 1024
+                || part.etag.chars().any(char::is_control)
+            {
+                return Err(invalid());
+            }
+            let slot = part
+                .part_number
+                .checked_sub(1)
+                .and_then(|index| manifest.get_mut(index as usize))
+                .ok_or_else(invalid)?;
+            if slot.replace(part.etag.as_str()).is_some() {
+                return Err(invalid());
+            }
+        }
+        let observed = backend
+            .list_multipart_parts(&key, &multipart.upload_id)
+            .await
+            .map_err(|_| recoverable())?;
+        if observed.len() != manifest.len()
+            || observed
+                .iter()
+                .zip(manifest)
+                .enumerate()
+                .any(|(i, (part, etag))| {
+                    part.part_number as usize != i + 1
+                        || Some(part.etag.as_str()) != etag
+                        || geometry.part_length(part.part_number) != Some(part.size)
+                })
+        {
+            return Err(invalid());
+        }
+        let changed = self
+            .db()
+            .execute(
+                "UPDATE bucket_uploads SET multipart_phase = 'assembling'
+              WHERE id = ?1 AND state = 'open' AND multipart_phase IN ('uploading','assembling')
+                AND expires_at > ?2",
+                vec![text(&lease.id), int(now_ms())],
+            )
+            .await?;
+        if changed != 1 {
+            return Err(BucketError::Refused("multipart upload is not open".into()));
+        }
+        backend
+            .complete_multipart(&key, &multipart.upload_id, &observed)
+            .await
+            .map_err(|_| recoverable())?;
+        self.set_assembled(lease).await
+    }
+
+    async fn set_assembled(&self, lease: &Lease) -> Result<(), BucketError> {
+        let changed = self
+            .db()
+            .execute(
+                "UPDATE bucket_uploads SET multipart_phase = 'assembled'
+              WHERE id = ?1 AND state = 'open' AND multipart_phase = 'assembling'",
+                vec![text(&lease.id)],
+            )
+            .await?;
+        if changed != 1 {
+            return Err(BucketError::Refused("multipart upload is not open".into()));
+        }
+        Ok(())
     }
 
     async fn verify_and_promote(&self, lease: &Lease) -> Result<(), BucketError> {
@@ -579,18 +880,27 @@ impl BucketService<'_> {
                         ],
                     )
                     .await?;
-                    conn.execute(
-                        "UPDATE bucket_uploads SET state = 'committed' WHERE id = ?1",
-                        vec![text(&lease.id)],
-                    )
-                    .await?;
-                    Ok(Ok(Committed {
+                    let committed = Committed {
                         object_id,
                         path: lease.path.clone(),
                         sha256: lease.sha256.clone(),
                         size_bytes: lease.size_bytes,
                         superseded: head.map(|head| head.id),
-                    }))
+                    };
+                    let result = if lease.multipart.is_some() {
+                        match serde_json::to_string(&committed) {
+                            Ok(result) => Some(result),
+                            Err(_) => return Ok(Err(BucketError::Unavailable("could not encode the commit result".into()))),
+                        }
+                    } else {
+                        None
+                    };
+                    conn.execute(
+                        "UPDATE bucket_uploads SET state = 'committed', multipart_committed_result = ?2 WHERE id = ?1",
+                        vec![text(&lease.id), opt_text(result.as_deref())],
+                    )
+                    .await?;
+                    Ok(Ok(committed))
                 })
             })
             .await?)
@@ -604,8 +914,51 @@ impl BucketService<'_> {
         error: BucketError,
     ) -> BucketError {
         mark_refused(self.db(), &lease.id).await;
+        self.abort_multipart_for_actor(actor, lease, scope).await;
         self.delete_staging(lease).await;
         self.refused(actor, &lease.id, scope, &error).await
+    }
+
+    pub(super) async fn abort_multipart_for_actor(
+        &self,
+        actor: &BucketActor,
+        lease: &Lease,
+        scope: &GrantScope,
+    ) {
+        let Some(multipart) = lease
+            .multipart
+            .as_ref()
+            .filter(|state| matches!(state.phase.as_str(), "uploading" | "assembling"))
+        else {
+            return;
+        };
+        let aborted = self
+            .store
+            .abort_unassembled(self.db(), &lease.id, &multipart.upload_id)
+            .await
+            .is_ok();
+        events::record_for_run(
+            self.orch,
+            GrantEvent {
+                kind: if aborted {
+                    EventKind::Used
+                } else {
+                    EventKind::Refused
+                },
+                grant_id: &lease.id,
+                principal: actor.principal(),
+                scope,
+                expires_at: None,
+                reason: Some(if aborted {
+                    "multipart_aborted"
+                } else {
+                    "multipart_abort_pending"
+                }),
+                bytes: None,
+            },
+            actor.run().map(|run| run.run_id.as_str()),
+        )
+        .await;
     }
 
     async fn delete_staging(&self, lease: &Lease) {

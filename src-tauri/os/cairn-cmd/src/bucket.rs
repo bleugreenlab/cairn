@@ -1,8 +1,12 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use cairn_common::protocol::{CallbackRequest, REDEEM_TRANSFER_TICKET_TOOL};
+use cairn_common::protocol::{
+    BucketCompletedPart, BucketMultipartGeometry, CallbackRequest, BUCKET_MULTIPART_CAPABILITY,
+    BUCKET_SINGLE_PUT_MAX, REDEEM_TRANSFER_TICKET_TOOL,
+};
 use cairn_mcp_server::CairnMcpServer;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -30,6 +34,8 @@ pub(crate) enum BucketCommand {
         uri: String,
         dest: PathBuf,
     },
+    /// Finish an interrupted multipart commit from the same live run using its resume file.
+    Resume { handle: PathBuf },
     /// Upload SRC to a bucket path.
     Put {
         src: PathBuf,
@@ -206,6 +212,16 @@ pub(crate) fn materialize(
     outcome
 }
 
+fn streaming_client() -> Result<reqwest::blocking::Client, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(None)
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(transport_error)
+}
+
 fn request(
     method: reqwest::Method,
     descriptor: &Descriptor,
@@ -214,13 +230,7 @@ fn request(
         .url
         .as_deref()
         .ok_or("the descriptor names no URL to transfer through")?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(None)
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .tcp_keepalive(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(transport_error)?;
-    let mut request = client.request(method, url);
+    let mut request = streaming_client()?.request(method, url);
     for (key, value) in &descriptor.headers {
         request = request.header(key, value);
     }
@@ -399,6 +409,286 @@ async fn get(client: &CairnMcpServer, uri: &str, dest: PathBuf) -> Result<String
     Ok(summary)
 }
 
+enum PartPutError {
+    Retry,
+    Failed(&'static str),
+}
+
+async fn put_part(
+    src: &Path,
+    url: &str,
+    start: u64,
+    length: u64,
+    idle: Duration,
+) -> Result<String, PartPutError> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let mut file = tokio::fs::File::open(src)
+        .await
+        .map_err(|_| PartPutError::Failed("cannot open upload source"))?;
+    file.seek(SeekFrom::Start(start))
+        .await
+        .map_err(|_| PartPutError::Failed("cannot seek upload source"))?;
+    let (progress, mut observed) = tokio::sync::watch::channel(());
+    let body = futures::stream::unfold(
+        (file.take(length), Some(progress)),
+        |(mut file, progress)| async move {
+            let progress = progress?;
+            let mut chunk = vec![0; 64 * 1024];
+            match file.read(&mut chunk).await {
+                Ok(0) if file.limit() == 0 => None,
+                Ok(0) => Some((
+                    Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+                    (file, None),
+                )),
+                Ok(n) => {
+                    chunk.truncate(n);
+                    progress.send_replace(());
+                    Some((Ok(chunk), (file, Some(progress))))
+                }
+                Err(error) => Some((Err(error), (file, None))),
+            }
+        },
+    );
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| PartPutError::Failed("could not build upload client"))?;
+    let send = client
+        .put(url)
+        .header(reqwest::header::CONTENT_LENGTH, length)
+        .body(reqwest::Body::wrap_stream(body))
+        .send();
+    tokio::pin!(send);
+    let mut body_open = true;
+    let mut response = loop {
+        tokio::select! {
+            response = &mut send => break response.map_err(|error| {
+                if error.is_builder() {
+                    PartPutError::Failed("invalid upload part grant")
+                } else if error.is_body() {
+                    PartPutError::Failed("could not read the upload part")
+                } else {
+                    PartPutError::Retry
+                }
+            })?,
+            changed = observed.changed(), if body_open => body_open = changed.is_ok(),
+            () = tokio::time::sleep(idle) => return Err(PartPutError::Retry),
+        }
+    };
+    let status = response.status();
+    if status.is_success() {
+        return response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|etag| etag.to_str().ok())
+            .filter(|etag| !etag.is_empty() && etag.len() <= 1024)
+            .map(str::to_owned)
+            .ok_or(PartPutError::Failed("S3 did not return a part ETag"));
+    }
+    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) {
+        return Err(PartPutError::Retry);
+    }
+    if matches!(status.as_u16(), 400 | 403) {
+        let mut body = Vec::new();
+        while body.len() < 8192 {
+            let Ok(Ok(Some(chunk))) = tokio::time::timeout(idle, response.chunk()).await else {
+                break;
+            };
+            body.extend_from_slice(&chunk[..chunk.len().min(8192 - body.len())]);
+        }
+        if matches!(
+            std::str::from_utf8(&body).ok().and_then(s3_code),
+            Some("ExpiredToken" | "RequestExpired")
+        ) {
+            return Err(PartPutError::Retry);
+        }
+    }
+    Err(PartPutError::Failed("S3 refused the upload part"))
+}
+
+async fn upload_parts(
+    client: &CairnMcpServer,
+    src: &Path,
+    descriptor: &Descriptor,
+    geometry: BucketMultipartGeometry,
+) -> Result<Vec<BucketCompletedPart>, String> {
+    if descriptor.url.is_some()
+        || !descriptor.headers.is_empty()
+        || !(5 * 1024 * 1024..=BUCKET_SINGLE_PUT_MAX).contains(&geometry.part_size)
+        || !(1..=10_000).contains(&geometry.part_count)
+        || !(1..=5 * 1024 * 1024 * 1024 * 1024).contains(&descriptor.size)
+        || descriptor.size.div_ceil(geometry.part_size) != u64::from(geometry.part_count)
+    {
+        return Err("invalid multipart descriptor".into());
+    }
+    let mut ticket = descriptor
+        .ticket
+        .clone()
+        .ok_or("multipart descriptor has no ticket")?;
+    let mut manifest = Vec::with_capacity(geometry.part_count as usize);
+    for number in 1..=geometry.part_count {
+        let start = u64::from(number - 1) * geometry.part_size;
+        let length = (descriptor.size - start).min(geometry.part_size);
+        for attempt in 1..=4 {
+            let answer = callback(client, REDEEM_TRANSFER_TICKET_TOOL, json!({
+                "ticket": ticket, "grantId": descriptor.id, "method": "PUT", "partNumber": number,
+            })).await.map_err(|_| format!("could not redeem the grant for upload part {number}"))?;
+            let grant: Value =
+                serde_json::from_str(&answer).map_err(|_| "invalid upload part grant")?;
+            ticket = grant["nextTicket"]
+                .as_str()
+                .ok_or("upload part grant has no successor")?
+                .to_string();
+            if grant["status"] == "retry" {
+                if attempt == 4 {
+                    return Err(format!("upload part {number} exhausted its grant retries"));
+                }
+                tokio::time::sleep(Duration::from_millis(250 << (attempt - 1))).await;
+                continue;
+            }
+            let url = grant["url"]
+                .as_str()
+                .ok_or("upload part grant has no URL")?
+                .to_string();
+            let result = put_part(src, &url, start, length, Duration::from_secs(120)).await;
+            match result {
+                Ok(etag) => {
+                    manifest.push(BucketCompletedPart {
+                        part_number: number,
+                        etag,
+                    });
+                    break;
+                }
+                Err(PartPutError::Retry) if attempt < 4 => {
+                    tokio::time::sleep(Duration::from_millis(250 << (attempt - 1))).await;
+                }
+                Err(PartPutError::Retry) => {
+                    return Err(format!("upload part {number} exhausted its retries"))
+                }
+                Err(PartPutError::Failed(error)) => {
+                    return Err(format!("upload part {number}: {error}"))
+                }
+            }
+        }
+    }
+    Ok(manifest)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommitResume {
+    uri: String,
+    upload_id: String,
+    parts: Vec<BucketCompletedPart>,
+}
+
+fn save_commit_resume(directory: &Path, resume: &CommitResume) -> Result<PathBuf, String> {
+    let handle = directory.join(format!("cairn-bucket-{}.json", uuid::Uuid::new_v4()));
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .open(&handle)
+        .map_err(|_| "could not create the multipart commit resume file")?;
+    serde_json::to_writer(&mut file, resume)
+        .map_err(|_| "could not write the multipart commit resume file")?;
+    file.sync_all()
+        .map_err(|_| "could not save the multipart commit resume file")?;
+    Ok(handle)
+}
+
+async fn resume_commit(client: &CairnMcpServer, handle: PathBuf) -> Result<String, String> {
+    let resume: CommitResume = {
+        let file =
+            File::open(&handle).map_err(|_| "could not open the multipart commit resume file")?;
+        serde_json::from_reader(file.take(16 * 1024 * 1024))
+            .map_err(|_| "invalid multipart commit resume file")?
+    };
+    let result = commit_with_retry(client, &resume, Some(&handle), Duration::from_secs(1)).await;
+    if result.is_ok() {
+        let _ = std::fs::remove_file(handle);
+    }
+    result
+}
+
+async fn commit_with_retry(
+    client: &CairnMcpServer,
+    resume: &CommitResume,
+    handle: Option<&Path>,
+    initial_backoff: Duration,
+) -> Result<String, String> {
+    if resume.parts.is_empty() || resume.parts.len() > 10_000 {
+        return Err("invalid multipart commit resume manifest".into());
+    }
+    let payload = json!({"commit": resume.upload_id, "parts": resume.parts});
+    let stop = tokio::time::Instant::now() + Duration::from_secs(24 * 60 * 60);
+    let mut consecutive_lost = 0;
+    let mut backoff = initial_backoff;
+    loop {
+        let answer = callback(
+            client,
+            "write",
+            json!({
+                "changes": [{"target": resume.uri, "mode": "patch", "payload": payload}]
+            }),
+        )
+        .await;
+        let mut pending = false;
+        if let Ok(raw) = answer {
+            let report = serde_json::from_str::<Value>(&raw).ok();
+            pending = report
+                .as_ref()
+                .is_some_and(|report| report.get("deadline").is_some());
+            if !pending {
+                match write_data(&raw) {
+                    Ok(result)
+                        if result["objectId"].as_str().is_some()
+                            && result["size"].as_u64().is_some()
+                            && result["sha256"].as_str().is_some() =>
+                    {
+                        return Ok(format!(
+                            "{}: {} bytes, sha256 {}",
+                            resume.uri,
+                            result["size"].as_u64().unwrap_or_default(),
+                            result["sha256"].as_str().unwrap_or_default()
+                        ));
+                    }
+                    Ok(result) => pending = result["status"] == "pending",
+                    Err(error)
+                        if report.is_some_and(|report| {
+                            report["failures"]
+                                .as_array()
+                                .is_some_and(|rows| !rows.is_empty())
+                        }) =>
+                    {
+                        return Err(error)
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        consecutive_lost = if pending { 0 } else { consecutive_lost + 1 };
+        if consecutive_lost >= 4 || tokio::time::Instant::now() >= stop {
+            break;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+    let detail = match handle {
+        Some(handle) => format!(
+            "run cairn bucket resume with {} from the original live run",
+            handle.display()
+        ),
+        None => "the local resume file could not be saved".into(),
+    };
+    Err(format!(
+        "commit is not confirmed for lease {}; {detail}; do not upload again",
+        resume.upload_id
+    ))
+}
+
 async fn put(
     client: &CairnMcpServer,
     src: PathBuf,
@@ -414,7 +704,8 @@ async fn put(
     })
     .await
     .map_err(|error| error.to_string())??;
-    let mut upload = json!({"sha256": sha256, "size": size});
+    let mut upload =
+        json!({"sha256": sha256, "size": size, "capability": BUCKET_MULTIPART_CAPABILITY});
     if let Some(content_type) = content_type {
         upload["contentType"] = json!(content_type);
     }
@@ -426,7 +717,38 @@ async fn put(
             leased["uploadId"].as_str().unwrap_or("-")
         )
     })?;
-    if descriptor.kind != "already_present" {
+    if descriptor.size != size || descriptor.sha256 != sha256 {
+        return Err("the upload descriptor does not match the source".into());
+    }
+    let commit = json!({"commit": descriptor.id});
+    if descriptor.kind == "multipart" {
+        let geometry = serde_json::from_value(leased["transfer"]["geometry"].clone())
+            .map_err(|_| "invalid multipart geometry")?;
+        let parts = upload_parts(client, &src, &descriptor, geometry).await?;
+        let resume = CommitResume {
+            uri: uri.to_owned(),
+            upload_id: descriptor.id,
+            parts,
+        };
+        let handle = save_commit_resume(&std::env::temp_dir(), &resume).ok();
+        if let Some(handle) = &handle {
+            eprintln!(
+                "cairn bucket: multipart commit resume file: {}",
+                handle.display()
+            );
+        }
+        let result =
+            commit_with_retry(client, &resume, handle.as_deref(), Duration::from_secs(1)).await;
+        if result.is_ok() {
+            if let Some(handle) = handle {
+                let _ = std::fs::remove_file(handle);
+            }
+        }
+        return result;
+    } else if matches!(descriptor.kind.as_str(), "local" | "presigned") {
+        if descriptor.kind == "presigned" && size > BUCKET_SINGLE_PUT_MAX {
+            return Err("this orchestrator offered a single PUT for an object that requires multipart; upgrade the orchestrator".into());
+        }
         redeem(client, &mut descriptor, "PUT").await?;
         let sent = descriptor.clone();
         tokio::task::spawn_blocking(move || {
@@ -445,8 +767,10 @@ async fn put(
         })
         .await
         .map_err(|error| error.to_string())??;
+    } else if descriptor.kind != "already_present" {
+        return Err("the orchestrator offered an unknown upload transfer kind".into());
     }
-    let committed = write(client, uri, "patch", json!({"commit": descriptor.id})).await?;
+    let committed = write(client, uri, "patch", commit).await?;
     Ok(format!(
         "{uri}: {} bytes, sha256 {}",
         committed["size"].as_u64().unwrap_or(size),
@@ -475,6 +799,7 @@ pub(crate) async fn run(command: BucketCommand) -> i32 {
             }
             read(&client, &target).await
         }
+        BucketCommand::Resume { handle } => resume_commit(&client, handle).await,
         BucketCommand::Get { uri, dest } => get(&client, &uri, dest).await,
         BucketCommand::Put {
             src,
@@ -584,6 +909,58 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn multipart_resume_replays_only_commit_after_deadline_and_lost_answer() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let resume = CommitResume {
+            uri: "cairn://p/project/thread/buckets/data/a.bin".into(),
+            upload_id: "u-1".into(),
+            parts: vec![BucketCompletedPart {
+                part_number: 1,
+                etag: "etag".into(),
+            }],
+        };
+        let handle = save_commit_resume(dir.path(), &resume).unwrap();
+        let attempts = AtomicUsize::new(0);
+        let sink = std::sync::Arc::new(Scripted {
+            answer: Box::new(move |_| {
+                match attempts.fetch_add(1, Ordering::Relaxed) {
+                0 => json!({"deadline": {"notice": true}, "applied": [], "failures": [{"error":"unconfirmed at answer bound"}]}).to_string(),
+                1 => String::new(),
+                2..=8 => json!({"applied":[{"data":{"status":"pending"}}]}).to_string(),
+                _ => json!({"applied":[{"data":{"objectId":"o-1","size":1,"sha256":"hash"}}]}).to_string(),
+            }
+            }),
+            seen: Default::default(),
+        });
+        let server = CairnMcpServer::new(
+            sink.clone(),
+            cairn_mcp_server::Caller::Fixed {
+                run_id: Some("run-1".into()),
+                cwd: String::new(),
+            },
+        );
+        assert!(
+            commit_with_retry(&server, &resume, Some(&handle), Duration::ZERO)
+                .await
+                .unwrap()
+                .contains("sha256 hash")
+        );
+        let seen = sink.seen.lock().unwrap();
+        assert_eq!(seen.len(), 10);
+        for request in seen.iter() {
+            assert_eq!(request.tool, "write");
+            assert_eq!(request.payload["changes"][0]["mode"], "patch");
+            assert_eq!(request.payload["changes"][0]["payload"]["commit"], "u-1");
+            assert_eq!(
+                request.payload["changes"][0]["payload"]["parts"][0]["partNumber"],
+                1
+            );
+        }
+    }
+
     fn presigned_url(port: u16) -> String {
         format!(
             "http://127.0.0.1:{port}/cairn/staging/u-1?X-Amz-Credential={ACCESS_KEY}%2F20261217%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature={SIGNATURE}"
@@ -662,6 +1039,52 @@ mod tests {
             }
         });
         (port, received)
+    }
+
+    #[tokio::test]
+    async fn a_part_put_sends_only_the_selected_window_and_keeps_the_etag() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("source");
+        std::fs::write(&file, b"beforepartafter").unwrap();
+        let (port, requests) = stub("200 OK\r\netag: part-etag", Vec::new());
+        let outcome = put_part(&file, &presigned_url(port), 6, 4, Duration::from_secs(5)).await;
+        assert!(matches!(outcome, Ok(tag) if tag == "part-etag"));
+        let (_, sent) = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(sent, b"part");
+    }
+
+    #[tokio::test]
+    async fn a_part_put_stall_is_retryable_while_the_peer_stays_connected() {
+        use tokio::io::AsyncReadExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("source");
+        let length = 8 * 1024 * 1024;
+        File::create(&file).unwrap().set_len(length).unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (connected, accepted) = tokio::sync::oneshot::channel();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut byte = [0];
+            socket.read_exact(&mut byte).await.unwrap();
+            let _ = connected.send(());
+            let _ = hold.await;
+        });
+        let url = presigned_url(port);
+        let put = put_part(&file, &url, 0, length, Duration::from_millis(150));
+        let (result, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(put, accepted)
+        })
+        .await
+        .unwrap();
+        assert!(accepted.is_ok());
+        assert!(matches!(result, Err(PartPutError::Retry)));
+        let _ = release.send(());
+        peer.await.unwrap();
     }
 
     fn redemptions(sink: &Scripted) -> Vec<Value> {

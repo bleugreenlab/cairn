@@ -36,7 +36,7 @@ const OBJECT_ENCODING: KeySpec = KeySpec::new("encoding", KeyType::Str, "utf8 (d
 const OBJECT_UPLOAD: KeySpec = KeySpec::new(
     "upload",
     KeyType::Object,
-    "{sha256, size, contentType?}: lease the path for a direct upload instead of sending content; answers with the upload descriptor (uploadId and where to send the bytes)",
+    "{sha256, size, contentType?, capability?}: lease the path for a direct upload instead of sending content; answers with the upload descriptor (uploadId and where to send the bytes)",
 );
 const OBJECT_CONTENT_TYPE: KeySpec = KeySpec::new(
     "contentType",
@@ -47,6 +47,12 @@ const OBJECT_COMMIT: KeySpec = KeySpec::new(
     "commit",
     KeyType::Str,
     "the uploadId of a direct upload whose bytes were sent: verifies and binds them",
+);
+
+const OBJECT_PARTS: KeySpec = KeySpec::new(
+    "parts",
+    KeyType::Array(&KeyType::Object),
+    "for a multipart upload, the list of {partNumber, etag} returned by its part PUTs",
 );
 
 pub(crate) const THREAD_BUCKETS_CONTRACT: ResourceContract = ResourceContract {
@@ -106,7 +112,7 @@ pub(crate) const THREAD_BUCKET_CONTRACT: ResourceContract = ResourceContract {
         MutationSpec {
             mode: ChangeMode::Patch,
             required: &[OBJECT_COMMIT],
-            optional: &[],
+            optional: &[OBJECT_PARTS],
             authority: Authority::Anyone,
             label: "commit a direct upload whose bytes were sent",
             example: "write({changes:[{target:\"cairn://p/P/THREAD/buckets/results/run-7/big.parquet\",mode:\"patch\",payload:{commit:\"UPLOAD_ID\"}}]})",

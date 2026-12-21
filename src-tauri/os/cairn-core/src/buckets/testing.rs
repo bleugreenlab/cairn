@@ -42,9 +42,11 @@ pub async fn s3_store(db: &Arc<LocalDb>, endpoint: &url::Url) -> BucketBlobStore
         },
         ..Default::default()
     };
-    super::install_store(db, std::path::Path::new(""), &Ok(settings))
+    let mut store = super::install_store(db, std::path::Path::new(""), &Ok(settings))
         .await
-        .expect("an S3 bucket store over the mock")
+        .expect("an S3 bucket store over the mock");
+    store.lower_test_thresholds();
+    store
 }
 
 fn device_owner() -> (PrincipalRef, AppearanceSnapshot) {
@@ -157,6 +159,7 @@ pub fn presigned(method: &'static str, key: &str) -> Transfer {
     let url = presign_url_with(
         &SigningCredentials::new(ACCESS_KEY_ID, SECRET_ACCESS_KEY, None).unwrap(),
         &PresignS3Request {
+            upload_part: None,
             method: reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
             url: url::Url::parse(&format!("https://s3.bucket-tickets.test/cairn/{key}")).unwrap(),
             region: "us-east-1".into(),

@@ -150,6 +150,7 @@ fn official_presigned_get_at_the_algorithm_layer() {
         "us-east-1",
         may_24_2013(),
         86400,
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -169,6 +170,7 @@ fn official_presigned_get_at_the_algorithm_layer() {
         "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
     );
     let public = PresignS3Request {
+        upload_part: None,
         method: Method::GET,
         url,
         region: "us-east-1".into(),
@@ -194,6 +196,7 @@ fn official_session_token_is_encoded_and_signed_in_the_query() {
         "us-east-1",
         may_24_2013(),
         86400,
+        None,
     )
     .unwrap();
     // WHY: AWS publishes this token's query encoding but no signature for it.
@@ -388,6 +391,7 @@ fn contradictory_or_malformed_requests_are_refused() {
 #[test]
 fn expiry_counts_from_the_signed_whole_second() {
     let request = PresignS3Request {
+        upload_part: None,
         method: Method::GET,
         url: Url::parse("http://s3.bglab.lan:9000/cairn/k").unwrap(),
         region: "bglab".into(),

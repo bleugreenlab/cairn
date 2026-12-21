@@ -844,7 +844,42 @@ impl StorageUse {
         }
         let purpose = self.label();
         let binding = &self.binding;
-        binding.check_target(&request.url, &request.region, true, &purpose)?;
+        if request.upload_part.is_some() {
+            let mut upload_id = false;
+            let mut part_number = false;
+            if request.method != reqwest::Method::PUT {
+                return Err(SignerError::InvalidRequest("upload part method"));
+            }
+            for (name, value) in request.url.query_pairs() {
+                match name.as_ref() {
+                    "uploadId"
+                        if !upload_id
+                            && !value.is_empty()
+                            && value.len() <= 4096
+                            && !value.chars().any(char::is_control) =>
+                    {
+                        upload_id = true;
+                    }
+                    "partNumber"
+                        if !part_number
+                            && value.parse::<u32>().is_ok_and(|n| {
+                                (1..=10_000).contains(&n) && n.to_string() == value
+                            }) =>
+                    {
+                        part_number = true;
+                    }
+                    _ => return Err(SignerError::InvalidRequest("upload part query")),
+                }
+            }
+            if !upload_id || !part_number {
+                return Err(SignerError::InvalidRequest("upload part query"));
+            }
+            let mut object = request.url.clone();
+            object.set_query(None);
+            binding.check_target(&object, &request.region, true, &purpose)?;
+        } else {
+            binding.check_target(&request.url, &request.region, true, &purpose)?;
+        }
         let backend = binding.backend()?;
         let record = self.journal.record(
             &uuid::Uuid::new_v4().to_string(),

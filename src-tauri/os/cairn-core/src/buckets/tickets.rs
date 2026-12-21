@@ -28,6 +28,7 @@ impl TicketTarget {
 
 enum Redemption {
     Local,
+    Multipart,
     Presigned(PresignedUrl),
 }
 
@@ -35,6 +36,7 @@ impl std::fmt::Debug for Redemption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Local => "local",
+            Self::Multipart => "multipart",
             Self::Presigned(_) => "presigned",
         })
     }
@@ -131,6 +133,9 @@ impl BucketService<'_> {
     ) -> Result<MintedTicket, BucketError> {
         let method = target.method();
         let (redemption, expires_at, reason) = match transfer {
+            Transfer::Multipart { expires_at, .. } if method == "PUT" => {
+                (Redemption::Multipart, expires_at, "multipart_ticket")
+            }
             Transfer::Local => (
                 Redemption::Local,
                 now_ms() + (PRESIGN_TTL_SECS as i64) * 1000,
@@ -220,6 +225,42 @@ impl BucketService<'_> {
         self.store
             .tickets()
             .redeem_presigned(token, grant_id, method, caller)
+    }
+
+    pub async fn redeem_multipart_ticket(
+        &self,
+        token: &str,
+        grant_id: &str,
+        method: &str,
+        caller: &BucketActor,
+        part_number: u32,
+        checksum: Option<String>,
+    ) -> Result<(Option<url::Url>, String), BucketError> {
+        let ticket = self
+            .store
+            .tickets()
+            .take(token, grant_id, method)
+            .filter(|ticket| matches!(ticket.redemption, Redemption::Multipart))
+            .filter(|ticket| ticket.actor.is_same_caller(caller))
+            .ok_or_else(refused_ticket)?;
+        let TicketTarget::Upload { upload_id } = &ticket.target else {
+            return Err(refused_ticket());
+        };
+        let url = match self
+            .mint_multipart_part(caller, upload_id, part_number, checksum)
+            .await
+        {
+            Ok(url) => url.expose().ok().cloned(),
+            Err(error) if error.is_retryable() => None,
+            Err(error) => return Err(error),
+        };
+        let successor = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        self.store.tickets().insert(&successor, ticket);
+        Ok((url, successor))
     }
 
     pub async fn serve_ticket_get(

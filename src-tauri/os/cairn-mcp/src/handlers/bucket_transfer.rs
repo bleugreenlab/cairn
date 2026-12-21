@@ -57,12 +57,45 @@ async fn delivered(
         .await
         .map_err(refused)?;
     let service = orch.buckets().map_err(refused)?;
-    let url = service
-        .redeem_presigned_ticket(ticket, grant_id, method, &actor)
-        .map_err(refused)?;
+    let (url, content) = if let Some(number) = request.payload.get("partNumber") {
+        let number = number
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        let checksum = request
+            .payload
+            .get("checksumSha256")
+            .map(|value| value.as_str().unwrap_or_default().to_owned());
+        let (url, next_ticket) = service
+            .redeem_multipart_ticket(ticket, grant_id, method, &actor, number, checksum)
+            .await
+            .map_err(refused)?;
+        let Some(url) = url else {
+            return Ok(ObservedSafe::observe(
+                DispatchOutput {
+                    content: serde_json::json!({"method": method, "status": "retry", "nextTicket": next_ticket}).to_string(),
+                    reminders: Vec::new(),
+                    refusal: None,
+                },
+                Crossing::FinalResponse,
+            ));
+        };
+        (
+            url,
+            serde_json::json!({"method": method, "url": GRANT_DELIVERY_SLOT, "nextTicket": next_ticket}),
+        )
+    } else {
+        let url = service
+            .redeem_presigned_ticket(ticket, grant_id, method, &actor)
+            .map_err(refused)?;
+        (
+            url,
+            serde_json::json!({"method": method, "url": GRANT_DELIVERY_SLOT}),
+        )
+    };
     ObservedSafe::observe_delivering(
         DispatchOutput {
-            content: serde_json::json!({"method": method, "url": GRANT_DELIVERY_SLOT}).to_string(),
+            content: content.to_string(),
             reminders: Vec::new(),
             refusal: None,
         },

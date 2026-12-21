@@ -49,6 +49,18 @@ pub(crate) struct GrantEvent<'a> {
 }
 
 pub(crate) async fn record(orch: &Orchestrator, event: GrantEvent<'_>) {
+    record_for_run(orch, event, None).await;
+}
+
+pub(crate) async fn record_for_run(
+    orch: &Orchestrator,
+    event: GrantEvent<'_>,
+    run_id: Option<&str>,
+) {
+    let mut scope = serde_json::to_value(event.scope).unwrap_or_default();
+    if let Some(run_id) = run_id {
+        scope["runId"] = serde_json::Value::String(run_id.to_owned());
+    }
     let principal_json =
         |principal: &PrincipalRef| serde_json::to_string(principal).unwrap_or_default();
     let values = vec![
@@ -57,7 +69,7 @@ pub(crate) async fn record(orch: &Orchestrator, event: GrantEvent<'_>) {
         Value::Text(principal_json(&orch.object_grant_issuer())),
         text("first_hand"),
         Value::Text(principal_json(event.principal)),
-        opt_text(serde_json::to_string(event.scope).ok().as_deref()),
+        opt_text(serde_json::to_string(&scope).ok().as_deref()),
         opt_int(event.expires_at),
         opt_text(event.reason),
         opt_int(

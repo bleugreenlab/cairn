@@ -170,3 +170,26 @@ pub(super) fn list(bytes: &[u8]) -> Result<ListPage, StorageError> {
         },
     })
 }
+
+pub(super) fn list_parts(bytes: &[u8]) -> Result<(Vec<UploadedPart>, Option<u32>), StorageError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Listing {
+        is_truncated: bool,
+        next_part_number_marker: Option<u32>,
+        #[serde(rename = "Part", default)]
+        parts: Vec<UploadedPart>,
+    }
+
+    let listing: Listing = parse(bytes, b"ListPartsResult")?;
+    let next = if listing.is_truncated {
+        Some(
+            listing
+                .next_part_number_marker
+                .ok_or(StorageError::Protocol("missing part marker"))?,
+        )
+    } else {
+        None
+    };
+    Ok((listing.parts, next))
+}

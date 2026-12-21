@@ -470,6 +470,11 @@ async fn delivered_url(orch: &Orchestrator, ticket: &str, grant: &str, method: &
 }
 
 async fn http(method: &str, url: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    let (status, _, bytes) = http_with_headers(method, url, body).await;
+    (status, bytes)
+}
+
+async fn http_with_headers(method: &str, url: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let url = url::Url::parse(url).unwrap();
     let host = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
@@ -494,7 +499,7 @@ async fn http(method: &str, url: &str, body: &[u8]) -> (u16, Vec<u8>) {
         .unwrap();
     let head = String::from_utf8_lossy(&response[..split]).to_string();
     let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, response[split + 4..].to_vec())
+    (status, head, response[split + 4..].to_vec())
 }
 
 fn first_json(text: &str) -> Value {
@@ -583,4 +588,467 @@ async fn a_presigned_upload_and_download_reach_s3_only_through_a_redeemed_ticket
     let (status, body) = http("GET", &url, &[]).await;
     assert_eq!(status, 200);
     assert_eq!(body, bytes);
+}
+
+async fn bucket_cli_write(orch: &Orchestrator, target: &str, mode: &str, body: Value) -> Value {
+    bucket_cli_write_as(orch, OWNER, target, mode, body).await
+}
+
+async fn bucket_cli_write_as(
+    orch: &Orchestrator,
+    run: &str,
+    target: &str,
+    mode: &str,
+    body: Value,
+) -> Value {
+    let mut payload = json!({"changes":[{"target":target,"mode":mode,"payload":body}]});
+    cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+    let result = redeemed(
+        orch,
+        cairn_core::internal::callback::types::McpCallbackRequest {
+            run_id: Some(run.into()),
+            tool: "write".into(),
+            payload,
+            ..Default::default()
+        },
+    )
+    .await;
+    serde_json::from_str(&result.content).expect("CLI write report")
+}
+
+#[tokio::test]
+async fn multipart_parts_promote_once_and_repeat_commit_returns_the_binding() {
+    use cairn_core::buckets::testing::{supply_s3_slot, MockS3};
+    use cairn_core::internal::callback::types::McpCallbackRequest;
+
+    const ACCESS: &str = "AKIDMULTIPARTBUCKETTEST";
+    const SECRET: &str = "multipart-bucket-mock-secret";
+    let s3 = MockS3::start_with_secret(SECRET).await;
+    let fixture = fixture_over(Some(s3.endpoint())).await;
+    fixture
+        .db
+        .execute(
+            "UPDATE buckets SET max_bytes = 16777216 WHERE name = 'data'",
+            (),
+        )
+        .await
+        .unwrap();
+    let orch = &fixture.orch;
+    let caller = McpCallbackRequest {
+        run_id: Some(OWNER.into()),
+        ..Default::default()
+    };
+    supply_s3_slot(orch, &caller, s3.endpoint(), ACCESS, SECRET).await;
+    let part_size = 5 * 1024 * 1024;
+    let mut bytes = vec![1; part_size];
+    bytes.push(2);
+    let sha = format!("{:x}", sha2::Sha256::digest(&bytes));
+    let target = bucket("data/multipart.bin");
+    let staged = bucket_cli_write(orch, &target, "create", json!({
+        "upload": {"sha256":sha,"size":bytes.len(),"capability":cairn_common::protocol::BUCKET_MULTIPART_CAPABILITY}
+    })).await;
+    let descriptor = &applied(&staged)["data"];
+    assert_eq!(descriptor["transfer"]["kind"], "multipart");
+    assert!(descriptor["transfer"].get("url").is_none());
+    let id = descriptor["uploadId"].as_str().unwrap();
+    let mut ticket = descriptor["transfer"]["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let non_cli = McpCallbackRequest {
+        tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.into(),
+        payload: json!({"ticket":ticket,"grantId":id,"method":"PUT","partNumber":1}),
+        ..caller.clone()
+    };
+    assert!(redeemed(orch, non_cli).await.refusal.is_some());
+    let mut parts = Vec::new();
+    for (number, data) in [
+        (2, &bytes[part_size..]),
+        (1, &bytes[..part_size]),
+        (1, &bytes[..part_size]),
+    ] {
+        let mut payload = json!({"ticket":ticket,"grantId":id,"method":"PUT","partNumber":number});
+        cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+        let request = McpCallbackRequest {
+            tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.into(),
+            payload,
+            ..caller.clone()
+        };
+        let output = redeemed(orch, request.clone()).await;
+        assert!(output.refusal.is_none(), "part redemption refused");
+        assert!(redeemed(orch, request).await.refusal.is_some());
+        let answer: Value = serde_json::from_str(&output.content).unwrap();
+        ticket = answer["nextTicket"].as_str().unwrap().to_owned();
+        let (status, headers, _) =
+            http_with_headers("PUT", answer["url"].as_str().unwrap(), data).await;
+        assert_eq!(status, 200);
+        let tag = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("etag: "))
+            .unwrap();
+        if parts.len() < 2 {
+            parts.push(json!({"partNumber":number,"etag":tag}));
+        }
+    }
+
+    for attempt in 3..=5 {
+        let mut payload = json!({"ticket":ticket,"grantId":id,"method":"PUT","partNumber":1});
+        cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+        let request = McpCallbackRequest {
+            tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.into(),
+            payload,
+            ..caller.clone()
+        };
+        let output = redeemed(orch, request).await;
+        if attempt == 5 {
+            assert!(output.refusal.is_some());
+            assert!(output.content.contains("exhausted its grant attempts"));
+        } else {
+            assert!(output.refusal.is_none());
+            let answer: Value = serde_json::from_str(&output.content).unwrap();
+            ticket = answer["nextTicket"].as_str().unwrap().to_owned();
+        }
+    }
+
+    let commit = json!({"commit":id,"parts":parts});
+    s3.lose_next_multipart_complete_answer();
+    let pending = bucket_cli_write(orch, &target, "patch", commit.clone()).await;
+    assert_eq!(applied(&pending)["data"]["status"], "pending");
+    assert_eq!(bindings(&fixture, "multipart.bin").await, 0);
+    assert_eq!(s3.open_uploads(), 0);
+    use cairn_core::internal::callback::delivery::{serve_delivery, Delivery, DropAction};
+    use cairn_mcp::dispatch::{dispatch_tool, finish_delivery, race_answer, Raced};
+
+    let (started, release) = s3.pause_next_snapshot_get();
+    let mut payload = json!({"changes":[{"target":target,"mode":"patch","payload":commit}]});
+    cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+    let request = McpCallbackRequest {
+        run_id: Some(OWNER.into()),
+        tool: "write".into(),
+        callback_id: Some("multipart-commit-deadline".into()),
+        answer_bound_ms: Some(1_000),
+        payload,
+        ..Default::default()
+    };
+    let delivery = Delivery::new();
+    let mut work = {
+        let (orch, request, served) = (orch.clone(), request.clone(), delivery.clone());
+        cairn_common::task::spawn(serve_delivery(delivery.clone(), async move {
+            let output = dispatch_tool(&orch, &request).await;
+            finish_delivery(&orch, &request, &served, &output).await;
+        }))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+        .await
+        .expect("commit reached snapshot verification");
+    let Raced::AtDeadline(answer) = race_answer(&request, &delivery, &mut work).await else {
+        panic!("the host should answer before verification finishes");
+    };
+    assert_eq!(answer.action, DropAction::Finish);
+    let deadline: Value = serde_json::from_str(&answer.output.content).unwrap();
+    assert_eq!(deadline["unsettled"][0]["state"], "running");
+    let in_flight = bucket_cli_write(orch, &target, "patch", commit.clone()).await;
+    assert_eq!(applied(&in_flight)["data"]["status"], "pending");
+    use cairn_core::buckets::{BucketActor, TicketTarget, Transfer};
+    let service = orch.buckets().unwrap();
+    let actor = BucketActor::from_request(orch, &caller).await.unwrap();
+    let busy = service
+        .transfer_ticket(
+            &actor,
+            id,
+            TicketTarget::Upload {
+                upload_id: id.to_owned(),
+            },
+            Transfer::Multipart {
+                geometry: serde_json::from_value(descriptor["transfer"]["geometry"].clone())
+                    .unwrap(),
+                expires_at: i64::MAX,
+            },
+            &target,
+        )
+        .await
+        .unwrap();
+    let mut payload = json!({"ticket":busy.token,"grantId":id,"method":"PUT","partNumber":2});
+    cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+    let retry_part = McpCallbackRequest {
+        tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.into(),
+        payload,
+        ..caller.clone()
+    };
+    let retry = redeemed(orch, retry_part.clone()).await;
+    assert!(retry.refusal.is_none());
+    let retry: Value = serde_json::from_str(&retry.content).unwrap();
+    assert_eq!(retry["status"], "retry");
+    assert!(retry.get("url").is_none());
+    assert!(retry["nextTicket"]
+        .as_str()
+        .is_some_and(|next| next != busy.token));
+    assert!(redeemed(orch, retry_part).await.refusal.is_some());
+    release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(10), work)
+        .await
+        .expect("the detached commit should finish")
+        .unwrap();
+
+    let first = bucket_cli_write(orch, &target, "patch", commit.clone()).await;
+    let repeated = bucket_cli_write(orch, &target, "patch", commit).await;
+    assert_eq!(applied(&first)["data"], applied(&repeated)["data"]);
+    assert_eq!(applied(&first)["data"]["sha256"], sha);
+    assert_eq!(bindings(&fixture, "multipart.bin").await, 1);
+    assert_eq!(
+        s3.copy_ranges(),
+        [
+            "bytes=0-5242879",
+            "bytes=5242880-5242880",
+            "bytes=0-5242879",
+            "bytes=5242880-5242880"
+        ],
+        "staging-to-snapshot and snapshot-to-blob each copy exactly once",
+    );
+    let read = read_resource_as_run(orch, format!("{target}?transfer=get"), Some(OWNER)).await;
+    let journal = fixture.db.query_all(
+        "SELECT coalesce(scope_json, '') || coalesce(reason, '') FROM object_grant_events WHERE grant_id = ?1",
+        [id.to_owned()],
+        |row| cairn_core_base::storage::RowExt::text(row, 0),
+    ).await.unwrap().join("\n");
+    assert!(journal.contains("multipart_part_1_attempt_4"));
+    assert!(journal.contains("multipart_assembled"));
+    for visible in [
+        staged.to_string(),
+        first.to_string(),
+        repeated.to_string(),
+        read.clone(),
+        journal,
+    ] {
+        assert!(![
+            "X-Amz-Signature",
+            "X-Amz-Credential",
+            "X-Amz-Security-Token",
+            ACCESS,
+            SECRET
+        ]
+        .iter()
+        .any(|sentinel| visible.contains(sentinel)));
+    }
+    let descriptor = first_json(&read);
+    let url = delivered_url(
+        orch,
+        descriptor["transfer"]["ticket"].as_str().unwrap(),
+        descriptor["downloadId"].as_str().unwrap(),
+        "GET",
+    )
+    .await;
+    let (status, body) = http("GET", &url, &[]).await;
+    assert_eq!(status, 200);
+    assert_eq!(format!("{:x}", sha2::Sha256::digest(body)), sha);
+    assert_eq!(s3.open_uploads(), 0);
+
+    let abandoned = bucket_cli_write(orch, &bucket("data/abandoned.bin"), "create", json!({
+        "upload": {"sha256":"a".repeat(64),"size":part_size + 1,"capability":cairn_common::protocol::BUCKET_MULTIPART_CAPABILITY}
+    })).await;
+    let descriptor = &applied(&abandoned)["data"];
+    let abandoned_id = descriptor["uploadId"].as_str().unwrap().to_owned();
+    let mut payload = json!({"ticket":descriptor["transfer"]["ticket"],"grantId":abandoned_id,"method":"PUT","partNumber":1});
+    cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+    let own = McpCallbackRequest {
+        tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.into(),
+        payload,
+        ..caller.clone()
+    };
+    assert!(redeemed(
+        orch,
+        McpCallbackRequest {
+            run_id: Some(STRANGER.into()),
+            ..own.clone()
+        }
+    )
+    .await
+    .refusal
+    .is_some());
+    assert!(redeemed(orch, own)
+        .await
+        .content
+        .contains("not this caller's"));
+    fixture
+        .db
+        .execute(
+            "UPDATE bucket_uploads SET expires_at = 1 WHERE id = ?1",
+            [abandoned_id.clone()],
+        )
+        .await
+        .unwrap();
+    let store = orch.buckets().unwrap().store().clone();
+    let mut gc = cairn_core::buckets::gc::GcState::default();
+    s3.refuse_multipart_aborts(true);
+    let first_gc = cairn_core::buckets::gc::pass(&fixture.db, &store, &mut gc, 10_000).await;
+    assert_eq!(first_gc.leases_expired, 1);
+    assert!(!first_gc.errors.is_empty());
+    assert_eq!(s3.open_uploads(), 1);
+    s3.refuse_multipart_aborts(false);
+    let retry_gc = cairn_core::buckets::gc::pass(&fixture.db, &store, &mut gc, 10_001).await;
+    assert!(retry_gc.errors.is_empty());
+    assert_eq!(s3.open_uploads(), 0);
+
+    fixture
+        .db
+        .execute(
+            "UPDATE buckets SET max_bytes = 10737418240 WHERE name = 'data'",
+            (),
+        )
+        .await
+        .unwrap();
+    let legacy = bucket_cli_write(
+        orch,
+        &bucket("data/legacy-too-large.bin"),
+        "create",
+        json!({
+            "upload":{
+                "sha256":"b".repeat(64),
+                "size":cairn_common::protocol::BUCKET_SINGLE_PUT_MAX + 1,
+            }
+        }),
+    )
+    .await;
+    assert!(refused(&legacy).contains("multipart-capable bucket CLI is required"));
+    assert_eq!(s3.open_uploads(), 0);
+
+    fixture
+        .db
+        .execute(
+            "UPDATE buckets SET max_bytes = 16777216 WHERE name = 'mirror'",
+            (),
+        )
+        .await
+        .unwrap();
+    applied(
+        &write(
+            &fixture,
+            OWNER,
+            &format!("cairn://p/{PROJECT}/1"),
+            "patch",
+            json!({
+                "buckets":[{"uri":bucket("mirror/runs"),"mode":"append"}]
+            }),
+        )
+        .await,
+    );
+    let target = bucket("mirror/runs/revoked.bin");
+    let granted = bucket_cli_write_as(
+        orch,
+        CHILD,
+        &target,
+        "create",
+        json!({
+            "upload":{
+                "sha256":"c".repeat(64),
+                "size":part_size + 1,
+                "capability":cairn_common::protocol::BUCKET_MULTIPART_CAPABILITY,
+            }
+        }),
+    )
+    .await;
+    let descriptor = &applied(&granted)["data"];
+    assert_eq!(descriptor["transfer"]["kind"], "multipart");
+    let revoked = fixture
+        .db
+        .execute(
+            "UPDATE authority_grants SET revoked_at = 2
+          WHERE id = (SELECT authorized_grant_id FROM bucket_uploads WHERE id = ?1)",
+            [descriptor["uploadId"].as_str().unwrap().to_owned()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked, 1);
+    let mut payload = json!({
+        "ticket":descriptor["transfer"]["ticket"], "grantId":descriptor["uploadId"],
+        "method":"PUT","partNumber":1,
+    });
+    cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+    let output = redeemed(
+        orch,
+        McpCallbackRequest {
+            run_id: Some(CHILD.into()),
+            tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.into(),
+            payload,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(output.refusal.is_some());
+    assert!(output.content.contains("original upload grant"));
+    assert_eq!(s3.open_uploads(), 0);
+
+    for (name, digest, bad_etag, message) in [
+        (
+            "wrong-etag",
+            "d".repeat(64),
+            true,
+            "manifest does not match",
+        ),
+        ("wrong-hash", "e".repeat(64), false, "hashing to"),
+        (
+            "wrong-size",
+            "f".repeat(64),
+            false,
+            "manifest does not match",
+        ),
+    ] {
+        let path = format!("{name}.bin");
+        let target = bucket(&format!("data/{path}"));
+        let staged = bucket_cli_write(
+            orch,
+            &target,
+            "create",
+            json!({
+                "upload": {
+                    "sha256":digest,"size":bytes.len(),
+                    "capability":cairn_common::protocol::BUCKET_MULTIPART_CAPABILITY,
+                }
+            }),
+        )
+        .await;
+        let descriptor = &applied(&staged)["data"];
+        let id = descriptor["uploadId"].as_str().unwrap();
+        let mut ticket = descriptor["transfer"]["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut parts = Vec::new();
+        for (number, data) in [(1, &bytes[..part_size]), (2, &bytes[part_size..])] {
+            let mut payload =
+                json!({"ticket":ticket,"grantId":id,"method":"PUT","partNumber":number});
+            cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
+            let output = redeemed(
+                orch,
+                McpCallbackRequest {
+                    tool: cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL.into(),
+                    payload,
+                    ..caller.clone()
+                },
+            )
+            .await;
+            assert!(output.refusal.is_none());
+            let grant: Value = serde_json::from_str(&output.content).unwrap();
+            ticket = grant["nextTicket"].as_str().unwrap().to_owned();
+            let (status, headers, _) =
+                http_with_headers("PUT", grant["url"].as_str().unwrap(), data).await;
+            assert_eq!(status, 200);
+            let tag = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("etag: "))
+                .unwrap();
+            let etag = if bad_etag && number == 1 {
+                "wrong"
+            } else {
+                tag
+            };
+            parts.push(json!({"partNumber":number,"etag":etag}));
+        }
+        s3.misreport_part_sizes(name == "wrong-size");
+        let result =
+            bucket_cli_write(orch, &target, "patch", json!({"commit":id,"parts":parts})).await;
+        assert!(refused(&result).contains(message));
+        assert_eq!(bindings(&fixture, &path).await, 0);
+        assert_eq!(s3.open_uploads(), 0);
+    }
 }

@@ -266,6 +266,7 @@ pub enum Op {
     CreateMultipart,
     UploadPart,
     UploadPartCopy,
+    ListParts,
     CompleteMultipart,
     AbortMultipart,
     Delete,
@@ -282,9 +283,13 @@ pub struct Stored {
 pub struct Faults {
     pub fail_upload_part: Option<usize>,
     pub fail_complete: bool,
+    pub fail_abort: bool,
+    pub wrong_listed_part_size: bool,
+    pub lose_complete_answer: bool,
     pub fail_put_containing: Option<String>,
     pub fail_get_containing: Option<String>,
     pub copy_error_body: bool,
+    pub copy_part_error_body: bool,
 }
 
 #[derive(Default)]
@@ -294,6 +299,8 @@ struct Inner {
     next_upload: u64,
     requests: Vec<(Op, String)>,
     raw: Vec<(String, String)>,
+    copy_ranges: Vec<String>,
+    snapshot_get_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     parts_seen: usize,
     faults: Faults,
     secret_key: String,
@@ -402,6 +409,31 @@ impl MockS3 {
         let mut inner = self.inner.lock().unwrap();
         inner.faults = faults;
         inner.parts_seen = 0;
+    }
+
+    pub fn refuse_multipart_aborts(&self, refuse: bool) {
+        self.inner.lock().unwrap().faults.fail_abort = refuse;
+    }
+
+    pub fn misreport_part_sizes(&self, enabled: bool) {
+        self.inner.lock().unwrap().faults.wrong_listed_part_size = enabled;
+    }
+
+    pub fn lose_next_multipart_complete_answer(&self) {
+        self.inner.lock().unwrap().faults.lose_complete_answer = true;
+    }
+
+    pub fn pause_next_snapshot_get(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let gate = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        self.inner.lock().unwrap().snapshot_get_gate = Some(gate.clone());
+        gate
+    }
+
+    pub fn copy_ranges(&self) -> Vec<String> {
+        self.inner.lock().unwrap().copy_ranges.clone()
     }
 
     pub fn operations(&self) -> Vec<(Op, String)> {
@@ -544,6 +576,13 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
                 .expect("path-style request for the test bucket"),
         )
     };
+    if parts.method == Method::GET && key.ends_with(".verified") {
+        let gate = state.lock().unwrap().snapshot_get_gate.take();
+        if let Some((started, release)) = gate {
+            started.notify_one();
+            release.notified().await;
+        }
+    }
     let mut inner = state.lock().unwrap();
     let method = parts.method.clone();
     let copy = parts.headers.contains_key("x-amz-copy-source");
@@ -551,6 +590,7 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
         (&Method::HEAD, true) => Op::HeadBucket,
         (&Method::GET, true) => Op::List,
         (&Method::HEAD, false) => Op::Head,
+        (&Method::GET, false) if query.contains_key("uploadId") => Op::ListParts,
         (&Method::GET, false) => Op::Get,
         (&Method::POST, _) if query.contains_key("uploads") => Op::CreateMultipart,
         (&Method::POST, _) => Op::CompleteMultipart,
@@ -664,6 +704,12 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
             )
         }
         Op::UploadPartCopy => {
+            if let Some(range) = parts.headers.get("x-amz-copy-source-range") {
+                inner.copy_ranges.push(range.to_str().unwrap().to_owned());
+            }
+            if inner.faults.copy_part_error_body {
+                return error(StatusCode::OK, "InternalError");
+            }
             let bytes = match copy_source(&inner, &parts.headers) {
                 Ok(bytes) => bytes,
                 Err(response) => return *response,
@@ -721,6 +767,34 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
                 None => error(StatusCode::NOT_FOUND, "NoSuchUpload"),
             }
         }
+        Op::ListParts => {
+            let Some((upload_key, parts)) = inner.uploads.get(&query["uploadId"]) else {
+                return error(StatusCode::NOT_FOUND, "NoSuchUpload");
+            };
+            if upload_key != &key {
+                return error(StatusCode::NOT_FOUND, "NoSuchUpload");
+            }
+            let marker = query
+                .get("part-number-marker")
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(0);
+            let mut listed = parts.range((
+                std::ops::Bound::Excluded(marker),
+                std::ops::Bound::Unbounded,
+            ));
+            let mut xml = String::from("<ListPartsResult>");
+            if let Some((number, bytes)) = listed.next() {
+                let truncated = listed.next().is_some();
+                xml.push_str(&format!(
+                    "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag><Size>{}</Size></Part><NextPartNumberMarker>{number}</NextPartNumberMarker><IsTruncated>{truncated}</IsTruncated>",
+                    xml_escape(&etag(bytes)), bytes.len() + usize::from(inner.faults.wrong_listed_part_size)
+                ));
+            } else {
+                xml.push_str("<IsTruncated>false</IsTruncated>");
+            }
+            xml.push_str("</ListPartsResult>");
+            respond(StatusCode::OK, &[], xml)
+        }
         Op::CompleteMultipart => {
             if inner.faults.fail_complete {
                 return error(StatusCode::BAD_REQUEST, "InvalidRequest");
@@ -743,6 +817,9 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
                     last_modified: now,
                 },
             );
+            if std::mem::take(&mut inner.faults.lose_complete_answer) {
+                return respond(StatusCode::OK, &[], "<CompleteMultipartUploadResult>");
+            }
             respond(
                 StatusCode::OK,
                 &[],
@@ -753,6 +830,9 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
             )
         }
         Op::AbortMultipart => {
+            if inner.faults.fail_abort {
+                return error(StatusCode::BAD_REQUEST, "InvalidRequest");
+            }
             inner.uploads.remove(&query["uploadId"]);
             respond(StatusCode::NO_CONTENT, &[], Body::empty())
         }
@@ -813,10 +893,31 @@ fn verify_presigned(method: &Method, target: &str, headers: &HeaderMap, secret_k
     let signed_at =
         chrono::NaiveDateTime::parse_from_str(&query("X-Amz-Date"), "%Y%m%dT%H%M%SZ").unwrap();
     let mut unsigned = sent.clone();
-    unsigned.set_query(None);
+    let unsigned_query = target
+        .split_once('?')
+        .map(|(_, query)| {
+            query
+                .split('&')
+                .filter(|pair| !pair.starts_with("X-Amz-"))
+                .collect::<Vec<_>>()
+                .join("&")
+        })
+        .filter(|query| !query.is_empty());
+    unsigned.set_query(unsigned_query.as_deref());
+    let signed_headers = query("X-Amz-SignedHeaders");
+    let upload_part = signed_headers
+        .split(';')
+        .any(|name| name == "content-length")
+        .then(|| crate::signing::UploadPartHeaders {
+            length: headers["content-length"].to_str().unwrap().parse().unwrap(),
+            checksum_sha256: headers
+                .get("x-amz-checksum-sha256")
+                .map(|value| value.to_str().unwrap().to_owned()),
+        });
     let expected = presign_url_with(
         &SigningCredentials::new(access_key, secret_key, None).unwrap(),
         &PresignS3Request {
+            upload_part,
             method: method.clone(),
             url: unsigned,
             region: REGION.into(),
@@ -831,10 +932,9 @@ fn verify_presigned(method: &Method, target: &str, headers: &HeaderMap, secret_k
         .query_pairs()
         .find(|(key, _)| key == "X-Amz-Signature")
         .map(|(_, value)| value.into_owned());
-    assert_eq!(
-        expected.as_deref(),
-        Some(query("X-Amz-Signature").as_str()),
-        "presigned signature"
+    assert!(
+        expected.as_deref() == Some(query("X-Amz-Signature").as_str()),
+        "presigned signature mismatch"
     );
 }
 

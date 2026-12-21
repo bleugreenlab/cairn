@@ -302,6 +302,10 @@ async fn transfer_json(
     if matches!(transfer, Transfer::AlreadyPresent) {
         return Ok(serde_json::json!({"kind": "already_present"}));
     }
+    let geometry = match &transfer {
+        Transfer::Multipart { geometry, .. } => Some(geometry.clone()),
+        _ => None,
+    };
     let kind = transfer.kind();
     let method = target.method();
     let ticket = service
@@ -314,6 +318,12 @@ async fn transfer_json(
             "method": method,
             "url": url,
             "headers": {"authorization": format!("Bearer {}", ticket.token)},
+        }),
+        None if geometry.is_some() => serde_json::json!({
+            "kind": kind,
+            "method": method,
+            "ticket": ticket.token,
+            "geometry": geometry,
         }),
         None => serde_json::json!({
             "kind": kind,

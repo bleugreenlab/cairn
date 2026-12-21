@@ -8031,6 +8031,7 @@ mod secret_slot_supply {
             .unwrap()
             .as_secs();
         cairn_storage::signing::PresignS3Request {
+            upload_part: None,
             method: reqwest::Method::GET,
             url: url::Url::parse(url).unwrap(),
             region: "us-east-1".into(),

@@ -110,7 +110,7 @@ pub async fn pass(
     let mut report = GcReport::default();
     match db
         .execute(
-            "UPDATE bucket_uploads SET state = 'expired' WHERE state = 'open' AND expires_at < ?1",
+            "UPDATE bucket_uploads SET state = 'expired' WHERE state = 'open' AND multipart_upload_id IS NULL AND expires_at < ?1",
             vec![int(now)],
         )
         .await
@@ -118,6 +118,7 @@ pub async fn pass(
         Ok(expired) => report.leases_expired = expired,
         Err(error) => report.errors.push(format!("expiring leases: {error}")),
     }
+    abort_ended_multipart(db, store, now, &mut report).await;
     let orphans = remove_dead_leases(db, store, now, &mut report).await;
 
     let mut candidates = Vec::new();
@@ -178,6 +179,77 @@ pub async fn pass(
     report
 }
 
+async fn abort_ended_multipart(
+    db: &LocalDb,
+    store: &BucketBlobStore,
+    now: i64,
+    report: &mut GcReport,
+) {
+    let pending = db
+        .query_all(
+            "SELECT id, multipart_upload_id FROM bucket_uploads
+          WHERE multipart_phase IN ('uploading','assembling','assembled')
+            AND (state = 'refused' AND multipart_phase <> 'assembled'
+                 OR state = 'expired' AND multipart_phase <> 'assembled'
+                 OR state = 'open' AND expires_at < ?1)
+          ORDER BY expires_at, id LIMIT ?2",
+            vec![int(now), int(PAGE)],
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await;
+    let pending = match pending {
+        Ok(pending) => pending,
+        Err(_) => {
+            report
+                .errors
+                .push("reading multipart cleanup candidates failed".into());
+            return;
+        }
+    };
+    for (id, remote_id) in pending {
+        let Some(_claim) = store.claim_commit(&id) else {
+            continue;
+        };
+        match db
+            .execute(
+                "UPDATE bucket_uploads SET state = 'expired'
+              WHERE id = ?1 AND state = 'open' AND expires_at < ?2",
+                vec![text(&id), int(now)],
+            )
+            .await
+        {
+            Ok(expired) => report.leases_expired += expired,
+            Err(_) => {
+                report
+                    .errors
+                    .push("expiring a multipart lease failed".into());
+                continue;
+            }
+        }
+        let needs_abort = db
+            .query_opt(
+                "SELECT 1 FROM bucket_uploads WHERE id = ?1 AND state IN ('expired','refused')
+              AND multipart_phase IN ('uploading','assembling')",
+                vec![text(&id)],
+                |row| row.i64(0),
+            )
+            .await;
+        match needs_abort {
+            Ok(Some(_)) => {
+                if store.abort_unassembled(db, &id, &remote_id).await.is_err() {
+                    report
+                        .errors
+                        .push("aborting an ended multipart lease failed".into());
+                }
+            }
+            Ok(None) => {}
+            Err(_) => report
+                .errors
+                .push("checking multipart cleanup state failed".into()),
+        }
+    }
+}
+
 async fn remove_dead_leases(
     db: &LocalDb,
     store: &BucketBlobStore,
@@ -192,6 +264,7 @@ async fn remove_dead_leases(
                         NOT EXISTS (SELECT 1 FROM bucket_blobs bb WHERE bb.sha256 = u.sha256)
                    FROM bucket_uploads u
                   WHERE u.state <> 'open' AND u.expires_at + ?1 < ?2
+                    AND (u.multipart_phase IS NULL OR u.multipart_phase IN ('assembled','aborted'))
                   ORDER BY u.id LIMIT ?3",
                 vec![int(LEASE_GRACE_MS), int(now), int(PAGE)],
                 |row| {
@@ -214,6 +287,9 @@ async fn remove_dead_leases(
         let full = dead.len() as i64 == PAGE;
         let mut removable = Vec::new();
         for (id, sha, staged, uninventoried) in dead {
+            let Some(_claim) = store.claim_commit(&id) else {
+                continue;
+            };
             if staged {
                 let mut kept = false;
                 for key in store.lease_keys(&id) {

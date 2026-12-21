@@ -640,6 +640,11 @@ async fn grants(
                     )),
                 )
             }
+            Transfer::Multipart { .. } => {
+                return Err(DecisionFailure::Failed(
+                    "a bucket download unexpectedly returned multipart upload geometry".into(),
+                ))
+            }
             Transfer::Local | Transfer::AlreadyPresent => {
                 return Err(DecisionFailure::Unanswerable(
                     "this install's bucket store cannot presign, so a remote inference host cannot fetch the bundle; remote staging on local-only installs waits on cairn/9730"

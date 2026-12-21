@@ -507,3 +507,20 @@ mod tests {
         assert_eq!(back.origin, None);
     }
 }
+
+pub const BUCKET_MULTIPART_CAPABILITY: &str = "multipart-v1";
+pub const BUCKET_SINGLE_PUT_MAX: u64 = 5 * 1024 * 1024 * 1024;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BucketMultipartGeometry {
+    pub part_size: u64,
+    pub part_count: u32,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BucketCompletedPart {
+    pub part_number: u32,
+    pub etag: String,
+}

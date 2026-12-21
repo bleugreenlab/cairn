@@ -87,8 +87,39 @@ impl BucketBlobStore {
         &self.tickets
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn lower_test_thresholds(&mut self) {
+        if let Some(presigner) = &mut self.presigner {
+            presigner.urls.lower_bucket_test_thresholds();
+            self.backend = Arc::new(presigner.urls.clone());
+        }
+    }
+
     pub(crate) fn presigner(&self) -> Option<&Presigner> {
         self.presigner.as_ref()
+    }
+
+    pub(crate) async fn abort_unassembled(
+        &self,
+        db: &LocalDb,
+        lease_id: &str,
+        upload_id: &str,
+    ) -> Result<(), BucketError> {
+        let backend = &self
+            .presigner()
+            .ok_or_else(|| BucketError::Unavailable("multipart upload requires S3 storage".into()))?
+            .urls;
+        backend
+            .abort_multipart(&self.staging_key(lease_id), upload_id)
+            .await
+            .map_err(|_| BucketError::Unavailable("S3 multipart abort did not succeed".into()))?;
+        db.execute(
+            "UPDATE bucket_uploads SET multipart_phase = 'aborted'
+              WHERE id = ?1 AND multipart_phase IN ('uploading','assembling')",
+            vec![super::text(lease_id)],
+        )
+        .await?;
+        Ok(())
     }
 
     pub(crate) fn verifications(&self) -> &Semaphore {

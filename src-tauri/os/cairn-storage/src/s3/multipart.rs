@@ -1,6 +1,48 @@
 use super::*;
-const MAX_OBJECT: u64 = 5 * 1024 * 1024 * 1024 * 1024;
+pub const MAX_OBJECT: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 const MAX_PARTS: usize = 10_000;
+
+#[derive(Clone, Copy)]
+pub struct MultipartGeometry {
+    total: u64,
+    part_size: u64,
+}
+
+impl MultipartGeometry {
+    pub fn new(total: u64, part_size: u64) -> Result<Self, StorageError> {
+        if !(1..=MAX_OBJECT).contains(&total)
+            || !(5 * 1024 * 1024..=5 * 1024 * 1024 * 1024).contains(&part_size)
+            || total.div_ceil(part_size) > MAX_PARTS as u64
+        {
+            return Err(StorageError::InvalidInput("multipart geometry"));
+        }
+        Ok(Self { total, part_size })
+    }
+
+    pub fn part_size(self) -> u64 {
+        self.part_size
+    }
+
+    pub fn part_count(self) -> u32 {
+        self.total.div_ceil(self.part_size) as u32
+    }
+
+    pub fn part_length(self, number: u32) -> Option<u64> {
+        if number == 0 || number > self.part_count() {
+            return None;
+        }
+        Some((self.total - u64::from(number - 1) * self.part_size).min(self.part_size))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct UploadedPart {
+    pub part_number: u32,
+    #[serde(rename = "ETag")]
+    pub etag: String,
+    pub size: u64,
+}
 
 struct Cleanup {
     backend: S3Backend,
@@ -10,7 +52,7 @@ struct Cleanup {
 impl Cleanup {
     async fn abort(&mut self) -> Result<(), StorageError> {
         if let Some(id) = self.id.as_ref() {
-            let result = self.backend.abort(&self.key, id).await;
+            let result = self.backend.abort_multipart(&self.key, id).await;
             self.id = None;
             return result;
         }
@@ -25,7 +67,7 @@ impl Drop for Cleanup {
                     let backend = self.backend.clone();
                     let key = self.key.clone();
                     runtime.spawn(async move {
-                        if backend.abort(&key, &id).await.is_err() {
+                        if backend.abort_multipart(&key, &id).await.is_err() {
                             log::warn!("cancelled multipart cleanup failed; server lifecycle cleanup is required");
                         }
                     });
@@ -86,7 +128,7 @@ impl Input {
     }
 }
 impl S3Backend {
-    pub(super) async fn abort(&self, key: &str, id: &str) -> Result<(), StorageError> {
+    pub async fn abort_multipart(&self, key: &str, id: &str) -> Result<(), StorageError> {
         tokio::time::timeout(Duration::from_secs(30), async {
             let response = self
                 .request(
@@ -160,8 +202,109 @@ impl S3Backend {
         }
         Ok(part_size)
     }
+    pub fn uses_multipart_lease(&self, length: u64) -> bool {
+        length > self.options.lease_multipart_threshold
+    }
+
+    pub fn multipart_geometry(&self, total: u64) -> Result<MultipartGeometry, StorageError> {
+        MultipartGeometry::new(total, self.part_size(Some(total))?)
+    }
+
+    pub fn upload_part_request(
+        &self,
+        key: &str,
+        id: &str,
+        geometry: MultipartGeometry,
+        number: u32,
+        checksum_sha256: Option<String>,
+        ttl: Duration,
+    ) -> Result<crate::signing::PresignS3Request, StorageError> {
+        let length = geometry
+            .part_length(number)
+            .ok_or(StorageError::InvalidInput("part number"))?;
+        Ok(crate::signing::PresignS3Request {
+            method: Method::PUT,
+            url: self.url(
+                key,
+                &[("uploadId", id.into()), ("partNumber", number.to_string())],
+            )?,
+            region: self.region.clone(),
+            signing_time: (self.options.clock)(),
+            ttl,
+            upload_part: Some(crate::signing::UploadPartHeaders {
+                length,
+                checksum_sha256,
+            }),
+        })
+    }
+
+    pub async fn list_multipart_parts(
+        &self,
+        key: &str,
+        id: &str,
+    ) -> Result<Vec<UploadedPart>, StorageError> {
+        let mut marker = 0;
+        let mut parts = Vec::new();
+        loop {
+            let response = self
+                .request(
+                    Method::GET,
+                    key,
+                    &[
+                        ("uploadId", id.into()),
+                        ("part-number-marker", marker.to_string()),
+                    ],
+                    HeaderMap::new(),
+                    Bytes::new(),
+                    true,
+                )
+                .await?;
+            let bytes = self
+                .bounded(self.checked(response, StorageOperation::Get).await?)
+                .await?;
+            let (page, next) = xml::list_parts(&bytes)?;
+            let mut previous = marker;
+            for part in page {
+                if part.part_number <= previous
+                    || part.part_number as usize > MAX_PARTS
+                    || part.etag.is_empty()
+                    || part.etag.len() > 1024
+                    || part.etag.chars().any(char::is_control)
+                {
+                    return Err(StorageError::Protocol("invalid listed part"));
+                }
+                previous = part.part_number;
+                parts.push(part);
+            }
+            match next {
+                None => return Ok(parts),
+                Some(next) if next > marker && next == previous => marker = next,
+                Some(_) => return Err(StorageError::Protocol("invalid part marker")),
+            }
+        }
+    }
+
+    pub async fn complete_multipart(
+        &self,
+        key: &str,
+        id: &str,
+        parts: &[UploadedPart],
+    ) -> Result<(), StorageError> {
+        if parts.is_empty()
+            || parts.len() > MAX_PARTS
+            || parts
+                .iter()
+                .enumerate()
+                .any(|(i, part)| part.part_number as usize != i + 1)
+        {
+            return Err(StorageError::InvalidInput("multipart manifest"));
+        }
+        let etags: Vec<_> = parts.iter().map(|part| part.etag.clone()).collect();
+        self.complete(key, id, &etags).await
+    }
+
     // WHY: never replayed; a lost create response leaves an upload ID no client can abort.
-    async fn create(&self, key: &str) -> Result<(String, Cleanup), StorageError> {
+    pub async fn create_multipart(&self, key: &str) -> Result<String, StorageError> {
         let response = self
             .request(
                 Method::POST,
@@ -176,7 +319,11 @@ impl S3Backend {
             .bounded(self.checked(response, StorageOperation::Post).await?)
             .await
             .map_err(|_| StorageError::AmbiguousOutcome)?;
-        let id = xml::upload_id(&bytes).map_err(|_| StorageError::AmbiguousOutcome)?;
+        xml::upload_id(&bytes).map_err(|_| StorageError::AmbiguousOutcome)
+    }
+
+    async fn create(&self, key: &str) -> Result<(String, Cleanup), StorageError> {
+        let id = self.create_multipart(key).await?;
         let cleanup = Cleanup {
             backend: self.clone(),
             key: key.into(),

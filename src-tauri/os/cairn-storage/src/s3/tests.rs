@@ -103,7 +103,9 @@ fn ok(body: &'static str) -> Reply {
     (200, vec![], body)
 }
 fn created() -> Reply {
-    ok("<InitiateMultipartUploadResult><UploadId>opaque+/id</UploadId></InitiateMultipartUploadResult>")
+    ok(
+        "<InitiateMultipartUploadResult><UploadId>opaque+/id</UploadId></InitiateMultipartUploadResult>",
+    )
 }
 fn part() -> Reply {
     (200, vec![("etag", "\"part&tag\"")], "")

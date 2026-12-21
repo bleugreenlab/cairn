@@ -12,7 +12,7 @@ use super::commit::{self, Committed, Lease};
 use super::events::{self, EventKind, GrantEvent, GrantScope};
 use super::list::BucketEntry;
 use super::{
-    int, load_live_bucket, now_ms, text, to_i64, BucketActor, BucketError, BucketService,
+    int, load_live_bucket, now_ms, opt_text, text, to_i64, BucketActor, BucketError, BucketService,
     COMMIT_GRACE_MS, PRESIGN_TTL_SECS,
 };
 
@@ -20,6 +20,10 @@ const MAX_CONTENT_TYPE_BYTES: usize = 255;
 
 pub enum Transfer {
     AlreadyPresent,
+    Multipart {
+        geometry: cairn_common::protocol::BucketMultipartGeometry,
+        expires_at: i64,
+    },
     Presigned {
         method: &'static str,
         url: PresignedUrl,
@@ -31,6 +35,7 @@ impl Transfer {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::AlreadyPresent => "already_present",
+            Self::Multipart { .. } => "multipart",
             Self::Presigned { .. } => "presigned",
             Self::Local => "local",
         }
@@ -84,6 +89,31 @@ impl BucketService<'_> {
         size: u64,
         content_type: Option<&str>,
     ) -> Result<UploadGrant, BucketError> {
+        self.begin_upload_negotiated(
+            actor,
+            bucket_id,
+            path,
+            mutation,
+            sha256,
+            size,
+            content_type,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn begin_upload_negotiated(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &BucketPath,
+        mutation: AuthorityMutation,
+        sha256: &str,
+        size: u64,
+        content_type: Option<&str>,
+        multipart: bool,
+    ) -> Result<UploadGrant, BucketError> {
         self.open_upload_lease(
             actor,
             bucket_id,
@@ -93,6 +123,7 @@ impl BucketService<'_> {
             size,
             content_type,
             true,
+            multipart,
         )
         .await
     }
@@ -118,6 +149,7 @@ impl BucketService<'_> {
                 bytes.len() as u64,
                 content_type,
                 false,
+                false,
             )
             .await?;
         if !matches!(grant.transfer, Transfer::AlreadyPresent) {
@@ -140,6 +172,7 @@ impl BucketService<'_> {
         size: u64,
         content_type: Option<&str>,
         mint_presign: bool,
+        multipart: bool,
     ) -> Result<UploadGrant, BucketError> {
         if mutation == AuthorityMutation::Delete {
             return Err(BucketError::Invalid(
@@ -197,8 +230,16 @@ impl BucketService<'_> {
             staged: true,
             state: "open".into(),
             authorized_grant_id,
+            multipart: None,
         };
         let retention_cutoff = now - bucket.retention.retention_ms();
+        let s3_direct = mint_presign && self.store.presigner().is_some();
+        let multipart = multipart
+            && s3_direct
+            && self
+                .store
+                .presigner()
+                .is_some_and(|signer| signer.urls.uses_multipart_lease(size));
         let opened = {
             let lease = lease.clone();
             self.db()
@@ -248,6 +289,13 @@ impl BucketService<'_> {
                             staged: !present_here,
                             ..lease
                         };
+                        if lease.staged && s3_direct && !multipart
+                            && size > cairn_common::protocol::BUCKET_SINGLE_PUT_MAX
+                        {
+                            return Ok(Err(BucketError::Invalid(
+                                "this object exceeds the S3 single-PUT limit; a multipart-capable bucket CLI is required".into(),
+                            )));
+                        }
                         commit::insert_lease_conn(conn, &lease, now).await?;
                         Ok(Ok(lease))
                     })
@@ -259,10 +307,25 @@ impl BucketService<'_> {
             Err(error) => return Err(self.refused(actor, &upload_id, &scope, &error).await),
         };
 
+        let mut expires_at = expires_at;
         let transfer = if !lease.staged {
             scope.method = "BIND";
             Transfer::AlreadyPresent
-        } else if mint_presign && self.store.presigner().is_some() {
+        } else if multipart {
+            match self.initialize_multipart(actor, &lease).await {
+                Ok((geometry, expiry)) => {
+                    expires_at = expiry;
+                    Transfer::Multipart {
+                        geometry,
+                        expires_at: expiry,
+                    }
+                }
+                Err(error) => {
+                    commit::mark_refused(self.db(), &upload_id).await;
+                    return Err(self.refused(actor, &upload_id, &scope, &error).await);
+                }
+            }
+        } else if s3_direct {
             match self
                 .presign(
                     actor,
@@ -281,7 +344,11 @@ impl BucketService<'_> {
         } else {
             Transfer::Local
         };
-        events::record(
+        let multipart_run = match &transfer {
+            Transfer::Multipart { .. } => actor.run().map(|run| run.run_id.as_str()),
+            _ => None,
+        };
+        events::record_for_run(
             self.orch,
             GrantEvent {
                 kind: EventKind::Issued,
@@ -289,9 +356,11 @@ impl BucketService<'_> {
                 principal: actor.principal(),
                 scope: &scope,
                 expires_at: Some(expires_at / 1000),
-                reason: None,
+                reason: matches!(transfer, Transfer::Multipart { .. })
+                    .then_some("multipart_created"),
                 bytes: None,
             },
+            multipart_run,
         )
         .await;
         Ok(UploadGrant {
@@ -299,6 +368,170 @@ impl BucketService<'_> {
             expires_at,
             transfer,
         })
+    }
+
+    pub(crate) async fn initialize_multipart(
+        &self,
+        actor: &BucketActor,
+        lease: &Lease,
+    ) -> Result<(cairn_common::protocol::BucketMultipartGeometry, i64), BucketError> {
+        const MULTIPART_LEASE_MS: i64 = 24 * 60 * 60 * 1_000;
+        commit::check_holder(actor, lease)?;
+        let Some(_claim) = self.store.claim_commit(&lease.id) else {
+            return Err(BucketError::Retry("the upload lease is busy".into()));
+        };
+        let backend = &self
+            .store
+            .presigner()
+            .ok_or_else(|| BucketError::Unavailable("multipart upload requires S3 storage".into()))?
+            .urls;
+        let geometry = backend
+            .multipart_geometry(lease.size_bytes as u64)
+            .map_err(|_| BucketError::Invalid("invalid multipart object size".into()))?;
+        let key = self.store.staging_key(&lease.id);
+        let remote_id = backend.create_multipart(&key).await.map_err(|_| {
+            BucketError::Unavailable("S3 could not create the multipart upload".into())
+        })?;
+        let expires_at = now_ms() + MULTIPART_LEASE_MS;
+        let persisted = self
+            .db()
+            .execute(
+                "UPDATE bucket_uploads
+                SET multipart_upload_id = ?2, multipart_run_id = ?3,
+                    multipart_part_size = ?4, multipart_phase = 'uploading',
+                    multipart_redemptions = '', expires_at = ?5
+              WHERE id = ?1 AND state = 'open' AND upload_mode = 'staged'
+                AND multipart_upload_id IS NULL AND expires_at >= ?6",
+                vec![
+                    text(&lease.id),
+                    text(&remote_id),
+                    opt_text(actor.run().map(|run| run.run_id.as_str())),
+                    int(geometry.part_size() as i64),
+                    int(expires_at),
+                    int(now_ms()),
+                ],
+            )
+            .await;
+        if !matches!(persisted, Ok(1)) {
+            if backend.abort_multipart(&key, &remote_id).await.is_err() {
+                log::warn!("bucket multipart initialization cleanup failed");
+            }
+            return Err(BucketError::Unavailable(
+                "the bucket index could not persist the multipart upload".into(),
+            ));
+        }
+        Ok((
+            cairn_common::protocol::BucketMultipartGeometry {
+                part_size: geometry.part_size(),
+                part_count: geometry.part_count(),
+            },
+            expires_at,
+        ))
+    }
+
+    pub(super) async fn mint_multipart_part(
+        &self,
+        actor: &BucketActor,
+        upload_id: &str,
+        number: u32,
+        checksum: Option<String>,
+    ) -> Result<PresignedUrl, BucketError> {
+        let Some(_claim) = self.store.claim_commit(upload_id) else {
+            return Err(BucketError::Retry("the upload lease is busy".into()));
+        };
+        let lease = commit::load_lease(self.db(), upload_id)
+            .await?
+            .ok_or_else(|| BucketError::Refused("multipart upload is not open".into()))?;
+        commit::check_holder(actor, &lease)?;
+        let multipart = lease
+            .multipart
+            .as_ref()
+            .filter(|state| state.phase == "uploading" && lease.state == "open")
+            .ok_or_else(|| BucketError::Refused("multipart upload is not open".into()))?;
+        let bucket = load_live_bucket(self.db(), &lease.bucket_id).await?;
+        let path = BucketPath::from_stored(&lease.path).map_err(BucketError::Invalid)?;
+        let scope = lease.scope(bucket.address());
+        let presigner = self.store.presigner().ok_or_else(|| {
+            BucketError::Unavailable("multipart upload requires S3 storage".into())
+        })?;
+        let key = self.store.staging_key(upload_id);
+        if let Err(error) = super::authorize::authorize_multipart(
+            self.orch,
+            actor,
+            Ask {
+                bucket: &bucket,
+                path: &path.segments(),
+                action: AuthorityAction::Write,
+                mutation: Some(lease.mutation),
+                grant_id: upload_id,
+                scope: &scope,
+            },
+            lease.authorized_grant_id.as_deref(),
+        )
+        .await
+        {
+            if matches!(
+                error,
+                BucketError::Refused(_) | BucketError::ApprovalRequired(_)
+            ) {
+                commit::mark_refused(self.db(), upload_id).await;
+                self.abort_multipart_for_actor(actor, &lease, &scope).await;
+            }
+            return Err(error);
+        }
+        let ttl = ((lease.expires_at - now_ms()).max(0) as u64 / 1000).min(PRESIGN_TTL_SECS);
+        if ttl == 0 {
+            return Err(BucketError::Refused("multipart upload has expired".into()));
+        }
+        let geometry = cairn_storage::s3::MultipartGeometry::new(
+            lease.size_bytes as u64,
+            multipart.part_size as u64,
+        )
+        .map_err(|_| BucketError::Unavailable("invalid stored multipart geometry".into()))?;
+        let request = presigner
+            .urls
+            .upload_part_request(
+                &key,
+                &multipart.upload_id,
+                geometry,
+                number,
+                checksum,
+                Duration::from_secs(ttl),
+            )
+            .map_err(|_| BucketError::Invalid("invalid upload part".into()))?;
+        let attempt = commit::reserve_part_attempt(self.db(), upload_id, geometry, number).await?;
+        let cause = crate::security::broker::slot::storage_use::StorageCause::invoked_as(
+            actor.principal().clone(),
+            actor.appearance().clone(),
+        );
+        let session = presigner.binding.session(StorageUsePurpose::Presign, cause);
+        let signed = session
+            .presign(
+                &request,
+                PresignRecipient::Principal(actor.principal().clone()),
+            )
+            .await;
+        session.finish().await;
+        let reason = format!("multipart_part_{number}_attempt_{attempt}");
+        events::record_for_run(
+            self.orch,
+            GrantEvent {
+                kind: if signed.is_ok() {
+                    EventKind::Issued
+                } else {
+                    EventKind::Refused
+                },
+                grant_id: upload_id,
+                principal: actor.principal(),
+                scope: &scope,
+                expires_at: Some(now_ms() / 1000 + ttl as i64),
+                reason: Some(&reason),
+                bytes: geometry.part_length(number),
+            },
+            actor.run().map(|run| run.run_id.as_str()),
+        )
+        .await;
+        signed.map_err(|_| BucketError::Unavailable("could not issue the upload part grant".into()))
     }
 
     pub async fn local_put(
@@ -608,6 +841,7 @@ impl BucketService<'_> {
             .map_err(|_| BucketError::Unavailable("the clock is before 1970".into()))?
             .as_secs();
         let request = PresignS3Request {
+            upload_part: None,
             method,
             url,
             region: presigner.urls.region().to_string(),

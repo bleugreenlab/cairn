@@ -1,4 +1,5 @@
 mod multipart;
+pub use multipart::{MultipartGeometry, UploadedPart, MAX_OBJECT};
 mod xml;
 use crate::backend::*;
 use crate::signing::{S3RequestSigner, SignableS3Request};
@@ -19,6 +20,7 @@ pub struct S3Options {
     pub multipart_threshold: usize,
     pub part_size: usize,
     pub copy_threshold: u64,
+    pub lease_multipart_threshold: u64,
     pub concurrent_uploads: usize,
     pub max_attempts: u32,
     pub retry_base: Duration,
@@ -33,6 +35,7 @@ impl Default for S3Options {
             multipart_threshold: 64 * 1024 * 1024,
             part_size: 8 * 1024 * 1024,
             copy_threshold: 5 * 1024 * 1024 * 1024,
+            lease_multipart_threshold: 64 * 1024 * 1024,
             concurrent_uploads: 2,
             max_attempts: 4,
             retry_base: Duration::from_millis(100),
@@ -58,6 +61,14 @@ pub struct S3Backend {
     uploads: Arc<Semaphore>,
 }
 impl S3Backend {
+    #[cfg(feature = "test-utils")]
+    pub fn lower_bucket_test_thresholds(&mut self) {
+        let size = 5 * 1024 * 1024;
+        self.options.copy_threshold = size;
+        self.options.part_size = size as usize;
+        self.options.lease_multipart_threshold = size;
+    }
+
     pub fn new(
         endpoint: Url,
         bucket: String,
@@ -88,6 +99,8 @@ impl S3Backend {
             || options.multipart_threshold as u64 > 5 * 1024 * 1024 * 1024
             || options.copy_threshold == 0
             || options.copy_threshold > 5 * 1024 * 1024 * 1024
+            || options.lease_multipart_threshold == 0
+            || options.lease_multipart_threshold > 5 * 1024 * 1024 * 1024
             || options.concurrent_uploads == 0
             || options.concurrent_uploads > 1024
             || options.request_timeout.is_zero()

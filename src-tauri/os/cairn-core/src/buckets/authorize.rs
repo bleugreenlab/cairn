@@ -38,7 +38,7 @@ pub(crate) async fn authorize(
     actor: &BucketActor,
     ask: Ask<'_>,
 ) -> Result<Option<String>, BucketError> {
-    decide(orch, actor, ask, true, None).await
+    decide(orch, actor, ask, true, None, false).await
 }
 
 pub(crate) async fn authorize_commit(
@@ -47,7 +47,18 @@ pub(crate) async fn authorize_commit(
     ask: Ask<'_>,
     held_grant: Option<&str>,
 ) -> Result<(), BucketError> {
-    decide(orch, actor, ask, false, held_grant)
+    decide(orch, actor, ask, false, held_grant, false)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn authorize_multipart(
+    orch: &Orchestrator,
+    actor: &BucketActor,
+    ask: Ask<'_>,
+    held_grant: Option<&str>,
+) -> Result<(), BucketError> {
+    decide(orch, actor, ask, false, held_grant, true)
         .await
         .map(|_| ())
 }
@@ -58,6 +69,7 @@ async fn decide(
     ask: Ask<'_>,
     consume: bool,
     held_grant: Option<&str>,
+    require_original: bool,
 ) -> Result<Option<String>, BucketError> {
     let place = ask.bucket.place(ask.path)?;
     let act = act_of(ask.action, ask.mutation)?;
@@ -116,9 +128,10 @@ async fn decide(
                 grant.lifetime,
                 cairn_common::authorization::AuthorityLifetime::Once { .. }
             );
-            if once && grant.revoked_at.is_none() && grant.lapsed_at.is_none() {
+            if (once || require_original) && grant.revoked_at.is_none() && grant.lapsed_at.is_none()
+            {
                 let unspent = cairn_common::authorization::AuthorityGrant {
-                    consumed_at: None,
+                    consumed_at: if once { None } else { grant.consumed_at },
                     ..grant
                 };
                 if unspent.matches(&request, &authority.context, chrono::Utc::now().timestamp()) {
@@ -126,6 +139,15 @@ async fn decide(
                 }
             }
         }
+    }
+    if require_original && held_grant.is_some() {
+        return Err(refuse(
+            orch,
+            actor,
+            &ask,
+            "the original upload grant no longer covers this lease".into(),
+        )
+        .await);
     }
     let decision = if consume {
         authorization::authorize_recorded(authority, &request)
@@ -137,6 +159,13 @@ async fn decide(
     .map_err(BucketError::Unavailable)?;
     match decision {
         AuthorityDecision::Direct => Ok(None),
+        AuthorityDecision::AllowedByGrant { .. } if require_original => Err(refuse(
+            orch,
+            actor,
+            &ask,
+            "the original direct authority no longer covers this upload".into(),
+        )
+        .await),
         AuthorityDecision::AllowedByGrant { grant_id, .. } => Ok(Some(grant_id)),
         AuthorityDecision::ApprovalRequired(reason) => Err(BucketError::ApprovalRequired(
             authorization::refusal_message(&request, reason),

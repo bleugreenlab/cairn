@@ -2,6 +2,7 @@ use base64::Engine;
 use cairn_common::authorization::AuthorityMutation;
 use cairn_common::bucket_place::BucketAct;
 use cairn_common::buckets::{BucketPath, RetentionPolicy, Sensitivity};
+use cairn_common::protocol::{BUCKET_MULTIPART_CAPABILITY, CALLBACK_ORIGIN_KEY};
 use cairn_core::authorization::prepare::Prepared;
 use cairn_core::buckets::{BucketActor, BucketError};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -293,10 +294,43 @@ async fn write_path(
             if dry_run {
                 return Ok(format!("Would commit upload {upload_id} at {address}"));
             }
-            let committed = service
-                .commit_at(&actor, upload_id, &bucket_id, &object)
+            let parts = item
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("parts"))
+                .map(|parts| {
+                    if parts.as_array().is_none_or(|rows| rows.len() > 10_000) {
+                        return Err(fail("invalid multipart manifest".into()));
+                    }
+                    serde_json::from_value::<Vec<cairn_common::protocol::BucketCompletedPart>>(
+                        parts.clone(),
+                    )
+                    .map_err(|_| fail("invalid multipart manifest".into()))
+                })
+                .transpose()?;
+            let committed = match service
+                .commit_at_with_parts(&actor, upload_id, &bucket_id, &object, parts.as_deref())
                 .await
-                .map_err(|error| fail(error_text(error, project, home)))?;
+            {
+                Ok(committed) => committed,
+                Err(error)
+                    if parts.is_some()
+                        && error.is_retryable()
+                        && !request.is_model_facing()
+                        && request
+                            .payload
+                            .get(CALLBACK_ORIGIN_KEY)
+                            .and_then(serde_json::Value::as_str)
+                            == Some("cli") =>
+                {
+                    *applied_data =
+                        Some(serde_json::json!({"status": "pending", "uploadId": upload_id}));
+                    return Ok(
+                        "Multipart commit is not confirmed; retry the same upload lease".into(),
+                    );
+                }
+                Err(error) => return Err(fail(error_text(error, project, home))),
+            };
             *applied_data = Some(serde_json::json!({
                 "path": committed.path,
                 "sha256": committed.sha256,
@@ -339,8 +373,16 @@ async fn write_path(
                         "Would lease {address} for a direct upload of {size} bytes"
                     ));
                 }
+                let multipart = !request.is_model_facing()
+                    && request
+                        .payload
+                        .get(CALLBACK_ORIGIN_KEY)
+                        .and_then(serde_json::Value::as_str)
+                        == Some("cli")
+                    && upload.get("capability").and_then(serde_json::Value::as_str)
+                        == Some(BUCKET_MULTIPART_CAPABILITY);
                 let grant = service
-                    .begin_upload(
+                    .begin_upload_negotiated(
                         &actor,
                         &bucket_id,
                         &object,
@@ -348,6 +390,7 @@ async fn write_path(
                         sha256,
                         size,
                         content_type,
+                        multipart,
                     )
                     .await
                     .map_err(|error| fail(mutation_refusal(error, item.mode, project, home)))?;

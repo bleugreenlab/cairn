@@ -49,6 +49,7 @@ mod tests {
     ) -> Result<PresignedUrl, SignerError> {
         signer()
             .presign_url(&PresignS3Request {
+                upload_part: None,
                 method,
                 url: Url::parse("http://s3.bglab.lan:9000/cairn/blobs/sha256/aa/key").unwrap(),
                 region: "bglab".into(),

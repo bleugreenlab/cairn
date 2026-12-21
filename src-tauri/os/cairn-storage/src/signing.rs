@@ -52,7 +52,13 @@ pub struct SignableS3Request {
     pub signing_time: SystemTime,
 }
 
+pub struct UploadPartHeaders {
+    pub length: u64,
+    pub checksum_sha256: Option<String>,
+}
+
 pub struct PresignS3Request {
+    pub upload_part: Option<UploadPartHeaders>,
     pub method: Method,
     pub url: Url,
     pub region: String,
@@ -184,6 +190,7 @@ pub fn presign_url_with(
         &request.region,
         signing_time,
         ttl.as_secs(),
+        request.upload_part.as_ref(),
     )?;
     PresignedUrl::new(url, signing_time, ttl)
 }
@@ -275,6 +282,7 @@ fn presign_unchecked(
     region: &str,
     signing_time: SystemTime,
     expires: u64,
+    upload_part: Option<&UploadPartHeaders>,
 ) -> Result<(Url, Prepared), SignerError> {
     let method = method_name(method, &[Method::GET, Method::HEAD, Method::PUT])?;
     let (path, host) = target(url)?;
@@ -290,12 +298,35 @@ fn presign_unchecked(
     add("X-Amz-Credential", &credential);
     add("X-Amz-Date", &amz_date);
     add("X-Amz-Expires", &expires.to_string());
-    add("X-Amz-SignedHeaders", "host");
+    let mut headers = BTreeMap::from([("host".to_owned(), vec![host])]);
+    if let Some(part) = upload_part {
+        if method != "PUT" || !(1..=5 * 1024 * 1024 * 1024).contains(&part.length) {
+            return Err(SignerError::InvalidRequest("upload part"));
+        }
+        headers.insert("content-length".into(), vec![part.length.to_string()]);
+        if let Some(checksum) = &part.checksum_sha256 {
+            let valid = checksum.strip_suffix('=').is_some_and(|value| {
+                value.len() == 43
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+            });
+            if !valid {
+                return Err(SignerError::InvalidRequest("upload part checksum"));
+            }
+            headers.insert("x-amz-checksum-sha256".into(), vec![checksum.clone()]);
+        }
+    }
+    let signed_headers = headers
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(";");
+    add("X-Amz-SignedHeaders", &signed_headers);
     if let Some(token) = credentials.session_token {
         add("X-Amz-Security-Token", token);
     }
     let query = join_query(query);
-    let headers = BTreeMap::from([("host".to_owned(), vec![host])]);
     let prepared = prepared(
         method,
         path,
