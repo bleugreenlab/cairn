@@ -1345,7 +1345,7 @@ mod parked_tests {
             alone: Some(AloneRoom {
                 hold: AloneHold {
                     request_id: "slot-872".into(),
-                    reason: AloneReason::CommandSetsJobs,
+                    reason: AloneReason::CallerStated,
                     group: None,
                 },
                 charge_bytes: 31 * GIB,
