@@ -18624,6 +18624,19 @@ mod room_tests {
             },
             charge_bytes: 20 * GIB,
         });
+        assert_eq!(
+            fits(&roomy, &script),
+            Ok(()),
+            "interactive non-compile fits beside CommandSetsJobs when memory fits"
+        );
+        roomy.alone = Some(AloneRoom {
+            hold: AloneHold {
+                request_id: "lane".into(),
+                reason: AloneReason::CallerStated,
+                group: None,
+            },
+            charge_bytes: 20 * GIB,
+        });
         assert!(matches!(
             fits(&roomy, &script),
             Err(RoomShort::Memory(HostPressureCondition::MemoryAvailable {
