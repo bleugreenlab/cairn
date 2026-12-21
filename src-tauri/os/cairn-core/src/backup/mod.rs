@@ -725,32 +725,36 @@ pub(crate) async fn apply_retention(
     snapshots: &[ListedSnapshot],
     policy: RetentionPolicy,
     now: DateTime<Utc>,
+    pinned: Option<&SnapshotId>,
 ) -> Result<Pruned, BackupError> {
-    let mut checked = Vec::with_capacity(snapshots.len());
+    let mut candidates = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
-        let committed = match snapshot.manifest_key() {
+        let committed_at = match snapshot.manifest_key() {
             Some(key) => backend
                 .get_bytes(key)
                 .await?
-                .and_then(|bytes| cairn_storage::backup::manifest::committed_id(&bytes))
-                .is_some_and(|id| id == snapshot.id),
-            None => false,
+                .and_then(|bytes| cairn_storage::backup::manifest::committed_snapshot(&bytes))
+                .filter(|(id, _)| *id == snapshot.id)
+                .map(|(_, at)| at),
+            None => None,
         };
-        checked.push(ListedSnapshot {
-            committed,
-            ..snapshot.clone()
+        candidates.push(Candidate {
+            id: snapshot.id.to_string(),
+            created_at: committed_at.unwrap_or_else(|| snapshot.id.created_at()),
+            committed: committed_at.is_some(),
         });
     }
-    let snapshots = checked.as_slice();
-    let candidates: Vec<Candidate> = snapshots
-        .iter()
-        .map(|snapshot| Candidate {
-            id: snapshot.id.to_string(),
-            created_at: snapshot.id.created_at(),
-            committed: snapshot.committed,
-        })
-        .collect();
-    let plan = retention::plan(&candidates, policy, now);
+    if let Some(pinned) = pinned {
+        if !candidates
+            .iter()
+            .any(|candidate| candidate.committed && candidate.id == pinned.as_str())
+        {
+            return Err(BackupError::Integrity(format!(
+                "newly committed snapshot {pinned} is not visible to retention"
+            )));
+        }
+    }
+    let plan = retention::plan(&candidates, policy, now, pinned.map(SnapshotId::as_str));
     let by_id: BTreeMap<String, &ListedSnapshot> = snapshots
         .iter()
         .map(|snapshot| (snapshot.id.to_string(), snapshot))

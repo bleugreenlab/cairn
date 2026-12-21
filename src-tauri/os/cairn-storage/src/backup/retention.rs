@@ -38,9 +38,17 @@ pub struct RetentionPlan {
     pub orphans: Vec<String>,
 }
 
-pub fn plan(snapshots: &[Candidate], policy: RetentionPolicy, now: DateTime<Utc>) -> RetentionPlan {
+pub fn plan(
+    snapshots: &[Candidate],
+    policy: RetentionPolicy,
+    now: DateTime<Utc>,
+    pinned: Option<&str>,
+) -> RetentionPlan {
+    let is_pinned = |s: &Candidate| pinned == Some(s.id.as_str());
     let mut committed: Vec<&Candidate> = snapshots.iter().filter(|s| s.committed).collect();
-    committed.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+    committed.sort_by(|a, b| {
+        (is_pinned(b), b.created_at, &b.id).cmp(&(is_pinned(a), a.created_at, &a.id))
+    });
 
     let mut keep: BTreeSet<&str> = committed
         .iter()
@@ -79,10 +87,10 @@ pub fn plan(snapshots: &[Candidate], policy: RetentionPolicy, now: DateTime<Utc>
 
     let (kept, deleted): (Vec<&Candidate>, Vec<&Candidate>) = committed
         .into_iter()
-        .partition(|s| keep.contains(s.id.as_str()));
+        .partition(|s| is_pinned(s) || keep.contains(s.id.as_str()));
     let mut orphans: Vec<String> = snapshots
         .iter()
-        .filter(|s| !s.committed && now - s.created_at > ORPHAN_GRACE)
+        .filter(|s| !s.committed && !is_pinned(s) && now - s.created_at > ORPHAN_GRACE)
         .map(|s| s.id.clone())
         .collect();
     orphans.sort();
@@ -136,7 +144,7 @@ mod tests {
             weekly: 2,
             minimum: 1,
         };
-        let plan = plan(&snapshots, policy, now);
+        let plan = plan(&snapshots, policy, now, None);
         assert_eq!(
             plan.keep,
             vec!["h0-new", "h1", "h3", "d1-new", "w1-sat"],
@@ -144,6 +152,31 @@ mod tests {
         );
         assert_eq!(plan.delete, vec!["h0-old", "d1-old", "w1-tue", "ancient"]);
         assert!(plan.orphans.is_empty());
+    }
+
+    #[test]
+    fn pinned_snapshot_wins_exact_ties_and_survives_zero_retention() {
+        let now = now();
+        let fresh = "20261209T123000Z-000001";
+        let older = "20261209T123000Z-ffffff";
+        let snapshots = [at(older, now), at(fresh, now)];
+        for (hourly, daily, weekly, minimum) in [
+            (1, 0, 0, 0),
+            (0, 1, 0, 0),
+            (0, 0, 1, 0),
+            (0, 0, 0, 1),
+            (0, 0, 0, 0),
+        ] {
+            let policy = RetentionPolicy {
+                hourly,
+                daily,
+                weekly,
+                minimum,
+            };
+            let result = plan(&snapshots, policy, now, Some(fresh));
+            assert_eq!(result.keep, [fresh]);
+            assert_eq!(result.delete, [older]);
+        }
     }
 
     #[test]
@@ -158,7 +191,7 @@ mod tests {
             weekly: 0,
             minimum: 2,
         };
-        let plan = plan(&snapshots, policy, now);
+        let plan = plan(&snapshots, policy, now, None);
         assert_eq!(plan.keep, vec!["old-0", "old-1"]);
         assert_eq!(plan.delete, vec!["old-2", "old-3", "old-4"]);
     }
@@ -174,6 +207,7 @@ mod tests {
             &[fresh, stale, at("good", now - Duration::hours(40))],
             RetentionPolicy::default(),
             now,
+            None,
         );
         assert_eq!(plan.keep, vec!["good"]);
         assert!(plan.delete.is_empty());

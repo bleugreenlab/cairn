@@ -208,7 +208,7 @@ impl DbJob {
             .join(super::STAGING_DIR)
             .join(format!("db-{}-{snapshot}", ctx.destination.id));
         let finish = self
-            .capture_and_upload(ctx, &db_path, &staging, &snapshot, now)
+            .capture_and_upload(ctx, &db_path, &staging, &snapshot)
             .await;
         remove_tree(&staging);
         finish
@@ -220,7 +220,6 @@ impl DbJob {
         db_path: &Path,
         staging: &Path,
         snapshot: &SnapshotId,
-        now: chrono::DateTime<Utc>,
     ) -> RunFinish {
         if let Err(error) = std::fs::create_dir_all(staging) {
             return failed("staging", error);
@@ -394,7 +393,7 @@ impl DbJob {
         finish.compressed_bytes = Some(stream.compressed_bytes as i64);
         finish.uploaded_bytes = Some(stream.compressed_bytes as i64);
         finish.lock_held_ms = Some(lock_held_ms);
-        match prune(ctx, now).await {
+        match prune(ctx, Utc::now(), Some(snapshot)).await {
             Ok(pruned) => finish.pruned = Some(pruned),
             Err(error) => finish.detail = Some(format!("committed; retention failed: {error}")),
         }
@@ -402,13 +401,23 @@ impl DbJob {
     }
 }
 
-pub(crate) async fn prune(ctx: &JobContext, now: chrono::DateTime<Utc>) -> Result<i64, String> {
+pub(crate) async fn prune(
+    ctx: &JobContext,
+    now: chrono::DateTime<Utc>,
+    pinned: Option<&SnapshotId>,
+) -> Result<i64, String> {
     let snapshots = list_snapshots(ctx.backend.as_ref(), &snapshots_prefix(ctx))
         .await
         .map_err(backup_error)?;
-    let pruned = super::apply_retention(ctx.backend.as_ref(), &snapshots, ctx.retention(), now)
-        .await
-        .map_err(backup_error)?;
+    let pruned = super::apply_retention(
+        ctx.backend.as_ref(),
+        &snapshots,
+        ctx.retention(),
+        now,
+        pinned,
+    )
+    .await
+    .map_err(backup_error)?;
     Ok(pruned.count())
 }
 

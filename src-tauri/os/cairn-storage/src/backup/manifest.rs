@@ -173,16 +173,26 @@ pub async fn commit<M: Manifest>(
     Err(failure)
 }
 
-pub fn committed_id(bytes: &[u8]) -> Option<SnapshotId> {
+pub fn committed_snapshot(bytes: &[u8]) -> Option<(SnapshotId, chrono::DateTime<chrono::Utc>)> {
     #[derive(Deserialize)]
     struct Head {
         format_version: u32,
         snapshot_id: SnapshotId,
+        #[serde(default)]
+        created_at: serde_json::Value,
     }
     serde_json::from_slice::<Head>(bytes)
         .ok()
         .filter(|head| head.format_version == FORMAT_VERSION)
-        .map(|head| head.snapshot_id)
+        .map(|head| {
+            let created_at = head
+                .created_at
+                .as_str()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.to_utc())
+                .unwrap_or_else(|| head.snapshot_id.created_at());
+            (head.snapshot_id, created_at)
+        })
 }
 
 pub async fn read<M: Manifest>(

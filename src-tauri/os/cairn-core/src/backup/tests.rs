@@ -6,7 +6,7 @@ use cairn_config::storage::StorageSettings;
 use cairn_db::storage::backups::{BackupOutcome, BackupTrigger};
 use cairn_storage::backup::id::SnapshotId;
 use cairn_storage::backup::manifest::{self, DbManifest, JjManifest};
-use cairn_storage::backup::retention::{self, Candidate};
+use cairn_storage::backup::retention;
 use cairn_storage::backup::sha256_hex;
 use cairn_storage::testing::{Faults, MockS3, Op};
 use tokio::sync::watch;
@@ -330,6 +330,52 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retention_uses_manifest_subseconds_and_falls_back_to_snapshot_ids() {
+    let (orch, _) = orchestrator(None).await;
+    let s3 = MockS3::start().await;
+    let (ctx, _cancel) = context(&orch, &s3).await;
+    let prefix = format!("team/backups/db/{}/", ctx.instance_id);
+    let mut ids = Vec::new();
+    for (suffix, created_at) in [
+        ("000001", Some("2026-12-09T12:30:00.9Z")),
+        ("ffffff", Some("2026-12-09T12:30:00.1Z")),
+        ("fffffe", Some("invalid")),
+        ("fffffd", None),
+    ] {
+        let id = SnapshotId::parse(&format!("20261209T123000Z-{suffix}")).unwrap();
+        let mut manifest = serde_json::json!({"format_version": 1, "snapshot_id": id.as_str()});
+        if let Some(at) = created_at {
+            manifest["created_at"] = at.into();
+        }
+        s3.insert(
+            &format!("{prefix}{id}/manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+            id.created_at(),
+        );
+        ids.push(id);
+    }
+    let snapshots = list_snapshots(ctx.backend.as_ref(), &prefix).await.unwrap();
+    let policy = retention::RetentionPolicy {
+        hourly: 1,
+        daily: 1,
+        weekly: 1,
+        minimum: 2,
+    };
+    let result = super::apply_retention(
+        ctx.backend.as_ref(),
+        &snapshots,
+        policy,
+        ids[0].created_at(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.kept, ids[..2]);
+    assert_eq!(result.snapshots, ids[2..]);
+    assert!(result.orphans.is_empty());
+}
+
+#[tokio::test]
 async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_the_policy() {
     let (orch, root) = orchestrator(None).await;
     if !cow_supported(&root) {
@@ -337,12 +383,28 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
     }
     seed(&orch.db.local).await;
     let s3 = MockS3::start().await;
-    let (ctx, cancel) = context(&orch, &s3).await;
+    let (cancel, cancelled) = watch::channel(false);
+    let mut floor_destination = destination();
+    floor_destination.schedule.retention = cairn_config::storage::BackupRetention {
+        hourly: 0,
+        daily: 0,
+        weekly: 0,
+        minimum: 2,
+    };
+    let ctx = JobContext::with_backend(
+        &orch,
+        Arc::new(s3.backend(MockS3::small_part_options())),
+        &floor_destination,
+        cancelled,
+    )
+    .await
+    .unwrap();
+    let ctx = Arc::new(ctx);
     let prefix = format!("team/backups/db/{}/", ctx.instance_id);
 
     let now = chrono::Utc::now();
     let mut seeded = Vec::new();
-    for n in 0..40i64 {
+    for n in -2..38i64 {
         let at = now - chrono::Duration::hours(n * 42);
         let id = SnapshotId::mint(at);
         let body = format!("{{\"format_version\":1,\"snapshot_id\":\"{id}\"}}");
@@ -427,16 +489,7 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
     .await;
     assert_eq!(finish.outcome, BackupOutcome::Ok, "{:?}", finish.detail);
     let committed = SnapshotId::parse(finish.snapshot_id.as_deref().unwrap()).unwrap();
-    let candidates: Vec<Candidate> = seeded
-        .iter()
-        .chain([&committed])
-        .map(|id| Candidate {
-            id: id.to_string(),
-            created_at: id.created_at(),
-            committed: true,
-        })
-        .collect();
-    let mut expected = retention::plan(&candidates, ctx.retention(), chrono::Utc::now()).keep;
+    let mut expected = vec![committed.to_string(), seeded[0].to_string()];
     expected.sort();
     let mut surviving: Vec<String> = list_snapshots(ctx.backend.as_ref(), &prefix)
         .await
@@ -446,6 +499,7 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
         .map(|snapshot| snapshot.id.to_string())
         .collect();
     surviving.sort();
+    assert!(surviving.iter().any(|id| id == committed.as_str()));
     assert_eq!(surviving, expected);
     assert!(
         s3.object(&format!("{prefix}{malformed}/manifest.json"))
@@ -453,22 +507,7 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
         "a malformed manifest is an orphan, swept past the grace"
     );
 
-    let mut floor_destination = destination();
-    floor_destination.schedule.retention = cairn_config::storage::BackupRetention {
-        hourly: 0,
-        daily: 0,
-        weekly: 0,
-        minimum: 2,
-    };
-    let floor = JobContext::with_backend(
-        &orch,
-        ctx.backend.clone(),
-        &floor_destination,
-        watch::channel(false).1,
-    )
-    .await
-    .unwrap();
-    super::db_job::prune(&floor, chrono::Utc::now())
+    super::db_job::prune(&ctx, chrono::Utc::now(), None)
         .await
         .unwrap();
     let left = list_snapshots(ctx.backend.as_ref(), &prefix).await.unwrap();
@@ -558,7 +597,11 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
         let hook: CaptureHook = Arc::new(move |phase, path| match phase {
             "cut" => {
                 cut_tx.send(()).unwrap();
-                cut_released.lock().unwrap().recv().unwrap();
+                cut_released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("release cut barrier");
                 if stall {
                     std::fs::write(path.join("late-output"), "must never publish").unwrap();
                 }
@@ -566,6 +609,8 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
             "mutable-directory" => {
                 for pruned in [
                     "jj/repo/index",
+                    "jj/repo/store/extra",
+                    "git/objects/pack",
                     "jj/repo/op_store/operations",
                     "jj/repo/op_store/views",
                 ] {
@@ -580,7 +625,11 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
             }
             "immutable-walk" => {
                 scan_tx.send(()).unwrap();
-                scan_released.lock().unwrap().recv().unwrap();
+                scan_released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("release scan barrier");
             }
             _ => {}
         });
@@ -630,7 +679,10 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
             assert_ne!(op_head(), cut_head);
             drop(guard);
             release_scan.send(()).unwrap();
-            let result = backup.await.unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(90), backup)
+                .await
+                .expect("finish backup after the scan barrier")
+                .unwrap();
             assert_eq!(result.outcome, BackupOutcome::Ok, "{:?}", result.detail);
             let snapshot = SnapshotId::parse(result.snapshot_id.as_deref().unwrap()).unwrap();
             let into = root.join("cut-restored");
@@ -724,12 +776,27 @@ async fn jj_backup_releases_the_writer_before_scan_and_drains_a_late_cut() {
                     git(&repo_for_hook, &["repack", "-a", "-q"]);
                 }
             });
+            destination.schedule.retention = cairn_config::storage::BackupRetention {
+                hourly: 0,
+                daily: 0,
+                weekly: 0,
+                minimum: 2,
+            };
+            let final_ctx = JobContext::with_backend(
+                &orch,
+                ctx.backend.clone(),
+                &destination,
+                watch::channel(false).1,
+            )
+            .await
+            .unwrap();
             let appended = CAPTURE_HOOK
-                .scope(append_pack, JjJob.run(&ctx, &subject, None))
+                .scope(append_pack, JjJob.run(&final_ctx, &subject, None))
                 .await;
             assert_eq!(appended.outcome, BackupOutcome::Ok, "{:?}", appended.detail);
             let snapshot = SnapshotId::parse(appended.snapshot_id.as_deref().unwrap()).unwrap();
             JjJob.verify(&ctx, &subject.id, &snapshot).await.unwrap();
+            assert_eq!(manifests().await, 2);
         }
     }
 }
@@ -921,6 +988,76 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
         super::jj_job::ref_lines(&recovered.join("git")),
         super::jj_job::ref_lines(&repo.join(".git"))
     );
+
+    let layout = super::jj_job::StoreLayout::resolve(&store).unwrap();
+    let refs = layout.git.join("refs/jj/backup-fixture");
+    std::fs::create_dir_all(&refs).unwrap();
+    let commit = cairn_vcs::jj::testing::git_stdout(&repo, &["rev-parse", "HEAD"]);
+    let ref_bytes = format!("{}\n", commit.trim());
+    for i in 0..20_001 {
+        std::fs::write(refs.join(format!("ref-{i}")), &ref_bytes).unwrap();
+    }
+    let extra = store.join(".jj/repo/store/extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    for i in 0..512 {
+        std::fs::write(extra.join(format!("backup-fixture-{i}")), b"extra").unwrap();
+    }
+    let caches = ["objects/pack/multi-pack-index", "objects/info/commit-graph"];
+    for cache in caches {
+        let path = layout.git.join(cache);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(8 * 1024 * 1024)
+            .unwrap();
+    }
+    let result = JjJob.run(&ctx, &subject, None).await;
+    assert_eq!(result.outcome, BackupOutcome::Ok, "{:?}", result.detail);
+    let snapshot = SnapshotId::parse(result.snapshot_id.as_deref().unwrap()).unwrap();
+    let lock_ms = result.lock_held_ms.unwrap();
+    eprintln!("20,001-ref mutable cut: {lock_ms} ms");
+    assert!(lock_ms < 2_000);
+    let into = root.join("large-restored");
+    JjJob
+        .restore(
+            &ctx,
+            &subject.id,
+            &snapshot,
+            &into,
+            &into,
+            &RestoreOptions::default(),
+        )
+        .await
+        .unwrap();
+    for cache in caches {
+        assert!(!into.join("git").join(cache).exists(), "{cache}");
+    }
+    assert_eq!(
+        std::fs::read_dir(into.join("git/refs/jj/backup-fixture"))
+            .unwrap()
+            .count(),
+        20_001
+    );
+    assert!(into
+        .join("jj-store/.jj/repo/store/extra/backup-fixture-511")
+        .is_file());
+
+    std::fs::File::create(store.join(".jj/repo/store/oversize-fixture"))
+        .unwrap()
+        .set_len(65 * 1024 * 1024)
+        .unwrap();
+    let oversize = JjJob.run(&ctx, &subject, None).await;
+    assert_eq!(
+        oversize.outcome,
+        BackupOutcome::Failed,
+        "{:?}",
+        oversize.detail
+    );
+    assert!(oversize
+        .detail
+        .unwrap()
+        .contains("mutable cut exceeds its byte limit"));
+    assert!(oversize.snapshot_id.is_none());
 }
 
 #[tokio::test]

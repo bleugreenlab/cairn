@@ -66,7 +66,7 @@ async fn memory_s3_serves_the_backend_contract() {
 
 #[tokio::test]
 async fn an_unverified_manifest_is_withdrawn_and_a_malformed_one_never_counts() {
-    use super::manifest::{self, committed_id, DbManifest};
+    use super::manifest::{self, committed_snapshot, DbManifest};
     let s3 = MockS3::start().await;
     let backend = s3.backend(MockS3::small_part_options());
     let manifest_value: DbManifest = serde_json::from_value(serde_json::json!({
@@ -94,12 +94,12 @@ async fn an_unverified_manifest_is_withdrawn_and_a_malformed_one_never_counts() 
         .unwrap();
     let stored = s3.object("snap/manifest.json").unwrap();
     assert_eq!(
-        committed_id(&stored).unwrap().as_str(),
+        committed_snapshot(&stored).unwrap().0.as_str(),
         "20261211T070509Z-0a1b2c"
     );
-    assert_eq!(committed_id(b"{}"), None);
+    assert_eq!(committed_snapshot(b"{}"), None);
     assert_eq!(
-        committed_id(b"{\"format_version\":2,\"snapshot_id\":\"20261211T070509Z-0a1b2c\"}"),
+        committed_snapshot(b"{\"format_version\":2,\"snapshot_id\":\"20261211T070509Z-0a1b2c\"}"),
         None
     );
 }

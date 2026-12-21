@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -82,11 +83,16 @@ pub(crate) fn classify(path: &str) -> FileClass {
         ["jj", "repo", "index", "type"] => FileClass::Mutable,
         ["jj", "repo", "index", ..] => FileClass::Skip,
         ["jj", "repo", "op_store", "operations" | "views", _, ..] => FileClass::Immutable,
-        ["jj", "repo", "store", "extra", file] if *file != "heads" => FileClass::Immutable,
+        ["jj", "repo", "store", "extra", "heads", ..] => FileClass::Mutable,
+        ["jj", "repo", "store", "extra", _, ..] => FileClass::Immutable,
         ["git", "objects", "pack", file]
             if file.ends_with(".pack") || file.ends_with(".idx") || file.ends_with(".rev") =>
         {
             FileClass::Immutable
+        }
+        ["git", "objects", "pack", ..] => FileClass::Skip,
+        ["git", "objects", "info", "packs" | "commit-graph" | "commit-graphs", ..] => {
+            FileClass::Skip
         }
         ["git", "objects", fanout, _, ..] if fanout.len() == 2 && is_hex(fanout) => {
             FileClass::Immutable
@@ -96,15 +102,17 @@ pub(crate) fn classify(path: &str) -> FileClass {
 }
 
 fn walk(root: &Path, base: &str, out: &mut Vec<(String, PathBuf)>) -> std::io::Result<()> {
-    walk_filtered(root, base, out, &|_, _| true)
+    walk_filtered(root, base, out, None, &|_, _| true)
 }
 
 fn walk_filtered(
     root: &Path,
     base: &str,
     out: &mut Vec<(String, PathBuf)>,
+    deadline: Option<Instant>,
     include: &impl Fn(&str, bool) -> bool,
 ) -> std::io::Result<()> {
+    check_cut_deadline(deadline)?;
     let metadata = match std::fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -121,8 +129,13 @@ fn walk_filtered(
     }
     let mut pending = vec![(root.to_path_buf(), base.to_string())];
     while let Some((dir, prefix)) = pending.pop() {
+        check_cut_deadline(deadline)?;
         let entries = std::fs::read_dir(&dir)?;
         for entry in entries {
+            check_cut_deadline(deadline)?;
+            if deadline.is_some() && pending.len() + out.len() >= CUT_MAX_FILES {
+                return Err(std::io::Error::other("mutable cut exceeds its entry limit"));
+            }
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = format!("{prefix}/{name}");
@@ -140,9 +153,20 @@ fn walk_filtered(
     Ok(())
 }
 
+fn check_cut_deadline(deadline: Option<Instant>) -> std::io::Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "mutable cut exceeded its budget",
+        ));
+    }
+    Ok(())
+}
+
 fn tree_files(
     layout: &StoreLayout,
     class: FileClass,
+    deadline: Option<Instant>,
     #[cfg(test)] hook: Option<&CaptureHook>,
 ) -> std::io::Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
@@ -156,7 +180,12 @@ fn tree_files(
             "jj/repo/op_store" if matches!(name, "operations" | "views") => {
                 class == FileClass::Immutable
             }
-            "git/objects" if name.len() == 2 && is_hex(name) => class == FileClass::Immutable,
+            "jj/repo/store" if name == "extra" => class == FileClass::Immutable,
+            "jj/repo/store/extra" if name == "heads" => class == FileClass::Mutable,
+            "git/objects" if name == "pack" || (name.len() == 2 && is_hex(name)) => {
+                class == FileClass::Immutable
+            }
+            "git/objects/info" if classify(path) == FileClass::Skip => false,
             "jj/repo" if name == "index" => false,
             _ => true,
         };
@@ -178,21 +207,25 @@ fn tree_files(
         (layout.git.join("packed-refs"), "git/packed-refs"),
         (layout.git.join("HEAD"), "git/HEAD"),
     ] {
-        walk_filtered(&root, prefix, &mut out, &include)?;
+        walk_filtered(&root, prefix, &mut out, deadline, &include)?;
         #[cfg(test)]
         if let Some(hook) = hook.filter(|_| class == FileClass::Immutable && prefix == "jj/repo") {
             hook("immutable-walk", &layout.store);
         }
     }
     if class == FileClass::Mutable {
-        walk_filtered(
-            &jj.join("repo/index/type"),
-            "jj/repo/index/type",
-            &mut out,
-            &include,
-        )?;
+        for relative in ["repo/index/type", "repo/store/extra/heads"] {
+            walk_filtered(
+                &jj.join(relative),
+                &format!("jj/{relative}"),
+                &mut out,
+                deadline,
+                &include,
+            )?;
+        }
+    } else {
+        out.sort();
     }
-    out.sort();
     Ok(out)
 }
 
@@ -205,7 +238,7 @@ fn generation(jj: &Path, git: &Path) -> std::io::Result<String> {
         (git.join("packed-refs"), "packed-refs"),
         (git.join("refs"), "refs"),
     ] {
-        walk_filtered(&root, prefix, &mut files, &|path, _| {
+        walk_filtered(&root, prefix, &mut files, None, &|path, _| {
             classify(path) != FileClass::Skip
         })?;
     }
@@ -271,40 +304,68 @@ struct Capture {
     reader: std::sync::Arc<cairn_core_base::jj::StableStoreReader>,
 }
 
+const CUT_MAX_BYTES: usize = 64 * 1024 * 1024;
+const CUT_MAX_FILES: usize = 100_000;
+
+type MutableCut = Vec<(String, Vec<u8>)>;
+
 fn capture_state(
     layout: &StoreLayout,
-    state_dir: &Path,
     deadline: Instant,
     #[cfg(test)] hook: Option<&CaptureHook>,
-) -> Result<Vec<(String, PathBuf)>, BackupError> {
-    if Instant::now() >= deadline {
-        return Err(BackupError::Io("mutable cut exceeded its budget".into()));
-    }
+) -> Result<MutableCut, BackupError> {
     let files = tree_files(
         layout,
         FileClass::Mutable,
+        Some(deadline),
         #[cfg(test)]
         hook,
     )
     .map_err(walk_error)?;
     let mut state = Vec::new();
+    let mut remaining = CUT_MAX_BYTES;
+    let mut chunk = [0; 16 * 1024];
     for (path, abs) in files {
-        if Instant::now() >= deadline {
-            return Err(BackupError::Io("mutable cut exceeded its budget".into()));
+        check_cut_deadline(Some(deadline))?;
+        let mut file = std::fs::File::open(&abs).map_err(walk_error)?;
+        let mut bytes = Vec::new();
+        loop {
+            check_cut_deadline(Some(deadline))?;
+            let limit = chunk.len().min(remaining + 1);
+            let read = file.read(&mut chunk[..limit]).map_err(walk_error)?;
+            if read == 0 {
+                break;
+            }
+            if read > remaining {
+                return Err(BackupError::Io(format!(
+                    "mutable cut exceeds its byte limit at {path}"
+                )));
+            }
+            if bytes.is_empty() && read == chunk.len() && file.metadata()?.len() > remaining as u64
+            {
+                return Err(BackupError::Io(format!(
+                    "mutable cut exceeds its byte limit at {path}"
+                )));
+            }
+            remaining -= read;
+            bytes.extend_from_slice(&chunk[..read]);
         }
+        state.push((path, bytes));
+    }
+    Ok(state)
+}
+
+fn stage_state(state_dir: &Path, cut: MutableCut) -> Result<Vec<(String, PathBuf)>, BackupError> {
+    let mut state = Vec::with_capacity(cut.len());
+    for (path, bytes) in cut {
         let staged = state_dir.join(&path);
         if let Some(parent) = staged.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(&abs, &staged).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                BackupError::SourceChanged(format!("{path} vanished during the mutable cut"))
-            } else {
-                error.into()
-            }
-        })?;
+        std::fs::write(&staged, bytes)?;
         state.push((path, staged));
     }
+    state.sort();
     Ok(state)
 }
 
@@ -314,6 +375,7 @@ fn pack_inventory(layout: &StoreLayout) -> Result<Vec<ListedFile>, BackupError> 
         &layout.git.join("objects/pack"),
         "git/objects/pack",
         &mut files,
+        None,
         &|path, directory| !directory && classify(path) == FileClass::Immutable,
     )
     .map_err(walk_error)?;
@@ -357,6 +419,7 @@ fn scan_immutable(
     let files = tree_files(
         layout,
         FileClass::Immutable,
+        None,
         #[cfg(test)]
         hook,
     )
@@ -417,7 +480,6 @@ async fn capture(
         }
         let state = capture_state(
             &layout_for,
-            &state_for,
             deadline,
             #[cfg(test)]
             cut_hook.as_ref(),
@@ -476,9 +538,11 @@ async fn capture(
     };
     let scan_started = Instant::now();
     let layout_for = layout.clone();
+    let state_dir = state_dir.to_path_buf();
     let scan_reader = reader.clone();
-    let immutable = tokio::task::spawn_blocking(move || {
+    let (state, immutable) = tokio::task::spawn_blocking(move || {
         let _reader = scan_reader;
+        let state = stage_state(&state_dir, state)?;
         check_scan(&initial_packs)?;
         let packs_before = pack_inventory(&layout_for)?;
         #[cfg(test)]
@@ -501,7 +565,7 @@ async fn capture(
                 "Git packs changed during loose object enumeration".into(),
             ));
         }
-        Ok(files)
+        Ok((state, files))
     })
     .await
     .map_err(join_error)??;
@@ -944,7 +1008,7 @@ impl JjJob {
         finish.uploaded_bytes = Some(
             (totals.new_bytes_uploaded + state.compressed_bytes + index_bytes.len() as u64) as i64,
         );
-        match prune(ctx, &keys, Utc::now()).await {
+        match prune(ctx, &keys, Utc::now(), snapshot).await {
             Ok(pruned) => finish.pruned = Some(pruned),
             Err(error) => finish.detail = Some(format!("committed; retention failed: {error}")),
         }
@@ -956,13 +1020,20 @@ async fn prune(
     ctx: &JobContext,
     keys: &TreeKeys,
     now: chrono::DateTime<Utc>,
+    pinned: &SnapshotId,
 ) -> Result<i64, String> {
     let snapshots = list_snapshots(ctx.backend.as_ref(), &keys.snapshots())
         .await
         .map_err(backup_error)?;
-    let pruned = apply_retention(ctx.backend.as_ref(), &snapshots, ctx.retention(), now)
-        .await
-        .map_err(backup_error)?;
+    let pruned = apply_retention(
+        ctx.backend.as_ref(),
+        &snapshots,
+        ctx.retention(),
+        now,
+        Some(pinned),
+    )
+    .await
+    .map_err(backup_error)?;
     if pruned.count() == 0 {
         return Ok(0);
     }
@@ -1275,5 +1346,88 @@ impl BackupJob for JjJob {
             into.join("git").display(),
         ));
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn jj_mutable_walk_keeps_heads_and_stops_at_deadline() {
+    let root = tempfile::tempdir().unwrap();
+    let layout = StoreLayout {
+        store: root.path().join("store"),
+        git: root.path().join("git"),
+    };
+    let extra = layout.store.join(".jj/repo/store/extra");
+    std::fs::create_dir_all(&extra).unwrap();
+    std::fs::write(extra.join("heads"), b"heads").unwrap();
+    std::fs::write(extra.join("table"), b"table").unwrap();
+    let state = capture_state(&layout, Instant::now() + CUT_BUDGET, None).unwrap();
+    assert_eq!(
+        state,
+        vec![("jj/repo/store/extra/heads".into(), b"heads".to_vec())]
+    );
+    std::fs::remove_file(extra.join("heads")).unwrap();
+    std::fs::create_dir(extra.join("heads")).unwrap();
+    std::fs::write(extra.join("heads/marker"), b"").unwrap();
+    let state = capture_state(&layout, Instant::now() + CUT_BUDGET, None).unwrap();
+    assert_eq!(
+        state,
+        vec![("jj/repo/store/extra/heads/marker".into(), Vec::new())]
+    );
+    let immutable = tree_files(&layout, FileClass::Immutable, None, None).unwrap();
+    assert_eq!(
+        immutable,
+        vec![("jj/repo/store/extra/table".into(), extra.join("table"))]
+    );
+    let error = walk_filtered(
+        &extra,
+        "extra",
+        &mut Vec::new(),
+        Some(Instant::now()),
+        &|_, _| panic!("an expired walk must not visit entries"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+
+    let head = layout.git.join("HEAD");
+    std::fs::create_dir_all(&layout.git).unwrap();
+    std::fs::File::create(head)
+        .unwrap()
+        .set_len(CUT_MAX_BYTES as u64 + 1)
+        .unwrap();
+    assert!(matches!(
+        capture_state(&layout, Instant::now() + CUT_BUDGET, None),
+        Err(BackupError::Io(message)) if message.contains("byte limit")
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn jj_git_object_caches_are_not_snapshot_state() {
+    for path in [
+        "pack/multi-pack-index",
+        "pack/multi-pack-index.d/multi-pack-index-chain",
+        "pack/pack-test.bitmap",
+        "pack/pack-test.mtimes",
+        "info/commit-graph",
+        "info/commit-graphs/commit-graph-chain",
+        "info/commit-graphs/graph-test.graph",
+        "info/packs",
+    ] {
+        assert_eq!(classify(&format!("git/objects/{path}")), FileClass::Skip);
+    }
+    for path in ["info/alternates", "info/http-alternates"] {
+        assert_eq!(classify(&format!("git/objects/{path}")), FileClass::Mutable);
+    }
+    for path in [
+        "pack/pack-test.pack",
+        "pack/pack-test.idx",
+        "pack/pack-test.rev",
+        "aa/bb",
+    ] {
+        assert_eq!(
+            classify(&format!("git/objects/{path}")),
+            FileClass::Immutable
+        );
     }
 }
