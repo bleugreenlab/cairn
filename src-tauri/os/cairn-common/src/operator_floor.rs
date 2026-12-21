@@ -946,6 +946,85 @@ pub const OPERATOR_FLOORS: &[OperatorFloor] = &[
     ),
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteClientScope {
+    ProjectCatalog,
+    ReadResource,
+    ProjectId(&'static str),
+    NewIssue,
+    IssueId(&'static str),
+    EditedIssue,
+    ThreadId(&'static str),
+    JobId,
+    ExecutionId,
+    PromptId,
+    ActionRunId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteClientEffect {
+    Read,
+    WriteRecord,
+}
+
+pub const REMOTE_CLIENT_COMMANDS: &[(&str, RemoteClientScope, RemoteClientEffect)] = {
+    use RemoteClientEffect::{Read, WriteRecord};
+    use RemoteClientScope::*;
+
+    &[
+        ("list_projects", ProjectCatalog, Read),
+        ("read_address", ReadResource, Read),
+        ("list_job_transcript_window", JobId, Read),
+        ("list_queued_messages", JobId, Read),
+        ("get_latest_check_results", ProjectId("projectId"), Read),
+        ("get_declared_project_checks", ProjectId("projectId"), Read),
+        ("list_threads", ProjectId("projectId"), Read),
+        ("list_issues", ProjectId("projectId"), Read),
+        ("list_project_home", ProjectId("projectId"), Read),
+        ("list_project_headlines", ProjectId("projectId"), Read),
+        ("list_project_pages", ProjectId("projectId"), Read),
+        ("get_project", ProjectId("id"), Read),
+        ("get_issue", IssueId("id"), Read),
+        ("list_runs", IssueId("issueId"), Read),
+        ("get_thread", ThreadId("id"), Read),
+        ("list_jobs_for_thread", ThreadId("threadId"), Read),
+        ("list_runs_for_job", JobId, Read),
+        ("get_question", PromptId, Read),
+        ("get_node_check_results", ActionRunId, Read),
+        ("fetch_check_logs", ActionRunId, Read),
+        ("approve_job", JobId, WriteRecord),
+        ("update_job_status", JobId, WriteRecord),
+        ("defer_job", JobId, WriteRecord),
+        ("answer_tenet", ProjectId("projectId"), WriteRecord),
+        ("create_issue", NewIssue, WriteRecord),
+        ("update_issue", EditedIssue, WriteRecord),
+        ("mark_headlines_seen", ThreadId("threadId"), WriteRecord),
+        ("stop_job", JobId, WriteRecord),
+        ("continue_job", JobId, WriteRecord),
+        ("resume_job_from_digest", JobId, WriteRecord),
+        ("respond_to_prompt", PromptId, WriteRecord),
+        ("send_thread_message", ThreadId("threadId"), WriteRecord),
+        ("restart_node", ExecutionId, WriteRecord),
+        ("merge_pr", ActionRunId, WriteRecord),
+        ("check_in_pr", ActionRunId, WriteRecord),
+    ]
+};
+
+pub fn remote_client_scope(command: &str) -> Option<RemoteClientScope> {
+    let (_, scope, _) = REMOTE_CLIENT_COMMANDS
+        .iter()
+        .find(|(declared, _, _)| *declared == command)?;
+    if declaration(command).is_some_and(|entry| {
+        !matches!(
+            entry.rule,
+            FloorRule::Fixed(VerificationLevel::OperatorCredential)
+        )
+    }) {
+        return None;
+    }
+    Some(*scope)
+}
+
 pub fn declaration(command: &str) -> Option<&'static OperatorFloor> {
     OPERATOR_FLOORS
         .iter()
@@ -1084,6 +1163,37 @@ fn permission_floor(args: &Value) -> VerificationLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_operator_admission_is_explicit_and_does_not_inherit_native_authority() {
+        let mut declared = std::collections::BTreeSet::new();
+        for &(command, scope, _) in REMOTE_CLIENT_COMMANDS {
+            assert!(
+                declared.insert(command),
+                "duplicate remote command: {command}"
+            );
+            assert_eq!(remote_client_scope(command), Some(scope), "{command}");
+        }
+        assert_eq!(
+            remote_client_scope("answer_tenet"),
+            Some(RemoteClientScope::ProjectId("projectId"))
+        );
+        assert_eq!(
+            remote_client_scope("mark_headlines_seen"),
+            Some(RemoteClientScope::ThreadId("threadId"))
+        );
+        for command in [
+            "a_future_command",
+            "accept_operator_request",
+            "read_channel_resource",
+            "write_channel_resource",
+            "remote_client_enroll",
+            "secret_store_restore",
+            "open_path",
+        ] {
+            assert_eq!(remote_client_scope(command), None, "{command}");
+        }
+    }
     use serde_json::json;
 
     #[test]

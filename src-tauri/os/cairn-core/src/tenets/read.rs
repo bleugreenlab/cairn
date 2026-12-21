@@ -14,13 +14,13 @@ const COLUMNS: &str = "t.id, t.project_id, t.number, t.proposing_thread_id, t.sl
     t.status, t.verdict, t.comment, t.answered_by_json, t.answer_source, t.answered_at,
     t.origin, t.legacy_json, t.contradiction_alerted_at,
     t.proposer_principal_json, t.created_at, t.updated_at, t.rationale, t.revision,
-    t.answered_revision";
+    t.answered_revision, t.answer_appearance_json";
 
 pub(super) fn select_sql(filter: &str) -> String {
     format!("SELECT {COLUMNS} FROM {TABLE} t WHERE {filter}")
 }
 
-fn json_column<T: serde::de::DeserializeOwned>(
+pub(super) fn json_column<T: serde::de::DeserializeOwned>(
     value: Option<String>,
     column: &str,
 ) -> DbResult<Option<T>> {
@@ -55,6 +55,7 @@ pub(super) fn decode(row: &cairn_db::turso::Row) -> DbResult<TenetRow> {
         },
         comment: row.opt_text(8)?,
         answered_by: json_column(row.opt_text(9)?, "answered_by_json")?,
+        answer_appearance: json_column(row.opt_text(21)?, "answer_appearance_json")?,
         answer_source: match answer_source {
             Some(source) => {
                 Some(AnswerSource::parse(&source).ok_or_else(|| {

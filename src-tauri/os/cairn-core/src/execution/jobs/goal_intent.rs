@@ -138,16 +138,36 @@ pub(crate) fn record_goal_intent(
     job_id: &str,
     intent: GoalIntent,
 ) -> Result<(), String> {
+    record_goal_intent_attributed(orch, job_id, intent, None)
+}
+
+pub(crate) fn record_goal_intent_attributed(
+    orch: &Orchestrator,
+    job_id: &str,
+    intent: GoalIntent,
+    remote_stop: Option<cairn_db::remote_lifecycle::RemoteActor>,
+) -> Result<(), String> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     let change = run_db_blocking(move || async move {
         let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())?;
-        db.execute(
-            "UPDATE jobs SET goal_intent = ?1 WHERE id = ?2",
-            (intent.as_column(), job_id.as_str()),
-        )
+        db.write(|conn| {
+            let job_id = job_id.clone();
+            let remote_stop = remote_stop.clone();
+            Box::pin(async move {
+                conn.execute(
+                    "UPDATE jobs SET goal_intent = ?1 WHERE id = ?2",
+                    (intent.as_column(), job_id.as_str()),
+                )
+                .await?;
+                if let Some(actor) = remote_stop {
+                    actor.record_conn(conn, &job_id, "stop_job").await?;
+                }
+                Ok(())
+            })
+        })
         .await
         .map_err(|error| error.to_string())?;
         Ok(crate::notify::job_db_change_for_id(&db, &job_id, "update").await)

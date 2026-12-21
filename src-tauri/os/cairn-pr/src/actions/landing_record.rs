@@ -80,6 +80,7 @@ fn initiating_attribution(decision: &str) -> Option<PrResolutionAttribution> {
     let actor_kind = match decision.get("legacyActorKind")?.as_str()? {
         "operator-ui" => "operator-ui",
         "operator-cli" => "operator-cli",
+        "operator-remote" => "operator-remote",
         "agent" => "agent",
         "internal" => "internal",
         _ => return None,

@@ -169,6 +169,29 @@ pub fn enqueue_idempotent_attributed(
     actor: &cairn_common::identity::PrincipalRef,
     source: Option<&cairn_db::operator_deliveries::OperatorSource>,
 ) -> Result<QueuedMessage, String> {
+    enqueue_with_operator_provenance(
+        db,
+        job_id,
+        content,
+        delivery,
+        request_id,
+        (actor, None),
+        source,
+    )
+}
+
+pub fn enqueue_with_operator_provenance(
+    db: &LocalDb,
+    job_id: &str,
+    content: &str,
+    delivery: Delivery,
+    request_id: &str,
+    (actor, remote): (
+        &cairn_common::identity::PrincipalRef,
+        Option<&cairn_db::remote_lifecycle::RemoteActor>,
+    ),
+    source: Option<&cairn_db::operator_deliveries::OperatorSource>,
+) -> Result<QueuedMessage, String> {
     let job_id = job_id.to_string();
     let content = content.to_string();
     let request_id = request_id.to_string();
@@ -178,8 +201,14 @@ pub fn enqueue_idempotent_attributed(
             serde_json::to_string(source).map_err(|e| e.to_string())
         })
         .transpose()?;
-    let provenance =
-        serde_json::json!({"kind":"operator","surface":"job_queue","principal":actor}).to_string();
+    let mut provenance =
+        serde_json::json!({"kind":"operator","surface":"job_queue","principal":actor});
+    if let Some(remote) = remote {
+        provenance["appearance"] =
+            serde_json::to_value(&remote.appearance).map_err(|error| error.to_string())?;
+        provenance["actor_label"] = serde_json::json!(remote.actor_label);
+    }
+    let provenance = provenance.to_string();
     if cairn_db::operator_deliveries::author_principal(&provenance).is_none() {
         return Err("operator source requires a human or machine principal".into());
     }

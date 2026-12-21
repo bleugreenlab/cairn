@@ -974,7 +974,7 @@ pub fn operator_stop_run(
     let stopped = stop_session(orch, run_id);
     if let Some(job_id) = &job_id {
         crate::orchestrator::inference_generate::after_operator_stop(orch, job_id);
-        if stopped.is_ok() && origin == StopOrigin::StopButton {
+        if stopped.is_ok() && origin.is_operator() {
             crate::execution::delegation::runtime::operator_park::after_operator_stop(orch, job_id);
             crate::notifications::parent_wakes::operator_stopped(orch, job_id);
         }
@@ -982,10 +982,20 @@ pub fn operator_stop_run(
     stopped
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum StopOrigin {
     StopButton,
+    RemoteClient(cairn_db::remote_lifecycle::RemoteActor),
     Cairn,
+}
+
+impl StopOrigin {
+    fn is_operator(&self) -> bool {
+        match self {
+            Self::StopButton | Self::RemoteClient(_) => true,
+            Self::Cairn => false,
+        }
+    }
 }
 
 pub fn operator_stop_job(
@@ -993,16 +1003,22 @@ pub fn operator_stop_job(
     job_id: &str,
     origin: StopOrigin,
 ) -> Result<(), String> {
+    let operator_stop = origin.is_operator();
     if job_exists(orch, job_id)? {
-        crate::execution::jobs::record_goal_intent(
+        let remote = match origin {
+            StopOrigin::RemoteClient(actor) => Some(actor),
+            _ => None,
+        };
+        crate::execution::jobs::record_goal_intent_attributed(
             orch,
             job_id,
             crate::execution::jobs::GoalIntent::Off,
+            remote,
         )?;
     }
     let stopped = stop_job(orch, job_id);
     crate::orchestrator::inference_generate::after_operator_stop(orch, job_id);
-    if stopped.is_ok() && origin == StopOrigin::StopButton {
+    if stopped.is_ok() && operator_stop {
         crate::execution::delegation::runtime::operator_park::after_operator_stop(orch, job_id);
         crate::notifications::parent_wakes::operator_stopped(orch, job_id);
     }

@@ -45,8 +45,9 @@ pub use landing_record::{
     reconcile_pending_landings, settle_github_after_landing, GitHubSettlement, LandingRecovery,
 };
 pub use merge::{
-    merge_pr_for_job, merge_pr_for_job_preserving_run, merge_pr_for_operator,
-    parse_merge_precondition, reconcile_after_merge, MergePrecondition, MergeReply,
+    check_in_pr_for_remote_operator, merge_pr_for_job, merge_pr_for_job_preserving_run,
+    merge_pr_for_operator, parse_merge_precondition, reconcile_after_merge, MergePrecondition,
+    MergeReply,
 };
 pub use readiness::{landing_readiness, LandingReadiness};
 pub use refresh::{refresh_pr_for_job, refresh_pr_for_job_live, render_live_pr_section};

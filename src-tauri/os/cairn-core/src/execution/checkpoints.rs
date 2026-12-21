@@ -11,6 +11,7 @@ use cairn_attention::wakes::GateOwner;
 use cairn_common::authorization::{
     AuthorityAction, AuthorityAudience, AuthorityPlace, AuthorityPrincipal, AuthorityScope,
 };
+use cairn_common::identity::{AppearanceSnapshot, AppearanceTransport};
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
@@ -22,6 +23,7 @@ pub use cairn_workflow::checkpoints::*;
 pub enum Confirmer {
     /// The operator, proven by the invoke adapter's own authentication context.
     Operator(cairn_common::identity::PrincipalRef),
+    RemoteOperator(Box<AppearanceSnapshot>),
     /// An agent's live run id, taken from its authenticated request. Its job
     /// and home are resolved from stored rows here.
     AgentRun(String),
@@ -187,6 +189,17 @@ pub async fn confirm_gated_artifact_as(
     confirmer: &Confirmer,
     target: ConfirmTarget,
 ) -> Result<Confirmed, ConfirmError> {
+    let appearance = match confirmer {
+        Confirmer::RemoteOperator(appearance) => {
+            if target.artifact_id.as_deref().is_none_or(str::is_empty) {
+                return Err(ConfirmError::Superseded(
+                    "Remote confirmation requires the artifactId of the displayed version".into(),
+                ));
+            }
+            Some(appearance.as_ref())
+        }
+        _ => None,
+    };
     let version = target.version;
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -251,7 +264,8 @@ pub async fn confirm_gated_artifact_as(
     // Record the resolution fact (artifact.confirmed), then let the projection
     // derive Complete and advance the DAG. Agent jobs from the resulting
     // AdvanceDag are started by the executor directly.
-    let artifact = match confirm_artifact(orch, &db, job_id, expected.as_deref()).await {
+    let artifact = match confirm_artifact(orch, &db, job_id, expected.as_deref(), appearance).await
+    {
         Ok(artifact) => artifact,
         // A version written between the check and the confirmation's own
         // write is refused like one written before the check.
@@ -387,9 +401,19 @@ pub(crate) async fn confirm_artifact(
     db: &LocalDb,
     job_id: &str,
     vouched: Option<&str>,
+    appearance: Option<&AppearanceSnapshot>,
 ) -> Result<crate::models::Artifact, ConfirmError> {
     use crate::orchestrator::inference_generate::profile;
     let _turn = profile::profile_turn().await;
+    if appearance.is_some()
+        && !gated_head(db, job_id)
+            .await?
+            .is_some_and(|head| Some(head.id.as_str()) == vouched && !head.confirmed)
+    {
+        return Err(ConfirmError::Superseded(
+            "The displayed artifact no longer awaits confirmation".into(),
+        ));
+    }
     let saved = profile::before_confirm(orch, db, job_id).await?;
     let job_id_owned = job_id.to_string();
     let expected = match (saved.as_ref().map(|saved| saved.artifact_id.clone()), vouched) {
@@ -403,7 +427,17 @@ pub(crate) async fn confirm_artifact(
     let (artifact, resumed) = db
         .write(|conn| {
             let (job_id, expected) = (job_id_owned.clone(), expected.clone());
+            let appearance = appearance.cloned();
             Box::pin(async move {
+                if appearance.is_some()
+                    && !gated_head_conn(conn, &job_id).await?.is_some_and(|head| {
+                        Some(head.id.as_str()) == expected.as_deref() && !head.confirmed
+                    })
+                {
+                    return Err(cairn_core_base::storage::DbError::internal(
+                        "The displayed artifact no longer awaits confirmation",
+                    ));
+                }
                 let artifact =
                     confirm_latest_artifact_conn(conn, &job_id, expected.as_deref()).await?;
                 crate::execution::review_verdicts::require_artifact_approval_conn(
@@ -426,6 +460,17 @@ pub(crate) async fn confirm_artifact(
                     crate::execution::report_resolution::DoneVia::Confirmation,
                 )
                 .await?;
+                if let Some(appearance) = appearance {
+                    record_remote_gate_decision(
+                        conn,
+                        &job_id,
+                        &artifact.id,
+                        "artifact_confirmed",
+                        "confirm",
+                        appearance,
+                    )
+                    .await?;
+                }
                 Ok((artifact, resumed))
             })
         })
@@ -502,8 +547,12 @@ async fn authorize(
     job_id: &str,
     confirmer: &Confirmer,
 ) -> Result<(), ConfirmError> {
-    if matches!(confirmer, Confirmer::Operator(_)) {
-        return Ok(());
+    match confirmer {
+        Confirmer::Operator(_) => return Ok(()),
+        Confirmer::RemoteOperator(snapshot) => {
+            return check_remote_appearance(snapshot).map_err(ConfirmError::Failed);
+        }
+        _ => {}
     }
     let gate = gate_facts(db, job_id).await?;
     let may_confirm = match (&gate.owner, &gate.owner_label) {
@@ -525,7 +574,7 @@ async fn authorize(
                 "This {carrier} carries neither operator authority nor an authenticated agent run."
             ))
         }
-        Confirmer::Operator(_) => return Ok(()),
+        Confirmer::Operator(_) | Confirmer::RemoteOperator(_) => return Ok(()),
     };
     let caller = match confirmer_facts(orch, run_id).await {
         Ok(Some(caller)) => caller,
@@ -699,7 +748,7 @@ async fn journal_refusal(
             (Some(run_id.clone()), attribution, "agent run".to_string())
         }
         Confirmer::Unproven(carrier) => (None, None, (*carrier).to_string()),
-        Confirmer::Operator(_) => return Ok(()),
+        Confirmer::Operator(_) | Confirmer::RemoteOperator(_) => return Ok(()),
     };
     let who = attribution
         .as_ref()
@@ -744,4 +793,52 @@ async fn journal_refusal(
                 "{refusal} The refusal could not be journaled: {error}"
             ))
         })
+}
+
+pub(crate) fn check_remote_appearance(appearance: &AppearanceSnapshot) -> Result<(), String> {
+    if appearance.evidence().transport != AppearanceTransport::RemoteClient {
+        return Err("Expected an authenticated remote GUI appearance".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn record_remote_gate_decision(
+    conn: &TrackedConnection,
+    job_id: &str,
+    artifact_id: &str,
+    reason: &str,
+    mutation: &str,
+    appearance: AppearanceSnapshot,
+) -> DbResult<()> {
+    let canonical_uri = cairn_db::lineage::home_uri_for_job_conn(conn, job_id)
+        .await?
+        .unwrap_or_else(|| "cairn://db".into());
+    let event = cairn_db::storage::authority::NewAuthorizationEvent {
+        scope: AuthorityScope::new(
+            AuthorityPlace::Resource {
+                canonical_uri: canonical_uri.clone(),
+            },
+            AuthorityAction::Write,
+        ),
+        mutation: Some("update".into()),
+        summary: format!("{mutation} artifact {artifact_id} of job {job_id}"),
+        outcome: "direct".into(),
+        reason: reason.into(),
+        principal: AuthorityPrincipal {
+            actor: Some(appearance.principal().clone()),
+            ..Default::default()
+        },
+        audience: AuthorityAudience::workspace(crate::authorization::WORKSPACE_ID),
+        run_id: None,
+        request_uri: Some(canonical_uri),
+        grant_id: None,
+        request_acceptance: None,
+        slot_use: None,
+        decision_actor: Some(appearance.principal().clone()),
+        decided_at: chrono::Utc::now().timestamp(),
+        appearance_snapshot: Some(appearance),
+    };
+    cairn_db::storage::authority::append_event_conn(conn, &event)
+        .await
+        .map(|_| ())
 }

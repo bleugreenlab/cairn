@@ -20,6 +20,7 @@ pub mod lineage;
 pub mod operator_deliveries;
 pub mod push_keys;
 pub mod relations;
+pub mod remote_lifecycle;
 pub mod scoped_tools;
 pub mod sql;
 pub mod stored_status;

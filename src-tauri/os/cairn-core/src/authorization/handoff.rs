@@ -707,6 +707,7 @@ pub(crate) fn answerer_label(
         // A loopback caller with neither credential: a script, the CLI, an
         // agent shell. It may say who it is; nothing verified it.
         AppearanceTransport::LocalInvoke => "an unverified local caller".to_string(),
+        AppearanceTransport::RemoteClient => "operator via an enrolled device".to_string(),
         AppearanceTransport::Ingress
         | AppearanceTransport::ServedApi
         | AppearanceTransport::StandingServiceRelay => "an unrecognized answerer".to_string(),

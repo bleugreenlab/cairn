@@ -2352,7 +2352,23 @@ pub fn resume_job_from_digest(
     job_id: &str,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
 ) -> Result<Run, String> {
-    force_digest_reseed(WakeCause::Operator, orch, job_id, identity_override, None)
+    resume_job_from_digest_attributed(orch, job_id, identity_override, None)
+}
+
+pub(crate) fn resume_job_from_digest_attributed(
+    orch: &Orchestrator,
+    job_id: &str,
+    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    remote: Option<&cairn_db::remote_lifecycle::RemoteActor>,
+) -> Result<Run, String> {
+    force_digest_reseed(
+        WakeCause::Operator,
+        orch,
+        job_id,
+        identity_override,
+        None,
+        remote,
+    )
 }
 
 pub(crate) fn recover_unresolvable_session_from_digest(
@@ -2365,6 +2381,7 @@ pub(crate) fn recover_unresolvable_session_from_digest(
         job_id,
         None,
         Some(SESSION_UNRESOLVABLE_BOUNDARY_REASON),
+        None,
     )
 }
 
@@ -2374,6 +2391,7 @@ fn force_digest_reseed(
     job_id: &str,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
     reason: Option<&'static str>,
+    remote: Option<&cairn_db::remote_lifecycle::RemoteActor>,
 ) -> Result<Run, String> {
     let owning_db = run_db({
         let dbs = orch.db.clone();
@@ -2400,6 +2418,7 @@ fn force_digest_reseed(
             suppress_user_event: true,
             suppress_self_suspend_note: true,
             supersede_pending_retry: true,
+            remote_action: remote.map(|actor| ("resume_job_from_digest", actor.clone())),
             ..Default::default()
         }),
         ContinuationIntent::ForceDigestReseed {
@@ -2487,7 +2506,25 @@ pub fn continue_job_or_enqueue_as_operator(
         message,
         identity_override,
         request_id,
-        Some(operator),
+        Some((operator, None)),
+        || {},
+    )
+}
+
+pub fn continue_job_or_enqueue_as_remote(
+    orch: &Orchestrator,
+    job_id: &str,
+    message: Option<&str>,
+    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    remote: &cairn_db::remote_lifecycle::RemoteActor,
+) -> Result<Option<Run>, String> {
+    continue_job_or_enqueue_inner(
+        orch,
+        job_id,
+        message,
+        identity_override,
+        None,
+        Some((remote.appearance.principal(), Some(remote))),
         || {},
     )
 }
@@ -2521,7 +2558,10 @@ fn continue_job_or_enqueue_inner(
     message: Option<&str>,
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
     request_id: Option<&str>,
-    operator: Option<&cairn_common::identity::PrincipalRef>,
+    operator: Option<(
+        &cairn_common::identity::PrincipalRef,
+        Option<&cairn_db::remote_lifecycle::RemoteActor>,
+    )>,
     before_resume: impl FnOnce(),
 ) -> Result<Option<Run>, String> {
     if let Some(text) = message.filter(|m| !m.trim().is_empty()) {
@@ -2535,17 +2575,17 @@ fn continue_job_or_enqueue_inner(
             }
         })?;
         match operator {
-            Some(actor) => {
+            Some((actor, remote)) => {
                 let request_id = request_id
                     .map(str::to_owned)
                     .unwrap_or_else(|| ids::mint_child(job_id));
-                crate::messages::queued::enqueue_idempotent_attributed(
+                crate::messages::queued::enqueue_with_operator_provenance(
                     &owning_db,
                     job_id,
                     text,
                     crate::messages::queued::Delivery::Queue,
                     &request_id,
-                    actor,
+                    (actor, remote),
                     None,
                 )?;
             }
@@ -2591,6 +2631,9 @@ fn continue_job_or_enqueue_inner(
         Some(ResumeContext {
             supersede_pending_retry: true,
             goal_reactivation: Some(GoalReactivation::explicit_resume(request_id)),
+            remote_action: operator
+                .and_then(|(_, remote)| remote)
+                .map(|remote| ("continue_job", remote.clone())),
             ..Default::default()
         }),
     )
@@ -2632,6 +2675,7 @@ pub struct ResumeContext {
     pub carried_thread_message_id: Option<String>,
     pub reporter_uri: Option<String>,
     pub expected_head_turn_id: Option<String>,
+    pub remote_action: Option<(&'static str, cairn_db::remote_lifecycle::RemoteActor)>,
 }
 
 pub(crate) const HEAD_MOVED_REFUSAL: &str =
@@ -2882,19 +2926,8 @@ pub(crate) fn continue_automatic_retry(
         None,
         Some(ResumeContext {
             suppress_user_event: true,
-            suppress_self_suspend_note: false,
-            resolving_hold_id: None,
             preclaimed_retry_turn_id: Some(retry_turn_id.to_string()),
-            supersede_pending_retry: false,
-            goal_reactivation: None,
-            preclaimed_successor_turn_id: None,
-            unwind_preclaimed_start_as: None,
-            answers_open_tool_call: false,
-            restart_target_turn_id: None,
-            carried_thread_message_id: None,
-            reporter_uri: None,
-            leave_goal_untouched: false,
-            expected_head_turn_id: None,
+            ..Default::default()
         }),
     )
 }
@@ -3430,6 +3463,13 @@ fn continue_job_launch_locked_inner(
 
     if let Some(refusal) = run_db_borrowed(super::unstarted_node_refusal(&owning_db, job_id))? {
         return Err(refusal);
+    }
+
+    if let Some((action, actor)) = prompt_resume
+        .as_ref()
+        .and_then(|context| context.remote_action.as_ref())
+    {
+        actor.record(&owning_db, job_id, action)?;
     }
 
     if let Some(reason) = run_db_borrowed(crate::orchestrator::wakes::queue_job_refusal(

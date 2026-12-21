@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use cairn_common::identity::PrincipalRef;
+use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 use serde::Serialize;
@@ -44,6 +44,8 @@ pub struct HeadlineCursor {
     pub seen_through_id: i64,
     pub seen_at: i64,
     pub seen_on: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen_appearance: Option<AppearanceSnapshot>,
 }
 
 impl HeadlineCursor {
@@ -57,10 +59,20 @@ fn cursor_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<
         seen_through_id: row.i64(0)?,
         seen_at: row.i64(1)?,
         seen_on: row.opt_text(2)?,
+        seen_appearance: row
+            .opt_text(3)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .map_err(|error| {
+                cairn_core_base::storage::DbError::Row(format!(
+                    "headline_read_cursors.seen_appearance_json: {error}"
+                ))
+            })?,
     })
 }
 
-const CURSOR_SQL: &str = "SELECT seen_through_id, seen_at, seen_on FROM headline_read_cursors
+const CURSOR_SQL: &str =
+    "SELECT seen_through_id, seen_at, seen_on, seen_appearance_json FROM headline_read_cursors
                           WHERE reader = ?1 AND thread_id = ?2";
 
 pub async fn cursor(db: &LocalDb, thread_id: &str) -> Result<Option<HeadlineCursor>, String> {
@@ -149,7 +161,8 @@ impl ReaderCursor {
     }
 }
 
-const PARENT_CURSOR_SQL: &str = "SELECT seen_through_id, seen_at, NULL FROM parent_headline_cursors
+const PARENT_CURSOR_SQL: &str =
+    "SELECT seen_through_id, seen_at, NULL, NULL FROM parent_headline_cursors
                                  WHERE child_thread_id = ?1 AND parent_thread_id = ?2";
 
 pub async fn parent_cursor(
@@ -255,6 +268,18 @@ pub async fn mark_seen(
     on: Option<SeenOn>,
     now: i64,
 ) -> Result<SeenOutcome, String> {
+    mark_seen_with_appearance(db, principal, thread_id, through, on, now, None).await
+}
+
+pub async fn mark_seen_with_appearance(
+    db: &LocalDb,
+    principal: &PrincipalRef,
+    thread_id: &str,
+    through: i64,
+    on: Option<SeenOn>,
+    now: i64,
+    appearance: Option<&AppearanceSnapshot>,
+) -> Result<SeenOutcome, String> {
     match principal {
         PrincipalRef::Human { .. } | PrincipalRef::Machine { .. } => {}
         PrincipalRef::Agent { .. } | PrincipalRef::External { .. } => {
@@ -268,16 +293,24 @@ pub async fn mark_seen(
             cursor: cursor(db, thread_id).await?,
         });
     }
+    if appearance.is_some_and(|appearance| appearance.principal() != principal) {
+        return Err("The headline acknowledgement appearance must identify the reader".to_string());
+    }
+    let appearance = appearance
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| error.to_string())?;
     let (thread, on) = (thread_id.to_string(), on.map(SeenOn::as_str));
     let moved = db
         .write(move |conn| {
             let thread = thread.clone();
+            let appearance = appearance.clone();
             Box::pin(async move {
                 let changed = conn
                     .execute(
                         "INSERT INTO headline_read_cursors
-                                (reader, thread_id, seen_through_id, seen_at, seen_on)
-                         SELECT ?1, ?2, ?3, ?4, ?5
+                                (reader, thread_id, seen_through_id, seen_at, seen_on, seen_appearance_json)
+                         SELECT ?1, ?2, ?3, ?4, ?5, ?6
                           WHERE EXISTS (SELECT 1 FROM threads WHERE id = ?2)
                          ON CONFLICT(thread_id, reader) DO UPDATE SET
                                 seen_through_id = MAX(
@@ -285,9 +318,10 @@ pub async fn mark_seen(
                                     excluded.seen_through_id
                                 ),
                                 seen_at = excluded.seen_at,
-                                seen_on = excluded.seen_on
+                                seen_on = excluded.seen_on,
+                                seen_appearance_json = excluded.seen_appearance_json
                          WHERE excluded.seen_through_id > headline_read_cursors.seen_through_id",
-                        params![OPERATOR_READER, thread.as_str(), through, now, on],
+                        params![OPERATOR_READER, thread.as_str(), through, now, on, appearance.as_deref()],
                     )
                     .await?;
                 Ok(changed > 0)

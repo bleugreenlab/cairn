@@ -61,6 +61,36 @@ pub struct PrResolutionAttribution {
 }
 
 impl PrResolutionAttribution {
+    pub fn remote_client(
+        appearance: &cairn_common::identity::AppearanceSnapshot,
+    ) -> Result<Self, String> {
+        use cairn_common::identity::{
+            Address, AppearanceTransport, VerificationMethod, VerificationStatus,
+        };
+        let evidence = appearance.evidence();
+        let Address::Device { enrollment_id } = &evidence.address else {
+            return Err("The merge requester is not an enrolled remote client.".into());
+        };
+        if evidence.transport != AppearanceTransport::RemoteClient
+            || evidence.verification.method() != VerificationMethod::EnrolledDeviceCredential
+            || evidence.verification.status() != VerificationStatus::Verified
+            || evidence.verification.subject() != Some(enrollment_id.as_str())
+        {
+            return Err("The merge requester is not an enrolled remote client.".into());
+        }
+        Ok(Self {
+            actor_kind: "operator-remote",
+            actor_identity: Some(
+                serde_json::to_string(appearance).map_err(|error| error.to_string())?,
+            ),
+            surface: "remote-client",
+        })
+    }
+
+    pub fn is_remote_check_in(&self) -> bool {
+        self.actor_kind == "operator-remote" && self.surface == "remote-client-check-in"
+    }
+
     pub fn operator_ui() -> Self {
         Self {
             actor_kind: "operator-ui",
@@ -100,6 +130,7 @@ pub fn resolution_actor_label(
 ) -> String {
     match (actor_kind, actor_identity) {
         (Some("operator-ui"), _) => "operator (UI)".to_string(),
+        (Some("operator-remote"), _) => "operator via an enrolled device".to_string(),
         (Some("operator-cli"), _) => "operator (CLI)".to_string(),
         (Some("unjournaled"), _) if surface == Some(GITHUB_OBSERVATION_SURFACE) => {
             "someone outside Cairn (observed on GitHub)".to_string()

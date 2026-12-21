@@ -191,6 +191,54 @@ pub async fn defer(
     created_by: Option<String>,
     dry_run: bool,
 ) -> Result<String, String> {
+    defer_inner(
+        orch,
+        db,
+        job_id,
+        artifact_name,
+        until,
+        created_by,
+        dry_run,
+        None,
+    )
+    .await
+}
+
+pub async fn defer_for_remote_operator(
+    orch: &Orchestrator,
+    job_id: &str,
+    artifact_name: Option<&str>,
+    until: Option<&Value>,
+    appearance: &cairn_common::identity::AppearanceSnapshot,
+) -> Result<String, String> {
+    crate::execution::checkpoints::check_remote_appearance(appearance)?;
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    defer_inner(
+        orch,
+        &db,
+        job_id,
+        artifact_name,
+        until,
+        Some("operator".into()),
+        false,
+        Some(appearance),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn defer_inner(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    artifact_name: Option<&str>,
+    until: Option<&Value>,
+    created_by: Option<String>,
+    dry_run: bool,
+    appearance: Option<&cairn_common::identity::AppearanceSnapshot>,
+) -> Result<String, String> {
     let key = "payload.defer.until";
     let Some(assessed) = assess_until(orch, until, key).await? else {
         return Err(format!(
@@ -262,7 +310,15 @@ pub async fn defer(
     let project_id = db
         .write(move |conn| {
             let (id, ask_id, job_id, issue_id, until_json, created_by) = row.clone();
+            let appearance = appearance.cloned();
             Box::pin(async move {
+                if appearance.is_some()
+                    && !pending_approval_for_job_conn(conn, &job_id)
+                        .await?
+                        .is_some_and(|pending| pending.artifact_id == ask_id)
+                {
+                    return Err(DbError::internal("The artifact no longer awaits deferral"));
+                }
                 conn.execute(
                     "UPDATE ask_conditions
                         SET fired_at = ?1, fired_kind = 'superseded',
@@ -290,6 +346,17 @@ pub async fn defer(
                 .await?;
                 let _ = cairn_db::stored_status::notifications::review_deferred(conn, &ask_id, &id)
                     .await?;
+                if let Some(appearance) = appearance {
+                    crate::execution::checkpoints::record_remote_gate_decision(
+                        conn,
+                        &job_id,
+                        &ask_id,
+                        "artifact_deferred",
+                        "defer",
+                        appearance,
+                    )
+                    .await?;
+                }
                 cairn_core_base::storage::query_opt_text_conn(
                     conn,
                     "SELECT project_id FROM jobs WHERE id = ?1",

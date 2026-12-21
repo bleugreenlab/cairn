@@ -545,24 +545,31 @@ pub async fn consume_operator_act(
     let (scope, proof, expected) = (scope.clone(), proof.clone(), expected.clone());
     db.exclusive(move |conn| {
         let (scope, proof, expected) = (scope.clone(), proof.clone(), expected.clone());
-        Box::pin(async move {
-            let ceremony = consume_for_proof_conn(
-                conn,
-                &scope,
-                &proof,
-                CeremonyPurpose::OperatorAct,
-                chrono::Utc::now().timestamp_millis(),
-            )
-            .await?;
-            if ceremony.context != expected {
-                return Err(refused(
-                    "the security-key ceremony was issued for another act",
-                ));
-            }
-            Ok(())
-        })
+        Box::pin(async move { consume_operator_act_conn(conn, &scope, &proof, &expected).await })
     })
     .await
+}
+
+pub async fn consume_operator_act_conn(
+    conn: &TrackedConnection,
+    scope: &SecurityKeyScope,
+    proof: &KeyProof,
+    expected: &CeremonyContext,
+) -> DbResult<()> {
+    let ceremony = consume_for_proof_conn(
+        conn,
+        scope,
+        proof,
+        CeremonyPurpose::OperatorAct,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
+    if &ceremony.context != expected {
+        return Err(refused(
+            "the security-key ceremony was issued for another act",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

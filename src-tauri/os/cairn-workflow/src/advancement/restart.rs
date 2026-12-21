@@ -66,6 +66,16 @@ pub fn restart_node(
     execution_id: &str,
     recipe_node_id: &str,
 ) -> Result<RestartNodeOutcome, String> {
+    restart_node_attributed(db, defaults, execution_id, recipe_node_id, None)
+}
+
+pub fn restart_node_attributed(
+    db: Arc<LocalDb>,
+    defaults: Arc<dyn ProjectDefaultBranches>,
+    execution_id: &str,
+    recipe_node_id: &str,
+    remote: Option<cairn_db::remote_lifecycle::RemoteActor>,
+) -> Result<RestartNodeOutcome, String> {
     let execution_id = execution_id.to_string();
     let recipe_node_id = recipe_node_id.to_string();
     run_advancement_db(async move {
@@ -73,8 +83,16 @@ pub fn restart_node(
             let defaults = defaults.clone();
             let execution_id = execution_id.clone();
             let recipe_node_id = recipe_node_id.clone();
+            let remote = remote.clone();
             Box::pin(async move {
-                restart_node_conn(conn, &*defaults, &execution_id, &recipe_node_id).await
+                let outcome =
+                    restart_node_conn(conn, &*defaults, &execution_id, &recipe_node_id).await?;
+                if let Some(actor) = remote {
+                    for job in &outcome.created_jobs {
+                        actor.record_conn(conn, &job.id, "restart_node").await?;
+                    }
+                }
+                Ok(outcome)
             })
         })
         .await

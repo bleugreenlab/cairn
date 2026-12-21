@@ -183,6 +183,7 @@ pub async fn insert_operator_thread_message(
     job_id: &str,
     sender_name: &str,
     content: &str,
+    appearance: Option<&cairn_common::identity::AppearanceSnapshot>,
     author: Option<(
         &cairn_common::identity::PrincipalRef,
         Option<&cairn_db::operator_deliveries::OperatorSource>,
@@ -197,6 +198,7 @@ pub async fn insert_operator_thread_message(
                 job_id,
                 principal,
                 source,
+                appearance,
             }
         }
         None => OperatorInput::Unverified { job_id },
@@ -221,6 +223,7 @@ enum OperatorInput<'a> {
         job_id: &'a str,
         principal: &'a cairn_common::identity::PrincipalRef,
         source: Option<&'a cairn_db::operator_deliveries::OperatorSource>,
+        appearance: Option<&'a cairn_common::identity::AppearanceSnapshot>,
     },
     Unverified {
         job_id: &'a str,
@@ -272,15 +275,21 @@ async fn insert_message_row(
     let sender_run_id = sender_run_id.map(str::to_string);
     let sender_name = sender_name.to_string();
     let content = content.to_string();
-    let appearance_json = stamp.map(|stamp| stamp.appearance_json.clone());
-    let label = stamp.map(|stamp| stamp.label.clone());
+    let mut appearance_json = stamp.map(|stamp| stamp.appearance_json.clone());
+    let mut label = stamp.map(|stamp| stamp.label.clone());
     let (operator_job_id, operator_payload, operator_provenance) = match operator_input {
         None => (None, None, None),
         Some(OperatorInput::Attributed {
             job_id,
             principal,
             source,
+            appearance,
         }) => {
+            if let Some(appearance) = appearance {
+                appearance_json =
+                    Some(serde_json::to_string(appearance).map_err(|e| e.to_string())?);
+                label = Some(sender_name.clone());
+            }
             let provenance =
                 serde_json::json!({"kind":"operator","surface":"thread","principal":principal})
                     .to_string();

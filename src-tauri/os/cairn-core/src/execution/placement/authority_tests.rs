@@ -665,6 +665,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
             principal: PrincipalRef::Machine {
                 device_id: "fixture".into(),
             },
+            appearance: None,
             revision: 1,
         },
     )
@@ -1867,6 +1868,7 @@ async fn approve_direction(orch: &Orchestrator, statement: &str) {
             principal: PrincipalRef::Machine {
                 device_id: "fixture".into(),
             },
+            appearance: None,
             revision: 1,
         },
     )

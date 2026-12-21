@@ -11,6 +11,7 @@ use super::PrResolutionAttribution;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Requester {
     Queued,
+    RemoteCheckIn,
     Operator,
     Direct,
 }
@@ -21,16 +22,37 @@ pub(super) fn requester(attribution: Option<&PrResolutionAttribution>) -> Reques
         Some(a) if a.actor_kind == "internal" && a.surface == "recipe-merge-action" => {
             Requester::Queued
         }
-        Some(a) if a.actor_kind == "operator-ui" => Requester::Operator,
+        Some(a) if a.is_remote_check_in() => Requester::RemoteCheckIn,
+        Some(a) if matches!(a.actor_kind, "operator-ui" | "operator-remote") => Requester::Operator,
         _ => Requester::Direct,
     }
 }
 
+const REMOTE_REQUESTER_PREFIX: &str = "remote-client:";
+
 fn requester_ref(attribution: &PrResolutionAttribution) -> String {
-    attribution
-        .actor_identity
-        .clone()
-        .unwrap_or_else(|| attribution.surface.to_string())
+    match attribution.actor_identity.as_deref() {
+        Some(identity) if attribution.is_remote_check_in() => {
+            format!("{REMOTE_REQUESTER_PREFIX}{identity}")
+        }
+        Some(identity) => identity.to_owned(),
+        None => attribution.surface.to_owned(),
+    }
+}
+
+pub(super) fn remote_queue_requester(authorization: &str) -> Option<PrResolutionAttribution> {
+    let appearance = authorization
+        .strip_prefix("merge:")?
+        .strip_prefix(REMOTE_REQUESTER_PREFIX)?;
+    let mut values = serde_json::Deserializer::from_str(appearance)
+        .into_iter::<cairn_common::identity::AppearanceSnapshot>();
+    let snapshot = values.next()?.ok()?;
+    if !appearance.get(values.byte_offset()..)?.starts_with(';') {
+        return None;
+    }
+    let mut attribution = PrResolutionAttribution::remote_client(&snapshot).ok()?;
+    attribution.surface = "remote-client-check-in";
+    Some(attribution)
 }
 
 pub(super) enum Route {
@@ -46,12 +68,29 @@ pub(super) async fn route(
     attribution: Option<&PrResolutionAttribution>,
     precondition: Option<MergePrecondition>,
 ) -> Route {
-    let Some(issue_id) = merge_context.issue_id.as_deref() else {
-        return Route::Land;
+    let requester = requester(attribution);
+    let remote_check_in = requester == Requester::RemoteCheckIn;
+    let refuse = |reason: String| {
+        Route::Answered(Err(format!("Not checked in to the merge queue: {reason}.")))
     };
-    match requester(attribution) {
+    let Some(issue_id) = merge_context.issue_id.as_deref() else {
+        return if remote_check_in {
+            refuse("the pull request belongs to no issue".into())
+        } else {
+            Route::Land
+        };
+    };
+    match requester {
         Requester::Direct => Route::Land,
         Requester::Operator => {
+            if attribution.is_some_and(|a| a.actor_kind == "operator-remote")
+                && merge_context.target_branch == resolved_default
+            {
+                match remote_check_in_gate(db, &merge_context.project_id).await {
+                    Ok(super::merge::BaseMergeGate::Disabled) => {}
+                    _ => return Route::Land,
+                }
+            }
             ingress::withdraw_issue_logged(
                 orch,
                 &merge_context.project_id,
@@ -62,12 +101,31 @@ pub(super) async fn route(
             .await;
             Route::Land
         }
-        Requester::Queued => {
+        Requester::Queued | Requester::RemoteCheckIn => {
             if merge_context.target_branch != resolved_default {
-                return Route::Land;
+                return if remote_check_in {
+                    refuse(format!(
+                        "the pull request does not target `{resolved_default}`"
+                    ))
+                } else {
+                    Route::Land
+                };
+            }
+            if remote_check_in {
+                match remote_check_in_gate(db, &merge_context.project_id).await {
+                    Ok(super::merge::BaseMergeGate::RequiresHumanApproval { .. }) => {
+                        return Route::Land
+                    }
+                    Ok(super::merge::BaseMergeGate::Disabled) => {}
+                    Ok(super::merge::BaseMergeGate::Unavailable(reason)) | Err(reason) => {
+                        return refuse(reason)
+                    }
+                    Ok(super::merge::BaseMergeGate::NotApplicable) => unreachable!(),
+                }
             }
             let open = match ingress::queue_open(orch, &merge_context.project_id).await {
                 Ok(open) => open,
+                Err(why) if remote_check_in => return refuse(why),
                 Err(why) => {
                     log::debug!(
                         "merge of {}: the merge queue is not open, landing directly: {why}",
@@ -96,6 +154,17 @@ pub(super) async fn route(
     }
 }
 
+async fn remote_check_in_gate(
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<super::merge::BaseMergeGate, String> {
+    let stored = load_stored_base_merge_policy(db, project_id).await?;
+    Ok(super::merge::enforce_human_base_merge_policy(
+        &HumanBaseMergePolicyReadState::from_stored(&stored),
+        true,
+    ))
+}
+
 async fn check_in(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -110,6 +179,11 @@ async fn check_in(
         .as_deref()
         .ok_or("the pull request belongs to no issue")?;
     let authorized = ingress::authorize(orch, db, &merge_context.project_id, issue_id).await?;
+    if attribution.is_remote_check_in()
+        && authorized.submission.head.branch != merge_context.source_branch
+    {
+        return Err("the current submission belongs to a different source branch".into());
+    }
     let head = authorized.head().to_string();
     ingress::branch_gates_clear(orch, &authorized, &open.queue_lanes).await?;
     let mut authorization = authorized.merge_authorization(&requester_ref(attribution));
@@ -467,6 +541,115 @@ mod tests {
         let entry = queue::get_entry(db, &entry.id).await.unwrap().unwrap();
         assert_eq!(entry.state, queue::EntryState::Withdrawn);
         assert_eq!(entry.state_reason.as_deref(), Some("filer_requested"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_merge_and_check_in_cannot_land_without_the_phone() {
+        use super::super::merge::{check_in_pr_for_remote_operator, merge_pr_for_operator};
+        use cairn_common::identity::*;
+
+        let db = migrated_db().await;
+        cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job(&db).await;
+        let orch = test_orchestrator(db, MockGitClient::new());
+        let db = &orch.db.local;
+        db.execute(
+            "UPDATE projects SET human_base_merge_policy = ?1 WHERE id = ?2",
+            (
+                r#"{"version":1,"state":"enabled","approval_enrollment_id":"cae_phone"}"#,
+                PROJECT,
+            ),
+        )
+        .await
+        .unwrap();
+        let verification = VerificationRecord::new(
+            VerificationMethod::EnrolledDeviceCredential,
+            VerificationStatus::Verified,
+            Some("cairn-remote-gui".into()),
+            Some("remote-test".into()),
+            Some("1".into()),
+            Some(CredentialRef::new("remote-client:remote-test").unwrap()),
+            VerificationStrength::new("device_holder_proof").unwrap(),
+            1,
+            vec![ProofAlgorithm::P256EcdsaSha256],
+        )
+        .unwrap();
+        let appearance = AppearanceSnapshot::new(
+            PrincipalRef::Machine {
+                device_id: "minting-desktop".into(),
+            },
+            AppearanceEvidence::new(
+                AppearanceTransport::RemoteClient,
+                Address::Device {
+                    enrollment_id: "remote-test".into(),
+                },
+                verification,
+                1,
+                None,
+            )
+            .unwrap(),
+            vec![],
+            None,
+        )
+        .unwrap();
+
+        let mut queue_actor = PrResolutionAttribution::remote_client(&appearance).unwrap();
+        queue_actor.surface = "remote-client-check-in";
+        let queue_authorization = format!(
+            "merge:{};reviewless:exec-pr-node",
+            requester_ref(&queue_actor)
+        );
+        assert_eq!(
+            remote_queue_requester(&queue_authorization),
+            Some(queue_actor)
+        );
+
+        for check_in in [false, true] {
+            let refused = if check_in {
+                check_in_pr_for_remote_operator(&orch, "builder-job", &appearance).await
+            } else {
+                let actor = PrResolutionAttribution::remote_client(&appearance).unwrap();
+                merge_pr_for_operator(&orch, "builder-job", None, Some(actor)).await
+            };
+            assert!(refused.is_err(), "{refused:?}");
+            let decisions = db
+                .query_all(
+                    "SELECT authority_decision_json, human_appearance_json FROM merge_attempt_events
+                     WHERE merge_request_id = 'mr-pr-node' AND state = 'approval_required'
+                       AND EXISTS (
+                           SELECT 1 FROM merge_attempt_events e
+                           WHERE e.attempt_id = merge_attempt_events.attempt_id
+                             AND e.sequence = 1
+                             AND e.state IN ('policy_unavailable', 'failed')
+                       )",
+                    (),
+                    |row| Ok((row.text(0)?, row.opt_text(1)?)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(decisions.len(), if check_in { 2 } else { 1 }, "{refused:?}");
+            for (decision, phone) in decisions {
+                let actor: serde_json::Value = serde_json::from_str(&decision).unwrap();
+                assert_eq!(actor["legacyActorKind"], "operator-remote");
+                let requester: AppearanceSnapshot =
+                    serde_json::from_str(actor["legacyActorIdentity"].as_str().unwrap()).unwrap();
+                assert_eq!(requester, appearance);
+                assert!(phone.is_none());
+            }
+        }
+        assert!(queue::active_entry_for_issue(db, ISSUE)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT status FROM merge_requests WHERE id = 'mr-pr-node'",
+                ()
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("open")
+        );
     }
 
     #[test]

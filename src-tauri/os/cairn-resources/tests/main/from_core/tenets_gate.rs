@@ -155,6 +155,7 @@ async fn answer_at(
             verdict,
             comment: comment.map(str::to_string),
             principal: human(),
+            appearance: None,
             revision,
         },
     )

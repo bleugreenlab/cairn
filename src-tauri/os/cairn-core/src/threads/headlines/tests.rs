@@ -193,7 +193,13 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
         ],
     )
     .await;
-    let moved = mark_seen(&db, &operator(), thread, 2, Some(SeenOn::Desktop), 100)
+    let human = PrincipalRef::Human {
+        issuer: "test".into(),
+        subject: "operator".into(),
+        organization: None,
+    };
+    let appearance = crate::tenets::testing::remote_appearance(human.clone());
+    let moved = mark_seen_with_appearance(&db, &human, thread, 2, None, 100, Some(&appearance))
         .await
         .unwrap();
     assert!(moved.moved);
@@ -202,7 +208,8 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
         Some(HeadlineCursor {
             seen_through_id: 2,
             seen_at: 100,
-            seen_on: Some("desktop".into())
+            seen_on: None,
+            seen_appearance: Some(appearance),
         })
     );
 
@@ -217,7 +224,9 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
     let ahead = mark_seen(&db, &operator(), thread, 99, Some(SeenOn::Ios), 300)
         .await
         .unwrap();
-    assert_eq!(ahead.cursor.as_ref().unwrap().seen_through_id, 3);
+    let ahead = ahead.cursor.unwrap();
+    assert_eq!(ahead.seen_through_id, 3);
+    assert_eq!(ahead.seen_appearance, None);
     lines(thread, &[("2026-11-10T04:00:00Z", "Four.", FAR)]).await;
     let fresh = merged_with(&db, Some("alpha"), true, None).await;
     assert_eq!(shape(&fresh), [("alpha".to_string(), 4, false)]);

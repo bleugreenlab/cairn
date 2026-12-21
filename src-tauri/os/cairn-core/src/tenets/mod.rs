@@ -78,6 +78,38 @@ pub mod testing {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn remote_appearance(principal: PrincipalRef) -> AppearanceSnapshot {
+        use cairn_common::identity::{
+            Address, AppearanceEvidence, AppearanceTransport, CredentialRef, ProofAlgorithm,
+            VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
+        };
+
+        let verification = VerificationRecord::new(
+            VerificationMethod::EnrolledDeviceCredential,
+            VerificationStatus::Verified,
+            Some("cairn-remote-gui".into()),
+            Some("test-enrollment".into()),
+            Some("2".into()),
+            Some(CredentialRef::new("remote-client:test-enrollment").unwrap()),
+            VerificationStrength::new("device_holder_proof").unwrap(),
+            10,
+            vec![ProofAlgorithm::P256EcdsaSha256],
+        )
+        .unwrap();
+        let evidence = AppearanceEvidence::new(
+            AppearanceTransport::RemoteClient,
+            Address::Device {
+                enrollment_id: "test-enrollment".into(),
+            },
+            verification,
+            10,
+            None,
+        )
+        .unwrap();
+        AppearanceSnapshot::new(principal, evidence, Vec::new(), None).unwrap()
+    }
+
     pub fn by(verdict: Verdict, principal: PrincipalRef) -> Answer {
         at_revision(verdict, principal, 1)
     }
@@ -87,6 +119,7 @@ pub mod testing {
             verdict,
             comment: None,
             principal,
+            appearance: None,
             revision,
         }
     }
@@ -215,7 +248,7 @@ pub mod testing {
     }
 }
 
-use cairn_common::identity::PrincipalRef;
+use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use serde::{Deserialize, Serialize};
 
 use cairn_core_base::services::EventEmitter;
@@ -480,6 +513,8 @@ pub struct TenetRow {
     pub verdict: Option<Verdict>,
     pub comment: Option<String>,
     pub answered_by: Option<PrincipalRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_appearance: Option<AppearanceSnapshot>,
     pub answer_source: Option<AnswerSource>,
     pub answered_at: Option<i64>,
     pub supersedes: Vec<i64>,

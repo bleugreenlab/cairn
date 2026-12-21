@@ -92,6 +92,10 @@ pub enum DispatchOrigin {
     /// after the invoke presented the desktop operator credential, which the
     /// native proxy attaches for the main webview alone.
     DesktopOperator,
+    EnrolledRemoteClient {
+        enrollment_id: String,
+        principal: Box<crate::identity::PrincipalRef>,
+    },
     /// A node's or task's terminal or REPL, named by the relay that carried its
     /// call. It speaks for its job rather than for one run: the dispatcher
     /// resolves the job's live run, or between turns its head run, before any
@@ -244,6 +248,7 @@ impl CallbackRequest {
                 | DispatchOrigin::RelayedRunLessProcess(_)
                 | DispatchOrigin::RelayedJobProcess(_)
                 | DispatchOrigin::DesktopOperator
+                | DispatchOrigin::EnrolledRemoteClient { .. }
                 | DispatchOrigin::ApiClient(_)
                 | DispatchOrigin::StandingService { .. },
             )

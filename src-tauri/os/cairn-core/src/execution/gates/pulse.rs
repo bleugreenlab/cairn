@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(execution(&env, 2).await.1, "held");
         assert_eq!(execution(&env, 3).await.1, "held");
 
-        crate::execution::checkpoints::confirm_artifact(&env.orch, &env.db, &reporter, None)
+        crate::execution::checkpoints::confirm_artifact(&env.orch, &env.db, &reporter, None, None)
             .await
             .unwrap();
         env.db

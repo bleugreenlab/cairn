@@ -16,8 +16,8 @@ pub(crate) use cairn_workflow::advancement::{
 pub use cairn_workflow::advancement::{
     create_jobs_for_new_nodes, find_ready_action_nodes, find_ready_condition_nodes,
     is_action_node_ready, recompute_execution_jobs_conn, recompute_job_status_conn,
-    reconcile_removed_nodes, restart_node, JobStatusChange, RecomputeOutcome,
-    RemovedNodesReconcile, RestartNodeOutcome,
+    reconcile_removed_nodes, restart_node, restart_node_attributed, JobStatusChange,
+    RecomputeOutcome, RemovedNodesReconcile, RestartNodeOutcome,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use recompute::warm_provider_run_testing;

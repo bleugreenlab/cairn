@@ -112,8 +112,13 @@ async fn landed(
         }
         return Ok(());
     }
-    let attribution =
-        PrResolutionAttribution::internal(MERGE_QUEUE_SURFACE, format!("merge-queue:{batch_id}"));
+    let attribution = super::merge_queue_ingress::remote_queue_requester(&entry.authorization_ref)
+        .unwrap_or_else(|| {
+            PrResolutionAttribution::internal(
+                MERGE_QUEUE_SURFACE,
+                format!("merge-queue:{batch_id}"),
+            )
+        });
     super::resolution::resolve_pr_node_reporting(
         orch,
         &owner_job,

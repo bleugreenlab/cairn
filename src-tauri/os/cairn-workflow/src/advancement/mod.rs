@@ -51,7 +51,7 @@ pub use recompute::{
     settle_stranded_jobs, sweep_execution_jobs_conn, ChangeCause, JobStatusChange,
     RecomputeOutcome,
 };
-pub use restart::{restart_node, RestartNodeOutcome};
+pub use restart::{restart_node, restart_node_attributed, RestartNodeOutcome};
 pub use snapshot_edit::{
     cancel_job_conn, close_job_sessions_conn, reconcile_removed_nodes,
     reconcile_removed_nodes_conn, RemovedNodesReconcile, SessionCloseReason,

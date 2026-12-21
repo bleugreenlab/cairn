@@ -436,6 +436,165 @@ pub async fn claim_operator_act(
     template: &AppearanceSnapshot,
     encode: impl FnOnce(&CeremonyId, i64, i64) -> Result<cairn_common::operator_act::EncodedAct, String>,
 ) -> Result<AppearanceSnapshot, Refusal> {
+    let (verified, context) =
+        verify_operator_act(db, scope, command, presented, template, encode).await?;
+    ceremonies::consume_operator_act(db, scope, &verified.proof, &context)
+        .await
+        .map_err(|error| Refusal::Refused(error.to_string()))?;
+    Ok(verified.appearance)
+}
+
+pub const REMOTE_CLIENT_ENROLL_COMMAND: &str = "remote_client_enroll";
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RemoteClientEnrollmentIntent {
+    pub display_name: String,
+    pub key_fingerprint: Option<String>,
+    pub grant_expires_at: i64,
+}
+
+impl RemoteClientEnrollmentIntent {
+    pub fn encode(
+        &self,
+        scope: &SecurityKeyScope,
+        principal: &PrincipalRef,
+        id: &CeremonyId,
+        issued: i64,
+        expires: i64,
+    ) -> Result<cairn_common::operator_act::EncodedAct, String> {
+        use cairn_common::operator_act::{encode, Audience, Challenge, OperatorAct};
+        if self.display_name.trim().is_empty()
+            || self.display_name.len() > 80
+            || self.display_name.chars().any(char::is_control)
+            || self.key_fingerprint.as_ref().is_some_and(|key| {
+                key.len() != 64
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            || self.grant_expires_at <= issued / 1000
+            || self.grant_expires_at > issued / 1000 + 600
+        {
+            return Err("Invalid remote GUI enrollment intent".into());
+        }
+        let nonce = id
+            .as_str()
+            .strip_prefix("skc_")
+            .and_then(|suffix| suffix.as_bytes().try_into().ok())
+            .ok_or("Invalid ceremony nonce")?;
+        let key = self
+            .key_fingerprint
+            .as_deref()
+            .unwrap_or("not yet supplied");
+        let expiry = self.grant_expires_at.to_string();
+        encode(
+            &OperatorAct::RemoteClientEnroll {
+                display_name: &self.display_name,
+                key_fingerprint: self.key_fingerprint.as_deref(),
+                grant_expiry: &expiry,
+                principal: &serde_json::to_string(principal).map_err(|error| error.to_string())?,
+            },
+            Audience {
+                installation_id: scope.installation_id(),
+                rp_id: cairn_common::security_key::RP_ID,
+            },
+            Challenge {
+                nonce,
+                issued_at_ms: u64::try_from(issued).map_err(|error| error.to_string())?,
+                expires_at_ms: u64::try_from(expires).map_err(|error| error.to_string())?,
+            },
+            &format!(
+                "Enroll remote GUI device {} (key SHA-256: {key}, expires at Unix time {expiry})",
+                self.display_name
+            ),
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+pub async fn mint_remote_client_grant(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    presented: &PresentedProof,
+    template: &AppearanceSnapshot,
+    intent: &RemoteClientEnrollmentIntent,
+    runner_device_id: &str,
+) -> Result<String, Refusal> {
+    let principal = template.principal();
+    use base64::Engine;
+    use cairn_db::turso::params;
+    let (verified, context) = verify_operator_act(
+        db,
+        scope,
+        REMOTE_CLIENT_ENROLL_COMMAND,
+        presented,
+        template,
+        |id, issued, expires| intent.encode(scope, principal, id, issued, expires),
+    )
+    .await?;
+    let principal =
+        serde_json::to_string(principal).map_err(|error| Refusal::Refused(error.to_string()))?;
+    let approval = serde_json::to_string(&verified.appearance)
+        .map_err(|error| Refusal::Refused(error.to_string()))?;
+    let mut bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    let grant = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let hash = format!("{:x}", Sha256::digest(grant.as_bytes()));
+    let runner = runner_device_id.to_owned();
+    let scope = scope.clone();
+    let intent = intent.clone();
+    let created = db
+        .exclusive(move |conn| {
+            let (scope, proof, context) = (scope.clone(), verified.proof.clone(), context.clone());
+            let (hash, principal, runner, intent, approval) = (
+                hash.clone(), principal.clone(), runner.clone(), intent.clone(), approval.clone(),
+            );
+            Box::pin(async move {
+                let now = chrono::Utc::now().timestamp();
+                if intent.grant_expires_at <= now {
+                    return Ok(false);
+                }
+                ceremonies::consume_operator_act_conn(conn, &scope, &proof, &context).await?;
+                conn.execute(
+                    "INSERT INTO executor_enrollment_grants
+                     (token_hash, device_kind, runner_device_id, expires_at, created_at,
+                      enrolling_principal, remote_display_name, remote_key_fingerprint, remote_enrollment_approval)
+                     VALUES (?1, 'remote_client', ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        hash,
+                        runner,
+                        intent.grant_expires_at,
+                        now,
+                        principal,
+                        intent.display_name,
+                        intent.key_fingerprint,
+                        approval
+                    ],
+                )
+                .await?;
+                Ok(true)
+            })
+        })
+        .await
+        .map_err(|error| Refusal::Refused(error.to_string()))?;
+    if !created {
+        return Err(Refusal::Refused(
+            "Remote GUI enrollment grant expired".into(),
+        ));
+    }
+    db.remote_client_changed();
+    Ok(grant)
+}
+
+async fn verify_operator_act(
+    db: &LocalDb,
+    scope: &SecurityKeyScope,
+    command: &str,
+    presented: &PresentedProof,
+    template: &AppearanceSnapshot,
+    encode: impl FnOnce(&CeremonyId, i64, i64) -> Result<cairn_common::operator_act::EncodedAct, String>,
+) -> Result<(VerifiedAct, CeremonyContext), Refusal> {
     desktop_template(template).map_err(Refusal::Refused)?;
     let id = CeremonyId::parse(presented.ceremony_id())
         .ok_or_else(|| Refusal::Refused(NOT_A_CEREMONY.into()))?;
@@ -456,10 +615,7 @@ pub async fn claim_operator_act(
     }
 
     let verified = verify_ceremony(db, scope, id, &ceremony, presented, template).await?;
-    ceremonies::consume_operator_act(db, scope, &verified.proof, &ceremony.context)
-        .await
-        .map_err(|error| Refusal::Refused(error.to_string()))?;
-    Ok(verified.appearance)
+    Ok((verified, ceremony.context))
 }
 
 /// A verified, not yet consumed, key assertion for one act.

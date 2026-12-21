@@ -112,16 +112,18 @@ async fn a_statement_and_rationale_at_their_caps_are_proposed_and_read_back() {
     assert_eq!(bare.rationale, None);
 }
 #[tokio::test]
-async fn yes_approves_the_statement_and_records_the_signed_in_person() {
+async fn yes_approves_the_statement_and_records_the_answerers_appearance() {
     let db = fixture("tenets-yes.db").await;
     let tenet = propose_ok(&db, &design(), proposal("  X is done via Y, not Z.  ")).await;
     assert_eq!(tenet.statement, "X is done via Y, not Z.");
     assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 1);
 
+    let appearance = remote_appearance(human());
     let answered = answer_with(
         &db,
         tenet.number,
         Answer {
+            appearance: Some(appearance.clone()),
             comment: Some("  Y is cheaper  ".into()),
             ..by(Verdict::Yes, human())
         },
@@ -136,6 +138,7 @@ async fn yes_approves_the_statement_and_records_the_signed_in_person() {
 
     let view = view(&db, tenet.number).await;
     assert_eq!(view.row.statement, "X is done via Y, not Z.");
+    assert_eq!(view.row.answer_appearance, Some(appearance));
     assert_eq!(view.uri, "cairn://p/prj/tenets/1");
     assert_eq!(pending_count(&db, PROJECT).await.unwrap(), 0);
 
@@ -894,9 +897,17 @@ async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
         .unwrap_err();
     assert!(stale.contains("reworded again"), "{stale}");
 
-    let answered = answer_with(&db, 1, at_revision(Verdict::Yes, human(), 3))
-        .await
-        .unwrap();
+    let appearance = remote_appearance(human());
+    let answered = answer_with(
+        &db,
+        1,
+        Answer {
+            appearance: Some(appearance.clone()),
+            ..at_revision(Verdict::Yes, human(), 3)
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(answered.rewording, Some(3));
     let after = view(&db, 1).await;
     assert_eq!(after.row.statement, "Ship on Tuesdays.");
@@ -921,6 +932,8 @@ async fn an_approved_rewording_waits_for_the_operator_on_the_same_number() {
         ]
     );
     assert_eq!(after.revisions[2].verdict, Some(Verdict::Yes));
+    assert_eq!(after.row.answer_appearance, None);
+    assert_eq!(after.revisions[2].answer_appearance, Some(appearance));
     assert_eq!(after.revisions[3].adopted_revision, Some(3));
     assert_eq!(after.revisions[3].reason.as_deref(), Some("shorter"));
     assert!(

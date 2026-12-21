@@ -2310,6 +2310,7 @@ async fn a_replay_embeds_the_old_wording_apart_from_the_live_vector() {
         verdict: crate::tenets::Verdict::Yes,
         comment: None,
         principal: human.clone(),
+        appearance: None,
         revision,
     };
     crate::tenets::answer(&db, &emitter, 20, "p", 1, answer(1))

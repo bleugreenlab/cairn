@@ -4,9 +4,7 @@ use crate::models::{
     CreateIssue, Issue, IssueAttention, IssueProgress, IssueStatus, Label, UpdateIssue,
 };
 use crate::transitions::Resolution;
-#[cfg(test)]
-use cairn_common::identity::AppearanceSnapshot;
-use cairn_common::identity::PrincipalRef;
+use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 use cairn_common::ids;
 #[cfg(test)]
 use cairn_core_base::issues::authorship::decode_issue_authorship;
@@ -684,7 +682,16 @@ pub async fn update(
     db: &LocalDb,
     clock: &dyn Clock,
     input: UpdateIssue,
+    remote_editor: Option<(&AppearanceSnapshot, &str)>,
 ) -> Result<Issue, CairnError> {
+    let provenance = remote_editor
+        .map(|(appearance, label)| {
+            serde_json::to_string(appearance)
+                .map(|json| (ids::mint_child(&input.id), label.to_owned(), json))
+                .map_err(|error| DbError::internal(error.to_string()))
+        })
+        .transpose()
+        .map_err(CairnError::from)?;
     let UpdateIssue {
         id,
         title,
@@ -702,6 +709,7 @@ pub async fn update(
         let description = description.clone();
         let backend_value = backend_value.clone();
         let label_ids = label_ids.clone();
+        let provenance = provenance.clone();
         Box::pin(async move {
             conn.execute(
                 "UPDATE issues
@@ -728,7 +736,17 @@ pub async fn update(
                     .await
                     .map_err(DbError::Row)?;
             }
-            load_conn(conn, &id).await
+            let issue = load_conn(conn, &id).await?;
+            if let Some((edit_id, label, appearance)) = provenance {
+                conn.execute(
+                    "INSERT INTO issue_edit_provenance
+                     (id, issue_id, actor_label, appearance_snapshot_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![edit_id, id, label, appearance, now],
+                )
+                .await?;
+            }
+            Ok(issue)
         })
     })
     .await

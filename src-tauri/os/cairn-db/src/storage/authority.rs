@@ -870,18 +870,24 @@ fn event_from_row(row: &crate::turso::Row) -> DbResult<AuthorizationEventRecord>
 }
 
 pub async fn append_event(db: &LocalDb, event: NewAuthorizationEvent) -> DbResult<String> {
+    db.write(|conn| {
+        let event = event.clone();
+        Box::pin(async move { append_event_conn(conn, &event).await })
+    })
+    .await
+}
+
+pub async fn append_event_conn(
+    conn: &super::TrackedConnection,
+    event: &NewAuthorizationEvent,
+) -> DbResult<String> {
     if event.outcome == "request_accepted" || event.request_acceptance.is_some() {
         return Err(DbError::internal(
             "request_accepted may only be written by transactional request acceptance",
         ));
     }
     let id = uuid::Uuid::new_v4().to_string();
-    db.write(|conn| {
-        let id = id.clone();
-        let event = event.clone();
-        Box::pin(async move { insert_event_conn(conn, &id, &event).await })
-    })
-    .await
+    insert_event_conn(conn, &id, event).await
 }
 
 pub const REQUEST_ACCEPTANCE_REASON: &str = "operator_request_acceptance";

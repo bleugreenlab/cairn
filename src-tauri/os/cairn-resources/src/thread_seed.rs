@@ -3659,6 +3659,7 @@ mod tests {
             }),
             comment: None,
             answered_by: None,
+            answer_appearance: None,
             answer_source: answered.then_some(AnswerSource::Device),
             answered_at: answered.then_some(1_700_000_000 + number),
             supersedes: Vec::new(),

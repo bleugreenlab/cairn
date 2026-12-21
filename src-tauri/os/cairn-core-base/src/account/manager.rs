@@ -506,8 +506,7 @@ async fn upsert_account(db: &DbState, account: DbAccount) -> Result<(), String> 
             })
         })
         .await
-        .map_err(|error| account_db_error("Failed to upsert account", error))?;
-    Ok(())
+        .map_err(|error| account_db_error("Failed to upsert account", error))
 }
 
 async fn delete_account(db: &DbState) -> Result<(), String> {
@@ -519,8 +518,7 @@ async fn delete_account(db: &DbState) -> Result<(), String> {
             })
         })
         .await
-        .map_err(|error| account_db_error("Failed to delete account", error))?;
-    Ok(())
+        .map_err(|error| account_db_error("Failed to delete account", error))
 }
 
 async fn get_account_connection(db: &DbState) -> Result<Option<AccountConnection>, String> {

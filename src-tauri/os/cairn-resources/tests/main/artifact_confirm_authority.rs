@@ -549,3 +549,114 @@ async fn a_reopened_gate_keeps_its_review_actions_after_pr_open() {
         assert!(!read.contains("## Pull Request"), "{read}");
     }
 }
+
+#[tokio::test]
+async fn remote_plan_decisions_pin_confirmation_and_store_the_enrolled_appearance() {
+    use cairn_common::identity::{
+        Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
+        PrincipalRef, ProofAlgorithm, VerificationMethod, VerificationRecord, VerificationStatus,
+        VerificationStrength,
+    };
+    use cairn_core::internal::execution::{
+        checkpoints::{confirm_gated_artifact_as, ConfirmTarget, Confirmer},
+        gates::ask_conditions,
+    };
+
+    let (_temp, db, orch) = fixture(Filing {
+        parent_issue: None,
+        parent_thread: None,
+        creator_job: None,
+    })
+    .await;
+    let enrollment_id = "remote-device";
+    let at = 1_800_000_000_000;
+    let principal = PrincipalRef::Machine {
+        device_id: "desktop-device".into(),
+    };
+    let verification = VerificationRecord::new(
+        VerificationMethod::EnrolledDeviceCredential,
+        VerificationStatus::Verified,
+        Some("cairn-remote-gui".into()),
+        Some(enrollment_id.into()),
+        Some("1".into()),
+        Some(CredentialRef::new(format!("remote-client:{enrollment_id}")).unwrap()),
+        VerificationStrength::new("device_holder_proof").unwrap(),
+        at,
+        vec![ProofAlgorithm::P256EcdsaSha256],
+    )
+    .unwrap();
+    let evidence = AppearanceEvidence::new(
+        AppearanceTransport::RemoteClient,
+        Address::Device {
+            enrollment_id: enrollment_id.into(),
+        },
+        verification,
+        at,
+        None,
+    )
+    .unwrap();
+    let appearance = AppearanceSnapshot::new(principal.clone(), evidence, vec![], None).unwrap();
+    let confirmer = Confirmer::RemoteOperator(Box::new(appearance.clone()));
+    let job = "job-planner";
+
+    for target in [
+        ConfirmTarget::default(),
+        ConfirmTarget {
+            artifact_id: Some("stale-plan".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(confirm_gated_artifact_as(&orch, job, &confirmer, target)
+            .await
+            .is_err());
+    }
+    assert!(!plan_confirmed(&db).await);
+
+    ask_conditions::defer_for_remote_operator(
+        &orch,
+        job,
+        Some("plan"),
+        Some(&serde_json::json!([{"fact": "clock", "notBefore": "2099-01-01T00:00:00Z"}])),
+        &appearance,
+    )
+    .await
+    .unwrap();
+    assert!(!plan_confirmed(&db).await);
+    confirm_gated_artifact_as(
+        &orch,
+        job,
+        &confirmer,
+        ConfirmTarget {
+            artifact_id: Some("artifact-plan".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(plan_confirmed(&db).await);
+
+    let events = cairn_db::storage::authority::list_events(&db, "default", 10)
+        .await
+        .unwrap();
+    let decisions: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.reason.as_str(),
+                "artifact_confirmed" | "artifact_deferred"
+            )
+        })
+        .collect();
+    assert_eq!(
+        decisions
+            .iter()
+            .map(|event| event.reason.as_str())
+            .collect::<Vec<_>>(),
+        ["artifact_confirmed", "artifact_deferred"]
+    );
+    for decision in decisions {
+        assert_eq!(decision.decision_actor.as_ref(), Some(&principal));
+        assert_eq!(decision.appearance_snapshot.as_ref(), Some(&appearance));
+        assert!(decision.summary.contains("artifact-plan"));
+    }
+}

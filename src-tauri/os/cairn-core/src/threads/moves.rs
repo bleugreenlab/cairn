@@ -576,8 +576,11 @@ async fn hand_cursor_conn(
                 "INSERT INTO headline_read_cursors (reader, thread_id, seen_through_id, seen_at, seen_on)
                  VALUES (?1, ?2, ?3, ?4, NULL)
                  ON CONFLICT(thread_id, reader) DO UPDATE SET
-                    seen_through_id = MAX(headline_read_cursors.seen_through_id, excluded.seen_through_id),
-                    seen_at = excluded.seen_at",
+                    seen_through_id = excluded.seen_through_id,
+                    seen_at = excluded.seen_at,
+                    seen_on = NULL,
+                    seen_appearance_json = NULL
+                 WHERE excluded.seen_through_id > headline_read_cursors.seen_through_id",
                 params![operator, thread_id, through, now],
             )
             .await?;

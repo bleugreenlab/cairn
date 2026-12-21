@@ -8,10 +8,13 @@ use cairn_uri::normalize_executor_name;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+pub mod remote_client;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceKind {
     Executor,
     Companion,
+    RemoteClient,
 }
 
 pub async fn token_may_open_handshake(db: &LocalDb, kind: DeviceKind, raw: &str) -> DbResult<bool> {
@@ -165,6 +168,7 @@ impl DeviceKind {
         match self {
             Self::Executor => "executor",
             Self::Companion => "companion",
+            Self::RemoteClient => "remote_client",
         }
     }
 }
@@ -465,7 +469,7 @@ async fn accept_grant_with_name(
                 .ok_or(EnrollmentRejectionReason::MalformedAdvertisement)?,
         ),
         "companion" => None,
-        _ => unreachable!(),
+        _ => return Err(EnrollmentRejectionReason::Unenrolled),
     };
     let credential = token();
     let credential_hash = hash(&credential);
@@ -768,6 +772,144 @@ mod tests {
             .await
             .unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn remote_client_grants_and_credentials_stay_in_their_kind_and_generation() {
+        let db = db().await;
+        let runner = "runner";
+        let grant = "gui-grant";
+        let key = b"test public key";
+        let fingerprint = format!("{:x}", Sha256::digest(key));
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO executor_enrollment_grants
+             (token_hash, device_kind, runner_device_id, expires_at, created_at, enrolling_principal, remote_display_name)
+             VALUES (?1,'remote_client',?2,?3,?3,'owner','expired')",
+            params![hash("expired"), runner, now - 1],
+        ).await.unwrap();
+        for invalid in ["missing", "expired"] {
+            assert!(
+                remote_client::redeem_verified_grant(&db, runner, invalid, key, "os")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(remote_client::demand_until(&db, runner)
+            .await
+            .unwrap()
+            .is_none());
+        db.execute(
+            "INSERT INTO executor_enrollment_grants
+             (token_hash, device_kind, runner_device_id, expires_at, created_at,
+              enrolling_principal, remote_display_name, remote_key_fingerprint)
+             VALUES (?1, 'remote_client', ?2, ?3, ?4, 'human', 'tablet', ?5)",
+            params![hash(grant), runner, now + 30, now, fingerprint],
+        )
+        .await
+        .unwrap();
+        assert!(remote_client::current(&db, runner, grant)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!token_may_open_handshake(&db, DeviceKind::Executor, grant)
+            .await
+            .unwrap());
+        assert!(
+            remote_client::redeem_verified_grant(&db, runner, grant, b"wrong", "os")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let executor_credential = token();
+        db.execute(
+            "INSERT INTO executor_enrollments
+             (device_kind,enrolled_endpoint_id,device_id,runner_device_id,credential_hash,enrolled_at,updated_at,expires_at)
+             VALUES ('executor','exec','exec',?1,?2,?3,?3,?4)",
+            params![runner, hash(&executor_credential), now, now + 30],
+        )
+        .await
+        .unwrap();
+        assert!(
+            token_may_open_handshake(&db, DeviceKind::Executor, &executor_credential)
+                .await
+                .unwrap()
+        );
+        assert!(remote_client::current(&db, runner, &executor_credential)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(
+            remote_client::redeem_verified_grant(&db, runner, &executor_credential, key, "os")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let (id, credential) = remote_client::redeem_verified_grant(&db, runner, grant, key, "os")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            remote_client::redeem_verified_grant(&db, runner, grant, key, "os")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !token_may_open_handshake(&db, DeviceKind::Executor, &credential)
+                .await
+                .unwrap()
+        );
+        db.execute(
+            "UPDATE executor_enrollments SET expires_at=?2
+             WHERE device_kind='remote_client' AND enrolled_endpoint_id=?1",
+            params![id.clone(), now + 30],
+        )
+        .await
+        .unwrap();
+        let replacement = remote_client::stage_rotation(&db, runner, &credential)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(remote_client::current(&db, runner, &replacement)
+            .await
+            .unwrap()
+            .is_none());
+        let (first, second) = tokio::join!(
+            remote_client::confirm_rotation(&db, runner, &credential, &replacement),
+            remote_client::confirm_rotation(&db, runner, &credential, &replacement),
+        );
+        assert_ne!(first.unwrap(), second.unwrap());
+        assert!(remote_client::current(&db, runner, &credential)
+            .await
+            .unwrap()
+            .is_none());
+        let active = remote_client::current(&db, runner, &replacement)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.generation, 2);
+        assert_eq!(active.public_key, key);
+        let cutoff = remote_client::wait_until_cutoff(&db, runner, &active);
+        tokio::pin!(cutoff);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut cutoff)
+                .await
+                .is_err()
+        );
+        assert!(remote_client::revoke(&db, runner, &id).await.unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(1), &mut cutoff)
+            .await
+            .expect("revocation wakes a waiting GUI link");
+        assert!(remote_client::current(&db, runner, &replacement)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(remote_client::demand_until(&db, runner)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     fn enrolled(outcome: AcceptOutcome) -> String {

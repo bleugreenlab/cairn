@@ -1357,6 +1357,9 @@ impl AnswerSurface {
             AppearanceTransport::ServedApi => {
                 Err("a served-API request never answers a permission".to_string())
             }
+            AppearanceTransport::RemoteClient => {
+                Err("an enrolled remote GUI device does not answer permission requests".to_string())
+            }
         }
     }
 }

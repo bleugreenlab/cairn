@@ -317,8 +317,24 @@ pub fn compact_job(
     identity_override: Option<cairn_core_base::identity::UserIdentity>,
     consent: ColdCompact,
 ) -> Result<CompactResult, String> {
+    compact_job_attributed(orch, job_id, identity_override, consent, None)
+}
+
+pub fn compact_job_attributed(
+    orch: &Orchestrator,
+    job_id: &str,
+    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    consent: ColdCompact,
+    remote: Option<&cairn_db::remote_lifecycle::RemoteActor>,
+) -> Result<CompactResult, String> {
     let idle = |identity_override| {
-        crate::execution::jobs::resume_job_from_digest(orch, job_id, identity_override).map(|run| {
+        crate::execution::jobs::resume_job_from_digest_attributed(
+            orch,
+            job_id,
+            identity_override,
+            remote,
+        )
+        .map(|run| {
             CompactResult::Compacted(Box::new(OperatorCompactOutcome {
                 run,
                 report: None,
@@ -368,6 +384,9 @@ pub fn compact_job(
             .map(|hold| hold.and_then(|hold| hold.resume_json))
     })?;
 
+    if let Some(actor) = remote {
+        actor.record(&db, job_id, "resume_job_from_digest")?;
+    }
     let report = tear_down(orch, &db, job_id, live)?;
 
     // From here to the launch is bookkeeping: each failure is logged and

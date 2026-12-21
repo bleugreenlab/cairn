@@ -4759,6 +4759,7 @@ async fn a_thread_dismisses_evidence_on_its_tenet_through_a_patch() {
         &project_id,
         1,
         cairn_core::tenets::Answer {
+            appearance: None,
             verdict: cairn_core::tenets::Verdict::Yes,
             comment: None,
             principal: cairn_common::identity::PrincipalRef::Machine {

@@ -114,6 +114,7 @@ fn view(project_key: &str, tenet: FixtureTenet) -> TenetView {
             verdict: Some(Verdict::Yes),
             comment: None,
             answered_by: None,
+            answer_appearance: None,
             answer_source: None,
             answered_at: tenet.answered_at,
             supersedes: Vec::new(),

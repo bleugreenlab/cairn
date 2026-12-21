@@ -440,6 +440,7 @@ pub struct Answer {
     pub verdict: Verdict,
     pub comment: Option<String>,
     pub principal: PrincipalRef,
+    pub appearance: Option<cairn_common::identity::AppearanceSnapshot>,
     pub revision: i64,
 }
 
@@ -461,6 +462,19 @@ pub async fn answer(
 ) -> Result<Answered, String> {
     let source = AnswerSource::for_answerer(&answer.principal)?;
     let answered_by = serde_json::to_string(&answer.principal).map_err(|e| e.to_string())?;
+    if answer
+        .appearance
+        .as_ref()
+        .is_some_and(|appearance| appearance.principal() != &answer.principal)
+    {
+        return Err("The verdict appearance must identify the answerer".to_string());
+    }
+    let appearance = answer
+        .appearance
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| e.to_string())?;
     let comment = answer
         .comment
         .as_deref()
@@ -474,6 +488,7 @@ pub async fn answer(
         .write(|conn| {
             let project_id = project_id.clone();
             let answered_by = answered_by.clone();
+            let appearance = appearance.clone();
             let comment = comment.clone();
             Box::pin(async move {
                 let Some(row) = row_conn(conn, &project_id, number).await? else {
@@ -495,6 +510,7 @@ pub async fn answer(
                                 revision,
                                 comment: comment.as_deref(),
                                 answered_by: &answered_by,
+                                appearance: appearance.as_deref(),
                                 source,
                                 now,
                             },
@@ -544,7 +560,7 @@ pub async fn answer(
                     "UPDATE tenets
                      SET status = ?1, verdict = ?2, comment = ?3, answered_by_json = ?4,
                          answer_source = ?5, answered_at = ?6, updated_at = ?6,
-                         answered_revision = ?8
+                         answered_revision = ?8, answer_appearance_json = ?9
                      WHERE id = ?7 AND status = 'proposed'",
                     params![
                         status.as_str(),
@@ -554,7 +570,8 @@ pub async fn answer(
                         source.as_str(),
                         now,
                         row.id.as_str(),
-                        revision
+                        revision,
+                        appearance.as_deref()
                     ],
                 )
                 .await?;
@@ -597,6 +614,7 @@ struct RewordingAnswer<'a> {
     revision: i64,
     comment: Option<&'a str>,
     answered_by: &'a str,
+    appearance: Option<&'a str>,
     source: AnswerSource,
     now: i64,
 }
@@ -628,7 +646,7 @@ async fn answer_rewording_conn(
     conn.execute(
         "UPDATE tenet_revisions
             SET state = ?1, verdict = ?2, comment = ?3, answered_by_json = ?4,
-                answer_source = ?5, answered_at = ?6, closed_at = ?6
+                answer_source = ?5, answered_at = ?6, closed_at = ?6, answer_appearance_json = ?8
           WHERE id = ?7 AND state = 'awaiting'",
         params![
             state.as_str(),
@@ -637,7 +655,8 @@ async fn answer_rewording_conn(
             answer.answered_by,
             answer.source.as_str(),
             answer.now,
-            id.as_str()
+            id.as_str(),
+            answer.appearance
         ],
     )
     .await?;

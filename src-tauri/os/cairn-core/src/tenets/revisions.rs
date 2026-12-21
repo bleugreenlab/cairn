@@ -70,6 +70,8 @@ pub struct TenetRevision {
     pub verdict: Option<Verdict>,
     pub comment: Option<String>,
     pub answerer_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answer_appearance: Option<cairn_common::identity::AppearanceSnapshot>,
     pub answered_at: Option<i64>,
     pub closed_at: Option<i64>,
     pub adopted_revision: Option<i64>,
@@ -607,7 +609,7 @@ pub(super) async fn revisions_by_tenet(
         let sql = format!(
             "SELECT tenet_id, revision, state, statement, rationale, reason, thread_id,
                     created_at, verdict, comment, answered_by_json, answer_source,
-                    answered_at, closed_at, adopted_revision
+                    answered_at, closed_at, adopted_revision, answer_appearance_json
                FROM tenet_revisions WHERE tenet_id IN ({})
               ORDER BY tenet_id, revision",
             cairn_db::sql::placeholders(chunk.len())
@@ -642,6 +644,10 @@ pub(super) async fn revisions_by_tenet(
                         verdict: verdict.as_deref().and_then(Verdict::parse),
                         comment: row.opt_text(9)?,
                         answerer_label: super::read::answerer_label(source, answered_by.as_ref()),
+                        answer_appearance: super::read::json_column(
+                            row.opt_text(15)?,
+                            "answer_appearance_json",
+                        )?,
                         answered_at: row.opt_i64(12)?,
                         closed_at: row.opt_i64(13)?,
                         adopted_revision: row.opt_i64(14)?,

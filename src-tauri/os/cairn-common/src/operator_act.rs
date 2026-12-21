@@ -45,6 +45,8 @@ pub enum OperatorActType {
     StorageBackupDestinationReduce,
     #[serde(rename = "storage.backup.destination.remove")]
     StorageBackupDestinationRemove,
+    #[serde(rename = "remote_client.enroll")]
+    RemoteClientEnroll,
 }
 
 #[derive(Clone, Copy)]
@@ -87,11 +89,18 @@ impl OperatorActType {
             Self::StorageBackupDestinationRetarget => "storage.backup.destination.retarget",
             Self::StorageBackupDestinationReduce => "storage.backup.destination.reduce",
             Self::StorageBackupDestinationRemove => "storage.backup.destination.remove",
+            Self::RemoteClientEnroll => "remote_client.enroll",
         }
     }
 }
 
 pub enum OperatorAct<'a> {
+    RemoteClientEnroll {
+        display_name: &'a str,
+        key_fingerprint: Option<&'a str>,
+        grant_expiry: &'a str,
+        principal: &'a str,
+    },
     PermissionAllowLifetime {
         request_id: &'a str,
         scope: &'a str,
@@ -183,6 +192,21 @@ impl<'a> OperatorAct<'a> {
         use Field::{Absent, Bool, String as Text};
         use OperatorActType::*;
         match *self {
+            Self::RemoteClientEnroll {
+                display_name,
+                key_fingerprint,
+                grant_expiry,
+                principal,
+            } => (
+                RemoteClientEnroll,
+                vec![
+                    ("device_kind", Text("remote_client")),
+                    ("display_name", Text(display_name)),
+                    ("key_fingerprint", key_fingerprint.map_or(Absent, Text)),
+                    ("grant_expiry", Text(grant_expiry)),
+                    ("principal", Text(principal)),
+                ],
+            ),
             Self::PermissionAllowLifetime {
                 request_id,
                 scope,

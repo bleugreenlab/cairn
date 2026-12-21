@@ -106,6 +106,9 @@ enum AddressWire {
     Desktop {
         device_id: String,
     },
+    Device {
+        enrollment_id: String,
+    },
     Resource {
         node: String,
     },
@@ -145,6 +148,7 @@ impl TryFrom<AddressWire> for Address {
                 app_instance_id,
             },
             AddressWire::Desktop { device_id } => Self::Desktop { device_id },
+            AddressWire::Device { enrollment_id } => Self::Device { enrollment_id },
             AddressWire::Resource { node } => Self::Resource { node },
             AddressWire::Invoke { origin } => Self::Invoke { origin },
             AddressWire::Ingress { source_id } => Self::Ingress { source_id },
@@ -348,6 +352,7 @@ pub enum AppearanceTransport {
     LocalInvoke,
     AuthenticatedOperator,
     AuthenticatedDesktop,
+    RemoteClient,
     /// An event an external system delivered through an ingress endpoint,
     /// authenticated by that endpoint's credential.
     Ingress,
@@ -378,6 +383,9 @@ pub enum Address {
     },
     Desktop {
         device_id: String,
+    },
+    Device {
+        enrollment_id: String,
     },
     Resource {
         node: String,
@@ -423,6 +431,7 @@ impl Address {
                 metadata(app_instance_id, "app_instance_id")?;
             }
             Self::Desktop { device_id } => metadata(device_id, "device_id")?,
+            Self::Device { enrollment_id } => metadata(enrollment_id, "enrollment_id")?,
             Self::Resource { node } => {
                 metadata(node, "node")?;
                 if !is_canonical_agent_home(node) {
@@ -480,6 +489,7 @@ const MAC_KEY_RECORD_PREFIX: &str = "mk";
 pub enum VerificationMethod {
     JwtOperator,
     DesktopCredential,
+    EnrolledDeviceCredential,
     SecureEnclaveUserPresence,
     ChannelAllowlist,
     NodeSession,
@@ -635,6 +645,7 @@ impl VerificationMethod {
         };
         match self {
             Self::JwtOperator | Self::DesktopCredential => {}
+            Self::EnrolledDeviceCredential => properties.runner_verifies_signature = true,
             Self::DeviceOwnerAuthentication => {
                 properties.per_act = true;
                 properties.user_verification = UserVerification::Verified;
@@ -1093,7 +1104,7 @@ enum AlgorithmsRule {
 /// method with no signature behind it.
 fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
     match method {
-        VerificationMethod::JwtOperator => Some(1),
+        VerificationMethod::JwtOperator | VerificationMethod::EnrolledDeviceCredential => Some(1),
         VerificationMethod::SecureEnclaveUserPresence => Some(2),
         VerificationMethod::Fido2SecurityKeyUserPresence => Some(1),
         VerificationMethod::MacSecureEnclaveUserPresence => Some(1),
@@ -1111,6 +1122,9 @@ fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
 /// hybrid only: both halves were required and both verified.
 fn admits_algorithms(method: VerificationMethod, algorithms: &[ProofAlgorithm]) -> bool {
     match method {
+        VerificationMethod::EnrolledDeviceCredential => algorithms
+            .iter()
+            .all(|a| *a == ProofAlgorithm::P256EcdsaSha256),
         VerificationMethod::Fido2SecurityKeyUserPresence => algorithms
             .iter()
             .all(|a| matches!(a, ProofAlgorithm::P256EcdsaSha256 | ProofAlgorithm::Ed25519)),
@@ -1128,6 +1142,7 @@ fn predates_algorithms(method: VerificationMethod) -> bool {
         method,
         VerificationMethod::Fido2SecurityKeyUserPresence
             | VerificationMethod::MacSecureEnclaveUserPresence
+            | VerificationMethod::EnrolledDeviceCredential
     )
 }
 
@@ -1351,6 +1366,12 @@ impl VerificationRecord {
                         && session.is_some()
                         && credential_ref.is_none()
                 }
+                VerificationMethod::EnrolledDeviceCredential => {
+                    issuer.as_deref() == Some("cairn-remote-gui")
+                        && subject.is_some()
+                        && session.is_some()
+                        && credential_ref.is_some()
+                }
                 VerificationMethod::SourceCredential | VerificationMethod::ApiClientCredential => {
                     issuer.is_some()
                         && subject.is_some()
@@ -1467,6 +1488,7 @@ impl VerificationRecord {
             },
             VerificationMethod::JwtOperator
             | VerificationMethod::DesktopCredential
+            | VerificationMethod::EnrolledDeviceCredential
             | VerificationMethod::ChannelAllowlist
             | VerificationMethod::NodeSession
             | VerificationMethod::SourceCredential
@@ -1837,6 +1859,7 @@ mod tests {
         for (method, expected) in [
             (JwtOperator, Some(OperatorCredential)),
             (DesktopCredential, Some(OperatorCredential)),
+            (EnrolledDeviceCredential, Some(OperatorCredential)),
             (DeviceOwnerAuthentication, Some(LocalUserVerification)),
             (Fido2SecurityKeyUserPresence, Some(LocalUserVerification)),
             (MacSecureEnclaveUserPresence, Some(LocalUserVerification)),
@@ -1848,6 +1871,10 @@ mod tests {
         ] {
             assert_eq!(method.level(), expected, "{method:?}");
         }
+        let enrolled_device = EnrolledDeviceCredential.properties().unwrap();
+        assert!(enrolled_device.runner_verifies_signature);
+        assert!(!enrolled_device.binds_enrolled_human);
+        assert_eq!(enrolled_device.user_verification, UserVerification::None);
         let levels = [OperatorCredential, LocalUserVerification, ProvablyHuman];
         for (rank, level) in levels.into_iter().enumerate() {
             for (minimum, floor) in levels.into_iter().enumerate() {

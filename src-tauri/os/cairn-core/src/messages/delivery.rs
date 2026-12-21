@@ -19,6 +19,10 @@ pub enum ThreadSender<'a> {
         principal: &'a cairn_common::identity::PrincipalRef,
         source: Option<&'a cairn_db::operator_deliveries::OperatorSource>,
     },
+    RemoteOperator {
+        name: &'a str,
+        appearance: &'a cairn_common::identity::AppearanceSnapshot,
+    },
     Peer {
         run_id: &'a str,
         name: &'a str,
@@ -65,6 +69,7 @@ impl<'a> ThreadSender<'a> {
         match self {
             Self::Operator { name }
             | Self::AuthenticatedOperator { name, .. }
+            | Self::RemoteOperator { name, .. }
             | Self::Peer { name, .. }
             | Self::System { name, .. } => name.to_string(),
             Self::Client { uri, .. } => uri.to_string(),
@@ -97,6 +102,9 @@ pub async fn append_thread_message(
         ThreadSender::AuthenticatedOperator {
             principal, source, ..
         } => Some(Some((principal, source))),
+        ThreadSender::RemoteOperator { appearance, .. } => {
+            Some(Some((appearance.principal(), None)))
+        }
         ThreadSender::Operator { .. } | ThreadSender::Unverified => Some(None),
         _ => None,
     };
@@ -107,6 +115,10 @@ pub async fn append_thread_message(
             &job_id,
             sender_name,
             content,
+            match sender {
+                ThreadSender::RemoteOperator { appearance, .. } => Some(appearance),
+                _ => None,
+            },
             author,
         )
         .await?
@@ -125,9 +137,9 @@ pub async fn append_thread_message(
     };
     use crate::orchestrator::wakes::{WakeDelivery, WakeEvent, WakeSource};
     let (source, detail_uri) = match sender {
-        ThreadSender::Operator { .. } | ThreadSender::AuthenticatedOperator { .. } => {
-            (WakeSource::User, Some(message_id.clone()))
-        }
+        ThreadSender::Operator { .. }
+        | ThreadSender::AuthenticatedOperator { .. }
+        | ThreadSender::RemoteOperator { .. } => (WakeSource::User, Some(message_id.clone())),
         ThreadSender::Peer { run_id, .. } => (
             WakeSource::Peer {
                 reference: Some(run_id.to_string()),

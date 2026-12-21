@@ -568,6 +568,7 @@ pub struct LocalDb {
     database: Arc<turso::Database>,
     retry: RetryConfig,
     provider_admission_changes: watch::Sender<u64>,
+    remote_client_changes: watch::Sender<u64>,
     instance: u64,
     mutation_generation: AtomicU64,
     private_content_store: OnceLock<Arc<dyn ContentStore>>,
@@ -658,6 +659,7 @@ impl LocalDb {
             database,
             retry,
             provider_admission_changes: watch::channel(0).0,
+            remote_client_changes: watch::channel(0).0,
             instance: next_instance(),
             mutation_generation: AtomicU64::new(0),
             private_content_store: OnceLock::new(),
@@ -911,6 +913,15 @@ impl LocalDb {
                 })
             }
         }
+    }
+
+    pub fn subscribe_remote_client_changes(&self) -> watch::Receiver<u64> {
+        self.remote_client_changes.subscribe()
+    }
+
+    pub fn remote_client_changed(&self) {
+        self.remote_client_changes
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     pub fn subscribe_provider_admission_changes(&self) -> watch::Receiver<u64> {

@@ -1097,7 +1097,8 @@ mod tests {
             assert!(delivered().await.unwrap().is_empty());
 
             let confirmed =
-                crate::execution::checkpoints::confirm_artifact(&orch, &db, "job-1", None).await;
+                crate::execution::checkpoints::confirm_artifact(&orch, &db, "job-1", None, None)
+                    .await;
             assert!(confirmed.is_ok(), "the parked version confirms");
             assert_eq!(held().await.unwrap(), 2);
             let messages = delivered().await.unwrap();

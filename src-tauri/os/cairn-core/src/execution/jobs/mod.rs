@@ -83,7 +83,9 @@ pub use calls::restart_call;
 
 pub(crate) use calls::fail_orphaned_calls_on_startup;
 pub use child_tasks::{create_child_task, create_child_task_attributed};
-pub(crate) use goal_intent::{goal_intent_for_job, goal_intent_for_run, record_goal_intent};
+pub(crate) use goal_intent::{
+    goal_intent_for_job, goal_intent_for_run, record_goal_intent, record_goal_intent_attributed,
+};
 pub use goal_intent::{job_goal_state, set_job_goal_intent, GoalDisplay, GoalIntent, JobGoalState};
 pub use inputs::find_downstream_artifact_schema_conn;
 pub(crate) use inputs::find_downstream_artifact_schema_with_snapshot_conn;
@@ -101,8 +103,9 @@ pub(crate) use lifecycle::{
 
 pub use lifecycle::{
     compose_launch_inputs, continue_job_impl, continue_job_or_enqueue,
-    continue_job_or_enqueue_as_operator, on_job_complete_impl, prepare_job, preview_job_digest,
-    resume_job_from_digest, DigestPreview, ResumeContext, ResumeMessage,
+    continue_job_or_enqueue_as_operator, continue_job_or_enqueue_as_remote, on_job_complete_impl,
+    prepare_job, preview_job_digest, resume_job_from_digest, DigestPreview, ResumeContext,
+    ResumeMessage,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use lifecycle::{
@@ -111,8 +114,8 @@ pub use lifecycle::{
 };
 pub(crate) use lifecycle::{
     continue_provider_refusal_failover, current_session_refuses_turns,
-    recover_unresolvable_session_from_digest, warn_native_thread_compaction, GoalReactivation,
-    GoalReconciliation, JobRunnable,
+    recover_unresolvable_session_from_digest, resume_job_from_digest_attributed,
+    warn_native_thread_compaction, GoalReactivation, GoalReconciliation, JobRunnable,
 };
 #[cfg(test)]
 pub(crate) use lifecycle::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
