@@ -387,7 +387,7 @@ tool_invocation_runs run_id:0o processed_through:0o updated_at:0o
 tool_invocations id:0o event_id:0o tool_use_id:0o run_id:0o ts:0o verb:0o tool_name:0o target_scheme:0o target_kind:0o target_path:0o is_error:0o result_ts:0o error_excerpt:0o error_shape:0o
 trigger_accumulator_state id:0o recipe_id:0o group_key:0o scope_key:0o events:0o event_count:0o seen_event_ids:0o first_event_at:0o last_event_at:0o created_at:0o
 turn_embeddings turn_id:0o session_id:0o job_id:0o project_id:0o sequence:0o embedding:0o model:0o dims:0o created_at:0o updated_at:0o
-turn_end_check_attempts id:0o job_id:0o state:0o reason:0o created_at:0o updated_at:0o sealed_commit:0o plan_json:0o cancelled_lanes_json:0o settle_ms:0o lanes_submitted_at_ms:0o lanes_finished_at_ms:0o budget_ms:0o lane_observations_json:0o branch_advance_reason:0o conflict_json:0o
+turn_end_check_attempts id:0o job_id:0o state:0o reason:0o created_at:0o updated_at:0o sealed_commit:0o plan_json:0o cancelled_lanes_json:0o settle_ms:0o lanes_submitted_at_ms:0o lanes_finished_at_ms:0o budget_ms:0o lane_observations_json:0o branch_advance_reason:0o conflict_json:0o handoff_notice_json:0o
 turn_end_tails_owed turn_id:0o job_id:0o run_id:0o owed_at_ms:0o
 turns id:0v session_id:0v run_id:0v job_id:0v sequence:0v predecessor_id:0v state:0v yield_reason:0v start_reason:0v created_at:0v started_at:0v ended_at:0v updated_at:0v end_reason:0v failure_reason:0v plan_notice_base_commit:0v paced_grant_id:0v started_after_job_complete:0v
 upstream_contribution_activity contribution_id:0o kind:0o github_id:0o author:0o author_association:0o review_state:0o url:0o created_at:0o excerpt:0o baseline:0o batch_key:0o delivered_at_ms:0o recipient:0o observed_at_ms:0o

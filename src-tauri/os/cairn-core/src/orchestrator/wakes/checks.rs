@@ -1,6 +1,9 @@
-use crate::execution::checks_settlement::{node_checks_settlement, ChecksSnapshot};
+use crate::execution::checks_settlement::{
+    node_checks_settlement, node_checks_settlement_at_head, ChecksSnapshot,
+};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
+use cairn_db::storage::RowExt;
 
 use super::routing::route_wake;
 use super::types::*;
@@ -223,9 +226,38 @@ pub(crate) fn handoff_wave_due(snapshot: &ChecksSnapshot) -> bool {
     snapshot.settlement.is_settled() && snapshot.retired.is_none() && !snapshot.statuses.is_empty()
 }
 
+// WHY: kept on the attempt at first routing because the live lanes change under a rebuild
+// (build-scoped reuse) and a carried head; re-read, they would re-word and re-key a told notice.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HandoffSettlement {
+    pub(crate) identity: String,
+    pub(crate) verdict: String,
+    pub(crate) tally: String,
+    pub(crate) body: String,
+}
+
+impl HandoffSettlement {
+    pub(crate) fn of(snapshot: &ChecksSnapshot) -> Self {
+        let mut lanes = snapshot.clone();
+        for status in &mut lanes.statuses {
+            status.notice = status.notice.take().and_then(|notice| {
+                crate::execution::checks_status::without_earlier_build_note(&notice)
+            });
+        }
+        let mut body = String::new();
+        push_settlement_body(&mut body, &lanes);
+        Self {
+            identity: snapshot.settlement_identity(),
+            verdict: snapshot.verdict().to_string(),
+            tally: snapshot.tally(),
+            body,
+        }
+    }
+}
+
 pub(crate) fn format_handoff_checks_message(
     wave: &HandoffWave,
-    snapshot: &ChecksSnapshot,
+    settlement: &HandoffSettlement,
 ) -> String {
     let issue = wave
         .issue_uri
@@ -243,18 +275,16 @@ pub(crate) fn format_handoff_checks_message(
              lanes.",
             conflict.base_branch,
             &conflict.base[..conflict.base.len().min(12)],
-            snapshot.tally(),
+            settlement.tally,
             wave.checks_uri
         ),
         None => format!(
             "[Handoff checks settled] `{issue}` ({node}) at head `{head}` \u{2014} {} ({}). Read \
              {} for the lanes' own output.",
-            snapshot.verdict(),
-            snapshot.tally(),
-            wave.checks_uri
+            settlement.verdict, settlement.tally, wave.checks_uri
         ),
     };
-    push_settlement_body(&mut out, snapshot);
+    out.push_str(&settlement.body);
     if !wave.kept_across.is_empty() {
         out.push_str(&format!(
             "\n\nThe branch was carried onto a new base while this wave ran, and the carry kept \
@@ -265,41 +295,130 @@ pub(crate) fn format_handoff_checks_message(
     }
     if let Some(onto) = &wave.declined_onto {
         out.push_str(&format!(
-            "\n\nThis head is behind its base `{onto}`. Its own patch replays onto that base \
-             unchanged, so the wave judged the head as handed off rather than carrying it; a \
-             commit, a check request or the merge carries it."
+            "\n\nThe wave found this head behind its base `{onto}`. Its own patch replayed onto \
+             that base unchanged, so the wave judged the head as handed off rather than \
+             carrying it; a commit, a check request or the merge carries it."
         ));
     }
     out
 }
 
-pub(crate) fn handoff_checks_fact_key(wave: &HandoffWave, snapshot: &ChecksSnapshot) -> String {
+const BEHIND_BASE_MARK: &str = ":behind-base";
+const CONFLICT_MARK: &str = "conflict:";
+
+fn handoff_checks_key_prefix(wave: &HandoffWave) -> String {
+    format!("handoff-checks:{}@{}:", wave.checks_uri, wave.head)
+}
+
+pub(crate) fn handoff_checks_fact_key(
+    wave: &HandoffWave,
+    settlement: &HandoffSettlement,
+) -> String {
+    let prefix = handoff_checks_key_prefix(wave);
     if let Some(conflict) = &wave.conflict {
         return format!(
-            "handoff-checks:{}@{}:conflict:{}:{}",
-            wave.checks_uri,
-            wave.head,
+            "{prefix}{CONFLICT_MARK}{}:{}",
             conflict.base,
             conflict.paths.join(",")
         );
     }
     let behind = if wave.declined_onto.is_some() {
-        ":behind-base"
+        BEHIND_BASE_MARK
     } else {
         ""
     };
-    format!(
-        "handoff-checks:{}@{}:{}{behind}",
-        wave.checks_uri,
-        wave.head,
-        snapshot.settlement_identity()
-    )
+    format!("{prefix}{}{behind}", settlement.identity)
+}
+
+// WHY: bounds rather than LIKE, so the (fact_key, recipient) unique index serves the range.
+pub(crate) const ANNOUNCED_HANDOFF_KEYS_SQL: &str = "SELECT fact_key FROM delivery_receipts
+  WHERE fact_key >= ?1 AND fact_key < ?2 AND created_at >= ?3
+  ORDER BY created_at DESC";
+
+// WHY: a wave told before attempts kept their settlement is routed under the identity it was
+// told with, so the receipt ledger suppresses reviewers who hold it and reaches any who do not.
+pub(crate) async fn announced_handoff_identity(
+    db: &cairn_core_base::storage::LocalDb,
+    wave: &HandoffWave,
+    since_ms: i64,
+) -> Result<Option<String>, String> {
+    let prefix = handoff_checks_key_prefix(wave);
+    let keys = db
+        .query_all(
+            ANNOUNCED_HANDOFF_KEYS_SQL,
+            (prefix.clone(), format!("{prefix}\u{10FFFF}"), since_ms),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(keys.into_iter().find_map(|key| {
+        let identity = key.strip_prefix(&prefix)?;
+        if identity.starts_with(CONFLICT_MARK) {
+            return None;
+        }
+        Some(
+            identity
+                .strip_suffix(BEHIND_BASE_MARK)
+                .unwrap_or(identity)
+                .to_string(),
+        )
+    }))
+}
+
+pub(crate) async fn handoff_settlement<F, Fut>(
+    orch: &Orchestrator,
+    db: &cairn_core_base::storage::LocalDb,
+    attempt_id: &str,
+    wave: &HandoffWave,
+    read: F,
+) -> Result<Option<HandoffSettlement>, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<ChecksSnapshot>>,
+{
+    let parse = |json: &str| {
+        serde_json::from_str::<HandoffSettlement>(json)
+            .map_err(|error| format!("kept handoff settlement unreadable: {error}"))
+    };
+    let Some(attempt) = crate::execution::checks_turn_end::handoff_attempt(db, attempt_id).await?
+    else {
+        return Ok(None);
+    };
+    if let Some(json) = &attempt.handoff_notice_json {
+        return parse(json).map(Some);
+    }
+    let Some(snapshot) = read().await else {
+        return Ok(None);
+    };
+    if !handoff_wave_due(&snapshot) {
+        return Ok(None);
+    }
+    let mut settlement = HandoffSettlement::of(&snapshot);
+    if wave.conflict.is_none() {
+        if let Some(identity) =
+            announced_handoff_identity(&orch.db.local, wave, attempt.created_at_ms).await?
+        {
+            log::debug!(
+                "handoff checks for {}: wave at {} was announced before its settlement was kept",
+                wave.checks_uri,
+                wave.head
+            );
+            settlement.identity = identity;
+        }
+    }
+    let json = serde_json::to_string(&settlement).map_err(|error| error.to_string())?;
+    match crate::execution::checks_turn_end::record_handoff_notice(db, attempt_id, &json).await? {
+        Some(kept) => parse(&kept).map(Some),
+        None => Err(format!(
+            "attempt {attempt_id} vanished before its settlement was kept"
+        )),
+    }
 }
 
 pub(crate) async fn route_handoff_checks(
     orch: &Orchestrator,
     wave: &HandoffWave,
-    snapshot: &ChecksSnapshot,
+    settlement: &HandoffSettlement,
 ) -> Result<WakeRouteAction, String> {
     route_wake(
         orch,
@@ -310,11 +429,11 @@ pub(crate) async fn route_handoff_checks(
             fact_kind: FACT_KIND_REVIEW.to_string(),
             detail_uri: Some(wave.checks_uri.clone()),
             delivery: WakeDelivery::Broadcast {
-                message: format_handoff_checks_message(wave, snapshot),
+                message: format_handoff_checks_message(wave, settlement),
             },
             urgency: DeliveryUrgency::Queue,
             muted: MutedDelivery::RideAlong,
-            fact_key: Some(handoff_checks_fact_key(wave, snapshot)),
+            fact_key: Some(handoff_checks_fact_key(wave, settlement)),
         },
     )
     .await
@@ -326,9 +445,10 @@ pub(crate) async fn route_handoff_checks_edge(
     job_id: &str,
     issue_uri: &str,
 ) {
-    let (head, kept_across, declined_onto, conflict) =
+    let (attempt_id, head, kept_across, declined_onto, conflict) =
         match crate::execution::checks_turn_end::settled_wave_head(db, job_id).await {
             Ok(Some(settled)) => (
+                settled.attempt_id,
                 settled.head,
                 settled.kept_across,
                 settled.declined_onto,
@@ -336,7 +456,13 @@ pub(crate) async fn route_handoff_checks_edge(
             ),
             Ok(None) => {
                 match crate::execution::checks_turn_end::conflicted_wave(db, job_id).await {
-                    Ok(Some(conflict)) => (conflict.head.clone(), Vec::new(), None, Some(conflict)),
+                    Ok(Some((attempt_id, conflict))) => (
+                        attempt_id,
+                        conflict.head.clone(),
+                        Vec::new(),
+                        None,
+                        Some(conflict),
+                    ),
                     Ok(None) => return,
                     Err(error) => {
                         log::warn!(
@@ -356,16 +482,6 @@ pub(crate) async fn route_handoff_checks_edge(
         return;
     };
     let checks_uri = crate::execution::checks_turn_end::checks_uri_for_job(&coords);
-    let snapshot = match node_checks_settlement(orch, job_id, None).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            log::debug!("handoff checks for {checks_uri}: no settlement snapshot ({error})");
-            return;
-        }
-    };
-    if !handoff_wave_due(&snapshot) {
-        return;
-    }
     let wave = HandoffWave {
         issue_uri: issue_uri.to_string(),
         checks_uri,
@@ -374,7 +490,35 @@ pub(crate) async fn route_handoff_checks_edge(
         declined_onto,
         conflict,
     };
-    if let Err(error) = route_handoff_checks(orch, &wave, &snapshot).await {
+    let at = &wave;
+    let read = move || async move {
+        let snapshot = if at.conflict.is_some() {
+            node_checks_settlement(orch, job_id, None).await
+        } else {
+            node_checks_settlement_at_head(orch, job_id, &at.head).await
+        };
+        snapshot
+            .map_err(|error| {
+                log::debug!(
+                    "handoff checks for {}: no settlement snapshot ({error})",
+                    at.checks_uri
+                );
+            })
+            .ok()
+    };
+    let settlement = match handoff_settlement(orch, db, &attempt_id, &wave, read).await {
+        Ok(Some(settlement)) => settlement,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!(
+                "handoff checks for {} at {}: settlement not kept ({error})",
+                wave.checks_uri,
+                wave.head
+            );
+            return;
+        }
+    };
+    if let Err(error) = route_handoff_checks(orch, &wave, &settlement).await {
         log::warn!(
             "handoff checks for {}: routing failed ({error})",
             wave.checks_uri

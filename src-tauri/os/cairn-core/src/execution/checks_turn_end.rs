@@ -447,6 +447,7 @@ async fn record_declined_carry(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettledWaveHead {
+    pub(crate) attempt_id: String,
     pub(crate) head: String,
     pub(crate) kept_across: Vec<String>,
     pub(crate) declined_onto: Option<String>,
@@ -478,7 +479,7 @@ pub(crate) async fn settled_wave_head(
 ) -> Result<Option<SettledWaveHead>, String> {
     let row = db
         .query_opt(
-            "SELECT a.state, a.reason, a.sealed_commit, COALESCE(a.branch_advance_reason, '')
+            "SELECT a.state, a.reason, a.sealed_commit, COALESCE(a.branch_advance_reason, ''), a.id
                FROM jobs j JOIN turn_end_check_attempts a ON a.id = j.turn_end_check_attempt_id
               WHERE j.id = ?1",
             (job_id.to_string(),),
@@ -488,22 +489,70 @@ pub(crate) async fn settled_wave_head(
                     row.opt_text(1)?,
                     row.opt_text(2)?,
                     row.text(3)?,
+                    row.text(4)?,
                 ))
             },
         )
         .await
         .map_err(|error| error.to_string())?;
-    let Some((state, reason, Some(head), advances)) = row else {
+    let Some((state, reason, Some(head), advances, attempt_id)) = row else {
         return Ok(None);
     };
     if wave_is_moving(&state) || attempt_interrupted_by_restart(&state, reason.as_deref()) {
         return Ok(None);
     }
     Ok(Some(SettledWaveHead {
+        attempt_id,
         head,
         kept_across: kept_branch_advances(&advances),
         declined_onto: declined_carry_onto(&advances),
     }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandoffAttempt {
+    pub(crate) created_at_ms: i64,
+    pub(crate) handoff_notice_json: Option<String>,
+}
+
+pub(crate) async fn handoff_attempt(
+    db: &LocalDb,
+    attempt_id: &str,
+) -> Result<Option<HandoffAttempt>, String> {
+    db.query_opt(
+        "SELECT created_at, handoff_notice_json FROM turn_end_check_attempts WHERE id = ?1",
+        (attempt_id.to_string(),),
+        |row| {
+            Ok(HandoffAttempt {
+                created_at_ms: row.opt_i64(0)?.unwrap_or_default(),
+                handoff_notice_json: row.opt_text(1)?,
+            })
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn record_handoff_notice(
+    db: &LocalDb,
+    attempt_id: &str,
+    json: &str,
+) -> Result<Option<String>, String> {
+    db.execute(
+        "UPDATE turn_end_check_attempts SET handoff_notice_json = ?1
+          WHERE id = ?2 AND handoff_notice_json IS NULL",
+        (json, attempt_id),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    db.query_opt(
+        "SELECT handoff_notice_json FROM turn_end_check_attempts WHERE id = ?1",
+        (attempt_id.to_string(),),
+        |row| row.opt_text(0),
+    )
+    .await
+    .map(Option::flatten)
+    .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -556,20 +605,23 @@ async fn record_wave_conflict(
 pub(crate) async fn conflicted_wave(
     db: &LocalDb,
     job_id: &str,
-) -> Result<Option<WaveConflict>, String> {
-    let json = db
+) -> Result<Option<(String, WaveConflict)>, String> {
+    let row = db
         .query_opt(
-            "SELECT a.conflict_json
+            "SELECT a.id, a.conflict_json
                FROM jobs j JOIN turn_end_check_attempts a ON a.id = j.turn_end_check_attempt_id
               WHERE j.id = ?1 AND a.state = 'conflicts_with_base'",
             (job_id.to_string(),),
-            |row| row.opt_text(0),
+            |row| Ok((row.text(0)?, row.opt_text(1)?)),
         )
         .await
-        .map_err(|error| error.to_string())?
-        .flatten();
-    json.map(|json| serde_json::from_str(&json).map_err(|error| error.to_string()))
-        .transpose()
+        .map_err(|error| error.to_string())?;
+    let Some((attempt_id, Some(json))) = row else {
+        return Ok(None);
+    };
+    serde_json::from_str(&json)
+        .map(|conflict| Some((attempt_id, conflict)))
+        .map_err(|error| error.to_string())
 }
 
 pub(crate) async fn record_branch_advance(
@@ -4817,7 +4869,10 @@ mod tests {
             None,
             "a wave that never planned a head names none"
         );
-        assert_eq!(conflicted_wave(&db, "j-1").await.unwrap(), Some(conflict));
+        assert_eq!(
+            conflicted_wave(&db, "j-1").await.unwrap(),
+            Some(("conflicted".to_string(), conflict))
+        );
 
         db.execute_script(
             "INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
@@ -5488,6 +5543,7 @@ mod tests {
             assert_eq!(
                 settled_wave_head(db, "j-1").await.unwrap(),
                 Some(SettledWaveHead {
+                    attempt_id: attempt.clone(),
                     head: "old-head-0123456789".into(),
                     kept_across: vec![expected.to_string()],
                     declined_onto: None,

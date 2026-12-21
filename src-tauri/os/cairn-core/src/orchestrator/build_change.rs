@@ -99,7 +99,9 @@ pub fn render(change: &BuildChange) -> String {
         .map(|value| value.to_rfc3339())
         .unwrap_or_else(|| change.booted_at.to_string());
     format!(
-        "Cairn was rebuilt: {} ({}) → {} ({}), booted at {}.",
+        "Cairn was rebuilt: {} ({}) → {} ({}), booted at {}. Check verdicts recorded by the \
+         earlier build stay on each node's checks page, but this build reuses only verdicts it \
+         recorded itself, so a new wave runs those lanes again.",
         change.from_version, change.from_build_id, change.to_version, change.to_build_id, when
     )
 }

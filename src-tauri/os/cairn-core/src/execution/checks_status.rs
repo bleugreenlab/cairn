@@ -857,9 +857,34 @@ pub(crate) fn select_lane_row(
 pub(crate) fn earlier_build_note(lane: &LaneRow) -> Option<String> {
     let build = lane.earlier_build.as_deref()?;
     Some(format!(
-        "recorded at this head by an earlier Cairn build ({build}); a verdict is reused only by \
-         the build that recorded it, so a new wave on this head runs the lane again"
+        "{EARLIER_BUILD_LEAD} ({build}); {EARLIER_BUILD_TAIL}"
     ))
+}
+
+const EARLIER_BUILD_LEAD: &str = "recorded at this head by an earlier Cairn build";
+const EARLIER_BUILD_TAIL: &str =
+    "a verdict is reused only by the build that recorded it, so a new wave on this head runs \
+     the lane again";
+
+pub(crate) fn without_earlier_build_note(notice: &str) -> Option<String> {
+    let Some(start) = notice.find(EARLIER_BUILD_LEAD) else {
+        return Some(notice.to_string());
+    };
+    let end = notice[start..]
+        .find(EARLIER_BUILD_TAIL)
+        .map_or(notice.len(), |at| start + at + EARLIER_BUILD_TAIL.len());
+    let before = notice[..start].trim_end().trim_end_matches(';');
+    let after = notice[end..]
+        .trim_start()
+        .trim_start_matches(';')
+        .trim_start();
+    let kept = match (before.is_empty(), after.is_empty()) {
+        (true, true) => return None,
+        (false, true) => before.to_string(),
+        (true, false) => after.to_string(),
+        (false, false) => format!("{before}; {after}"),
+    };
+    Some(kept)
 }
 
 pub(crate) fn newer_attempt_note(lane: &LaneRow) -> Option<String> {

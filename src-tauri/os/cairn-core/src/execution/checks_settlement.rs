@@ -598,7 +598,17 @@ pub async fn node_checks_settlement_for_waiter(
     suite: Option<&str>,
     waiter: &str,
 ) -> Result<(ChecksSnapshot, bool), String> {
-    settlement_snapshot(orch, job_id, suite, TurnReading::Live, Some(waiter)).await
+    settlement_snapshot(orch, job_id, suite, TurnReading::Live, Some(waiter), None).await
+}
+
+pub(crate) async fn node_checks_settlement_at_head(
+    orch: &Orchestrator,
+    job_id: &str,
+    head: &str,
+) -> Result<ChecksSnapshot, String> {
+    settlement_snapshot(orch, job_id, None, TurnReading::Live, None, Some(head))
+        .await
+        .map(|(snapshot, _)| snapshot)
 }
 
 pub async fn node_checks_settlement_reading(
@@ -607,7 +617,7 @@ pub async fn node_checks_settlement_reading(
     suite: Option<&str>,
     reading: TurnReading,
 ) -> Result<ChecksSnapshot, String> {
-    settlement_snapshot(orch, job_id, suite, reading, None)
+    settlement_snapshot(orch, job_id, suite, reading, None, None)
         .await
         .map(|(snapshot, _)| snapshot)
 }
@@ -618,12 +628,19 @@ async fn settlement_snapshot(
     suite: Option<&str>,
     reading: TurnReading,
     waiter: Option<&str>,
+    head: Option<&str>,
 ) -> Result<(ChecksSnapshot, bool), String> {
     let retired = node_retirement(orch, job_id).await;
     let lanes_on_record = retired
         .as_ref()
         .is_none_or(|retired| retired.plan.is_some());
-    let statuses = match node_check_statuses(orch, job_id).await {
+    let recorded = match head {
+        Some(head) => {
+            crate::execution::checks_status::node_check_statuses_at_head(orch, job_id, head).await
+        }
+        None => node_check_statuses(orch, job_id).await,
+    };
+    let statuses = match recorded {
         Some(statuses) => statuses,
         None if !lanes_on_record => Vec::new(),
         None => {
@@ -710,7 +727,7 @@ async fn settlement_snapshot(
     let platform_gaps = if suite.is_none() && settlement.is_settled() {
         tokio::time::timeout(
             PLATFORM_GAP_BOUND,
-            platform_gaps_for_job(orch, job_id, None),
+            platform_gaps_for_job(orch, job_id, head),
         )
         .await
         .unwrap_or_else(|_| {
