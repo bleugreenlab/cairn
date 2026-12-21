@@ -12455,6 +12455,12 @@ pub struct LearnedResourceEstimate {
 /// No protocol bump: placement simulation counts the existing retired features
 /// and replays test captures at the supported floor. The Linux membership
 /// parser returns the same value, so an older peer sees the same messages and behavior.
+///
+/// The sampled service-cgroup shared-memory basis is a distinct string, not a reinterpretation
+/// of the legacy basis. An older executor never sends typed budget misses and
+/// retains its legacy attribution semantics. An older runner rejects the new
+/// samples as unsupported and never treats incomplete samples as deductions.
+/// Update runners before activating service-cgroup evidence across grouped executors.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 214;
 
 #[cfg(test)]
@@ -24191,6 +24197,10 @@ pub struct SharedMemoryObservation {
     pub daemon_bytes: u64,
     pub complete: bool,
     pub basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<SharedMemoryCgroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<SharedMemoryTransient>,
     pub gap: Option<String>,
     /// The collector's observations published immediately before this one,
     /// oldest first: at most [`SHARED_MEMORY_REPLAY_DEPTH`]` - 1`, none with a
@@ -24210,6 +24220,39 @@ pub struct SharedMemoryObservation {
 /// carrier keeps through multi-second scheduling stalls.
 pub const SHARED_MEMORY_REPLAY_DEPTH: usize = 3;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedMemoryCgroup {
+    pub device: u64,
+    pub inode: u64,
+    pub path: String,
+}
+
+impl SharedMemoryCgroup {
+    pub fn service_path(uid: u32) -> String {
+        format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/cairn-exec.service")
+    }
+
+    pub fn disjoint_from(&self, other: &Self) -> bool {
+        let (a, b) = (
+            std::path::Path::new(&self.path),
+            std::path::Path::new(&other.path),
+        );
+        self.device == other.device
+            && self.inode != other.inode
+            && !a.starts_with(b)
+            && !b.starts_with(a)
+    }
+}
+
+pub const SHARED_MEMORY_CGROUP_BASIS: &str = "linux-cgroupv2-active-anon-v1";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum SharedMemoryTransient {
+    AttributionBudgetExceeded,
+}
+
 impl SharedMemoryObservation {
     /// This observation's replay followed by itself, oldest first: the order
     /// the runner ingests them in. A replay that is over-long, nested, not
@@ -24227,6 +24270,7 @@ impl SharedMemoryObservation {
                     && earlier.domain == self.domain
                     && earlier.account_uid == self.account_uid
                     && earlier.basis == self.basis
+                    && earlier.cgroup == self.cgroup
                     && earlier.daemon_bytes <= earlier.attributed_bytes
             });
         let replay = if replayable {
@@ -42921,6 +42965,8 @@ mod shared_memory_protocol_tests {
             daemon_bytes: 1,
             complete: true,
             basis: "linux-private-anonymous-resident-v1".into(),
+            cgroup: None,
+            transient: None,
             gap: None,
             preceding: Vec::new(),
         }
@@ -42989,6 +43035,24 @@ mod shared_memory_protocol_tests {
         let encoded = serde_json::to_vec(&sample).unwrap();
         let decoded: MachineSample = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, sample);
+
+        let mut miss = observation(2);
+        miss.complete = false;
+        miss.attributed_bytes = 0;
+        miss.daemon_bytes = 0;
+        miss.basis = SHARED_MEMORY_CGROUP_BASIS.into();
+        miss.gap = Some("collector time budget".into());
+        miss.transient = Some(SharedMemoryTransient::AttributionBudgetExceeded);
+        let mut encoded = serde_json::to_value(&miss).unwrap();
+        assert_eq!(encoded["transient"], "attributionBudgetExceeded");
+        assert_eq!(
+            serde_json::from_value::<SharedMemoryObservation>(encoded.clone()).unwrap(),
+            miss
+        );
+        encoded.as_object_mut().unwrap().remove("transient");
+        let legacy: SharedMemoryObservation = serde_json::from_value(encoded).unwrap();
+        assert!(!legacy.complete);
+        assert_eq!(legacy.transient, None);
     }
 
     #[test]

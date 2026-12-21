@@ -1,9 +1,12 @@
 //! Sampled host residual history. Boot-time slots align independently started
-//! daemons; receipt time is used only for expiry, never to join measurements.
+//! daemons; receipt time anchors freshness, never alignment.
 //!
 //! A complete census is still not an atomic ownership observation. In
 //! particular, ownership can change between two reads with identical endpoints.
-use cairn_common::executor_protocol::{SharedMemoryObservation, SHARED_MEMORY_REPLAY_DEPTH};
+use cairn_common::executor_protocol::{
+    SharedMemoryObservation, SharedMemoryTransient, SHARED_MEMORY_CGROUP_BASIS,
+    SHARED_MEMORY_REPLAY_DEPTH,
+};
 use std::collections::{BTreeMap, VecDeque};
 
 pub const PERIOD_MS: u64 = 5_000;
@@ -47,12 +50,14 @@ pub struct Observation {
     /// Includes the daemon, once.
     pub attributed_bytes: u64,
     pub complete: bool,
+    pub cgroup: Option<cairn_common::executor_protocol::SharedMemoryCgroup>,
 }
 
 #[derive(Clone, Debug)]
 struct Received {
     observation: Observation,
     at_ms: u64,
+    host_only: bool,
 }
 
 #[derive(Default, Debug)]
@@ -65,10 +70,12 @@ struct Member {
 #[derive(Default, Debug)]
 struct Group {
     members: BTreeMap<String, Member>,
-    /// (runner elapsed timestamp, residual). Bounded to one hour.
+    /// (boot-relative slot, residual). Bounded to one hour.
     history: VecDeque<(u64, u64)>,
-    first_boot_ms: Option<u64>,
-    newest_boot_ms: Option<u64>,
+    first_slot: Option<u64>,
+    joined_slot: Option<u64>,
+    active_gap: bool,
+    current_service_deduction_bytes: u64,
     newest_received_ms: Option<u64>,
     consumed_slot: Option<u64>,
     domain: Option<String>,
@@ -89,15 +96,28 @@ pub struct Projection {
     /// The largest residual since coverage last began, warm or not.
     pub observed_peak_bytes: Option<u64>,
     pub owned_bytes: Option<u64>,
+    pub current_service_deduction_bytes: u64,
+    attribution_gap: bool,
+}
+
+impl Projection {
+    pub fn effective_standing(&self, raw: Option<u64>) -> Option<u64> {
+        if self.attribution_gap {
+            raw.max(self.observed_peak_bytes)
+        } else {
+            self.standing_bytes.or(raw)
+        }
+    }
 }
 
 impl Group {
     fn invalidate(&mut self, reason: &str) {
         self.history.clear();
-        self.first_boot_ms = None;
-        self.newest_boot_ms = None;
+        self.first_slot = None;
+        self.joined_slot = None;
+        self.active_gap = false;
+        self.current_service_deduction_bytes = 0;
         self.newest_received_ms = None;
-        self.consumed_slot = None;
         self.reason = Some(reason.into());
         for member in self.members.values_mut() {
             member.ring.clear();
@@ -116,11 +136,14 @@ impl Group {
         {
             self.invalidate("a member census is stale or a sample slot is missing");
         }
-        while self
-            .history
-            .front()
-            .is_some_and(|(at, _)| now.saturating_sub(*at) > WINDOW_MS)
-        {
+        let newest_slot = self
+            .members
+            .values()
+            .filter_map(|member| member.last.as_ref().map(slot_of))
+            .max();
+        while self.history.front().is_some_and(|(slot, _)| {
+            newest_slot.is_some_and(|newest| newest.saturating_sub(*slot) > WINDOW_MS / PERIOD_MS)
+        }) {
             self.history.pop_front();
         }
     }
@@ -134,6 +157,7 @@ impl Group {
         id: &str,
         observation: Observation,
         gap: Option<&str>,
+        host_only: bool,
         frame_end_ms: u64,
         now: u64,
     ) {
@@ -146,33 +170,33 @@ impl Group {
             if old.incarnation == observation.incarnation
                 && old.domain == observation.domain
                 && old.account_uid == observation.account_uid
+                && old.cgroup == observation.cgroup
             {
                 if observation.sequence <= old.sequence || observation.end_ms <= old.end_ms {
                     return;
                 }
-                if observation.end_ms
-                    > member
-                        .anchor
-                        .unwrap_or((old.end_ms, last.at_ms))
-                        .0
-                        .saturating_add(
-                            now.saturating_sub(member.anchor.unwrap_or((old.end_ms, last.at_ms)).1),
-                        )
-                        .saturating_add(STALE_MS)
-                {
+                let (boot_ms, at_ms) = member.anchor.unwrap_or((old.end_ms, last.at_ms));
+                let estimated_boot_ms = boot_ms.saturating_add(now.saturating_sub(at_ms));
+                if frame_end_ms > estimated_boot_ms.saturating_add(STALE_MS) {
                     self.invalidate("a member census is future-dated");
-                    self.members.get_mut(id).unwrap().last = None;
-                    self.members.get_mut(id).unwrap().anchor = None;
+                    return;
+                }
+                if estimated_boot_ms.saturating_sub(frame_end_ms) > STALE_MS {
+                    self.invalidate("a member census is stale");
                     return;
                 }
             } else {
+                let changed_domain = old.domain != observation.domain;
                 self.invalidate("a member boot, domain, or daemon incarnation changed");
+                if changed_domain {
+                    self.consumed_slot = None;
+                }
                 self.domain = None;
                 self.total_bytes = None;
                 self.members.get_mut(id).unwrap().anchor = None;
             }
         }
-        if !observation.complete {
+        if !observation.complete && !host_only {
             self.invalidate(gap.unwrap_or("a member census is incomplete or incompatible"));
             // Remembered, so the replay re-posting it is a no-op rather than a
             // second reset; the member reads as not fresh until a complete
@@ -180,6 +204,7 @@ impl Group {
             self.members.get_mut(id).unwrap().last = Some(Received {
                 observation,
                 at_ms: now,
+                host_only: false,
             });
             return;
         }
@@ -207,12 +232,40 @@ impl Group {
             // between supplying two independently valid histories.
             return;
         }
+        if self.members.iter().any(|(other, member)| {
+            other != id
+                && member.last.as_ref().is_some_and(|last| {
+                    last.observation.domain == observation.domain
+                        && last.observation.account_uid == observation.account_uid
+                        && now.saturating_sub(last.at_ms) <= STALE_MS
+                })
+        }) {
+            self.invalidate("configured members do not prove disjoint own-account attribution");
+            return;
+        }
+        if let Some(cgroup) = &observation.cgroup {
+            if self.members.iter().any(|(other, member)| {
+                other != id
+                    && member.last.as_ref().is_some_and(|last| {
+                        last.observation.domain == observation.domain
+                            && last
+                                .observation
+                                .cgroup
+                                .as_ref()
+                                .is_some_and(|other| !cgroup.disjoint_from(other))
+                    })
+            }) {
+                self.invalidate("configured members do not prove disjoint service cgroups");
+                return;
+            }
+        }
         self.domain
             .get_or_insert_with(|| observation.domain.clone());
         self.total_bytes.get_or_insert(observation.total_bytes);
         let received = Received {
             observation,
             at_ms: now,
+            host_only,
         };
         let member = self.members.get_mut(id).unwrap();
         member
@@ -278,27 +331,40 @@ impl Group {
             return false;
         }
         if self
-            .newest_boot_ms
-            .is_some_and(|previous| end.saturating_sub(previous) > PERIOD_MS + SKEW_MS)
+            .joined_slot
+            .is_some_and(|previous| slot != previous + 1)
         {
-            // Coverage restarts at this slot. Later slots already received
-            // stay pending: they are continuous with this one.
             self.history.clear();
-            self.first_boot_ms = None;
+            self.first_slot = None;
         }
-        let host = &selected[0].observation;
+        let used = selected
+            .iter()
+            .map(|r| r.observation.used_bytes)
+            .max()
+            .unwrap();
         let attributed = selected.iter().fold(0_u64, |sum, r| {
             sum.saturating_add(r.observation.attributed_bytes)
         });
-        let residual = host.used_bytes.saturating_sub(attributed);
-        self.history.push_back((now, residual));
-        while self.history.len() > (WINDOW_MS / PERIOD_MS + 1) as usize {
+        self.current_service_deduction_bytes =
+            if selected.iter().all(|r| r.observation.cgroup.is_some()) {
+                attributed.min(used)
+            } else {
+                0
+            };
+        let residual = used.saturating_sub(attributed);
+        self.history.push_back((slot, residual));
+        while self
+            .history
+            .front()
+            .is_some_and(|(old, _)| slot - old > WINDOW_MS / PERIOD_MS)
+        {
             self.history.pop_front();
         }
-        self.first_boot_ms.get_or_insert(end);
-        self.newest_boot_ms = Some(end);
+        self.first_slot.get_or_insert(slot);
+        self.joined_slot = Some(slot);
         self.newest_received_ms = Some(now);
         self.consumed_slot = Some(slot);
+        self.active_gap = selected.iter().any(|r| !r.observation.complete);
         self.reason = None;
         for m in self.members.values_mut() {
             while m.ring.front().is_some_and(|r| slot_of(r) <= slot) {
@@ -311,15 +377,24 @@ impl Group {
     fn project(&mut self, group_id: &str, now: u64) -> Projection {
         self.expire(now);
         let coverage = self
-            .newest_boot_ms
-            .zip(self.first_boot_ms)
-            .map_or(0, |(last, first)| last.saturating_sub(first).min(WINDOW_MS));
+            .joined_slot
+            .zip(self.first_slot)
+            .map_or(0, |(last, first)| {
+                last.saturating_sub(first)
+                    .saturating_mul(PERIOD_MS)
+                    .min(WINDOW_MS)
+            });
         let all_fresh = self.members.values().all(|m| {
             m.last
                 .as_ref()
                 .is_some_and(|r| now.saturating_sub(r.at_ms) <= STALE_MS && r.observation.complete)
         });
-        let warm = coverage >= WINDOW_MS && all_fresh && self.reason.is_none();
+        let attribution_gap = self.active_gap
+            || self
+                .members
+                .values()
+                .any(|member| member.last.as_ref().is_some_and(|r| r.host_only));
+        let warm = coverage >= WINDOW_MS && all_fresh && !attribution_gap && self.reason.is_none();
         Projection {
             group_id: group_id.into(),
             member_ids: self.members.keys().cloned().collect(),
@@ -331,21 +406,63 @@ impl Group {
             fallback_reason: if warm {
                 None
             } else {
-                Some(
-                    self.reason.clone().unwrap_or_else(|| {
+                Some(self.reason.clone().unwrap_or_else(|| {
+                    if attribution_gap {
+                        "a member missed its attribution budget".into()
+                    } else {
                         "warming a complete hour of aligned member censuses".into()
-                    }),
-                )
+                    }
+                }))
             },
             total_bytes: self.total_bytes,
             current_residual_bytes: self.history.back().map(|(_, b)| *b),
             observed_peak_bytes: self.history.iter().map(|(_, b)| *b).max(),
-            owned_bytes: all_fresh.then(|| {
+            attribution_gap,
+            current_service_deduction_bytes: self.current_service_deduction_bytes,
+            owned_bytes: (all_fresh && !attribution_gap).then(|| {
                 self.members.values().fold(0_u64, |sum, m| {
                     sum.saturating_add(m.last.as_ref().unwrap().observation.attributed_bytes)
                 })
             }),
         }
+    }
+}
+
+pub(crate) fn census_account(sample: &SharedMemoryObservation) -> Option<u32> {
+    let domain = &sample.domain;
+    if domain.version != 1
+        || domain.kind != "linux-host-memavailable"
+        || domain.host_id_hash.len() != 64
+        || !domain.host_id_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        || domain.boot_id.is_empty()
+        || domain.boot_id.len() > 128
+        || domain.incarnation.is_empty()
+        || domain.incarnation.len() > 128
+        || !matches!(
+            sample.basis.as_str(),
+            "linux-private-anonymous-resident-v1" | SHARED_MEMORY_CGROUP_BASIS
+        )
+        || sample.sequence == 0
+        || sample.daemon_bytes > sample.attributed_bytes
+        || (sample.transient.is_some()
+            && (sample.complete
+                || sample.basis != SHARED_MEMORY_CGROUP_BASIS
+                || sample.attributed_bytes != 0))
+    {
+        return None;
+    }
+    let uid = sample.account_uid?;
+    match (&sample.cgroup, sample.basis.as_str()) {
+        (Some(scope), SHARED_MEMORY_CGROUP_BASIS)
+            if scope.device != 0
+                && scope.inode != 0
+                && scope.path
+                    == cairn_common::executor_protocol::SharedMemoryCgroup::service_path(uid) =>
+        {
+            Some(uid)
+        }
+        (None, "linux-private-anonymous-resident-v1") => Some(uid),
+        _ => None,
     }
 }
 
@@ -384,7 +501,7 @@ impl History {
             .values_mut()
             .filter(|g| g.members.contains_key(member))
         {
-            group.observe(member, observation.clone(), None, end, now);
+            group.observe(member, observation.clone(), None, false, end, now);
         }
     }
 
@@ -400,17 +517,26 @@ impl History {
         now: u64,
     ) {
         for sample in census.in_order() {
-            let gap = (!sample.complete).then(|| {
-                sample
-                    .gap
-                    .as_deref()
-                    .unwrap_or("incomplete own-account census")
-            });
+            let compatible = census_account(sample) == Some(account_uid);
+            let host_only = compatible
+                && sample.transient == Some(SharedMemoryTransient::AttributionBudgetExceeded);
+            let gap = if !compatible {
+                Some("member has incompatible shared-memory evidence")
+            } else if !sample.complete {
+                Some(
+                    sample
+                        .gap
+                        .as_deref()
+                        .unwrap_or("incomplete own-account census"),
+                )
+            } else {
+                None
+            };
             let observation = Observation {
                 account_uid,
                 domain: format!(
                     "{}:{}:{}",
-                    sample.domain.host_id_hash, sample.domain.boot_id, sample.domain.kind
+                    sample.domain.host_id_hash, sample.basis, sample.domain.boot_id
                 ),
                 incarnation: sample.domain.incarnation.clone(),
                 sequence: sample.sequence,
@@ -419,14 +545,22 @@ impl History {
                 total_bytes: sample.total_bytes,
                 used_bytes: sample.used_bytes,
                 attributed_bytes: sample.attributed_bytes,
-                complete: sample.complete,
+                complete: sample.complete && compatible,
+                cgroup: sample.cgroup.clone(),
             };
             for group in self
                 .groups
                 .values_mut()
                 .filter(|g| g.members.contains_key(member))
             {
-                group.observe(member, observation.clone(), gap, census.end_boot_ms, now);
+                group.observe(
+                    member,
+                    observation.clone(),
+                    gap,
+                    host_only,
+                    census.end_boot_ms,
+                    now,
+                );
             }
         }
     }
@@ -483,6 +617,7 @@ mod tests {
             used_bytes: used,
             attributed_bytes: own,
             complete: true,
+            cgroup: None,
         }
     }
     fn pair(h: &mut History, at: u64, a: u64, b: u64, used: u64) {
@@ -684,6 +819,14 @@ mod tests {
     }
 
     /// A census as the collector publishes it, for `slot`'s boundary.
+    fn test_cgroup(uid: u32) -> cairn_common::executor_protocol::SharedMemoryCgroup {
+        cairn_common::executor_protocol::SharedMemoryCgroup {
+            device: 1,
+            inode: u64::from(uid),
+            path: cairn_common::executor_protocol::SharedMemoryCgroup::service_path(uid),
+        }
+    }
+
     fn census(
         id: &str,
         slot: u64,
@@ -711,8 +854,172 @@ mod tests {
             daemon_bytes: 0,
             complete: true,
             basis: "linux-private-anonymous-resident-v1".into(),
+            cgroup: None,
+            transient: None,
             gap: None,
             preceding: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn three_member_budget_misses_keep_the_hour_and_age_out_by_slot() {
+        use cairn_common::executor_protocol::SharedMemoryCensusLog;
+        let members = ["general", "publisher", "third"];
+        let mut h = History::default();
+        h.configure(BTreeMap::from([(
+            "host".into(),
+            members.map(String::from).to_vec(),
+        )]));
+        let mut logs = members.map(|_| SharedMemoryCensusLog::new());
+        let warm = WINDOW_MS / PERIOD_MS + 1;
+        let spike = warm + 2;
+        for slot in 1..=spike + warm + 2 {
+            let at = slot * PERIOD_MS;
+            for (index, (id, log)) in members.iter().zip(&mut logs).enumerate() {
+                let uid = 1000 + index as u32;
+                let start = at + 20 * index as u64;
+                let mut next = census(id, slot, start, start + 10, 10 * GIB, 40 * GIB);
+                next.account_uid = Some(uid);
+                next.basis = SHARED_MEMORY_CGROUP_BASIS.into();
+                next.cgroup = Some(test_cgroup(next.account_uid.unwrap()));
+                if index == 2 && (slot == 4 || slot == spike) {
+                    next.complete = false;
+                    next.transient = Some(SharedMemoryTransient::AttributionBudgetExceeded);
+                    next.attributed_bytes = 0;
+                    if slot == spike {
+                        next.used_bytes = 100 * GIB;
+                    }
+                }
+                let old_frame = log.latest();
+                log.publish(next);
+                if index == 2 && slot == 12 {
+                    continue;
+                }
+                let frame = log.latest().unwrap();
+                h.observe_census(id, uid, &frame, at + 80);
+                h.observe_census(id, uid, &frame, at + 80);
+                if let Some(old) = old_frame {
+                    h.observe_census(id, uid, &old, at + 80);
+                }
+            }
+            let projection = h.projection("general", at + 80).unwrap();
+            if slot == 4 {
+                assert_eq!(projection.coverage_ms, 3 * PERIOD_MS);
+                assert_eq!(projection.current_residual_bytes, Some(20 * GIB));
+            } else if slot == warm {
+                assert_eq!(projection.standing_bytes, Some(20 * GIB));
+            } else if slot == spike {
+                assert_eq!(projection.coverage_ms, WINDOW_MS);
+                assert_eq!(projection.current_residual_bytes, Some(80 * GIB));
+                assert_eq!(projection.standing_bytes, None);
+                assert_eq!(
+                    projection.effective_standing(Some(50 * GIB)),
+                    Some(80 * GIB)
+                );
+            } else if slot > spike {
+                let expected = if slot - spike <= WINDOW_MS / PERIOD_MS {
+                    80
+                } else {
+                    10
+                };
+                assert_eq!(
+                    projection.standing_bytes,
+                    Some(expected * GIB),
+                    "slot {slot}"
+                );
+            }
+        }
+        let consumed = spike + warm + 2;
+        for slot in consumed + 1..=consumed + 2 {
+            let at = slot * PERIOD_MS;
+            for (index, id) in members.iter().enumerate() {
+                if slot == consumed + 1 && index == 2 {
+                    continue;
+                }
+                let uid = 1000 + index as u32;
+                let mut sample = census(id, slot, at, at + 10, 10 * GIB, 40 * GIB);
+                sample.account_uid = Some(uid);
+                sample.basis = SHARED_MEMORY_CGROUP_BASIS.into();
+                sample.cgroup = Some(test_cgroup(sample.account_uid.unwrap()));
+                h.observe_census(id, uid, &sample, at + 80);
+            }
+        }
+        let projection = h
+            .projection("general", (consumed + 2) * PERIOD_MS + 80)
+            .unwrap();
+        assert_eq!(projection.coverage_ms, 0);
+        assert_eq!(projection.standing_bytes, None);
+    }
+
+    #[test]
+    fn service_cgroup_root_evidence_rejects_aliases_and_nesting() {
+        let a = test_cgroup(1000);
+        let mut b = test_cgroup(1002);
+        assert!(a.disjoint_from(&b));
+        b.inode = a.inode;
+        assert!(!a.disjoint_from(&b));
+        b.inode += 1;
+        b.path = format!("{}/worker", a.path);
+        assert!(!a.disjoint_from(&b));
+        assert!(!b.disjoint_from(&a));
+    }
+
+    #[test]
+    fn only_compatible_incomplete_evidence_preserves_coverage() {
+        for fault in [
+            "untyped",
+            "total",
+            "host",
+            "boot",
+            "incarnation",
+            "uid",
+            "basis",
+            "future",
+            "skew",
+        ] {
+            let mut h = history();
+            for slot in 1..=3 {
+                for (id, uid) in [("general", 1000), ("publisher", 1002)] {
+                    let at = slot * PERIOD_MS;
+                    let mut sample = census(id, slot, at, at + 10, GIB, 20 * GIB);
+                    sample.basis = SHARED_MEMORY_CGROUP_BASIS.into();
+                    sample.cgroup = Some(test_cgroup(sample.account_uid.unwrap()));
+                    h.observe_census(id, uid, &sample, at + 20);
+                }
+            }
+            let at = 4 * PERIOD_MS;
+            let mut sample = census("general", 4, at, at + 10, GIB, 20 * GIB);
+            sample.basis = SHARED_MEMORY_CGROUP_BASIS.into();
+            sample.cgroup = Some(test_cgroup(sample.account_uid.unwrap()));
+            h.observe_census("general", 1000, &sample, at + 20);
+
+            let mut gap = census("publisher", 4, at, at + 10, 0, 20 * GIB);
+            gap.complete = false;
+            gap.basis = SHARED_MEMORY_CGROUP_BASIS.into();
+            gap.cgroup = Some(test_cgroup(gap.account_uid.unwrap()));
+            gap.transient = Some(SharedMemoryTransient::AttributionBudgetExceeded);
+            match fault {
+                "untyped" => gap.transient = None,
+                "total" => gap.total_bytes += GIB,
+                "host" => gap.domain.host_id_hash = "1".repeat(64),
+                "boot" => gap.domain.boot_id = "new-boot".into(),
+                "incarnation" => gap.domain.incarnation = "new-daemon".into(),
+                "uid" => gap.account_uid = Some(1000),
+                "basis" => gap.basis = "linux-private-anonymous-resident-v1".into(),
+                "future" => {
+                    gap.start_boot_ms += 3 * PERIOD_MS;
+                    gap.end_boot_ms += 3 * PERIOD_MS;
+                }
+                "skew" => {
+                    gap.start_boot_ms += SKEW_MS;
+                    gap.end_boot_ms += SKEW_MS;
+                }
+                _ => unreachable!(),
+            }
+            h.observe_census("publisher", gap.account_uid.unwrap(), &gap, at + 20);
+            let projection = h.projection("general", at + 20).unwrap();
+            assert_eq!(projection.coverage_ms, 0, "{fault}");
+            assert_eq!(projection.current_residual_bytes, None, "{fault}");
         }
     }
 

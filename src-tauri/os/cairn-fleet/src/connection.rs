@@ -1264,13 +1264,13 @@ pub fn executor_bound_rejection(
 }
 
 pub fn effective_standing_bytes(entry: &ExecutorConnectionState, now: u64) -> Option<u64> {
+    let raw = entry.health.memory_record.standing_bytes;
     entry
         .host_memory_history
         .lock()
         .unwrap()
         .projection(&entry.identity.executor_id, now)
-        .and_then(|projection| projection.standing_bytes)
-        .or(entry.health.memory_record.standing_bytes)
+        .map_or(raw, |projection| projection.effective_standing(raw))
 }
 
 pub fn entry_process_capacity(entry: &ExecutorConnectionState) -> Option<u64> {

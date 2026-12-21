@@ -112,6 +112,7 @@ pub struct Obligation {
 pub struct SharedBudget {
     pub ceiling_bytes: u64,
     pub unmatched_owned_bytes: u64,
+    pub sampled_owned_floor_bytes: u64,
     pub valid_until_unix_ms: u64,
 }
 
@@ -970,14 +971,7 @@ impl SharedRoomLedger {
         if exempt {
             return self.next_id < u64::MAX;
         }
-        let members = &self.groups[group];
-        let used = self
-            .obligations
-            .values()
-            .filter(|o| members.contains(&o.executor_id))
-            .try_fold(budget.unmatched_owned_bytes, |sum, o| {
-                sum.checked_add(o.reservation_bytes.max(o.actual_bytes))
-            });
+        let used = self.charged_bytes(group, budget);
         let Some(used) = used else { return false };
         let held = self
             .hold(entry, executor, generation)
@@ -987,6 +981,26 @@ impl SharedRoomLedger {
             .checked_add(required)
             .is_some_and(|total| total <= budget.ceiling_bytes)
             && self.next_id < u64::MAX
+    }
+
+    fn charged_bytes(&self, group: &str, budget: &SharedBudget) -> Option<u64> {
+        let members = &self.groups[group];
+        let (actual, reserved_above_actual) = self
+            .obligations
+            .values()
+            .filter(|o| members.contains(&o.executor_id))
+            .try_fold(
+                (budget.unmatched_owned_bytes, 0_u64),
+                |(actual, reserved), o| {
+                    Some((
+                        actual.checked_add(o.actual_bytes)?,
+                        reserved.checked_add(o.reservation_bytes.saturating_sub(o.actual_bytes))?,
+                    ))
+                },
+            )?;
+        actual
+            .max(budget.sampled_owned_floor_bytes)
+            .checked_add(reserved_above_actual)
     }
 
     pub fn hold_detail(&self, executor: &str, now: u64) -> String {
@@ -1003,14 +1017,7 @@ impl SharedRoomLedger {
         else {
             return format!("shared-host group {group}: accounting is stale or incomplete");
         };
-        let members = &self.groups[group];
-        let charged = self
-            .obligations
-            .values()
-            .filter(|o| members.contains(&o.executor_id))
-            .try_fold(budget.unmatched_owned_bytes, |sum, o| {
-                sum.checked_add(o.reservation_bytes.max(o.actual_bytes))
-            });
+        let charged = self.charged_bytes(group, budget);
         format!(
             "shared-host group {group}: commitment ceiling {} bytes, charged {} bytes; candidate reservation or canonical memory floor does not fit",
             budget.ceiling_bytes,
@@ -1108,10 +1115,32 @@ mod tests {
             SharedBudget {
                 ceiling_bytes: 100,
                 unmatched_owned_bytes: 10,
+                sampled_owned_floor_bytes: 0,
                 valid_until_unix_ms: 1000,
             },
         );
         ledger
+    }
+
+    #[test]
+    fn settling_an_obligation_does_not_release_the_sampled_service_floor() {
+        let mut ledger = ledger();
+        let claim = ledger.charge("one", "a", 1, 35, false, 0).unwrap().unwrap();
+        assert!(ledger.observe_actual(claim, 20));
+        ledger.refresh(
+            "host",
+            SharedBudget {
+                ceiling_bytes: 100,
+                unmatched_owned_bytes: 10,
+                sampled_owned_floor_bytes: 60,
+                valid_until_unix_ms: 1000,
+            },
+        );
+        assert!(ledger.can_charge("two", "b", 1, 25, 0));
+        assert!(!ledger.can_charge("two", "b", 1, 26, 0));
+        assert!(ledger.resolve(claim));
+        assert!(ledger.can_charge("two", "b", 1, 40, 0));
+        assert!(!ledger.can_charge("two", "b", 1, 41, 0));
     }
 
     #[test]
@@ -1126,6 +1155,7 @@ mod tests {
                 SharedBudget {
                     ceiling_bytes: 100,
                     unmatched_owned_bytes: 0,
+                    sampled_owned_floor_bytes: 0,
                     valid_until_unix_ms: 2000,
                 },
             );
@@ -1180,6 +1210,7 @@ mod tests {
             SharedBudget {
                 ceiling_bytes: 100,
                 unmatched_owned_bytes: 10,
+                sampled_owned_floor_bytes: 0,
                 valid_until_unix_ms: 1000,
             },
         );
@@ -1217,6 +1248,7 @@ mod tests {
             SharedBudget {
                 ceiling_bytes: 100,
                 unmatched_owned_bytes: 10,
+                sampled_owned_floor_bytes: 0,
                 valid_until_unix_ms: 1000,
             },
         );
@@ -1423,6 +1455,7 @@ mod tests {
             SharedBudget {
                 ceiling_bytes: 100,
                 unmatched_owned_bytes: 10,
+                sampled_owned_floor_bytes: 0,
                 valid_until_unix_ms: 1000,
             },
         );

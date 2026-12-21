@@ -29,6 +29,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             // every member's identity, census and inventory is validated here
             // during warm-up and after gaps alike, so charges stay tracked.
             let mut unmatched = 0_u64;
+            let mut latest_service_deductions = 0_u64;
             let mut valid = true;
             let mut raw_member_standing = Some(0_u64);
             for id in &projection.member_ids {
@@ -187,6 +188,10 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                     valid = false;
                     break;
                 }
+                if observation.cgroup.is_some() {
+                    latest_service_deductions =
+                        latest_service_deductions.saturating_add(observation.attributed_bytes);
+                }
                 unmatched = unmatched
                     .saturating_add(usage)
                     .saturating_add(*daemon_bytes);
@@ -209,6 +214,9 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 SharedBudget {
                     ceiling_bytes: ceiling,
                     unmatched_owned_bytes: unmatched,
+                    sampled_owned_floor_bytes: projection
+                        .current_service_deduction_bytes
+                        .max(latest_service_deductions),
                     valid_until_unix_ms: now.saturating_add(
                         STALE_MS.saturating_sub(projection.newest_age_ms.unwrap_or(STALE_MS)),
                     ),
@@ -246,26 +254,10 @@ pub fn supported_shared_account(
     entry: &ExecutorConnectionState,
     sample: &cairn_common::executor_protocol::SharedMemoryObservation,
 ) -> Option<u32> {
-    if entry.colocated
-        || entry.advertisement.capabilities.os != "linux"
-        || sample.domain.version != 1
-        || sample.domain.kind != "linux-host-memavailable"
-        || sample.domain.host_id_hash.len() != 64
-        || !sample
-            .domain
-            .host_id_hash
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
-        || sample.domain.boot_id.is_empty()
-        || sample.domain.boot_id.len() > 128
-        || sample.domain.incarnation.is_empty()
-        || sample.domain.incarnation.len() > 128
-        || sample.basis != "linux-private-anonymous-resident-v1"
-        || sample.daemon_bytes > sample.attributed_bytes
-    {
+    if entry.colocated || entry.advertisement.capabilities.os != "linux" {
         return None;
     }
-    sample.account_uid
+    crate::host_memory::census_account(sample)
 }
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
@@ -437,6 +429,16 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         self.observe_shared_settlements(entry, unix_time_ms());
         let mut history = self.host_memory_history.lock().unwrap();
         let id = &entry.identity.executor_id;
+        if entry.advertisement.capabilities.os != "linux" {
+            history.invalidate_member(
+                id,
+                &format!(
+                    "member {id} uses {}; the shared-memory collector is Linux-only",
+                    entry.advertisement.capabilities.os
+                ),
+            );
+            return;
+        }
         let Some(sample) = &entry.health.host.shared_memory else {
             history.invalidate_member(
                 id,

@@ -3499,6 +3499,7 @@ mod tests {
             shared_room::SharedBudget {
                 ceiling_bytes: 64 * GIB,
                 unmatched_owned_bytes: 0,
+                sampled_owned_floor_bytes: 0,
                 valid_until_unix_ms: HOUR,
             },
         );

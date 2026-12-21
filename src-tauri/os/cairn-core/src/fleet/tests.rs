@@ -26503,6 +26503,7 @@ fn grouped_history_changes_capacity_without_mutating_raw_memory() {
                     used_bytes: used,
                     attributed_bytes: own,
                     complete: true,
+                    cgroup: None,
                 },
                 start + boot_ms,
             );
@@ -26580,6 +26581,7 @@ fn shared_group_recovers_busy_work_then_waits_for_real_commitment_room() {
                     used_bytes: 110 * GIB,
                     attributed_bytes: own,
                     complete: true,
+                    cgroup: None,
                 },
                 base + at,
             );
@@ -26614,6 +26616,8 @@ fn shared_group_recovers_busy_work_then_waits_for_real_commitment_room() {
             daemon_bytes: 0,
             complete: true,
             basis: "linux-private-anonymous-resident-v1".into(),
+            cgroup: None,
+            transient: None,
             gap: None,
             preceding: Vec::new(),
         });
@@ -26755,6 +26759,8 @@ fn ledger_member(
         daemon_bytes: 0,
         complete: true,
         basis: "linux-private-anonymous-resident-v1".into(),
+        cgroup: None,
+        transient: None,
         gap: None,
         preceding: Vec::new(),
     });
@@ -26817,6 +26823,7 @@ fn a_poisoned_raw_standing_holds_the_publication_until_the_shared_hour_warms() {
                         0
                     },
                     complete: true,
+                    cgroup: None,
                 },
                 base + boot_ms,
             );
@@ -26902,6 +26909,7 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
                     used_bytes: 20 * GIB,
                     attributed_bytes: own,
                     complete: true,
+                    cgroup: None,
                 },
                 at,
             );
@@ -26953,6 +26961,42 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
         !ledger(&dispatcher, "leg", "publisher", 107 * GIB),
         "the sibling cannot spend the general member's charge"
     );
+
+    let general = connections.get_mut("general").unwrap();
+    let observation = Arc::make_mut(&mut general.health)
+        .host
+        .shared_memory
+        .as_mut()
+        .unwrap();
+    let complete = observation.clone();
+    observation.basis = cairn_common::executor_protocol::SHARED_MEMORY_CGROUP_BASIS.into();
+    observation.cgroup = Some(cairn_common::executor_protocol::SharedMemoryCgroup {
+        device: 1,
+        inode: 1,
+        path: cairn_common::executor_protocol::SharedMemoryCgroup::service_path(1000),
+    });
+    observation.used_bytes = 30 * GIB;
+    observation.attributed_bytes = 25 * GIB;
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(ledger(&dispatcher, "leg", "publisher", 81 * GIB));
+    assert!(!ledger(&dispatcher, "leg", "publisher", 82 * GIB));
+    assert_eq!(dispatcher.shared_memory.obligations().count(), 1);
+
+    let observation = Arc::make_mut(&mut connections.get_mut("general").unwrap().health)
+        .host
+        .shared_memory
+        .as_mut()
+        .unwrap();
+    observation.attributed_bytes = 0;
+    observation.complete = false;
+    observation.transient =
+        Some(cairn_common::executor_protocol::SharedMemoryTransient::AttributionBudgetExceeded);
+    fleet.refresh_shared_host_budgets(&connections, &mut dispatcher, now);
+    assert!(!ledger(&dispatcher, "more", "general", 2 * GIB));
+    assert_eq!(dispatcher.shared_memory.obligations().count(), 1);
+    Arc::make_mut(&mut connections.get_mut("general").unwrap().health)
+        .host
+        .shared_memory = Some(complete);
 
     // One five-second slot goes missing; the next aligned slot restarts
     // coverage. The group stays open and the earlier charge stays owed.
@@ -27016,6 +27060,39 @@ fn a_warming_shared_group_admits_fitting_work_on_raw_standing_and_keeps_its_char
         .shared_memory
         .can_charge("more", "general", generation, 2 * GIB, later));
     assert_eq!(dispatcher.shared_memory.obligations().count(), 1);
+}
+
+#[test]
+fn shared_memory_names_unsupported_platforms_without_an_observation() {
+    let fleet = Fleet::default();
+    fleet.hydrate_host_memory_groups(std::collections::BTreeMap::from([(
+        "host".into(),
+        cairn_config::fleet::HostMemoryGroup {
+            member_executor_ids: vec!["general".into(), "sibling".into()],
+            this_runner_is_admission_authority: true,
+        },
+    )]));
+    for platform in ["macos", "windows", "linux"] {
+        let (_, sibling) = fleet_entry("sibling", platform, 0, &[]);
+        let now = super::host_memory::elapsed_ms();
+        fleet.observe_shared_memory(&sibling, now);
+        let projection = fleet
+            .host_memory_history
+            .lock()
+            .unwrap()
+            .projection("general", now)
+            .unwrap();
+        let reason = projection.fallback_reason.unwrap();
+        if platform == "linux" {
+            assert!(reason.contains("legacy or unavailable"), "{reason}");
+        } else {
+            assert!(
+                reason.contains(&format!("sibling uses {platform}")),
+                "{reason}"
+            );
+            assert!(reason.contains("Linux-only"), "{reason}");
+        }
+    }
 }
 
 #[test]

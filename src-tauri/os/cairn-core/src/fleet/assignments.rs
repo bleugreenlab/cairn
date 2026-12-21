@@ -768,6 +768,7 @@ mod shared_grant_tests {
                 SharedBudget {
                     ceiling_bytes: 100,
                     unmatched_owned_bytes: 0,
+                    sampled_owned_floor_bytes: 0,
                     valid_until_unix_ms: 1000,
                 },
             );

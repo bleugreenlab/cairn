@@ -234,6 +234,7 @@ fn configure_shared(
             super::super::dispatcher::shared_room::SharedBudget {
                 ceiling_bytes: group.ceiling_bytes,
                 unmatched_owned_bytes: group.unmatched_owned_bytes,
+                sampled_owned_floor_bytes: 0,
                 valid_until_unix_ms: u64::MAX,
             },
         );

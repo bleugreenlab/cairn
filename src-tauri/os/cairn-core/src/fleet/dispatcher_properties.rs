@@ -1380,7 +1380,17 @@ fn shared_census(member: &str, boot_ms: u64) -> SharedMemoryObservation {
         attributed_bytes: if general { 100 * GIB } else { 0 },
         daemon_bytes: 0,
         complete: true,
-        basis: "linux-private-anonymous-resident-v1".into(),
+        basis: cairn_common::executor_protocol::SHARED_MEMORY_CGROUP_BASIS.into(),
+        cgroup: Some(cairn_common::executor_protocol::SharedMemoryCgroup {
+            device: 1,
+            inode: if general { 1 } else { 2 },
+            path: cairn_common::executor_protocol::SharedMemoryCgroup::service_path(if general {
+                1000
+            } else {
+                1002
+            }),
+        }),
+        transient: None,
         gap: None,
         preceding: Vec::new(),
     }
@@ -1396,25 +1406,7 @@ fn record_census(history: &Mutex<host_memory::History>, member: &str, boot_ms: u
 /// [`record_census`] into a history the caller already holds.
 fn observe_census(history: &mut host_memory::History, member: &str, boot_ms: u64, at: u64) {
     let census = shared_census(member, boot_ms);
-    history.observe(
-        member,
-        host_memory::Observation {
-            account_uid: census.account_uid.unwrap(),
-            domain: format!(
-                "{}:{}:{}",
-                census.domain.host_id_hash, census.domain.boot_id, census.domain.kind
-            ),
-            incarnation: census.domain.incarnation,
-            sequence: census.sequence,
-            start_ms: census.start_boot_ms,
-            end_ms: census.end_boot_ms,
-            total_bytes: census.total_bytes,
-            used_bytes: census.used_bytes,
-            attributed_bytes: census.attributed_bytes,
-            complete: census.complete,
-        },
-        at,
-    );
+    history.observe_census(member, census.account_uid.unwrap(), &census, at);
 }
 
 /// Both members' aligned censuses for every five-second slot before
@@ -1567,7 +1559,7 @@ fn still_queued(
 /// candidate though nothing it posted moved. A census gap from the sibling
 /// takes the candidacy away again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sibling_census_warming_the_shared_hour_makes_the_publisher_a_candidate_until_a_gap() {
+async fn typed_attribution_gap_falls_back_and_resumes_dispatcher_standing() {
     let fleet = Fleet::default();
     let history = fleet.host_memory_history.clone();
     let (db, request, general) =
@@ -1614,9 +1606,21 @@ async fn a_sibling_census_warming_the_shared_hour_makes_the_publisher_a_candidat
     assert_eq!(publisher_raw(&fleet), raw, "raw standing and slots");
     still_queued(&fleet, &entry_id, &mut deliveries);
 
-    let mut gap = shared_census("general", HOUR_MS + host_memory::PERIOD_MS);
+    let gap_at = HOUR_MS + host_memory::PERIOD_MS;
+    let mut publisher_gap_slot = shared_census("publisher", gap_at);
+    publisher_gap_slot.used_bytes = 30 * GIB;
+    history.lock().unwrap().observe_census(
+        "publisher",
+        1002,
+        &publisher_gap_slot,
+        host_memory::elapsed_ms(),
+    );
+    let mut gap = shared_census("general", gap_at);
     gap.complete = false;
-    gap.gap = Some("collector budget".into());
+    gap.used_bytes = 30 * GIB;
+    gap.attributed_bytes = 0;
+    gap.transient =
+        Some(cairn_common::executor_protocol::SharedMemoryTransient::AttributionBudgetExceeded);
     assert!(fleet.apply_machine_sample(
         "general",
         general,
@@ -1627,7 +1631,35 @@ async fn a_sibling_census_warming_the_shared_hour_makes_the_publisher_a_candidat
     ));
     candidacy(&fleet, &entry_id, &["refuge"]).await;
     assert_eq!(publisher_raw(&fleet), raw, "raw standing and slots");
+    assert_eq!(
+        cairn_fleet::connection::entry_process_capacity(&fleet.lock_connections()["publisher"]),
+        Some(18 * GIB),
+    );
     still_queued(&fleet, &entry_id, &mut deliveries);
+
+    let next = gap_at + host_memory::PERIOD_MS;
+    record_census(&history, "publisher", next, host_memory::elapsed_ms());
+    assert!(fleet.apply_machine_sample(
+        "general",
+        general,
+        MachineSample {
+            shared_memory: Some(shared_census("general", next)),
+            ..Default::default()
+        },
+    ));
+    candidacy(&fleet, &entry_id, &["publisher", "refuge"]).await;
+    let connections = fleet.lock_connections();
+    assert_eq!(
+        cairn_fleet::connection::effective_standing_bytes(
+            &connections["publisher"],
+            host_memory::elapsed_ms()
+        ),
+        Some(30 * GIB),
+    );
+    assert_eq!(
+        cairn_fleet::connection::entry_process_capacity(&connections["publisher"]),
+        Some(98 * GIB)
+    );
 }
 
 /// A figure taken before shared history warmed is not committed for the
@@ -1780,11 +1812,23 @@ async fn the_publication_waits_for_shared_room_then_is_assigned_once_the_sibling
 
     ledger_ready(&fleet, "general", Vec::new());
     ledger_ready(&fleet, "publisher", Vec::new());
+    let released_at = HOUR_MS + host_memory::PERIOD_MS;
+    let mut released = shared_census("general", released_at);
+    released.used_bytes = 10 * GIB;
+    released.attributed_bytes = 0;
+    let mut publisher = shared_census("publisher", released_at);
+    publisher.used_bytes = 10 * GIB;
+    history.lock().unwrap().observe_census(
+        "publisher",
+        publisher.account_uid.unwrap(),
+        &publisher,
+        host_memory::elapsed_ms(),
+    );
     assert!(fleet.apply_machine_sample(
         "general",
         general,
         MachineSample {
-            shared_memory: Some(shared_census("general", HOUR_MS + host_memory::PERIOD_MS)),
+            shared_memory: Some(released),
             live_usage: Measurement::measured(unix_time_ms(), Vec::new()),
             ..Default::default()
         },

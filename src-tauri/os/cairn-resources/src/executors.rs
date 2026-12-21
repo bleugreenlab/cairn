@@ -4164,11 +4164,11 @@ fn render_standing_memory(executor: &ExecutorInspection) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "  - Participating executors: {members}\n  - Reconciliation basis: {}\n",
+            "  - Participating executors: {members}\n  - Reconciliation basis: {} (sampled, not an atomic ownership census)\n",
             shared.basis
         ));
         if let Some(reason) = &shared.fallback_reason {
-            out.push_str(&format!("  - Conservative fallback: {reason}; raw account-local standing remains in force, and the group's shared commitment ceiling sets aside the largest member's raw standing, which may count sibling work twice and hold a busy group until the hour is warm\n"));
+            out.push_str(&format!("  - Conservative fallback: {reason}. Raw account-local standing applies and may be raised by a measured gap peak. Shared commitments can hold new work independently.\n"));
         }
     }
     match (raw, &executor.shared_host_memory) {
@@ -4247,6 +4247,18 @@ mod shared_standing_tests {
         let rendered = render_standing_memory(&executor);
         assert!(rendered.contains("member disconnected"), "{rendered}");
         assert!(rendered.contains(&bytes(18 * GIB)), "{rendered}");
+        for platform in ["macos", "windows"] {
+            let reason = format!(
+                "member publisher-id uses {platform}; the shared-memory collector is Linux-only"
+            );
+            executor
+                .shared_host_memory
+                .as_mut()
+                .unwrap()
+                .fallback_reason = Some(reason.clone());
+            let rendered = render_standing_memory(&executor);
+            assert!(rendered.contains(&reason), "{rendered}");
+        }
     }
 
     #[test]

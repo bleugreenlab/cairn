@@ -936,6 +936,8 @@ fn shared_host_projection(
         .lock()
         .unwrap()
         .projection(&entry.identity.executor_id, now)?;
+    let effective_standing_bytes =
+        projection.effective_standing(entry.health.memory_record.standing_bytes);
     Some(cairn_common::executor_protocol::SharedHostMemory {
         group_id: projection.group_id,
         member_names: projection
@@ -953,14 +955,15 @@ fn shared_host_projection(
             })
             .collect(),
         member_executor_ids: projection.member_ids,
-        effective_standing_bytes: projection
-            .standing_bytes
-            .or(entry.health.memory_record.standing_bytes),
+        effective_standing_bytes,
         coverage_ms: projection.coverage_ms,
         newest_sample_age_ms: projection.newest_age_ms,
-        basis:
-            "sampled Linux private-anonymous resident attribution; not an atomic ownership census"
-                .into(),
+        basis: entry
+            .health
+            .host
+            .shared_memory
+            .as_ref()
+            .map_or_else(|| "unavailable".into(), |sample| sample.basis.clone()),
         fallback_reason: projection.fallback_reason,
     })
 }
