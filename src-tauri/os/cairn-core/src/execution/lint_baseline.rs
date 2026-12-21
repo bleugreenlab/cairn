@@ -1557,6 +1557,7 @@ mod tests {
                 governing_revision: &revision,
                 expected_toolchain: "",
             },
+            &HashMap::new(),
         )
         .unwrap();
         assert!(lanes.len() <= 1);

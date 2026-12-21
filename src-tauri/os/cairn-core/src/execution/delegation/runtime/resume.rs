@@ -2140,7 +2140,7 @@ pub mod background_completion_testing {
                 user_id: "test-user".into(),
                 email: "test@example.com".into(),
                 name: "Test User".into(),
-                claude_auth: None,
+                claude_auth: Some(crate::credentials::ClaudeAuth::ApiKey("test-key".into())),
                 codex_auth: Some(crate::credentials::CodexAuth::ApiKey("test-key".into())),
                 github_token: None,
             },

@@ -280,14 +280,18 @@ fn provider_name(provider: crate::credentials::RoutedProvider) -> &'static str {
 }
 
 /// Whether Automatic routing over `provider` has no account in scope for
-/// `project_id` at all. An explicit policy is never empty: its account exists,
-/// so an empty set under it is misconfiguration that waiting does not cure.
+/// `project_id` at all; no credential store means no account was ever added.
+/// An explicit policy is never empty: its account exists, so an empty set
+/// under it is misconfiguration that waiting does not cure.
 pub(crate) fn provider_has_no_account_in_scope(
-    store: &crate::credentials::CredentialStore,
+    store: Option<&crate::credentials::CredentialStore>,
     provider: crate::credentials::RoutedProvider,
     project_id: Option<&str>,
     explicit_account: Option<&str>,
 ) -> bool {
+    let Some(store) = store else {
+        return explicit_account.is_none();
+    };
     explicit_account.is_none()
         && store
             .routed_account_diagnostics(
@@ -335,15 +339,13 @@ pub(crate) fn routing_refusal(
             retry_account,
         });
     }
-    let Some(store) = orch.get_credential_store() else {
-        return RouteRefusal::Refused(text);
-    };
+    let store = orch.get_credential_store();
     let subject = format!(
         "{}/{}",
         provider.backend(),
         requested_model.unwrap_or("its model")
     );
-    if provider_has_no_account_in_scope(&store, provider, project_id, explicit_account) {
+    if provider_has_no_account_in_scope(store.as_ref(), provider, project_id, explicit_account) {
         let name = provider_name(provider);
         return RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
             subject,
@@ -354,6 +356,9 @@ pub(crate) fn routing_refusal(
             retry_account: None,
         });
     }
+    let Some(store) = store else {
+        return RouteRefusal::Refused(text);
+    };
     let now = chrono::Utc::now().timestamp();
     // Accounts the policy does not select say nothing about this launch. One
     // it selects and rejects for no stated cause is a reading this cannot
@@ -398,10 +403,9 @@ pub(crate) fn routing_refusal(
     })
 }
 
-/// Routing's answer before any provider auth is required of it: an explicit
-/// account (exclusive), else the subscription with the most headroom, else
-/// the API-key fallback or an instructive "configured but unavailable" error.
-/// `Ok(None)` or an identity without provider auth means no credential at all.
+/// Routing's answer: an explicit account (exclusive), else the subscription
+/// with the most headroom, else the API-key fallback, else a refusal that
+/// holds when the provider has no account at all.
 fn route(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -409,7 +413,7 @@ fn route(
     explicit: Option<&ExplicitAccount>,
     requested_model: Option<&str>,
     mode: SelectionMode,
-) -> Result<Option<RoutedSelection>, RouteRefusal> {
+) -> Result<RoutedSelection, RouteRefusal> {
     let explicit_id = explicit.map(|explicit| explicit.id.as_str());
     let selected = match mode {
         SelectionMode::Serve => {
@@ -426,11 +430,11 @@ fn route(
         ),
     };
     match selected {
-        Some((account_id, identity)) => Ok(Some(RoutedSelection {
+        Some((account_id, identity)) => Ok(RoutedSelection {
             account_id: Some(account_id),
             identity,
             subscription: true,
-        })),
+        }),
         None => resolve_routed_fallback(orch, provider, project_id, explicit, requested_model),
     }
 }
@@ -458,18 +462,28 @@ pub(crate) fn select_routed_serving_identity(
         requested_model,
         mode,
     )?;
-    let no_credential = match provider {
-        RoutedProvider::Claude => crate::backends::claude::NO_CLAUDE_CREDENTIAL,
-        RoutedProvider::Codex => crate::backends::codex::NO_CODEX_CREDENTIAL,
-        RoutedProvider::Agy => "Antigravity supports sessions only",
+    let authenticated = match provider {
+        RoutedProvider::Claude => selection.identity.claude_auth.is_some(),
+        RoutedProvider::Codex => selection.identity.codex_auth.is_some(),
+        RoutedProvider::Agy => false,
     };
-    selection
-        .filter(|selection| match provider {
-            RoutedProvider::Claude => selection.identity.claude_auth.is_some(),
-            RoutedProvider::Codex => selection.identity.codex_auth.is_some(),
-            RoutedProvider::Agy => false,
-        })
-        .ok_or_else(|| no_credential.to_string())
+    if authenticated {
+        Ok(selection)
+    } else {
+        Err(no_credential_cure(provider).to_string())
+    }
+}
+
+fn no_credential_cure(provider: crate::credentials::RoutedProvider) -> &'static str {
+    match provider {
+        crate::credentials::RoutedProvider::Claude => {
+            crate::backends::claude::NO_CLAUDE_CREDENTIAL
+        }
+        crate::credentials::RoutedProvider::Codex => crate::backends::codex::NO_CODEX_CREDENTIAL,
+        crate::credentials::RoutedProvider::Agy => {
+            "No isolated Antigravity account is available on this host. Add or reconnect one in Settings → Providers."
+        }
+    }
 }
 
 /// How a session's next launch would authenticate.
@@ -478,8 +492,6 @@ enum SessionRoute {
     Pinned(cairn_core_base::identity::UserIdentity),
     /// Policy chose for it: a subscription account, or the API-key fallback.
     Selected(RoutedSelection),
-    /// No credential of any kind is configured.
-    NoCredential,
 }
 
 /// The one answer to which account a session's launch runs on, asked by the
@@ -507,24 +519,20 @@ fn route_session(
     }) {
         return Ok(SessionRoute::Pinned(identity));
     }
-    Ok(
-        match route(
-            orch,
-            provider,
-            project_id,
-            policy.explicit.as_ref(),
-            requested_model,
-            mode,
-        )? {
-            Some(selection) => SessionRoute::Selected(selection),
-            None => SessionRoute::NoCredential,
-        },
+    route(
+        orch,
+        provider,
+        project_id,
+        policy.explicit.as_ref(),
+        requested_model,
+        mode,
     )
+    .map(SessionRoute::Selected)
 }
 
 /// Whether a session's next launch would find an account to run on, without
-/// pinning or selecting anything. Only routing's refusal answers no: a missing
-/// credential is the launch's own error to report, not a reason to wait.
+/// pinning or selecting anything. A provider with no account answers no, the
+/// same as one whose accounts are all exhausted.
 pub(crate) fn routed_session_can_launch(
     orch: &Orchestrator,
     provider: crate::credentials::RoutedProvider,
@@ -756,23 +764,16 @@ pub(crate) fn resolve_routed_session_identity(
         &policy,
         SelectionMode::Serve,
     )?;
-    match &route {
-        SessionRoute::Pinned(_) => {}
-        SessionRoute::Selected(selection) => record_routing_fallbacks(
-            orch,
-            session.job_id.as_deref(),
-            &set_aside,
-            selection.account_id.as_deref(),
-        ),
-        SessionRoute::NoCredential => {
-            record_routing_fallbacks(orch, session.job_id.as_deref(), &set_aside, None)
-        }
-    }
     let selection = match route {
         SessionRoute::Pinned(identity) => return Ok(Some(identity)),
-        SessionRoute::NoCredential => return Ok(None),
         SessionRoute::Selected(selection) => selection,
     };
+    record_routing_fallbacks(
+        orch,
+        session.job_id.as_deref(),
+        &set_aside,
+        selection.account_id.as_deref(),
+    );
     let Some(account_id) = selection
         .account_id
         .clone()
@@ -1044,7 +1045,7 @@ fn resolve_routed_fallback(
     project_id: Option<&str>,
     explicit: Option<&ExplicitAccount>,
     requested_model: Option<&str>,
-) -> Result<Option<RoutedSelection>, RouteRefusal> {
+) -> Result<RoutedSelection, RouteRefusal> {
     let provider_name = provider_name(provider);
     let model_name = requested_model.unwrap_or("the requested model");
     let explicit_id = explicit.map(|explicit| explicit.id.as_str());
@@ -1072,14 +1073,17 @@ fn resolve_routed_fallback(
         .as_ref()
         .and_then(|store| store.resolve_routed_api_key_fallback(provider, project_id))
     {
-        return Ok(Some(RoutedSelection {
+        return Ok(RoutedSelection {
             account_id: Some(account_id),
             identity,
             subscription: false,
-        }));
+        });
     }
 
-    if store.is_some_and(|store| store.has_routed_accounts(provider, project_id)) {
+    if store
+        .as_ref()
+        .is_some_and(|store| store.has_routed_accounts(provider, project_id))
+    {
         return Err(routing_refusal(
             orch,
             provider,
@@ -1092,31 +1096,20 @@ fn resolve_routed_fallback(
         ));
     }
 
-    if provider == crate::credentials::RoutedProvider::Agy {
-        return Err(RouteRefusal::NoSupply(cairn_models::supply::CapacityRefusal {
-            subject: format!("{}/{model_name}", provider.backend()),
-            reason: "No isolated Antigravity account is available on this host. Add or reconnect one in Settings → Providers.".into(),
-            retry_at: None,
-            retry_account: None,
-        }));
+    let cure = no_credential_cure(provider);
+    if provider == crate::credentials::RoutedProvider::Agy
+        || provider_has_no_account_in_scope(store.as_ref(), provider, project_id, None)
+    {
+        return Err(RouteRefusal::NoSupply(
+            cairn_models::supply::CapacityRefusal {
+                subject: format!("{}/{model_name}", provider.backend()),
+                reason: cure.into(),
+                retry_at: None,
+                retry_account: None,
+            },
+        ));
     }
-
-    // Preserve identity metadata while leaving provider auth absent. The
-    // backend owns the concise no-credential refusal at the process boundary.
-    Ok(orch
-        .resolve_identity_for_project(project_id, None)
-        .map(|mut identity| {
-            match provider {
-                crate::credentials::RoutedProvider::Claude => identity.claude_auth = None,
-                crate::credentials::RoutedProvider::Codex => identity.codex_auth = None,
-                crate::credentials::RoutedProvider::Agy => {}
-            }
-            RoutedSelection {
-                account_id: None,
-                identity,
-                subscription: false,
-            }
-        }))
+    Err(RouteRefusal::Refused(cure.into()))
 }
 
 /// Insert the assembled system prompt once per session/content hash so the UI
@@ -5755,6 +5748,101 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_with_no_account_holds_its_sessions_with_the_cure() {
+        use crate::credentials::{ApiProvider, ProviderAuth, RoutedProvider};
+        let db = Arc::new(migrated_db().await);
+        seed_session(&db).await;
+        let orch = test_orchestrator(db.clone());
+        let resolve = |provider| {
+            resolve_routed_session_identity(&orch, provider, "sess", Some("p"), Some("m"), None)
+        };
+        let holds_with = |provider, cure: &str| match resolve(provider) {
+            Err(RouteRefusal::NoSupply(refusal)) => {
+                assert_eq!(refusal.reason, cure);
+                assert_eq!(refusal.retry_at, None);
+            }
+            other => panic!("{provider:?}: {other:?}"),
+        };
+
+        assert!(orch.get_credential_store().is_none());
+        assert!(matches!(
+            routing_refusal(
+                &orch,
+                RoutedProvider::Codex,
+                Some("p"),
+                None,
+                Some("m"),
+                "refused".into()
+            ),
+            RouteRefusal::NoSupply(_)
+        ));
+        holds_with(
+            RoutedProvider::Codex,
+            crate::backends::codex::NO_CODEX_CREDENTIAL,
+        );
+        holds_with(
+            RoutedProvider::Claude,
+            crate::backends::claude::NO_CLAUDE_CREDENTIAL,
+        );
+
+        let codex = orch
+            .add_account(
+                ApiProvider::OpenAI,
+                "ChatGPT".into(),
+                ProviderAuth::OAuthToken { value: "{}".into() },
+                None,
+            )
+            .unwrap()
+            .id;
+        db.execute(
+            "UPDATE sessions SET account_id = ?1 WHERE id = 'sess'",
+            (codex.as_str(),),
+        )
+        .await
+        .unwrap();
+        orch.remove_account(&codex).unwrap();
+        holds_with(
+            RoutedProvider::Codex,
+            crate::backends::codex::NO_CODEX_CREDENTIAL,
+        );
+        assert!(!routed_session_can_launch(
+            &orch,
+            RoutedProvider::Codex,
+            Some(&codex),
+            Some("p"),
+            Some("m"),
+            None,
+        ));
+        assert_eq!(
+            select_routed_serving_identity(
+                &orch,
+                RoutedProvider::Codex,
+                Some("p"),
+                Some("m"),
+                SelectionMode::Probe,
+            )
+            .map(|_| ())
+            .unwrap_err(),
+            crate::backends::codex::NO_CODEX_CREDENTIAL,
+            "a one-shot call refuses with the same cure"
+        );
+
+        orch.add_account(
+            ApiProvider::OpenAI,
+            "OpenAI key".into(),
+            ProviderAuth::ApiKey {
+                value: "sk-openai".into(),
+            },
+            None,
+        )
+        .unwrap();
+        let identity = resolve(RoutedProvider::Codex)
+            .expect("an added account serves")
+            .expect("an identity");
+        assert!(identity.codex_auth.is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn execution_snapshot_account_overrides_conflicting_project_account() {
         let db = Arc::new(migrated_db().await);
         seed_session(&db).await;
@@ -6410,7 +6498,6 @@ mod tests {
             None,
             Some("opus"),
         )
-        .expect("the fallback decision succeeds")
         .expect("the configured API key is usable")
         .identity;
         assert!(matches!(

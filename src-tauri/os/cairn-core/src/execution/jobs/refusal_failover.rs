@@ -622,6 +622,8 @@ mod tests {
             ports,
         )
         .await;
+        orch.save_credential_store(crate::orchestrator::provider_test_key_store())
+            .unwrap();
         orch.update_settings(UpdateSettings {
             enabled_providers: Some(providers.iter().map(|s| (*s).to_string()).collect()),
             models: Some(models),

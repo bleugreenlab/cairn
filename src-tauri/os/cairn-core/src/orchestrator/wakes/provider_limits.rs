@@ -2134,9 +2134,7 @@ async fn provider_left_empty(
     let Some(provider) = crate::credentials::RoutedProvider::for_backend(backend) else {
         return Ok(false);
     };
-    let Some(store) = orch.get_credential_store() else {
-        return Ok(false);
-    };
+    let store = orch.get_credential_store();
     let project_id = db
         .query_opt(
             "SELECT COALESCE(j.project_id, i.project_id) FROM jobs j
@@ -2158,7 +2156,7 @@ async fn provider_left_empty(
     );
     Ok(
         crate::orchestrator::session::provider_has_no_account_in_scope(
-            &store,
+            store.as_ref(),
             provider,
             project_id.as_deref(),
             policy.explicit_id(),

@@ -378,32 +378,93 @@ fn confirm_paced_launch(
     Err(reason)
 }
 
-fn report_refused_launch(orch: &Orchestrator, job_id: &str, reason: &str) {
-    let reported = run_db({
-        let dbs = orch.db.clone();
-        let job_id = job_id.to_string();
-        let reason = reason.to_string();
-        async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let now = chrono::Utc::now().timestamp();
-            db.write(|conn| {
-                let job_id = job_id.clone();
-                let reason = reason.clone();
-                Box::pin(async move {
-                    cairn_db::stored_status::notifications::launch_refused(
-                        conn, &job_id, &reason, now,
-                    )
-                    .await
-                })
-            })
-            .await
-            .map_err(|error| error.to_string())
+struct OrdinaryLaunchRef<'a> {
+    job_id: &'a str,
+    run_id: &'a str,
+    turn_id: &'a str,
+    session_id: &'a str,
+    project_id: &'a str,
+    start_reason: &'a TurnStartReason,
+    resume_json: Option<&'a str>,
+}
+
+fn route_ordinary_launch(
+    orch: &Orchestrator,
+    provider: crate::credentials::RoutedProvider,
+    session_start: &crate::backends::SessionStart,
+    launch: OrdinaryLaunchRef<'_>,
+    requested_model: Option<&str>,
+) -> Result<Option<cairn_core_base::identity::UserIdentity>, String> {
+    let routed = match (provider, session_start) {
+        (
+            crate::credentials::RoutedProvider::Agy,
+            crate::backends::SessionStart::Fork {
+                source_backend_id, ..
+            },
+        ) => crate::orchestrator::session::resolve_agy_fork_identity(
+            orch,
+            launch.session_id,
+            source_backend_id,
+            Some(launch.project_id),
+            requested_model,
+        ),
+        _ => crate::orchestrator::session::resolve_routed_session_identity(
+            orch,
+            provider,
+            launch.session_id,
+            Some(launch.project_id),
+            requested_model,
+            crate::orchestrator::session::snapshot_account_override(orch, launch.run_id)?
+                .as_deref(),
+        ),
+    };
+    match routed {
+        Ok(identity) => Ok(identity),
+        Err(crate::orchestrator::session::RouteRefusal::NoSupply(refusal)) => {
+            hold_unserved_launch(
+                orch,
+                launch.job_id,
+                launch.run_id,
+                launch.turn_id,
+                launch.start_reason,
+                &refusal,
+                launch.resume_json,
+            )?;
+            Err(refusal.reason)
         }
-    });
-    if let Err(error) = reported {
-        log::warn!("could not tell the operator job {job_id}'s launch was refused: {error}");
+        Err(refusal) => {
+            let reason = String::from(refusal);
+            let reported = run_db({
+                let dbs = orch.db.clone();
+                let job_id = launch.job_id.to_string();
+                let reason = reason.clone();
+                async move {
+                    let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let now = chrono::Utc::now().timestamp();
+                    db.write(|conn| {
+                        let job_id = job_id.clone();
+                        let reason = reason.clone();
+                        Box::pin(async move {
+                            cairn_db::stored_status::notifications::launch_refused(
+                                conn, &job_id, &reason, now,
+                            )
+                            .await
+                        })
+                    })
+                    .await
+                    .map_err(|error| error.to_string())
+                }
+            });
+            if let Err(error) = reported {
+                log::warn!(
+                    "could not tell the operator job {}'s launch was refused: {error}",
+                    launch.job_id
+                );
+            }
+            Err(reason)
+        }
     }
 }
 
@@ -472,53 +533,21 @@ pub(super) fn enqueue_or_start(
     let mut routed_identity = None;
     if identity_override.is_none() {
         if let Some(provider) = routed_provider {
-            let requested_model = prepared.job_model.as_ref().map(Model::as_str);
-            let routed = match (provider, &prepared.session_start) {
-                (
-                    crate::credentials::RoutedProvider::Agy,
-                    crate::backends::SessionStart::Fork {
-                        source_backend_id, ..
-                    },
-                ) => crate::orchestrator::session::resolve_agy_fork_identity(
-                    orch,
-                    &prepared.session_id,
-                    source_backend_id,
-                    Some(&prepared.project_id),
-                    requested_model,
-                ),
-                _ => crate::orchestrator::session::resolve_routed_session_identity(
-                    orch,
-                    provider,
-                    &prepared.session_id,
-                    Some(&prepared.project_id),
-                    requested_model,
-                    crate::orchestrator::session::snapshot_account_override(
-                        orch,
-                        &prepared.run_id,
-                    )?
-                    .as_deref(),
-                ),
-            };
-            match routed {
-                Ok(identity) => routed_identity = identity,
-                Err(crate::orchestrator::session::RouteRefusal::NoSupply(refusal)) => {
-                    hold_unserved_launch(
-                        orch,
-                        &prepared.job_id,
-                        &prepared.run_id,
-                        &prepared.turn_id,
-                        &prepared.start_reason,
-                        &refusal,
-                        prepared.resume_json.as_deref(),
-                    )?;
-                    return Err(refusal.reason);
-                }
-                Err(refusal) => {
-                    let reason = String::from(refusal);
-                    report_refused_launch(orch, &prepared.job_id, &reason);
-                    return Err(reason);
-                }
-            }
+            routed_identity = route_ordinary_launch(
+                orch,
+                provider,
+                &prepared.session_start,
+                OrdinaryLaunchRef {
+                    job_id: &prepared.job_id,
+                    run_id: &prepared.run_id,
+                    turn_id: &prepared.turn_id,
+                    session_id: &prepared.session_id,
+                    project_id: &prepared.project_id,
+                    start_reason: &prepared.start_reason,
+                    resume_json: prepared.resume_json.as_deref(),
+                },
+                prepared.job_model.as_ref().map(Model::as_str),
+            )?;
         }
     }
     let provider_account_id = run_db({
@@ -1794,6 +1823,21 @@ fn start_leased_inner(
                 "prepared ordinary launch account {account_id} has no routed provider for {backend_name}"
             ));
         }
+        (None, Some(provider)) if snapshot.identity_override.is_none() => route_ordinary_launch(
+            orch,
+            provider,
+            &session_start,
+            OrdinaryLaunchRef {
+                job_id: &snapshot.job_id,
+                run_id: &snapshot.run_id,
+                turn_id: &snapshot.turn_id,
+                session_id: &snapshot.session_id,
+                project_id: &project_id,
+                start_reason: &snapshot.reason,
+                resume_json: snapshot.resume_json.as_deref(),
+            },
+            model.as_ref().map(Model::as_str),
+        )?,
         (None, _) => None,
     };
     if let Some(metadata) = snapshot.identity_override {
@@ -4431,6 +4475,33 @@ mod tests {
         cairn_core_base::storage::AdmissionRequest,
         cairn_core_base::storage::PreparedOrdinaryLaunch,
     ) {
+        lifecycle_fixture_on(
+            name,
+            warm_gc,
+            Some(crate::orchestrator::provider_test_key_store()),
+        )
+        .await
+    }
+
+    async fn keyless_lifecycle_fixture(
+        name: &str,
+    ) -> (
+        Orchestrator,
+        cairn_core_base::storage::AdmissionRequest,
+        cairn_core_base::storage::PreparedOrdinaryLaunch,
+    ) {
+        lifecycle_fixture_on(name, None, None).await
+    }
+
+    async fn lifecycle_fixture_on(
+        name: &str,
+        warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
+        credentials: Option<crate::credentials::CredentialStore>,
+    ) -> (
+        Orchestrator,
+        cairn_core_base::storage::AdmissionRequest,
+        cairn_core_base::storage::PreparedOrdinaryLaunch,
+    ) {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         let root = tempfile::tempdir().unwrap().keep();
         let repo = root.to_string_lossy().replace('\'', "''");
@@ -4455,6 +4526,7 @@ mod tests {
         )
         .boot_at(0)
         .warm_gc(warm_gc)
+        .credential_store(credentials)
         .build();
         let request = cairn_core_base::storage::get_admission_request(&db, "req")
             .await
@@ -4559,7 +4631,7 @@ mod tests {
         reason: crate::models::TurnStartReason,
         pinned_model: bool,
     ) -> (Orchestrator, crate::orchestrator::wakes::ProviderLimitHold) {
-        let (orch, request, mut snapshot) = lifecycle_fixture(name).await;
+        let (orch, request, mut snapshot) = keyless_lifecycle_fixture(name).await;
         if pinned_model {
             orch.db
                 .local
@@ -4678,6 +4750,101 @@ mod tests {
         .unwrap();
         supply_pass(orch).await;
         assert_released(orch, &held.id).await;
+    }
+
+    async fn queued_api_key_launch_holds_when_its_key_leaves(
+        name: &str,
+        api_provider: crate::credentials::ApiProvider,
+        model: &str,
+        cure: &str,
+    ) {
+        let (orch, request, mut snapshot) = keyless_lifecycle_fixture(name).await;
+        let key = |label: &str| {
+            orch.add_account(
+                api_provider,
+                label.into(),
+                crate::credentials::ProviderAuth::ApiKey {
+                    value: format!("{label}-key"),
+                },
+                None,
+            )
+            .unwrap()
+            .id
+        };
+        let account = key("Queued");
+        snapshot.reason = crate::models::TurnStartReason::FollowUp;
+        snapshot.model = model.to_string();
+        snapshot.provider_account_id = None;
+        snapshot.identity_override = None;
+        cairn_core_base::storage::persist_prepared_ordinary_launch(&orch.db.local, snapshot)
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .execute("UPDATE jobs SET current_turn_id='t' WHERE id='j'", ())
+            .await
+            .unwrap();
+        orch.remove_account(&account).unwrap();
+        let prepared =
+            cairn_core_base::storage::get_prepared_ordinary_launch(&orch.db.local, "req")
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(prepared.provider_account_id, None);
+        let mut registration = None;
+        let mut delivery = crate::orchestrator::attention_push::TurnDelivery::Unknown;
+        let error = super::start_leased_inner(
+            &orch,
+            &super::OrdinaryLease::Private(request),
+            prepared,
+            None,
+            &mut registration,
+            &mut delivery,
+        )
+        .unwrap_err();
+        assert_eq!(error, cure);
+        assert_ne!(orch.process_state.has_process("cold"), Some(true));
+        assert!(crate::orchestrator::wakes::settle_supply_held_start(
+            &orch,
+            &orch.db.local,
+            "j",
+            &error
+        )
+        .await
+        .unwrap());
+        let held = crate::orchestrator::wakes::active_supply_hold(&orch.db.local, "j")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Resume);
+        assert!(held.retry_not_before.is_none());
+        supply_pass(&orch).await;
+        assert_eq!(hold_standing(&orch, &held.id).await.0, "active");
+        key("Restored");
+        supply_pass(&orch).await;
+        assert_released(&orch, &held.id).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_claude_launch_on_a_removed_api_key_holds_until_one_is_added() {
+        queued_api_key_launch_holds_when_its_key_leaves(
+            "ordinary-queued-claude-key-removed.db",
+            crate::credentials::ApiProvider::Anthropic,
+            "opus",
+            crate::backends::claude::NO_CLAUDE_CREDENTIAL,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_queued_codex_launch_on_a_removed_api_key_holds_until_one_is_added() {
+        queued_api_key_launch_holds_when_its_key_leaves(
+            "ordinary-queued-codex-key-removed.db",
+            crate::credentials::ApiProvider::OpenAI,
+            "gpt-5.4",
+            crate::backends::codex::NO_CODEX_CREDENTIAL,
+        )
+        .await;
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7788,7 +7955,7 @@ mod tests {
     }
 
     async fn codex_route_fixture(name: &str, token: &str) -> Orchestrator {
-        let (mut orch, _, _) = lifecycle_fixture(name).await;
+        let (mut orch, _, _) = keyless_lifecycle_fixture(name).await;
         orch.startup_readiness = crate::orchestrator::StartupReadiness::pending();
         orch.db
             .local
@@ -8427,7 +8594,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_queued_launch_whose_last_subscription_left_starts_on_the_api_key() {
-        let (orch, request, snapshot) = lifecycle_fixture("reroute-claude-api-key.db").await;
+        let (orch, request, snapshot) =
+            keyless_lifecycle_fixture("reroute-claude-api-key.db").await;
         let gone = claude_account(&orch, "Gone", claude_profile());
         claude_account(
             &orch,

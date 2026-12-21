@@ -6713,6 +6713,7 @@ mod tests {
             tree_hash: "tree".into(),
             checks: [(name.clone(), check)].into_iter().collect(),
             applicable_names: [name.clone()].into_iter().collect(),
+            whole_suite_hashes: Default::default(),
             input_hashes: [(name, "input".to_string())].into_iter().collect(),
             expected_toolchain: String::new(),
             unsupported: Default::default(),

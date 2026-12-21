@@ -781,6 +781,7 @@ impl HeadBusy {
                         tree_hash: "tree".into(),
                         checks: std::collections::HashMap::new(),
                         applicable_names: std::collections::HashSet::from(["unit".to_string()]),
+                        whole_suite_hashes: Default::default(),
                         input_hashes: std::collections::HashMap::new(),
                         expected_toolchain: String::new(),
                         unsupported: Default::default(),

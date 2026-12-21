@@ -13,6 +13,31 @@ use cairn_core_base::storage::SearchIndex;
 
 pub(super) const TOOLS: &str = "rustc=fixture;bun=fixture";
 
+pub(crate) fn test_rows_for(
+    results_json: &str,
+) -> Vec<crate::execution::cache::CheckTestResultRow> {
+    let parsed: ParsedCheckResult = serde_json::from_str(results_json).unwrap();
+    if !parsed.is_test_runner() {
+        return Vec::new();
+    }
+    let row = |index: usize, status: &str| crate::execution::cache::CheckTestResultRow {
+        test_id: format!("src/fixture.test.ts > case {index}"),
+        status: status.into(),
+        duration_ms: Some(1),
+        attempt_count: Some(1),
+        failure_excerpt: (status == "failed").then(|| "AssertionError".into()),
+        skip_reason: None,
+        declaration_source: None,
+        flaky: false,
+        started_offset_ms: None,
+        duration_approximate: false,
+    };
+    (0..parsed.passed)
+        .map(|index| row(index, "passed"))
+        .chain((0..parsed.failed).map(|index| row(parsed.passed + index, "failed")))
+        .collect()
+}
+
 pub(crate) struct Fixture {
     pub(crate) root: tempfile::TempDir,
     pub(crate) orch: Orchestrator,
@@ -21,6 +46,7 @@ pub(crate) struct Fixture {
     pub(crate) tools: String,
     pub(super) observation_platform: String,
     pub(crate) name: String,
+    pub(super) results_json: String,
 }
 
 impl Fixture {
@@ -59,6 +85,7 @@ impl Fixture {
             tools: TOOLS.into(),
             observation_platform: crate::execution::check_identity::gating_platform().into(),
             name: name.into(),
+            results_json: r#"{"parser":"tsc","complete":true,"passed":0,"failed":0,"skipped":0,"failures":[]}"#.into(),
         }
     }
     pub(super) fn environment(&self) -> String {
@@ -123,70 +150,75 @@ impl Fixture {
         semantics: Option<&str>,
     ) {
         let input = &head.input_hashes[&self.name];
-        record_fresh_check_observation(self.db.clone(), FreshCheckObservationWrite {
-            executor_protocol_version: None,
-            manual_handle: None,
-            publication_id: None,
-            sealed_coordinate: SealedCheckCoordinate::new(
-                &head.commit_sha,
-                head.governing_revision.clone(),
-                &head.tree_hash,
-                input,
-            ),
-            id: id.into(),
-            public_handle: format!("{id:0<24}"),
-            nested_sandbox_lane: None,
-            project_id: "project-a".into(),
-            commit_sha: head.commit_sha.clone(),
-            governing_revision: head.governing_revision.clone(),
-            tree_hash: head.tree_hash.clone(),
-            check_name: self.name.clone(),
-            input_hash: input.clone(),
-            environment_fingerprint: "fixture-environment".into(),
-            verdict_platform: Some(self.observation_platform.clone()),
-            verdict_arch: Some(std::env::consts::ARCH.into()),
-            verdict_environment_hash: Some(self.environment()),
-            exit_code: if passed { 0 } else { 1 },
-            verdict: if passed { "passed" } else { "failed" }.into(),
-            failure_kind: None,
-            complete: true,
-            reusable: true,
-            non_reusable_reason: None,
-            parser_version: crate::execution::check_identity::CHECK_PARSER_VERSION as i64,
-            result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64,
-            ran_at: 100,
-            duration_ms: 10,
-            job_id: Some("job-a".into()),
-            run_id: None,
-            cadence: cadence.into(),
-            executor_id: None,
-            executor_device_id: None,
-            executor_connection_generation: None,
-            executor_cell_id: None,
-            executor_lease_epoch: None,
-            executor_started_at_unix_ms: None,
-            executor_finished_at_unix_ms: None,
-            runner_build_id: Some(runner_build.into()),
-            check_semantics_id: semantics.map(str::to_string),
-            toolchain_fingerprint: Some(self.tools.clone()),
-            output_tail: format!("original evidence on {}", head.commit_sha),
-            target_results_json: Some(r#"{"parser":"tsc","complete":true,"passed":0,"failed":0,"skipped":0,"failures":[]}"#.into()),
-            selection: None,
-            deferred_count: 0,
-            plan_audit_state: None,
-            plan_audit_note: None,
-            audit_findings: vec![],
-            phases: None,
-            execution_warmth: None,
-            cell_origin: None,
-            build_jobs: None,
-            tests: vec![],
-            infra_reset_scopes: vec![],
-            compile_diagnostic_json: None,
-            failure_signature: None,
-            placement_facts: None,
-            substrate_shape: None,
-        }).unwrap();
+        record_fresh_check_observation(
+            self.db.clone(),
+            FreshCheckObservationWrite {
+                executor_protocol_version: None,
+                manual_handle: None,
+                publication_id: None,
+                sealed_coordinate: SealedCheckCoordinate::new(
+                    &head.commit_sha,
+                    head.governing_revision.clone(),
+                    &head.tree_hash,
+                    input,
+                ),
+                id: id.into(),
+                public_handle: format!("{id:0<24}"),
+                nested_sandbox_lane: None,
+                project_id: "project-a".into(),
+                commit_sha: head.commit_sha.clone(),
+                governing_revision: head.governing_revision.clone(),
+                tree_hash: head.tree_hash.clone(),
+                check_name: self.name.clone(),
+                input_hash: input.clone(),
+                environment_fingerprint: "fixture-environment".into(),
+                verdict_platform: Some(self.observation_platform.clone()),
+                verdict_arch: Some(std::env::consts::ARCH.into()),
+                verdict_environment_hash: Some(self.environment()),
+                exit_code: if passed { 0 } else { 1 },
+                verdict: if passed { "passed" } else { "failed" }.into(),
+                failure_kind: None,
+                complete: true,
+                reusable: true,
+                non_reusable_reason: None,
+                parser_version: crate::execution::check_identity::CHECK_PARSER_VERSION as i64,
+                result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
+                    as i64,
+                ran_at: 100,
+                duration_ms: 10,
+                job_id: Some("job-a".into()),
+                run_id: None,
+                cadence: cadence.into(),
+                executor_id: None,
+                executor_device_id: None,
+                executor_connection_generation: None,
+                executor_cell_id: None,
+                executor_lease_epoch: None,
+                executor_started_at_unix_ms: None,
+                executor_finished_at_unix_ms: None,
+                runner_build_id: Some(runner_build.into()),
+                check_semantics_id: semantics.map(str::to_string),
+                toolchain_fingerprint: Some(self.tools.clone()),
+                output_tail: format!("original evidence on {}", head.commit_sha),
+                target_results_json: Some(self.results_json.clone()),
+                selection: None,
+                deferred_count: 0,
+                plan_audit_state: None,
+                plan_audit_note: None,
+                audit_findings: vec![],
+                phases: None,
+                execution_warmth: None,
+                cell_origin: None,
+                build_jobs: None,
+                tests: test_rows_for(&self.results_json),
+                infra_reset_scopes: vec![],
+                compile_diagnostic_json: None,
+                failure_signature: None,
+                placement_facts: None,
+                substrate_shape: None,
+            },
+        )
+        .unwrap();
     }
 }
 
@@ -197,6 +229,41 @@ pub(super) fn captured_keys(
     head: &str,
     base: &str,
 ) -> OwnedHeadVerdictKeys {
+    keys_by(f, jj, store, head, base, check_input_hashes)
+}
+
+#[cfg(test)]
+pub(super) fn captured_whole_suite_keys(
+    f: &Fixture,
+    jj: &cairn_core_base::jj::JjEnv,
+    store: &Path,
+    head: &str,
+    base: &str,
+) -> OwnedHeadVerdictKeys {
+    keys_by(
+        f,
+        jj,
+        store,
+        head,
+        base,
+        crate::execution::checks::whole_suite_input_hashes,
+    )
+}
+
+fn keys_by(
+    f: &Fixture,
+    jj: &cairn_core_base::jj::JjEnv,
+    store: &Path,
+    head: &str,
+    base: &str,
+    keyed: impl Fn(
+        &HashMap<String, CheckCommand>,
+        &ResolvedInputs,
+        Option<&[(String, String)]>,
+        &str,
+        ChangeBasis<'_>,
+    ) -> HashMap<String, String>,
+) -> OwnedHeadVerdictKeys {
     let entries = cairn_core_base::jj::tree_entries(jj, store, head).unwrap();
     let blobs = TreeBlobs {
         jj,
@@ -206,7 +273,7 @@ pub(super) fn captured_keys(
     let inputs = ResolvedInputs::resolve(&f.checks, &HashMap::new(), &snapshot);
     let changed = logical_changed_files(jj, store, base, head).unwrap();
     let tree_hash = logical_tree_hash(jj, store, head).unwrap();
-    let input_hashes = check_input_hashes(
+    let input_hashes = keyed(
         &f.checks,
         &inputs,
         Some(&entries),
@@ -360,6 +427,7 @@ pub async fn landed_wave() -> Option<LandedWaveFixture> {
         tree_hash: judged.tree_hash.clone(),
         checks: f.checks.clone(),
         applicable_names: HashSet::from(["lint-a".into(), "tests-b".into()]),
+        whole_suite_hashes: Default::default(),
         input_hashes: judged.input_hashes.clone(),
         expected_toolchain: judged.expected_toolchain.clone(),
         unsupported: BTreeMap::new(),

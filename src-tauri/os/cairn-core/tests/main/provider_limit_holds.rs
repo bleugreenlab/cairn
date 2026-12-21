@@ -1107,3 +1107,102 @@ async fn cold_process_spawn_refusal_restores_the_held_head() {
     );
     assert_eq!(holds[0].resolved_at, None);
 }
+
+#[tokio::test]
+async fn a_provider_left_without_accounts_holds_until_one_is_added() {
+    let (_temp, db, orch, recorder) = fixture().await;
+    stop_job(&orch, "a").unwrap();
+    for account in orch.get_credential_store().unwrap().accounts {
+        orch.remove_account(&account.id).unwrap();
+    }
+    let runs = |db: Arc<LocalDb>| async move {
+        common::scalar_i64_by_id(&db, "SELECT COUNT(*) FROM runs WHERE job_id=?1", "a").await
+    };
+    let runs_before = runs(db.clone()).await;
+
+    let _ = continue_job_impl(
+        cairn_core::models::WakeCause::Operator,
+        &orch,
+        "a",
+        None,
+        None,
+        None,
+    );
+
+    let hold = only_hold(&db).await;
+    assert_eq!(hold.backend, "claude");
+    assert_eq!(hold.retry_not_before, None);
+    assert_eq!(
+        recorder.spawn_count(),
+        0,
+        "nothing launches without a credential"
+    );
+    assert_eq!(
+        common::scalar_i64_by_id(
+            &db,
+            "SELECT COUNT(*) FROM events e JOIN runs r ON r.id=e.run_id
+              WHERE r.job_id=?1 AND (e.data LIKE '%credential%' OR e.data LIKE '%No Claude account%')",
+            "a"
+        )
+        .await,
+        0,
+        "the hold is app state, not a transcript row"
+    );
+    let now = chrono::Utc::now().timestamp();
+    assert!(
+        !resolve_provider_limit_hold(&orch, &hold, hold.next_due_at().unwrap_or(now))
+            .await
+            .unwrap(),
+        "its recheck finds the provider still empty"
+    );
+    assert!(!release_on_supply_change(&orch, &hold, now).await.unwrap());
+    let runs_held = runs(db.clone()).await;
+    let _ = continue_job_impl(
+        cairn_core::models::WakeCause::Addressed,
+        &orch,
+        "a",
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        runs(db.clone()).await,
+        runs_held + 1,
+        "a message while held makes one refused attempt, not a retry loop"
+    );
+    let hold = only_hold(&db).await;
+    assert_eq!(recorder.spawn_count(), 0);
+    assert!(!release_on_supply_change(&orch, &hold, now).await.unwrap());
+    assert_eq!(runs(db.clone()).await, runs_held + 1);
+    assert_eq!(
+        common::scalar_i64_by_id(
+            &db,
+            "SELECT COUNT(*) FROM events e JOIN runs r ON r.id=e.run_id
+              WHERE r.job_id=?1 AND (e.data LIKE '%credential%' OR e.data LIKE '%No Claude account%')",
+            "a"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        runs(db.clone()).await,
+        runs_before + 2,
+        "the held launch and the message's attempt, no retries"
+    );
+
+    orch.add_account(
+        cairn_core::credentials::ApiProvider::Anthropic,
+        "Restored key".to_string(),
+        cairn_core::credentials::ProviderAuth::ApiKey {
+            value: "sk-ant-restored".to_string(),
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        release_on_supply_change(&orch, &hold, now).await.unwrap(),
+        "an added account releases the hold"
+    );
+    await_admission(&orch, "a", "active").await;
+    assert_eq!(recorder.spawn_count(), 1, "the work continues exactly once");
+}

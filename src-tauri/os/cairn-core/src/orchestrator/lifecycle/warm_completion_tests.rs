@@ -394,6 +394,7 @@ pub fn test_orchestrator_with_emitter(
             config_dir,
             crate::surface_testing::surface_ports(),
         )
+        .provider_test_keys()
         .build(),
         emitter,
     )

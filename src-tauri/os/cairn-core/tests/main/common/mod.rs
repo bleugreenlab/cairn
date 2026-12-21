@@ -1491,7 +1491,10 @@ pub async fn seed_bare_run(orch: &Orchestrator, run_id: &str) {
 pub async fn test_orchestrator() -> (tempfile::TempDir, Orchestrator) {
     let temp = tempfile::tempdir().unwrap();
     let (_db_temp, db) = migrated_db().await;
-    let orch = orchestrator(&temp, Arc::new(db));
+    let orch = orchestrator_builder(&temp, Arc::new(db))
+        .boot_at(0)
+        .provider_test_keys()
+        .build();
     (temp, orch)
 }
 

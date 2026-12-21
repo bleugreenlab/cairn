@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
@@ -14,6 +14,10 @@ pub fn orchestrator(temp: &TempDir, db: Arc<LocalDb>) -> Orchestrator {
 }
 
 pub fn orchestrator_booted_at(temp: &TempDir, db: Arc<LocalDb>, boot_at: i64) -> Orchestrator {
+    orchestrator_builder(temp, db).boot_at(boot_at).build()
+}
+
+pub fn orchestrator_builder(temp: &TempDir, db: Arc<LocalDb>) -> OrchestratorBuilder {
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db, search_index));
     let services = Arc::new(TestServicesBuilder::new().build());
@@ -23,8 +27,6 @@ pub fn orchestrator_booted_at(temp: &TempDir, db: Arc<LocalDb>, boot_at: i64) ->
         temp.path().join("config"),
         cairn_core::surface_testing::surface_ports(),
     )
-    .boot_at(boot_at)
-    .build()
 }
 
 pub async fn create_project(db: &LocalDb, key: &str) -> String {

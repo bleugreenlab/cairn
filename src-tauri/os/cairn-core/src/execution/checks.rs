@@ -3174,6 +3174,37 @@ pub(crate) fn check_input_hashes_under_semantics(
         .collect()
 }
 
+pub(crate) fn whole_suite_input_hashes(
+    checks: &HashMap<String, CheckCommand>,
+    inputs: &ResolvedInputs,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    basis: ChangeBasis<'_>,
+) -> HashMap<String, String> {
+    let platform = check_platform_identity();
+    checks
+        .iter()
+        .filter_map(|(name, check)| {
+            let command = whole_suite_command(check)
+                .ok()
+                .filter(|command| *command != check.command)?;
+            Some((
+                name.clone(),
+                check_result_key_for_executed_command(
+                    check,
+                    &command,
+                    inputs.for_check(name),
+                    entries,
+                    tree_hash,
+                    &platform,
+                    check_toolchain_identity(),
+                    CheckChange { name, basis },
+                ),
+            ))
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_result_key_for_executed_command(
     check: &CheckCommand,
@@ -3419,15 +3450,17 @@ pub(crate) fn head_verdicts(
     project_id: &str,
     checks: &HashMap<String, CheckCommand>,
     head: crate::execution::cache::HeadVerdictKeys<'_>,
+    whole_suite: &HashMap<String, String>,
 ) -> Result<Vec<crate::execution::checks_status::LaneRow>, String> {
     let project_id = project_id.to_string();
     let checks = checks.clone();
     let head = crate::execution::cache::OwnedHeadVerdictKeys::from(head);
+    let whole_suite = whole_suite.clone();
     crate::execution::cache::run_checkpoint_cache_db(async move {
         db.read(move |conn| {
-            Box::pin(
-                async move { head_verdicts_conn(conn, &project_id, &checks, head.keys()).await },
-            )
+            Box::pin(async move {
+                head_verdicts_conn(conn, &project_id, &checks, head.keys(), &whole_suite).await
+            })
         })
         .await
         .map_err(|error| format!("Failed to read head verdicts: {error}"))
@@ -3440,8 +3473,9 @@ pub(crate) async fn head_verdicts_conn(
     project_id: &str,
     checks: &HashMap<String, CheckCommand>,
     head: crate::execution::cache::HeadVerdictKeys<'_>,
+    whole_suite: &HashMap<String, String>,
 ) -> cairn_core_base::storage::DbResult<Vec<crate::execution::checks_status::LaneRow>> {
-    use crate::execution::checks_status::{select_lane_row, LaneRow};
+    use crate::execution::checks_status::{entry_existence, select_lane_row, LaneRow};
     let mut by_name: HashMap<String, LaneRow> =
         crate::execution::cache::list_check_results_for_inputs_conn(conn, project_id, checks, head)
             .await?
@@ -3522,6 +3556,49 @@ pub(crate) async fn head_verdicts_conn(
             by_name.insert(name.clone(), lane);
         }
     }
+    for (name, input_hash) in whole_suite {
+        let Some(check) = checks.get(name) else {
+            continue;
+        };
+        if crate::execution::lint_baseline::subtracts_base_findings(name)
+            || by_name.get(name).is_some_and(|lane| {
+                entry_existence(&lane.row).answers_the_lane()
+                    || lane.row.failure_kind.as_deref()
+                        == Some(CheckFailureKind::UnknownExecutorName.as_str())
+            })
+        {
+            continue;
+        }
+        let Some(reused) = reusable_verdict_for_check_conn(
+            conn,
+            project_id,
+            head.governing_revision,
+            name,
+            check,
+            input_hash,
+            head.expected_toolchain,
+        )
+        .await
+        else {
+            continue;
+        };
+        if !answers_a_scoped_lane(&reused.entry) {
+            continue;
+        }
+        let newer_attempt = by_name
+            .remove(name)
+            .map(|lane| lane.row)
+            .filter(|attempt| attempt.ran_at > reused.entry.ran_at);
+        by_name.insert(
+            name.clone(),
+            LaneRow {
+                row: reused.entry,
+                newer_attempt,
+                held: None,
+                earlier_build: None,
+            },
+        );
+    }
     let mut rows: Vec<LaneRow> = by_name.into_values().collect();
     // A lane shown by an infrastructure failure may be one the breaker holds;
     // only then is it worth the observation reads that say so.
@@ -3539,6 +3616,21 @@ pub(crate) async fn head_verdicts_conn(
     }
     rows.sort_by(|left, right| left.row.check_name.cmp(&right.row.check_name));
     Ok(rows)
+}
+
+// WHY: A whole-suite run includes every test a scoped selection could choose,
+// so only its verified green answers the scoped lane. Its red may come from a
+// test outside the lane's selection, so it is never the lane's own red.
+fn answers_a_scoped_lane(row: &crate::execution::cache::CheckResultCacheEntry) -> bool {
+    use crate::execution::checks_status::{entry_evidence, VerdictEvidence};
+    if !row.passed || !matches!(entry_evidence(row), VerdictEvidence::Verified) {
+        return false;
+    }
+    match row.target_results_json.as_deref() {
+        None => true,
+        Some(json) => serde_json::from_str::<ParsedCheckResult>(json)
+            .is_ok_and(|parsed| !parsed.is_test_runner() || parsed.selection == "full"),
+    }
 }
 
 fn unix_time_ms_for_checks() -> u64 {

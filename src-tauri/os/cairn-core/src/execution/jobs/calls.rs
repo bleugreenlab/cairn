@@ -1543,6 +1543,7 @@ mod restart_call_tests {
             tempfile::tempdir().unwrap().keep(),
             crate::surface_testing::surface_ports(),
         )
+        .provider_test_keys()
         .build();
         (orch, local)
     }

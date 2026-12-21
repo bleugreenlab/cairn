@@ -7332,6 +7332,7 @@ pub mod testing {
             root,
             crate::surface_testing::surface_ports(),
         )
+        .provider_test_keys()
         .build()
     }
 

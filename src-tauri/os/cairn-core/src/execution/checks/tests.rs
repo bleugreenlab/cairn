@@ -1747,6 +1747,220 @@ fn manual_rust_tests_plan_on_a_branch_runs_the_related_selection() {
 }
 
 #[test]
+fn the_head_projections_whole_suite_key_is_the_full_manual_runs_key() {
+    let mut checks = rust_tests_shaped_checks();
+    checks.insert(
+        "frontend-tests".to_string(),
+        serde_yaml::from_str(
+            "command: bun run test:frontend:scoped\nfullCommand: bun run test:frontend\nbaseRelative: true\nwhen: review\nimpact: ['src/**', 'src-tauri/**']",
+        )
+        .unwrap(),
+    );
+    checks.insert(
+        "typecheck".to_string(),
+        check("bunx tsc --noEmit", Some(&["src/**"]), CheckWhen::Review),
+    );
+    let resolved = inputs(&checks);
+    let entries = [
+        ("src/app.ts".to_string(), "blob-a".to_string()),
+        (
+            "src-tauri/os/cairn-core/src/lib.rs".to_string(),
+            "blob-b".to_string(),
+        ),
+    ];
+    let temp = TempDir::new().unwrap();
+    let one = [change("src/app.ts")];
+    let other = [
+        change("src/app.ts"),
+        change("src-tauri/os/cairn-core/src/lib.rs"),
+    ];
+    let against = |changed| ChangeBasis::Against {
+        changed,
+        base_entries: None,
+        base_findings: None,
+    };
+    let whole_suite =
+        whole_suite_input_hashes(&checks, &resolved, Some(&entries), "tree", against(&one));
+    let lanes = check_input_hashes(&checks, &resolved, Some(&entries), "tree", against(&one));
+    assert!(
+        !whole_suite.contains_key("typecheck"),
+        "a check whose command is its whole suite keys its full run under the lane's key"
+    );
+    for name in ["frontend-tests", "rust-tests"] {
+        let (plan, manual_key) = manual_check_plan(
+            &checks,
+            &resolved,
+            Some(&entries),
+            "tree",
+            name,
+            temp.path(),
+            against(&one),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.scope, CheckScope::Full, "{name}");
+        assert_eq!(whole_suite[name], manual_key, "{name}");
+        assert_ne!(whole_suite[name], lanes[name], "{name}");
+        let mut edited = entries.clone();
+        for entry in &mut edited {
+            entry.1.push_str("-edited");
+        }
+        let elsewhere =
+            whole_suite_input_hashes(&checks, &resolved, Some(&edited), "tree", against(&one));
+        assert_ne!(whole_suite[name], elsewhere[name], "{name}: other inputs");
+    }
+    let moved =
+        whole_suite_input_hashes(&checks, &resolved, Some(&entries), "tree", against(&other));
+    assert_ne!(
+        whole_suite["frontend-tests"], moved["frontend-tests"],
+        "a base-relative check's whole suite still names its change"
+    );
+}
+
+fn scoped_lane_verdicts(
+    db: Arc<LocalDb>,
+    whole_suite: &HashMap<String, String>,
+) -> Vec<CheckResultCacheEntry> {
+    let checks = HashMap::from([(
+        "frontend".to_string(),
+        serde_yaml::from_str(
+            "command: bunx vitest run --changed\nfullCommand: bunx vitest run\nexecutor: {requiredToolchains: [bun, rust]}",
+        )
+        .unwrap(),
+    )]);
+    let input_hashes = HashMap::from([("frontend".to_string(), "ih-scoped".to_string())]);
+    head_verdicts(
+        db,
+        "project-a",
+        &checks,
+        crate::execution::cache::HeadVerdictKeys {
+            base_lint: None,
+            tree_hash: "tree-source",
+            input_hashes: &input_hashes,
+            job_id: "job-a",
+            commit_sha: "commit-source",
+            base_commit: None,
+            earlier_builds: &[],
+            governing_revision: &ConfigRevision::InTreeCommit("commit-source".into()),
+            expected_toolchain: test_expected_toolchain(),
+        },
+        whole_suite,
+    )
+    .unwrap()
+    .into_iter()
+    .map(|lane| lane.row)
+    .collect()
+}
+
+fn whole_suite_observation(
+    id: &str,
+    input_hash: &str,
+    passed: bool,
+    results: &str,
+) -> FreshCheckObservationWrite {
+    let mut write = reusable_observation_for(
+        "frontend",
+        input_hash,
+        current_check_environment_fingerprint(),
+    );
+    write.id = id.to_string();
+    write.public_handle = format!("handle-{id}");
+    write.cadence = "manual".to_string();
+    write.target_results_json = Some(results.to_string());
+    write.tests = crate::execution::checks_status::projection_testing::test_rows_for(results);
+    if !passed {
+        write.exit_code = 1;
+        write.verdict = "failed".to_string();
+    }
+    write
+}
+
+const FULL_GREEN: &str = r#"{"parser":"vitest","complete":true,"selection":"full","passed":3,"failed":0,"skipped":0,"failures":[]}"#;
+
+#[tokio::test]
+async fn only_a_complete_full_selection_green_answers_a_scoped_lane() {
+    let whole_suite = HashMap::from([("frontend".to_string(), "ih-full".to_string())]);
+    let shown = |db: Arc<LocalDb>| {
+        scoped_lane_verdicts(db, &whole_suite)
+            .into_iter()
+            .map(|row| (row.input_hash, row.passed))
+            .collect::<Vec<_>>()
+    };
+
+    let db = cache_db().await;
+    record_fresh_check_observation(
+        db.clone(),
+        whole_suite_observation("full-green", "ih-full", true, FULL_GREEN),
+    )
+    .unwrap();
+    assert_eq!(shown(db.clone()), vec![("ih-full".to_string(), true)]);
+    assert!(
+        scoped_lane_verdicts(db, &HashMap::new()).is_empty(),
+        "without the whole-suite key the lane holds no verdict"
+    );
+
+    for (name, passed, results, reusable, complete) in [
+        (
+            "full-red",
+            false,
+            FULL_GREEN.replace(r#""passed":3,"failed":0"#, r#""passed":2,"failed":1"#),
+            true,
+            true,
+        ),
+        (
+            "partial",
+            true,
+            FULL_GREEN.replace("full", "filtered"),
+            true,
+            true,
+        ),
+        (
+            "incomplete",
+            true,
+            FULL_GREEN.replace("true", "false"),
+            true,
+            false,
+        ),
+        ("not-reusable", true, FULL_GREEN.to_string(), false, true),
+    ] {
+        let db = cache_db().await;
+        let mut write = whole_suite_observation(name, "ih-full", passed, &results);
+        write.reusable = reusable;
+        write.complete = complete;
+        if !reusable {
+            write.non_reusable_reason = Some("passed only after a retry".to_string());
+        }
+        record_fresh_check_observation(db.clone(), write).unwrap();
+        assert!(
+            shown(db).is_empty(),
+            "{name} must not answer the scoped lane"
+        );
+    }
+
+    let db = cache_db().await;
+    record_fresh_check_observation(
+        db.clone(),
+        whole_suite_observation("full-green", "ih-full", true, FULL_GREEN),
+    )
+    .unwrap();
+    let mut own = whole_suite_observation(
+        "lane-red",
+        "ih-scoped",
+        false,
+        &FULL_GREEN
+            .replace("full", "filtered")
+            .replace(r#""passed":3,"failed":0"#, r#""passed":2,"failed":1"#),
+    );
+    own.ran_at = 50;
+    record_fresh_check_observation(db.clone(), own).unwrap();
+    assert_eq!(
+        shown(db),
+        vec![("ih-scoped".to_string(), false)],
+        "the lane's own answer stands over a newer whole-suite green"
+    );
+}
+
+#[test]
 fn manual_plan_whose_change_misses_the_inputs_runs_nothing() {
     let checks = rust_tests_shaped_checks();
     let resolved = inputs(&checks);
@@ -8025,6 +8239,7 @@ async fn the_head_listing_and_commit_alias_borrow_only_same_runtime_verdicts() {
                 governing_revision: &ConfigRevision::InTreeCommit("commit-other".into()),
                 expected_toolchain: expected,
             },
+            &HashMap::new(),
         )
         .unwrap()
         .into_iter()
@@ -8398,6 +8613,7 @@ fn frontend_head_verdicts(
             governing_revision: &ConfigRevision::InTreeCommit(commit_sha.into()),
             expected_toolchain: test_expected_toolchain(),
         },
+        &HashMap::new(),
     )
     .unwrap()
     .into_iter()

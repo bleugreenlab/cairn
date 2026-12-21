@@ -12,8 +12,8 @@ use crate::execution::check_parsers::{
 };
 use crate::execution::checks::{
     check_input_hashes_under_semantics, head_verdicts, head_verdicts_conn,
-    load_checks_contract_at_revision, ChangeBasis, CheckFailureKind, CommitChecksContract,
-    CommitChecksContractError,
+    load_checks_contract_at_revision, whole_suite_input_hashes, ChangeBasis, CheckFailureKind,
+    CommitChecksContract, CommitChecksContractError,
 };
 use crate::execution::checks_base::{attribute_lanes, failing_tests, BaseAttribution};
 use crate::execution::checks_turn_end::{
@@ -186,6 +186,7 @@ struct RangeKey {
 struct RangeKeys {
     tree_hash: Option<String>,
     input_hashes: HashMap<String, String>,
+    whole_suite_hashes: HashMap<String, String>,
     earlier_builds: Vec<BuildInputHashes>,
     applicable_names: Option<HashSet<String>>,
     runner_refusal: Option<String>,
@@ -2422,7 +2423,14 @@ async fn plan_verdict_rows(
     };
     db.read(move |conn| {
         Box::pin(async move {
-            head_verdicts_conn(conn, &project_id, &read_plan.checks, head.keys()).await
+            head_verdicts_conn(
+                conn,
+                &project_id,
+                &read_plan.checks,
+                head.keys(),
+                &read_plan.whole_suite_hashes,
+            )
+            .await
         })
     })
     .await
@@ -3264,6 +3272,7 @@ async fn statuses_at_range(
                             expected_toolchain: &key.expected_toolchain,
                             governing_revision: &status_contract.governing_revision,
                         }),
+                        &keys.whole_suite_hashes,
                     )
                 }),
                 _ => Vec::new(),
@@ -3521,6 +3530,24 @@ fn derive_range_keys(
     let input_hashes = timed(phases, "blocking.input_hashes", || {
         hashes_under(cairn_checkenv::check_semantics_identity())
     });
+    let whole_suite_hashes = timed(phases, "blocking.whole_suite_hashes", || {
+        let (Some(tree_hash), None) = (&head_tree, &runner_refusal) else {
+            return HashMap::new();
+        };
+        let mut hashes =
+            whole_suite_input_hashes(checks, &inputs, entries.as_deref(), tree_hash, basis);
+        if let Some(policy) = &contract.workspace_policy {
+            for (name, hash) in &mut hashes {
+                *hash = crate::execution::check_identity::workspace_input_hash(
+                    hash,
+                    &checks[name],
+                    policy,
+                    extra_inputs,
+                );
+            }
+        }
+        hashes
+    });
     // A rebuild that changes check semantics re-keys every check, so the
     // head's own evaluations an earlier build recorded are found under the
     // keys that build made.
@@ -3551,6 +3578,7 @@ fn derive_range_keys(
         keys: RangeKeys {
             tree_hash: head_tree,
             input_hashes,
+            whole_suite_hashes,
             earlier_builds: earlier_builds.unwrap_or_default(),
             applicable_names,
             runner_refusal,
@@ -3597,11 +3625,12 @@ fn current_verdict_rows(
     project_id: &str,
     checks: &HashMap<String, CheckCommand>,
     head: Option<HeadVerdictKeys<'_>>,
+    whole_suite: &HashMap<String, String>,
 ) -> Vec<LaneRow> {
     let Some(head) = head else {
         return Vec::new();
     };
-    head_verdicts(db, project_id, checks, head)
+    head_verdicts(db, project_id, checks, head, whole_suite)
         .map(|rows| attribute_reuse(rows, head.tree_hash))
         .unwrap_or_default()
 }
@@ -5418,6 +5447,7 @@ mod tests {
             tree_hash: "tree".to_string(),
             checks: Default::default(),
             applicable_names: Default::default(),
+            whole_suite_hashes: Default::default(),
             input_hashes: Default::default(),
             expected_toolchain: "rustc=r;bun=1.4.4".to_string(),
             unsupported: BTreeMap::from([("landing-compile".to_string(), unsupported)]),
@@ -6587,6 +6617,7 @@ pub(crate) mod complete_input_projection_tests {
                 "project-a",
                 &self.checks,
                 head.map(OwnedHeadVerdictKeys::keys),
+                &HashMap::new(),
             );
             let statuses = assemble_statuses(
                 &self.orch,
@@ -7347,6 +7378,7 @@ pub(crate) mod complete_input_projection_tests {
             tree_hash: head.tree_hash.clone(),
             checks: f.checks.clone(),
             applicable_names: f.checks.keys().cloned().collect(),
+            whole_suite_hashes: Default::default(),
             input_hashes: head.input_hashes.clone(),
             expected_toolchain: head.expected_toolchain.clone(),
             unsupported: BTreeMap::new(),
@@ -7552,7 +7584,7 @@ pub(crate) mod complete_input_projection_tests {
 
 #[cfg(test)]
 mod moved_wave_projection_tests {
-    use super::projection_testing::{captured_keys, Fixture};
+    use super::projection_testing::{captured_keys, captured_whole_suite_keys, Fixture};
     use super::*;
 
     use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
@@ -7704,7 +7736,13 @@ mod moved_wave_projection_tests {
                 .await
                 .unwrap();
         }
-        let rows = current_verdict_rows(f.db.clone(), "project-a", &f.checks, Some(keys.keys()));
+        let rows = current_verdict_rows(
+            f.db.clone(),
+            "project-a",
+            &f.checks,
+            Some(keys.keys()),
+            &HashMap::new(),
+        );
         assert_eq!(rows.len(), 1, "the original green remains in history");
         assert!(rows[0].row.passed);
     }
@@ -8225,6 +8263,7 @@ mod moved_wave_projection_tests {
             tree_hash: judged.tree_hash.clone(),
             checks: f.checks.clone(),
             applicable_names: HashSet::from(["lint-a".into(), "tests-b".into()]),
+            whole_suite_hashes: Default::default(),
             input_hashes: judged.input_hashes.clone(),
             expected_toolchain: judged.expected_toolchain.clone(),
             unsupported: BTreeMap::new(),
@@ -8437,6 +8476,193 @@ mod moved_wave_projection_tests {
         assert_eq!(at("docs-c")["state"], "notApplicable");
     }
 
+    #[tokio::test]
+    async fn a_recorded_plan_reads_a_whole_suite_green_for_its_scoped_lane() {
+        let mut f = Fixture::new("tests-a").await;
+        f.results_json = r#"{"parser":"vitest","complete":true,"selection":"full","passed":2,"failed":0,"skipped":0,"failures":[]}"#.into();
+        let keys = |input: &str| OwnedHeadVerdictKeys {
+            base_lint: None,
+            tree_hash: "tree-h".into(),
+            input_hashes: HashMap::from([("tests-a".to_string(), input.to_string())]),
+            job_id: "job-a".into(),
+            commit_sha: "head-h".into(),
+            base_commit: Some("base".into()),
+            earlier_builds: Vec::new(),
+            governing_revision: ConfigRevision::InTreeCommit("head-h".into()),
+            expected_toolchain: f.tools.clone(),
+        };
+        f.observe_at_cadence(&keys("ih-full"), true, "request-full", "manual");
+        let recorded = |whole_suite_hashes: HashMap<String, String>| {
+            let plan = WavePlan {
+                head: "head-h".into(),
+                governing_revision: Some(ConfigRevision::InTreeCommit("head-h".into())),
+                base: "base".into(),
+                tree_hash: "tree-h".into(),
+                checks: f.checks.clone(),
+                applicable_names: HashSet::from(["tests-a".to_string()]),
+                input_hashes: HashMap::from([("tests-a".to_string(), "ih-scoped".to_string())]),
+                whole_suite_hashes,
+                expected_toolchain: f.tools.clone(),
+                unsupported: BTreeMap::new(),
+                capture: None,
+                base_lint: None,
+                changed_paths: None,
+            };
+            Arc::new(
+                serde_json::from_str::<WavePlan>(&serde_json::to_string(&plan).unwrap()).unwrap(),
+            )
+        };
+        let db = &f.db;
+        let read = |plan: Arc<WavePlan>| async move {
+            plan_verdict_rows(db, "project-a", "job-a", &plan)
+                .await
+                .into_iter()
+                .map(|lane| (lane.row.input_hash, lane.row.passed))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read(recorded(HashMap::from([(
+                "tests-a".to_string(),
+                "ih-full".to_string()
+            )])))
+            .await,
+            vec![("ih-full".to_string(), true)]
+        );
+        assert!(
+            read(recorded(HashMap::new())).await.is_empty(),
+            "a plan recorded without whole-suite keys reads only its lane keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_carried_heads_whole_suite_green_answers_its_scoped_lane() {
+        let Some(bin) = jj_bin() else { return };
+        let mut f = Fixture::new("tests-a").await;
+        f.orch.jj_binary_path = bin.clone();
+        let repo = f.root.path().join("repo");
+        for dir in [".cairn", "src"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        init_project(&repo);
+        let yaml = "command: bun run tests-a:scoped\nfullCommand: bun run tests-a\nwhen: review\npolicy: advisory\nbaseRelative: true\nimpact: ['src/**']\nexecutor: {requiredToolchains: [bun]}\n";
+        f.checks = HashMap::from([("tests-a".into(), serde_yaml::from_str(yaml).unwrap())]);
+        let mut config = "checks:\n  tests-a:\n".to_string();
+        for line in yaml.lines() {
+            config.push_str(&format!("    {line}\n"));
+        }
+        std::fs::write(repo.join(".cairn/config.yaml"), config).unwrap();
+        std::fs::write(repo.join("src/lib.txt"), "one").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "contract"]);
+        let base = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-qb", "review-branch"]);
+        std::fs::write(repo.join("src/lib.txt"), "two").unwrap();
+        git(&repo, &["commit", "-qam", "the carried change"]);
+        let head = git_stdout(&repo, &["rev-parse", "HEAD"]);
+        f.db.execute(
+            "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='project-a'",
+            (repo.to_string_lossy().into_owned(),),
+        )
+        .await
+        .unwrap();
+        crate::projects::library_trust::trust_for_test(&f.db, "project-a").await;
+        f.db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+               VALUES('issue-a','project-a',1,'I','active',1,1);
+             INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq)
+               VALUES('exec-a','r','issue-a','project-a','running',1,1);
+             INSERT INTO jobs(id,project_id,issue_id,execution_id,status,node_name,uri_segment,branch,base_branch,created_at,updated_at)
+               VALUES('job-a','project-a','issue-a','exec-a','complete','builder','builder','review-branch','main',1,1);",
+        ).await.unwrap();
+        f.db.execute(
+            "INSERT INTO branch_advance_acceptances(id,project_id,store_path,branch,head_before,head_after,base_branch,base_commit,captured_operation,dropped_commits_json,inherited_drops_json,status,created_at)
+               VALUES('carry-1','project-a','store','review-branch','earlier',?1,'main',?2,'op','[]','[]','accepted',1)",
+            (head.clone(), base.clone()),
+        )
+        .await
+        .unwrap();
+
+        f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
+        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let lane = captured_keys(&f, &jj, &store, &head, &base);
+        let whole_suite = captured_whole_suite_keys(&f, &jj, &store, &head, &base);
+        assert_ne!(
+            lane.input_hashes["tests-a"], whole_suite.input_hashes["tests-a"],
+            "the whole suite and the scoped lane are different evaluations"
+        );
+
+        async fn read(
+            f: &Fixture,
+            head: &str,
+            reason: &'static str,
+        ) -> (
+            Option<(NodeCheckState, Option<String>)>,
+            Option<(NodeCheckState, Option<String>)>,
+            serde_json::Value,
+        ) {
+            f.orch.invalidate_node_check_status("job-a", reason);
+            let lane = |statuses: Vec<NodeCheckStatus>| {
+                statuses
+                    .into_iter()
+                    .find(|status| status.name == "tests-a")
+                    .map(|status| (status.state, status.observation_id))
+            };
+            let at_head = node_check_statuses_at_head(&f.orch, "job-a", head)
+                .await
+                .unwrap();
+            let settled =
+                crate::execution::checks_settlement::node_checks_settlement(&f.orch, "job-a", None)
+                    .await
+                    .unwrap()
+                    .statuses;
+            let snapshot = crate::merge_requests::lane_snapshot::lane_snapshot_for_test(
+                &f.orch, &f.db, "job-a", head, head,
+            )
+            .await;
+            (lane(at_head), lane(settled), snapshot)
+        }
+
+        f.results_json = r#"{"parser":"vitest","complete":true,"selection":"full","passed":0,"failed":3,"skipped":0,"failures":[]}"#.into();
+        f.observe_at_cadence(&whole_suite, false, "request-full-red", "manual");
+        let (at_head, settled, snapshot) = read(&f, &head, "test-full-red").await;
+        for state in [at_head, settled] {
+            let (state, observation) = state.unwrap();
+            assert_ne!(state, NodeCheckState::Failed);
+            assert_ne!(state, NodeCheckState::Passed);
+            assert_eq!(observation, None);
+        }
+        assert_eq!(snapshot["unverified"], serde_json::json!(["tests-a"]));
+
+        f.results_json = r#"{"parser":"vitest","complete":true,"selection":"full","passed":3,"failed":0,"skipped":0,"failures":[]}"#.into();
+        f.observe_at_cadence(&whole_suite, true, "request-full", "manual");
+        let (at_head, settled, snapshot) = read(&f, &head, "test-full-green").await;
+        for state in [at_head, settled] {
+            assert_eq!(
+                state,
+                Some((NodeCheckState::Passed, Some("request-full".into())))
+            );
+        }
+        assert_eq!(snapshot["unverified"], serde_json::json!([]));
+        let lanes = snapshot["systematicChecks"].as_array().unwrap();
+        let tests_a = lanes.iter().find(|lane| lane["name"] == "tests-a").unwrap();
+        assert_eq!(tests_a["state"], "passed");
+        assert_eq!(tests_a["observation"]["id"], "request-full");
+        assert!(tests_a
+            .get("noVerdict")
+            .is_none_or(serde_json::Value::is_null));
+
+        f.results_json = r#"{"parser":"vitest","complete":true,"selection":"filtered","passed":2,"failed":1,"skipped":0,"failures":[]}"#.into();
+        f.observe_at_cadence(&lane, false, "lane-red", "review");
+        let (at_head, _, _) = read(&f, &head, "test-own-red").await;
+        assert_eq!(
+            at_head,
+            Some((NodeCheckState::Failed, Some("lane-red".into()))),
+            "the lane's own answer is never displaced by the whole suite's"
+        );
+    }
+
     /// cairn/8465. A merged node's reading lists the lanes its last wave
     /// planned, each with what was recorded for it, and nothing else: not a
     /// lane its head declared that the change never selected, and not one the
@@ -8510,6 +8736,7 @@ mod moved_wave_projection_tests {
             tree_hash: judged.tree_hash.clone(),
             checks: f.checks.clone(),
             applicable_names: HashSet::from(["rust-lint".into(), "rust-fmt".into()]),
+            whole_suite_hashes: Default::default(),
             input_hashes: judged.input_hashes.clone(),
             expected_toolchain: judged.expected_toolchain.clone(),
             unsupported: BTreeMap::new(),
@@ -9041,6 +9268,7 @@ mod moved_wave_projection_tests {
             tree_hash: keys.tree_hash.clone().unwrap(),
             checks: f.checks.clone(),
             applicable_names: f.checks.keys().cloned().collect(),
+            whole_suite_hashes: Default::default(),
             input_hashes: keys.input_hashes.clone(),
             expected_toolchain: f.tools.clone(),
             unsupported: BTreeMap::new(),
@@ -9132,6 +9360,7 @@ mod capture_provenance_tests {
             base: "original-fork".into(),
             checks: HashMap::new(),
             applicable_names: HashSet::new(),
+            whole_suite_hashes: Default::default(),
             input_hashes: HashMap::new(),
             expected_toolchain: String::new(),
             unsupported: BTreeMap::new(),

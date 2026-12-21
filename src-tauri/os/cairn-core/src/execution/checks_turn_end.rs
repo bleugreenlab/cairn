@@ -168,6 +168,8 @@ pub struct WavePlan {
     /// record as its exclusion.
     pub applicable_names: std::collections::HashSet<String>,
     pub input_hashes: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub whole_suite_hashes: std::collections::HashMap<String, String>,
     /// The toolchain identity the wave planned under, which its lanes'
     /// borrowed verdicts must have been produced under
     /// ([`crate::execution::cache::HeadVerdictKeys::expected_toolchain`]).
@@ -2839,7 +2841,7 @@ async fn run_turn_end_checks_inner(
     let (
         plans,
         applicable_names,
-        input_hashes,
+        (input_hashes, whole_suite_hashes),
         tree_hash,
         expected_toolchain,
         base_findings,
@@ -2909,7 +2911,10 @@ async fn run_turn_end_checks_inner(
             return Ok((
                 plans,
                 applicable_names,
-                std::collections::HashMap::new(),
+                (
+                    std::collections::HashMap::new(),
+                    std::collections::HashMap::new(),
+                ),
                 String::new(),
                 String::new(),
                 None,
@@ -2950,19 +2955,27 @@ async fn run_turn_end_checks_inner(
             &planning_project,
             planning_checks.keys().map(String::as_str),
         );
+        let basis = crate::execution::checks::ChangeBasis::Against {
+            changed: &planning_changed,
+            base_entries: base_entries.as_deref(),
+            base_findings: base_findings.as_ref(),
+        };
         let mut input_hashes = check_input_hashes(
             &planning_checks,
             &inputs,
             entries.as_deref(),
             &tree_hash,
-            crate::execution::checks::ChangeBasis::Against {
-                changed: &planning_changed,
-                base_entries: base_entries.as_deref(),
-                base_findings: base_findings.as_ref(),
-            },
+            basis,
+        );
+        let mut whole_suite_hashes = crate::execution::checks::whole_suite_input_hashes(
+            &planning_checks,
+            &inputs,
+            entries.as_deref(),
+            &tree_hash,
+            basis,
         );
         if let Some(policy) = planning_policy.as_ref() {
-            for (name, hash) in &mut input_hashes {
+            for (name, hash) in input_hashes.iter_mut().chain(whole_suite_hashes.iter_mut()) {
                 *hash = crate::execution::check_identity::workspace_input_hash(
                     hash,
                     &planning_checks[name],
@@ -2974,7 +2987,7 @@ async fn run_turn_end_checks_inner(
         Ok::<_, String>((
             plans,
             applicable_names,
-            input_hashes,
+            (input_hashes, whole_suite_hashes),
             tree_hash,
             expected_toolchain,
             base_findings,
@@ -3024,6 +3037,7 @@ async fn run_turn_end_checks_inner(
         checks: checks.clone(),
         applicable_names,
         input_hashes: input_hashes.clone(),
+        whole_suite_hashes,
         expected_toolchain,
         unsupported,
         capture: Some(crate::execution::checks::CheckCapture::of(&capture)),
@@ -4019,7 +4033,13 @@ fn pending_executor_pin_refreshes(
         input_hashes: &pinned_inputs,
         ..head
     };
-    let rows = crate::execution::checks::head_verdicts(db.clone(), project, checks, head);
+    let rows = crate::execution::checks::head_verdicts(
+        db.clone(),
+        project,
+        checks,
+        head,
+        &std::collections::HashMap::new(),
+    );
     match rows {
         Ok(rows) => rows
             .into_iter()
@@ -6395,6 +6415,7 @@ mod tests {
                 tree_hash: "old-tree".into(),
                 checks: Default::default(),
                 applicable_names: Default::default(),
+                whole_suite_hashes: Default::default(),
                 input_hashes: Default::default(),
                 expected_toolchain: String::new(),
                 unsupported: Default::default(),

@@ -22,7 +22,8 @@ pub fn test_orchestrator(db: LocalDb, recovery_pending: bool) -> Orchestrator {
         Arc::new(TestServicesBuilder::new().build()),
         root,
         crate::surface_testing::surface_ports(),
-    );
+    )
+    .provider_test_keys();
     let orch = if recovery_pending {
         builder.startup_recovery_pending().build()
     } else {
@@ -2471,7 +2472,8 @@ fn reboot_with(
         Arc::new(TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
         crate::surface_testing::surface_ports(),
-    );
+    )
+    .credential_store(predecessor.get_credential_store());
     let orch = if recovery_pending {
         builder.startup_recovery_pending().build()
     } else {

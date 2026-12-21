@@ -525,6 +525,7 @@ mod tests {
                 .map(|(name, _)| (name.to_string(), check.clone()))
                 .collect(),
             applicable_names: lanes.iter().map(|(name, _)| name.to_string()).collect(),
+            whole_suite_hashes: Default::default(),
             input_hashes: lanes
                 .iter()
                 .map(|(name, input)| (name.to_string(), input.to_string()))

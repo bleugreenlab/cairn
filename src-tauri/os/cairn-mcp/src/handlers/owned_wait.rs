@@ -1184,6 +1184,7 @@ mod tests {
                 .iter()
                 .map(|name| (name.to_string(), format!("in-{name}")))
                 .collect(),
+            whole_suite_hashes: Default::default(),
             unsupported: Default::default(),
         };
         let plan_json = serde_json::to_string(&plan).unwrap();

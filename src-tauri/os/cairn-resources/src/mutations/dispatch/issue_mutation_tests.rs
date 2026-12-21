@@ -23,6 +23,7 @@ pub(super) async fn seeded_orch() -> Orchestrator {
         tempfile::tempdir().unwrap().keep(),
         crate::test_support::test_surface_ports(),
     )
+    .provider_test_keys()
     .build()
 }
 

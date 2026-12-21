@@ -1339,6 +1339,7 @@ mod child_agent_snapshot_tests {
             config_dir,
             crate::surface_testing::surface_ports(),
         )
+        .provider_test_keys()
         .build();
         for sql in [
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)

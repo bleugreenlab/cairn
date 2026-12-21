@@ -304,6 +304,23 @@ fn default_managed_tools() -> cairn_models::managed::ManagedTools {
     cairn_models::managed::testing::installed_tools()
 }
 
+#[cfg(any(test, feature = "test-utils"))]
+pub fn provider_test_key_store() -> CredentialStore {
+    use cairn_core_base::identity::CredentialStoreExt;
+    CredentialStore::from_user_identity(&cairn_core_base::identity::UserIdentity {
+        user_id: "test-user".to_string(),
+        email: "test@example.com".to_string(),
+        name: "Test User".to_string(),
+        claude_auth: Some(crate::credentials::ClaudeAuth::ApiKey(
+            "test-anthropic-key".to_string(),
+        )),
+        codex_auth: Some(crate::credentials::CodexAuth::ApiKey(
+            "test-openai-key".to_string(),
+        )),
+        github_token: None,
+    })
+}
+
 impl OrchestratorBuilder {
     pub fn new(
         db: Arc<DbState>,
@@ -621,6 +638,11 @@ impl OrchestratorBuilder {
     pub fn credential_store(mut self, credential_store: Option<CredentialStore>) -> Self {
         self.credential_store = credential_store;
         self
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn provider_test_keys(self) -> Self {
+        self.credential_store(Some(provider_test_key_store()))
     }
 
     /// Subscription mechanics (managed account homes, subscription usage,

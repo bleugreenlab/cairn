@@ -2215,6 +2215,7 @@ fn plan_at(head: &str) -> Arc<crate::execution::checks_turn_end::WavePlan> {
         tree_hash: String::new(),
         checks: Default::default(),
         applicable_names: Default::default(),
+        whole_suite_hashes: Default::default(),
         input_hashes: Default::default(),
         expected_toolchain: String::new(),
         unsupported: Default::default(),
