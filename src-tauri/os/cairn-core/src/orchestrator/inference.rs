@@ -1,19 +1,3 @@
-//! The cairn-inference facet's host: the inventory in the orch's database, and
-//! the writes that change it.
-//!
-//! Every record is Cairn's own and the operator writes it: the whole inventory
-//! at once ([`Authoring::Replace`], a document in Cairn's record format, the
-//! inverse of `cairn://inference?format=yaml`), or records added, replaced and
-//! removed within it ([`Authoring::Patch`]). Either is validated as a whole and
-//! refused naming every problem, and neither may take away what is running: a
-//! deployment whose model occupies its machines is stopped before it is
-//! removed or moved. Records mirrored from bginf before it retired are
-//! read-only until [`adopt`] makes them Cairn's, keeping their ids; authoring
-//! is refused until then, so nothing half-adopted is ever written.
-//!
-//! Which machines form a pool is not written here: placement detects pools
-//! from the links executors report ([`crate::fleet::pools`]).
-
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -33,8 +17,6 @@ const PROFILES: &str = "inference_profiles";
 const DEPLOYMENTS: &str = "inference_deployments";
 const MACHINES: &str = "inference_machines";
 
-/// Every read-modify-write of the inventory holds this, so two writes never
-/// interleave.
 pub(crate) static INVENTORY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn now_ms() -> i64 {
@@ -69,7 +51,6 @@ fn parse_bodies<T: serde::de::DeserializeOwned>(
         .collect()
 }
 
-/// The deployments in the order their rows were first written.
 async fn deployments_created(db: &LocalDb) -> Result<Vec<DeploymentId>, String> {
     db.query_all(
         format!("SELECT id FROM {DEPLOYMENTS} ORDER BY created_at, id"),
@@ -80,19 +61,12 @@ async fn deployments_created(db: &LocalDb) -> Result<Vec<DeploymentId>, String> 
     .map_err(|error| format!("read {DEPLOYMENTS}: {error}"))
 }
 
-/// The stored inventory, each deployment on a port of its own among those
-/// sharing its machines: of two stored on one port, the one written later is
-/// read on a free one ([`Inventory::separate_shared_ports`]), the same one
-/// every time, until [`store_separated_ports`] writes it so.
 pub async fn load_inventory(db: &LocalDb) -> Result<Inventory, String> {
     let mut inventory = load_stored(db).await?;
     inventory.separate_shared_ports(&deployments_created(db).await?);
     Ok(inventory)
 }
 
-/// Write the ports [`load_inventory`] reads deployments that shared one on,
-/// once, when the orchestrator starts: a record that collides is fixed in the
-/// store rather than left to fail at its start. Says what moved.
 pub async fn store_separated_ports(db: &LocalDb) -> Result<Vec<String>, String> {
     let _held = INVENTORY.lock().await;
     let stored = load_stored(db).await?;
@@ -104,7 +78,6 @@ pub async fn store_separated_ports(db: &LocalDb) -> Result<Vec<String>, String> 
     Ok(moved)
 }
 
-/// The inventory exactly as its rows hold it.
 async fn load_stored(db: &LocalDb) -> Result<Inventory, String> {
     let mut inventory = Inventory::default();
     for model in parse_bodies(MODELS, load_bodies(db, MODELS).await?) {
@@ -122,7 +95,6 @@ async fn load_stored(db: &LocalDb) -> Result<Inventory, String> {
     Ok(inventory)
 }
 
-/// One row to write: `body` `None` deletes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowChange {
     table: &'static str,
@@ -193,7 +165,6 @@ pub(crate) fn diff_rows(current: &Inventory, next: &Inventory) -> Vec<RowChange>
     changes
 }
 
-/// Write every changed row in one transaction.
 pub(crate) async fn save_rows(
     db: &LocalDb,
     changes: Vec<RowChange>,
@@ -207,8 +178,6 @@ pub(crate) async fn save_rows(
     .map_err(|error| format!("write inference records: {error}"))
 }
 
-/// Persist validated inventory changes in the caller's private transaction,
-/// so domain authority can advance atomically with the records it authorizes.
 pub(crate) async fn save_rows_in(
     conn: &cairn_core_base::storage::TrackedConnection,
     changes: Vec<RowChange>,
@@ -218,8 +187,6 @@ pub(crate) async fn save_rows_in(
     for change in changes {
         if change.table == PROFILES {
             if change.body.is_some() {
-                // Deletion must not launder a generated ID into ordinary inventory.
-                // Only the draft transaction that owns the ID may recreate it.
                 let mut rows = conn
                     .query(
                         "SELECT o.generation_id FROM inference_generated_profiles o
@@ -237,8 +204,6 @@ pub(crate) async fn save_rows_in(
                     )));
                 }
             }
-            // An edit of the draft is a new draft: the profile shown for the
-            // old one no longer holds, and undoing the edit never restores it.
             conn.execute(
                 "UPDATE inference_generations SET profile_artifact_id = NULL, profile_revision = NULL,
                         profile_surface_digest = NULL, profile_verification_id = NULL,
@@ -281,8 +246,6 @@ pub(crate) async fn save_rows_in(
     Ok(())
 }
 
-/// Make every record of `from` Cairn's own, keeping its id and contents, and
-/// say which. Adopting again adopts nothing and says so.
 pub async fn adopt(db: &LocalDb, from: RecordSource) -> Result<String, String> {
     let _held = INVENTORY.lock().await;
     let current = load_inventory(db).await?;
@@ -303,7 +266,6 @@ pub async fn adopt(db: &LocalDb, from: RecordSource) -> Result<String, String> {
     ))
 }
 
-/// Records to take out of the inventory, by kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Removals {
     pub models: Vec<String>,
@@ -312,30 +274,20 @@ pub struct Removals {
     pub machines: Vec<MachineName>,
 }
 
-/// A change the operator writes to Cairn's own records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authoring {
-    /// The whole inventory, as a document in Cairn's record format.
     Replace(String),
-    /// Add or replace the records of a document in Cairn's record format,
-    /// then remove these.
     Patch {
         upsert: Option<String>,
         remove: Removals,
     },
 }
 
-/// One reason a write is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The inventory the write would leave does not cohere.
     Invalid(ValidationError),
-    /// The document written does not parse.
     Unparsed(String),
-    /// A profile written as new under an id another profile has.
     Taken(InferenceProfileId),
-    /// Anything else, in words: a record that is not Cairn's, one to remove
-    /// that is not there, a running deployment it would take away.
     Said(String),
 }
 
@@ -350,12 +302,9 @@ impl fmt::Display for Refusal {
     }
 }
 
-/// Why a write did not land.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
-    /// Refused, with every reason; nothing was written.
     Refused(Vec<Refusal>),
-    /// The records could not be read or written.
     Failed(String),
 }
 
@@ -388,7 +337,6 @@ fn remove_each<K: Ord + fmt::Display, T>(
     }
 }
 
-/// The inventory `authoring` leaves, or every reason it is refused.
 fn authored(current: &Inventory, authoring: &Authoring) -> Result<Inventory, Vec<Refusal>> {
     let foreign = current.foreign_records();
     if !foreign.is_empty() {
@@ -403,7 +351,6 @@ fn authored(current: &Inventory, authoring: &Authoring) -> Result<Inventory, Vec
         Authoring::Replace(text) => match Inventory::from_yaml(text) {
             Ok(next) => next,
             Err(YamlError::Invalid(found)) => {
-                // Still name any record that is not Cairn's, below.
                 problems.extend(found.into_iter().map(Refusal::Invalid));
                 Inventory::parse_yaml(text).unwrap_or_default()
             }
@@ -448,8 +395,6 @@ fn authored(current: &Inventory, authoring: &Authoring) -> Result<Inventory, Vec
     }
 }
 
-/// What `next` would take away that is running: a deployment whose model
-/// occupies its machines, removed or moved to other machines.
 fn running_refusals(
     current: &Inventory,
     next: &Inventory,
@@ -484,9 +429,6 @@ fn refused(problems: Vec<Refusal>) -> String {
     format!("Refused; nothing was written:\n- {}", problems.join("\n- "))
 }
 
-/// Write what `authoring` makes of the current records, holding the inventory
-/// while it reads them, decides and writes: validated as a whole, refused with
-/// every problem, and never taking away what is running.
 async fn write_checked(
     db: &LocalDb,
     authoring: impl FnOnce(&Inventory) -> Result<Authoring, Vec<Refusal>>,
@@ -501,9 +443,6 @@ async fn write_checked(
     Ok(summary)
 }
 
-/// Validate against the snapshot protected by the inventory lock without
-/// opening a nested write transaction. The caller may persist the returned
-/// changes together with its domain ledger in one transaction.
 pub(crate) async fn prepare_inventory_write(
     db: &LocalDb,
     current: &Inventory,
@@ -513,8 +452,6 @@ pub(crate) async fn prepare_inventory_write(
     prepare_inventory_write_for_generation(db, current, authoring, held, None).await
 }
 
-/// Only the generated-draft door may author generation provenance. All other
-/// writers use the ordinary preparation path, including imports and editors.
 pub(crate) async fn prepare_inventory_write_for_generation(
     db: &LocalDb,
     current: &Inventory,
@@ -553,12 +490,10 @@ pub(crate) async fn prepare_inventory_write_for_generation(
     Ok((diff_rows(current, &next), summary))
 }
 
-/// Write Cairn's own records, or refuse with every problem and write nothing.
 pub async fn write_inventory(db: &LocalDb, authoring: &Authoring) -> Result<String, String> {
     Ok(write_checked(db, |_| Ok(authoring.clone())).await?)
 }
 
-/// Write within an inventory epoch already held by a domain operation.
 pub(crate) async fn write_inventory_held(
     db: &LocalDb,
     authoring: &Authoring,
@@ -570,7 +505,6 @@ pub(crate) async fn write_inventory_held(
     Ok(summary)
 }
 
-/// One profile in Cairn's record format, as its editor shows it.
 pub async fn profile_yaml(db: &LocalDb, id: &str) -> Result<String, String> {
     let inventory = load_inventory(db).await?;
     let profile = inventory
@@ -581,10 +515,6 @@ pub async fn profile_yaml(db: &LocalDb, id: &str) -> Result<String, String> {
         .map_err(|error| format!("profile {id} does not serialize: {error}"))
 }
 
-/// Write one profile from its record YAML, in place of `replacing` (its id
-/// before the edit, so an edit may rename it), or as a new profile when
-/// `replacing` is `None`, which refuses an id already in use. It is validated
-/// with the whole inventory, as every write is.
 pub async fn save_profile(
     db: &LocalDb,
     replacing: Option<&str>,
@@ -603,7 +533,6 @@ pub async fn save_profile(
         Ok(Authoring::Patch {
             upsert: Some(records.to_yaml()),
             remove: Removals {
-                // An edit under a new id renames it.
                 profiles: replacing.into_iter().filter(|old| *old != id).collect(),
                 ..Removals::default()
             },
@@ -612,8 +541,6 @@ pub async fn save_profile(
     .await
 }
 
-/// Remove a profile and every deployment of it, refused while one of those
-/// deployments runs.
 pub async fn delete_profile(db: &LocalDb, id: &str) -> Result<String, WriteError> {
     let id = InferenceProfileId::from(id);
     write_checked(db, move |current| {
@@ -635,31 +562,20 @@ pub async fn delete_profile(db: &LocalDb, id: &str) -> Result<String, WriteError
     .await
 }
 
-/// Everything the `cairn://inference` pages render.
 #[derive(Debug, Clone)]
 pub struct InferenceView {
     pub inventory: Inventory,
-    /// Settings-overlaid capabilities, separate from the authoring records.
     pub profile_capabilities:
         BTreeMap<InferenceProfileId, cairn_inference::served::EffectiveCapabilities>,
-    /// Whether settings.yaml still names the retired bginf link.
     pub retired_link_setting: bool,
-    /// Enrolled executors by name: `true` when attached now.
     pub executors: BTreeMap<String, bool>,
-    /// How the attached executors are reached now, which a machine record
-    /// overrides.
     pub network: cairn_inference::Network,
-    /// What Cairn has done to the deployments it acts on.
     pub deployment_control: super::inference_control::ControlView,
-    /// What placement holds and decides: the detected pools with their
-    /// residents, the requests and why each waits.
     pub models: crate::fleet::models::ModelsView,
-    /// Every verification, newest first.
     pub verifications: Vec<super::inference_verify::VerificationRow>,
     pub now_ms: i64,
 }
 
-/// Resolve the profiles displayed alongside the raw inventory.
 pub fn profile_capabilities(
     inventory: &Inventory,
     declarations: &BTreeMap<String, cairn_config::inference::InferenceProfileDeclaration>,
@@ -709,8 +625,6 @@ pub async fn load_view(orch: &Orchestrator) -> Result<InferenceView, String> {
 mod tests {
     use super::*;
 
-    /// The Sparks and halo as bginf mirrored them, written as the retired
-    /// poller wrote them.
     const MIRRORED: &str = r#"
 models:
   - {name: deepseek-ai/DeepSeek-V4-Flash-Vision-Exp}
@@ -799,8 +713,6 @@ machines:
         assert_eq!(load_inventory(&db).await.unwrap(), current);
     }
 
-    /// bginf-studio on 12-06: oMLX deployments all recorded on :8000, as
-    /// verification wrote them before ports were chosen per machine.
     #[tokio::test]
     async fn stored_deployments_sharing_a_port_are_separated_the_later_written_moving() {
         let db = seeded("inference-shared-ports").await;
@@ -820,7 +732,6 @@ machines:
         let port = |inventory: &Inventory, id: &str| {
             inventory.deployments[&DeploymentId::from(id)].api_port
         };
-        // qwen3-embed-4b, written first (by the seed), keeps 8090.
         let read = load_inventory(&db).await.unwrap();
         assert_eq!(
             ["qwen3-embed-4b", "zz-first", "aa-second", "mm-third"].map(|id| port(&read, id)),
@@ -856,10 +767,8 @@ machines:
         let port =
             |inventory: &Inventory| inventory.deployments[&DeploymentId::from("second")].api_port;
         assert_eq!(port(&load_inventory(&db).await.unwrap()), 8000);
-        // Written again without its port, it keeps it.
         write_inventory(&db, &upsert("second")).await.unwrap();
         assert_eq!(port(&load_inventory(&db).await.unwrap()), 8000);
-        // One written onto a port taken on its machine is refused.
         let refused = write_inventory(
             &db,
             &Authoring::Patch {
@@ -1146,7 +1055,6 @@ machines:
         );
         assert_eq!(profile_yaml(&db, "qwen3-embed-4b").await.unwrap(), edited);
 
-        // A new profile may not take an id in use: duplicating needs a new one.
         assert_eq!(
             refusals(save_profile(&db, None, &edited).await),
             vec![Refusal::Taken("qwen3-embed-4b".into())]
@@ -1170,7 +1078,6 @@ machines:
             .collect();
         assert_eq!(profiles, ["dsv4f-tp2", "embed-renamed", "qwen3-embed-4b"]);
 
-        // Renaming one a deployment names would leave the deployment dangling.
         let refused = refusals(
             save_profile(
                 &db,

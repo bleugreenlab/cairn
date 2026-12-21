@@ -193,11 +193,6 @@ async fn settlement_retires_the_entry_only_when_nothing_is_left() {
     );
 }
 
-/// An acquisition that enrols the issue while a settlement is under way must
-/// survive that settlement's clear, within one resolution generation. The
-/// trigger re-enrols the issue in the middle of the real settlement path,
-/// after its enrolment was read and before it clears, as a check request
-/// accepted for the resolved owner at that moment would.
 #[tokio::test]
 async fn an_enrolment_written_during_settlement_survives_it() {
     let root = tempfile::tempdir().unwrap();
@@ -288,8 +283,6 @@ async fn the_sweep_retires_a_calls_entry_once_its_calls_are_answered() {
 async fn an_idle_sweep_is_one_read_per_database() {
     let root = tempfile::tempdir().unwrap();
     let orch = orchestrator(fixture("cleanups-idle.db").await, root.path());
-    // Scoped to this task: the orchestrator's own background work shares the
-    // handle, so a handle-wide counter would measure it too.
     let ((), reads) = orch
         .db
         .local
@@ -298,10 +291,6 @@ async fn an_idle_sweep_is_one_read_per_database() {
     assert_eq!(reads.statements, 1);
 }
 
-/// The callback host's terminal settlement as a machine with no executor
-/// answering for the terminal sees it: a stop is never confirmed, and an exited
-/// terminal's capture finalizes with nothing to report. Every other callback
-/// method is the tripwire's.
 struct UnansweredTerminals(Arc<dyn CallbackPort>);
 
 impl CallbackPort for UnansweredTerminals {
@@ -375,7 +364,6 @@ impl CallbackPort for UnansweredTerminals {
     }
 }
 
-/// [`orchestrator`], with terminal settlement answered by [`UnansweredTerminals`].
 fn terminal_orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
     let tripwires = crate::surface_testing::tripwires();
     let search = Arc::new(
@@ -393,8 +381,6 @@ fn terminal_orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
     .build()
 }
 
-/// While someone holds an issue's resolution guard, the pass leaves its entry
-/// alone: no step settles anything, and its schedule does not move.
 #[tokio::test]
 async fn the_reconcile_pass_skips_an_issue_under_its_resolution_guard() {
     let root = tempfile::tempdir().unwrap();
@@ -431,9 +417,6 @@ async fn the_reconcile_pass_skips_an_issue_under_its_resolution_guard() {
     );
 }
 
-/// A resolution owes its tail, its teardown and its resources, and its entry
-/// goes only once all three are marked. A resources mark names the enrolment
-/// it settled, so an older pass never marks a newer one.
 #[tokio::test]
 async fn an_entry_clears_only_when_tail_teardown_and_resources_are_settled() {
     let db = fixture("cleanups-marks.db").await;
@@ -500,16 +483,11 @@ fn teardown_of(issue: &str, generation: i64) -> crate::execution::teardown::Tear
     }
 }
 
-/// A teardown handed off by one resolution never runs for another: one that
-/// arrives after a reopen and a newer resolution leaves the newer one's
-/// teardown owed, and one for an issue whose teardown is no longer owed (no
-/// entry) does nothing at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_or_unowed_teardown_does_nothing() {
     let root = tempfile::tempdir().unwrap();
     let db = fixture("cleanups-stale-teardown.db").await;
     enrol_resolution(&db, "done").await;
-    // Reopened and resolved again: generation 1 now owes its teardown.
     db.execute(
         "UPDATE issues SET resolution_generation = 1 WHERE id = 'done'",
         (),
@@ -549,10 +527,6 @@ async fn a_stale_or_unowed_teardown_does_nothing() {
     crate::scratch::remove_job_scratch_dir("done-job");
 }
 
-/// A teardown that runs while a terminal still holds the issue's resources
-/// leaves the scratch, and the scratch stays owed: once the terminal exits,
-/// the reconcile pass settles the resources, removes the scratch and retires
-/// the entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scratch_left_by_a_teardown_is_removed_once_resources_settle() {
     let root = tempfile::tempdir().unwrap();
@@ -595,9 +569,6 @@ async fn scratch_left_by_a_teardown_is_removed_once_resources_settle() {
     assert!(entries(&db).await.is_empty(), "nothing is owed any more");
 }
 
-/// A resolved issue's teardown runs under its resolution guard: it waits for
-/// whoever holds it, the pass skips the issue meanwhile, and the teardown's
-/// mark is what retires the entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn teardown_waits_for_and_excludes_the_reconcile_pass() {
     let root = tempfile::tempdir().unwrap();
@@ -636,8 +607,6 @@ async fn teardown_waits_for_and_excludes_the_reconcile_pass() {
     );
 }
 
-/// The jobs of a resolved issue whose processes have all exited, plus 20
-/// running batches of another owner, settled as a resolution settles them.
 async fn settlement_reads(name: &str, jobs: usize) -> usize {
     let root = tempfile::tempdir().unwrap();
     let db = fixture(name).await;
@@ -679,8 +648,6 @@ async fn settlement_reads(name: &str, jobs: usize) -> usize {
     reads.statements
 }
 
-/// Settlement reads each fact once for all of an issue's jobs: the count of
-/// statements does not grow with the jobs (cairn/9026 read ~6 per job).
 #[tokio::test]
 async fn settling_150_jobs_reads_a_constant_number_of_times() {
     let few = settlement_reads("cleanups-reads-few.db", 3).await;
@@ -809,7 +776,6 @@ async fn a_turn_s_recorded_calls_seek_its_own_events() {
     );
 }
 
-/// A migration's SQL by name, whether the landing has numbered it yet or not.
 fn migration_sql(name: &str) -> String {
     let directory = workspace_crates()
         .parent()
@@ -858,7 +824,6 @@ async fn the_backfill_owes_what_held_evidence_and_cancelled_turns_say() {
         .expect("the backfill follows the trigger")
         .1;
     db.execute_script(backfill).await.unwrap();
-    // The historical backfill reads the pre-rename name.
     db.execute_script(
         "CREATE VIEW terminal_outputs AS
            SELECT job_id, expiry_basis, resolved_at, capture FROM execution_outputs;",
@@ -880,9 +845,6 @@ async fn the_backfill_owes_what_held_evidence_and_cancelled_turns_say() {
     );
 }
 
-// --- every resource a resolved owner can acquire is noted --------------------
-
-/// Tables settlement reads to find what a resolved owner still holds.
 const SETTLED_TABLES: &[&str] = &[
     "runs",
     "job_terminals",
@@ -891,15 +853,10 @@ const SETTLED_TABLES: &[&str] = &[
     "run_batch_detached",
 ];
 
-/// How a production insert's owner is checked against resolved issues.
 enum Noted {
-    /// The inserting function calls `resolution_cleanups::note_*` itself.
     Here,
-    /// The named function in the same file, its only production caller, does.
     By(&'static str),
-    /// The named function in another file owns the acquisition transaction.
     ByAcrossFile(&'static str, &'static str),
-    /// The row cannot be a resource of an owner resolved before it, and why.
     Never(&'static str),
 }
 
@@ -1039,8 +996,6 @@ fn is_test_attribute(line: &str) -> bool {
         || line.starts_with("#[tokio::test")
 }
 
-/// Lexer state carried across lines, so a brace inside a string, a raw string,
-/// a comment or a character literal never counts toward an item's extent.
 #[derive(Default)]
 struct Lexer {
     string: Option<Option<usize>>,
@@ -1048,8 +1003,6 @@ struct Lexer {
 }
 
 impl Lexer {
-    /// The line's `{` minus its `}` outside strings and comments, and whether
-    /// it opened any.
     fn brace_delta(&mut self, line: &str) -> (i64, bool) {
         let chars = line.chars().collect::<Vec<_>>();
         let mut delta = 0;
@@ -1119,8 +1072,6 @@ impl Lexer {
     }
 }
 
-/// `source`'s lines with every test-only item blanked (so numbering holds),
-/// and the files of the out-of-line test modules it declares.
 fn production_lines(source: &str, file: &Path) -> (Vec<String>, Vec<PathBuf>) {
     let mut lines = source.lines().map(str::to_string).collect::<Vec<_>>();
     let mut children = Vec::new();
@@ -1194,10 +1145,6 @@ fn production_lines(source: &str, file: &Path) -> (Vec<String>, Vec<PathBuf>) {
     (lines, children)
 }
 
-/// A resolved owner has no reconciler to rediscover it: a resource it acquires
-/// is found only because the acquiring site recorded the owner as owed a
-/// settlement. Every production insert into a table settlement reads must be
-/// a listed site that notes its owner, or say why its row cannot need it.
 #[test]
 fn every_settled_resource_insert_notes_its_owner() {
     let root = workspace_crates();

@@ -1,5 +1,3 @@
-//! Shared orchestration for workspace/project-scoped config resources.
-
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,14 +18,10 @@ use cairn_core_base::storage::{run_db_blocking, RowExt};
 use super::config_store_write::{ProjectWrite, StoreStaging};
 use super::Orchestrator;
 
-/// The layer a write into `roots` lands in: its project's, or the workspace's
-/// when it has none.
 pub(crate) fn scope_origin(roots: &LibraryRoots) -> Origin {
     roots.project_origin().unwrap_or(Origin::Workspace)
 }
 
-/// Refuse a staged store edit whose result the loader cannot read back as
-/// the project's own `id`, before anything is committed.
 pub(crate) fn check_staged<R: ConfigResource>(
     staging: &StoreStaging,
     id: &str,
@@ -41,10 +35,6 @@ pub(crate) fn check_staged<R: ConfigResource>(
     }
 }
 
-/// The refusal of a move between the workspace and a project that keeps its
-/// definitions in a git checkout, during the operator's Settings save. The
-/// workspace half would commit before the project half lands, so a landing
-/// that failed would lose the definition.
 fn operator_move_refusal<R: ConfigResource>(id: &str) -> String {
     format!(
         "Not saved: moving the {} `{id}` between your workspace and a project that is a git checkout isn't supported from Settings. Copy it to where you want it, then delete the original. Nothing was changed.",
@@ -52,8 +42,6 @@ fn operator_move_refusal<R: ConfigResource>(id: &str) -> String {
     )
 }
 
-/// The project's own `id` as the staging copy holds it, so an edit rewrites
-/// the staged file rather than the immutable view it was read from.
 fn restage<R: ConfigResource>(staging: &LibraryRoots, id: &str) -> Result<R::File, String> {
     R::get_file(staging, id)?
         .filter(|file| R::file_origin(file).is_project())
@@ -65,9 +53,6 @@ fn restage<R: ConfigResource>(staging: &LibraryRoots, id: &str) -> Result<R::Fil
         })
 }
 
-/// `id` as a store commit just published it, read through a freshly resolved
-/// source so what a write returns comes from the new committed view rather
-/// than the staging copy it was planned in.
 fn committed<R: ConfigResource>(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -77,7 +62,6 @@ fn committed<R: ConfigResource>(
         .ok_or_else(|| format!("`{id}` was committed but does not resolve"))
 }
 
-/// The workspace root a workspace-scoped write for `workspace_id` targets.
 fn workspace_root(orch: &Orchestrator, workspace_id: Option<&str>) -> Result<PathBuf, String> {
     match workspace_id {
         Some(ws) => orch.workspace_write_root(ws),
@@ -111,12 +95,6 @@ async fn project_paths_from_db(
 }
 
 impl Orchestrator {
-    /// List all project (id, repo_path) pairs across every open database — the
-    /// private DB plus each open team replica — so a team project's recipes,
-    /// agents, and skills are listed. A team project's `projects` row lives in
-    /// its team replica, not the private DB (CAIRN-2126/2129 routing), so a
-    /// private-only read silently dropped team projects (CAIRN-2194). Deduped by
-    /// id and name-sorted to match the project-list ordering.
     pub(crate) fn all_project_paths(&self) -> Result<Vec<(String, PathBuf)>, String> {
         let dbs = self.db.clone();
         run_db_blocking(move || async move {
@@ -137,20 +115,16 @@ impl Orchestrator {
         })
     }
 
-    /// The project's selected config source, resolved from its row.
     pub fn project_source_context(&self, project_id: &str) -> Result<ProjectSourceContext, String> {
         let db = &self.db.local;
         let home = &self.config_dir;
         run_db_blocking(|| ProjectSourceContext::load_in(db, home, project_id))
     }
 
-    /// The library roots `project_id` resolves through (its selected source),
-    /// or the workspace alone for `None`.
     pub fn library_roots(&self, project_id: Option<&str>) -> Result<LibraryRoots, String> {
         library_roots::load_blocking(&self.db.local, &self.config_dir, project_id)
     }
 
-    /// [`Self::library_roots`] from async code.
     pub async fn library_roots_async(
         &self,
         project_id: Option<&str>,
@@ -158,10 +132,6 @@ impl Orchestrator {
         library_roots::load(&self.db.local, &self.config_dir, project_id).await
     }
 
-    /// Every project's (id, roots), in project-list order. A project whose
-    /// source cannot be resolved is left out with a warning rather than
-    /// emptying every other project's listing; it never falls back to its
-    /// checkout.
     pub fn all_project_library_roots(&self) -> Result<Vec<(String, LibraryRoots)>, String> {
         Ok(self
             .all_project_paths()?
@@ -176,10 +146,6 @@ impl Orchestrator {
             .collect())
     }
 
-    /// Resolve the on-disk root a workspace-scoped config WRITE targets.
-    ///
-    /// Only `"default"` (the personal workspace) is supported and resolves to
-    /// `config_dir` (`~/.cairn`).
     pub(crate) fn workspace_write_root(&self, workspace_id: &str) -> Result<PathBuf, String> {
         if workspace_id == "default" {
             return Ok(self.config_dir.clone());
@@ -189,12 +155,6 @@ impl Orchestrator {
         ))
     }
 
-    /// List every config file that failed to parse, across agents, recipes, and
-    /// skills. Powers the Settings "invalid config" rows so a file the loader
-    /// rejected is visible with its error instead of silently missing.
-    ///
-    /// Scope follows the same rules as the per-entity list methods: both `None`
-    /// aggregates workspace plus every project.
     pub fn list_invalid_configs(
         &self,
         workspace_id: Option<&str>,
@@ -259,35 +219,23 @@ pub(crate) trait ConfigResource {
     const ENTITY_TYPE: &'static str;
     const TABLE: &'static str;
     const SUBDIR: &'static str;
-    /// The library kind `list_files` lists, which names the layer directories
-    /// a cached listing is stamped against.
     const LIBRARY_KIND: LibraryKind;
     const GET_SEARCHES_ALL_PROJECTS: bool = true;
     const UPDATE_SEARCHES_ALL_PROJECTS: bool = true;
 
     fn list_files(roots: &LibraryRoots) -> Result<Vec<ConfigResult<Self::File>>, String>;
-    /// Files outside the library layers that `list_files` also reads, so a
-    /// cached listing goes stale when one of them changes.
     fn extra_list_inputs(_config_dir: &Path) -> Vec<PathBuf> {
         Vec::new()
     }
     fn get_file(roots: &LibraryRoots, id: &str) -> Result<Option<Self::File>, String>;
-    /// Write `file` into `layer`, or the layer its origin names when `layer`
-    /// is `None` (a pack's own item then accepts only what that kind allows
-    /// without a layer, such as an agent's pins). A pack item saved with a
-    /// layer becomes a definition in that layer, in front of the pack's.
     fn save_file(
         roots: &LibraryRoots,
         file: &Self::File,
         layer: Option<&Origin>,
     ) -> Result<PathBuf, String>;
-    /// Delete what `id` resolves to; returns the path that changed.
     fn delete_file(roots: &LibraryRoots, id: &str) -> Result<Option<PathBuf>, String>;
     fn file_origin(file: &Self::File) -> Origin;
 
-    /// Refuse a file the workspace could not run, before it is written.
-    /// Called by create and update with the scope the file is being saved
-    /// into. Accepts everything unless a resource says otherwise.
     fn check_before_save(
         _orch: &Orchestrator,
         _file: &Self::File,
@@ -332,8 +280,6 @@ pub(crate) trait ConfigResource {
     ) -> Self::File;
     fn cleanup_after_scope_change(existing: &Self::File, dest_path: &Path);
 
-    /// Whether `id` is already defined in the layer whose kind directories
-    /// sit directly under `layer_root`.
     fn target_exists(layer_root: &Path, id: &str) -> bool;
     fn build_scoped_copy(
         source: &Self::File,
@@ -345,58 +291,27 @@ pub(crate) trait ConfigResource {
     ) -> Self::File;
     fn post_save_copy(source: &Self::File, dest_path: &Path) -> Result<(), String>;
 
-    /// The on-disk path that identifies `file` (an agent/recipe file, or a
-    /// skill's SKILL.md). Used to stage a delete or an old-scope cleanup.
     fn primary_path(file: &Self::File) -> PathBuf;
 
-    /// Everything on disk that is `file`'s own definition: the file itself,
-    /// or a package's folder. An operator save reads exactly this in when git
-    /// ignores it ([`crate::config::operator_save::stage_ignored`]).
     fn package_path(file: &Self::File) -> PathBuf {
         Self::primary_path(file)
     }
 
-    /// Map a primary path (as returned by `save_file` or `primary_path`) to the
-    /// path(s) git should stage for this entity, given the workspace root the
-    /// write went through. Single-file resources stage the file itself;
-    /// directory-backed resources (skills) override to stage the enclosing
-    /// directory so sidecar files like `.meta.json` are captured.
     fn stage_paths(_write_root: &Path, primary_path: &Path) -> Vec<PathBuf> {
         vec![primary_path.to_path_buf()]
     }
 }
 
-/// A config file the loader could not parse.
-///
-/// Config files (agents, recipes, skills) are the source of truth, but a file
-/// that fails to parse used to be dropped from list results with no log and no
-/// UI surface — so a broken agent simply vanished. These entries make the
-/// exclusion loud: every dropped file is both logged and carried out of the
-/// list path so the Settings UI can render it as a visible "invalid config" row
-/// with its parse error.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InvalidConfig {
-    /// ID derived from the filename (the file stem).
     pub(crate) id: String,
-    /// One of `agent`, `recipe`, `skill`.
     pub(crate) entity_type: String,
-    /// Absolute path to the offending file.
     pub(crate) path: String,
-    /// Project this file belongs to, or `None` for a workspace-scoped file.
     pub(crate) project_id: Option<String>,
-    /// The parse error, verbatim.
     pub(crate) error: String,
 }
 
-/// The parse error each invalid config file was last warned about.
-///
-/// Every listing re-reads every file, so without this a broken file in the
-/// workspace was warned about on every list call in every project (200 lines in
-/// 89 minutes for one agent). A file is warned about once per distinct error,
-/// and again only after it has loaded cleanly in between or its error changes.
-/// The file stays in every `InvalidConfig` result regardless; only the log line
-/// is deduplicated.
 fn warned_invalid() -> MutexGuard<'static, HashMap<PathBuf, String>> {
     static WARNED: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
     WARNED
@@ -405,8 +320,6 @@ fn warned_invalid() -> MutexGuard<'static, HashMap<PathBuf, String>> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Warn that `path` was skipped for `error`, unless that was already said.
-/// Returns whether it logged.
 fn warn_invalid_once(entity_type: &str, path: &Path, error: &str) -> bool {
     {
         let mut warned = warned_invalid();
@@ -419,8 +332,6 @@ fn warn_invalid_once(entity_type: &str, path: &Path, error: &str) -> bool {
     true
 }
 
-/// Forget the warnings of files that have since loaded cleanly, so breaking
-/// one again is warned about again.
 fn forget_warned(loaded: &[PathBuf]) {
     let mut warned = warned_invalid();
     if warned.is_empty() {
@@ -431,7 +342,6 @@ fn forget_warned(loaded: &[PathBuf]) {
     }
 }
 
-/// Log a dropped config file and record it as an `InvalidConfig`.
 fn record_invalid<R: ConfigResource>(
     path: &Path,
     error: String,
@@ -456,10 +366,6 @@ pub(crate) fn list_configs<R: ConfigResource>(
     Ok(list_configs_with_invalid::<R>(orch, workspace_id, project_id)?.0)
 }
 
-/// Like [`list_configs`], but also returns every config file that failed to
-/// parse. Both arms share one implementation so agents, recipes, and skills
-/// surface broken files identically. Dropped files are always logged via
-/// [`record_invalid`].
 fn list_configs_with_invalid<R: ConfigResource>(
     orch: &Orchestrator,
     workspace_id: Option<&str>,
@@ -497,9 +403,6 @@ fn list_configs_with_invalid<R: ConfigResource>(
                         }
                     }
                     ConfigResult::Err { path, error } => {
-                        // `list_files` returns the project dir AND the workspace
-                        // dir, so only record errors actually under this project
-                        // to avoid re-recording workspace files once per project.
                         if in_project_layer(&roots, &path) {
                             record_invalid::<R>(&path, error, Some(pid.clone()), &mut invalid);
                         }
@@ -508,12 +411,6 @@ fn list_configs_with_invalid<R: ConfigResource>(
             }
         }
     } else {
-        // Resolve the workspace list base with the same fail-closed semantics as
-        // the write path: a team-workspace `workspace_id` lists from that team's
-        // machine-local clone, not the personal `~/.cairn`, so team-authored
-        // configs surface under the Team Workspace scope and personal configs are
-        // never mislabeled as team-scoped. `"default"` and the project-only
-        // filter keep `config_dir` (workspace_write_root("default") == config_dir).
         let roots = match (workspace_id, project_id) {
             (Some(ws), None) => LibraryRoots::workspace(orch.workspace_write_root(ws)?),
             _ => orch.library_roots(project_id)?,
@@ -537,8 +434,6 @@ fn list_configs_with_invalid<R: ConfigResource>(
                     }
                 }
                 ConfigResult::Err { path, error } => {
-                    // Mirror the Ok scope filter: a file under the project dir is
-                    // project-scoped, otherwise it is the workspace copy.
                     let is_project_err = in_project_layer(&roots, &path);
                     let include = match (workspace_id, project_id) {
                         (Some(_), None) => !is_project_err,
@@ -561,7 +456,6 @@ fn list_configs_with_invalid<R: ConfigResource>(
     Ok((all_configs, invalid))
 }
 
-/// Whether `path`, a file a listing of `roots` read, is in its project layer.
 fn in_project_layer(roots: &LibraryRoots, path: &Path) -> bool {
     roots
         .project
@@ -651,11 +545,6 @@ pub(crate) fn create_config<R: ConfigResource>(
         return Err("Exactly one of workspace_id or project_id must be set".to_string());
     }
 
-    // The workspace root a workspace-scoped create writes into: personal
-    // `~/.cairn` for `"default"`, or a team's machine-local clone for a
-    // team-workspace id (fail-closed). Project-scoped creates keep `config_dir`
-    // as the base — the project's roots drive their on-disk location — so the
-    // resolved root only diverges for a team-workspace author.
     let write_root = workspace_root(orch, workspace_id.as_deref())?;
     let project = project_id
         .as_deref()
@@ -683,13 +572,7 @@ pub(crate) fn create_config<R: ConfigResource>(
             staging.commit(orch, &message)?;
             committed::<R>(orch, project_id.as_deref(), &id)?
         }
-        // The operator's save commits its staged copy once this returns.
         Some(ProjectWrite::Operator { .. }) => file,
-        // Offer the resolved write root as the push target; commit_and_maybe_push
-        // only pushes when that repo actually received one of these commits AND
-        // has a remote, so a project-scoped create and a personal-workspace
-        // create stay commit-only while a team-workspace create pushes the
-        // shared config repo.
         _ => {
             crate::config::commit_and_maybe_push(
                 &R::stage_paths(&write_root, &dest_path),
@@ -749,9 +632,6 @@ pub(crate) fn update_config<R: ConfigResource>(
         .map(|pid| orch.project_write(pid, principal))
         .transpose()?;
 
-    // A project definition held in a config store is edited in a staged copy:
-    // the target's own staging when it stays in that project, else a staging
-    // of the store it is leaving, committed alongside.
     let existing_is_project = R::file_origin(&existing).is_project();
     let mut source: Option<StoreStaging> = None;
     let existing = match (existing_is_project, existing_project.as_deref(), &project) {
@@ -780,9 +660,6 @@ pub(crate) fn update_config<R: ConfigResource>(
         _ => existing,
     };
 
-    // The workspace root a workspace-scoped update writes into. Project-scoped
-    // updates keep `config_dir` as the base (the project's roots drive their
-    // location); a team-workspace update resolves the team clone, fail-closed.
     let write_base: PathBuf = if new_is_project_scoped {
         orch.config_dir.clone()
     } else {
@@ -793,11 +670,6 @@ pub(crate) fn update_config<R: ConfigResource>(
         .as_ref()
         .map_or(&workspace_roots, ProjectWrite::roots);
 
-    // Moves that cannot be made atomic are refused before any effect: a
-    // definition held in one project's store cannot move into a project
-    // (two stores, or a store and a checkout, commit separately), and a move
-    // out of a store never replaces a workspace definition, so the only
-    // rollback a refused store commit needs is removing the copy made here.
     let moves_source = scope_changing && R::file_origin(&existing).pack_id().is_none();
     if moves_source && project.as_ref().is_some_and(ProjectWrite::is_operator_save) {
         return Err(operator_move_refusal::<R>(id));
@@ -834,13 +706,8 @@ pub(crate) fn update_config<R: ConfigResource>(
 
     let message = config_commit_message::<R>("update", id);
     match (project, source) {
-        // The operator's save commits its staged copy once this returns; a
-        // move was refused above.
         (Some(ProjectWrite::Operator { .. }), _) => {}
         (Some(ProjectWrite::Store(target)), _) => {
-            // Into a store: the package travels with the staged copy, and the
-            // workspace original is removed only after the store commit, so a
-            // refused commit loses nothing.
             if moves_source {
                 R::post_save_copy(&existing, &dest_path)?;
             }
@@ -866,12 +733,6 @@ pub(crate) fn update_config<R: ConfigResource>(
             }
         }
         (_, Some(source)) => {
-            // An edit of a store definition found without its project, or a
-            // move out of a store into the workspace. A move copies the
-            // package fallibly into the workspace copy (checked absent above),
-            // confirms that copy loads, and only then deletes the staged
-            // original; any failure before the store commit takes the
-            // workspace copy back and leaves the store unchanged.
             let prepared = if moves_source {
                 (|| {
                     R::post_save_copy(&existing, &dest_path)?;
@@ -907,14 +768,8 @@ pub(crate) fn update_config<R: ConfigResource>(
             let mut commit_targets = R::stage_paths(&write_base, &dest_path);
             if moves_source {
                 R::cleanup_after_scope_change(&existing, &dest_path);
-                // The old-scope file was just removed; stage that path too so its
-                // deletion commits in whichever repo (workspace or project) held it.
                 commit_targets.extend(R::stage_paths(&write_base, &R::primary_path(&existing)));
             }
-            // Offer the resolved write root as the push target: a team-workspace
-            // update pushes the shared config repo, while personal-workspace and
-            // project updates stay commit-only. commit_and_maybe_push pushes only
-            // if that repo actually committed AND has a remote.
             crate::config::commit_and_maybe_push(
                 &commit_targets,
                 &message,
@@ -934,10 +789,6 @@ pub(crate) fn update_config<R: ConfigResource>(
     Ok(R::to_config(file, result_workspace_id, new_project_id, now))
 }
 
-/// Save an edit to a pack's item as the user's own definition in `layer`
-/// (`workspace` or `project`), in front of the pack's, which is left as the
-/// pack shipped it. The editor asks which layer when a save would change more
-/// than a pin.
 #[allow(clippy::too_many_arguments)]
 fn save_pack_item_in_layer<R: ConfigResource>(
     orch: &Orchestrator,
@@ -989,8 +840,6 @@ fn save_pack_item_in_layer<R: ConfigResource>(
     )?;
     let dest_path = R::save_file(roots, &file, Some(&origin))?;
     let message = config_commit_message::<R>("update", id);
-    // An operator save's copy is real only once the save finishes, so what it
-    // saved is read back from the staged copy.
     let staged_roots = project
         .as_ref()
         .filter(|project| project.is_operator_save())
@@ -1028,10 +877,6 @@ pub(crate) fn delete_config<R: ConfigResource>(
     workspace_id: Option<&str>,
     principal: Option<&PrincipalRef>,
 ) -> Result<(), String> {
-    // Capture the on-disk path before deleting so we can stage exactly it. A
-    // project-scoped delete reads/writes under `config_dir` + the project's
-    // roots; a workspace-scoped delete targets the resolved workspace root
-    // (personal `~/.cairn` or a team clone), which is also its commit/push root.
     let (delete_root, project) = match project_id {
         Some(pid) => (
             orch.config_dir.clone(),
@@ -1043,9 +888,6 @@ pub(crate) fn delete_config<R: ConfigResource>(
     let roots = project
         .as_ref()
         .map_or(&workspace_roots, ProjectWrite::roots);
-    // A project definition git ignores is read into the operator's save before
-    // the staged roots resolve the id, so they find it rather than reaching
-    // past it to a same-named definition in another layer.
     if let (Some(pid), Some(ProjectWrite::Operator { .. })) = (project_id, &project) {
         if let Some(real) = R::get_file(&orch.library_roots(Some(pid))?, id)? {
             if R::file_origin(&real).is_project() {
@@ -1068,7 +910,6 @@ pub(crate) fn delete_config<R: ConfigResource>(
             Some(ProjectWrite::Store(staging)) if existing_is_project => {
                 staging.commit(orch, &message)?;
             }
-            // The operator's save commits its staged copy once this returns.
             Some(ProjectWrite::Operator { .. }) if existing_is_project => {}
             _ => crate::config::commit_and_maybe_push(
                 &R::stage_paths(&delete_root, &changed),
@@ -1084,13 +925,6 @@ pub(crate) fn delete_config<R: ConfigResource>(
     Ok(())
 }
 
-/// Move a project's legacy `config_disables` rows for agents, skills and
-/// recipes into its `contextualPackages` policy, once per project per process.
-///
-/// Nothing writes those rows any more (disabling an inherited agent, skill or
-/// recipe edits the project's settings), so once a project has migrated there
-/// is nothing left for a later call to find. Remembering that keeps the
-/// `config_disables` query off every context listing and session launch.
 pub(crate) fn migrate_contextual_disables_blocking(
     orch: &Orchestrator,
     project_id: &str,
@@ -1110,43 +944,14 @@ pub(crate) fn migrate_contextual_disables_blocking(
     Ok(moved)
 }
 
-/// What a context listing is kept under: the resource kind, the project, the
-/// project's trust and layer key as the resolver sees them, and its definitions
-/// root. Trust lives in memory rather than in a file, so it is part of the key
-/// instead of a stamp; a store-backed project's root names the commit its view
-/// was published for, so a store commit is a new key.
 type ContextListKey = (&'static str, String, bool, String, PathBuf);
 
-/// A context listing that misses the cache and takes at least this long is
-/// logged at Info with its phases; a faster one at Debug.
 const SLOW_CONTEXT_LIST: Duration = Duration::from_millis(250);
 
-/// The resolved `list_*_for_context` answers, per resource kind and project.
-///
-/// A listing walks the project, workspace and every installed pack directory
-/// and parses every definition, which the pickers and trigger evaluation asked
-/// for many times a minute. Each answer is kept until a stat of one of the
-/// paths it was read from changes ([`library::list_inputs`], the resource's
-/// [`ConfigResource::extra_list_inputs`], an in-tree project's
-/// `.cairn/config.yaml` and the pack install records the contextual policy
-/// reads), or the project's trust or definitions root changes. So every way a
-/// definition moves invalidates it by construction: a save through Cairn, a
-/// pin, a pack install, a trust grant, a hand edit, a `git` merge into the
-/// checkout, or a commit to the project's config store. A file modified within
-/// [`cairn_config::file_memo::STAMP_SETTLE`] is read afresh until it settles.
-///
-/// An in-tree project's source (its checkout) is a database fact rather than a
-/// file. It is kept here too and forgotten whenever a `projects` row changes,
-/// which the post-commit `db-change` decorator
-/// (`generation_cache::ProjectionInvalidatingEmitter`) reports. A store-backed
-/// source pins the store's current commit, which moves without a row change,
-/// so it is resolved afresh on every listing and never kept.
 #[derive(Default)]
 pub(crate) struct ContextListCache {
     sources: Mutex<HashMap<String, ProjectSourceContext>>,
-    /// Advanced on every forget, so a lookup that raced one is not kept.
     sources_generation: AtomicU64,
-    /// Projects whose legacy contextual disables this process has migrated.
     migrated: Mutex<HashSet<String>>,
     lists: FileMemo<ContextListKey, Arc<dyn Any + Send + Sync>>,
     #[cfg(test)]
@@ -1156,8 +961,6 @@ pub(crate) struct ContextListCache {
 }
 
 impl ContextListCache {
-    /// A `projects` row changed: a checkout or source may have moved, or a
-    /// project gone.
     pub(crate) fn forget_project_sources(&self) {
         let mut sources = lock(&self.sources);
         self.sources_generation.fetch_add(1, Ordering::AcqRel);
@@ -1197,10 +1000,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Every definition of `R` in force for `project_id` (the project's own
-/// shadowing the workspace's and the packs'), narrowed by the project's
-/// contextual package policy and sorted by name. Served from
-/// [`ContextListCache`] while nothing it was read from has changed.
 pub(crate) fn list_for_context<R>(
     orch: &Orchestrator,
     project_id: &str,
@@ -1219,15 +1018,11 @@ where
     let layer = library_roots::project_layer(&source);
     let mut inputs = library::list_inputs(&roots, R::LIBRARY_KIND);
     inputs.extend(R::extra_list_inputs(&orch.config_dir));
-    // A store-backed project's config.yaml is inside its committed view, whose
-    // root is part of the key.
     if !source.is_workspace() {
         inputs.push(crate::config::project_source::live_config_path(
             &source.checkout,
         ));
     }
-    // The contextual policy names packs by the locks under the personal home
-    // (`load_contextual_packages`), which is `config_dir` outside tests.
     inputs.extend(library::pack_install_inputs(
         &cairn_common::paths::cairn_home(),
     ));
@@ -1266,9 +1061,6 @@ where
         .ok_or_else(|| format!("cached {} context list has the wrong type", R::ENTITY_TYPE))
 }
 
-/// One walk over the project's roots: the project's definitions where it is
-/// trusted, else the workspace's and the packs'. Every definition carries the
-/// scope it came from, so the workspace layer needs no walk of its own.
 fn compute_context_list<R: ConfigResource>(
     project_id: &str,
     roots: &LibraryRoots,
@@ -1319,8 +1111,6 @@ fn compute_context_list<R: ConfigResource>(
     Ok(configs)
 }
 
-/// The definition an update edits, and the project whose roots resolved it
-/// (`None` when it was found in the workspace).
 fn find_for_update<R: ConfigResource>(
     orch: &Orchestrator,
     id: &str,
@@ -1333,9 +1123,6 @@ fn find_for_update<R: ConfigResource>(
             .ok_or_else(|| format!("{} not found: {}", title_case(R::ENTITY_TYPE), id));
     }
 
-    // Workspace-scoped: read from the resolved workspace root — personal
-    // `~/.cairn` for `"default"`/`None`, or a team's machine-local clone for a
-    // team-workspace id — so a team-authored config is found for editing.
     let ws_root = match workspace_id {
         Some(ws) => orch.workspace_write_root(ws)?,
         None => orch.config_dir.clone(),
@@ -1355,13 +1142,6 @@ fn find_for_update<R: ConfigResource>(
     Err(format!("{} not found: {}", title_case(R::ENTITY_TYPE), id))
 }
 
-/// Copy any source artifact (from any scope) into a target scope under a chosen
-/// id. Same id as an inherited workspace artifact + project target shadows it;
-/// a new id is additive. Hard copy: no parent link, no propagation.
-///
-/// This is the single canonical scope-mutation primitive: a same-id copy into a
-/// project shadows the inherited workspace artifact, a same-id copy into the
-/// workspace promotes a project-only artifact, and a new id is an additive copy.
 pub(crate) fn copy_config<R: ConfigResource>(
     orch: &Orchestrator,
     source_id: &str,
@@ -1371,15 +1151,9 @@ pub(crate) fn copy_config<R: ConfigResource>(
     target_workspace_id: Option<&str>,
     principal: Option<&PrincipalRef>,
 ) -> Result<R::Config, String> {
-    // get_file resolves project-first-then-workspace, so an inherited workspace
-    // source is found when the source project hasn't redefined it.
     let source = R::get_file(&orch.library_roots(source_project_id)?, source_id)?
         .ok_or_else(|| format!("{} not found: {}", title_case(R::ENTITY_TYPE), source_id))?;
 
-    // Resolve the target's on-disk base and scope. A project target writes
-    // through the project's selected source; a workspace target writes into the
-    // resolved workspace root — personal `~/.cairn` for `"default"`/`None` or a
-    // team's machine-local clone (fail-closed) for a team-workspace id.
     let (save_base, project, workspace_id, project_id_string) = match target_project_id {
         Some(pid) => (
             orch.config_dir.clone(),
@@ -1426,7 +1200,6 @@ pub(crate) fn copy_config<R: ConfigResource>(
             staging.commit(orch, &message)?;
             committed::<R>(orch, project_id_string.as_deref(), target_id)?
         }
-        // The operator's save commits its staged copy once this returns.
         Some(ProjectWrite::Operator { .. }) => file,
         _ => {
             crate::config::commit_and_maybe_push(
@@ -1452,27 +1225,8 @@ pub(crate) fn emit_config_change<R: ConfigResource>(orch: &Orchestrator, action:
 }
 
 impl Orchestrator {
-    /// Announce that the resolved resource-pack registry changed.
-    ///
-    /// A pack install, update, restore, uninstall, or single-item removal moves
-    /// content across every list a pack can contribute to — agents, skills,
-    /// recipes, workflows, responses, routes, and the MCP registry — none of which are
-    /// database rows, so none of them produce a `db-change`. Without this one
-    /// signal a settings screen keeps showing the pre-change workspace until the
-    /// app restarts, which is exactly what CAIRN-3819 recorded happening live.
-    ///
-    /// Callers emit only after the filesystem, lock, and Git work has
-    /// succeeded: an event for a workspace that did not move is a refetch that
-    /// can only confuse.
-    ///
-    /// The routing worker's cached route sets are invalidated here too. A pack
-    /// that adds or drops a route changes which routes fire, and a cache left to
-    /// age out would keep running a removed route's sinks, or mark facts
-    /// unmatched that a restored route should have taken.
     pub fn emit_pack_registry_change(&self) {
         crate::routes::invalidate_trigger_index(self);
-        // A pack installed or removed may declare a machine service the row
-        // selects; its cells start or drain with it.
         crate::project_services::supervisor::machine::spawn_apply(self, "pack change");
         let _ = self
             .services
@@ -1480,11 +1234,6 @@ impl Orchestrator {
             .emit("config-changed", serde_json::json!({"entity_type": "pack"}));
     }
 
-    /// Tell open windows that a machine service's readiness moved, so a verdict
-    /// that is re-derived on every read gets read.
-    ///
-    /// The same event as [`Self::emit_pack_registry_change`] without its apply:
-    /// applying changes cell state, and that change is what calls this.
     pub fn emit_machine_service_change(&self) {
         let _ = self
             .services
@@ -1504,7 +1253,6 @@ fn now_timestamp() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Build a config commit subject like `cairn: update agent planner`.
 fn config_commit_message<R: ConfigResource>(action: &str, id: &str) -> String {
     format!("cairn: {action} {} {}", R::ENTITY_TYPE, id)
 }
@@ -1565,9 +1313,6 @@ mod tests {
         );
     }
 
-    /// End-to-end through the public Settings-UI path: a workspace agent
-    /// create/update/delete each commit to the workspace repo, staging only the
-    /// agent file and leaving unrelated dirty state untouched.
     #[tokio::test]
     async fn workspace_agent_lifecycle_commits_only_touched_file() {
         use crate::models::{CreateAgentConfig, UpdateAgentConfig};
@@ -1595,11 +1340,9 @@ mod tests {
         let root = temp.path();
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
-        // The workspace config dir is a git repo, as CAIRN-1468 makes ~/.cairn.
         assert!(git(&["init", "-b", "main", "-q"], &config_dir)
             .status
             .success());
-        // Unrelated dirty state in the same repo must survive every commit.
         std::fs::write(config_dir.join("settings.yaml"), "tiers: [sm]\n").unwrap();
 
         let db = LocalDb::open_migrated_for_test(root.join("test.db"))
@@ -1666,7 +1409,6 @@ mod tests {
         );
     }
 
-    /// Refusing a move into a versioned project preserves the workspace source.
     #[tokio::test]
     async fn workspace_to_project_move_refuses_without_changing_either_side() {
         use crate::models::{CreateAgentConfig, UpdateAgentConfig};
@@ -1723,7 +1465,6 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
 
-        // Workspace repo (~/.cairn) with a bare origin.
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
         init_repo(&config_dir);
@@ -1731,7 +1472,6 @@ mod tests {
         init_bare(&ws_origin);
         set_origin(&config_dir, &ws_origin);
 
-        // Project repo with its own bare origin, to prove it is never pushed.
         let project_repo = root.join("project");
         std::fs::create_dir_all(&project_repo).unwrap();
         init_repo(&project_repo);
@@ -1742,7 +1482,6 @@ mod tests {
         let db = LocalDb::open_migrated_for_test(root.join("test.db"))
             .await
             .unwrap();
-        // Register the project so its selected source resolves to this checkout.
         let repo_path = project_repo.to_str().unwrap().to_string();
         db.write(move |conn| {
             let repo_path = repo_path.clone();
@@ -1789,7 +1528,6 @@ mod tests {
         let source = config_dir.join("agents/planner.md");
         let original = std::fs::read(&source).unwrap();
         let ws_head = rev(&config_dir, "HEAD");
-        // The source creation pushes asynchronously; settle it before measuring the move.
         for _ in 0..120 {
             if origin_ref(&ws_origin, "main").as_deref() == Some(ws_head.as_str()) {
                 break;
@@ -1846,8 +1584,6 @@ mod tests {
         }
 
         impl Fixture {
-            /// A workspace agent and skill, a trusted project `p1` with its
-            /// own agent, and an orchestrator over them.
             async fn new() -> Self {
                 let temp = tempfile::tempdir().unwrap();
                 let config_dir = temp.path().join("config");
@@ -1905,8 +1641,6 @@ mod tests {
                 }
             }
 
-            /// Backdate everything past the stamp settle window, so what is
-            /// read next is kept rather than treated as racily clean.
             fn settle(&self) {
                 let old = filetime::FileTime::from_system_time(
                     std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
@@ -1931,9 +1665,6 @@ mod tests {
                 self.orch.context_lists.lists.fills()
             }
 
-            /// Settle, then read the agents twice: the first read fills and the
-            /// second is served kept, so the change that follows has a kept
-            /// listing to invalidate.
             fn warm(&self) {
                 self.settle();
                 self.agent_ids();
@@ -1953,9 +1684,6 @@ mod tests {
             paths
         }
 
-        /// Repeat listings are served without walking the library again,
-        /// without resolving the project's checkout again, and without
-        /// querying for legacy disables again.
         #[tokio::test]
         async fn repeat_listings_do_no_work_until_a_projects_row_changes() {
             let f = Fixture::new().await;
@@ -1969,9 +1697,6 @@ mod tests {
             assert_eq!(cache.source_lookups.load(Ordering::Relaxed), 1);
             assert_eq!(cache.migrations.load(Ordering::Relaxed), 1);
 
-            // A projects row may have moved the checkout or source, so the
-            // source is looked up again. Nothing the listing read changed, so it is not
-            // walked again, and the project stays migrated.
             f.orch
                 .services
                 .emitter
@@ -1986,8 +1711,6 @@ mod tests {
             assert_eq!(cache.migrations.load(Ordering::Relaxed), 1);
         }
 
-        /// Every way a definition in a project's context can move reaches the
-        /// next listing, through Cairn or around it.
         #[tokio::test]
         async fn every_change_to_a_listing_input_reaches_the_next_listing() {
             let f = Fixture::new().await;
@@ -2101,8 +1824,6 @@ mod tests {
             );
         }
 
-        /// A broken file is warned about once however often it is listed, and
-        /// stays in every invalid-config answer.
         #[tokio::test]
         async fn a_broken_agent_is_reported_every_time_and_warned_once() {
             let f = Fixture::new().await;

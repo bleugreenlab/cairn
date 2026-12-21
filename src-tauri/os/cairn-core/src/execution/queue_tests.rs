@@ -77,13 +77,11 @@ fn an_ordinary_arrival_and_wake_cannot_take_an_incumbent_seat() {
     assert!(plan_park(&mut rows, "running", true));
     assert_eq!(seated(&rows, &facts), ["ready", "review"]);
 }
-/// Rows whose seats the decision itself has granted, as a settle leaves them.
 fn seated_rows(facts: &HashMap<String, ExecutionFact>, cap: usize) -> Vec<StoredRow> {
     let mut rows = joined(facts);
     update_seats(&mut rows, facts, cap);
     rows
 }
-/// An explicit non-slice move, planned and seated as the override applies it.
 fn shown_move(
     rows: &mut Vec<StoredRow>,
     facts: &HashMap<String, ExecutionFact>,
@@ -116,15 +114,12 @@ fn an_active_wait_keeps_its_seat_and_gives_it_up_only_when_moved_below_the_shown
     ]);
     let mut rows = seated_rows(&facts, CAP);
     assert_eq!(seated(&rows, &facts), ["checking", "other"]);
-    // Its checks finish and it waits on review: it keeps its seat, so the
-    // wake that follows is not an arrival and costs nobody theirs.
     facts.get_mut("checking").unwrap().activity = Dormant;
     update_seats(&mut rows, &facts, CAP);
     assert_eq!(seated(&rows, &facts), ["other", "checking"]);
     facts.get_mut("checking").unwrap().activity = Active;
     update_seats(&mut rows, &facts, CAP);
     assert_eq!(seated(&rows, &facts), ["checking", "other"]);
-    // A drop on the last shown seat keeps it ...
     let kept = shown_move(
         &mut rows,
         &facts,
@@ -135,7 +130,6 @@ fn an_active_wait_keeps_its_seat_and_gives_it_up_only_when_moved_below_the_shown
     );
     assert_eq!(shown_ids(&kept), ["other", "checking", "due"]);
     assert!(kept.runs("checking"));
-    // ... and only a drop below the shown seats gives it up.
     let released = shown_move(
         &mut rows,
         &facts,
@@ -156,7 +150,6 @@ fn a_claimed_move_above_a_full_working_line_unseats_exactly_the_lowest_working_o
     ]);
     let mut rows = seated_rows(&facts, CAP);
     assert_eq!(seated(&rows, &facts), ["a1", "b1"]);
-    // Without a claim the same drop only reorders: c1 heads the backlog.
     let mut unclaimed = rows.clone();
     let state = shown_move(
         &mut unclaimed,
@@ -187,10 +180,6 @@ fn lowering_the_cap_unseats_waiters_first_then_from_the_bottom() {
     update_seats(&mut rows, &facts, 1);
     assert_eq!(seated_under(&rows, &facts, 1), ["a"]);
 }
-/// The live shape the review measured: thirty seats, fifteen entries waiting
-/// on review ranked first, fifteen working, and twenty-four queued, settled
-/// from the legacy list. Then one claimed move to the top, after which stored
-/// rank and the shown order disagree.
 fn mixed_full_line_after_a_claim() -> (HashMap<String, ExecutionFact>, Vec<StoredRow>) {
     let ids: Vec<String> = (1..=15)
         .map(|n| format!("r{n:02}"))
@@ -266,7 +255,6 @@ fn a_drop_at_the_head_of_the_shown_backlog_reorders_without_a_claim() {
 fn a_drop_inside_the_shown_seats_keeps_a_seated_entrys_seat() {
     let (facts, mut rows) = mixed_full_line_after_a_claim();
     let seats = sorted(seated_under(&rows, &facts, 30));
-    // Just after the last working seat, whose stored rank is below the line.
     let moved = shown_move(
         &mut rows,
         &facts,
@@ -280,7 +268,6 @@ fn a_drop_inside_the_shown_seats_keeps_a_seated_entrys_seat() {
     );
     assert!(moved.runs("w01"));
     assert_eq!(&shown_ids(&moved)[14..17], ["w15", "w01", "r01"]);
-    // A seated waiter dropped there heads the waiting seats and keeps its own.
     let moved = shown_move(
         &mut rows,
         &facts,
@@ -296,9 +283,6 @@ fn a_drop_inside_the_shown_seats_keeps_a_seated_entrys_seat() {
     assert_eq!(&shown_ids(&moved)[15..18], ["w01", "r14", "r01"]);
     assert_eq!(sorted(seated_under(&rows, &facts, 30)), seats);
 }
-/// What any surface says comes from [`QueueItem::state`]: every seated entry,
-/// whatever it waits on, carries its seat against the fleet cap, and the
-/// wanting entries below the line share one line.
 #[test]
 fn the_state_shown_numbers_every_seat_and_one_line() {
     let filed_facts = facts(&[
@@ -329,10 +313,8 @@ fn the_state_shown_numbers_every_seat_and_one_line() {
     assert_eq!(state("r1", Some("review")), "waiting on review 1/2");
     assert_eq!(state("a1", Some("check")), "waiting on check 2/2");
     assert_eq!(state("h1", None), "queued 1");
-    // Below the line with nothing due: no number.
     assert_eq!(held.item("r2").unwrap().place, None);
     assert_eq!(state("r2", Some("review")), "waiting on review");
-    // One line across threads, whatever sorts between.
     assert_eq!(state("h2", None), "queued 2");
     assert_eq!(state("h3", None), "queued 3");
 }
@@ -351,7 +333,6 @@ fn park_removes_an_entry_and_unpark_returns_it_to_the_end() {
     let state = decide(&rows, &facts, CAP);
     let a1 = state.item("a1").unwrap();
     assert!(a1.parked && a1.rank.is_none() && a1.place.is_none() && !a1.runs);
-    // A parked execution is never added back by membership.
     let again = plan_membership(rows.clone(), &facts, &known(&facts));
     assert_eq!(order(&again.rows), ["b1", "c1"]);
     assert!(
@@ -369,15 +350,12 @@ fn park_removes_an_entry_and_unpark_returns_it_to_the_end() {
 fn membership_follows_liveness_and_an_unknown_row_keeps_its_place() {
     let mut facts = facts(&[("a1", Some("A"), Wanting), ("b1", Some("B"), Wanting)]);
     let rows = joined(&facts);
-    // b1's issue merges: its database knows it and no longer reads it live.
     facts.remove("b1");
     let mut known_ids = known(&facts);
     known_ids.insert("b1".into());
     let left = plan_membership(rows.clone(), &facts, &known_ids);
     assert_eq!(left.dropped, ["b1"]);
     assert_eq!(order(&left.rows), ["a1"]);
-    // A team database that is offline knows nothing: the row stays, but is
-    // never seated.
     let offline = plan_membership(rows, &facts, &known(&facts));
     assert!(offline.dropped.is_empty());
     assert_eq!(order(&offline.rows), ["a1", "b1"]);
@@ -388,7 +366,6 @@ fn joiners_append_in_order_and_a_rerun_takes_its_issues_place() {
     let mut facts = facts(&[("a1", Some("A"), Wanting), ("b1", Some("B"), Wanting)]);
     let rows = joined(&facts);
     facts.insert("z".into(), fact("issue-z", None, true, 100));
-    // A rerun of a1's issue files a new execution.
     facts.insert("a1-rerun".into(), fact("issue-a1", Some("A"), true, 50));
     let grown = plan_membership(rows, &facts, &known(&facts));
     assert_eq!(order(&grown.rows), ["a1", "a1-rerun", "b1", "z"]);
@@ -396,7 +373,6 @@ fn joiners_append_in_order_and_a_rerun_takes_its_issues_place() {
         grown.inherited,
         HashMap::from([("a1-rerun".into(), "a1".into())])
     );
-    // A held (`after:`-gated) execution is not joinable and does not join.
     facts.insert("held".into(), fact("issue-held", None, false, 0));
     let held = plan_membership(grown.rows, &facts, &known(&facts));
     assert!(!order(&held.rows).contains(&"held"));
@@ -563,7 +539,6 @@ async fn queue_measurements_record_loss_and_wake_once() {
     assert_eq!(cohort, Some(1));
 }
 
-/// One decision through the real writer, stamped as a settle or a move is.
 async fn journal(
     db: &LocalDb,
     rows: &mut [StoredRow],
@@ -597,11 +572,6 @@ async fn count(db: &LocalDb, sql: &str) -> i64 {
     db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
 }
 
-/// Seat numbers follow activity, so a seated entry flipping between running
-/// and idle renumbers the seats on every pass; that alone journals nothing.
-/// A seated entry starting to wait on someone changes its thread's pressure:
-/// one decision, one pressure row for that thread. What it waits on changing
-/// is not journaled again.
 #[tokio::test]
 async fn only_seat_membership_and_waiter_counts_journal_a_decision() {
     let db = cairn_core_base::storage::migrated_test_db("queue-journal.db").await;
@@ -660,10 +630,6 @@ async fn only_seat_membership_and_waiter_counts_journal_a_decision() {
     assert_eq!(count(&db, decisions).await, 2);
 }
 
-/// A stop's evidence is its losing decision's. The mover's own entry moved
-/// below the line is a self-demotion, even with a waiter seated. A claim into
-/// an all-working line leaves no waiter seated, so it stays uncounted when a
-/// seated entry starts waiting before the displaced turn reaches its boundary.
 #[tokio::test]
 async fn a_stop_takes_its_cause_and_waiters_from_the_losing_decision() {
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
@@ -676,7 +642,6 @@ async fn a_stop_takes_its_cause_and_waiters_from_the_losing_decision() {
     facts.get_mut("waiter").unwrap().external_wait = Some("review");
     let mut rows = joined(&facts);
     journal(&db, &mut rows, &facts, "settle", None, 10).await;
-    // Dropped below the shown seats, it gives its own seat up.
     plan_shown_move(
         &mut rows,
         &facts,
@@ -723,8 +688,6 @@ async fn a_stop_takes_its_cause_and_waiters_from_the_losing_decision() {
     );
 }
 
-/// Passes up to the sweeper's stall threshold apart extend one coverage
-/// interval; a longer gap is an outage and starts another.
 #[tokio::test]
 async fn coverage_spans_gaps_up_to_the_stall_threshold() {
     let db = cairn_core_base::storage::migrated_test_db("queue-coverage.db").await;
@@ -763,8 +726,6 @@ fn an_own_slice_can_trade_only_the_seats_it_releases() {
         rows[1].seat_place = 2;
         rows[3].seat_place = i64::from(!trade);
         let before = decide(&rows, &facts, CAP);
-        // Where `own-top` shows: first when it holds the seat, behind both
-        // foreign seats when it does not.
         let target = shown_ids(&shown(&rows, &facts, CAP))
             .iter()
             .position(|id| *id == "own-top")
@@ -774,8 +735,6 @@ fn an_own_slice_can_trade_only_the_seats_it_releases() {
         let owns = actor_owns(&actor, &facts);
         let goal = SliceGoal::Position(target);
         if trade {
-            // Taking `own-top`'s seat is refused unless the move says so, and
-            // the refusal names the entry the trial found would pay.
             let mut untouched = rows.clone();
             let refused = plan_slice_move(
                 &mut untouched,
@@ -816,12 +775,6 @@ fn an_own_slice_can_trade_only_the_seats_it_releases() {
     }
 }
 
-/// The front is where a seat-free move lands, not the number it aims at.
-/// Stored ranks interleave with the seats here: `wait` is stored ahead of the
-/// thread's seated `run` but shows behind it, so a move aimed at `run`'s
-/// position 2 lands back at 3. The front is 3, never `run`'s seat. The front
-/// is per entry: every slot ahead of `next` unseats `run`, so `next`'s front is
-/// its own place and a front move leaves it there.
 #[test]
 fn the_front_is_where_a_seat_free_move_lands() {
     let facts = facts(&[
@@ -886,10 +839,6 @@ fn the_front_is_where_a_seat_free_move_lands() {
     assert_eq!(stays, rows);
 }
 
-/// A thread's number names a shown place on its own-slice path too, never a
-/// stored slot. `own-run` is stored third but shows first, ahead of both
-/// seated waiters; stored slot 2 is the thread's own `own-wait`, which shows
-/// third. Each number is read where the list shows it.
 #[test]
 fn an_own_slice_move_reads_its_position_in_the_shown_list() {
     const SEATS: usize = 3;
@@ -918,10 +867,6 @@ fn an_own_slice_move_reads_its_position_in_the_shown_list() {
         ]
     );
     assert_eq!(start_state.item("own-run").unwrap().rank, Some(3));
-    // 1 is where it already shows. 2 and 4 show foreign entries, so they are
-    // not own-slice moves, though stored slot 2 is the thread's own. 3 shows
-    // `own-wait`, but no own slot shows `own-run` nearer than where it is. 5
-    // shows `own-next`, whose slot puts it there.
     let owns = actor_owns(&actor, &facts);
     for (position, expected) in [
         (1, Some(1)),
@@ -964,8 +909,6 @@ fn an_own_slice_move_reads_its_position_in_the_shown_list() {
             );
         }
     }
-    // The free positions are 1, 3 and 5. A position that is not free aims at
-    // the nearest free one when retargeted, the earlier on a tie.
     assert_eq!(
         start_state.free_positions(|item| item.thread_id.as_deref() == Some("own")),
         [1, 3, 5]
@@ -1014,7 +957,6 @@ fn a_move_clamps_to_the_list() {
     assert_eq!(order(&rows), ["a", "b", "c"]);
     assert!(to(&mut rows, "missing", 1).is_err());
 }
-/// The stored-status migration's backfill statements.
 fn backfill_sql() -> &'static str {
     let migration = cairn_db::storage::TURSO_MIGRATIONS
         .iter()
@@ -1025,7 +967,6 @@ fn backfill_sql() -> &'static str {
         .find("UPDATE jobs SET head_turn")
         .expect("the migration carries its backfill")..]
 }
-/// One execution with a single job in one shape, and what it is doing.
 struct Case {
     id: &'static str,
     status: &'static str,
@@ -1034,8 +975,6 @@ struct Case {
     hold: Option<&'static str>,
     attempt: Option<&'static str>,
     request: Option<&'static str>,
-    /// A claimed `dependency_unblock` marker heads the job, over a yielded
-    /// anchor, with this SQL `end_reason`.
     marker: Option<&'static str>,
     expected: &'static str,
 }
@@ -1052,8 +991,6 @@ const fn case(id: &'static str, status: &'static str, expected: &'static str) ->
         expected,
     }
 }
-/// Every arm of the rule, each on and off, including the closed-job arms the
-/// read-time rule never had a test for.
 fn cases() -> Vec<Case> {
     vec![
         Case {
@@ -1143,10 +1080,6 @@ fn cases() -> Vec<Case> {
             request: Some("recorded"),
             ..case("request-done", "complete", "dormant")
         },
-        // A parent parked on blocking tasks whose last task settled: its
-        // job's head is the claimed `dependency_unblock` marker. Its resume
-        // is a turn due until it launches; once a launch is refused the
-        // marker says so and pins no seat.
         Case {
             marker: Some("NULL"),
             ..case("unblock-owed", "running", "active")
@@ -1161,8 +1094,6 @@ fn cases() -> Vec<Case> {
         },
     ]
 }
-/// Seed every case's rows with raw inserts, as an older database holds them,
-/// leaving each job's stored activity at its default.
 async fn seed_cases(db: &LocalDb, cases: &[Case]) {
     seed_project(db).await;
     for (n, c) in cases.iter().enumerate() {
@@ -1229,9 +1160,6 @@ async fn seed_cases(db: &LocalDb, cases: &[Case]) {
         }
     }
 }
-/// Every shape an existing database can hold: the migration's backfill gives
-/// each job its facts from its source rows, and the queue's `CASE` over those
-/// facts reads what the read-time rule derived, through the partial index.
 #[tokio::test(flavor = "current_thread")]
 async fn the_stored_facts_read_as_the_read_time_rule_derived() {
     let db = cairn_core_base::storage::migrated_test_db("run-queue-backfill.db").await;
@@ -1242,7 +1170,6 @@ async fn the_stored_facts_read_as_the_read_time_rule_derived() {
         assert_activity(&db, c.id, c.expected, c.id).await;
     }
 }
-/// The read names the index's predicate verbatim, so the planner uses it.
 #[test]
 fn the_partial_index_is_the_queues_predicate() {
     let migration = cairn_db::storage::TURSO_MIGRATIONS
@@ -1254,8 +1181,6 @@ fn the_partial_index_is_the_queues_predicate() {
         cairn_db::stored_status::jobs::QUEUE_LISTED_SQL
     )));
 }
-/// Execution `e{n}` with job `j{n}` in `status`, its session and run, and a
-/// current turn `t{n}` in `turn`, each job's activity settled.
 pub(crate) async fn seed_turn_job(db: &LocalDb, n: usize, status: &str, turn: &str) {
     let (execution, job) = (format!("e{n}"), format!("j{n}"));
     seed_execution(db, n, &execution).await;
@@ -1269,9 +1194,6 @@ pub(crate) async fn seed_turn_job(db: &LocalDb, n: usize, status: &str, turn: &s
     .unwrap();
     seed_stored_status(db).await;
 }
-/// The run reaper: a host restart yields a running turn that holds a `run`
-/// call open (its inline wait keeps it active), and an in-session reap
-/// interrupts one and cancels that wait (dormant).
 #[tokio::test(flavor = "current_thread")]
 async fn the_reapers_settlements_store_the_activity_they_leave() {
     use cairn_session::runs::queries::{settle_stranded_turns, StaleRunSettlement};
@@ -1302,8 +1224,6 @@ async fn the_reapers_settlements_store_the_activity_they_leave() {
         assert_activity(&db, &format!("e{n}"), expected, &format!("{settlement:?}")).await;
     }
 }
-/// A failed write leaves the stored facts as they were: each setter runs in
-/// its writer's transaction, so it rolls back with it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rolled_back_write_leaves_the_stored_activity_unchanged() {
     let db = cairn_core_base::storage::migrated_test_db("run-queue-rollback.db").await;
@@ -1332,13 +1252,6 @@ async fn a_rolled_back_write_leaves_the_stored_activity_unchanged() {
     assert_eq!(stored(&db, "e").await, "dormant");
     assert_eq!(oracle(&db, "e").await, "dormant");
 }
-/// Counts are deltas with no reconciler, so each writer must move them only
-/// by what its own write changed: a repeated settle, a cancel after
-/// resolution, and a wait that never transferred move nothing. Deleting an
-/// issue's jobs takes their facts with them and leaves every other job's
-/// facts exact; that is the one production path that deletes the runs,
-/// sessions and turns waits and holds cascade from (the `source_structure`
-/// scan holds that).
 #[tokio::test(flavor = "current_thread")]
 async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion() {
     use crate::runs::durable_suspend;
@@ -1419,14 +1332,9 @@ async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion
         Some(0)
     );
     assert_activity(&db, "e2", "dormant", "deleting the issue's jobs").await;
-    // e1 keeps its open check request, so it stays active.
     assert_activity(&db, "e1", "active", "another issue's jobs deleted").await;
 }
 
-/// A parent that an earlier build held behind the queue the moment its last
-/// task settled (a queue resume hold resting on its `dependency_unblock`
-/// marker) keeps the seat its place gives it, so the next settle releases its
-/// held resume ahead of wanting work below it; it never reads as queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
@@ -1437,7 +1345,6 @@ async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     .unwrap();
     let db = orch.db.local.clone();
     seed_project(&db).await;
-    // `parent` holds the one seat by its place; `due` wants one below it.
     for (n, id, job_status, turn_state) in [
         (1, "parent", "running", "yielded"),
         (2, "due", "pending", "complete"),
@@ -1482,11 +1389,6 @@ async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     );
 }
 
-/// Tenet 1521 on the shape a delivery builder rests in between turns: its PR
-/// open, its last turn complete, nothing pending, its job Idle. The queue reads
-/// it Dormant, waiting on review, and it keeps the seat it holds: work queued
-/// below it does not take it, a restart's settle reproduces it, and the
-/// review's wake is admitted on it while the queued work stays queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clean_idle_delivery_builder_is_a_dormant_incumbent_waiting_on_review() {
     use crate::runs::queries::restart_resume_tests::{
@@ -1507,7 +1409,6 @@ async fn a_clean_idle_delivery_builder_is_a_dormant_incumbent_waiting_on_review(
     settle(&orch).await.unwrap();
     assert_a_seated_review_waiter(&orch, "exec-jd", "at rest").await;
 
-    // Another issue's launch is held behind the queue, wanting a seat.
     seed_node_job(&db, "jq", 2, "active").await;
     seed_turn(
         &db,
@@ -1543,8 +1444,6 @@ async fn a_clean_idle_delivery_builder_is_a_dormant_incumbent_waiting_on_review(
     assert!(!state.runs("exec-jq"), "{state:?}");
     assert_a_seated_review_waiter(&orch, "exec-jd", "after the restart").await;
 
-    // The review's wake passes the launch gate every wake goes through: it is
-    // admitted on the builder's own seat, and the queued work stays queued.
     admit(&orch, "jd").await;
     assert_eq!(
         crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "jq")
@@ -1555,9 +1454,6 @@ async fn a_clean_idle_delivery_builder_is_a_dormant_incumbent_waiting_on_review(
     );
 }
 
-/// The launch seam every wake goes through: with the one seat taken by running
-/// work, a dormant execution's launch is held as queued, unless it carries the
-/// operator's own message, which runs the addressed agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message() {
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
@@ -1593,7 +1489,6 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
         .await
         .unwrap();
     }
-    // Raw inserts are not writers: give the seeded rows their stored facts.
     seed_stored_status(&db).await;
     let refusal = crate::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-idle")
         .await
@@ -1634,8 +1529,6 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
     );
 }
 
-/// The executions' jobs that hold the queue's displacement intent (an active
-/// queue yield), sorted.
 async fn displaced_jobs(db: &LocalDb) -> Vec<String> {
     let mut jobs = db
         .query_all(
@@ -1650,11 +1543,6 @@ async fn displaced_jobs(db: &LocalDb) -> Vec<String> {
     jobs
 }
 
-/// A lowered cap displaces from the bottom: every running job of each
-/// execution pushed below the line (a sub-agent task, which shares its
-/// parent's execution, included) gets its boundary displacement intent, while
-/// a turn serving the operator's own message, delivered before it started, is
-/// spared even below the line. A settle repeated after that arms nothing new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn() {
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
@@ -1686,7 +1574,6 @@ async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn()
         .await
         .unwrap();
     }
-    // `bottom` has a sub-agent task running under the same execution.
     db.execute_script(
         "INSERT INTO jobs(id,execution_id,parent_job_id,project_id,status,created_at,updated_at)
            VALUES('j-task','bottom','j-bottom','p','running',1,1);
@@ -1727,8 +1614,6 @@ async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn()
     assert_eq!(displaced_jobs(&db).await, ["j-bottom", "j-task"]);
 }
 
-/// The facts read as it stood before cairn/7718: every live execution on the
-/// runner, unbounded by the list or by status. The oracle for the bounded read.
 const UNBOUNDED_LIVE_EXECUTIONS_SQL: &str = concat!(
     "SELECT e.id, e.issue_id, i.parent_thread_id,
             CASE WHEN e.status IN ('running', 'paused') AND NOT (",
@@ -1741,8 +1626,6 @@ const UNBOUNDED_LIVE_EXECUTIONS_SQL: &str = concat!(
     cairn_db::live_execution_sql!()
 );
 
-/// What the unbounded read gave: facts, the known ids, and each live
-/// execution's recorded queue state.
 async fn unbounded_facts(
     db: &LocalDb,
     device: &str,
@@ -1806,8 +1689,6 @@ async fn unbounded_facts(
     (facts, known, states)
 }
 
-/// Execution `id` on its own issue number `n`, in `status` and `lifecycle`,
-/// started at `n`; its issue merged when `resolved`.
 async fn seed_shaped(
     db: &LocalDb,
     n: usize,
@@ -1827,11 +1708,6 @@ async fn seed_shaped(
     .unwrap();
 }
 
-/// cairn/7718: the facts read takes only the list's own rows and the
-/// executions that can join it, never history, and the queue it decides is the
-/// one the unbounded read decided. History here is every finished shape, on
-/// resolved and unresolved issues; beside it are runnable, held, listed and
-/// foreign executions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() {
     use crate::execution::approvals::tests::{assert_index_only, query_plan, steps_reaching};
@@ -1895,7 +1771,6 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
     let (facts, known, located) = execution_facts(&orch, &stored).await.unwrap();
     let (old_facts, old_known, old_states) = unbounded_facts(&db, &device, &stored).await;
 
-    // Not one history row is read, live or not.
     assert!(
         facts.keys().all(|id| !id.starts_with("history-")),
         "{facts:?}"
@@ -1929,9 +1804,6 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
         );
     }
 
-    // The plans: the runnable half scans only the partial live index, and the
-    // listed half and the presence probe seek each listed id, so both cost the
-    // list's length. Turso takes the primary key for that seek.
     let runnable = query_plan(
         &db,
         RUNNABLE_EXECUTIONS_SQL.to_string(),
@@ -2095,7 +1967,6 @@ async fn explicit_queue_protection_is_atomic_and_membership_scoped() {
         Some(5)
     );
 
-    // A stored member with no live fact models an unavailable owning database.
     db.execute_script(
         "INSERT INTO run_queue(execution_id,issue_id,rank,added_at,membership_id,project_id,owner_key)
          VALUES('offline','offline-issue',3,0,'offline-membership','offline-project','offline-owner');",

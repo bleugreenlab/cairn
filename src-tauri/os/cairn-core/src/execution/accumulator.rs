@@ -1,10 +1,3 @@
-//! Event accumulation engine for batched recipe triggers.
-//!
-//! When a recipe's `EventFilter` specifies `every > 1`, events are stored
-//! in `trigger_accumulator_state` and the recipe only fires when the
-//! threshold is reached. Events are grouped by a configurable field
-//! (`group_by`) and scoped by project, issue, or global.
-
 use cairn_db::turso::params;
 use serde_json::Value;
 use uuid::Uuid;
@@ -12,7 +5,6 @@ use uuid::Uuid;
 use crate::models::{AccumulationScope, Recipe, RecipeNodeType};
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// Accumulation policy extracted from a recipe's trigger config.
 pub struct AccumulationPolicy {
     pub every: i32,
     pub group_by: String,
@@ -27,8 +19,6 @@ struct AccumulatorState {
     first_event_at: i32,
 }
 
-/// Default groupBy per trigger type. Groups by the natural identity field
-/// so each distinct entity gets its own counter.
 fn default_group_by(trigger: &crate::models::RecipeTrigger) -> &'static str {
     match trigger {
         crate::models::RecipeTrigger::SkillCalled => "skillId",
@@ -37,7 +27,6 @@ fn default_group_by(trigger: &crate::models::RecipeTrigger) -> &'static str {
     }
 }
 
-/// Extract accumulation policy from recipe. Returns None if every <= 1 (immediate fire).
 pub(crate) fn get_accumulation_policy(recipe: &Recipe) -> Option<AccumulationPolicy> {
     let trigger_node = recipe
         .nodes
@@ -68,9 +57,7 @@ pub(crate) fn get_accumulation_policy(recipe: &Recipe) -> Option<AccumulationPol
     })
 }
 
-/// Extract group key value from event payload by field name.
 fn extract_group_key(payload: &Value, group_by: &str) -> Option<String> {
-    // Try camelCase first (JSON serialized form), then snake_case
     payload
         .get(group_by)
         .or_else(|| payload.get(to_camel_case(group_by).as_str()))
@@ -83,23 +70,17 @@ fn extract_group_key(payload: &Value, group_by: &str) -> Option<String> {
         })
 }
 
-/// Build scope key for DB lookup.
 fn build_scope_key(scope: &AccumulationScope, project_id: &str, issue_id: Option<&str>) -> String {
     match scope {
         AccumulationScope::Global => "global".to_string(),
         AccumulationScope::Project => format!("proj:{}", project_id),
         AccumulationScope::Issue => match issue_id {
             Some(iid) => format!("issue:{}:{}", project_id, iid),
-            // Fall back to project scope if no issue context
             None => format!("proj:{}", project_id),
         },
     }
 }
 
-/// Try to accumulate an event. Returns:
-/// - `Ok(Some(payload))` — threshold met, accumulated payload ready
-/// - `Ok(None)` — below threshold, event stored
-/// - `Err` — DB or extraction error
 pub async fn try_accumulate(
     db: &LocalDb,
     recipe_id: &str,
@@ -108,11 +89,9 @@ pub async fn try_accumulate(
     project_id: &str,
     issue_id: Option<&str>,
 ) -> Result<Option<Value>, String> {
-    // Extract event_id for dedup
     let event_id = event_id_from_payload(event_payload)
         .ok_or_else(|| "Event payload missing event_id/eventId field".to_string())?;
 
-    // Extract group key
     let group_key_value = extract_group_key(event_payload, &policy.group_by)
         .ok_or_else(|| format!("Event payload missing group_by field '{}'", policy.group_by))?;
 
@@ -286,7 +265,6 @@ fn json_error(error: serde_json::Error) -> DbError {
     DbError::internal(format!("JSON error: {error}"))
 }
 
-/// Build the accumulated payload that gets passed to the triggered execution.
 fn build_accumulated_payload(
     group_key: &str,
     threshold: i32,
@@ -294,7 +272,6 @@ fn build_accumulated_payload(
     first_event_at: i64,
     last_event_at: i64,
 ) -> Value {
-    // Strip internal _accumulatedAt from individual events
     let clean_events: Vec<Value> = events
         .iter()
         .map(|e| {
@@ -319,7 +296,6 @@ fn build_accumulated_payload(
     })
 }
 
-/// Convert snake_case to camelCase.
 fn to_camel_case(s: &str) -> String {
     let mut result = String::new();
     let mut capitalize_next = false;

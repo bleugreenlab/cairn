@@ -2,9 +2,6 @@ use crate::orchestrator::Orchestrator;
 use cairn_fleet::unreturned::fact_fields;
 use cairn_fleet::unreturned::{describe, UpdateRecovery, EXECUTOR_UPDATE_UNRETURNED};
 
-/// Mint the stranding's fact once its restart has an outcome (or the runner
-/// has none to attempt). Unique per machine and build, so a redelivery is
-/// absorbed and the owning thread is woken once per stranding.
 pub async fn mint_unreturned(
     orch: &Orchestrator,
     recovery: &UpdateRecovery,

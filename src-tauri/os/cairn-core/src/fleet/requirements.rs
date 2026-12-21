@@ -8,9 +8,6 @@ use cairn_fleet::preparation::stamp_preparation_refusals;
 use std::path::Path;
 
 impl Fleet {
-    /// Selected configuration requirements plus learned capabilities, for
-    /// eligibility before a request exists. The checkout is only the code
-    /// population root. This is the set preparation stamps on each request.
     pub(crate) fn project_requirements_at(
         &self,
         db: &cairn_core_base::storage::LocalDb,
@@ -32,7 +29,6 @@ impl Fleet {
         requirements
     }
 
-    /// Placement from the same effective preparation sealed with a check.
     pub(crate) fn project_requirements_with_policy(
         &self,
         project_id: &str,
@@ -52,8 +48,6 @@ impl Fleet {
         requirements
     }
 
-    /// Resolves once every preparation write made so far has been applied,
-    /// failing if any of them failed or the writer has stopped.
     #[cfg(test)]
     pub(crate) async fn flush_preparation_store(&self) -> Result<(), String> {
         let barrier = self.preparation_refusals.lock().unwrap().barrier()?;
@@ -65,9 +59,6 @@ impl Fleet {
         }
     }
 
-    /// Adopt the durable set of preparation refusals, restamping every live
-    /// connection, since a machine can attach before the store is read.
-    /// Stamp a connection that is not (yet) in the table.
     #[cfg(test)]
     pub(super) fn stamp_preparation_refusals(
         &self,

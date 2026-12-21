@@ -1,34 +1,3 @@
-//! Re-verifying a profile onto its template's current engine pin.
-//!
-//! A published engine bump never changes an existing profile
-//! (`cairn_inference::engine_pins`). Moving one is a re-verify, which the
-//! operator starts from Settings > Inference on a pool:
-//!
-//! - It writes a candidate: the profile with only its engine (the image, or
-//!   the artifact and the program in it) replaced by the template's current
-//!   pin, under an id of its own, recorded in `inference_pin_moves`. The
-//!   promotion gate reads that table, so nothing but the re-verify's own
-//!   verification ever places a candidate, and deployments of the profile
-//!   keep rendering it as it is.
-//! - The candidate is verified on the chosen pool like any profile
-//!   (`inference_verify::begin`, then `run`).
-//! - A pass moves the profile in one transaction: its engine becomes the
-//!   candidate's, the candidate and its verification deployment go, and the
-//!   passing verification row is re-pointed at the moved profile, so the
-//!   profile's measured fit, speed and engine version are the new engine's on
-//!   that pool. Anything else removes the candidate and leaves the profile
-//!   exactly as it was, its verifications still current.
-//!
-//! A generated (governed) profile starts only while promoted as it stands,
-//! and its engine is part of the runnable surface the operator approved. Its
-//! re-verify is therefore the operator's approval of exactly the candidate's
-//! surface, recorded on the re-verify's own row and shown as the engine
-//! change (`0.8.3 → 0.8.4`). The candidate is never revised by its
-//! verification, which has one claim, and the pass re-promotes the moved
-//! profile in the move's own transaction, so it is never unpromoted on the
-//! way. The generation that first wrote the profile is not reopened and
-//! speaks for nothing here.
-
 use cairn_db::turso::params;
 use cairn_inference::engine_pins::EnginePins;
 use cairn_inference::{
@@ -42,14 +11,10 @@ use super::inference_generate::promotion::{surface_of, Gate};
 use super::inference_verify::{self, digest, load_verifications, VerificationRow};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// A re-verify whose candidate is being verified.
 pub const VERIFYING: &str = "verifying";
-/// A re-verify that passed and moved its profile.
 pub const MOVED: &str = "moved";
-/// A re-verify that ended without moving its profile.
 pub const FAILED: &str = "failed";
 
-/// One re-verify of a profile onto its template's current engine pin.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinMove {
@@ -58,24 +23,15 @@ pub struct PinMove {
     pub candidate: String,
     pub pool: String,
     pub template: String,
-    /// The release the profile ran when the re-verify began.
     pub from: String,
-    /// The pin it is being moved onto.
     pub to: String,
-    /// [`digest`] of the profile as it was when the re-verify began.
     pub profile_digest: String,
-    /// [`digest`] of the candidate as written.
     pub candidate_digest: String,
-    /// [`surface_of`] the candidate as written: what an approval binds to.
     pub surface_digest: String,
-    /// The profile is a generation's, so the move needs the operator's
-    /// approval and re-promotes it.
     pub governed: bool,
     pub approved_by: Option<String>,
     pub approved_at: Option<i64>,
-    /// The verification of the candidate it admitted last.
     pub verification: Option<String>,
-    /// [`VERIFYING`], [`MOVED`] or [`FAILED`].
     pub state: String,
     pub reason: Option<String>,
     pub started_at: i64,
@@ -109,7 +65,6 @@ fn move_of(row: &cairn_db::turso::Row) -> DbResult<PinMove> {
     })
 }
 
-/// Every re-verify, newest first.
 pub async fn load_moves(db: &LocalDb) -> Result<Vec<PinMove>, String> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM inference_pin_moves ORDER BY started_at DESC, id DESC"),
@@ -120,8 +75,6 @@ pub async fn load_moves(db: &LocalDb) -> Result<Vec<PinMove>, String> {
     .map_err(|error| format!("read inference_pin_moves: {error}"))
 }
 
-/// Whether `profile` is the candidate of a governed profile's re-verify: what
-/// the operator approved, which its verification must not revise.
 pub async fn approved_candidate(db: &LocalDb, profile: &str) -> Result<bool, String> {
     Ok(load_moves(db)
         .await?
@@ -129,9 +82,6 @@ pub async fn approved_candidate(db: &LocalDb, profile: &str) -> Result<bool, Str
         .any(|m| m.candidate == profile && m.governed))
 }
 
-/// `profile` with only its engine replaced by its template's current pin,
-/// and the change as a person reads it (`from`, `to`); `None` when it runs
-/// the pin already, or has no pinned engine to move.
 pub fn candidate(
     profile: &InferenceProfile,
     pins: &EnginePins,
@@ -150,28 +100,17 @@ pub fn candidate(
     Some((moved, lag.template, lag.runs, lag.pinned))
 }
 
-/// What Settings offers a profile behind its pin.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReverifyOffer {
-    /// The release it runs.
     pub from: String,
-    /// The pin it would be re-verified on.
     pub to: String,
-    /// The candidate's runnable-surface digest. A start sends it back, so it
-    /// verifies (and, for a generated profile, approves) exactly what the
-    /// page showed, never a pin that moved since.
     pub surface: String,
-    /// A generated profile: starting it is the operator's approval of the
-    /// engine change.
     pub needs_approval: bool,
-    /// Why it cannot be re-verified now; the page hides the action while set.
     pub refusal: Option<String>,
-    /// Its newest re-verify, under way or ended.
     pub last: Option<ReverifyView>,
 }
 
-/// A re-verify as Settings shows it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReverifyView {
@@ -181,7 +120,6 @@ pub struct ReverifyView {
     pub reason: Option<String>,
 }
 
-/// The offer for `profile`, when it is behind its template's pin.
 pub fn offer(gate: &Gate, pins: &EnginePins, profile: &InferenceProfile) -> Option<ReverifyOffer> {
     let (candidate, _, from, to) = candidate(profile, pins)?;
     Some(ReverifyOffer {
@@ -202,11 +140,6 @@ pub fn offer(gate: &Gate, pins: &EnginePins, profile: &InferenceProfile) -> Opti
     })
 }
 
-/// Start re-verifying `profile_id` on `pool` onto its template's current pin:
-/// write the candidate and the re-verify's row together, claim the pool for
-/// the candidate's verification, and run it in the background. `surface` is
-/// the candidate surface the operator saw ([`ReverifyOffer::surface`]); for
-/// a generated profile this call, the operator's own, is the approval of it.
 pub async fn start(
     orch: &super::Orchestrator,
     profile_id: &str,
@@ -248,8 +181,6 @@ pub async fn start(
         let id = uuid::Uuid::new_v4().to_string();
         candidate.id =
             InferenceProfileId::from(format!("{profile_id}-reverify-{}", &id[..8]).as_str());
-        // The candidate is nobody's draft. Whether it is governed is this
-        // row's to say, and the moved profile keeps the original's origin.
         candidate.origin = ProfileOrigin::Authored;
         let governed = gate.governs(&profile);
         let row = PinMove {
@@ -374,8 +305,6 @@ pub async fn start(
     ))
 }
 
-/// The profile `m` moves its original to, from the stored records, or why it
-/// may not move.
 fn moved_profile(
     m: &PinMove,
     gate: &Gate,
@@ -441,9 +370,6 @@ fn moved_profile(
     Ok((moved, row.id.clone()))
 }
 
-/// Settle re-verify `id` once its verification has ended: move its profile on
-/// a pass, else leave the profile as it was; either way remove the candidate.
-/// Answers what it did. Repeating it changes nothing.
 pub async fn settle(db: &LocalDb, id: &str) -> Result<String, String> {
     let held = INVENTORY.lock().await;
     let m = load_moves(db)
@@ -509,9 +435,6 @@ pub async fn settle(db: &LocalDb, id: &str) -> Result<String, String> {
                             moved_surface.clone(),
                         );
                         Box::pin(async move {
-                            // Writing the profile clears its promotion; the
-                            // re-promotion below lands in this same
-                            // transaction, so no reader sees it unpromoted.
                             save_rows_in(conn, changes, now, None).await?;
                             conn.execute(
                                 "UPDATE inference_verifications SET profile_id = ?2, profile_digest = ?3
@@ -568,9 +491,6 @@ pub async fn settle(db: &LocalDb, id: &str) -> Result<String, String> {
     fail(db, &inventory, &m, remove, why, &held, now).await
 }
 
-/// End `m` without moving its profile, removing its candidate. A candidate
-/// that cannot be removed yet (its verification deployment still holds its
-/// machines) is left to [`recover`]; the gate never places it meanwhile.
 async fn fail(
     db: &LocalDb,
     inventory: &Inventory,
@@ -626,9 +546,6 @@ async fn fail(
     Ok(format!("profile {} is unchanged: {reason}", m.profile))
 }
 
-/// At boot, after running verifications are failed: settle every re-verify a
-/// stopped orch left under way (a pass it had not moved yet moves now), and
-/// remove any ended re-verify's candidate still in the inventory.
 pub async fn recover(db: &LocalDb) -> Result<(), String> {
     let booted = cairn_fleet::unix_time_ms() as i64;
     for m in load_moves(db).await? {

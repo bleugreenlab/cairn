@@ -1,15 +1,3 @@
-//! Models by name: reading a Hugging Face repository and registering the
-//! model it is.
-//!
-//! The facet's `hf` module parses; this module fetches. A repository is read
-//! at a revision (a ref such as `main` resolves to its sha), and the model it
-//! is gets registered in the inventory through the same write every record
-//! takes, so it is validated and refused the same way. A quantized derivative
-//! (`nvidia/Qwen3.6-35B-A3B-NVFP4`) is not registered: its base is, and the
-//! answer says so, because a quantized repository is the weights of one of the
-//! base model's profiles. A gated repository is refused, naming the gate;
-//! Hugging Face credentials are not something Cairn holds.
-
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -25,16 +13,10 @@ use cairn_core_base::storage::LocalDb;
 
 pub const HUGGING_FACE: &str = "https://huggingface.co";
 
-/// Organisations whose quantized derivatives of a model are offered as its
-/// weights, besides the model's own organisation: NVIDIA's FP4 and FP8
-/// builds, llama.cpp's own GGUFs, and the MLX community's quantizations,
-/// which are what Apple silicon runs under MLX.
 const TRUSTED_QUANTIZERS: &[&str] = &["nvidia", "ggml-org", "mlx-community"];
 
 pub type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
 
-/// What reading the web needs (Hugging Face, GitHub, an image registry): a
-/// GET with headers answering the body, `None` for a 404, or why it failed.
 pub trait Hub: Send + Sync {
     fn fetch(&self, url: String, headers: Vec<(&'static str, String)>) -> Fetched<'_>;
     fn get(&self, url: String) -> Fetched<'_> {
@@ -54,7 +36,6 @@ pub trait Hub: Send + Sync {
     }
 }
 
-/// The live web, read anonymously.
 pub struct Web {
     client: reqwest::Client,
 }
@@ -135,38 +116,27 @@ impl Hub for Web {
 
 const SEARCH_LIMIT: usize = 20;
 const SEARCH_BYTES: usize = 256 * 1024;
-/// A build listing asks only for each entry's pipeline tag, about 130 bytes
-/// an entry, so a page of a thousand is a true count for any model yet.
+// WHY: a build listing entry is about 130 bytes, so a page of a thousand is a true
+// count for any model yet.
 const BUILDS_LIMIT: usize = 1000;
 const BUILDS_BYTES: usize = 512 * 1024;
-/// How many build listings one search reads at once.
 const FAN_OUT: usize = 4;
-/// How long a base's build listing is reused: the page searches as the
-/// operator types.
 const BUILDS_FRESH: Duration = Duration::from_secs(300);
 
-/// One model a search found: a base model, whatever builds of it matched.
-/// Searching never registers a model.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchModel {
-    /// The base model's repository id: its real name.
     pub base: String,
-    /// The organisation that publishes it.
     pub maker: String,
     pub inputs: Vec<Modality>,
     pub outputs: Vec<Modality>,
-    /// How many quantized builds of it Hugging Face lists, from any
-    /// publisher; `None` when the listing could not be read.
     pub builds: Option<usize>,
 }
 
-/// One quantized build of a base model, as Hugging Face lists it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Build {
     pub repo: String,
-    /// What its name says it holds (`4bit MLX`, `q4_k_m GGUF`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization: Option<String>,
 }
@@ -179,7 +149,6 @@ fn valid_repo(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
 }
 
-/// One bounded anonymous listing, under search's per-call timeout.
 async fn listing(hub: &dyn Hub, url: String, max_bytes: usize) -> Result<String, String> {
     tokio::time::timeout(Duration::from_secs(10), hub.get_bounded(url, max_bytes))
         .await
@@ -196,13 +165,6 @@ struct ListedEntry {
     pipeline_tag: Option<String>,
 }
 
-/// The models `query` finds, one per base model: a quantized build found by
-/// name is folded into the model it quantizes (its `base_model:quantized:`
-/// tag, followed through a build of a build, else its name without a
-/// quantization suffix), and a fine-tune or adapter stays a model of its
-/// own. Each model carries how many builds of it Hugging Face lists and its
-/// modalities, from the listing's pipeline tag or, without one, a read of
-/// the model.
 pub async fn search(hub: &dyn Hub, query: &str) -> Result<Vec<SearchModel>, String> {
     if query.len() > 200 || query.chars().any(char::is_control) {
         return Err(
@@ -215,7 +177,8 @@ pub async fn search(hub: &dyn Hub, query: &str) -> Result<Vec<SearchModel>, Stri
     }
     let mut url = reqwest::Url::parse(&format!("{}/api/models", hub.base().trim_end_matches('/')))
         .map_err(|error| error.to_string())?;
-    // Hub treats full/config as presence switches, even with a "false" value.
+    // WHY: the Hub treats `full` and `config` as presence switches, even with a "false"
+    // value.
     url.query_pairs_mut()
         .append_pair("search", query)
         .append_pair("limit", "20");
@@ -263,11 +226,8 @@ pub async fn search(hub: &dyn Hub, query: &str) -> Result<Vec<SearchModel>, Stri
     Ok(models)
 }
 
-/// The hits of one base model, in the order search found them.
 struct BaseGroup {
     base: String,
-    /// The base's own pipeline tag when it was among the hits, else the
-    /// first build's.
     pipeline: Option<String>,
 }
 
@@ -282,9 +242,6 @@ fn group_by_base(hits: &[ListedEntry]) -> Vec<BaseGroup> {
             hf::listed_base(&hit.id, &tags).map(|base| (base, tagged))
         })
         .collect();
-    // A base read from a quantized name keeps its build's organisation
-    // (`someone/X-GGUF` strips to `someone/X`); a hit that is a model of its
-    // own with that name is the base meant.
     let own_by_name: BTreeMap<String, &str> = hits
         .iter()
         .zip(&listed)
@@ -297,8 +254,6 @@ fn group_by_base(hits: &[ListedEntry]) -> Vec<BaseGroup> {
     let base_of = |index: usize| -> String {
         let mut base = hits[index].id.clone();
         let mut at = index;
-        // Follow a build of a build to the model at the bottom, as far as the
-        // hits tell it.
         for _ in 0..hits.len() {
             let Some((next, tagged)) = &listed[at] else {
                 break;
@@ -353,15 +308,11 @@ type BuildCache = std::sync::Mutex<BTreeMap<(String, String), (std::time::Instan
 
 static BUILDS: BuildCache = std::sync::Mutex::new(BTreeMap::new());
 
-/// The quantized builds of `base` Hugging Face lists, from any publisher
-/// (a trusted quantizer's are only some of them), each named once, read
-/// again after [`BUILDS_FRESH`].
 pub async fn builds(hub: &dyn Hub, base: &str) -> Result<Vec<Build>, String> {
     if !valid_repo(base) {
         return Err(format!("{base:?} is not a Hugging Face repository id"));
     }
     let key = (hub.base().to_string(), base.to_string());
-    // Tests each fake their own Hugging Face at the one address.
     let cached = (!cfg!(test))
         .then(|| {
             BUILDS
@@ -408,7 +359,6 @@ pub struct RegisteredModel {
     pub model: String,
 }
 
-/// Read `repo` at `revision` (a sha or a ref; `main` when `None`).
 pub async fn read_repo(
     hub: &dyn Hub,
     repo: &str,
@@ -441,9 +391,7 @@ pub async fn read_repo(
             .iter()
             .any(|file| file.path == hf::SAFETENSORS_INDEX)
     {
-        // `resolve`, not `raw`: a large index is stored in LFS. An index
-        // that does not parse leaves every shard counted resident, which
-        // never understates the need.
+        // WHY: `resolve`, not `raw`: a large index is stored in LFS.
         if let Some(index) = hub
             .get(format!(
                 "{base}/{repo}/resolve/{sha}/{}",
@@ -457,14 +405,11 @@ pub async fn read_repo(
     Ok(read)
 }
 
-/// The model a repository read is, and the derivative it was found through.
 pub struct Resolved {
     pub model: HfRepo,
-    /// Set when the named repository was a quantized derivative.
     pub derivative: Option<HfRepo>,
 }
 
-/// The model `repo` is: itself, or the base it quantizes.
 pub async fn resolve(
     hub: &dyn Hub,
     repo: &str,
@@ -510,8 +455,6 @@ fn model_of(read: &HfRepo, at: i64) -> Model {
     }
 }
 
-/// Register the model `repo` is, reading its facts, or refresh one already
-/// registered; say what was registered.
 pub async fn register(
     db: &LocalDb,
     hub: &dyn Hub,
@@ -560,7 +503,6 @@ pub async fn register_detailed(
     })
 }
 
-/// One line of what a model's facts say, unknown facts named as such.
 pub fn describe(model: &Model) -> String {
     let facts = &model.facts;
     let unknown = || "unknown".to_string();
@@ -595,14 +537,8 @@ pub fn describe(model: &Model) -> String {
     )
 }
 
-/// The weight sources a model can be run from: its own repository, and the
-/// quantized derivatives its own organisation or a trusted quantizer
-/// publishes, each read at its current revision. A derivative that cannot be
-/// read is left out, with why.
-///
-/// Derivatives are listed per owner. A popular model has hundreds of
-/// derivatives across Hugging Face, so one listing of all of them, cut at a
-/// page, would leave out a trusted quantizer's at random.
+// WHY: derivatives are listed per owner: a popular model has hundreds across Hugging
+// Face, and one listing cut at a page would leave out a trusted quantizer's at random.
 pub async fn weight_sources(
     hub: &dyn Hub,
     model: &Model,
@@ -637,12 +573,11 @@ pub async fn weight_sources(
                         .as_str()
                         .map(str::to_string)
                 })
-                // The listing is asked for one owner; take nobody else's.
                 .filter(|id| id.split('/').next() == Some(owner)),
         );
     }
-    // A GGUF repository often names the model's own base as its base, so the
-    // filter misses it: look for it by name.
+    // WHY: a GGUF repository often names the model's own base as its base, so the base
+    // filter misses it.
     let gguf = format!("{}-GGUF", model.name);
     if !candidates.contains(&gguf) {
         candidates.push(gguf);
@@ -658,9 +593,6 @@ pub async fn weight_sources(
     Ok((sources, skipped))
 }
 
-/// One weight file as Hugging Face lists it at `revision` (a sha or a ref),
-/// pinned: the revision resolved to its sha, and the file's sha256 and size
-/// read rather than typed.
 pub async fn weight_file(
     hub: &dyn Hub,
     repo: &str,
@@ -692,7 +624,6 @@ pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    /// Hugging Face as the captured fixtures answer it.
     #[derive(Default)]
     pub(crate) struct FakeHub {
         pub(crate) bodies: BTreeMap<String, String>,
@@ -739,7 +670,6 @@ pub(crate) mod tests {
             }
         }
 
-        /// Every fixture repository.
         pub(crate) fn fixtures() -> Self {
             let mut hub = Self::default();
             hub.add(
@@ -792,8 +722,6 @@ pub(crate) mod tests {
             );
             hub.bodies.insert(
                 listing("mlx-community", "Qwen/Qwen3.6-35B-A3B"),
-                // An answer naming someone else's repository is not taken
-                // as that owner's.
                 r#"[{"id":"mlx-community/Qwen3.6-35B-A3B-4bit"},{"id":"someone/Qwen3.6-35B-A3B-Q2"}]"#.into(),
             );
             hub.bodies.insert(
@@ -811,7 +739,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Hugging Face listings by URL; anything else is a 404.
     #[derive(Default)]
     struct ListingHub {
         bodies: BTreeMap<String, String>,
@@ -825,7 +752,6 @@ pub(crate) mod tests {
                 .bodies
                 .get(&url)
                 .or_else(|| {
-                    // The search listing is keyed by its path alone.
                     url.contains("?search=")
                         .then(|| self.bodies.get("search"))
                         .flatten()
@@ -861,12 +787,10 @@ pub(crate) mod tests {
             [
                 "thinkingmachines/Inkling-2-Mini",
                 "poseljacob/Inkling-2-Mini-tweet-v5",
-                // An adapter, a fine-tune and their GGUFs are models of their own.
                 "AtomicChat/Inkling-2-Mini-Uncensored-GGUF",
                 "harness-hub/Inkling-2-Mini-pi-adapted",
                 "ccore/Inkling-2-Mini-3D-Coder",
                 "nokeepai/Inkling-2-Mini-Unbound",
-                // Inkling-2-Small-Derisked, tagged a quantization, folds in here.
                 "thinkingmachines/Inkling-2-Small",
             ],
             "twenty hits are seven models; a build of a build (Abiray's GGUF of \

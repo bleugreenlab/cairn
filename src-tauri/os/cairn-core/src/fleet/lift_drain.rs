@@ -1,19 +1,3 @@
-//! The `lift_drain` consumer: the ordinary path that clears an operator-owned
-//! drain. (The one other clear authority is credential-proven removal of the
-//! acting operator's own record, inside the removal mutation in cairn-config.)
-//!
-//! FleetConfig stays the single durable drain authority. An accepted request
-//! does not clear anything by itself: the clear is one compare-and-clear inside
-//! the serialized fleet mutation, and its attempt-id receipt is persisted in
-//! the same write, before any live publication. The request journal's result
-//! is settled afterwards from that receipt, never from caller JSON, so a crash
-//! at any point reconciles to the same outcome and can never clear a drain
-//! imposed after the accepted one.
-//!
-//! Order of effects: (1) the primitive's DB claim, (2) config compare/clear
-//! plus receipt, (3) checked report. Recovery after a restart runs the same
-//! steps backwards: find the claim, read the receipt, report it.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -36,15 +20,9 @@ const KIND: &str = "lift_drain";
 const RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) struct LiftDrainConsumer {
-    /// Held by the primitive from before the DB claim through the report, and
-    /// by every reconciliation pass: any claim a pass can see has no effect in
-    /// flight, so no timestamp or boot heuristic is needed.
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Register the consumer once the fleet settings have loaded, then reconcile
-/// claims a previous runner left unresolved. Call before the dispatch outbox
-/// worker starts so no accepted lift is dispatched to an unregistered slot.
 pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
     let consumer = LiftDrainConsumer::new();
     orch.operator_requests.register(consumer.clone())?;
@@ -127,9 +105,6 @@ fn application(
     }
 }
 
-/// Decisive evidence for one attempt, read from the config document alone.
-/// A present receipt must describe exactly this accepted act; an absent one
-/// proves no effect only because the document read successfully.
 fn evidence(
     config: &FleetConfig,
     context: &AcceptedRequestContext,
@@ -189,10 +164,6 @@ impl LiftDrainConsumer {
         })
     }
 
-    /// Reconcile one claim from FleetConfig evidence. The current document is
-    /// republished first, through the serialized mutation, so recovery after a
-    /// crash between commit and publication converges the live projection on
-    /// the present config (never a historical snapshot) before the report.
     async fn settle(
         &self,
         orch: &Orchestrator,
@@ -200,9 +171,6 @@ impl LiftDrainConsumer {
     ) -> Result<(), String> {
         super::management::mutate_fleet(orch, |_| Ok(()))?;
         let config = cairn_config::settings::read_fleet_strict(&orch.config_dir)?;
-        // No receipt proves no drain was cleared. An acceptance a runner
-        // restart interrupted there is carried, or re-asked, on the drain
-        // standing now rather than failed (tenet 1512).
         let attempt_id = &context.acceptance().attempt_id;
         if !config.drains.lift_receipts().contains_key(attempt_id) {
             if let Some(attempt) = store::get_attempt(&orch.db.local, attempt_id)
@@ -229,8 +197,6 @@ impl LiftDrainConsumer {
         Ok(())
     }
 
-    /// Settle every claim whose effect is not in flight: those a previous boot
-    /// left behind and those a dispatch could not settle itself.
     pub(crate) async fn recover(&self, orch: &Orchestrator) -> Result<(), String> {
         let _gate = self.gate.lock().await;
         let attempts = store::unresolved_claims(&orch.db.local, RequestKind::LiftDrain)
@@ -295,8 +261,6 @@ impl RequestConsumer for LiftDrainConsumer {
     ) -> Result<ActorFacts, String> {
         let uri = target.ok_or("lift_drain requires a canonical public executor URI")?;
         let machine = match request_id {
-            // An existing request keeps its frozen stable identity; a rename
-            // must never retarget it at whichever machine inherits the name.
             Some(id) => {
                 let request = store::get_request(&orch.db.local, id)
                     .await
@@ -349,9 +313,6 @@ impl RequestConsumer for LiftDrainConsumer {
         })
     }
 
-    /// Structural only. Whether the accepted drain still stands is decided
-    /// atomically by the compare-and-clear, so a changed machine is a recorded
-    /// stale outcome rather than a pre-dispatch refusal that loses the evidence.
     async fn validate_snapshot(
         &self,
         _: &Orchestrator,
@@ -414,22 +375,15 @@ impl RequestConsumer for LiftDrainConsumer {
         orch: &Orchestrator,
         context: &AcceptedRequestContext,
     ) -> Result<(), String> {
-        // The primitive holds `exclusion` across this call.
         let acceptance = context.acceptance().clone();
         context.recheck_for(orch, &acceptance).await?;
         let drain = frozen_drain(&acceptance)?.clone();
         let intended = application(context, &acceptance, &drain);
-        // An Err here always means no replacement happened: nothing is
-        // cleared and nothing is published. The diagnostic is logged; the
-        // settled report carries only the deterministic no-effect evidence.
         if let Err(error) = super::management::mutate_fleet(orch, |config| {
             config.drains.apply_lift(intended.clone())
         }) {
             tracing::warn!(attempt = %acceptance.attempt_id, %error, "lift_drain config application refused");
         }
-        // A committed application receipt remains authoritative if reporting
-        // fails. Returning an error would let the primitive terminally fail the
-        // attempt before recovery can report that receipt's successful clear.
         if let Err(error) = self.settle(orch, context).await {
             tracing::warn!(attempt = %acceptance.attempt_id, %error, "lift_drain settlement deferred to receipt reconciliation");
         }

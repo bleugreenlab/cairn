@@ -1,28 +1,12 @@
-//! Evidence accounting: whether a test lane's recorded result accounts for
-//! everything its runner set out to run, link by link, from the expected
-//! inventory and the runner's own tally to the rows the store holds.
-//!
-//! The producer (`scripts/lib/structured-test-result.ts`) writes what only it
-//! can see: started identities, terminal events, the runner's independent
-//! tally, and every named transfer between them. Ingestion
-//! ([`crate::execution::check_parsers`]) adds what it received and kept. The
-//! store supplies what it holds. [`reconcile_evidence`] is the one
-//! classification of those facts; every surface that shows it (the
-//! observation read, a lane's `NodeCheckStatus`) renders this result instead
-//! of re-deriving its own. See docs/checks.md, "Evidence accounting".
-
 use serde::{Deserialize, Serialize};
 
 use crate::execution::cache::ObservationTestCounts;
 use crate::execution::check_parsers::ParsedCheckResult;
 use crate::execution::checks::CheckFailureKind;
 
-/// Identities named per population. The count beside them is always whole.
 pub(crate) const NAMED_IDS: usize = 10;
-/// A named identity or label is the command's input; it is capped like any excerpt.
 const NAME_CHARS: usize = 300;
 
-/// Rows by final status.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct StatusCounts {
@@ -38,8 +22,6 @@ impl StatusCounts {
     }
 }
 
-/// The runner's own tally, read by the producer from a reporter independent of
-/// the per-test events (nextest's `Summary` line, vitest's report totals).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RunnerTotals {
@@ -51,13 +33,11 @@ pub struct RunnerTotals {
     pub timed_out: usize,
 }
 
-/// One runner pass of a lane. Identities, not attempts, are counted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PassAccounting {
     pub pass: String,
     pub(crate) processes: usize,
-    /// `None` when the runner announces no starts (vitest's JSON report).
     pub(crate) started: Option<usize>,
     pub(crate) enumerated: StatusCounts,
     pub(crate) unresolved: usize,
@@ -72,15 +52,12 @@ pub struct PassAccounting {
     pub(crate) stderr_only_failures: usize,
 }
 
-/// The population expected before the runner ran.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub(crate) enum Inventory {
-    /// No list was taken before the run, and why.
-    Unavailable { reason: String },
-    /// A list was taken: `count` units of `unit`, `unreported` of which no
-    /// runner report mentions. A listed count of zero is an empty inventory,
-    /// which is a different fact from an unavailable one.
+    Unavailable {
+        reason: String,
+    },
     Listed {
         unit: String,
         count: usize,
@@ -97,21 +74,11 @@ pub(crate) struct Transfers {
     pub(crate) self_skips: usize,
     pub(crate) ledger_only_skips: usize,
     pub(crate) tier_overlap: usize,
-    /// First-attempt failed rows replaced by the same identity's row from the
-    /// runner's in-place rerun ([`RERUN_PASS`]), which enumerates them again.
     pub(crate) rerun_superseded: usize,
-    /// Rerun rows that passed only by self-skipping: dropped, so the first
-    /// attempt's failure stands.
     pub(crate) rerun_declined: usize,
-    /// Skipped rows from the rerun for identities outside its targets (nextest
-    /// reports a selected binary's `#[ignore]` tests even under an exact
-    /// filter). They are not handed off, because the first attempt's skipped
-    /// row for the same identity stands.
     pub(crate) rerun_untargeted: usize,
 }
 
-/// The pass name of the rust runner's in-place rerun of a few fast failures in
-/// the same build (docs/checks.md, "Rerunning a few fast failures").
 pub(crate) const RERUN_PASS: &str = "rerun";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +90,6 @@ pub(crate) struct FinalCounts {
     pub(crate) duplicate_ids: usize,
 }
 
-/// What the producer says its result accounts for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceAccounting {
@@ -139,14 +105,10 @@ pub struct EvidenceAccounting {
     pub(crate) blocked_by: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) uninstrumented: Vec<String>,
-    /// The Summary line the runner's in-place rerun printed, whether its rows
-    /// were folded in (a [`RERUN_PASS`] pass) or the rerun was void. The lane's
-    /// output prints it after the pass's own Summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rerun_summary: Option<String>,
 }
 
-/// The accounting contract this core reads.
 pub(crate) const ACCOUNTING_VERSION: u32 = 1;
 
 fn cap(name: &str) -> String {
@@ -158,9 +120,6 @@ fn cap_ids(ids: &[String]) -> Vec<String> {
 }
 
 impl EvidenceAccounting {
-    /// The producer's block, when it is one this core reads. An unreadable or
-    /// newer block is no accounting (the result reads as uninstrumented), never
-    /// a reason to drop the rows it rode with. Names are bounded on the way in.
     pub(crate) fn from_artifact(value: &serde_json::Value) -> Option<Self> {
         let mut accounting: Self = serde_json::from_value(value.get("accounting")?.clone()).ok()?;
         if accounting.version != ACCOUNTING_VERSION {
@@ -186,29 +145,19 @@ impl EvidenceAccounting {
         Some(accounting)
     }
 
-    /// Whether a rerun's rows were folded into the handed-off rows.
     pub(crate) fn folded_rerun(&self) -> bool {
         self.passes.iter().any(|pass| pass.pass == RERUN_PASS)
     }
 }
 
-/// What ingestion received from the producer and kept: the link between the
-/// rows a producer handed off and the rows the store was asked to hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub(crate) struct Ingestion {
     pub(crate) received: usize,
     pub(crate) kept: usize,
-    /// Rows dropped because an earlier row already held their identity.
     pub(crate) duplicate_rows: usize,
     pub(crate) duplicate_ids: Vec<String>,
-    /// Rows refused for an empty identity or a status that is not terminal.
     pub(crate) invalid_rows: usize,
-    /// Tests the runner's own tally counts that no kept row stands for. A
-    /// printed report that names fewer tests than it counts (vitest's default
-    /// reporter prints no passing row; a capture can lose rows) is read for
-    /// its tally, and its partial rows are not kept as an enumeration. Those
-    /// tests never reached the store, so they are not evidence it lost.
     #[serde(skip_serializing_if = "is_zero")]
     pub(crate) unenumerated: usize,
 }
@@ -217,44 +166,20 @@ fn is_zero(count: &usize) -> bool {
     *count == 0
 }
 
-/// The one classification of a lane result's evidence. Precedence runs from
-/// what never ran to what ran and was lost; a class names the most
-/// consequential gap, and `findings` names every one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EvidenceClass {
-    /// Every started test has a terminal row, the runner's tally reconciles
-    /// under named transfers, and every ingested row is stored.
     Accounted,
-    /// A static check or script: its exit code is its verdict, and no test
-    /// enumeration is expected of it.
     NoEnumerationExpected,
-    /// A lane expected to enumerate tests produced no structured result. Its
-    /// exit status (a status-only completion) is not per-test authority.
     NoResultAuthority,
-    /// No structured result, read where the lane's definition is not known
-    /// (an observation alone): the exit status is all there is, and whether a
-    /// test enumeration was owed is the lane's definition to say.
     ExitStatusOnly,
-    /// The suite never ran: it was never placed, a prerequisite failed, the
-    /// substrate failed, or it was cancelled.
     NotRun,
-    /// The build before the tests failed, so no test started.
     CompileBlocked,
-    /// The selection held no test.
     ZeroSelected,
-    /// Tests started that never reached a terminal outcome.
     Interrupted,
-    /// The enumeration does not account for itself: a runner tally that does
-    /// not reconcile, a missing tally, unreported planned units, duplicate or
-    /// invalid rows, or a producer that declared itself incomplete.
     Incomplete,
-    /// The store holds fewer rows than ingestion kept.
     LostEvidence,
-    /// A result recorded without accounting (before it existed, or by a
-    /// runner without it). Its counts stand; what it started is unknown.
     Uninstrumented,
-    /// This build cannot run the lane at all.
     Unsupported,
 }
 
@@ -276,8 +201,6 @@ impl EvidenceClass {
         }
     }
 
-    /// Whether a gap of this class overrides a recorded `complete`/`reusable`
-    /// claim when it is shown: the rows cannot stand for what ran.
     pub fn revokes_authority(self) -> bool {
         matches!(
             self,
@@ -286,14 +209,10 @@ impl EvidenceClass {
     }
 }
 
-/// A lane result's evidence, link by link. Populations the surface could not
-/// read are `None`, never zero.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceReconciliation {
     pub class: EvidenceClass,
-    /// False for a verdict reused from an earlier execution: its populations
-    /// are that execution's, cited by `reused_from`, and nothing here ran.
     pub(crate) fresh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reused_from: Option<String>,
@@ -305,30 +224,17 @@ pub struct EvidenceReconciliation {
     pub(crate) handed_off: Option<usize>,
     pub(crate) ingested: Option<usize>,
     pub(crate) persisted: Option<usize>,
-    /// Every broken link, named. Empty only for a class with no gap.
     pub(crate) findings: Vec<String>,
-    /// Named semantics that explain a count difference without being a gap
-    /// (retries, ignored tests without a start, skip transfers, deferrals).
     pub(crate) notes: Vec<String>,
-    /// Phases whose outcome is in the exit code but which produced no rows.
     pub(crate) uninstrumented: Vec<String>,
 }
 
-/// The facts one surface has about a lane result.
 pub struct EvidenceInputs<'a> {
-    /// The stored structured result; `None` when the run produced none.
     pub parsed: Option<&'a ParsedCheckResult>,
     pub failure_kind: Option<&'a str>,
-    /// Whether the lane's command is a test runner's, when the surface knows
-    /// the command; `None` when it does not.
     pub expects_enumeration: Option<bool>,
-    /// The rows the store holds, when the surface read them.
     pub persisted: Option<&'a ObservationTestCounts>,
-    /// The original evidence a reused verdict came from.
     pub reused_from: Option<String>,
-    /// For a result recorded without accounting: the runner tally retained in
-    /// its output disagrees with the stored rows, as the reader that compared
-    /// them worded it.
     pub retained_tally_mismatch: Option<String>,
 }
 
@@ -358,7 +264,6 @@ fn sum_options(values: impl Iterator<Item = Option<usize>>) -> Option<usize> {
     any.then_some(sum)
 }
 
-/// The classification for a lane this build cannot run.
 pub(crate) fn unsupported_evidence() -> EvidenceReconciliation {
     EvidenceReconciliation {
         class: EvidenceClass::Unsupported,
@@ -378,7 +283,6 @@ pub(crate) fn unsupported_evidence() -> EvidenceReconciliation {
     }
 }
 
-/// Classify one lane result's evidence. See [`EvidenceClass`] for the order.
 pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation {
     let EvidenceInputs {
         parsed,
@@ -396,8 +300,6 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
             "reused: these populations are the original execution's ({source}); nothing ran for this request"
         ));
     }
-    // A substrate death, cancellation, prerequisite failure or unplaced lane:
-    // the suite's own verdict was never produced.
     let never_ran = kind.is_some_and(|kind| {
         kind == CheckFailureKind::Prerequisite || !kind.is_verdict_about_the_code()
     });
@@ -420,8 +322,6 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
         notes: Vec::new(),
         uninstrumented: Vec::new(),
     };
-    // Stored rows without a compact result: a row recorded before that column
-    // existed. Its rows are an enumeration whose producer facts are gone.
     if parsed.is_none() && result.persisted.is_some_and(|stored| stored > 0) {
         notes.push(
             "no compact result recorded beside the stored rows (an older row); producer and ingestion facts are unavailable"
@@ -471,7 +371,6 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
         .map(|ingestion| ingestion.kept)
         .unwrap_or(parsed.passed + parsed.failed + parsed.skipped + parsed.deferred);
     result.ingested = Some(ingested);
-    // What the core kept, by status. Every count below compares against this.
     let ingested_counts = StatusCounts {
         passed: parsed.passed,
         failed: parsed.failed,
@@ -590,11 +489,6 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
                 notes.push(format!("{count} {what}"));
             }
         }
-        // Runner terminals -> handed-off rows, under the named transfers.
-        // A rerun enumerates its identities a second time; each keeps one row.
-        // A superseded first attempt was a failure, a declined rerun row was a
-        // pass, and an untargeted rerun row was a skip, so all three transfers
-        // are exact by status.
         let expected_rows =
             (enumerated.total() + transfers.ledger_only_skips + collection + stderr_only)
                 .checked_sub(
@@ -603,8 +497,6 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
                         + transfers.rerun_declined
                         + transfers.rerun_untargeted,
                 );
-        // `None` inside: an untargeted transfer larger than the skips it
-        // names, itself a mismatch.
         let expected_status = (transfers.tier_overlap == 0).then(|| {
             (enumerated.skipped + transfers.self_skips + transfers.ledger_only_skips)
                 .checked_sub(transfers.rerun_untargeted)
@@ -650,10 +542,6 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
                 && ingestion.invalid_rows == 0
                 && ingested_counts != handed.counts
             {
-                // Same row count, different statuses: a row changed outcome
-                // between the producer's handoff and what the core kept.
-                // With duplicate or invalid rows the kept statuses differ by
-                // construction, and those findings already name why.
                 findings.push(format!(
                     "ingested rows ({}) do not match the handed-off rows ({}) status by status",
                     counts_text(&ingested_counts),
@@ -692,8 +580,6 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
             ));
         }
     }
-    // The tally's statuses describe the kept rows only when every tallied
-    // test has one.
     let rows_carry_the_tally = parsed
         .ingestion
         .as_ref()
@@ -760,13 +646,10 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
 }
 
 impl EvidenceReconciliation {
-    /// Whether this reconciliation is about a test enumeration at all: a class
-    /// that never reached one has no populations to show.
     pub(crate) fn has_populations(&self) -> bool {
         self.ingested.is_some() || self.persisted.is_some_and(|stored| stored > 0)
     }
 
-    /// The reconciliation as observation-page lines.
     pub fn lines(&self) -> Vec<String> {
         let population = |value: Option<usize>| {
             value.map_or_else(|| "not recorded".to_string(), |value| value.to_string())
@@ -822,9 +705,6 @@ impl EvidenceReconciliation {
     }
 }
 
-/// A whole-suite rust-tests lane whose runner reran two of its failures in the
-/// same build: one passed on attempt 2 (flaky), one failed again. The output is
-/// the lane's as the executor hands it back, both Summaries and the result line.
 #[cfg(test)]
 pub(crate) mod rerun_fixture {
     use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
@@ -837,13 +717,10 @@ pub(crate) mod rerun_fixture {
         "cairn-models::cairn_models$only_ignored::ign_two",
     ];
 
-    /// The pass's Summary over `ignored` `#[ignore]` tests beside its three.
     pub(crate) fn first_summary(ignored: usize) -> String {
         format!("Summary [   1.000s] 3 tests run: 1 passed, 2 failed, {ignored} skipped")
     }
 
-    /// The rerun's Summary: its one filtered skip, and the binary's `ignored`
-    /// tests nextest reports beside the targets.
     pub(crate) fn rerun_summary(ignored: usize) -> String {
         format!(
             "Summary [   0.100s] 2 tests run: 1 passed, 1 failed, {} skipped",
@@ -851,14 +728,10 @@ pub(crate) mod rerun_fixture {
         )
     }
 
-    /// The result document, with or without the rerun's named transfer.
     pub(crate) fn artifact(rerun_superseded: usize) -> serde_json::Value {
         artifact_beside_ignored(rerun_superseded, 0, 0)
     }
 
-    /// The result document when the binary also holds `ignored` `#[ignore]`
-    /// tests: attempt 1 holds them as skipped rows, the rerun reports them again
-    /// as skips beside its targets, and `rerun_untargeted` names that transfer.
     pub(crate) fn artifact_beside_ignored(
         rerun_superseded: usize,
         ignored: usize,
@@ -913,8 +786,6 @@ pub(crate) mod rerun_fixture {
         })
     }
 
-    /// The lane's output: the pass's Summary, the rerun's after it, then the
-    /// result. Each Summary is the one `artifact` reports.
     pub(crate) fn lane_output(artifact: &serde_json::Value) -> String {
         let report = artifact["report"].as_str().unwrap_or_default();
         let mut summaries = report.lines().filter(|line| line.starts_with("Summary ["));
@@ -946,8 +817,6 @@ mod tests {
             .collect()
     }
 
-    /// A pass as the producer writes it: `started` identities, terminal rows by
-    /// status, the unresolved names, and the runner's tally when it has one.
     fn pass(
         started: Option<usize>,
         enumerated: [usize; 4],
@@ -991,8 +860,6 @@ mod tests {
         })
     }
 
-    /// The result the core ingests from a producer document, through the same
-    /// `CAIRN_CHECK_RESULT_JSON=` line the executor appends.
     fn ingest(document: serde_json::Value) -> ParsedCheckResult {
         parse_check_output(COMMAND, &format!("{RESULT_ARTIFACT_JSON_MARKER}{document}"))
             .expect("a test-runner artifact parses")
@@ -1080,8 +947,6 @@ mod tests {
         );
     }
 
-    /// The negative control for the whole chain: one terminal event dropped
-    /// between the runner and the producer's rows.
     #[test]
     fn a_dropped_terminal_event_is_an_interruption_and_no_outcome_is_invented() {
         let parsed = ingest(document(
@@ -1105,9 +970,6 @@ mod tests {
         assert!(evidence.class.revokes_authority());
     }
 
-    /// Specimens arb 742c682b and triome 14accab2: a printed report read for
-    /// its tally, with no enumeration kept. Nothing reached the store, so the
-    /// store lost nothing; the gap is the missing enumeration, and it is named.
     #[test]
     fn a_printed_tally_without_rows_is_an_incomplete_enumeration_not_lost_evidence() {
         let parsed = parse_check_output(
@@ -1115,7 +977,6 @@ mod tests {
             " ✓ src/b.test.ts (11 tests) 5ms\n\n Test Files  1 passed (1)\n      Tests  11 passed (11)\n",
         )
         .unwrap();
-        // Through the stored compact column, as an observation read sees it.
         let compact = crate::execution::cache::compact_verdict_result_for_test(
             &serde_json::to_string(&parsed).unwrap(),
         )
@@ -1137,10 +998,6 @@ mod tests {
         assert!(evidence.class.revokes_authority());
     }
 
-    /// Owner-review counterexample 1: the producer's accounting says it handed
-    /// off 1 passed / 1 failed / 1 skipped, but the rows the core received
-    /// carry the failure as a pass. Same row count, so only a status-by-status
-    /// comparison sees it.
     #[test]
     fn a_status_changed_between_handoff_and_ingestion_is_not_accounted() {
         let parsed = ingest(document(
@@ -1162,15 +1019,12 @@ mod tests {
         assert!(evidence.class.revokes_authority());
     }
 
-    /// Owner-review counterexample 2: what ingestion kept is ordinary, but the
-    /// store holds the same number of rows with a failure turned into a pass.
     #[test]
     fn a_stored_status_that_differs_from_ingestion_at_the_same_total_is_not_accounted() {
         let parsed = ordinary();
         let evidence = reconcile(Some(&parsed), Some(&stored(2, 0, 1, 0)));
         assert_eq!(evidence.class, EvidenceClass::Incomplete, "{evidence:#?}");
         assert!(evidence.class.revokes_authority());
-        // The matching store stays accounted: the check is not vacuous.
         assert_eq!(
             reconcile(Some(&parsed), Some(&stored(1, 1, 1, 0))).class,
             EvidenceClass::Accounted
@@ -1246,8 +1100,6 @@ mod tests {
                 )),
             )
         );
-        // The compact column keeps the accounting whole, so a read that never
-        // sees the (bounded) output tail classifies exactly as ingestion did.
         let parsed = parse_check_output(COMMAND, &full).unwrap();
         let compact = crate::execution::cache::compact_verdict_result_for_test(
             serde_json::to_string(&parsed).unwrap().as_str(),
@@ -1267,9 +1119,6 @@ mod tests {
 
     #[test]
     fn skip_transfers_and_deferrals_reconcile_under_their_named_semantics() {
-        // Runner: 3 passed, 1 timed out under the budget (deferred). The skip
-        // ledger moved one pass to a declared self-skip and added one skip the
-        // runner never finished.
         let parsed = ingest(document(
             "fast",
             true,
@@ -1288,7 +1137,6 @@ mod tests {
         ));
         let evidence = reconcile(Some(&parsed), Some(&stored(2, 0, 2, 1)));
         assert_eq!(evidence.class, EvidenceClass::Accounted, "{evidence:#?}");
-        // The same rows without the transfers named do not follow.
         let unexplained = ingest(document(
             "fast",
             true,
@@ -1357,7 +1205,6 @@ mod tests {
                 EvidenceClass::CompileBlocked,
                 EvidenceClass::ZeroSelected,
                 EvidenceClass::Uninstrumented,
-                // A block this core does not read is no accounting, not a gap.
                 EvidenceClass::Uninstrumented,
             ]
         );
@@ -1365,8 +1212,6 @@ mod tests {
         assert!(!EvidenceClass::ZeroSelected.revokes_authority());
     }
 
-    /// A status-only completion carries an exit and no rows: it is never test
-    /// authority, whatever the exit said.
     #[test]
     fn a_status_only_result_is_not_test_authority() {
         let classify = |expects| {
@@ -1385,8 +1230,6 @@ mod tests {
         assert_eq!(classify(Some(false)), EvidenceClass::NoEnumerationExpected);
     }
 
-    /// A rerun enumerates its targets a second time; the rows follow from the
-    /// two passes only under the transfer that names the superseded attempts.
     #[test]
     fn a_rerun_reconciles_only_under_its_named_transfer() {
         let lane = |superseded: usize| {
@@ -1410,9 +1253,6 @@ mod tests {
             .any(|finding| finding.contains("under the named transfers")));
     }
 
-    /// nextest reports a selected binary's `#[ignore]` tests beside a rerun's
-    /// targets. Attempt 1's skipped rows stand, so the rerun's skips are named
-    /// as not handed off, and the rows follow only under that transfer.
     #[test]
     fn a_rerun_beside_ignored_tests_reconciles_only_under_its_untargeted_transfer() {
         let lane = |untargeted: usize| {
@@ -1435,8 +1275,6 @@ mod tests {
             .iter()
             .any(|finding| finding.contains("under the named transfers")));
 
-        // More untargeted rows than the skips they could be is a mismatch,
-        // never an underflow.
         let overnamed = reconcile(Some(&lane(9)), Some(&stored(2, 1, 2, 0)));
         assert_eq!(overnamed.class, EvidenceClass::Incomplete);
     }

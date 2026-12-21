@@ -38,8 +38,6 @@ fn agent_ids(snapshot: &ExecutionSnapshot) -> Vec<String> {
         .collect()
 }
 
-/// A lone agent whose gated, schema'd `context-out` artifact nothing consumes
-/// ends its recipe in a report; its `context-self` living document does not.
 #[test]
 fn a_lone_agent_with_a_terminal_artifact_is_a_report() {
     let snapshot = snapshot(super::REPORT_RECIPE_YAML);
@@ -50,8 +48,6 @@ fn a_lone_agent_with_a_terminal_artifact_is_a_report() {
     assert_eq!(report_terminals(&snapshot).len(), 1);
 }
 
-/// A recipe with a `pr` node ends in code, so no producer in it is a report,
-/// including the planner whose plan only gates the builder.
 #[test]
 fn a_recipe_with_a_pr_node_has_no_report() {
     let snapshot = snapshot(include_str!(
@@ -63,8 +59,6 @@ fn a_recipe_with_a_pr_node_has_no_report() {
     assert!(!is_report_recipe(&snapshot));
 }
 
-/// Without a `pr` node, an artifact another agent consumes is a hand-off, not
-/// the end: only the last producer's artifact is the report.
 #[test]
 fn an_artifact_consumed_downstream_is_not_a_report() {
     let mut snapshot = snapshot(super::REPORT_RECIPE_YAML);
@@ -78,7 +72,6 @@ fn an_artifact_consumed_downstream_is_not_a_report() {
         })
         .map(|edge| edge.target_node_id.clone())
         .expect("context-out edge");
-    // A second agent reads the first one's artifact.
     let mut reader = snapshot
         .recipe
         .nodes

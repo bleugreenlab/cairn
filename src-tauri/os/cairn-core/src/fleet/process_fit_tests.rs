@@ -3,7 +3,6 @@ use super::*;
 
 const GIB: u64 = 1 << 30;
 
-/// A rustc demand, with `(count, machine total)` kills while it ran alone.
 fn rustc(peak_bytes: u64, kills_here: Option<(u32, u64)>) -> resource_profiles::ProcessDemand {
     resource_profiles::ProcessDemand {
         peak_bytes,
@@ -23,12 +22,10 @@ fn rustc(peak_bytes: u64, kills_here: Option<(u32, u64)>) -> resource_profiles::
     }
 }
 
-/// sp1 on 11-08, as cairn/6496 found it: 121.7 GiB, 9.3 GiB standing.
 const SP1_TOTAL: u64 = 130_663_231_488;
 const SP1_STANDING: u64 = 10_029_236_224;
 const SP1: &str = "bginf-sp1-device:bginf-sp1";
 
-/// The rustc sp2 measured at 26.0 GiB, with sp1's kills.
 fn sp1_rustc(kills: resource_profiles::SuiteKills) -> resource_profiles::ProcessDemand {
     resource_profiles::ProcessDemand {
         measured_on: Some("bginf-sp2-device:bginf-sp2".into()),
@@ -46,10 +43,6 @@ fn sp1_crowded() -> cairn_common::executor_protocol::CrowdedKills {
     }
 }
 
-/// cairn/6496's specimen: three kills of a 32.5 GiB rustc on a 120.6 GiB
-/// capacity while eighteen other lanes shared the machine with no memory
-/// brake. They say admission over-committed sp1, not that one rustc
-/// cannot fit it, so sp1 is offered the suite.
 #[test]
 fn crowded_kills_do_not_end_a_machines_fit() {
     let crowded = sp1_rustc(resource_profiles::SuiteKills {
@@ -62,8 +55,6 @@ fn crowded_kills_do_not_end_a_machines_fit() {
     );
 }
 
-/// The fit of a single named demand on a platform whose kernel kills: a
-/// refusal, or nothing.
 fn refuse(
     demand: &resource_profiles::ProcessDemand,
     total_bytes: u64,
@@ -98,10 +89,6 @@ fn refuse(
     }
 }
 
-/// The issue's test: a learned 10 GiB process is not offered to a 12 GiB
-/// machine with 2.7 GiB standing, is offered to a 125 GiB one, and the
-/// record names the process, the suite, where it was measured, and that
-/// the number is an estimate here.
 #[test]
 fn a_ten_gib_process_fits_a_large_machine_and_not_a_small_one() {
     let demand = rustc(10 * GIB, None);
@@ -125,8 +112,6 @@ fn a_ten_gib_process_fits_a_large_machine_and_not_a_small_one() {
     );
 }
 
-/// An executor that posts no standing use is judged against its
-/// reservation cap, which is no more permissive than before.
 #[test]
 fn without_standing_use_the_cap_is_the_capacity() {
     let Some(PlacementRejectionReason::ProcessTooLarge(misfit)) = refuse(
@@ -144,9 +129,6 @@ fn without_standing_use_the_cap_is_the_capacity() {
     );
 }
 
-/// Repeated kills whose cause is unit-bound or unknown do not by themselves
-/// end a machine's fit (cairn/6496's two-kill rule is suspended until a kill's
-/// cause can be established), and they never waive the per-process bound.
 #[test]
 #[allow(clippy::single_element_loop)]
 fn repeated_unknown_kills_preserve_the_process_size_guard() {
@@ -174,12 +156,6 @@ fn repeated_unknown_kills_preserve_the_process_size_guard() {
     }
 }
 
-/// cairn/6310's specimen: bgsrv-mac's only evidence for the whole suite
-/// is the 15.6 GiB its sampler recorded with no process named, against a
-/// 15.3 GiB cap. It is offered the suite, and the record keeps the
-/// refusal it would have made, with its arithmetic, and why it did not.
-/// The same unnamed peak on Linux is waived the same way: the rule is
-/// about the measurement, not the platform.
 #[test]
 fn an_unnamed_peak_is_waived_on_any_platform_with_its_arithmetic_shown() {
     let here = "bgsrv-mac-device:bgsrv-mac";
@@ -212,8 +188,6 @@ fn an_unnamed_peak_is_waived_on_any_platform_with_its_arithmetic_shown() {
     }
 }
 
-/// A named process too large for the machine is refused where the kernel
-/// kills and waived where it cannot: macOS slows it, never kills it.
 #[test]
 fn a_named_misfit_is_waived_only_where_nothing_kills() {
     let evidence = resource_profiles::ProcessEvidence {
@@ -252,8 +226,6 @@ fn a_named_misfit_is_waived_only_where_nothing_kills() {
     assert!(kernel_kills_for_memory("linux"));
 }
 
-/// A named demand that fits keeps an unnamed, larger peak from being
-/// judged as one process, and an unnamed peak that fits says nothing.
 #[test]
 fn a_fitting_unnamed_peak_leaves_no_record() {
     let evidence = resource_profiles::ProcessEvidence {
@@ -281,12 +253,9 @@ fn a_fitting_unnamed_peak_leaves_no_record() {
     );
 }
 
-/// bgsrv-ub as it reads on its page: 12.1 GiB total, 2.5 GiB standing,
-/// so 9.6 GiB for one process.
 const UB_TOTAL: u64 = 12_992_276_070;
 const UB_STANDING: u64 = 2_684_354_560;
 const UB: &str = "bgsrv-ub-device:bgsrv-ub";
-/// The rustc the kernel killed there twice on 11-06 (9.2 GiB).
 const KILLED_RUSTC: u64 = 9_910_000_000;
 
 fn linux(executor_class: &str, arch: &str) -> resource_profiles::ProfileContext {
@@ -334,10 +303,6 @@ async fn evidence_on_ub(
     .await
 }
 
-/// cairn/6312 pin (a): the identity has no x86_64 peak (fedora's rows
-/// predate the peak-reporting sampler, bbs had not yet written one) but
-/// bginf-sp1 measured a 12 GiB rustc on aarch64. bgsrv-ub refuses it on
-/// that borrowed number, and the sentence names where it came from.
 #[tokio::test]
 async fn an_aarch64_peak_refuses_a_cold_x86_identity_on_the_small_machine() {
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-fit-borrowed.db").await);
@@ -388,11 +353,6 @@ async fn an_aarch64_peak_refuses_a_cold_x86_identity_on_the_small_machine() {
     );
 }
 
-/// cairn/6263 on bgsrv-ub2 (15.4 GiB, 2 GiB standing, executor bound at
-/// 11.25 GiB by cairn/6994): a rustc measured at 10 GiB needs ~12.5 GiB,
-/// which the machine's total less its standing use would give it, but the
-/// kernel kills a cell's process at the bound. Refused by the bound, by
-/// name; an unbounded machine of the same size still takes it.
 #[test]
 fn the_executors_memory_bound_is_what_one_process_can_have() {
     const UB2_TOTAL: u64 = 154 * GIB / 10;
@@ -427,7 +387,6 @@ fn the_executors_memory_bound_is_what_one_process_can_have() {
     };
     assert_eq!(misfit.capacity_bytes, UB2_BOUND);
     assert_eq!(misfit.bound_bytes, Some(UB2_BOUND));
-    // A bound above what the machine can give names nothing.
     let Some(ProcessFit::Refused(PlacementRejectionReason::ProcessTooLarge(roomier))) =
         judge_process_evidence(
             &evidence,
@@ -496,10 +455,6 @@ fn a_proved_heavy_prior_refuses_only_a_killing_kernel_that_cannot_fit_it() {
     ));
 }
 
-/// cairn/6312 pin (b): nothing of the identity was measured anywhere,
-/// and the project's largest rustc is the 9.2 GiB its rust-tests suite
-/// lost. bgsrv-ub is deferred on that prior, not refused, and a 62 GiB
-/// machine fits it.
 #[tokio::test]
 async fn the_class_prior_defers_the_small_machine() {
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-fit-prior.db").await);
@@ -542,12 +497,6 @@ async fn the_class_prior_defers_the_small_machine() {
     );
 }
 
-/// cairn/7027's specimen: bgsrv-win, 27.8 GiB with 23.3 GiB standing, can
-/// give one process 4.5 GiB. An agent's ad-hoc `cargo test -p cairn-codec`,
-/// measured nowhere, stands on `class:cargoTest`'s 29.7 GiB rustc from bbs on
-/// Linux: a number of other work, so bgsrv-win is deferred rather than
-/// refused, and the sentence says the number is borrowed. A configured
-/// suite's own 29.7 GiB, with the same numbers, still refuses.
 #[tokio::test]
 async fn a_class_suites_peak_defers_an_unmeasured_command() {
     let db =
@@ -617,10 +566,6 @@ async fn a_class_suites_peak_defers_an_unmeasured_command() {
     );
 }
 
-/// cairn/6312 pin (d), on 11-06's rows: workspace-compile's rustc
-/// measured 9.2 GiB on bgsrv-ub and was killed there twice at 12.1 GiB.
-/// The next request, under any identity of the suite, is refused there,
-/// on its size measured here.
 #[tokio::test]
 async fn a_suite_killed_here_at_its_measured_size_is_refused_on_the_next_request() {
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-fit-killed.db").await);

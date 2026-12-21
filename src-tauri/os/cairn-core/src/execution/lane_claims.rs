@@ -1,25 +1,7 @@
-//! Which write-check lanes are being verified right now, keyed by the input key
-//! their verdict will be recorded under.
-//!
-//! A fix that lands on a head the branch moved to while its wave ran re-keys
-//! that wave onto the head, and the head's own write wave is usually verifying
-//! the same lanes at the same keys already. A claim is how the fold sees that:
-//! it waits for the claimant to record, and the reuse lookup that follows
-//! answers the lane from the claimant's verdict instead of spending a second
-//! lane on it (docs/checks.md, "A fold onto a moved head").
-//!
-//! Claims decide nothing about correctness. Whatever ends a wait, the reuse
-//! lookup alone decides what still runs, so a claim released without a verdict
-//! (the lane died, or its wave re-keyed it away) costs only the wait.
-//!
-//! A wait cannot deadlock: a wave gives up every claim it holds before it waits
-//! on another's, so no wave anyone waits on is itself waiting.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// One lane's verdict identity, as the result cache reuses it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct LaneKey {
     pub(crate) project_id: String,
@@ -27,8 +9,6 @@ pub(crate) struct LaneKey {
     pub(crate) input_hash: String,
 }
 
-/// A lane another wave was verifying when a wait began, and the commit that
-/// wave records its verdict at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClaimedElsewhere {
     pub(crate) check_name: String,
@@ -38,9 +18,7 @@ pub(crate) struct ClaimedElsewhere {
 #[derive(Debug, Default)]
 struct State {
     next_wave: u64,
-    /// Each claimed key, by the waves claiming it and the commit each records at.
     claims: HashMap<LaneKey, HashMap<u64, String>>,
-    /// Waves that have not stated their claims yet, by job.
     planning: HashMap<String, HashSet<u64>>,
 }
 
@@ -55,7 +33,6 @@ impl State {
     }
 }
 
-/// The registry: one per orchestrator, runtime-only.
 #[derive(Debug, Default)]
 pub(crate) struct LaneClaims {
     state: Mutex<State>,
@@ -63,14 +40,11 @@ pub(crate) struct LaneClaims {
 }
 
 impl LaneClaims {
-    /// How many write waves this registry has opened.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn waves_opened_for_test(&self) -> u64 {
         self.lock().next_wave
     }
 
-    /// Open a write wave for `job_id`. It starts out planning, and a sibling's
-    /// fold waits that out, because a wave that has not planned has not claimed.
     pub(crate) fn open_wave(self: &Arc<Self>, job_id: &str) -> WaveClaims {
         let mut state = self.lock();
         let wave = state.next_wave;
@@ -94,8 +68,6 @@ impl LaneClaims {
     }
 }
 
-/// One write wave's claims. Dropping it releases them, which is the wave
-/// saying it has recorded everything it is going to.
 pub(crate) struct WaveClaims {
     registry: Arc<LaneClaims>,
     wave: u64,
@@ -104,9 +76,6 @@ pub(crate) struct WaveClaims {
 }
 
 impl WaveClaims {
-    /// Claim the lanes this wave is about to verify, whose verdicts it will
-    /// record at `commit`. Stating its claims ends the wave's planning, so a
-    /// wave calls this once it knows its misses, even when it has none.
     pub(crate) fn claim(&mut self, keys: impl IntoIterator<Item = LaneKey>, commit: &str) {
         let mut state = self.registry.lock();
         for key in keys {
@@ -122,8 +91,6 @@ impl WaveClaims {
         self.registry.changed.notify_waiters();
     }
 
-    /// Release claims whose verdicts this wave will no longer record, so no
-    /// other wave waits on them.
     pub(crate) fn release(&mut self, keys: impl IntoIterator<Item = LaneKey>) {
         let mut state = self.registry.lock();
         let mut released = false;
@@ -139,11 +106,6 @@ impl WaveClaims {
         }
     }
 
-    /// Wait until no other wave is verifying any of `keys` and no sibling wave
-    /// of this job is still planning, or until `bound` elapses. Returns the
-    /// lanes another wave was verifying, so the caller can say whose verdicts
-    /// it reused. Before it waits on anything, this wave releases every claim it
-    /// holds; that is the whole deadlock argument.
     pub(crate) async fn await_other_waves(
         &mut self,
         keys: &[LaneKey],
@@ -152,7 +114,7 @@ impl WaveClaims {
         let deadline = tokio::time::Instant::now() + bound;
         let mut seen: Vec<ClaimedElsewhere> = Vec::new();
         loop {
-            // Registered before the state is read, so a release between the
+            // WHY: registered before the state is read, so a release between the
             // read and the await still wakes this wait.
             let notified = self.registry.changed.notified();
             tokio::pin!(notified);
@@ -250,7 +212,6 @@ mod tests {
         }
     }
 
-    /// Resolves only if the wait returns well inside `PATIENT`.
     async fn promptly<T>(wait: impl std::future::Future<Output = T>) -> T {
         tokio::time::timeout(Duration::from_secs(2), wait)
             .await
@@ -266,8 +227,6 @@ mod tests {
         assert!(seen.is_empty());
     }
 
-    /// The moved-head shape: the head's own wave holds the key, and the fold
-    /// waits for it to record, then learns whose verdict answers the lane.
     #[tokio::test]
     async fn the_wait_ends_when_the_claimant_releases_and_names_its_commit() {
         let registry = Arc::new(LaneClaims::default());
@@ -285,8 +244,6 @@ mod tests {
         assert_eq!(seen, vec![elsewhere("migrations", "h2")]);
     }
 
-    /// A sibling wave that has not planned has not claimed yet, so the fold
-    /// waits its planning out and then sees the claim it states.
     #[tokio::test]
     async fn a_sibling_still_planning_is_waited_out() {
         let registry = Arc::new(LaneClaims::default());
@@ -347,8 +304,6 @@ mod tests {
         drop(head);
     }
 
-    /// Two folds, each waiting on the key the other holds. Each releases its
-    /// own claim before waiting, so both return long before their bound.
     #[tokio::test]
     async fn two_folds_waiting_on_each_other_do_not_deadlock() {
         let registry = Arc::new(LaneClaims::default());

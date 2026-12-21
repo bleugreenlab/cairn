@@ -1,22 +1,3 @@
-//! Live recipe scheduler.
-//!
-//! Owned by the always-on hosts (`cairn-runner` and `cairn-server`), never the
-//! thin desktop app. Each scheduled fire creates a fresh issue and starts the
-//! recipe as that issue's execution, stamped `triggered_by = schedule`, so every
-//! scheduled run gets the normal visibility surface (issue list, execution
-//! timeline, attention).
-//!
-//! The engine:
-//! - Loads schedule-triggered recipes from YAML files (workspace + per-project).
-//! - Computes each recipe's next fire time from its [`ScheduleConfig`], resolved
-//!   against the OS timezone at fire time so wall-clock schedules track DST.
-//! - Uses a bounded sleep (`min(soonest_fire - now, 60s)`): waking at the cap
-//!   just recomputes, so recipe create/edit/delete is picked up within a minute
-//!   with no cross-crate plumbing; waking at the fire instant fires.
-//! - Dedupes restart-safely off the executions table itself
-//!   (`MAX(started_at) WHERE recipe_id = ? AND triggered_by = 'schedule'`) —
-//!   no separate marker table or migration.
-
 use cairn_config::library::LibraryRoots;
 
 use chrono::{DateTime, Datelike, Days, Duration, LocalResult, NaiveDate, TimeZone, Timelike, Utc};
@@ -31,28 +12,17 @@ use crate::models::{
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Upper bound on a single loop sleep. Waking at the cap recomputes all next-fire
-/// times, so recipe create/edit/delete lands within a minute without a poke
-/// channel back into core.
 const MAX_SLEEP: std::time::Duration = std::time::Duration::from_secs(60);
 const NO_PROGRESS_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A schedule-triggered recipe resolved to everything the loop needs to fire it.
 struct ScheduledRecipe {
     id: String,
     name: String,
-    /// Owning project id — resolves the execution's owning database.
     project_id: String,
-    /// Owning project key — resolves the issue-creation owning database.
     project_key: String,
     schedule_config: ScheduleConfig,
 }
 
-// ===========================================================================
-// Next-fire math (ported verbatim from the pre-runner-split engine)
-// ===========================================================================
-
-/// Calculate the next fire time for a schedule configuration.
 fn calculate_next_fire(
     config: &ScheduleConfig,
     timezone: &Tz,
@@ -72,7 +42,6 @@ fn calculate_next_fire(
     }
 }
 
-/// Calculate next fire time for a period-based schedule.
 fn calculate_period_next_fire(
     period: &SchedulePeriod,
     at: &ScheduleAt,
@@ -81,12 +50,10 @@ fn calculate_period_next_fire(
 ) -> Option<DateTime<Utc>> {
     match period {
         SchedulePeriod::Hour => {
-            // Run at :MM past every hour
             let mut date = now_tz.date_naive();
             let mut hour = now_tz.hour();
             let mut next = resolve_local_datetime(timezone, date, hour, at.minute)?;
 
-            // If we're past this minute in the current hour, move to next hour
             if next <= *now_tz {
                 if hour == 23 {
                     date = date.checked_add_days(Days::new(1))?;
@@ -100,13 +67,9 @@ fn calculate_period_next_fire(
             Some(next.with_timezone(&Utc))
         }
         SchedulePeriod::Day => {
-            // Run at HH:MM every day
             let mut date = now_tz.date_naive();
             let mut next = resolve_local_datetime(timezone, date, at.hour, at.minute)?;
 
-            // If we're past this time today, move to tomorrow in local calendar
-            // space. Adding an absolute 24-hour duration would drift wall-clock
-            // schedules across DST transitions.
             if next <= *now_tz {
                 date = date.checked_add_days(Days::new(1))?;
                 next = resolve_local_datetime(timezone, date, at.hour, at.minute)?;
@@ -115,7 +78,6 @@ fn calculate_period_next_fire(
             Some(next.with_timezone(&Utc))
         }
         SchedulePeriod::Weekday => {
-            // Run at HH:MM Monday through Friday.
             let mut date = now_tz.date_naive();
             loop {
                 let next = resolve_local_datetime(timezone, date, at.hour, at.minute)?;
@@ -127,10 +89,8 @@ fn calculate_period_next_fire(
             }
         }
         SchedulePeriod::Week => {
-            // Run at HH:MM on specific day of week
-            let target_weekday = at.day.unwrap_or(1); // 0=Sun, 1=Mon, etc.
+            let target_weekday = at.day.unwrap_or(1);
 
-            // Find next occurrence of target weekday
             let current_weekday = now_tz.weekday().num_days_from_sunday();
             let mut days_until = if target_weekday > current_weekday {
                 target_weekday - current_weekday
@@ -156,14 +116,10 @@ fn calculate_period_next_fire(
             Some(next.with_timezone(&Utc))
         }
         SchedulePeriod::Month => {
-            // Run at HH:MM on specific day of month
             let target_day = at.day.unwrap_or(1);
             let mut date = date_in_month(now_tz.year(), now_tz.month(), target_day)?;
             let mut next = resolve_local_datetime(timezone, date, at.hour, at.minute)?;
 
-            // If we're past this time this month, move to next month in local
-            // calendar space to preserve the requested wall-clock time across
-            // DST transitions.
             if next <= *now_tz {
                 let (year, month) = next_month(now_tz.year(), now_tz.month());
                 date = date_in_month(year, month, target_day)?;
@@ -183,11 +139,7 @@ fn resolve_local_datetime(
 ) -> Option<DateTime<Tz>> {
     match timezone.with_ymd_and_hms(date.year(), date.month(), date.day(), hour, minute, 0) {
         LocalResult::Single(dt) => Some(dt),
-        // During fall-back, pick the first occurrence of the requested wall time
-        // so a schedule fires once for that local clock label.
         LocalResult::Ambiguous(earliest, _) => Some(earliest),
-        // During spring-forward, the requested wall time may not exist. Move
-        // forward to the first valid local minute after the gap.
         LocalResult::None => {
             let local = date.and_hms_opt(hour, minute, 0)?;
             (1..=180).find_map(|minutes| {
@@ -217,7 +169,6 @@ fn next_month(year: i32, month: u32) -> (i32, u32) {
     }
 }
 
-/// Calculate next fire time for an interval-based schedule.
 fn calculate_interval_next_fire(
     interval: &crate::models::ScheduleInterval,
     now: &DateTime<Utc>,
@@ -234,13 +185,11 @@ fn calculate_interval_next_fire(
     let base_time = if let Some(last) = last_execution {
         DateTime::<Utc>::from_timestamp(last, 0)?
     } else {
-        // First execution - schedule for now + interval
         *now
     };
 
     let next = base_time + Duration::seconds(total_seconds);
 
-    // If next is in the past, calculate from now
     if next <= *now {
         Some(*now + Duration::seconds(total_seconds))
     } else {
@@ -248,7 +197,6 @@ fn calculate_interval_next_fire(
     }
 }
 
-/// Get the OS timezone as a named IANA timezone.
 fn get_timezone() -> Tz {
     iana_time_zone::get_timezone()
         .ok()
@@ -256,22 +204,10 @@ fn get_timezone() -> Tz {
         .unwrap_or(chrono_tz::UTC)
 }
 
-// ===========================================================================
-// Loading, dedupe, and the fire path
-// ===========================================================================
-
-/// Load all schedule-triggered recipes that have a project home.
-///
-/// Workspace-scoped scheduled recipes are skipped with a warning: a scheduled
-/// fire creates an issue, and an issue needs a project. Per-project recipes are
-/// discovered by walking each project's repo path (from the private `projects`
-/// table — team projects whose repo path is only known to a replica are a known
-/// limitation, see the module's issue).
 async fn load_scheduled_recipes(orch: &Orchestrator) -> Vec<ScheduledRecipe> {
     let mut result = Vec::new();
     let config_dir = &orch.config_dir;
 
-    // Workspace-scoped scheduled recipes have no project home — warn and skip.
     if let Ok(ws_recipes) = config_recipes::list_recipes(&LibraryRoots::workspace(config_dir)) {
         for recipe_result in ws_recipes {
             if let ConfigResult::Ok(fr) = recipe_result {
@@ -288,10 +224,7 @@ async fn load_scheduled_recipes(orch: &Orchestrator) -> Vec<ScheduledRecipe> {
         }
     }
 
-    // Per-project scheduled recipes: one issue + execution per fire.
     for (project_id, project_key) in load_projects(&orch.db.local).await {
-        // One project whose source cannot be resolved loses its schedules, not
-        // every other project's.
         let roots = match orch.library_roots_async(Some(&project_id)).await {
             Ok(roots) => roots,
             Err(error) => {
@@ -328,7 +261,6 @@ async fn load_scheduled_recipes(orch: &Orchestrator) -> Vec<ScheduledRecipe> {
     result
 }
 
-/// Extract the schedule config from a recipe's schedule-trigger node.
 fn schedule_config_of(nodes: &[RecipeNode]) -> Option<ScheduleConfig> {
     nodes.iter().find_map(|node| {
         node.trigger_config.as_ref().and_then(|tc| {
@@ -339,7 +271,6 @@ fn schedule_config_of(nodes: &[RecipeNode]) -> Option<ScheduleConfig> {
     })
 }
 
-/// Read `(id, key)` for every project in the private database.
 async fn load_projects(db: &LocalDb) -> Vec<(String, String)> {
     db.read(|conn| {
         Box::pin(async move {
@@ -355,16 +286,11 @@ async fn load_projects(db: &LocalDb) -> Vec<(String, String)> {
     .unwrap_or_default()
 }
 
-/// Timestamp of this recipe's most recent scheduled fire, from the executions
-/// table in the project's owning database. This both seeds interval schedules
-/// and makes firing restart-safe.
 async fn last_scheduled_fire(orch: &Orchestrator, recipe: &ScheduledRecipe) -> Option<i64> {
     let db = orch.db.for_project(&recipe.project_key).await;
-    // Scope to the owning project via the issue join: every scheduled execution
-    // is issue-attached with `project_id` NULL, and all local projects share the
-    // private DB, so an unscoped `recipe_id` match would let same-named recipes
-    // in different projects (recipe ids are filenames — `nightly`, `daily`, …)
-    // read each other's last fire and suppress or delay one another.
+    // WHY: scheduled executions carry a NULL project_id and local projects share
+    // the private database, so the issue join scopes recipe ids (filenames) to
+    // their project.
     db.query_opt_i64(
         "SELECT MAX(e.started_at) FROM executions e \
          JOIN issues i ON i.id = e.issue_id \
@@ -376,11 +302,6 @@ async fn last_scheduled_fire(orch: &Orchestrator, recipe: &ScheduledRecipe) -> O
     .flatten()
 }
 
-/// The recipes in a computed batch whose fire instant is at or before `wake`.
-/// Firing the whole due set — not just the single soonest recipe — is what keeps
-/// recipes tied at the same instant (e.g. two dailies both at 09:00) from
-/// starving each other: firing only the first would leave the rest to recompute
-/// from a now-later clock and slip to their next period, every cycle.
 fn due_at(
     next_fires: &[(ScheduledRecipe, DateTime<Utc>)],
     wake: DateTime<Utc>,
@@ -392,19 +313,10 @@ fn due_at(
         .collect()
 }
 
-/// The scheduler loop. Each iteration recomputes every recipe's next fire time,
-/// then sleeps `min(soonest_fire - now, 60s)`. A capped wake just recomputes
-/// (picking up recipe edits); a wake at the fire instant fires the due recipe.
-///
-/// Restart-safe and double-fire-safe via the executions-table dedupe in
-/// [`last_scheduled_fire`]: a fired schedule writes an execution row whose
-/// `started_at` moves the next computed fire into the future.
 async fn run_scheduler_loop(orch: Orchestrator) {
     log::info!("Recipe scheduler started");
 
     loop {
-        // Resolve the OS timezone each iteration so wall-clock schedules track
-        // timezone changes and DST transitions.
         let timezone = get_timezone();
         let recipes = load_scheduled_recipes(&orch).await;
         let wake_schedules = crate::orchestrator::wakes::load_active_wake_schedules(&orch.db.local)
@@ -431,9 +343,6 @@ async fn run_scheduler_loop(orch: Orchestrator) {
         sort_oldest_first(&mut provider_holds);
         let now = Utc::now();
 
-        // Compute every recipe's next fire time up front and keep the WHOLE
-        // batch, not just the soonest — recipes tied at the same instant must all
-        // fire on the same wake (see `due_at`).
         let mut next_fires: Vec<(ScheduledRecipe, DateTime<Utc>)> = Vec::new();
         for recipe in recipes {
             let last = last_scheduled_fire(&orch, &recipe).await;
@@ -462,15 +371,11 @@ async fn run_scheduler_loop(orch: Orchestrator) {
                 })
                 .map(|due| due.max(now.timestamp()))
                 .and_then(|due| DateTime::<Utc>::from_timestamp(due, 0));
-        // Metrics are admitted here and read by their own tasks, so a slow
-        // query never holds this loop (`wakes::metrics`).
         let next_metric_due =
             crate::orchestrator::wakes::metrics::next_metric_wake(&orch, now.timestamp_millis())
                 .await
                 .map(|due| due.max(now.timestamp_millis()))
                 .and_then(DateTime::<Utc>::from_timestamp_millis);
-        // Success criteria are judged in this same loop, by their deadlines
-        // (`issues::criteria`).
         let next_criterion_due =
             crate::issues::criteria::next_criterion_due(&orch, now.timestamp_millis())
                 .await
@@ -498,13 +403,8 @@ async fn run_scheduler_loop(orch: Orchestrator) {
         let supply_changed = orch.supply_changed();
         let supply_woke = tokio::select! {
             _ = tokio::time::sleep(sleep_dur) => false,
-            // A metric defined or changed, an evaluation finished, or a
-            // budget freed: recompute rather than wait out the sleep.
             _ = crate::orchestrator::wakes::metrics::scheduler_wake().notified() => false,
             _ = supply_changed.notified() => {
-                // One account change is usually several writes (a sign-in
-                // then its first usage reading), so they settle first and
-                // are answered once.
                 tokio::time::sleep(SUPPLY_CHANGE_DEBOUNCE).await;
                 crate::orchestrator::wakes::release_holds_on_supply_change(
                     &orch,
@@ -515,12 +415,6 @@ async fn run_scheduler_loop(orch: Orchestrator) {
             }
         };
 
-        // A capped wake (soonest still in the future) yields an empty due set
-        // and just recomputes on the next iteration. A supply wake still fires
-        // whatever came due meanwhile: a recipe whose instant passed during
-        // the debounce would otherwise compute its next occurrence from now
-        // and lose this one. Its hold snapshot is stale, and the supply pass
-        // has already asked every hold, so holds sit that firing out.
         let retry_delay = fire_due(
             &orch,
             &next_fires,
@@ -534,29 +428,19 @@ async fn run_scheduler_loop(orch: Orchestrator) {
         )
         .await;
         if !retry_delay.is_zero() {
-            // A due fire can succeed without consuming its occurrence (for
-            // example, a thread with no run yet). Yield before reloading even
-            // when it did not fail, or the next due time can remain "now".
             tokio::time::sleep(retry_delay).await;
         }
     }
 }
 
-/// How long a burst of credential-store writes settles before held work asks
-/// whether it changed anything.
 const SUPPLY_CHANGE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Holds are asked oldest first, across every database, so when a free fleet
-/// slot can take only some of them the longest-held work goes first.
 fn sort_oldest_first(holds: &mut [crate::orchestrator::wakes::ProviderLimitHold]) {
     holds.sort_by(|left, right| {
         (left.created_at, left.id.as_str()).cmp(&(right.created_at, right.id.as_str()))
     });
 }
 
-/// Fire every recipe, wake schedule, wake measure and provider hold due at
-/// `wake`. Returns
-/// the minimum delay before trying again after an error or a no-op.
 async fn fire_due(
     orch: &Orchestrator,
     next_fires: &[(ScheduledRecipe, DateTime<Utc>)],
@@ -631,15 +515,10 @@ async fn fire_due(
     retry_delay
 }
 
-/// Create a fresh issue for one scheduled fire and start the recipe as that
-/// issue's execution, stamped `triggered_by = schedule`.
 async fn fire_scheduled_recipe(
     orch: &Orchestrator,
     recipe: &ScheduledRecipe,
 ) -> Result<(), String> {
-    // Re-verify the recipe still schedules — it may have been edited during the
-    // bounded sleep. A recipe whose trigger changed (or which vanished) is
-    // silently dropped this cycle; the next load reflects the edit.
     let roots = orch.library_roots_async(Some(&recipe.project_id)).await?;
     match config_recipes::get_recipe(&roots, &recipe.id) {
         Ok(Some(fr)) if fr.recipe.trigger == RecipeTrigger::Schedule => {}
@@ -647,8 +526,6 @@ async fn fire_scheduled_recipe(
         Err(e) => return Err(format!("failed to reload recipe '{}': {e}", recipe.id)),
     }
 
-    // Human-readable fire time on the host clock, named so the issue title reads
-    // the same way every other Cairn timestamp does.
     let now = Utc::now().timestamp();
     let stamp = crate::clock::stamp(now).unwrap_or_else(|| now.to_string());
     let title = format!("{} — {}", recipe.name, stamp);
@@ -658,9 +535,6 @@ async fn fire_scheduled_recipe(
         describe_schedule(&recipe.schedule_config)
     );
 
-    // Canonical issue-creation path (durable issue + embed/sync/db-change side
-    // effects). `execution: None` — the execution is started below through the
-    // trigger-typed path so it is stamped `schedule`, not `manual`.
     let outcome = crate::issues::mutations::create_issue_in_project(
         orch,
         &recipe.project_key,
@@ -678,8 +552,6 @@ async fn fire_scheduled_recipe(
     )
     .await?;
 
-    // A scheduled run takes the recipe exactly as authored: nothing is present
-    // at the trigger to have asked for a delta.
     crate::execution::recipe::start_recipe_execution_and_advance(
         orch,
         &outcome.issue_id,
@@ -690,20 +562,15 @@ async fn fire_scheduled_recipe(
         None,
         None,
         TriggerType::Schedule,
-        // The scheduler just created this issue, so there is no prior attempt to
-        // supersede; `NewAttempt` is a no-op on a fresh issue's lineage.
         crate::execution::recipe::LaunchIntent::NewAttempt,
         &[],
     )
     .await?;
 
-    // Wake any in-flight `watch` on the issue, mirroring the executions-collection
-    // start path.
     orch.wake_for_issue(&outcome.issue_id).await;
     Ok(())
 }
 
-/// Render a short human description of a schedule for the issue body.
 fn describe_schedule(config: &ScheduleConfig) -> String {
     match &config.every {
         ScheduleEvery::Period(period) => {
@@ -739,13 +606,6 @@ fn describe_schedule(config: &ScheduleConfig) -> String {
     }
 }
 
-/// Spawn the scheduler as a detached background loop. Called by the always-on
-/// hosts (runner and non-inert server), never the thin desktop app.
-///
-/// The gate sweep loop and its watchdog start here rather than with the
-/// orchestrator: a host that does not run the scheduler cannot run
-/// executions, so it cannot release one either. The two loops are
-/// independent: neither waits on the other.
 pub(crate) fn spawn_recipe_scheduler(orch: Orchestrator) {
     crate::execution::gates::sweep::install_sweep_notifier(orch.clone());
     crate::execution::gates::pulse::spawn_sweep_watchdog(
@@ -888,8 +748,6 @@ mod tests {
         assert_eq!(next.minute(), 30);
     }
 
-    // ---- Fire path -------------------------------------------------------
-
     const SCHEDULE_RECIPE_YAML: &str = r#"cairnVersion: 1
 name: Nightly
 trigger: schedule
@@ -939,10 +797,6 @@ edges:
         .build()
     }
 
-    /// The scheduler's supply wake hangs off the credential store's change
-    /// listener. If adding an account did not notify it, a node held for a
-    /// provider limit would wait for its reset although an account that can
-    /// serve it now exists.
     #[tokio::test]
     async fn adding_an_account_notifies_supply_changed() {
         use crate::credentials::{ApiProvider, ProviderAuth};
@@ -991,9 +845,6 @@ edges:
         }
     }
 
-    /// Two recipes tied at the same fire instant are BOTH due at a wake at or
-    /// after that instant — the fix for the single-`soonest` starvation bug.
-    /// Neither is due before the instant.
     #[test]
     fn due_at_fires_every_tied_recipe() {
         let fire = Utc::now();
@@ -1062,9 +913,6 @@ edges:
         );
     }
 
-    /// Same-id scheduled recipes in different local projects (both routing to the
-    /// private DB) must read their OWN last fire, not each other's — the fix for
-    /// the cross-project interval-dedupe collision.
     #[tokio::test]
     async fn last_scheduled_fire_is_scoped_per_project() {
         let db = cairn_core_base::storage::migrated_test_db("scheduler-dedupe.db").await;
@@ -1096,10 +944,6 @@ edges:
         assert_eq!(last_scheduled_fire(&orch, &rb).await, Some(2000));
     }
 
-    /// A single fire creates a fresh issue, starts its execution stamped
-    /// `triggered_by = 'schedule'` with the issue attached, creates jobs, and —
-    /// via the executions-table dedupe — pushes the next computed fire into the
-    /// future so the same schedule never double-fires.
     #[tokio::test]
     async fn fire_creates_issue_and_schedule_execution() {
         let db = cairn_core_base::storage::migrated_test_db("scheduler-fire.db").await;
@@ -1140,7 +984,6 @@ edges:
 
         fire_scheduled_recipe(&orch, &recipe).await.unwrap();
 
-        // A new issue exists.
         let issue_count = orch
             .db
             .local
@@ -1149,7 +992,6 @@ edges:
             .unwrap();
         assert_eq!(issue_count, Some(1));
 
-        // An execution exists with the issue attached and the schedule stamp.
         let (exec_issue, triggered_by) = orch
             .db
             .local
@@ -1170,7 +1012,6 @@ edges:
         );
         assert_eq!(triggered_by, "schedule");
 
-        // Jobs were created from the recipe's agent node.
         let job_count = orch
             .db
             .local
@@ -1179,8 +1020,6 @@ edges:
             .unwrap();
         assert!(job_count.unwrap_or(0) >= 1, "the agent node produced a job");
 
-        // No double fire: the executions-table dedupe now returns a last-fired
-        // time, and the next computed fire is strictly in the future.
         let last = last_scheduled_fire(&orch, &recipe).await;
         assert!(last.is_some(), "the fire is recorded for dedupe");
         let next = calculate_next_fire(&recipe.schedule_config, &get_timezone(), last)

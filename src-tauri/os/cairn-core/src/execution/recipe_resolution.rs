@@ -1,26 +1,3 @@
-//! Which recipe an execution create starts, and why.
-//!
-//! One rule: if no recipe is named, Cairn chooses. A named recipe is honoured
-//! exactly, never substituted. An unnamed one is answered by the recipe
-//! chooser installed in this seam, if one decides, else by the workspace
-//! setting `defaultRecipe`, else by the pack's planned recipe `build`
-//! (`Settings::default_recipe_id`).
-//!
-//! A recipe's former name ([`FORMER_RECIPE_NAMES`]) that no file answers is
-//! carried out as the recipe it names now, and the reply's first line says so
-//! (tenet 1463). The resolution row's `reason` records the name used, so how
-//! often a former name is still filed is a count over `recipe_resolutions`.
-//!
-//! Nothing is installed in the seam. The judgment thread installs a chooser
-//! only once it has measured one on the records every resolution leaves
-//! (`recipe_resolutions`, tenets 1222 and 1243); until then the default is
-//! the only answerer, and the reply says so. A chooser can also be installed
-//! in shadow, where its pick is recorded beside what ran without deciding
-//! anything, so it can be measured before it is trusted.
-//!
-//! Issue create, an executions append and the route dispatcher all resolve
-//! here, so the reply and the record never differ between them.
-
 use std::sync::Arc;
 
 use cairn_db::turso::params;
@@ -30,7 +7,6 @@ use sha2::{Digest, Sha256};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// A recipe the creator could have started, as its author described it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecipeCandidate {
     pub id: String,
@@ -38,21 +14,16 @@ pub struct RecipeCandidate {
     pub description: Option<String>,
 }
 
-/// What a chooser reads about the issue the execution is for.
 #[derive(Debug, Clone, Default)]
 pub struct IssueFacts {
     pub title: String,
     pub description: Option<String>,
     pub labels: Vec<String>,
-    /// The parent's canonical URI, issue or thread.
     pub parent: Option<String>,
 }
 
 pub struct ChooserInput<'a> {
     pub issue: &'a IssueFacts,
-    /// The recipes this creator may start here, with their descriptions
-    /// (tenet 1328: users' own options as described, nothing keyed to a
-    /// built-in name).
     pub candidates: &'a [RecipeCandidate],
 }
 
@@ -62,7 +33,6 @@ pub enum ChooserVerdict {
         recipe: String,
         reason: String,
         confidence: Option<f64>,
-        /// The answerer: a rule's name, or `decide:<model>@<question-version>`.
         measured_by: String,
     },
     Abstain {
@@ -71,17 +41,11 @@ pub enum ChooserVerdict {
     },
 }
 
-/// Chooses a recipe for an execution whose creator named none.
-///
-/// A chooser answered by a model reads the issue's own text, so every endpoint
-/// serving it must be zero-data-retention (tenet 1329). Its confidence is
-/// `decide`'s published formula (cairn/5056), never a model's self-report.
 #[async_trait::async_trait]
 pub trait RecipeChooser: Send + Sync {
     async fn choose(&self, input: ChooserInput<'_>) -> ChooserVerdict;
 }
 
-/// A chooser in the seam, and whether its pick decides or is only recorded.
 #[derive(Clone)]
 pub struct InstalledChooser {
     pub chooser: Arc<dyn RecipeChooser>,
@@ -107,8 +71,6 @@ impl RecipeSource {
     }
 }
 
-/// What the installed chooser said, whether or not it decided. `recipe` is
-/// `None` for an abstain, and for a pick outside the candidate set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChooserOpinion {
     pub recipe: Option<String>,
@@ -121,16 +83,12 @@ const NAMED_BY_CREATOR: &str = "named by creator";
 const DEFAULT_SETTING: &str = "defaultRecipe setting";
 const DEFAULT_UNSET: &str = "defaultRecipe unset";
 
-/// Pack recipes renamed, as (former name, current name). From
-/// [`RECIPES_RENAMED_ON`] the planned recipe is `build` and the unplanned one
-/// `chore` (tenet 1526); the unplanned recipe's former name, `build`, cannot be
-/// redirected because it now names the planned one.
+// WHY: `chore` has no entry: its former name, `build`, now names the planned
+// recipe and cannot redirect.
 pub const FORMER_RECIPE_NAMES: &[(&str, &str)] = &[("planbuild", "build")];
 
-/// The day the planned recipe took the name `build`.
 pub const RECIPES_RENAMED_ON: &str = "2026-12-11";
 
-/// The current name of a recipe filed under its former name, ignoring case.
 pub fn current_recipe_name(id: &str) -> Option<&'static str> {
     FORMER_RECIPE_NAMES
         .iter()
@@ -138,8 +96,6 @@ pub fn current_recipe_name(id: &str) -> Option<&'static str> {
         .map(|(_, current)| *current)
 }
 
-/// The recipe a filing named, resolved to its file's id. `former_name` is the
-/// name the filer used when it was a former name carried to `id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FiledRecipe {
     pub id: String,
@@ -155,8 +111,6 @@ impl FiledRecipe {
     }
 }
 
-/// The default an unnamed start falls back to, and whether the workspace set
-/// it or it is the shipped one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultRecipe {
     pub id: String,
@@ -171,12 +125,9 @@ pub struct RecipeResolution {
     pub measured_by: String,
     pub confidence: Option<f64>,
     pub abstain_reason: Option<String>,
-    /// `None` while no chooser is installed.
     pub chooser: Option<ChooserOpinion>,
-    /// Sorted by id.
     pub candidates: Vec<RecipeCandidate>,
     pub candidates_hash: String,
-    /// The former name the filer or `defaultRecipe` used, carried to `recipe`.
     pub former_name: Option<String>,
 }
 
@@ -196,8 +147,6 @@ impl RecipeResolution {
         }
     }
 
-    /// The reply's opening line when a former name was carried to its current
-    /// recipe; `None` otherwise.
     pub fn renamed_line(&self) -> Option<String> {
         let former = self.former_name.as_deref()?;
         let whose = match self.source {
@@ -211,7 +160,6 @@ impl RecipeResolution {
         ))
     }
 
-    /// The reply's first line: the recipe, and what decided it.
     pub fn line(&self) -> String {
         let why = match self.source {
             RecipeSource::Named => "named".to_string(),
@@ -236,19 +184,6 @@ impl RecipeResolution {
     }
 }
 
-/// The filing reply's line under the recipe line: what the recipe hands off
-/// when it ends, read from its nodes, then the pack's `report` recipe as the
-/// alternative for a result that should not become a PR (unless this recipe
-/// already ends in a report), and where this project defines a recipe of
-/// another shape. A creator who wanted no PR learns here that one is coming,
-/// before it is published.
-///
-/// Two rules decide what counts:
-/// - any `pr` node publishes a PR when its step runs, whatever follows it
-///   (build reviews after its PR opens);
-/// - an artifact is a handoff only when nothing leaves it and some step writes
-///   it through its `context-out` (an intermediate artifact that feeds a later
-///   step, a living doc, or a literal input is not a handoff).
 pub(crate) fn recipe_end_line(recipe: &crate::models::RecipeSnapshot, project_key: &str) -> String {
     use crate::models::{RecipeNodeType, CONTEXT_OUT_HANDLE};
     let mut ends: Vec<String> = Vec::new();
@@ -296,8 +231,6 @@ pub(crate) fn recipe_end_line(recipe: &crate::models::RecipeSnapshot, project_ke
     }
 }
 
-/// The sha256 of the candidates as stored, so the hash addresses exactly the
-/// option set a resolution chose among.
 pub fn candidates_hash(candidates: &[RecipeCandidate]) -> String {
     let mut sorted = candidates.to_vec();
     sorted.sort_by(|a, b| a.id.cmp(&b.id));
@@ -358,13 +291,6 @@ fn opinion_of(verdict: ChooserVerdict, candidates: &[RecipeCandidate]) -> Choose
     }
 }
 
-/// The decision itself, apart from where its inputs come from.
-///
-/// `named` is the creator's recipe already resolved to its file's id;
-/// `verdict` is the installed chooser's answer and whether it decides;
-/// `default_loads` turns the default's id into the id of a recipe that
-/// starts in this project (a former name to its current recipe), or says why
-/// it does not.
 fn settle(
     named: Option<FiledRecipe>,
     mut candidates: Vec<RecipeCandidate>,
@@ -465,16 +391,12 @@ fn settle(
     Ok(defaulted)
 }
 
-/// Resolve the recipe an execution create for `issue` starts in `project_id`.
 pub(crate) async fn resolve_execution_recipe(
     orch: &Orchestrator,
     project_id: &str,
     issue: &IssueFacts,
     named: Option<&str>,
 ) -> Result<RecipeResolution, String> {
-    // The candidate set is recorded on every row, named ones too. A listing
-    // that fails records an empty set rather than refusing a start that
-    // needs no listing.
     let candidates: Vec<RecipeCandidate> = orch
         .list_picker_recipes(project_id)
         .unwrap_or_else(|error| {
@@ -522,7 +444,6 @@ pub(crate) async fn resolve_execution_recipe(
     })
 }
 
-/// The issue facts a chooser reads, from the issue's row.
 pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFacts, String> {
     let issue_id = issue_id.to_string();
     db.read(|conn| {
@@ -586,12 +507,9 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
     .map_err(|error| error.to_string())
 }
 
-/// Who filed an execution, for the record: a person naming a recipe is a
-/// stronger label than a coordinator passing its default through.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CreatorKind {
     Cli,
-    /// The operator, from the desktop composer.
     Desktop,
     Thread,
     Agent,
@@ -616,7 +534,6 @@ impl CreatorKind {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResolutionCreator {
     pub kind: CreatorKind,
-    /// The filing node's or thread's canonical URI.
     pub uri: Option<String>,
 }
 
@@ -642,8 +559,6 @@ impl ResolutionCreator {
         }
     }
 
-    /// The creator of a resource write: the calling thread or agent node, or
-    /// the CLI when the write carries no run.
     pub async fn of_request(
         orch: &Orchestrator,
         request: &cairn_common::protocol::CallbackRequest,
@@ -673,7 +588,6 @@ impl ResolutionCreator {
     }
 }
 
-/// Everything a resolution row records besides the resolution itself.
 pub(crate) struct ResolutionRecord<'a> {
     pub(crate) resolution: &'a RecipeResolution,
     pub(crate) project_id: &'a str,
@@ -685,8 +599,6 @@ pub(crate) struct ResolutionRecord<'a> {
     pub(crate) supersedes_execution_id: Option<&'a str>,
 }
 
-/// Write one resolution row, and its option set if this project has not
-/// recorded that set before.
 pub(crate) async fn record_resolution(
     db: &LocalDb,
     record: ResolutionRecord<'_>,
@@ -779,12 +691,6 @@ pub(crate) async fn record_resolution(
     .map_err(|error| format!("Failed to record the recipe resolution: {error}"))
 }
 
-/// The execution read's `## resolution` block: the recipe and what decided
-/// it, who filed it, what the recipe ends in, the model each agent step would
-/// pick when it was filed, and every live edit to an agent since. Empty for an
-/// execution created before resolutions were recorded, or by the composer.
-/// The issue-filing reply is one sentence, so this is where its reader finds
-/// the rest.
 pub async fn resolution_block(
     conn: &cairn_core_base::storage::TrackedConnection,
     execution_id: &str,
@@ -840,9 +746,6 @@ pub async fn resolution_block(
     block
 }
 
-/// What the recipe ends in (`recipe_end_line`) and, one line per agent step,
-/// the model it would pick when the execution was filed, from the stored
-/// preview. `None` when the snapshot cannot be read.
 async fn filed_shape(
     conn: &cairn_core_base::storage::TrackedConnection,
     execution_id: &str,
@@ -932,7 +835,6 @@ async fn stored_resolution_line(
     Some(format!("{} · filed by {by}", resolution.line()))
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 #[cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub mod testing {
@@ -942,9 +844,6 @@ pub mod testing {
     }
 }
 
-/// Resolution and chooser rules, tested without the resource surface. The
-/// filing doors (`write` to an issue's executions) are tested in cairn-resources'
-/// `tests/main/from_core/recipe_resolution.rs`.
 #[cfg(test)]
 mod tests {
     pub use super::testing::*;
@@ -1041,9 +940,6 @@ mod tests {
         let opinion = resolved.chooser.unwrap();
         assert_eq!(opinion.recipe, None);
     }
-    /// A chooser in shadow decides nothing, but its pick is recorded beside
-    /// what ran, a named start's included, so an override is a row where the
-    /// two differ.
     #[test]
     fn a_shadow_chooser_is_recorded_beside_what_ran() {
         let unnamed = settle(
@@ -1085,8 +981,6 @@ mod tests {
         edited[0].description = Some("plan, then build, then review".into());
         assert_ne!(candidates_hash(&candidates()), candidates_hash(&edited));
     }
-    /// A default that is a former recipe name loads as its current recipe; the
-    /// row's reason records the name, and the reply opens with the mapping.
     #[test]
     fn a_former_name_as_default_is_carried_to_its_current_recipe_and_said() {
         let resolved = settle(None, candidates(), None, set("PlanBuild"), |id| {
@@ -1103,7 +997,6 @@ mod tests {
             .unwrap()
             .starts_with("Filed on `build`: `PlanBuild` is its former name, which the workspace setting defaultRecipe still names"));
 
-        // Unset, the default is the planned recipe and says it was not set.
         let shipped = settle(None, candidates(), None, unset(), loads).unwrap();
         assert_eq!(shipped.recipe, "build");
         assert_eq!(shipped.measured_by, "defaultRecipe unset");

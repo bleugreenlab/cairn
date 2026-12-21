@@ -1,43 +1,25 @@
-//! The runtime's calls into [`cairn_models::claude::feeds`], which keeps live
-//! Claude processes on their account's current credential. Everything that
-//! decides what to push, and when, is the facet's; this file only hands it
-//! the orchestrator as its `ModelHost` and the installed `Subscriptions`.
-//!
-//! A process joins the coordinator at launch (`backends/claude.rs` stores the
-//! registration on its `RunHandle`) and leaves it when the handle leaves the
-//! process registry.
-
 use cairn_models::claude::feeds::ClaudeCredentialFeeds;
 
 use super::Orchestrator;
 
 impl Orchestrator {
-    /// The coordinator every live Claude process on a managed account is
-    /// registered with.
     pub(crate) fn claude_feeds(&self) -> &ClaudeCredentialFeeds {
         &self.claude_feeds
     }
 
-    /// A live process was refused with a 401. Blocking.
     pub(crate) fn claude_credential_rejected(&self, run_id: &str) {
         self.claude_feeds
             .rejected(self, self.subscriptions(), run_id);
     }
 
-    /// A live process confirmed it now holds `generation`.
     pub(crate) fn claude_credential_acknowledged(&self, run_id: &str, generation: u64) {
         self.claude_feeds.acknowledged(run_id, generation);
     }
 
-    /// Renew what is close to expiry and bring every live process up to date.
-    /// Blocking.
     pub(crate) fn sweep_claude_credentials(&self) {
         self.claude_feeds.sweep(self, self.subscriptions());
     }
 
-    /// Renew every ChatGPT login idle long enough that its refresh token could
-    /// lapse unspent. Codex sessions ask for renewals themselves, so there is
-    /// no live process to push to. Blocking.
     pub(crate) fn keep_codex_logins_alive(&self) {
         let renewed = self.subscriptions().renew_codex_credentials(self);
         if !renewed.is_empty() {
@@ -45,12 +27,10 @@ impl Orchestrator {
         }
     }
 
-    /// A credential was published in this process. Never blocks.
     pub(crate) fn claude_credentials_published(&self) {
         self.claude_feeds.published();
     }
 
-    /// Once, at startup, before sessions launch.
     pub(crate) fn migrate_claude_homes(&self) {
         self.claude_feeds.migrate_homes(self, self.subscriptions());
     }
@@ -78,7 +58,6 @@ mod tests {
     const RUN: &str = "run-live";
     const HOUR_MS: i64 = 60 * 60 * 1000;
 
-    /// Every generation pushed into one fake process.
     type Pushes = Arc<Mutex<Vec<u64>>>;
 
     struct RecordingControl(Pushes);
@@ -119,8 +98,6 @@ mod tests {
         chrono::Utc::now().timestamp_millis()
     }
 
-    /// An orchestrator renewing through [`RotatingClaude`], with one managed
-    /// Claude account on generation 1.
     async fn orchestrator() -> (Orchestrator, String) {
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");
@@ -164,9 +141,6 @@ mod tests {
         pushes.lock().unwrap().clone()
     }
 
-    /// The wiring, not the rule (the facet's tests cover that): a process
-    /// registered through its `RunHandle` is pushed when the orchestrator
-    /// publishes, and stops being fed once it leaves the process registry.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_process_is_fed_while_its_handle_is_registered() {
         let (orch, account) = orchestrator().await;
@@ -186,7 +160,6 @@ mod tests {
             .register_process(RUN.into(), handle)
             .unwrap();
 
-        // Publishes through the orchestrator's `ModelHost::credentials_published`.
         RotatingClaude::rotate(&orch, &account);
         let deadline = Instant::now() + Duration::from_secs(5);
         while pushed(&pushes).is_empty() {

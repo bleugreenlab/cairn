@@ -1,5 +1,3 @@
-//! Runner-local ownership of remote configured checks across a runner restart.
-//! A terminal durable decision precedes cancellation or acknowledgement.
 use super::*;
 use crate::execution::cache::ObservationWriteError;
 use cairn_core_base::storage::{check_lane_adoptions as store, LocalDb};
@@ -8,11 +6,6 @@ use cairn_fleet::execution_lifetime::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// How long a retained remote check result waits before retrying a durable
-/// write the store did not commit for a transient reason. The result stays
-/// held (no acknowledgement, no cancellation) until the same write commits; a
-/// write refused outright settles the claim `lost` instead. Test builds keep the interval
-/// short so a recovered store is observed promptly rather than waited out.
 #[cfg(not(test))]
 pub(crate) const RETAINED_RESULT_RETRY: Duration = Duration::from_secs(5);
 #[cfg(test)]
@@ -29,7 +22,6 @@ pub(super) struct CheckAdoptions {
     pub(super) claims: HashMap<RequestIdentity, store::Claim>,
     held: HashMap<RequestIdentity, UnboundResult>,
     received: HashSet<RequestIdentity>,
-    /// Current-incarnation non-coalesced writes have no leader publication task.
     direct: HashMap<RequestIdentity, Option<u64>>,
     terminal: HashSet<RequestIdentity>,
     settling: HashSet<RequestIdentity>,
@@ -75,8 +67,6 @@ struct CheckConsumerIdentity {
     consumer_ref: String,
 }
 
-/// Follows one live consumer from its result through projection and delivery.
-/// The physical publication state is shared; this lifetime is not.
 pub(crate) struct CheckConsumerGuard {
     fleet: Fleet,
     identity: CheckConsumerIdentity,
@@ -84,8 +74,6 @@ pub(crate) struct CheckConsumerGuard {
 }
 
 impl CheckConsumerGuard {
-    /// The durable request driver now owns delivery, even if its current task is dropped.
-    /// This transfers custody without delivering or authorizing an acknowledgement.
     pub(crate) fn transfer_to_durable_driver(&self) {
         self.settled.store(true, Ordering::Release);
     }
@@ -215,7 +203,6 @@ impl Fleet {
             );
     }
 
-    /// The adoption mutation gate orders this lookup with registration.
     pub(super) fn requested_subscribers(&self, row_id: &str) -> Vec<RequestIdentity> {
         self.check_adoptions
             .lock()
@@ -229,9 +216,6 @@ impl Fleet {
             .collect()
     }
 
-    /// A queued withdrawal already holds the adoption mutation gate and
-    /// has durably recorded the cancellation. Mark that exact pending
-    /// waiter before a shared grant can copy it into the durable ledger.
     pub(super) fn retire_queued_adoption_consumer(&self, subscriber: &RequestIdentity) {
         let mut state = self.check_adoptions.lock().unwrap();
         let Some(consumer) = state.subscriber_consumers.get(subscriber).cloned() else {
@@ -378,8 +362,6 @@ impl Fleet {
         .await
     }
 
-    /// The caller owns the mutation gate and decides whether this is lifetime
-    /// cleanup or an authoritative withdrawal of a superseded purpose.
     async fn withdraw_check_consumer_locked(
         &self,
         db: Arc<LocalDb>,
@@ -443,11 +425,6 @@ impl Fleet {
         Ok(())
     }
 
-    /// A result held for an adopter waits for that adopter to bind it. Once
-    /// the last adopter has withdrawn, nothing ever will, and the machine keeps
-    /// the result (and blocks its own update) until it is acknowledged. The
-    /// result goes back to the adoption queue, which records it from the
-    /// claim's own contract or settles the claim, and acknowledges it either way.
     fn reoffer_unowned_held_result(&self, identity: &RequestIdentity) {
         if self.adoption_owner(identity).is_some() {
             return;
@@ -473,8 +450,6 @@ impl Fleet {
         }
     }
 
-    /// Every check-request consumer that still owns a claim reloaded at boot:
-    /// the ones whose request must still be open for anything to adopt them.
     pub(crate) fn reloaded_request_adopters(&self) -> Vec<store::Waiter> {
         let state = self.check_adoptions.lock().unwrap();
         state
@@ -515,8 +490,6 @@ impl Fleet {
                 .is_some_and(|claim| claim.executor_id == executor)
     }
 
-    /// Receipt proves physical completion, not publication or consumer delivery.
-    /// Queue the durable writer independently of the submitting future's lifetime.
     pub(super) fn receive_direct_check_result(&self, identity: &RequestIdentity, executor: &str) {
         self.acknowledge_settled_result(executor, identity);
         let first = {
@@ -635,8 +608,6 @@ impl Fleet {
         })
     }
 
-    /// Production links wait here before attach/Ready, so ownership is known
-    /// before any resent result or opening account can be ingested.
     pub async fn await_restart_adoptions_loaded(&self) {
         self.await_purpose_debts_loaded().await;
     }
@@ -745,14 +716,10 @@ impl Fleet {
         }
     }
 
-    /// Called synchronously from result ingest as well as the durable adoption
-    /// router. Holding here is essential: resends precede the opening snapshot,
-    /// but the asynchronous router need not have read its store by that snapshot.
     pub(crate) fn hold_check_adoption(&self, mut result: UnboundResult) {
         let key = (result.request_id.clone(), result.attempt_id.clone());
-        // The link delivering an adopted result may be newer than the one the
-        // work was granted on, and may speak a newer protocol after an update;
-        // the work ran at the version its grant recorded.
+        // WHY: the delivering link may be newer than the one the work was granted on and speak a
+        // newer protocol after an update; the work ran at the version its grant recorded.
         let granted_protocol = self
             .check_adoptions
             .lock()
@@ -793,9 +760,6 @@ impl Fleet {
         }
     }
 
-    /// Bind a previous runner's granted execution, without Offer or Granted.
-    /// The caller installs its deferred acknowledgement before entering and
-    /// keeps it until the observation and claim have both committed.
     pub(crate) async fn bind_adopted(
         &self,
         identity: RequestIdentity,
@@ -848,8 +812,6 @@ impl Fleet {
         executed
     }
 
-    /// The caller holds the claim-state lock, after committing this exact
-    /// attempt's disposition. Sibling claims keep their request-level fence.
     fn take_settled_check_acks(
         &self,
         state: &CheckAdoptions,
@@ -870,15 +832,11 @@ impl Fleet {
         if state.claims.keys().any(|key| key.0 == identity.0) {
             deferred.entry(identity.0.clone()).or_default();
         } else if let Some(pending) = deferred.remove(&identity.0) {
-            // A failed grant can leave a sibling receipt without a claim. Once
-            // the last claim settles, no durable check debt fences that receipt.
             delivered.extend(pending);
         }
         delivered
     }
 
-    /// The caller has already durably recorded loss. End any remaining work
-    /// and release any retained result, then let the cadence's one waiter settle.
     pub(crate) fn cancel_adopted(&self, request_id: &str, attempt_id: &str, executor_id: &str) {
         let key = (request_id.to_owned(), attempt_id.to_owned());
         let (held, waiter, ended, mut delivered) = {
@@ -1085,8 +1043,6 @@ impl Fleet {
         };
         let fleet = self.clone();
         let key = key.clone();
-        // Freeze the authoritative account/removal/overlap evidence once.
-        // Retry only its persistence; elapsed time never becomes death evidence.
         let runtime = fleet
             .host_runtime
             .clone()
@@ -1114,8 +1070,6 @@ impl Fleet {
                                     })
                                     .cloned()
                                     .collect();
-                                // A lost row can disappear from boot's open-claim
-                                // scan. Its repair citation must already be durable.
                                 crate::execution::checks_main::record_adoption_interruptions(
                                     &db, &claim, &checks,
                                 )
@@ -1175,8 +1129,6 @@ impl Fleet {
         );
     }
 
-    /// Caller holds the mutation gate from before coalescing admission, so a
-    /// recorder cannot acknowledge an execution while its new join is persisting.
     pub(super) async fn register_check_join_locked(
         &self,
         physical: &RequestIdentity,
@@ -1223,8 +1175,6 @@ impl Fleet {
             updated_ms: unix_time_ms() as i64,
         };
         let physically_persisted = durable || !matches!(claim.state.as_str(), "" | "template");
-        // A template is held in memory only; its grant commits all pending
-        // joins atomically with the physical row before sending Granted.
         let pending_template = self
             .check_adoptions
             .lock()
@@ -1287,8 +1237,6 @@ impl Fleet {
         self.maybe_finish_check_locked(&db, &claim).await
     }
 
-    /// The durable state of one consumer of a physical lane, or `None` when the
-    /// store is not attached or holds no such consumer.
     pub(crate) async fn check_consumer_state(
         &self,
         identity: &RequestIdentity,
@@ -1402,8 +1350,6 @@ impl Fleet {
         }
         let key = (claim.request_id.clone(), claim.attempt_id.clone());
         if !complete {
-            // An empty coalescing tombstone remains joinable until its leader
-            // publishes. Consumer withdrawal alone cannot end its physical claim.
             let ready = {
                 let state = self.check_adoptions.lock().unwrap();
                 state.terminal.contains(&key)
@@ -1560,8 +1506,6 @@ impl Fleet {
         self.purpose_quiesced.notify_waiters();
     }
 
-    /// Prior-runner claims remain debt until their recorder commits or loss is
-    /// durable; an account alone cannot release that gate ahead of its write.
     pub(super) fn protected_check_claims(&self, executor_id: &str) -> HashSet<RequestIdentity> {
         self.check_claims_for_machine(executor_id)
             .into_iter()
@@ -1805,8 +1749,6 @@ pub(super) async fn preload(state: &Arc<Mutex<CheckAdoptions>>, db: &Arc<LocalDb
     }
 }
 
-/// A grant is authoritative even if the asynchronous purpose journal had not
-/// flushed before the previous runner stopped.
 pub(super) fn purpose_rows(state: &Arc<Mutex<CheckAdoptions>>) -> Vec<purpose::PurposeDebtRow> {
     let state = state.lock().unwrap();
     state
@@ -2026,9 +1968,6 @@ mod tests {
             .unwrap();
     }
 
-    /// An adopted result arrives on whatever link the machine holds now,
-    /// which after an update speaks a newer protocol than the grant's. The
-    /// result records the grant's version, which only the grant kept.
     #[tokio::test]
     async fn an_adopted_result_records_the_protocol_its_grant_was_placed_at() {
         let mut claim = claim("main_cadence", "running");
@@ -2111,11 +2050,6 @@ mod tests {
         }
     }
 
-    /// A requested lane left running across a runner restart keeps printing
-    /// under the callback context the previous runner process issued. This
-    /// runner takes that output rather than refusing it, since a refusal is
-    /// what ends the command on the executor, and the lane's own exit then
-    /// reaches the request through its adoption.
     #[tokio::test]
     async fn a_requested_lane_printing_under_the_previous_runners_context_records_its_verdict() {
         use cairn_common::executor_protocol::{RunnerCallback, RunnerCallbackResult};
@@ -2311,7 +2245,6 @@ mod tests {
         physical.recording_plans = vec![serde_json::json!({"fixture": true}); 3];
         let (fleet, db, mut remote) = fixture(physical.clone()).await;
         let key = identity(&physical);
-        // A check request owns its lane across a restart on its own.
         assert_eq!(
             fleet.adoption_owner(&key),
             Some(AdoptionOwner::CheckRequest)
@@ -2384,8 +2317,6 @@ mod tests {
 
     #[tokio::test]
     async fn remote_check_adoption_shutdown_guard_preserves_only_adoptable_remote_work() {
-        // A merge-queue lane survives an orderly stop like a cadence lane:
-        // its request's driver adopts it after the restart.
         for consumer in ["main_cadence", "turn_end", "merge_queue"] {
             let preserved = consumer != "turn_end";
             let claim = claim(consumer, "running");
@@ -2485,8 +2416,6 @@ mod tests {
             &cairn_fleet::purpose::PurposeKey::from_persisted(source.consumer_ref),
             &old_key,
         );
-        // The withdrawn cadence waiter no longer owns the old grant; the
-        // check request still waiting on it does.
         tokio::time::timeout(Duration::from_secs(10), async {
             while fleet.adoption_owner(&old_key) != Some(AdoptionOwner::CheckRequest) {
                 tokio::task::yield_now().await;
@@ -2804,8 +2733,6 @@ mod tests {
             });
             let _ = fleet.bind_adopted(key.clone(), &source.executor_id).await;
             if durable {
-                // Drop before any returned-result checkpoint or observation. Let any
-                // withdrawal task queue behind the gate, then cross that same gate.
                 let gate = fleet.check_adoptions.lock().unwrap().mutation.clone();
                 let held = gate.lock().await;
                 drop(publication);
@@ -2834,7 +2761,6 @@ mod tests {
                     .iter()
                     .any(|frame| matches!(frame, ExecutorMessage::ResultAck { .. })));
                 drop(barrier);
-                // Only the durable driver's explicit completion may release custody.
                 fleet
                     .record_check_claim_observation(&key, "rust-tests", "observation")
                     .await
@@ -3574,8 +3500,6 @@ mod tests {
             ));
         }
         send_result(&fleet, &source);
-        // Even witnessed disappearance cannot discard a received result's
-        // durable settlement debt or authorize its acknowledgement.
         fleet.apply_executor_snapshot(
             &source.executor_id,
             generation,
@@ -3665,7 +3589,6 @@ mod tests {
             );
         };
         advance(now);
-        // A grant can still be in flight: repeated empty accounts are not death.
         apply(generation, FleetSnapshot::default());
         apply(generation, FleetSnapshot::default());
         advance(now + super::super::rollout::UNMEASURED_HOLD_MS);
@@ -3681,8 +3604,6 @@ mod tests {
                 ..FleetSnapshot::default()
             },
         );
-        // A solicited response was not composed by the ordered publisher and
-        // cannot overwrite the witness or establish absence.
         fleet.handle_executor_message(
             &source.executor_id,
             generation,
@@ -3693,12 +3614,9 @@ mod tests {
             },
         );
         assert!(fleet.check_claim(&key).is_some());
-        // A dead link's late account cannot erase the current grant witness.
         apply(generation.saturating_sub(1), FleetSnapshot::default());
         assert!(fleet.check_claim(&key).is_some());
         assert!(take_frames(&mut remote).is_empty());
-        // Bounded display history may outlive a vanished grant. It must not
-        // erase the causal witness when that history subsequently ages out.
         apply(
             generation,
             FleetSnapshot {
@@ -3758,7 +3676,6 @@ mod tests {
             );
             fleet.account_check_claims(&source.executor_id, generation, true, &empty, &empty);
             fleet.account_check_claims(&source.executor_id, generation + 1, false, &empty, &empty);
-            // A retained/listed grant is protected even if completion also appears.
             fleet.account_check_claims(&source.executor_id, generation + 1, true, &listed, &listed);
             assert!(fleet.check_claim(&key).is_some());
             assert!(take_frames(&mut remote).is_empty());
@@ -3795,8 +3712,6 @@ mod tests {
                 }
                 let gate = fleet.check_adoptions.lock().unwrap().mutation.clone();
                 let mutation = gate.lock().await;
-                // No request marker exists here: the exact live claims must
-                // restore it before either retained Result can be released.
                 assert!(!fleet.deferred_acks.lock().unwrap().contains_key(&key.0));
                 send_result(&fleet, &source);
                 send_result(&fleet, &sibling);
@@ -3862,8 +3777,6 @@ mod tests {
                         .len(),
                     2
                 );
-                // Recorded completion releases only its own attempt too, rather
-                // than stranding it behind a sibling's still-live receipt.
                 record_and_deliver(&fleet, &db, &sibling).await;
                 let acknowledgements: Vec<_> = take_frames(&mut remote)
                     .into_iter()
@@ -3884,7 +3797,6 @@ mod tests {
                         .state,
                     "recorded"
                 );
-                // Even a missing marker cannot bypass the remaining live claim.
                 fleet.deferred_acks.lock().unwrap().remove(&key.0);
                 send_result(&fleet, &newest);
                 let unclaimed_key = (key.0.clone(), "unpersisted-grant".to_owned());
@@ -3971,8 +3883,6 @@ mod tests {
                 &source,
             );
             fleet.check_leader_completed(&key);
-            // Settled only to keep this synchronous map-lifetime pin independent
-            // of the asynchronous withdrawal behavior covered above.
             guard.settled.store(true, Ordering::Release);
         }
         let state = fleet.check_adoptions.lock().unwrap();

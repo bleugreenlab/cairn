@@ -1,20 +1,3 @@
-//! Whole-machine executor leases (docs/executor.md, "Machine leases").
-//!
-//! A lease holds one executor for one holder: the acquiring job, its
-//! descendant task jobs, the `fenced_command` acts they request, and their
-//! terminals and REPLs. While a lease stands, runner placement refuses every
-//! other caller's new work on the machine with
-//! [`PlacementRejectionReason::Leased`], a wait rather than a refusal, and no
-//! resident environment is exempt. The holder's own check lanes are not its
-//! work: they never ride the lease. Inference placement evicts the machine's
-//! unpinned models at once and places none there until the lease ends.
-//!
-//! The durable record is `executor_leases`, written only through
-//! `cairn_db::storage::executor_leases`; every change writes the database
-//! first and then this module's projection, which lives inside the drain
-//! projection so attach, drain publication and the admission send read leases
-//! under the one ordering boundary they already share.
-
 use cairn_fleet::eligibility::request_jobs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,7 +18,6 @@ use cairn_fleet::leases::{
 };
 
 impl Fleet {
-    /// The machine's active lease, if one stands.
     pub fn active_lease(&self, executor_id: &str) -> Option<Arc<LeaseView>> {
         let projection = self.drain_projection.lock().unwrap();
         projection
@@ -45,7 +27,6 @@ impl Fleet {
             .cloned()
     }
 
-    /// Every active lease.
     pub fn active_leases(&self) -> Vec<Arc<LeaseView>> {
         let projection = self.drain_projection.lock().unwrap();
         projection
@@ -56,8 +37,6 @@ impl Fleet {
             .collect()
     }
 
-    /// Whether the runner is still reading leases back after a restart, during
-    /// which admission stays closed.
     pub fn leases_loading(&self) -> bool {
         self.drain_projection.lock().unwrap().leases_loading
     }
@@ -74,8 +53,6 @@ impl Fleet {
         self.stamp_drain_projection(&projection);
     }
 
-    /// Publish `view` as the machine's lease and restamp every connection;
-    /// waiting work is figured again, as for a drain.
     pub(crate) fn publish_lease(&self, view: LeaseView) {
         let mut projection = self.drain_projection.lock().unwrap();
         let executor_id = view.lease.executor_id.clone();
@@ -98,7 +75,6 @@ impl Fleet {
         self.stamp_drain_projection(&projection);
     }
 
-    /// Remove the machine's lease if it is `lease_id`, waking the work it held.
     pub(crate) fn withdraw_lease(&self, executor_id: &str, lease_id: &str) -> bool {
         let mut projection = self.drain_projection.lock().unwrap();
         if projection
@@ -125,7 +101,6 @@ impl Fleet {
         true
     }
 
-    /// The batches executing on the machine now.
     pub(crate) fn executing_on(&self, executor_id: &str) -> Vec<ExecutingCellRequest> {
         self.lock_connections()
             .get(executor_id)
@@ -133,7 +108,6 @@ impl Fleet {
             .unwrap_or_default()
     }
 
-    /// How many waiting requests the lease keeps off the machine.
     pub fn waiting_on_lease(&self, executor_id: &str) -> usize {
         self.parked_against(executor_id)
             .iter()
@@ -157,17 +131,12 @@ impl Fleet {
     }
 }
 
-/// The machine a lease address names: its stable id and public name.
 pub fn machine_of(orch: &Orchestrator, reference: &str) -> Result<(String, String), String> {
     let executor_id = super::management::resolve_executor_reference(orch, reference)?;
     let machine = super::management::public_name(orch, &executor_id);
     Ok((executor_id, machine))
 }
 
-/// The authority request a lease acquire raises: `Executor + Lease` at the
-/// machine, bound to its exact act (the machine, the asking node and the
-/// reason) for a `Once` approval, and carrying the asking run's holder facts
-/// for a standing one to bind.
 pub fn lease_request(
     orch: &Orchestrator,
     executor_id: &str,
@@ -277,7 +246,6 @@ fn record(orch: &Orchestrator, lease: &ExecutorLease, change: &str, principal: O
     );
 }
 
-/// Tell the holder something once per key.
 async fn tell(orch: &Orchestrator, lease: &ExecutorLease, key: &str, said: &str) {
     let job = lease.holder_job_id.clone();
     let key = format!("machine-lease:{key}");
@@ -309,8 +277,6 @@ async fn tell(orch: &Orchestrator, lease: &ExecutorLease, key: &str, said: &str)
 }
 
 impl Fleet {
-    /// The machine's current link generation and how many reports it has
-    /// delivered on it, or `None` while it is not attached.
     pub fn snapshot_receipt(&self, executor_id: &str) -> Option<SnapshotReceipt> {
         self.lock_connections()
             .get(executor_id)
@@ -320,11 +286,6 @@ impl Fleet {
             })
     }
 
-    /// Why the other callers' work on the lease's machine cannot be shown
-    /// finished: the machine is not attached, it has not reported twice since
-    /// the hold took effect (an admission sent just before it may not be in
-    /// the last report yet), it reports another caller's batch executing, or
-    /// an offer of another caller's work there is still out.
     pub(crate) fn foreign_work(&self, view: &LeaseView, now: u64) -> Vec<String> {
         let mut still = Vec::new();
         let executing = {
@@ -369,8 +330,6 @@ impl Fleet {
         })
     }
 
-    /// When the lease last admitted its holder's work, if since the projection
-    /// last held it.
     pub(crate) fn lease_admitted_at(&self, lease_id: &str) -> Option<u64> {
         self.drain_projection
             .lock()
@@ -381,7 +340,6 @@ impl Fleet {
     }
 }
 
-/// What keeps the lease from quiet now.
 pub async fn unquiet(orch: &Orchestrator, view: &LeaseView) -> Result<Unquiet, String> {
     Ok(Unquiet {
         batches: orch.fleet.foreign_work(view, unix_time_ms()),
@@ -395,9 +353,6 @@ pub async fn unquiet(orch: &Orchestrator, view: &LeaseView) -> Result<Unquiet, S
 }
 
 impl Fleet {
-    /// Whether the holder's own work reached the machine after the lease was
-    /// last renewed and before its deadline, or runs there having started
-    /// before the deadline.
     pub(crate) fn holder_active_before_deadline(&self, view: &LeaseView) -> bool {
         let expires_ms = view.expires_at_ms();
         let renewed_ms = u64::try_from(view.lease.renewed_at_ms).unwrap_or(0);
@@ -503,8 +458,6 @@ impl cairn_fleet::leases::LeaseMaintenance for Orchestrator {
     }
 }
 
-/// Rehydrate, retrying until it succeeds, then open admission and keep
-/// ticking. Admission stays closed while the leases are unread.
 pub fn spawn(orch: &Orchestrator) {
     orch.fleet.begin_lease_rehydration();
     let orch = orch.clone();
@@ -529,22 +482,14 @@ pub fn spawn(orch: &Orchestrator) {
 }
 
 tokio::task_local! {
-    /// The job a resident process start is made for, as its caller's own
-    /// authenticated run names it ([`Fleet::operate_residency_as`]).
     pub(crate) static CALLER_JOB: Option<String>;
 }
 
-/// The job the residency operation in progress is made for, if its caller
-/// named one.
 pub(crate) fn current_caller() -> Option<String> {
     CALLER_JOB.try_with(Clone::clone).ok().flatten()
 }
 
 impl Fleet {
-    /// [`Fleet::operate_residency`] for `caller_job`: a process it starts is
-    /// judged at placement as that job's work, whoever holds the residency it
-    /// starts in. A start with no caller is no one's work, so a lease admits
-    /// it only if nothing leases the machine.
     pub async fn operate_residency_as(
         &self,
         orch: &Orchestrator,

@@ -1,18 +1,3 @@
-//! The provider sign-in lifecycle journal, `account_credential_events`.
-//!
-//! Every door that signs a subscription account in — Settings → Providers and
-//! `cairn auth login` through the transport's invoke commands, and
-//! `cairn://models/accounts` — starts it through
-//! [`Orchestrator::start_provider_sign_in`], which records who started it
-//! before anything starts. Its terminal outcome arrives through
-//! `ModelHost::sign_in_settled`, exactly once per sign-in. The two rows are
-//! correlated by the sign-in's opaque reference, so a reader can say "the flow
-//! started by X reached outcome Y" without claiming X performed the provider's
-//! browser step.
-//!
-//! The table is append-only by trigger and private, like the authorization
-//! journal (`docs/authorization.md`).
-
 use std::sync::Arc;
 
 use cairn_common::identity::{AppearanceSnapshot, PrincipalPosition, PrincipalRef};
@@ -25,7 +10,6 @@ use cairn_models::subscription::{
 use super::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Who started a sign-in, as the door that started it resolved them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignInInitiator {
     attribution: Option<(PrincipalRef, AppearanceSnapshot)>,
@@ -37,9 +21,6 @@ impl SignInInitiator {
         self.attribution.as_ref().map(|(principal, _)| principal)
     }
 
-    /// An initiator the door authenticated. The principal must be valid as a
-    /// decision actor (an agent carries its run) and be the one the
-    /// appearance names.
     pub fn attributed(
         principal: PrincipalRef,
         appearance: AppearanceSnapshot,
@@ -60,8 +41,6 @@ impl SignInInitiator {
         })
     }
 
-    /// The truthful answer for a door whose caller carried no attributable
-    /// appearance (an anonymous local invoke). Never a door's exemption.
     pub fn unattributed() -> Self {
         Self {
             attribution: None,
@@ -70,7 +49,6 @@ impl SignInInitiator {
     }
 }
 
-/// The kind of one journal row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialEventKind {
     Started,
@@ -100,13 +78,11 @@ impl CredentialEventKind {
     }
 }
 
-/// One journal row, as a reader may see it: no appearance, no reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CredentialEvent {
     pub kind: CredentialEventKind,
     pub provider: String,
     pub account_id: Option<String>,
-    /// On a start only.
     pub initiator: Option<PrincipalRef>,
     pub failure_kind: Option<SignInFailureKind>,
     pub email: Option<String>,
@@ -118,7 +94,6 @@ fn encode(value: &impl serde::Serialize, what: &str) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| format!("{what} is not serializable: {error}"))
 }
 
-/// Record that a door started a sign-in.
 pub(crate) async fn append_started(
     db: &LocalDb,
     sign_in_ref: &str,
@@ -155,8 +130,6 @@ pub(crate) async fn append_started(
     .map_err(|error| format!("could not record the sign-in's start: {error}"))
 }
 
-/// Record how a sign-in ended. The journal's unique index refuses a second
-/// end for one sign-in.
 pub(crate) async fn append_settled(
     db: &LocalDb,
     sign_in_ref: &str,
@@ -212,9 +185,6 @@ pub(crate) async fn append_settled(
     .map_err(|error| format!("could not record the sign-in's end: {error}"))
 }
 
-/// Every row of every sign-in that touched `account_id`, oldest first. A new
-/// account's start row precedes its id, so rows are gathered by the sign-in
-/// references the account appears under.
 pub(crate) async fn history_for_account(
     db: &LocalDb,
     account_id: &str,
@@ -298,12 +268,6 @@ pub(crate) async fn request_sign_in_settlement(
 }
 
 impl Orchestrator {
-    /// Start signing a subscription account in: the one entry every door uses.
-    ///
-    /// Records who started it first, under a reference minted here, and starts
-    /// nothing if that cannot be recorded: a credential-bearing act with no
-    /// provenance is not one this install performs. The flow's end is recorded
-    /// when the subscription mechanics report it.
     pub async fn start_provider_sign_in(
         &self,
         provider: RoutedProvider,
@@ -357,8 +321,6 @@ impl Orchestrator {
             .await
     }
 
-    /// Record a sign-in's end. Never the reason anything fails: a missing row
-    /// is a real gap, so it is logged at warn.
     pub(crate) fn record_sign_in_settled(
         &self,
         sign_in_ref: &str,
@@ -382,7 +344,6 @@ impl Orchestrator {
         }
     }
 
-    /// The sign-in history of one account, oldest first.
     pub async fn account_sign_in_history(
         &self,
         account_id: &str,
@@ -499,8 +460,6 @@ mod tests {
         assert_eq!(count(&db).await, 2);
     }
 
-    /// The database itself holds the attribution and reason rules, whatever a
-    /// writer does.
     #[tokio::test]
     async fn the_schema_holds_attribution_and_reason_rules() {
         let db = cairn_core_base::storage::migrated_test_db("account-events-checks.db").await;
@@ -522,7 +481,6 @@ mod tests {
             ];
             async move { db.execute(sql, values).await }
         };
-        // Both-or-neither.
         assert!(insert("sign_in_started", Some("{}"), None, None)
             .await
             .is_err());
@@ -533,11 +491,9 @@ mod tests {
             .await
             .is_ok());
         assert!(insert("sign_in_started", None, None, None).await.is_ok());
-        // Only a start names an initiator.
         assert!(insert("sign_in_cancelled", Some("{}"), Some("{}"), None)
             .await
             .is_err());
-        // A failure says why, from the closed set; nothing else does.
         assert!(insert("sign_in_failed", None, None, None).await.is_err());
         assert!(insert("sign_in_failed", None, None, Some("it broke"))
             .await

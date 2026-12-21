@@ -18,8 +18,6 @@ const RUN: &str = "run-1";
 const TURN: &str = "turn-1";
 const TOOL_USE: &str = "toolu-run";
 
-/// A live run on an `ask` fence whose provider turn is open, and one bound
-/// batch context carrying its `run` call.
 async fn fence_orchestrator(with_process: bool) -> Orchestrator {
     fence_orchestrator_for(
         with_process,
@@ -28,7 +26,6 @@ async fn fence_orchestrator(with_process: bool) -> Orchestrator {
     .await
 }
 
-/// [`fence_orchestrator`] whose bound `run` call is `payload`.
 async fn fence_orchestrator_for(with_process: bool, payload: serde_json::Value) -> Orchestrator {
     let orch = test_orchestrator().await;
     seed_allow_all_permission(&orch).await;
@@ -104,8 +101,6 @@ fn no_path_rerun() -> CrossingRerun {
     }
 }
 
-/// Raise the sandbox denial the executor relays, and wait until its
-/// permission row exists.
 async fn raise(orch: &Orchestrator) -> tokio::task::JoinHandle<RunnerCallbackResult> {
     raise_denial(orch, "/etc/hosts", CrossingAccess::Write).await
 }
@@ -184,8 +179,6 @@ async fn turn_count(orch: &Orchestrator) -> i64 {
         .unwrap()
 }
 
-/// Close the handoff ten seconds into the inline wait, the way `close`
-/// would, and return what the executor's callback was answered with.
 async fn close_mid_wait(orch: &Orchestrator, close: impl FnOnce(&Fleet)) -> RunnerCallbackResult {
     let task = raise(orch).await;
     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -213,9 +206,6 @@ async fn assert_withdrawn_with(orch: &Orchestrator, cause: &str) {
     );
 }
 
-/// Acceptance 1: with no closure and no answer, the inline budget expires,
-/// the executor is answered with the suspend marker, the turn is parked, and
-/// exactly one permission exists.
 #[tokio::test(start_paused = true)]
 async fn executor_fence_wait_suspends_with_the_marker_and_raises_one_permission() {
     let orch = fence_orchestrator(true).await;
@@ -237,8 +227,6 @@ async fn relayed_batch_denial_during_park_grace_continues_the_original_call() {
     assert_eq!(task.await.unwrap(), RunnerCallbackResult::Suspended);
     assert!(orch.park_slots.armed(RUN));
 
-    // Keep Tokio from automatically advancing the grace timer while the
-    // database resolves the permission. The callback has already returned.
     let answer = async {
         let (request_id, status, _) = permission(&orch).await;
         assert_eq!(status, "pending");
@@ -261,7 +249,6 @@ async fn relayed_batch_denial_during_park_grace_continues_the_original_call() {
     assert_eq!(turn_count(&orch).await, 2, "the answer minted a successor");
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    // Wait at the observable boundary, not for an assumed disk-write delay.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let result = orch
@@ -335,10 +322,6 @@ async fn a_batch_denial_with_no_storable_result_settles_its_successor() {
     assert!(delivered.lock().unwrap().is_empty());
 }
 
-/// The executor's denylist is the executor's: a key on a remote machine is
-/// on no list this runner holds, so the operator gate cannot rest on the
-/// runner's list. The relayed read carries the sensitive-read kind through
-/// the stored prompt, and that is what refuses an agent's own allow.
 #[tokio::test(start_paused = true)]
 async fn a_relayed_read_of_a_key_only_the_executor_denies_cannot_be_self_approved() {
     let orch = fence_orchestrator(true).await;
@@ -378,8 +361,6 @@ async fn a_relayed_read_of_a_key_only_the_executor_denies_cannot_be_self_approve
     task.abort();
 }
 
-/// The same refusal when the executor recovered the denied path, which on
-/// macOS is the git index lock in the cell's shared repository.
 #[tokio::test]
 async fn a_relayed_git_index_write_with_a_recovered_path_is_refused() {
     let orch = fence_orchestrator(true).await;
@@ -413,10 +394,6 @@ async fn a_relayed_git_index_write_with_a_recovered_path_is_refused() {
     assert!(!orch.park_slots.armed(RUN));
 }
 
-/// A relayed denial with no bounded rerun is answered with why, at once: a
-/// command the refusal does not recognize, with no path to approve, and a
-/// path denial from an executor too old to rerun it narrowly. No permission
-/// is raised for either, and no turn is parked.
 #[tokio::test]
 async fn a_relayed_denial_with_no_bounded_rerun_is_refused_without_a_permission() {
     let orch = fence_orchestrator(true).await;
@@ -441,8 +418,6 @@ async fn a_relayed_denial_with_no_bounded_rerun_is_refused_without_a_permission(
                 RunnerCallback::SandboxDenied {
                     runner_context_id: "ctx".into(),
                     stream_id: None,
-                    // Positional arguments make the launcher's script
-                    // unreadable, so this stays unrecognized.
                     command: " sh -c 'git mv \"$1\" b' _ a".into(),
                     cwd: "/tmp/worktree".into(),
                     denial,
@@ -454,8 +429,6 @@ async fn a_relayed_denial_with_no_bounded_rerun_is_refused_without_a_permission(
         match result {
             RunnerCallbackResult::Rejected { diagnostic } => {
                 assert!(diagnostic.contains(&expected), "{diagnostic}");
-                // The bound executor is not connected, so the offer says
-                // why the request is unavailable on it.
                 assert_eq!(
                     diagnostic.contains("(a `fenced_command` request) is not available here"),
                     offers,
@@ -469,11 +442,6 @@ async fn a_relayed_denial_with_no_bounded_rerun_is_refused_without_a_permission(
     assert!(!orch.park_slots.armed(RUN));
 }
 
-/// A withheld login denied to one item of a batch is refused as it is alone.
-/// The item's stream does not make it a crossing: the refusal is decided
-/// before any card, item selection or batch waiter exists, so nothing is
-/// filed, registered or parked, and the executor is answered once with the
-/// refusal and its single run-request offer.
 #[tokio::test]
 async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_waiter() {
     let orch = fence_orchestrator_for(
@@ -515,8 +483,6 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
         }
         other => panic!("expected the withheld-login refusal, got {other:?}"),
     }
-    // A current executor sends the item fact, not a callback, and the real
-    // completion renderer does not infer it from output or touch siblings.
     use cairn_common::executor_protocol::ProcessBatchItemOutcome;
     let fixture = |body: &str, exit: i32, provider: Option<&str>| {
         serde_json::from_value::<ProcessBatchItemOutcome>(serde_json::json!({
@@ -575,8 +541,6 @@ async fn a_withheld_login_denied_inside_a_batch_is_refused_without_a_card_or_wai
     assert!(!orch.park_slots.armed(RUN));
 }
 
-/// Acceptance 3: the batch settles before the budget, so the fence wait is
-/// withdrawn and no park is armed for the turn the agent is still using.
 #[tokio::test(start_paused = true)]
 async fn a_fence_wait_whose_batch_settles_is_withdrawn_and_never_parks() {
     let orch = fence_orchestrator(true).await;
@@ -599,8 +563,6 @@ fn announced_batch() -> cairn_common::executor_protocol::RelayIdentity {
     }
 }
 
-/// A link close withdraws the fence wait parked then, whose answer has
-/// nowhere to go, and leaves the batch's context in place: the batch runs on.
 #[tokio::test(start_paused = true)]
 async fn link_drop_withdraws_with_executor_link_dropped() {
     let orch = fence_orchestrator(true).await;
@@ -613,9 +575,6 @@ async fn link_drop_withdraws_with_executor_link_dropped() {
     assert!(orch.fleet.holds_runner_context("ctx"));
 }
 
-/// The cause a past link close recorded does not stand over the context's
-/// next life: after the reattach, a new fence wait on it runs its full
-/// budget and suspends as any other would.
 #[tokio::test(start_paused = true)]
 async fn a_fence_wait_after_the_reattach_is_not_withdrawn_by_the_past_link_drop() {
     let orch = fence_orchestrator(true).await;
@@ -628,8 +587,6 @@ async fn a_fence_wait_after_the_reattach_is_not_withdrawn_by_the_past_link_drop(
     assert_eq!(permission(&orch).await.1, "pending");
 }
 
-/// A reattach that does not name the batch ends it there, and a fence wait
-/// parked on it is withdrawn saying so.
 #[tokio::test(start_paused = true)]
 async fn an_unannounced_batch_withdraws_with_executor_did_not_reannounce() {
     let orch = fence_orchestrator(true).await;
@@ -653,8 +610,6 @@ async fn batch_cancel_withdraws_with_batch_cancelled() {
     assert_withdrawn_with(&orch, "batch_cancelled").await;
 }
 
-/// A removal path that records nothing still releases the waiter, and the
-/// cause it is given says only that nothing was recorded.
 #[tokio::test(start_paused = true)]
 async fn an_unattributed_context_drop_withdraws_with_context_dropped() {
     let orch = fence_orchestrator(true).await;
@@ -666,9 +621,6 @@ async fn an_unattributed_context_drop_withdraws_with_context_dropped() {
     assert_withdrawn_with(&orch, "context_dropped").await;
 }
 
-/// The provider turn is still open (the agent is waiting on the `run` call
-/// whose batch just settled), so the turn is handed straight back to it and
-/// no successor is minted.
 #[tokio::test(start_paused = true)]
 async fn withdrawal_with_an_open_provider_turn_unyields_and_mints_nothing() {
     let orch = fence_orchestrator(true).await;
@@ -688,8 +640,6 @@ async fn withdrawal_with_an_open_provider_turn_unyields_and_mints_nothing() {
     );
 }
 
-/// Another unanswered wait still holds the turn, so withdrawing this one
-/// must not un-yield it out from under that wait.
 #[tokio::test(start_paused = true)]
 async fn withdrawal_with_another_pending_wait_on_the_turn_leaves_it_yielded() {
     let orch = fence_orchestrator(true).await;
@@ -716,9 +666,6 @@ async fn withdrawal_with_another_pending_wait_on_the_turn_leaves_it_yielded() {
     );
 }
 
-/// A batch past its grace window had its outer durable wait taken over by
-/// the permission. Withdrawal hands it back, so the batch's own result can
-/// still reach the agent, and that wait keeps the turn yielded.
 #[tokio::test(start_paused = true)]
 async fn withdrawal_after_a_transferred_outer_wait_restores_it() {
     let orch = fence_orchestrator(true).await;
@@ -800,7 +747,6 @@ async fn another_crossing_in_an_approved_batch_inherits_the_held_call() {
     .unwrap();
     let successor_id = accepted.successor_turn_id().expect("one pending successor");
 
-    // The approved operation reaches a second path before its result exists.
     let second = raise_denial(&orch, "/outside/second-test-file", CrossingAccess::Write).await;
     assert_eq!(second.await.unwrap(), RunnerCallbackResult::Suspended);
     let (id, turn_id) = orch
@@ -834,7 +780,6 @@ async fn another_crossing_in_an_approved_batch_inherits_the_held_call() {
     assert!(String::from_utf8_lossy(&delivered.lock().unwrap()).contains("second path denied"));
 }
 
-/// Stdin of a warm process, recording every prompt it is sent.
 struct RecordingStdin(Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for RecordingStdin {
@@ -869,13 +814,6 @@ fn register_recording_provider(orch: &Orchestrator) -> Arc<std::sync::Mutex<Vec<
     delivered
 }
 
-/// The provider turn ends while the fence wait is inline (the warm process
-/// goes idle), so nothing holds the yielded turn when the batch settles.
-/// Withdrawal continues it through the single successor owner: exactly one
-/// `permission_response` successor, started on the warm process, which is
-/// told the permission was withdrawn. A late answerer's notice ("no turn
-/// was started") would be false in the turn it is delivered in. Withdrawing
-/// the same request again, or answering it late, continues nothing further.
 #[tokio::test(start_paused = true)]
 async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor() {
     let orch = fence_orchestrator(false).await;
@@ -977,8 +915,6 @@ async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor()
         "no durable wait is left holding the withdrawn turn"
     );
 
-    // The continuation happens once. Withdrawing the same request again,
-    // or answering it late, continues nothing further.
     let (request_id, _, _) = permission(&orch).await;
     let turns_after = turn_count(&orch).await;
     let delivered_after = delivered.lock().unwrap().len();
@@ -1028,12 +964,6 @@ async fn withdrawal_after_the_provider_turn_ended_continues_into_one_successor()
     );
 }
 
-/// An older executor gives up on every callback at a flat 30 s, while the
-/// batch context the runner watches stays open as long as a sibling item
-/// runs (here: nothing settles the context at all). The runner must still
-/// answer the fence item's callback with the suspend marker before that
-/// executor stops listening, or the park would land on a turn whose call
-/// was told "runner callback timed out".
 #[tokio::test(start_paused = true)]
 async fn a_relayed_fence_wait_answers_before_a_legacy_executor_gives_up() {
     let orch = fence_orchestrator(true).await;
@@ -1057,8 +987,6 @@ async fn a_relayed_fence_wait_answers_before_a_legacy_executor_gives_up() {
     );
 }
 
-/// A stale card's "Allow all" on a withdrawn request must not turn the
-/// agent's containment off before being told its answer was not taken.
 #[tokio::test(start_paused = true)]
 async fn allow_all_on_a_withdrawn_permission_leaves_the_fence_on() {
     let orch = fence_orchestrator(true).await;
@@ -1097,16 +1025,8 @@ async fn agent_fence(orch: &Orchestrator) -> String {
         .to_string()
 }
 
-/// "Allow all" and withdrawal race for one request. The fence write rides
-/// in the transaction that records the answer, so whichever commits first
-/// wins outright: an accepted allow with the fence off, or a withdrawn
-/// request with the fence untouched. Never a withdrawn request with the
-/// sandbox off. There is no point between the fence write and the record
-/// for a withdrawal to land in, because they are one transaction.
 #[tokio::test(start_paused = true)]
 async fn allow_all_and_withdrawal_never_leave_a_withdrawn_request_with_its_fence_off() {
-    // Allow all commits first: the answer is accepted, the inline waiter is
-    // answered, and the later closure of the batch finds nothing to withdraw.
     let orch = fence_orchestrator(true).await;
     let task = raise(&orch).await;
     let (request_id, _, _) = permission(&orch).await;
@@ -1124,9 +1044,6 @@ async fn allow_all_and_withdrawal_never_leave_a_withdrawn_request_with_its_fence
     assert_eq!(permission(&orch).await.1, "allowed");
     assert_eq!(agent_fence(&orch).await, "allow");
 
-    // Withdrawal commits first, after the answer's first read saw the
-    // request pending: the record transaction refuses, and the fence write
-    // inside it never happens.
     let orch = fence_orchestrator(true).await;
     close_mid_wait(&orch, |fleet| {
         fleet.settle_runner_contexts_for_request("request-1", "attempt-1");
@@ -1146,9 +1063,6 @@ async fn allow_all_and_withdrawal_never_leave_a_withdrawn_request_with_its_fence
     assert_eq!(agent_fence(&orch).await, "ask");
 }
 
-/// The withdrawal commits after the resolver's first read but before it
-/// records the answer. The record transaction catches it, and a session
-/// allow that lost the race grants no reuse and reports no answer.
 #[tokio::test(start_paused = true)]
 async fn an_answer_racing_withdrawal_is_caught_at_the_record_and_grants_nothing() {
     let orch = fence_orchestrator(true).await;
@@ -1188,8 +1102,6 @@ async fn an_answer_racing_withdrawal_is_caught_at_the_record_and_grants_nothing(
     assert_eq!(turn_count(&orch).await, turns_before);
 }
 
-/// An answer that arrives after withdrawal is told exactly what happened,
-/// and records, replays, and starts nothing.
 #[tokio::test(start_paused = true)]
 async fn a_late_answer_to_a_withdrawn_permission_replays_nothing_and_mints_nothing() {
     let orch = fence_orchestrator(true).await;

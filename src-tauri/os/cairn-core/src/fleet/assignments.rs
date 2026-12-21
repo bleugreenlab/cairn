@@ -1,28 +1,5 @@
-//! The runner's side of the room-driven dispatcher ([`super::dispatcher`]).
-//!
-//! The dispatcher decides which waiting entry goes to which machine and holds
-//! no lock, reads no clock and does no I/O. Everything around that decision
-//! that touches the runner lives here:
-//!
-//! - working out what an entry needs on each machine it may run on, once, off
-//!   every lock, before it joins ([`Fleet::join_dispatcher`]), and again only
-//!   when a machine's placement facts move or the profile store learns
-//!   something that names the entry's scopes;
-//! - the last look at a pair before it is assigned (`admit`): the runner's
-//!   own eligibility re-read at that instant, and the room model residents
-//!   hold;
-//! - carrying out what a decision says: an assignment to the entry's own
-//!   task, a headroom release to a machine, an expiry;
-//! - the one task that wakes at the earliest deadline, which also works needs
-//!   out again when the profile store learns something.
-//!
-//! Each waiting entry's task waits on its own channel ([`Delivery`]) and on
-//! its own queue entry's wake for the machine's answer. Nothing here wakes on
-//! a sample, a heartbeat or a snapshot from a machine whose placement facts
-//! did not change.
-//!
-//! Lock order: `connections`, then `placing`, then the queue. Nothing here
-//! takes the queue's lock while holding `placing`.
+// WHY: lock order is `connections`, then `placing`, then the queue; nothing takes the queue's lock
+// while holding `placing`.
 
 #[cfg(test)]
 use super::dispatcher::{Candidate, HardKey};
@@ -66,8 +43,6 @@ use cairn_fleet::placement_dispatch::{placement_facts, FigureRequest, Figured, P
 use cairn_fleet::placement_dispatch::describe_room_short;
 use cairn_fleet::placement_dispatch::Admit;
 
-/// Leaves the dispatcher when the task waiting for a machine ends, on every
-/// path out of it.
 pub(super) struct JoinedDispatcher {
     pub(super) pool: Fleet,
     pub(super) entry_id: String,
@@ -80,9 +55,6 @@ impl Drop for JoinedDispatcher {
 }
 
 impl Fleet {
-    /// The seat the request queued as `identity` waits in (tenet 1502): that
-    /// of every check request the execution it leads answers, together
-    /// ([`Seat::of_all`]). Work that leads no coalesced execution is ordinary.
     pub(super) fn seat_of(&self, identity: &RequestIdentity) -> Seat {
         self.in_flight
             .lock()
@@ -91,16 +63,6 @@ impl Fleet {
             .unwrap_or(Seat::Ordinary)
     }
 
-    /// Another request joined the execution `leader` leads: it waits in the
-    /// seat of all its requests from now. An entry not yet in the dispatcher
-    /// reads its seat as it joins ([`Self::join_dispatcher`]).
-    ///
-    /// The seat is read under the placement lock, as the join reads it, so
-    /// reads are applied in the order they were made: two joins racing each
-    /// other, or a join racing the entry's own enqueue, cannot install an
-    /// older combination over a newer one.
-    /// Signals `arrived` once, when the next reseat has found its entry and
-    /// is about to take `connections` and then `placing`.
     #[cfg(test)]
     pub(super) fn on_reseat_waiting_for_test(&self, arrived: std::sync::mpsc::Sender<()>) {
         *self.reseat_waiting_probe.lock().unwrap() = Some(arrived);
@@ -145,10 +107,6 @@ impl Fleet {
         }
     }
 
-    /// Start this fleet's placement tasks, once, on the runtime the fleet was
-    /// built on when it has one: the deadline task, and the one that works
-    /// needs out again when the profile store learns something. Each is
-    /// supervised, so a panic in one is logged and the task started again.
     fn ensure_placing_task(&self) {
         if self
             .placing_task
@@ -160,9 +118,6 @@ impl Fleet {
         self.supervise("learned needs re-figure", Self::run_learned_refigures);
     }
 
-    /// Run `task` until it returns, starting it again after each panic. A
-    /// panic is logged at ERROR with what it said; the restart waits a
-    /// second, so a task that panics at once every time is loud, not hot.
     fn supervise<Task, Run>(&self, name: &'static str, task: Task)
     where
         Task: Fn(Fleet) -> Run + Send + 'static,
@@ -182,7 +137,6 @@ impl Fleet {
                             .unwrap_or_else(|| "no message".into());
                         log::error!("the {name} task panicked ({said}); starting it again");
                     }
-                    // Cancelled: the runtime is shutting down.
                     Err(_) => return,
                 }
                 tokio::select! {
@@ -201,9 +155,6 @@ impl Fleet {
         }
     }
 
-    /// Work needs out again when the profile store learns something, once
-    /// per burst of writes. A start, first or after a panic, looks once at
-    /// once, so writes made while no task watched are not missed.
     async fn run_learned_refigures(self) {
         let mut learned = profile_reads::needs_moved();
         learned.borrow_and_update();
@@ -259,8 +210,6 @@ impl Fleet {
         );
     }
 
-    /// What this entry needs on each machine it may run on, worked out off
-    /// every lock. `only` limits it to one machine.
     pub(super) async fn figure(
         &self,
         request: &CellRequest,
@@ -286,11 +235,6 @@ impl Fleet {
             .await
     }
 
-    /// Enter an entry the queue holds into the dispatcher, matched once
-    /// against the rooms already announced, and return the channel its
-    /// assignments arrive on. Refuses at once what can never be placed.
-    // The refusal is the outcome the requester is owed, carried as every
-    // placement path carries it; it is returned once per join, never stored.
     #[cfg(test)]
     #[allow(clippy::result_large_err)]
     pub(super) async fn join_dispatcher(
@@ -313,12 +257,6 @@ impl Fleet {
             .await
     }
 
-    /// Wait for the dispatcher to assign this entry a machine, and answer as
-    /// the old per-request loop did: the placement to offer, or the outcome
-    /// the requester is owed. `deliveries` is this entry's channel, joined on
-    /// first use and again when the entry has left the dispatcher (a claim
-    /// that came back).
-    // As `join_dispatcher`: the outcome owed, returned once, never stored.
     #[allow(clippy::result_large_err)]
     pub(super) async fn await_assignment(
         &self,
@@ -351,9 +289,6 @@ impl Fleet {
         self.runtime.assignment_timeout_delivery(entry_id, receiver)
     }
 
-    /// The entry stopped waiting: settled, retired, cancelled, expired or
-    /// claimed. Room held for it is released, and what an unclaimed offer of
-    /// it took from a machine's room is given back.
     pub(super) fn leave_dispatcher(&self, entry_id: &str) {
         self.runtime.leave_dispatcher(entry_id, |machines| {
             self.note_dispatch_room_refusals(machines)
@@ -367,12 +302,6 @@ impl Fleet {
             });
     }
 
-    /// The requests waiting for room that may run on `executor_id`, oldest
-    /// first, each with the closures of that machine's room that hold it (by
-    /// its own need) and, judged as the dispatcher's walk judges it, whatever
-    /// else keeps it off the machine now. A machine's own queue counts only
-    /// what it has been offered, so this is what waits for it that nothing
-    /// else there shows.
     pub fn parked_against(&self, executor_id: &str) -> Vec<ParkedRequest> {
         let now = unix_time_ms();
         let placing = self.lock_placing();
@@ -470,10 +399,6 @@ impl Fleet {
         }
     }
 
-    /// Something about this machine was posted. When its placement facts
-    /// moved, what each waiting entry may do there is worked out again; when
-    /// `admit` last turned work away from it, its room is walked once more.
-    /// Otherwise nothing runs.
     pub(super) fn machine_facts_posted(&self, executor_id: &str) {
         if self.runtime.machine_facts_posted(executor_id, |rooms| {
             self.note_dispatch_room_refusals(rooms);
@@ -488,8 +413,6 @@ impl Fleet {
         });
     }
 
-    /// [`Self::machine_facts_posted`] for every attached machine, after a
-    /// stamp that may have touched several (drains, roles, model residents).
     pub(super) fn machine_facts_posted_all(&self) {
         let machines: Vec<String> = self.lock_connections().keys().cloned().collect();
         for executor_id in machines {
@@ -523,15 +446,10 @@ impl Fleet {
         }
     }
 
-    /// The profile store learned something: work out again the needs of the
-    /// entries whose scopes it named, once each.
     async fn refigure_learned(&self) {
         self.refigure(None, true, false).await;
     }
 
-    /// Work out again what waiting entries may do on `only` (or on every
-    /// machine), and hand the dispatcher what changed. With `learned`, only
-    /// entries whose needs stamp moved are worked out.
     async fn refigure(&self, only: Option<&str>, learned: bool, dependent_only: bool) {
         self.runtime
             .refigure(
@@ -560,33 +478,19 @@ impl Fleet {
     }
 }
 
-/// One request waiting for room on a machine, with the closures of that
-/// machine's room that hold it.
 pub struct ParkedRequest {
     pub request_id: String,
     pub project_id: String,
     pub since_unix_ms: u64,
     pub holds: Vec<cairn_common::executor_protocol::RoomClosure>,
-    /// What keeps it off the machine now, in the words of a placement
-    /// account ("needs ..." completes it): what the room is short of for its
-    /// need, the machine it is kept for, or a refusal that stands. `None`
-    /// when nothing does, which lasts no longer than the dispatch pass that
-    /// offers it.
     pub waits_for: Option<String>,
 }
 
-/// Why a waiting entry is not offered a machine it may run on.
 enum KeptOff {
-    /// In words: what the room is short of, or what refused it there.
     Short(String),
-    /// A better machine it is held for ([`Dispatcher::held_off_by`]).
     Behind(String),
 }
 
-/// What keeps `entry_id` off `executor_id` at `now`, in the order the walk
-/// passes over it: away for now, refused or turned away under the figures the
-/// machine still announces, a room its need does not fit, then a better
-/// machine. `None` when the walk would offer it.
 fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> Option<KeptOff> {
     let candidate = core.candidates(entry_id)?.get(executor_id)?;
     if candidate.away {
@@ -606,8 +510,6 @@ fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> O
         ));
     }
     if let Some(Err(short)) = core.shortfall(entry_id, executor_id, now) {
-        // A fresh home is told as the placement account tells it: by the
-        // work it hosts, against the room its residents leave.
         if candidate.hosted.is_some() {
             let capacity = room.capacity();
             if let Some((never, judged)) = standing_shortfall(candidate, &capacity) {
@@ -626,8 +528,6 @@ fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> O
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Fleet {
-    /// Every dispatcher entry of `request_id`, with its warm home and the
-    /// machines it may run on, for a test to say where a batch waits.
     pub fn waiting_entries_for_test(&self, request_id: &str) -> Vec<String> {
         let placing = self.lock_placing();
         placing
@@ -651,7 +551,6 @@ impl Fleet {
             .collect()
     }
 
-    /// Whether the dispatcher placed this offer in the deferred seat.
     pub fn waiting_entry_is_deferred_for_test(&self, entry_id: &str) -> Option<bool> {
         self.lock_placing()
             .core
@@ -659,8 +558,6 @@ impl Fleet {
             .map(|(seat, _)| seat == Seat::Deferred)
     }
 
-    /// Capture candidate statuses at selection time, including room holds that
-    /// have no rejection variant in the persisted placement-decision vocabulary.
     pub fn capture_placement_candidates_for_test(&self) -> Arc<Mutex<Vec<String>>> {
         let capture = Arc::new(Mutex::new(Vec::new()));
         self.lock_placing().candidate_capture = Some(capture.clone());
@@ -670,33 +567,24 @@ impl Fleet {
 
 #[cfg(test)]
 impl Fleet {
-    /// Run `hook` once, the next time an entry is figured, between the
-    /// connection snapshot and the work worked out from it.
     pub(super) fn after_figure_snapshot_for_test(&self, hook: SnapshotHook) {
         self.lock_placing().after_snapshot = Some(hook);
     }
 
-    /// Act on the dispatcher directly, carrying out nothing it decides.
     pub(super) fn with_dispatcher_for_test<T>(&self, act: impl FnOnce(&mut Dispatcher) -> T) -> T {
         act(&mut self.lock_placing().core)
     }
 
-    /// Run `act` holding `connections` then `placing`, the order every
-    /// placement path takes them, so nothing can hold one while waiting on
-    /// the other and everything that needs either waits behind `act`.
     pub(super) fn with_placement_held_for_test<T>(&self, act: impl FnOnce() -> T) -> T {
         let _connections = self.lock_connections();
         let _placing = self.lock_placing();
         act()
     }
 
-    /// Make the deadline task panic the next time a deadline fires.
     pub(super) fn panic_at_next_deadline_for_test(&self) {
         self.lock_placing().panic_at_deadline = true;
     }
 
-    /// Hold `request` waiting, so a posted fact reaches `admit_refused` and
-    /// the facts table rather than only recording the machine's facts.
     pub(super) fn hold_pending_for_test(&self, request: CellRequest) {
         let (deliveries, _) = mpsc::unbounded_channel();
         self.lock_placing().pending.insert(
@@ -732,7 +620,6 @@ impl Fleet {
         self.lock_placing().facts.contains_key(executor_id)
     }
 
-    /// The machines the dispatcher holds `entry_id` a candidate on, sorted.
     pub(super) fn dispatcher_candidates_for_test(&self, entry_id: &str) -> Vec<String> {
         let mut machines: Vec<String> = self
             .lock_placing()
@@ -800,7 +687,7 @@ mod shared_grant_tests {
     fn cancellation_before_grant_releases_only_the_current_exact_token() {
         let (fleet, older, current) = charged_retry();
         let pending = fleet.hold_shared_grant(Some(current));
-        drop(pending); // same Drop path as cancellation or future abort
+        drop(pending);
         assert_eq!(ids(&fleet), [older]);
     }
 
@@ -853,7 +740,6 @@ mod room_short_tests {
 
     const GIB: u64 = 1 << 30;
 
-    /// A 14-unit machine with one compile slot 8 jobs wide, 8 units free.
     fn room() -> AnnouncedRoom {
         AnnouncedRoom {
             standing: Default::default(),
@@ -937,7 +823,6 @@ mod room_short_tests {
         let mut room = room();
         room.cores.committed = 12;
         room.test_cores = 3;
-        // Of 12 committed, 3 are test phases a compile does not pay for.
         assert_eq!(describe(&room, &compile()), "8 unit(s), 5 of 14 free");
     }
 
@@ -1107,9 +992,6 @@ mod candidate_assembly_tests {
             closures: vec![],
             transient_work: None,
         };
-        // These are already resolved charges, including a possible class prior.
-        // Assembly must not run resolution again or reduce a recorded charge. The
-        // kind arrives already judged, and assembly passes it to `Need::of` as is.
         for (charge, kind) in [2 * GIB, 10 * GIB].into_iter().flat_map(|charge| {
             [CellAdmissionKind::Command, CellAdmissionKind::Residency].map(|kind| (charge, kind))
         }) {
@@ -1152,7 +1034,6 @@ mod candidate_assembly_tests {
                 );
                 assert_eq!(candidate.need, expected);
                 assert_eq!(candidate.need.budget_memory_bytes, charge);
-                // Only a command no class names is unclassified work.
                 assert_eq!(
                     candidate.need.unclassified,
                     class == CellCommandClass::Other && kind == CellAdmissionKind::Command
@@ -1277,8 +1158,6 @@ mod candidate_assembly_tests {
                         idle_fallback: Default::default(),
                         hosted: None,
                     };
-                    // Exhaustive destructuring also makes a new candidate field
-                    // require an explicit parity decision.
                     let Candidate {
                         need,
                         warm,
@@ -1320,9 +1199,6 @@ mod parked_tests {
     const NOW: u64 = 1_000;
     const SLOTS: CompileSlots = CompileSlots { slots: 4, width: 8 };
 
-    /// bbs as its page read at 13:01Z: 3 of 4 compile slots and 22 of 32
-    /// units free, 11.6 GiB of memory free, and one cargoTest lane that runs
-    /// alone.
     fn bbs() -> AnnouncedRoom {
         AnnouncedRoom {
             standing: Default::default(),
@@ -1358,7 +1234,6 @@ mod parked_tests {
         }
     }
 
-    /// An agent's job environment, acquired for a terminal named onto bbs.
     fn acquisition() -> CellRequest {
         crate::fleet::residency_placement_request_for_test(&ResidencyAcquireRequest {
             dev_setup_memory_bytes: 0,
@@ -1442,15 +1317,6 @@ mod parked_tests {
             .collect()
     }
 
-    /// bbs, 12-07 (cairn/8549): a terminal's job acquisition named onto bbs,
-    /// asking no units and 64 MiB, was never offered for its whole horizon
-    /// while other work placed there, and bbs's page said no closure held
-    /// it. It was judged an unclassified command, which waits for a lane
-    /// running alone (cairn/8490), with a floor of that lane's 31 GiB charge.
-    /// An acquisition runs no command: it is offered at once. An executor
-    /// older than the rule still holds it, and both the parked list and the
-    /// horizon's record then name the lone lane, not "nothing" or a memory
-    /// inequality.
     #[test]
     fn a_job_acquisition_named_onto_a_machine_is_offered_beside_a_lane_running_alone() {
         let mut yes = |_: &str, _: &str| true;
@@ -1486,8 +1352,6 @@ mod parked_tests {
             Some("bbs")
         );
 
-        // As an executor older than the rule judges it: an unclassified
-        // command, held behind the lone lane.
         let unclassified = need_of(&request, CellAdmissionKind::Command);
         assert!(unclassified.unclassified);
         let held = d.enqueue(

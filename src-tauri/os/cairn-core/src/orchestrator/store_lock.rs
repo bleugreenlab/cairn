@@ -1,18 +1,5 @@
-//! The per-project jj store lock: acquisition, its metrics, and the trace that
-//! makes every hold attributable.
-//!
-//! One lock per project store serialises every jj op-log mutation on it
-//! (transaction commit, bookmark set, rebase, import, export, op restore).
-//! Concurrent jj operations from forked operation logs mint divergent copies of
-//! the same change, so this single-writer discipline is load-bearing, and its
-//! hold time is what every other store operation waits behind.
-//!
-//! A hold is therefore never anonymous. Each acquisition carries a
-//! [`JjStoreOperationTrace`]; every phase that begins while the guard is held is
-//! entered in the trace's hold ledger with its offset and duration, together
-//! with any `packed-refs.lock` patience the phase spent. When a hold runs long,
-//! the guard's drop names those phases in order, the time no phase accounts
-//! for, and how long this holder itself waited to get in.
+// WHY: concurrent jj operations from forked operation logs mint divergent copies of the
+// same change, so every op-log mutation on a store is serialised under one lock.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -21,14 +8,9 @@ use std::time::{Duration, Instant};
 
 use super::Orchestrator;
 
-/// How long a file-target write waits for the project store lock. It is the
-/// shared constant rather than a mirror of one: the wait here and the socket
-/// ceiling `cairn-cmd` sizes above it are the same fact, and a mirror is a place
-/// for them to drift.
 pub const STORE_LOCK_TIMEOUT: Duration =
     Duration::from_millis(cairn_common::write_contract::WRITE_STORE_LOCK_WAIT_MS);
 
-/// A store-lock wait that ran out before the lock was granted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreLockTimedOut;
 
@@ -46,8 +28,6 @@ pub async fn acquire_store_lock(
         .map_err(|StoreLockTimedOut| store_busy_message(orch.store_lock_status(store).as_ref()))
 }
 
-/// The refusal for a store-lock wait that ran out, naming who holds the lock,
-/// for how long, and how many others are queued.
 fn store_busy_message(status: Option<&StoreLockStatus>) -> String {
     match status {
         Some(status) if status.holder.is_some() => format!(
@@ -65,15 +45,10 @@ fn store_busy_message(status: Option<&StoreLockStatus>) -> String {
 pub(super) const JJ_STORE_LOCK_WARN_AFTER: Duration = Duration::from_secs(5);
 pub(super) const JJ_STORE_LOCK_SAMPLE_CAPACITY: usize = 256;
 
-/// Bound on how many phases one hold records. Phases are code-defined and a
-/// hold has a handful, so this only stops a looping caller from growing a
-/// ledger without limit; phases past it count as unattributed.
 const HOLD_LEDGER_CAPACITY: usize = 64;
 
-/// Who is running, for re-entrance detection: the tokio task, or, outside any
-/// task, the thread. A future driven by `block_on` (a `#[tokio::test]` body,
-/// `run_db_blocking`) has no task id but never leaves its thread, so keying
-/// on the thread there still catches a holder about to wait on itself.
+// WHY: a future driven by `block_on` has no task id but never leaves its thread, so
+// keying on the thread there still catches a holder about to wait on itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Holder {
     Task(tokio::task::Id),
@@ -98,27 +73,20 @@ pub struct JjStoreLockMetrics {
     pub(super) phase_ms: HashMap<String, VecDeque<u64>>,
 }
 
-/// One phase that began while its operation held the store lock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct HoldPhase {
     pub(super) name: Arc<str>,
-    /// Offset from the moment the lock was acquired.
     pub(super) start: Duration,
-    /// `None` while the phase is still running.
     pub(super) duration: Option<Duration>,
-    /// Time the phase spent waiting out `packed-refs.lock` contention.
     pub(super) packed_refs: Duration,
 }
 
-/// The phases of one hold, shared by every clone of its trace.
 struct HoldLedger {
     acquired_at: Instant,
     released: bool,
     phases: Vec<HoldPhase>,
 }
 
-/// Correlates phase timings that belong to one top-level store operation, even
-/// when later phases deliberately run after the store guard has been released.
 #[derive(Clone)]
 pub struct JjStoreOperationTrace {
     operation: Arc<str>,
@@ -132,10 +100,8 @@ pub struct JjStorePhaseTimer {
     trace: JjStoreOperationTrace,
     phase: Arc<str>,
     started_at: Instant,
-    /// This phase's entry in the hold ledger, when it began inside the hold.
     slot: Option<usize>,
     packed_refs: Duration,
-    /// Set for a phase measured elsewhere; otherwise the timer's own elapsed.
     duration: Option<Duration>,
 }
 
@@ -168,25 +134,20 @@ impl JjStoreOperationTrace {
         }
     }
 
-    /// Run blocking `work` as one phase, attributing to it the
-    /// `packed-refs.lock` patience it spends on this thread. Call it on the
-    /// thread that does the work — inside the `spawn_blocking` closure, not
-    /// around it — because the patience accumulator is per thread.
+    // WHY: the `packed-refs.lock` patience accumulator is per thread, so this runs
+    // inside the `spawn_blocking` closure, not around it.
     pub(crate) fn blocking_phase<T>(
         &self,
         phase: impl Into<Arc<str>>,
         work: impl FnOnce() -> T,
     ) -> T {
         let mut timer = self.phase(phase);
-        // Residue from unrelated earlier work on this pooled thread is not ours.
         let _ = cairn_vcs::jj::take_packed_refs_waited();
         let output = work();
         timer.absorb_packed_refs_wait();
         output
     }
 
-    /// Enter a phase that was measured elsewhere — on a worker this trace
-    /// could not follow into — as if a timer had run from `started_at`.
     pub(crate) fn record_phase(
         &self,
         phase: impl Into<Arc<str>>,
@@ -199,8 +160,6 @@ impl JjStoreOperationTrace {
         timer.duration = Some(duration);
     }
 
-    /// Enter both legs of a logical-head publication: the store transaction
-    /// and the git export that must observe it.
     pub(crate) fn record_publication(&self, timings: &cairn_vcs::jj::PublicationTimings) {
         self.record_phase(
             "land",
@@ -228,8 +187,6 @@ impl JjStoreOperationTrace {
 }
 
 impl JjStorePhaseTimer {
-    /// Attribute to this phase the `packed-refs.lock` patience spent on the
-    /// current thread since the accumulator was last read.
     pub(crate) fn absorb_packed_refs_wait(&mut self) {
         self.packed_refs += cairn_vcs::jj::take_packed_refs_waited();
     }
@@ -302,11 +259,6 @@ pub(super) fn summarize_bounded(
     }
 }
 
-/// The attribution half of the `jj store lock hold exceeded` line: how long
-/// this holder waited, its phases in the order they began, and the hold time
-/// no phase covers. A phase still running when the hold ended is reported up
-/// to the release and marked open; overlapping or nested phases are counted
-/// once toward the covered time.
 pub(super) fn describe_hold(held: Duration, waited: Duration, phases: &[HoldPhase]) -> String {
     let mut ordered: Vec<&HoldPhase> = phases.iter().collect();
     ordered.sort_by_key(|phase| phase.start);
@@ -331,7 +283,6 @@ pub(super) fn describe_hold(held: Duration, waited: Duration, phases: &[HoldPhas
         .collect::<Vec<_>>()
         .join(", ");
 
-    // Union of the phase intervals, clipped to the hold.
     let mut covered = Duration::ZERO;
     let mut frontier = Duration::ZERO;
     for phase in &ordered {
@@ -353,18 +304,9 @@ pub(super) fn describe_hold(held: Duration, waited: Duration, phases: &[HoldPhas
     )
 }
 
-/// Who an acquisition is for, which decides where it queues.
-///
-/// The lock is handed to the oldest Foreground waiter before any Background
-/// one: a turn or a job waiting on its branch is never queued behind upkeep that
-/// nobody is waiting on directly. Upkeep still cannot starve, because a
-/// Background waiter queued longer than [`BACKGROUND_PROMOTED_AFTER`] competes as
-/// Foreground, by age.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreLockClass {
-    /// A turn or a job is blocked on this acquisition.
     Foreground,
-    /// Upkeep: reconciles, imports, check-ref retirement, maintenance.
     Background,
 }
 
@@ -377,13 +319,8 @@ impl StoreLockClass {
     }
 }
 
-/// How long a Background waiter queues before it competes as Foreground.
 pub(super) const BACKGROUND_PROMOTED_AFTER: Duration = Duration::from_secs(30);
 
-/// The order the lock serves waiters in: promoted (Foreground, or Background
-/// aged past the promotion bound) before unpromoted, and oldest first within
-/// each. One function decides both the handoff and the queue position a status
-/// reports, so the two cannot disagree.
 fn service_rank(class: StoreLockClass, since: Instant, now: Instant) -> (u8, Instant) {
     let promoted = class == StoreLockClass::Foreground
         || now.saturating_duration_since(since) >= BACKGROUND_PROMOTED_AFTER;
@@ -400,13 +337,6 @@ fn next_in_service(
         .map(|(index, _)| index)
 }
 
-/// The per-store lock: exclusive, not reentrant, and served by class.
-///
-/// Ownership is a ticket. Release hands the lock directly to the next waiter in
-/// service order by making its ticket the owner and waking it, so no third task
-/// can barge in between. A waiter that is cancelled withdraws its ticket; one
-/// cancelled after it was handed the lock but before it observed that passes
-/// the lock straight on, so a handoff is never lost to a dropped future.
 pub(super) struct PriorityLock {
     state: Mutex<PriorityState>,
 }
@@ -425,7 +355,6 @@ struct QueuedTicket {
     wake: Arc<tokio::sync::Notify>,
 }
 
-/// A queued ticket whose future may still be dropped.
 struct PendingTicket {
     lock: Arc<PriorityLock>,
     ticket: u64,
@@ -483,8 +412,8 @@ impl PriorityLock {
             armed: true,
         };
         loop {
-            // `notify_one` stores a permit when nobody is parked yet, so a
-            // handoff between this check and the await is not lost.
+            // WHY: `notify_one` stores a permit when nobody is parked yet, so a handoff
+            // between this check and the await is not lost.
             if pending.lock.state.lock().unwrap().owner == Some(ticket) {
                 pending.armed = false;
                 return PriorityGuard {
@@ -527,12 +456,10 @@ impl PriorityLock {
             return;
         }
         drop(state);
-        // Handed the lock, then dropped before it saw the handoff.
         self.release(ticket);
     }
 }
 
-/// One acquisition still waiting, as the status surfaces see it.
 struct WaiterEntry {
     id: u64,
     operation: String,
@@ -541,7 +468,6 @@ struct WaiterEntry {
     since_unix_ms: i64,
 }
 
-/// A waiter in a [`StoreLockStatus`], listed in the order it will be served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoreLockWaiter {
     pub(crate) operation: String,
@@ -550,16 +476,13 @@ pub(crate) struct StoreLockWaiter {
     pub(crate) since_unix_ms: i64,
 }
 
-/// Who holds a store's lock, for how long, and who is queued behind it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreLockStatus {
     pub holder: Option<(String, Duration)>,
-    /// In service order: the first is served next.
     pub(crate) waiters: Vec<StoreLockWaiter>,
 }
 
 impl StoreLockStatus {
-    /// The holder, named with how long it has held the lock.
     pub(crate) fn describe_holder(&self) -> String {
         match &self.holder {
             Some((operation, held)) => format!("{operation} for {}s", held.as_secs()),
@@ -568,8 +491,6 @@ impl StoreLockStatus {
     }
 }
 
-/// What a job's node page says while its branch preparation queues for the
-/// store, given where in the queue it is and when it began waiting.
 pub fn describe_preparation_wait(status: &StoreLockStatus, position: usize, since: &str) -> String {
     format!(
         "Preparing branch: waiting for the project's version-control store since {since} \
@@ -578,8 +499,6 @@ pub fn describe_preparation_wait(status: &StoreLockStatus, position: usize, sinc
     )
 }
 
-/// The operation name a job's branch preparation acquires the store under. One
-/// definition, because the node page finds the preparation's queue entry by it.
 pub(crate) fn branch_preparation_operation(job_id: &str) -> String {
     format!("branch preparation for job {job_id}")
 }
@@ -652,13 +571,9 @@ impl Drop for JjStoreWaiterRegistration {
     }
 }
 
-/// How a lifecycle edge is ordered against a store's publications
-/// ([`Orchestrator::acquire_jj_store_lock_for_edge`]).
 #[must_use = "the edge is ordered only while the hold lives"]
 pub enum EdgeHold {
-    /// This call took the lock; the edge is ordered while this lives.
     Acquired(JjStoreGuard),
-    /// The calling task already holds the lock, which orders the edge.
     HeldByThisTask,
 }
 
@@ -678,14 +593,10 @@ impl JjStoreGuard {
         self.trace.phase(phase)
     }
 
-    /// Whether this guard is the writer lock of the store at `store_dir`, so
-    /// work on that store may run under it instead of re-acquiring the
-    /// non-reentrant lock.
     pub fn covers(&self, store_dir: &Path) -> bool {
         *self.trace.store == *store_dir.to_string_lossy()
     }
 
-    /// The names of the phases recorded in this hold so far, in order.
     #[cfg(test)]
     pub(crate) fn phase_names(&self) -> Vec<String> {
         let hold = self.trace.hold.lock().unwrap();
@@ -695,7 +606,6 @@ impl JjStoreGuard {
             .collect()
     }
 
-    /// See [`JjStoreOperationTrace::blocking_phase`].
     pub fn blocking_phase<T>(&self, phase: impl Into<Arc<str>>, work: impl FnOnce() -> T) -> T {
         self.trace.blocking_phase(phase, work)
     }
@@ -737,10 +647,6 @@ impl Drop for JjStoreGuard {
     }
 }
 
-/// A store lock held by a separate task; see
-/// [`Orchestrator::hold_jj_store_lock_on_another_task`]. Dropping it asks the
-/// holder to release; [`StoreHeldElsewhere::release`] also waits until the
-/// lock is free.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct StoreHeldElsewhere {
     release: Option<tokio::sync::oneshot::Sender<()>>,
@@ -771,16 +677,12 @@ impl Drop for StoreHeldElsewhere {
 }
 
 impl Orchestrator {
-    /// Get or create the per-store lock. Acquire it once per logical operation
-    /// at exactly one level — the lock is not reentrant, so the inner reconcile
-    /// helpers must never re-acquire it while it is held.
     fn jj_store_lock(&self, store_dir: &Path) -> Arc<PriorityLock> {
         let key = store_dir.to_string_lossy().into_owned();
         let mut map = self.jj_store_locks.lock().unwrap();
         map.entry(key).or_insert_with(PriorityLock::new).clone()
     }
 
-    /// Acquire a project store lock while recording slow waits and holds.
     pub async fn acquire_jj_store_lock(
         &self,
         store_dir: &Path,
@@ -801,11 +703,9 @@ impl Orchestrator {
     ) -> Result<JjStoreGuard, StoreLockTimedOut> {
         let operation = operation.into();
         let store = store_dir.to_string_lossy().into_owned();
-        // Checked in release builds too. The lock is not reentrant, so a task
-        // that queues behind its own guard is never served: the hold lasts until
-        // something outside drops the whole future, and every other writer on the
-        // store waits behind it. Panicking unwinds that task and releases its
-        // guard now, and names the operation that re-entered.
+        // WHY: checked in release builds too: a task queued behind its own guard is
+        // never served and every other writer waits behind it, so panicking releases
+        // the guard now and names the operation that re-entered.
         let current_task = current_holder();
         let held_by_this_task = {
             let metrics = self.jj_store_lock_metrics.lock().unwrap();
@@ -874,8 +774,6 @@ impl Orchestrator {
         })
     }
 
-    /// Hold a store's lock from an integration test, to make an operation
-    /// queue behind it at a known point.
     #[cfg(feature = "test-utils")]
     pub async fn hold_jj_store_lock_for_test(&self, store_dir: &Path) -> JjStoreGuard {
         self.acquire_jj_store_lock(
@@ -886,11 +784,6 @@ impl Orchestrator {
         .await
     }
 
-    /// Make `store_dir` busy with another writer: a spawned task takes the lock
-    /// and keeps it until the returned handle is released or dropped. A guard
-    /// held by the test body itself would make the body the holder, so the
-    /// code under test, awaited from that same body, would be refused as
-    /// re-entering its own hold instead of waiting behind a busy store.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn hold_jj_store_lock_on_another_task(
         &self,
@@ -918,17 +811,8 @@ impl Orchestrator {
         }
     }
 
-    /// Take `store_dir`'s lock to order a lifecycle edge against publication,
-    /// for a caller that may already be inside a hold of it.
-    ///
-    /// Either way the edge is ordered: it waits for the lock, without a
-    /// timeout, or this task already holds it, and then every publication on
-    /// the store is ordered against the edge by that same hold (acquiring again
-    /// would panic on the reentrancy guard). There is no third answer. A
-    /// timeout cannot prove the holder is waiting on this edge, and recording
-    /// the edge without the lock is exactly the unordered state it exists to
-    /// prevent: a publisher that took the lock and passed its authority check
-    /// would still be sealing.
+    // WHY: no timeout: a timeout cannot prove the holder is waiting on this edge, and
+    // recording the edge without the lock is the unordered state it exists to prevent.
     pub(crate) async fn acquire_jj_store_lock_for_edge(
         &self,
         store_dir: &Path,
@@ -949,9 +833,6 @@ impl Orchestrator {
         )
     }
 
-    /// Whether anyone is queued on `store_dir`'s lock now. Upkeep that holds
-    /// it across several units of work releases it between them when this is
-    /// true, so nobody waits behind more than one.
     pub(crate) fn jj_store_lock_contended(&self, store_dir: &Path) -> bool {
         self.jj_store_lock_metrics
             .lock()
@@ -960,7 +841,6 @@ impl Orchestrator {
             .is_some_and(|metrics| metrics.waiter_count() > 0)
     }
 
-    /// The operations queued on a store's lock, in service order.
     pub fn jj_store_lock_waiters_for_test(&self, store_dir: &Path) -> Vec<String> {
         self.store_lock_status(store_dir)
             .map(|status| {
@@ -973,10 +853,6 @@ impl Orchestrator {
             .unwrap_or_default()
     }
 
-    /// Wait until an operation named with `operation_prefix` is queued on
-    /// `store_dir`'s lock, or `within` passes. Woken by every waiter that
-    /// joins a queue, so it rechecks only when the queue changed. `false`
-    /// when no such waiter appeared in time.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn wait_for_store_lock_waiter(
         &self,
@@ -986,8 +862,8 @@ impl Orchestrator {
     ) -> bool {
         let queued = async {
             loop {
-                // Registered before the check, so a waiter that joins between
-                // the check and the await still wakes this.
+                // WHY: registered before the check, so a waiter that joins between the
+                // check and the await still wakes this.
                 let joined = self.jj_store_lock_queued.notified();
                 tokio::pin!(joined);
                 joined.as_mut().enable();
@@ -1006,17 +882,12 @@ impl Orchestrator {
         tokio::time::timeout(within, queued).await.is_ok()
     }
 
-    /// Who holds `store_dir`'s lock and who is queued behind it, in service
-    /// order. `None` for a store nothing has ever acquired.
     pub fn store_lock_status(&self, store_dir: &Path) -> Option<StoreLockStatus> {
         let all = self.jj_store_lock_metrics.lock().unwrap();
         all.get(store_dir.to_string_lossy().as_ref())
             .map(|metrics| metrics.status(Instant::now()))
     }
 
-    /// Where a job's branch preparation stands in its store's queue: the
-    /// store's status and how many waiters will be served before it. `None`
-    /// when the preparation is not waiting.
     pub fn branch_preparation_wait(&self, job_id: &str) -> Option<(StoreLockStatus, usize, i64)> {
         let operation = branch_preparation_operation(job_id);
         let now = Instant::now();
@@ -1066,9 +937,6 @@ impl JjStoreLockMetrics {
 mod tests {
     use super::*;
 
-    /// Build an Orchestrator rooted at `config_dir` (the dir whose `jj-stores`
-    /// subtree `project_store_dir` keys off). No jj binary required: the lock key
-    /// is pure path + map logic.
     async fn orch_with_config(db_name: &str, config_dir: std::path::PathBuf) -> Orchestrator {
         use cairn_core_base::db::DbState;
         use cairn_core_base::services::testing::TestServicesBuilder;
@@ -1235,7 +1103,6 @@ mod tests {
         assert_eq!(next_in_service(std::iter::empty(), now), None);
     }
 
-    /// Poll a future once, so it enqueues without being driven to completion.
     async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> Option<F::Output> {
         tokio::time::timeout(Duration::ZERO, future).await.ok()
     }
@@ -1270,7 +1137,6 @@ mod tests {
         let mut second = Box::pin(lock.clone().acquire(StoreLockClass::Foreground));
         assert!(poll_once(&mut second).await.is_none());
 
-        // The handoff makes `first` the owner before it is ever polled again.
         drop(holder);
         drop(first);
         assert!(
@@ -1355,23 +1221,10 @@ mod tests {
     }
 }
 
-// ── Branch reservations ───────────────────────────────────────────────────────────────
-//
-// The store lock serialises jj operations, so it is held only for local work.
-// A publication that must keep one branch still across network I/O (a landing's
-// push, a run's delta settling onto a prepared head) reserves that branch
-// instead: every writer that moves a bookmark holds its reservation while it
-// moves it, so a reserved branch cannot move while the store lock is free for
-// everyone else.
-//
-// Lock order is reservations, then the store lock, then a short database
-// transaction. A reservation is never awaited while the same task holds the
-// store lock, and never re-acquired by the task that already holds it: work
-// that needs a reserved branch is handed the `BranchReservation`, and checks
-// `covers` before it moves the branch.
+// WHY: lock order is reservations, then the store lock, then a short database
+// transaction. A reservation is never awaited while the same task holds the store lock,
+// and never re-acquired by the task that holds it.
 
-/// The registry key of a store: its canonical path, so two spellings of one
-/// store reserve the same branches.
 fn canonical_store_key(store: &Path) -> String {
     std::fs::canonicalize(store)
         .unwrap_or_else(|_| store.to_path_buf())
@@ -1379,26 +1232,16 @@ fn canonical_store_key(store: &Path) -> String {
         .into_owned()
 }
 
-/// How long a waiter keeps waiting for a reservation whose holder's commit
-/// has already landed. Past that, only the holder's bookkeeping is left, and
-/// the waiter is refused with what the holder is doing rather than waiting out
-/// its whole timeout behind it.
 pub(crate) const LANDED_HOLDER_PATIENCE: Duration = Duration::from_secs(60);
 
-/// How often a waiting reservation re-reads its holder's progress.
 const RESERVATION_RECHECK: Duration = Duration::from_secs(1);
 
-/// What a reservation's holder has done so far, shared by the reservation and
-/// every slot it holds so a refusal can describe it.
 #[derive(Default)]
 struct ReservationProgress {
-    /// The commit the holder landed, and when.
     landed: Option<(String, Instant)>,
-    /// What the holder is doing now.
     step: Option<String>,
 }
 
-/// Who holds a slot, for refusals and re-entrance detection.
 #[derive(Clone)]
 struct SlotHolder {
     purpose: String,
@@ -1407,14 +1250,11 @@ struct SlotHolder {
 }
 
 impl SlotHolder {
-    /// The commit the holder landed and how long ago, once it has.
     fn landed_for(&self) -> Option<Duration> {
         let progress = self.progress.lock().unwrap();
         progress.landed.as_ref().map(|(_, at)| at.elapsed())
     }
 
-    /// The holder as a refusal names it: its purpose and, once it has landed,
-    /// the commit, how long ago, and the step it is on.
     fn describe(&self) -> String {
         let progress = self.progress.lock().unwrap();
         let step = progress.step.as_deref();
@@ -1458,10 +1298,8 @@ impl Drop for HeldSlot {
     }
 }
 
-/// Reserved bookmarks of one store. Dropping it releases them.
 pub struct BranchReservation {
     store: String,
-    /// Sorted and distinct.
     names: Vec<String>,
     purpose: String,
     progress: Arc<Mutex<ReservationProgress>>,
@@ -1469,9 +1307,6 @@ pub struct BranchReservation {
 }
 
 impl BranchReservation {
-    /// Record that the holder's `commit` has landed. From here on only
-    /// bookkeeping keeps these branches reserved, so a waiter is told what the
-    /// holder is doing and waits at most [`LANDED_HOLDER_PATIENCE`] more.
     pub fn landed(&self, commit: &str) {
         let mut progress = self.progress.lock().unwrap();
         if progress.landed.is_none() {
@@ -1479,13 +1314,10 @@ impl BranchReservation {
         }
     }
 
-    /// Name the step the holder is on, for anyone refused by this reservation.
     pub fn step(&self, step: impl Into<String>) {
         self.progress.lock().unwrap().step = Some(step.into());
     }
 
-    /// Whether this reservation holds `branch` of the store at `store`, by
-    /// the store's canonical path.
     pub fn covers(&self, store: &Path, branch: &str) -> bool {
         self.store == canonical_store_key(store)
             && self
@@ -1505,26 +1337,12 @@ impl std::fmt::Debug for BranchReservation {
     }
 }
 
-/// Every branch reservation slot, keyed by canonical store and bookmark.
 #[derive(Default)]
 pub(crate) struct BranchReservations {
     slots: Mutex<HashMap<(String, String), Arc<ReservationSlot>>>,
 }
 
 impl BranchReservations {
-    /// Reserve `names` of `store` in sorted order within one cumulative
-    /// `timeout`. A refusal names the holder of the branch it could not get
-    /// and releases whatever it already held. Waiting is cancel-safe: a
-    /// dropped caller holds nothing.
-    ///
-    /// Refused, without waiting and without disturbing the existing hold, when
-    /// the calling task already holds one of the branches: it would wait on
-    /// itself. Pass the held reservation down instead.
-    ///
-    /// A holder whose commit has landed ([`BranchReservation::landed`]) is
-    /// waited for only until [`LANDED_HOLDER_PATIENCE`] after it landed: what
-    /// it still holds the branch for is bookkeeping, and a refusal that names
-    /// it beats holding the caller for the rest of `timeout`.
     pub(crate) async fn reserve(
         &self,
         store: &Path,
@@ -1550,7 +1368,6 @@ impl BranchReservations {
                 .clone();
             if let Some(holder) = slot.holder.lock().unwrap().clone() {
                 if holder.task == current_task {
-                    // `held` drops here, releasing any names already taken.
                     return Err(format!(
                         "`{purpose}` tried to reserve `{name}` of {key} from the task that \
                          already reserved it for `{}`; reservations are not reentrant \
@@ -1559,8 +1376,6 @@ impl BranchReservations {
                     ));
                 }
             }
-            // One queued acquisition, so the wait keeps its place in line while
-            // the holder's progress is re-read.
             let acquire = slot.lock.clone().lock_owned();
             tokio::pin!(acquire);
             let refusal = loop {
@@ -1618,9 +1433,6 @@ impl BranchReservations {
 }
 
 impl BranchReservations {
-    /// The bookmarks of `store` reserved now, with their holders' purposes,
-    /// except those `owned` covers. Reads only the reserved set; never
-    /// enumerates a store's branches.
     fn foreign(&self, store: &Path, owned: Option<&BranchReservation>) -> Vec<(String, String)> {
         let key = canonical_store_key(store);
         let slots = self.slots.lock().unwrap();
@@ -1638,13 +1450,9 @@ impl BranchReservations {
     }
 }
 
-/// Bookmarks of one store reserved by someone else, as a store-wide
-/// admission found them under the store lock. Its text is the refusal; the
-/// store and names say what to wait on ([`Orchestrator::reservations_released`]).
 #[derive(Debug, Clone)]
 pub struct ReservedElsewhere {
     pub(crate) store: std::path::PathBuf,
-    /// Sorted and distinct.
     pub(crate) names: Vec<String>,
     reason: String,
 }
@@ -1686,14 +1494,6 @@ impl From<ReservedElsewhere> for String {
 }
 
 impl Orchestrator {
-    /// Admission for a mutation that may move bookmarks it does not name (a
-    /// store initialisation, an operation-head settlement, a name repair).
-    /// Under the store lock `guard`, it refuses before anything is mutated
-    /// while any bookmark of that store is reserved by someone other than
-    /// `owned`: such a mutation could move a branch a publication is holding
-    /// across network I/O. Never waits. Callers that name the one branch they
-    /// move check [`BranchReservation::covers`] instead, and a git import
-    /// spares what is reserved rather than refusing ([`Self::admit_store_import`]).
     pub(crate) fn refuse_foreign_reservations(
         &self,
         guard: &JjStoreGuard,
@@ -1702,8 +1502,6 @@ impl Orchestrator {
         self.reserved_elsewhere(guard, owned).map_err(String::from)
     }
 
-    /// [`Self::refuse_foreign_reservations`], typed: the refusal names the
-    /// store and bookmarks a caller may wait on.
     pub(crate) fn reserved_elsewhere(
         &self,
         guard: &JjStoreGuard,
@@ -1717,18 +1515,9 @@ impl Orchestrator {
         Err(ReservedElsewhere::new(store, foreign))
     }
 
-    /// Admission for a git import into `guard`'s store. Returns the bookmarks
-    /// the import must preserve ([`cairn_core_base::jj::JjEnv::preserving_import_bookmarks`]):
-    /// every one reserved by someone other than `owned`.
-    ///
-    /// A preserving import neither reads a preserved name's Git ref nor
-    /// publishes a view that changes its local bookmark, remote bookmarks or
-    /// recorded Git ref; it refuses instead. So it cannot move a reserved
-    /// branch, and a reservation elsewhere does not hold it up: the next
-    /// import after the release observes whatever Git did meanwhile. A store
-    /// that does not exist yet is created by `jj git init`, which imports
-    /// every ref unscoped, so its creation is still refused while anything of
-    /// that store is reserved.
+    // WHY: a store that does not exist yet is created by `jj git init`, which imports
+    // every ref unscoped, so its creation is refused while anything of that store is
+    // reserved.
     pub(crate) fn admit_store_import(
         &self,
         guard: &JjStoreGuard,
@@ -1747,10 +1536,6 @@ impl Orchestrator {
             .collect())
     }
 
-    /// Resolves once nobody reserves any of `names` of `store`. Waits on the
-    /// reservations themselves, not a clock; a name nobody reserves is
-    /// released already. A later reservation of the same names is not waited
-    /// for: the caller re-admits, and a new holder refuses it again.
     pub(crate) async fn reservations_released(&self, store: &Path, names: &[String]) {
         let key = canonical_store_key(store);
         for name in names {
@@ -1767,7 +1552,6 @@ impl Orchestrator {
         }
     }
 
-    /// The purpose of whoever reserves `branch` of `store` now, if anyone.
     #[cfg(feature = "test-utils")]
     pub fn branch_reservation_holder(&self, store: &Path, branch: &str) -> Option<String> {
         self.branch_reservations
@@ -1777,10 +1561,6 @@ impl Orchestrator {
             .map(|(_, purpose)| purpose)
     }
 
-    /// Reserve bookmarks of a project store. See [`BranchReservations::reserve`].
-    ///
-    /// Refused, without waiting, when the calling task holds `store`'s writer
-    /// lock: reservations come before the store lock, never under it.
     pub async fn reserve_branches(
         &self,
         store: &Path,
@@ -1809,93 +1589,53 @@ impl Orchestrator {
     }
 }
 
-// ── Branch write admission ────────────────────────────────────────────────────────────
-//
-// An install whose acceptance is unsettled (a `pending` or `unknown` row of the
-// acceptance journal, which `base_advance::preparation` owns) leaves the
-// branch's head ambiguous: the row's `head_after` may be a commit that already
-// existed, so only the exact head read while the row is still owed proves
-// anything. While a row is owed, nothing but the preparation that settles it
-// may move the branch.
-//
-// The journal is the only record of debt. Nothing here caches it, so after a
-// restart the first writer reads (and settles) the same rows before it moves
-// anything.
-//
-// A writer that names the branch it moves mints a [`BranchWritePermit`] under
-// the store guard while holding that branch's reservation. A store-wide
-// mutation (an import, an operation settlement) cannot name what it moves, and
-// must not stop on another branch's debt either:
-// [`Orchestrator::bracket_store_mutation`] reads only the owed branches'
-// bookmarks around it and marks a row `unknown` when its branch moved. Both
-// refuse foreign reservations before anything is mutated.
-
 use crate::orchestrator::base_advance::preparation::{self, BusyReason, PreparationRefusal};
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// Witness that, under the borrowed store guard, `branch` is reserved by the
-/// caller and owes no acceptance. Minted only by
-/// [`JjStoreGuard::branch_write_permit`], and lives no longer than that guard:
-/// a writer that releases the guard for network I/O mints a fresh permit under
-/// the next one. That re-check is cheap and passes unless the branch moved
-/// outside Cairn, because only a preparation opens a journal row and a
-/// preparation must hold the branch's reservation.
 pub struct BranchWritePermit<'g> {
     _guard: std::marker::PhantomData<&'g JjStoreGuard>,
 }
 
-/// Which run batches may hold the branch while a writer moves it.
 #[derive(Clone, Copy)]
 pub enum BatchAdmission<'a> {
-    /// An ordinary writer: refused while any run batch on the branch may
-    /// still commit to it.
     None,
-    /// A file `write`'s own commit, the held deltas its drain lands and its
-    /// origin push: admitted beside a running committing batch. Such a write
-    /// only appends descendants of the batch's bound base, which stays a valid
-    /// merge base, and the batch's sealed delta is merged onto whatever head
-    /// the branch holds when it publishes (a conflict strands it, named).
-    /// Every other gate (reservation, regeneration, acceptance debt) applies.
     FileWrite,
-    /// A run's (or a held drain's) publication of its own sealed result: only
-    /// that exact job and request are exempt, and only on the project, store
-    /// and branch it was sealed for, so another batch, or a child task's batch
-    /// on the same branch, still refuses.
     Sealed(&'a crate::runs::publication::SealedPublication),
-    /// Reserved landing from committed store state, never an executor checkout.
-    /// Held through merge recording, after which resolution revokes publication.
     LandingIssue(&'a str),
 }
 
 impl<'a> BatchAdmission<'a> {
-    /// A publication's own sealed result when it has one, an ordinary writer
-    /// otherwise.
     pub(crate) fn of(sealed: Option<&'a crate::runs::publication::SealedPublication>) -> Self {
         sealed.map_or(Self::None, Self::Sealed)
     }
 }
 
-/// Why a branch writer was not admitted. In every case nothing was moved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchAdmissionRefusal {
-    /// The caller does not hold the branch's reservation.
-    Unreserved { branch: String },
-    /// A journal row is still owed after settlement against the exact head.
+    Unreserved {
+        branch: String,
+    },
     Debt {
         branch: String,
         acceptance_id: String,
         status: String,
     },
-    /// The journal could not be read, or the store not resolved to its
-    /// journal identity: whether the branch owes an acceptance is unknown.
-    JournalUnreadable { branch: String, error: String },
-    /// A run batch on the branch may still commit to it.
-    InFlightBatch { branch: String, batch: String },
-    /// A placed batch is regenerating declared outputs the branch carries
-    /// stale; `hold` names the paths and the batch.
-    Regenerating { branch: String, hold: String },
-    /// The in-flight run batches could not be read: fail closed.
-    BatchUnreadable { branch: String, error: String },
+    JournalUnreadable {
+        branch: String,
+        error: String,
+    },
+    InFlightBatch {
+        branch: String,
+        batch: String,
+    },
+    Regenerating {
+        branch: String,
+        hold: String,
+    },
+    BatchUnreadable {
+        branch: String,
+        error: String,
+    },
 }
 
 impl std::fmt::Display for BranchAdmissionRefusal {
@@ -1978,23 +1718,10 @@ impl From<BranchAdmissionRefusal> for PreparationRefusal {
 }
 
 impl JjStoreGuard {
-    /// The store this guard locks, as the acquirer named it.
     pub(crate) fn store_path(&self) -> &Path {
         Path::new(self.trace.store.as_ref())
     }
 
-    /// Admit a writer of `branch` of this guard's store: the caller must hold
-    /// the branch's `reservation`; no run batch on the branch may still commit
-    /// to it, except the exact sealed publication `batch` names (a capability
-    /// sealed for another project, store or branch exempts nothing) and except
-    /// for a file write ([`BatchAdmission::FileWrite`]), which no run batch
-    /// holds; no regeneration may hold it; and the branch
-    /// must owe no acceptance once its rows are settled against its exact head
-    /// (so a pending row whose install is exactly the head is accepted, and
-    /// the same call admits). The batch rows are read fresh under this guard,
-    /// before any settlement write. Indexed reads only; no graph work and no
-    /// network. A store not created yet has no bookmark for a row to describe,
-    /// so it owes nothing.
     pub async fn branch_write_permit<'g>(
         &'g self,
         db: &LocalDb,
@@ -2052,8 +1779,6 @@ impl JjStoreGuard {
                 })
             }
         }
-        // A regeneration holds the branch the same way, its own sealed result
-        // the single exemption.
         match crate::orchestrator::base_advance::regenerate::holding_except(
             db, project_id, branch, exempt,
         )
@@ -2103,11 +1828,6 @@ impl JjStoreGuard {
 }
 
 impl JjStoreGuard {
-    /// Admit the creation of `branch`'s bookmark, which does not exist yet.
-    /// Refused while the journal still owes an acceptance under that name: a
-    /// deleted branch re-created would inherit rows whose `head_after` may be
-    /// the very commit it is created at. No reservation is needed, since no
-    /// writer can hold a bookmark that does not exist.
     pub(crate) async fn branch_create_permit<'g>(
         &'g self,
         db: &LocalDb,
@@ -2138,18 +1858,12 @@ impl JjStoreGuard {
     }
 }
 
-/// One owed journal row and its branch's local copies, as read around a
-/// store-wide mutation: the store bookmark (what settlement reads) and the Git
-/// ref (what export recovery reads). `Err` when they could not be read from
-/// one settled operation.
 struct OwedBranch {
     acceptance_id: String,
     branch: String,
     copies: Result<(Option<String>, Option<String>), String>,
 }
 
-/// The project store's owed rows as `(id, branch)`, by its journal identity. A
-/// store that does not exist yet has no bookmarks for a row to describe.
 async fn owed_rows(
     db: &LocalDb,
     project_id: &str,
@@ -2185,8 +1899,6 @@ async fn owed_rows(
     .map_err(|error| format!("read the store's owed acceptances: {error}"))
 }
 
-/// Read the owed branches' bookmarks, each from one settled operation, on a
-/// blocking worker.
 async fn read_owed_bookmarks(store: &Path, owed: &[(String, String)]) -> Vec<OwedBranch> {
     if owed.is_empty() {
         return Vec::new();
@@ -2214,10 +1926,6 @@ async fn read_owed_bookmarks(store: &Path, owed: &[(String, String)]) -> Vec<Owe
     })
 }
 
-/// Fence every owed row with its branch's copies before a store-wide
-/// mutation, durably and in one transaction. A branch whose copies cannot be
-/// read cannot be fenced, and a fence that cannot be written protects
-/// nothing: either refuses the mutation before anything changes.
 async fn fence_owed(db: &LocalDb, bracket_id: &str, before: &[OwedBranch]) -> Result<(), String> {
     let mut fences = Vec::with_capacity(before.len());
     for owed in before {
@@ -2250,13 +1958,6 @@ async fn fence_owed(db: &LocalDb, bracket_id: &str, before: &[OwedBranch]) -> Re
         })
 }
 
-/// Resolve this bracket's fences: a row whose branch's bookmark or Git ref the
-/// mutation moved (or that cannot be read now) becomes `unknown`, since no
-/// head proves anything about it and a settlement could abandon a row whose
-/// stale Git ref an import dragged back to `head_before`; every other fence is
-/// cleared. If the resolution cannot be written, or this task never gets here
-/// (a crash), the fence stays and the branch's next settlement resolves it
-/// from the stored copies first, so the caller's own result passes through.
 async fn resolve_fences(
     db: &LocalDb,
     store: &Path,
@@ -2298,22 +1999,9 @@ async fn resolve_fences(
 }
 
 impl Orchestrator {
-    /// Run a store-wide `mutation` (one that may move bookmarks it does not
-    /// name: an import, an operation-head settlement, a store initialisation)
-    /// under `guard`, which this call owns until it returns the guard.
-    ///
-    /// Refuses before anything is mutated while another operation reserves a
-    /// branch of the store (see [`Self::refuse_foreign_reservations`]). An
-    /// owed acceptance does not block it: each owed row is durably fenced
-    /// with its branch's bookmark and Git ref first (a fence that cannot be
-    /// written refuses), the copies are read again after, and a moved row
-    /// becomes `unknown`. A fence left behind by a crash or a failed write is
-    /// resolved by the branch's next settlement. Other branches import
-    /// normally; a store with no owed rows writes nothing.
-    ///
-    /// The bracket runs on its own task, with the mutation on a blocking
-    /// worker, so a caller that stops awaiting cannot release the guard between
-    /// the mutation and the check after it.
+    // WHY: the bracket runs on its own task, with the mutation on a blocking worker, so
+    // a caller that stops awaiting cannot release the guard between the mutation and
+    // the check after it.
     pub(crate) async fn bracket_store_mutation<T, F>(
         &self,
         guard: JjStoreGuard,
@@ -2331,9 +2019,6 @@ impl Orchestrator {
             .await
     }
 
-    /// [`Self::bracket_store_mutation`] for a mutation already admitted under
-    /// `guard`: a git import that preserves every bookmark
-    /// [`Self::admit_store_import`] returned.
     pub(crate) async fn bracket_admitted_store_mutation<T, F>(
         &self,
         guard: JjStoreGuard,
@@ -2371,8 +2056,6 @@ mod branch_reservation_tests {
 
     const WAIT: Duration = Duration::from_millis(200);
 
-    /// A holder outside any tokio task (a `block_on`, as `run_db_blocking`
-    /// drives futures) is still caught re-reserving its own branch, at once.
     #[test]
     fn a_holder_outside_any_task_is_refused_at_once_too() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2425,7 +2108,6 @@ mod branch_reservation_tests {
             .reserve(store.path(), &["agent/a", "main"], "landing a", WAIT)
             .await
             .unwrap();
-        // Another task: re-entrance detection is per task.
         let (registry2, path) = (registry.clone(), store.path().to_path_buf());
         let refused = cairn_common::task::spawn(async move {
             registry2
@@ -2474,10 +2156,6 @@ mod branch_reservation_tests {
         holder.await.unwrap();
     }
 
-    /// A holder whose commit landed long ago is holding the branch only for
-    /// bookkeeping: a waiter is refused at once, told which commit landed, how
-    /// long ago, and what the holder is still doing, instead of waiting out a
-    /// ten-minute timeout behind it.
     #[tokio::test]
     async fn a_landed_holder_is_named_with_its_age_and_step_and_not_waited_out() {
         let registry = Arc::new(BranchReservations::default());

@@ -1,35 +1,3 @@
-//! Execution-layer continuity: what a successor execution does with committed
-//! work earlier executions left on their branches. Automatic continuity stays
-//! within an issue; an explicit node URI can select another issue in the same
-//! project, using the same head resolution and adoption policy.
-//!
-//! An execution is not the only attempt an issue gets. When one dies for a
-//! reason that has nothing to do with its work — a provider fault, a wedged
-//! runner, a `prepare_job` that could not take a ref lock — its commits stay
-//! reachable on the branch it minted. The successor mints a branch of its own,
-//! and until this module existed that branch was created at the issue's base as
-//! though the earlier commits did not exist: the default outcome of restarting a
-//! failed execution was a fresh agent reimplementing work that already existed,
-//! and the only thing between that and a duplicate implementation was somebody
-//! reading the dead builder's transcript and writing a paragraph.
-//!
-//! The rule here is that a successor never silently starts behind reachable
-//! committed work. It either carries the latest valid committed logical head
-//! forward, or — when "latest" is genuinely undefined — refuses and names the
-//! choice. Either way the successor's opening context says which prior
-//! executions left commits, where those commits are, and whether they were
-//! inherited.
-//!
-//! Three things it deliberately does not do. It does not resurrect a terminal
-//! execution: failed and cancelled executions stay immutable evidence, and the
-//! successor gets its own execution identity and ordinary lifecycle. It does not
-//! key eligibility on tidy death metadata — the specimen that motivated this
-//! (cairn/4602) had a `failed` job whose session row was still `open` with a
-//! NULL terminal reason while its commits were perfectly reachable, so
-//! REACHABILITY is the test, not the tidiness of the death. And it never claims
-//! uncommitted work: what was not committed did not survive, and saying
-//! otherwise would be worse than saying nothing.
-
 use std::collections::HashMap;
 
 use cairn_db::turso::params;
@@ -37,45 +5,24 @@ use cairn_db::turso::params;
 use crate::models::Continuity;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// Whether a prior execution's committed head is still work the successor could
-/// take, or something that has already been answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
-    /// Commits the base branch does not contain. The only adoptable state.
     Reachable,
-    /// The head is an ancestor of (or equal to) the base branch: its work has
-    /// already landed, so there is nothing ahead to carry.
     Landed,
-    /// A closed merge request names this branch — the work was reviewed and
-    /// explicitly not taken. Adopting it would silently reinstate it.
     Rejected,
-    /// A LATER execution already made an explicit continuity decision that this
-    /// head was on the wrong side of. Someone said "supersede this" once, and a
-    /// decision that only bound the execution that made it would let the very
-    /// next retry undo it.
     Superseded,
 }
 
-/// One prior execution's branch-minting job, as continuity needs to see it: an
-/// immutable node reference, the branch it minted, and the commit that branch
-/// actually resolves to in the store right now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriorWork {
     pub job_id: String,
-    /// `cairn://p/{project}/{number}/{seq}/{segment}` — the immutable coordinate
-    /// a reader follows to see what that execution did. `None` only for rows old
-    /// enough to predate durable URI segments.
     pub node_uri: Option<String>,
     pub branch: String,
-    /// The commit the branch resolves to in the store. A branch that no longer
-    /// resolves never becomes a `PriorWork` at all.
     pub head: String,
     pub disposition: Disposition,
 }
 
 impl PriorWork {
-    /// How this candidate is named in a refusal, and therefore what a caller may
-    /// spell back as `continuity: "<coordinate>"`.
     pub fn label(&self) -> String {
         match &self.node_uri {
             Some(uri) => format!(
@@ -87,9 +34,6 @@ impl PriorWork {
         }
     }
 
-    /// Whether an explicit `from` coordinate names this candidate. A node URI, a
-    /// branch name, or any unambiguous commit-id prefix all address it, because
-    /// all three appear in the refusal a caller is answering.
     fn named_by(&self, coordinate: &str) -> bool {
         let coordinate = coordinate.trim();
         if coordinate.is_empty() {
@@ -102,56 +46,39 @@ impl PriorWork {
     }
 }
 
-/// A commit id at the length the rest of Cairn's prose uses.
 fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// What a branch-minting job should do about the prior work it found.
-///
-/// Every variant except [`Continuation::NotApplicable`] carries the full
-/// candidate list, including the ones that were not adopted: the successor's
-/// context names what exists whether or not it was inherited, because an
-/// unadopted head that nobody mentions is exactly the silence this module
-/// exists to break.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Continuation {
-    /// This job does not mint a branch, or already carries one. Continuity has
-    /// no question to answer.
     NotApplicable,
-    /// No prior execution left work the base branch does not already contain.
-    Fresh { prior: Vec<PriorWork> },
-    /// Start the minted branch at `adopted.head` instead of the base, so the
-    /// successor's history opens containing that execution's commits.
+    Fresh {
+        prior: Vec<PriorWork>,
+    },
     Adopt {
         adopted: PriorWork,
         prior: Vec<PriorWork>,
     },
-    /// The launch asked to start clean. Prior work exists and is named, but
-    /// deliberately not carried.
-    Declined { prior: Vec<PriorWork> },
-    /// Several unrelated committed heads: no single one contains the rest, so
-    /// "the latest valid committed logical head" does not exist and picking one
-    /// would discard the others' commits. The caller decides.
-    Undecided { candidates: Vec<PriorWork> },
-    /// An explicit `from` coordinate that names nothing adoptable.
+    Declined {
+        prior: Vec<PriorWork>,
+    },
+    Undecided {
+        candidates: Vec<PriorWork>,
+    },
     Unresolved {
         coordinate: String,
         candidates: Vec<PriorWork>,
     },
-    /// The execution stewards an upstream pull request: start the minted
-    /// branch at the fork tip the operator's accepted `adopt` act fixed. Prior
-    /// executions' branches are not candidates; the act already chose.
     Contribution {
         adopted: crate::execution::contribution_branch::AdoptedTip,
     },
-    /// The execution stewards an upstream pull request whose `adopt` act the
-    /// operator has not accepted: nothing may be minted yet.
-    AwaitingAdoption { pr: String },
+    AwaitingAdoption {
+        pr: String,
+    },
 }
 
 impl Continuation {
-    /// The commit a fresh mint starts at instead of the base branch.
     pub fn adopt_head(&self) -> Option<&str> {
         match self {
             Continuation::Adopt { adopted, .. } => Some(adopted.head.as_str()),
@@ -160,12 +87,6 @@ impl Continuation {
         }
     }
 
-    /// The refusal, when the successor must not begin an ordinary turn until
-    /// someone chooses. `None` means preparation proceeds.
-    ///
-    /// This lands on the run's `error_message` under the `job_preparation_failed`
-    /// exit reason, which the executions resource already renders in full — so
-    /// the prior commits are surfaced where a person deciding is already looking.
     pub fn refusal(&self) -> Option<String> {
         match self {
             Continuation::Undecided { candidates } => {
@@ -225,15 +146,6 @@ impl Continuation {
         }
     }
 
-    /// The section appended to the successor's opening prompt.
-    ///
-    /// Announcement is not a substitute for inheritance — when adoption is safe
-    /// it has already happened by the time this renders, and this says so. What
-    /// announcement is for is the rest: naming heads that were NOT carried and
-    /// why, so an agent who could otherwise only discover them by suspecting
-    /// they exist reads them in its first turn instead.
-    ///
-    /// `None` when there is nothing true to say.
     pub fn briefing(&self) -> Option<String> {
         let (lead, prior) = match self {
             Continuation::NotApplicable => return None,
@@ -281,7 +193,6 @@ impl Continuation {
                     short(&adopted.tip)
                 ))
             }
-            // A refusal never reaches a prompt — preparation stops first.
             Continuation::Undecided { .. }
             | Continuation::Unresolved { .. }
             | Continuation::AwaitingAdoption { .. } => return None,
@@ -320,19 +231,6 @@ impl Continuation {
     }
 }
 
-// ---------------------------------------------------------------------------
-
-/// Decide what a branch-minting successor does with the prior work it found.
-///
-/// Pure over an injected ancestry oracle so the whole policy is testable without
-/// a jj store. `descends(tip, dest)` is true when `tip` descends from or equals
-/// `dest` — the same relation `jj::revset_descends_from` computes.
-///
-/// Note what is NOT disqualifying: a head that has diverged from the base
-/// branch. A branch behind an advanced base is the ordinary condition of every
-/// live agent branch, and the base-advance machinery reconciles it once the
-/// branch is live again. Refusing there would make the refusal the common case
-/// and the adoption the rare one, which is the wrong way round.
 pub fn decide(
     mode: &Continuity,
     base: &str,
@@ -354,10 +252,6 @@ pub fn decide(
         .filter(|work| work.disposition == Disposition::Reachable)
         .collect();
 
-    // An explicit coordinate may reach past a `Rejected` or `Superseded`
-    // classification: both of those record somebody's earlier decision, and this
-    // is somebody deciding now. A head already contained in the base needs no
-    // adoption: the successor starts at the base rather than moving behind it.
     if let Continuity::From(coordinate) = mode {
         let named = candidates.iter().find(|work| work.named_by(coordinate));
         return match named {
@@ -382,9 +276,6 @@ pub fn decide(
         return Continuation::Declined { prior: candidates };
     }
 
-    // The latest valid committed logical head is the one that CONTAINS every
-    // other. Where one exists, adopting it leaves no commits behind, which is
-    // what makes automatic adoption safe rather than a guess.
     let latest = live.iter().find(|work| {
         live.iter()
             .all(|other| other.job_id == work.job_id || descends(&work.head, &other.head))
@@ -398,37 +289,15 @@ pub fn decide(
     }
 }
 
-/// A prior branch-minting job as the database knows it, before the store is
-/// asked where its branch actually is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriorCandidate {
     pub job_id: String,
     pub node_uri: Option<String>,
     pub branch: String,
-    /// A closed merge request names this branch: reviewed and not taken.
     pub rejected: bool,
-    /// A later execution's explicit decision already put this head behind it.
     pub superseded: bool,
 }
 
-/// Where an execution sits in its issue's series: one key, ordered
-/// lexicographically, for the whole series.
-///
-/// `executions.seq` is the authority and is set on every issue execution the
-/// current code creates. A row without one predates the column, and therefore
-/// predates every sequenced row — which is exactly what `Option`'s own ordering
-/// says, since `None < Some(_)`. `started_at` and then `id` break ties among
-/// rows that share a rung, so the order is strict and does not depend on the
-/// order SQLite happened to return rows in.
-///
-/// The comparison must be a genuine total order, not a pairwise rule: it filters
-/// candidates, selects the supersession boundary by maximum, and sorts the
-/// briefing. An earlier version compared `seq` when both sides had one and fell
-/// back to `started_at` otherwise, which is intransitive as soon as sequenced
-/// and sequence-less rows coexist — `(Some(1), 300)`, `(None, 200)`,
-/// `(Some(2), 100)` form a cycle under it, and a cycle here marks the wrong
-/// heads superseded. Deriving the order instead of hand-writing it is what
-/// makes that class of bug unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ExecutionOrder {
     seq: Option<i64>,
@@ -436,20 +305,6 @@ struct ExecutionOrder {
     id: String,
 }
 
-/// Every branch-minting job of an EARLIER execution of `issue_id`, newest
-/// execution first.
-///
-/// `parent_job_id IS NULL` is what distinguishes a job that MINTED its branch
-/// from one that inherited it: job creation records a parent only for nodes
-/// whose behaviour inherits, so a delegated task riding its parent's branch is
-/// excluded rather than counted as a second head on the same commits. Jobs of
-/// the successor's own execution are excluded too — a sibling node in the same
-/// execution is concurrency, not history.
-///
-/// Deliberately says nothing about job or session STATUS. The specimen this was
-/// built from had a `failed` job whose session row was still open with a NULL
-/// terminal reason, and its commits were reachable and valid; keying on tidy
-/// death metadata would have skipped exactly the work that needed carrying.
 pub async fn prior_branch_bearing_jobs(
     db: &LocalDb,
     issue_id: &str,
@@ -474,8 +329,6 @@ pub async fn prior_branch_bearing_jobs(
                 None => return Ok(Vec::new()),
             };
 
-            // The branch-minting jobs first, because whether an execution
-            // actually minted is what decides if its stated decision counts.
             let mut rows = conn
                 .query(
                     "SELECT j.id, j.branch, j.uri_segment, j.execution_id,
@@ -514,12 +367,6 @@ pub async fn prior_branch_bearing_jobs(
                 });
             }
 
-            // Every execution of the issue, with where it sits in the series and
-            // whether it made an explicit continuity decision. `json_extract`
-            // reads the one snapshot field this needs rather than deserializing
-            // whole snapshots: `auto` is the default, absent is a snapshot older
-            // than the field, and anything else — `clean` or a `{"from":…}`
-            // object — is somebody having decided.
             let mut execution_rows = conn
                 .query(
                     "SELECT id, seq, started_at, json_extract(snapshot, '$.continuity'),
@@ -531,12 +378,6 @@ pub async fn prior_branch_bearing_jobs(
             let mut orders: HashMap<String, ExecutionOrder> = HashMap::new();
             let mut decisions: Vec<ExecutionOrder> = Vec::new();
             let mut current: Option<ExecutionOrder> = None;
-            // Whether each execution ports fork landings upstream
-            // (`execution.cutFrom`). A cut's branch sits on upstream's history
-            // and an ordinary branch on the fork's, so neither kind continues
-            // the other's work: a cut adopting a fork head would carry fork
-            // history upstream, and an ordinary retry adopting a cut's head
-            // would publish upstream-based work as a fork PR.
             let mut cuts: HashMap<String, bool> = HashMap::new();
             while let Some(row) = execution_rows.next().await? {
                 let id = row.text(0)?;
@@ -546,12 +387,6 @@ pub async fn prior_branch_bearing_jobs(
                     started_at: row.i64(2)?,
                     id: id.clone(),
                 };
-                // A decision counts only once it was ENACTED. An execution that
-                // stated one and then never minted a branch — refused because its
-                // coordinate named nothing, or dead before preparation finished —
-                // carried nothing and settled nothing, and letting a request that
-                // failed suppress a predecessor's real commits would be the exact
-                // silent loss this module exists to prevent.
                 let decided = row
                     .opt_text(3)?
                     .is_some_and(|continuity| continuity != "auto")
@@ -570,10 +405,6 @@ pub async fn prior_branch_bearing_jobs(
             };
             let current_cut = cuts.get(&current.id).copied().unwrap_or(false);
 
-            // The supersession boundary: the LATEST earlier execution that made
-            // an explicit decision. Everything before it was already settled, and
-            // a decision that bound only the execution that made it would be undone
-            // by the very next retry.
             let boundary = decisions.into_iter().filter(|order| *order < current).max();
 
             let mut candidates: Vec<(ExecutionOrder, PriorCandidate)> = Vec::new();
@@ -589,9 +420,6 @@ pub async fn prior_branch_bearing_jobs(
                 let Some(order) = orders.get(&execution_id).cloned() else {
                     continue;
                 };
-                // A job of the CURRENT execution is a sibling, not history, and a
-                // job of a later one is the successor's own future: an execution
-                // prepared out of order must never adopt a newer execution's head.
                 if order >= current {
                     continue;
                 }
@@ -622,8 +450,6 @@ pub async fn prior_branch_bearing_jobs(
                     },
                 ));
             }
-            // Newest execution first, which is the order the successor's briefing
-            // reads in.
             candidates.sort_by(|(left, _), (right, _)| right.cmp(left));
             Ok(candidates
                 .into_iter()
@@ -634,9 +460,6 @@ pub async fn prior_branch_bearing_jobs(
     .await
 }
 
-/// Add only the explicitly named node from another issue in the same project.
-/// Automatic history and supersession remain local to the successor's issue;
-/// execution sequence numbers from different issues are not comparable.
 pub async fn explicit_cross_issue_job(
     db: &LocalDb,
     issue_id: &str,
@@ -705,7 +528,6 @@ pub async fn explicit_cross_issue_job(
                 }),
                 None => None,
             };
-            // A legacy branch coordinate must name exactly one minting job.
             Ok(if rows.next().await?.is_some() {
                 None
             } else {
@@ -716,12 +538,6 @@ pub async fn explicit_cross_issue_job(
     .await
 }
 
-/// Ask the store where each candidate's branch actually is, dropping the ones it
-/// can no longer produce.
-///
-/// A branch that does not resolve is not a candidate at all: whatever it once
-/// held cannot be carried, and reporting it as inheritable would be the same
-/// class of lie as claiming uncommitted work survived.
 pub fn resolve_heads(
     jj: &cairn_core_base::jj::JjEnv,
     store: &std::path::Path,
@@ -759,14 +575,10 @@ pub fn resolve_heads(
 mod tests {
     use super::*;
 
-    /// Distinct 40-character commit ids whose PREFIXES differ, so a test can
-    /// address one the way a person answering a refusal would.
     fn commit(tag: &str) -> String {
         format!("{tag}{}", "0".repeat(40 - tag.len()))
     }
 
-    /// `descends(tip, dest)` over an explicit ancestry: `(descendant, ancestor)`
-    /// pairs, plus the reflexive case every real revset relation has.
     fn ancestry(pairs: &[(&str, &str)]) -> impl Fn(&str, &str) -> bool {
         let owned: Vec<(String, String)> = pairs
             .iter()
@@ -785,8 +597,6 @@ mod tests {
         }
     }
 
-    /// Two executions, the later containing the earlier: "latest" is defined, so
-    /// adopting it leaves no commits behind and needs no decision.
     #[test]
     fn the_head_that_contains_every_other_is_the_latest() {
         let outcome = decide(
@@ -798,8 +608,6 @@ mod tests {
         assert_eq!(outcome.adopt_head(), Some(commit("later").as_str()));
     }
 
-    /// Two executions whose commits are unrelated. Picking either discards the
-    /// other's work, so the successor is blocked and both are named.
     #[test]
     fn unrelated_heads_refuse_rather_than_discard_one() {
         let outcome = decide(
@@ -812,8 +620,6 @@ mod tests {
         outcome.refusal().expect("an undecidable topology blocks");
     }
 
-    /// A prior head the base already contains holds nothing to carry — the
-    /// ordinary shape of an issue whose earlier PR merged.
     #[test]
     fn a_head_already_in_the_base_is_not_carried() {
         let outcome = decide(
@@ -827,7 +633,6 @@ mod tests {
         outcome.briefing().expect("the head is still named");
     }
 
-    /// Answering the refusal: every spelling the refusal itself used resolves.
     #[test]
     fn an_explicit_coordinate_settles_an_undecidable_topology() {
         let candidates = vec![work("job-2", 2, "forkb"), work("job-1", 1, "forka")];
@@ -851,9 +656,6 @@ mod tests {
         }
     }
 
-    /// Naming a coordinate is somebody deciding NOW, so it reaches past an
-    /// earlier classification. A head the base contains instead starts fresh at
-    /// the base, preserving the inherited commits without moving backwards.
     #[test]
     fn an_explicit_coordinate_overrides_a_prior_classification_but_not_the_base() {
         for disposition in [Disposition::Superseded, Disposition::Rejected] {
@@ -885,13 +687,6 @@ mod tests {
     }
 }
 
-/// The enumeration half, against a real migrated database.
-///
-/// Both invariants pinned here were once wrong in ways the pure policy tests
-/// above could never have caught, because both live entirely in which rows come
-/// back: a `clean` decision that bound only the execution that made it, and a
-/// candidate set that said "a prior execution" but only checked "a different
-/// execution".
 #[cfg(test)]
 mod enumeration_tests {
     use super::*;
@@ -923,9 +718,6 @@ mod enumeration_tests {
         snapshot.to_json().unwrap()
     }
 
-    /// One issue whose executions are described by `(seq, started_at,
-    /// continuity, branch)` — a `None` branch is an execution that minted
-    /// nothing. Execution ids are `exec-{seq}`.
     async fn seed(series: &[(i64, i64, Continuity, Option<&str>)]) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db("continuity-enumeration.db").await;
         let series: Vec<(i64, i64, String, Option<String>)> = series
@@ -979,8 +771,6 @@ mod enumeration_tests {
         candidates.iter().map(|c| c.branch.as_str()).collect()
     }
 
-    /// The ordinary retry: execution 2 sees execution 1's branch, newest first,
-    /// adoptable.
     #[tokio::test(flavor = "current_thread")]
     async fn a_successor_sees_its_predecessors_branch() {
         let db = seed(&[
@@ -998,9 +788,6 @@ mod enumeration_tests {
         );
     }
 
-    /// Review finding 1. A `clean` decision at execution 2 must still bind at
-    /// execution 3, which never thought about continuity at all — otherwise the
-    /// very next retry reinstates exactly what somebody explicitly set aside.
     #[tokio::test(flavor = "current_thread")]
     async fn a_clean_decision_still_binds_the_retry_after_it() {
         let db = seed(&[
@@ -1028,16 +815,10 @@ mod enumeration_tests {
         );
     }
 
-    /// A decision counts once ENACTED, not once stated. An execution that named
-    /// a coordinate and then never minted a branch — refused because the
-    /// coordinate matched nothing, or dead before preparation finished — carried
-    /// nothing and settled nothing, so a later retry must still see the real
-    /// commits below it.
     #[tokio::test(flavor = "current_thread")]
     async fn a_decision_that_never_minted_a_branch_draws_no_boundary() {
         let db = seed(&[
             (1, 10, Continuity::Auto, Some("agent/b-0")),
-            // Execution 2 asked for a coordinate and never got a branch.
             (2, 20, Continuity::From("agent/typo".to_string()), None),
             (3, 30, Continuity::Auto, None),
         ])
@@ -1052,8 +833,6 @@ mod enumeration_tests {
         );
     }
 
-    /// A boundary only reaches back. Execution 3's own `clean` says nothing
-    /// about what execution 2 was allowed to see.
     #[tokio::test(flavor = "current_thread")]
     async fn a_later_decision_does_not_reach_backwards() {
         let db = seed(&[
@@ -1069,16 +848,6 @@ mod enumeration_tests {
         assert!(!found[0].superseded);
     }
 
-    /// The ordering must be a genuine total order across sequenced and legacy
-    /// sequence-less rows together, because it filters candidates, selects the
-    /// supersession boundary by maximum, and sorts the briefing.
-    ///
-    /// The timestamps here are the intransitive triple: under a rule that
-    /// compares `seq` when both sides have one and `started_at` otherwise,
-    /// exec-1 precedes exec-2 by sequence, exec-2 precedes the legacy row by
-    /// time, and the legacy row precedes exec-1 by time — a cycle, which makes
-    /// the boundary depend on SQLite's row order. An unsequenced row predates
-    /// the column and so predates every sequenced one.
     #[tokio::test(flavor = "current_thread")]
     async fn a_legacy_sequenceless_row_orders_transitively_against_sequenced_ones() {
         let db = seed(&[
@@ -1086,7 +855,6 @@ mod enumeration_tests {
             (2, 100, Continuity::Auto, Some("agent/b-1")),
         ])
         .await;
-        // The legacy row: no sequence, and a timestamp between the two above.
         db.write(|conn| {
             Box::pin(async move {
                 conn.execute(
@@ -1105,8 +873,6 @@ mod enumeration_tests {
         .await
         .unwrap();
 
-        // From the newest execution, every other row is history, and the order
-        // is newest-first with the unsequenced row at the bottom.
         let found = prior_branch_bearing_jobs(&db, "issue-1", "exec-2")
             .await
             .unwrap();
@@ -1116,8 +882,6 @@ mod enumeration_tests {
             "an unsequenced row is older than every sequenced one, whatever its clock said"
         );
 
-        // And from the unsequenced row, nothing is: it is the oldest rung, so it
-        // has no predecessor to adopt rather than a cycle's worth of them.
         let from_legacy = prior_branch_bearing_jobs(&db, "issue-1", "exec-legacy")
             .await
             .unwrap();

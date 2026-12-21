@@ -1,82 +1,41 @@
-//! A branch's changes to Rust that compiles only on one operating system, and
-//! the lanes that give that code its first verdict.
-//!
-//! Branch lanes judge on Linux, so a change inside `#[cfg(target_os =
-//! "macos")]` or a Windows-gated module is compiled by none of them. The
-//! handoff notice and an agent's merge reply say so, naming the files, the
-//! main-cadence lanes that will judge them after the merge, and the check
-//! request that would judge them on the branch head now. Nothing is held or
-//! refused on it.
-//!
-//! The detector is `cairn-cfg-gates`, the same walk main's `macos-tests` lane
-//! selects its tests with. It sees textual cfg gates on changed lines and gated
-//! modules; a platform-dependent type used from ungated code, `cfg_attr`, and
-//! gates inside macros or function bodies go unseen, so the absence of a line
-//! is never a claim that a change is platform-neutral.
-//!
-//! Coverage is decided per file, because a lane's impact gate is a trigger, not
-//! a promise to compile or run everything a diff touched: each file's lanes are
-//! the ones whose gate applies to that file alone, and a lane runs a file's
-//! tests only when its command selects that crate's tests. A gap is answered
-//! only when every one of its files has a verdict from one of its own lanes.
-
 use crate::config::project_settings::{CheckCommand, CheckWhen};
 use cairn_cfg_gates::{gated_spans, GatedSpan, ReadSource};
 use std::collections::{HashMap, HashSet};
 
-/// The operating systems whose gated code is looked for, in the order their
-/// gaps are reported.
 pub(crate) const GATED_OSES: [&str; 2] = ["macos", "windows"];
 
-/// How many files a notice line names before "and N more".
 const NAMED_FILES: usize = 3;
 
-/// Changed code that compiles only on `os`, and who answers for it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlatformGap {
     pub os: String,
     pub files: Vec<GapFile>,
-    /// Every file has a verdict on the head from one of its answering lanes.
     #[serde(default)]
     pub answered: bool,
 }
 
-/// One changed file inside a gated span, and the lanes that answer it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GapFile {
     pub file: String,
-    /// The gated span's module path.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub module: String,
-    /// The kind of target the file was reached from (`lib`, `bin`, `test`,
-    /// `other`). A module file a lib and a bin both declare is two entries:
-    /// a lane that builds one target answers only that copy.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub target: String,
-    /// A gated span the change touched in this file holds a test.
     #[serde(default)]
     pub tests: bool,
-    /// The main-cadence lanes whose verdict platforms include the OS and
-    /// whose impact gate applies to this file. Empty when no lane on any
-    /// cadence compiles it.
     #[serde(default)]
     pub lanes: Vec<String>,
-    /// The lanes among `lanes` that run this file's tests.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runners: Vec<String>,
-    /// The lanes to request on the branch head to judge this file now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommended: Vec<String>,
-    /// The lane whose verdict on the head answered this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
 }
 
 impl GapFile {
-    /// The lanes whose verdict answers this file: the ones that run its tests
-    /// when it has tests some lane runs, otherwise every lane that compiles it.
     pub(crate) fn answering(&self) -> &[String] {
         if self.tests && !self.runners.is_empty() {
             &self.runners
@@ -94,8 +53,6 @@ fn union(files: &[GapFile], of: impl Fn(&GapFile) -> &[String]) -> Vec<String> {
 }
 
 impl PlatformGap {
-    /// Mark each file answered by the first of its answering lanes that
-    /// `has_verdict` on the head, and the gap answered when all are.
     pub(crate) fn answer(&mut self, has_verdict: &dyn Fn(&str) -> bool) {
         for file in &mut self.files {
             file.answered_by = file
@@ -107,7 +64,6 @@ impl PlatformGap {
         self.answered = self.files.iter().all(|file| file.answered_by.is_some());
     }
 
-    /// The gap's unanswered files, or `None` when every file is answered.
     pub(crate) fn unanswered(&self) -> Option<PlatformGap> {
         let files: Vec<GapFile> = self
             .files
@@ -122,7 +78,6 @@ impl PlatformGap {
         })
     }
 
-    /// The lanes that answered any of its files.
     pub(crate) fn answered_by(&self) -> Vec<String> {
         let mut lanes: Vec<String> = self
             .files
@@ -143,7 +98,6 @@ pub(crate) fn os_label(os: &str) -> &str {
     }
 }
 
-/// A changed file and the lines it changed at the head.
 pub(crate) type ChangedLines = (String, Vec<(u32, u32)>);
 
 fn parent(path: &str) -> &str {
@@ -158,7 +112,6 @@ fn under(dir: &str, rest: &str) -> String {
     }
 }
 
-/// The directory of the nearest crate holding `file` (`""` for the root).
 fn crate_dir<'a>(file: &'a str, exists: &dyn Fn(&str) -> bool) -> Option<&'a str> {
     let mut dir = parent(file);
     loop {
@@ -182,14 +135,8 @@ fn relative<'a>(file: &'a str, dir: &str) -> &'a str {
     }
 }
 
-/// The directories under a crate whose `.rs` files are each a crate root.
 const ROOT_DIRS: [&str; 4] = ["tests", "examples", "benches", "src/bin"];
 
-/// The crate roots whose module trees can hold `files`: each file's nearest
-/// crate's `src/lib.rs`, `src/main.rs` and `build.rs`, and, for a file under
-/// one of [`ROOT_DIRS`], every root in that directory (`list` names a
-/// directory's `.rs` files), since an integration test's modules live beside
-/// it.
 pub(crate) fn crate_roots(
     files: &[&str],
     exists: &dyn Fn(&str) -> bool,
@@ -224,18 +171,11 @@ pub(crate) fn crate_roots(
     roots
 }
 
-/// The kind of target a crate root builds, which decides whether a test
-/// lane's selection compiles it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootKind {
-    /// `src/lib.rs`: the lib target, the only one `--lib` and `--os-gated`
-    /// build tests for.
     Lib,
-    /// `src/main.rs` or `src/bin/*.rs`.
     Bin,
-    /// `tests/*.rs`: an integration test binary.
     Test,
-    /// An example, bench or build script: no test lane runs it.
     Other,
 }
 
@@ -260,7 +200,6 @@ impl RootKind {
     }
 }
 
-/// The `[package] name` of the crate whose manifest is `manifest`.
 fn package_name(manifest: &str) -> Option<String> {
     let mut in_package = false;
     for line in manifest.lines() {
@@ -283,8 +222,6 @@ fn package_name(manifest: &str) -> Option<String> {
     None
 }
 
-/// One changed file inside one gated span, reached from a root of `root`'s
-/// kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GatedHit {
     pub(crate) os: String,
@@ -292,13 +229,9 @@ pub(crate) struct GatedHit {
     pub(crate) module: String,
     pub(crate) tests: bool,
     pub(crate) root: RootKind,
-    /// The test name, or the prefix every test inside a gated module has,
-    /// that a name filter is matched against.
     pub(crate) test_path: String,
 }
 
-/// The changed lines that fall inside a gated span of a `root` walk. A file
-/// wholly inside a gated module is a hit however it changed.
 pub(crate) fn gated_hits(
     changed: &[ChangedLines],
     spans: &[GatedSpan],
@@ -334,20 +267,13 @@ fn runs_any_tests(check: &CheckCommand) -> bool {
     check.command.contains("--os-gated") || check.command.contains("test:rust")
 }
 
-/// What a test lane builds and runs of crate `krate`, read from its command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TestSelection {
-    /// Only the lib target's tests: `--lib`, or `--os-gated`, whose filterset
-    /// the runner builds by walking the lib root alone.
     lib_only: bool,
-    /// Name filters after `--`, each matched as a substring of a test's full
-    /// name, as libtest and nextest match them. Empty runs every test.
     filters: Vec<String>,
 }
 
 impl TestSelection {
-    /// The lane's command for `krate` on `os`: `--os-gated os:krate`, or
-    /// `test:rust ... -p krate`. `None` when it runs no test of the crate.
     fn of(check: &CheckCommand, krate: &str, os: &str) -> Option<Self> {
         if !runs_any_tests(check) {
             return None;
@@ -376,12 +302,10 @@ impl TestSelection {
         })
     }
 
-    /// Whether the lane builds a target of this kind at all.
     fn compiles(&self, root: RootKind) -> bool {
         root == RootKind::Lib || (!self.lib_only && matches!(root, RootKind::Bin | RootKind::Test))
     }
 
-    /// Whether the lane runs the tests at `test_path` in a target of this kind.
     fn runs(&self, root: RootKind, test_path: &str) -> bool {
         self.compiles(root)
             && (self.filters.is_empty()
@@ -392,8 +316,6 @@ impl TestSelection {
     }
 }
 
-/// The main lanes that compile a gated file on `os`, from the checks that
-/// apply to that file alone (`applicable`).
 fn file_lanes(
     checks: &HashMap<String, CheckCommand>,
     applicable: &HashSet<String>,
@@ -416,9 +338,6 @@ fn file_lanes(
     lanes
 }
 
-/// The lanes to request for a file: the ones that run its tests when it has
-/// tests some lane runs, otherwise its compile and lint lanes, otherwise any
-/// lane that compiles it.
 fn recommended_for(file: &GapFile, checks: &HashMap<String, CheckCommand>) -> Vec<String> {
     if file.tests && !file.runners.is_empty() {
         return file.runners.clone();
@@ -440,17 +359,11 @@ fn recommended_for(file: &GapFile, checks: &HashMap<String, CheckCommand>) -> Ve
     }
 }
 
-/// What [`platform_gaps`] reads at the head.
 pub(crate) struct HeadTree<'a> {
-    /// The head's files.
     pub(crate) read: &'a dyn ReadSource,
-    /// The `.rs` files directly in a directory.
     pub(crate) list: &'a dyn Fn(&str) -> Vec<String>,
 }
 
-/// The gaps of a change: `patch` is its `--git` diff, `tree` the head, and
-/// `applicable_to` the checks that apply to a set of changed files. A crate
-/// root the walk cannot read contributes nothing.
 pub(crate) fn platform_gaps(
     patch: &str,
     tree: &HeadTree<'_>,
@@ -487,8 +400,6 @@ pub(crate) fn platform_gaps(
                 let check = checks.get(lane)?;
                 TestSelection::of(check, krate.as_deref()?, os)
             };
-            // A test lane answers only for targets its selection builds; its
-            // impact gate firing on the file is not that.
             let lanes: Vec<String> =
                 file_lanes(checks, &applicable_to(std::slice::from_ref(&hit.file)), os)
                     .into_iter()
@@ -514,8 +425,6 @@ pub(crate) fn platform_gaps(
                 into.sort();
                 into.dedup();
             };
-            // Keyed by target too: the same module file reached from the lib
-            // and from a bin is compiled, and answered, once per target.
             let target = hit.root.label();
             match gap_files.iter_mut().find(|file| {
                 file.file == hit.file && file.module == hit.module && file.target == target
@@ -551,8 +460,6 @@ pub(crate) fn platform_gaps(
     gaps
 }
 
-/// The files' labels, each said once: a module file open in two targets is
-/// one name to a reader, after accounting has kept the targets apart.
 fn named_files(files: &[&GapFile], label: impl Fn(&GapFile) -> String) -> String {
     let mut labels: Vec<String> = Vec::new();
     for file in files {
@@ -586,7 +493,6 @@ fn file_name(file: &GapFile) -> String {
     with_module(name, &file.module)
 }
 
-/// The files some lane compiles, and the ones none does.
 fn by_coverage(gap: &PlatformGap) -> (Vec<&GapFile>, Vec<&GapFile>) {
     gap.files.iter().partition(|file| !file.lanes.is_empty())
 }
@@ -604,18 +510,11 @@ fn tests_clause(files: &[&GapFile]) -> &'static str {
     }
 }
 
-/// A lane's verdict on the head: its settled state and the citation suffix
-/// of the observation it came from.
 pub(crate) struct LaneVerdict {
     pub(crate) state: String,
     pub(crate) citation: String,
 }
 
-/// The handoff notice's lines for `gap`, answered against `verdict` (each
-/// lane's verdict on the head, if any): one line naming the verdicts that
-/// answer it when every file is answered, otherwise a line for the files a
-/// lane compiles and one for the files none does, naming only the files still
-/// unanswered.
 pub(crate) fn notice_lines(
     gap: &PlatformGap,
     verdict: &dyn Fn(&str) -> Option<LaneVerdict>,
@@ -671,7 +570,6 @@ pub(crate) fn notice_lines(
     lines
 }
 
-/// The agent merge reply's lines for a recorded gap's unanswered files.
 pub(crate) fn merge_lines(gap: &PlatformGap) -> Vec<String> {
     let Some(open) = gap.unanswered() else {
         return Vec::new();
@@ -698,12 +596,6 @@ pub(crate) fn merge_lines(gap: &PlatformGap) -> Vec<String> {
     lines
 }
 
-/// The range whose gaps a job's lanes describe: at `head`, the plan its wave
-/// recorded there, else the range its statuses were last projected for when
-/// that range is at `head`; without a head, the retired plan, else that
-/// projected range. Never the live branch: after a landing it can point at
-/// what landed, and the fork point of a head its target now contains is the
-/// head itself.
 pub(crate) fn job_range(
     head: Option<&str>,
     plan: Option<(String, String)>,

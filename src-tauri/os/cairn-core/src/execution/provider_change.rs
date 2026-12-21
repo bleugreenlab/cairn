@@ -1,18 +1,3 @@
-//! Explicit provider changes performed by model edits.
-//!
-//! A model edit may remain inside the provider serving an open session, in
-//! which case the provider handles it natively. Crossing providers invalidates
-//! that session's native handle, so every edit surface lands here to close the
-//! old session and eagerly create the correctly-labelled successor.
-//!
-//! The edit's durable state moves as ONE transaction, assembled in
-//! [`crate::sessions::queries`]: the job's model, the session compare-and-swap,
-//! the predecessor's close, and the boundary event marking the seam. Process
-//! teardown happens AFTER that commit and only logs on failure. The asymmetry is
-//! deliberate: a surviving process is reclaimed by the ordinary reaping path,
-//! whereas a half-applied model change is recoverable by nothing, and the
-//! teardown used to sit between the session read and the swap it invalidates.
-
 use cairn_models::interface::{ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
 
@@ -21,17 +6,6 @@ use crate::orchestrator::Orchestrator;
 use crate::sessions::queries::RotationCommit;
 use cairn_core_base::storage::LocalDb;
 
-/// The selection a model edit stores for `requested`: the session offer the
-/// catalog resolves it to, with the native id and provider as the catalog
-/// spells them ([`cairn_models::interface::Catalog::pinned_offer`]). A launch
-/// hands the stored model to its provider verbatim, and a CLI that tolerates
-/// `Opus` for `opus` would otherwise let whatever was typed become the job's
-/// launch fact.
-///
-/// `provider` is the provider the edit was made under and narrows a bare
-/// name; a `provider/model` name selects its own. An edit pins one concrete
-/// model, so a pool is refused: choosing within pools is the agent's
-/// allotment, edited through its snapshot's `models`.
 pub fn resolve_model_edit(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -74,15 +48,6 @@ pub fn resolve_model_edit(
     })
 }
 
-/// Apply the provider-change lifecycle for `job_id` when its open session is on
-/// another backend. Returns whether a rotation was performed.
-///
-/// Either way the job ends up carrying `model`, and this is the only path that
-/// writes it. `jobs.model` is the authoritative launch fact — a host agent
-/// snapshot's `selection` is DERIVED from it and re-resolves every turn — so
-/// keeping the write here, beside the session change it must agree with, is what
-/// stops the two from being separately committable. A newly edited model comes
-/// here as [`resolve_model_edit`] spelled it, never as it was typed.
 pub async fn apply_for_job(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -90,9 +55,6 @@ pub async fn apply_for_job(
     to_backend: &str,
     model: Option<&str>,
 ) -> Result<bool, String> {
-    // `current_session_id` is NULL for a job that has not opened a session yet,
-    // which is an ordinary state for a model edit to meet: `query_opt_text`
-    // reads the NULL as no session, where `query_text` would refuse the row.
     let open_session = match db
         .query_opt_text(
             "SELECT current_session_id FROM jobs WHERE id = ?1",
@@ -105,9 +67,6 @@ pub async fn apply_for_job(
         None => None,
     };
 
-    // Only an open session holds a native handle worth invalidating, and only a
-    // provider crossing invalidates it: a same-provider model change is served
-    // in place by the running conversation, which just needs the column written.
     let Some(session) = open_session.filter(|session| {
         session.status == SessionStatus::Open && !session.backend.eq_ignore_ascii_case(to_backend)
     }) else {
@@ -115,8 +74,6 @@ pub async fn apply_for_job(
         return Ok(false);
     };
 
-    // The boundary belongs to the run the operator is reading: the live one if
-    // the job is working, otherwise the newest one it has.
     let active_run_id = db
         .query_text(
             "SELECT id FROM runs WHERE job_id = ?1 AND status IN ('starting', 'live')
@@ -149,9 +106,6 @@ pub async fn apply_for_job(
     )
     .await?;
 
-    // Past this point the transition is durable and self-consistent. A teardown
-    // failure is reported but not returned: the edit did happen, and saying it
-    // failed would send the operator to repair state that is already correct.
     if let Some(run_id) = active_run_id.as_deref() {
         crate::orchestrator::lifecycle::stop_active_turn_for_run(
             orch,
@@ -173,7 +127,6 @@ pub async fn apply_for_job(
     Ok(true)
 }
 
-/// Write the job's model for an edit that leaves the running session in place.
 async fn set_job_model(db: &LocalDb, job_id: &str, model: Option<&str>) -> Result<(), String> {
     let Some(model) = model else {
         return Ok(());
@@ -225,8 +178,6 @@ pub(crate) mod tests {
         model
     }
 
-    /// Claude's aliases, and one chat model OpenRouter offers by its slug and
-    /// Cairn inference by its real name, the two merged on that slug.
     pub(crate) async fn seed_edit_catalog(orch: &Orchestrator) {
         crate::fleet::models::tests::seed_catalog_placement(orch, QWEN_LOCAL).await;
         for (backend, models) in [
@@ -275,15 +226,11 @@ pub(crate) mod tests {
 
         assert_eq!(resolve(Some("claude"), "Opus"), pinned("claude", "opus"));
         assert_eq!(resolve(None, "Opus"), pinned("claude", "opus"));
-        // A qualified id stores the native id and its provider, whatever
-        // provider the edit was made under.
         assert_eq!(
             resolve(Some("claude"), "openrouter/qwen/qwen3.6-35b-a3b"),
             pinned("openrouter", QWEN_SLUG)
         );
-        // The exact real name reaches only inference's provider spelling.
         assert_eq!(resolve(None, QWEN_LOCAL), pinned("inference", QWEN_LOCAL));
-        // A bare id is narrowed by the provider the edit was made under.
         assert_eq!(
             resolve(Some("inference"), QWEN_LOCAL),
             pinned("inference", QWEN_LOCAL)

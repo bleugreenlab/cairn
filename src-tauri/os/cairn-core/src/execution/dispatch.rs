@@ -1,9 +1,3 @@
-//! Single trigger event dispatcher.
-//!
-//! Subscribes to `TriggerEvent` values from the broadcast channel,
-//! enriches them into full typed events, applies anti-recursion guards,
-//! matches recipes, and dispatches.
-
 use crate::execution::triggers::{
     dispatch_event_recipes, find_recipes_for_job_ended, find_recipes_for_skill_called,
     is_event_triggered,
@@ -17,10 +11,6 @@ use cairn_db::turso::params;
 use std::future::Future;
 use std::sync::Arc;
 
-/// Process a single trigger event: enrich, guard, match, dispatch.
-///
-/// Called from each host's subscriber loop (Tauri and cairn-server)
-/// inside `spawn_blocking` since it does synchronous DB work.
 pub fn process_trigger_event(orch: &Orchestrator, event: TriggerEvent) {
     log::info!("trigger-dispatch: received {event:?}");
 
@@ -32,7 +22,6 @@ pub fn process_trigger_event(orch: &Orchestrator, event: TriggerEvent) {
             issue_id,
             project_id,
         } => {
-            // A profile generation whose agent this job was ends with it.
             crate::orchestrator::inference_generate::after_job_ended(orch, &job_id);
             process_job_ended(orch, &job_id, &status, execution_id, issue_id, &project_id);
         }
@@ -117,7 +106,6 @@ fn process_job_ended(
         return;
     }
 
-    // Build transcript URI
     let transcript_uri = match (&context.issue_number, &context.exec_seq, &context.node_name) {
         (Some(num), Some(seq), Some(name)) => Some(cairn_uri::build_node_chat_uri(
             &context.project_key,
@@ -235,7 +223,6 @@ fn process_skill_called(
         None => None,
     };
 
-    // Anti-recursion: if execution was event-triggered, skip
     if execution_context
         .as_ref()
         .is_some_and(|context| context.skip_event_triggered)
@@ -249,7 +236,6 @@ fn process_skill_called(
         return;
     }
 
-    // Build transcript URI
     let transcript_uri = match (issue_number, exec_seq, &node_name) {
         (Some(num), Some(seq), Some(name)) => {
             Some(cairn_uri::build_node_chat_uri(project_key, num, seq, name))
@@ -269,7 +255,6 @@ fn process_skill_called(
         transcript_uri,
     };
 
-    // Log all recipes visible in this project context
     match orch.list_recipes_for_context(project_id) {
         Ok(all) => {
             let details: Vec<String> = all

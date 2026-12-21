@@ -1,25 +1,9 @@
-//! Persist the runner build seen at boot, and tell each project when it
-//! changed.
-//!
-//! A rebuild concerns every thread, so it is one project-wide notice per
-//! active project, never a list of threads: the fact log expands it to the
-//! project's open top-level threads (`crate::project_notice`), and each reads
-//! it passively with its next run.
-//!
-//! A project outside the activity window is still told when a rebuild
-//! subscription of one of its threads fires on this boot: the firing
-//! (`orchestrator::wakes::rebuild`) mints that project's notice through
-//! [`announce_project`], so the subscriber's wake rides beside its notice.
-
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// A project is told about a rebuild when one of its threads took a turn this
-/// recently. A project nobody is working in hears about the next rebuild after
-/// someone returns, rather than accumulating a line for every boot.
 const RECENT_SECONDS: i64 = 48 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,16 +15,6 @@ pub struct BuildChange {
     pub booted_at: i64,
 }
 
-/// Record one successful runner boot and return the rebuild notice still owed,
-/// if any.
-///
-/// The obligation is written in the same transaction that advances the build
-/// identity, so the identity can never be acknowledged without the notice it
-/// owes being recorded: a crash before every project is told, or a failed
-/// mint, leaves it in place for the next boot to finish. An owed notice keeps
-/// its original starting build across further rebuilds, so one notice spans
-/// them all; a rebuild back to that starting build owes nothing. A first boot
-/// owes nothing.
 pub async fn record_boot(
     db: &LocalDb,
     version: &str,
@@ -110,8 +84,6 @@ pub async fn record_boot(
     .await
 }
 
-/// Clear the owed notice once every project was told about `change`. Only
-/// the exact obligation clears: one a later boot replaced stays owed.
 pub async fn settle(db: &LocalDb, change: &BuildChange) -> DbResult<()> {
     db.execute(
         "UPDATE app_boot_state SET pending_from_version = NULL, pending_from_build_id = NULL
@@ -132,7 +104,6 @@ pub fn render(change: &BuildChange) -> String {
     )
 }
 
-/// The projects of one database whose threads took a turn since `cutoff`.
 async fn active_projects(db: &LocalDb, cutoff: i64) -> DbResult<Vec<(String, String)>> {
     db.query_all(
         format!(
@@ -151,16 +122,12 @@ async fn active_projects(db: &LocalDb, cutoff: i64) -> DbResult<Vec<(String, Str
     .await
 }
 
-/// What one announcement did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Announced {
     pub minted: usize,
     pub failures: usize,
 }
 
-/// One project's notice identity: the obligation's (from, to) pair and the
-/// project, so an announcement retried at a later boot, or a firing that
-/// mints a project the announcement passed over, is the same one fact.
 pub fn notice_identity(change: &BuildChange, project_id: &str) -> String {
     format!(
         "build-change:{}:{}:{project_id}",
@@ -168,10 +135,6 @@ pub fn notice_identity(change: &BuildChange, project_id: &str) -> String {
     )
 }
 
-/// Tell one project about `change`: one project-wide notice, however many
-/// threads the project has. Returns the row id, or `None` when the project
-/// was already told. When this build's search index upgrade waits for the
-/// operator, the notice names that request and links it.
 pub async fn announce_project(
     orch: &Orchestrator,
     change: &BuildChange,
@@ -184,7 +147,6 @@ pub async fn announce_project(
     announce_project_linking(orch, change, project_id, project_key, upgrade.as_deref()).await
 }
 
-/// [`announce_project`] with the search upgrade request already resolved.
 async fn announce_project_linking(
     orch: &Orchestrator,
     change: &BuildChange,
@@ -214,16 +176,9 @@ async fn announce_project_linking(
     .await
 }
 
-/// Address one rebuild notice to every active project in every open database, and settle the obligation only when nothing failed.
-/// Each project's notice identity is [`notice_identity`], so an announcement
-/// retried at a later boot mints only what it did not mint before.
 pub async fn announce(orch: &Orchestrator, change: &BuildChange) -> Announced {
     let mut minted = 0;
     let mut failures = 0;
-    // Filed before any notice is minted, so each one can link it. The request
-    // is install-scoped and stands whether or not any project is told. A
-    // filing that failed leaves the notice owed, so the next boot asks again
-    // rather than telling projects without the link.
     let upgrade = match crate::operator_requests::search_upgrade::ensure_filed(orch).await {
         Ok(request) => request.map(|request| request.uri),
         Err(error) => {
@@ -284,14 +239,10 @@ mod tests {
         let change = record_boot(&db, "1.0.1", "c", 130).await.unwrap().unwrap();
         assert_eq!(ends(&change), ("a", "c"));
 
-        // A crash before the announcement, or a failed mint, leaves it owed:
-        // booting the same build again still returns it.
         let again = record_boot(&db, "1.0.1", "c", 140).await.unwrap().unwrap();
         assert_eq!(ends(&again), ("a", "c"));
-        // A further rebuild while owed keeps the original starting build.
         let later = record_boot(&db, "1.0.2", "d", 150).await.unwrap().unwrap();
         assert_eq!(ends(&later), ("a", "d"));
-        // Settling a superseded obligation clears nothing.
         settle(&db, &change).await.unwrap();
         assert_eq!(
             ends(&record_boot(&db, "1.0.2", "d", 160).await.unwrap().unwrap()),

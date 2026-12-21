@@ -1,26 +1,3 @@
-//! The operator's checkout of a project's default branch, left behind a landing.
-//!
-//! After a landing onto the default branch the checkout repair moves the
-//! operator's checkout onto the new commit. It declines, leaving HEAD detached
-//! at the previous commit, when the landed commit adds a path at which he holds
-//! a file git does not (untracked or ignored) with other contents, because
-//! `reset --hard` would destroy it (`cairn_vcs::checkout::untracked_collisions`).
-//! That is an ordinary outcome of a landing, and it does not clear by itself:
-//! every later reconcile meets the same file. So it is a hold in his
-//! notification center, naming the files and what to do, opened once per
-//! project and set of files and released when a later reconcile (or a Settings
-//! save's own checkout move) puts the checkout on the branch again.
-//!
-//! A Settings save that lands its own untracked files moves the checkout
-//! itself after the landing, so its landing raises nothing here: it lands
-//! with `RequestCheckout::ChangedFilesChecked`, and that landing's reconcile
-//! does not report. A push that arrives by webhook reports through its
-//! caller, which holds the orchestrator.
-//!
-//! The record lives in this process: after a restart the next landing's
-//! reconcile finds the same collision and opens it again, and a Settings save
-//! refused meanwhile works it out from the checkout itself.
-
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -39,7 +16,6 @@ struct Stranding {
     released_at: Option<i64>,
 }
 
-/// By project id.
 static STRANDED: LazyLock<Mutex<HashMap<String, Stranding>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -49,8 +25,6 @@ fn stranded() -> std::sync::MutexGuard<'static, HashMap<String, Stranding>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// What the person reads: why the checkout stayed behind `default` and what
-/// to do, completing "...was left on the previous commit because ".
 pub(crate) fn because(default: &str, left: &LeftBehind) -> Option<String> {
     match left {
         LeftBehind::LocalDefaultWork => Some(format!(
@@ -66,15 +40,10 @@ pub(crate) fn because(default: &str, left: &LeftBehind) -> Option<String> {
         LeftBehind::Unknown(why) => Some(format!(
             "Cairn could not tell whether {default} adds files you have locally that git does not track ({why}). Check `git status`, then run `git checkout {default}`"
         )),
-        // The pre-merge gate refuses tracked edits up front; one that appears
-        // after it is the long-standing warning's to report.
         LeftBehind::TrackedEdits => None,
     }
 }
 
-/// Take note of where a reconcile after a landing left `project_id`'s
-/// checkout: open a hold when it was left behind for a reason the operator
-/// must act on, release one when it is on the branch again.
 pub(crate) async fn observe(
     orch: &Orchestrator,
     project_id: &str,
@@ -139,13 +108,10 @@ fn record(
             },
         );
     }
-    // Registering replaces the source by name, so this is idempotent, and it
-    // announces the change.
     orch.register_hold_source(Arc::new(Notices));
     announce(orch, project_id);
 }
 
-/// The checkout is on the default branch again.
 pub(crate) fn release(orch: &Orchestrator, project_id: &str) {
     release_where(orch, project_id, |_| true);
 }

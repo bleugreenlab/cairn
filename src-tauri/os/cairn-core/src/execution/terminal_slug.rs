@@ -1,8 +1,3 @@
-//! Slug utilities for terminal resource URIs
-//!
-//! Provides functions for generating human-readable, URL-safe slugs for terminals.
-
-/// Convert a string to a URL-safe slug
 pub fn slugify(text: &str) -> String {
     text.to_lowercase()
         .chars()
@@ -13,20 +8,17 @@ pub fn slugify(text: &str) -> String {
         .collect::<Vec<_>>()
         .join("-")
         .chars()
-        .take(30) // Limit slug length
+        .take(30)
         .collect()
 }
 
-/// Extract a short identifier from a command
 pub fn slugify_command(command: &str) -> String {
-    // Take first 2-3 words of the command
     let words: Vec<&str> = command.split_whitespace().take(3).collect();
 
     if words.is_empty() {
         return "term".to_string();
     }
 
-    // Remove common prefixes
     let result = words
         .iter()
         .map(|w| {

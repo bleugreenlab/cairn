@@ -1,7 +1,3 @@
-//! One provider's pooled capacity. The join itself lives in
-//! `cairn_models::usage::pool`; the orchestrator supplies its usage book and
-//! credential store.
-
 use cairn_models::types::pool::{
     JobProviderHold, ProviderHold, ProviderHoldReason, ProviderPoolSnapshot,
 };
@@ -10,9 +6,6 @@ use super::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
 impl Orchestrator {
-    /// One provider's pooled capacity, as settings renders it.
-    ///
-    /// A pure read: it reports what has already been measured and never probes.
     pub fn provider_usage_pool(
         &self,
         backend: &str,
@@ -27,8 +20,6 @@ impl Orchestrator {
         )
     }
 
-    /// [`Self::provider_usage_pool`] with the jobs held on the provider, as
-    /// the providers page and Fleet render it.
     pub async fn provider_usage_pool_with_holds(
         &self,
         backend: &str,
@@ -41,9 +32,6 @@ impl Orchestrator {
         pool
     }
 
-    /// The active holds on `backend`, on any of its accounts or none, across
-    /// every open database. A database that fails to answer is skipped, in the
-    /// log.
     async fn provider_holds(&self, backend: &str) -> (Vec<ProviderHold>, bool) {
         let mut rows = Vec::new();
         let mut legacy_authentication_required = false;
@@ -86,8 +74,6 @@ impl Orchestrator {
         (summarize_holds(&rows), legacy_authentication_required)
     }
 
-    /// `job_id`'s active hold on its provider, if it has one. Held queue
-    /// seats are the queue's, not the provider's, and are not one.
     pub async fn job_provider_hold(&self, job_id: &str) -> Option<JobProviderHold> {
         let db = match cairn_core_base::routing::owning_db_for_job(&self.db, job_id).await {
             Ok(db) => db,
@@ -109,7 +95,6 @@ impl Orchestrator {
                 .into_iter()
                 .find(|account| account.id == id)
         });
-        // Only an ungated hold resumes on the clock.
         let resumes_at = hold.retry_not_before.filter(|_| hold.resume_gate.is_none());
         Some(JobProviderHold {
             reason: hold_reason(hold.resume_gate.as_deref()),
@@ -124,7 +109,6 @@ impl Orchestrator {
     }
 }
 
-/// Why a hold with resume gate `gate` holds.
 fn hold_reason(gate: Option<&str>) -> ProviderHoldReason {
     use crate::orchestrator::wakes::{
         RESUME_GATE_AUTHENTICATION_REQUIRED, RESUME_GATE_UNDECLARED_RESET,
@@ -136,13 +120,10 @@ fn hold_reason(gate: Option<&str>) -> ProviderHoldReason {
     }
 }
 
-/// Group active holds (each its resume gate and printed reset) by why they
-/// hold, in a fixed order: sign-in, usage limit, operator check.
 fn summarize_holds(rows: &[(Option<String>, Option<i64>)]) -> Vec<ProviderHold> {
     let mut holds: Vec<ProviderHold> = Vec::new();
     for (gate, reset) in rows {
         let reason = hold_reason(gate.as_deref());
-        // Only an ungated hold resumes on the clock.
         let resumes_at = reset.filter(|_| gate.is_none());
         match holds.iter_mut().find(|hold| hold.reason == reason) {
             Some(hold) => {
@@ -206,7 +187,6 @@ mod tests {
                 },
             ]
         );
-        // One limit with no printed reset waits on the operator.
         let mixed = summarize_holds(&[
             (None, Some(100)),
             (Some("undeclared_reset".to_string()), None),
@@ -292,8 +272,6 @@ mod tests {
         orch.record_account_health(&account.id, vec![session_window(42.0)], None)
             .unwrap();
 
-        // The snapshot map is in-memory only; health is what survives a
-        // restart, and the pool has to read it or capacity vanishes on boot.
         orch.provider_usage_snapshots.clear();
 
         let pool = orch.provider_usage_pool("claude", None);
@@ -390,18 +368,11 @@ mod tests {
         );
 
         let pool = orch.provider_usage_pool("claude", None);
-        // The error is reported on the account, and the windows it last
-        // measured still stand behind the failed probe.
         assert_eq!(pool.accounts[0].error.as_deref(), Some("probe failed"));
         assert_eq!(pool.accounts[0].state, ProviderPoolAccountState::Error);
         assert_eq!(pool.families[0].remaining_percent, 75.0);
     }
 
-    /// A canonical snapshot outranks a failed probe, so the failure has to be
-    /// recorded against the windows it could not refresh rather than dropped.
-    /// Without that, the panel keeps presenting the previous success as though
-    /// the refresh had worked, which is the exact opposite of what the account
-    /// state promises.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_refresh_is_visible_even_after_an_earlier_success() {
         let orch = test_orchestrator().await;
@@ -455,14 +426,11 @@ mod tests {
             pool.accounts[0].error.as_deref(),
             Some("Timed out after 30s waiting for claude usage data.")
         );
-        // The other account is untouched by its neighbour's failure.
         assert_eq!(pool.accounts[1].state, ProviderPoolAccountState::Measured);
         assert_eq!(pool.accounts[1].error, None);
-        // Neither account's last measured capacity was discarded.
         assert_eq!(pool.families[0].remaining_percent, 100.0);
         assert_eq!(pool.families[0].unknown_count, 0);
 
-        // A later success clears the failure rather than leaving it stuck.
         orch.store_provider_account_usage_snapshot(
             Some(failing.id.clone()),
             ProviderUsageSnapshot {

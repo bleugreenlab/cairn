@@ -1,4 +1,3 @@
-//! The runner's database volume is observable without an attached executor or a database write.
 use super::Orchestrator;
 use cairn_common::{
     executor_protocol::{StorageGuardReport, StorageWriteOrigin, LOCAL_EXECUTOR_NAME},
@@ -23,17 +22,11 @@ enum Level {
     Critical,
 }
 
-/// What the colocated executor's write evidence says about the database's
-/// volume. Neither known origin names a destination: write counters show that
-/// workloads able to reach the volume wrote, not where.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Origin {
-    /// Every Cairn workload that can write to the volume is covered and quiet.
     NoMaterialWritesObserved,
-    /// A Cairn workload that can write to the volume wrote above its budget.
     CairnWriteActivity,
-    /// No fresh reading from the colocated executor for this volume and floor.
     Unknown,
 }
 
@@ -58,9 +51,6 @@ struct Reading {
     watermark: u64,
 }
 
-/// The colocated executor's summary for exactly this reading's volume and
-/// floor, observed within the runner's own sampling period. Anything else, a
-/// remote executor's report included, is not evidence about this volume.
 fn origin(guard: Option<&StorageGuardReport>, reading: &Reading, now_unix_ms: u64) -> Origin {
     let mut matching = guard
         .into_iter()
@@ -90,8 +80,6 @@ fn unix_now_ms() -> u64 {
 }
 
 fn probe(db_path: &Path, watermark: u64) -> io::Result<Reading> {
-    // Resolve the actual open database's filename, including a final symlink.
-    // If it disappears, do not fall back to an ancestor on another volume.
     let path = db_path.canonicalize()?;
     let dir = path
         .parent()
@@ -192,7 +180,6 @@ pub(crate) fn spawn(orch: &Orchestrator) {
             let path = path.clone();
             let config = config.clone();
             let start = Instant::now();
-            // At most one probe in flight, even if a filesystem stops answering.
             let reading = tokio::task::spawn_blocking(move || {
                 let watermark = crate::config::settings::load_fleet(&config)
                     .effective_executor_policy(LOCAL_EXECUTOR_NAME)
@@ -252,7 +239,6 @@ mod tests {
             first.episode_id
         );
 
-        // A failed or expired reading never becomes a healthy one.
         storage.publish(None, Duration::ZERO, &emitter);
         storage.publish(
             Some((
@@ -272,8 +258,6 @@ mod tests {
         sample("db-A", 131);
         assert!(storage.0.read().unwrap().is_none());
 
-        // Jump straight from normal to critical and replace, not reuse, the
-        // episode when the database moves to another device under pressure.
         sample("db-A", 80);
         sample("db-B", 80);
         let events = emitter.events_named(EVENT);
@@ -317,7 +301,6 @@ mod tests {
         };
         assert_eq!(judge(vec![active.clone()]), Origin::CairnWriteActivity);
 
-        // No colocated report, or one with nothing for this volume.
         assert_eq!(origin(None, &reading(), now), Origin::Unknown);
         assert_eq!(judge(vec![]), Origin::Unknown);
         for unmatched in [
@@ -348,7 +331,6 @@ mod tests {
                 "{unmatched:?}"
             );
         }
-        // Two summaries for one volume contradict or duplicate each other.
         assert_eq!(judge(vec![quiet.clone(), active]), Origin::Unknown);
 
         let storage = RunnerStorage::default();

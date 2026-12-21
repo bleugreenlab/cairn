@@ -1,22 +1,3 @@
-//! The two placement loops cairn/7303 was written against, replayed through
-//! the runner's own wire handlers: a fake machine announces its room, refuses
-//! every offer it is sent, and posts samples while the request waits.
-//!
-//! - 10-16: a `Pressure` refusal that names no posted condition, with the
-//!   machine posting a sample every 200 ms. The per-request loop treated every
-//!   post as news and asked again.
-//! - 11-15: an aged request entitled to hold room, on a machine with no room
-//!   free, refused with 'holding headroom for' another entry while samples
-//!   flow. The per-request loop re-offered an entitled request at once.
-//!
-//! Each allows at most two offers over the window: the refusal stands under
-//! the room the machine announced, and nothing here announces newer room.
-//!
-//! Real time, not paused tokio time: the loop these replace paced its
-//! re-offers by wall-clock backoffs, which paused time would freeze, hiding
-//! the loop rather than bounding it. Written only against the fleet's wire
-//! surface so the same file runs against the code before the dispatcher.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cairn_common::executor_protocol::{
@@ -32,10 +13,8 @@ use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_core_base::storage::{LocalDb, SearchIndex};
 
 const GIB: u64 = 1 << 30;
-/// How long each loop is watched.
 const WINDOW: Duration = Duration::from_secs(10);
 const SAMPLE_EVERY: Duration = Duration::from_millis(200);
-/// The most offers the window may hold: the first, and one spare.
 const AT_MOST: usize = 2;
 
 async fn orchestrator(dir: &std::path::Path) -> Arc<Orchestrator> {
@@ -54,8 +33,6 @@ async fn orchestrator(dir: &std::path::Path) -> Arc<Orchestrator> {
     )
 }
 
-/// An eight-core machine's room: all of it free, or every core given out
-/// with the memory and disk to run more once that work ends.
 fn room(full: bool) -> AnnouncedRoom {
     AnnouncedRoom {
         slots: CompileSlots::of(8),
@@ -89,8 +66,6 @@ fn room(full: bool) -> AnnouncedRoom {
     }
 }
 
-/// The `n`th sample a busy machine posts: its readings move a little each
-/// time, as a live machine's do.
 fn sample(n: u64) -> MachineSample {
     let now = unix_time_ms();
     MachineSample {
@@ -124,9 +99,6 @@ fn sample(n: u64) -> MachineSample {
     }
 }
 
-/// The request's offers and the runner's reservation count over the window,
-/// with the machine announcing `room` once, refusing every offer with
-/// `reason` and `detail`, and posting a sample every 200 ms.
 async fn offers_over_the_window(
     room: AnnouncedRoom,
     reason: DeclineReason,
@@ -196,7 +168,6 @@ async fn offers_over_the_window(
     (offered, reservations)
 }
 
-/// A request with nothing to prepare, waiting well past the window.
 fn waiting_request(id: &str) -> CellRequest {
     let mut request = targeted_request("linux");
     request.request_id = id.into();
@@ -210,8 +181,6 @@ fn waiting_request(id: &str) -> CellRequest {
     request
 }
 
-/// 10-16: a refusal for pressure the machine never posted a condition for,
-/// with samples arriving five times a second, is asked again at most once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pressure_refusal_naming_no_condition_is_not_re_asked_on_every_sample() {
     let (offers, _) = offers_over_the_window(
@@ -227,13 +196,9 @@ async fn a_pressure_refusal_naming_no_condition_is_not_re_asked_on_every_sample(
     );
 }
 
-/// 11-15: an aged request entitled to hold room, refused by a machine holding
-/// headroom for another entry, is asked again at most once while samples
-/// flow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_aged_request_refused_for_another_entrys_headroom_is_not_re_asked_on_every_sample() {
     let mut request = waiting_request("loop-11-15");
-    // Waiting longer than the headroom wait: entitled to hold room.
     request.waiting_since_unix_ms = unix_time_ms() - 20 * 60_000;
     let (offers, reservations) = offers_over_the_window(
         room(true),

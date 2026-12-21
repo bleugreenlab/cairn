@@ -7,9 +7,6 @@ pub const CHECK_RESULT_SCHEMA_VERSION: u32 = 1;
 pub const CHECK_PARSER_VERSION: u32 = 2;
 const CONTENT_IDENTITY_VERSION: &str = "check-content-v1";
 
-/// Runtime declarations used by the Rust self-skip ledger. Their values change
-/// whether a self-skip is authorized, so Rust checks include them even when the
-/// project does not repeat them in configuration.
 pub const RUST_SKIP_LEDGER_ENVIRONMENT: &[&str] = &[
     "CAIRN_JJ_TESTS_OPTIONAL",
     "CAIRN_SYNC_TESTS_OPTIONAL",
@@ -39,9 +36,6 @@ pub struct CheckEnvironmentIdentity {
     pub executor_id: Option<String>,
     pub device_id: Option<String>,
     pub capabilities: Vec<String>,
-    /// The check-semantics identity the key is made under
-    /// (`cairn_checkenv::check_semantics_identity`), never the whole-build
-    /// implementation identity: builds whose check semantics agree share keys.
     pub check_semantics_id: Option<String>,
     pub variables: Vec<HashedEnvironmentVariable>,
 }
@@ -92,7 +86,6 @@ pub(crate) enum VerdictRuntime {
     NotReusable(String),
 }
 
-// Placement names mapped to the names recorded by cairn-checkenv.
 const KEYED_TOOLCHAINS: &[(&str, &str)] = &[("bun", "bun"), ("rust", "rustc")];
 
 pub(crate) fn verdict_runtime(check: &CheckCommand) -> VerdictRuntime {
@@ -138,7 +131,6 @@ impl VerdictRuntime {
     }
 }
 
-/// The lane's keyed instruments at the versions expected in the checkout.
 pub(crate) fn expected_verdict_runtime(
     runtime: &VerdictRuntime,
     expected_toolchain: &str,
@@ -149,10 +141,6 @@ pub(crate) fn expected_verdict_runtime(
     )
 }
 
-/// The toolchain identity a plan set run in `checkout` expects, for
-/// `selection::plan_checks`. Probed here, by the caller, so the planner
-/// itself stays a pure function; the probe is held per rust-toolchain pin, and
-/// an empty check set probes nothing.
 pub(crate) fn expected_planning_toolchain(
     checks: &std::collections::HashMap<String, CheckCommand>,
     checkout: &std::path::Path,
@@ -164,35 +152,19 @@ pub(crate) fn expected_planning_toolchain(
     }
 }
 
-/// A runtime as a reader sees it beside a platform: `rustc 1.97.1 (8bab26f4f
-/// 2026-07-14), bun 1.4.4`. One label wherever a verdict names where it came
-/// from, so a red and the green it is compared with can be read side by side.
 pub fn runtime_label(runtime: &[(String, String)]) -> String {
     runtime
         .iter()
-        .map(|(instrument, version)| {
-            // rustc's version line already opens with its own name.
-            match version.strip_prefix(instrument.as_str()) {
+        .map(
+            |(instrument, version)| match version.strip_prefix(instrument.as_str()) {
                 Some(rest) if rest.starts_with(' ') => format!("{instrument}{rest}"),
                 _ => format!("{instrument} {version}"),
-            }
-        })
+            },
+        )
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// The platform families whose result for this check the project counts as its
-/// verdict.
-///
-/// Empty means "any platform's answer counts", which a check states only by
-/// declaring an empty `verdictPlatforms` list. Executor selectors are an
-/// independent capability constraint and never broaden this trust set.
-///
-/// Undeclared resolves to the runner's own platform. A lane that cannot leave
-/// the runner's machine is therefore always on a trusted platform, and a lane
-/// free to move goes only to machines on that platform. Reading the silence as
-/// "anywhere" is what let one idle Windows box publish `#[cfg(windows)]`
-/// dead-code findings as a PR's lane verdict.
 pub fn verdict_platforms(check: &CheckCommand) -> Vec<String> {
     check
         .verdict_platforms
@@ -200,9 +172,6 @@ pub fn verdict_platforms(check: &CheckCommand) -> Vec<String> {
         .unwrap_or_else(|| vec![gating_platform().to_string()])
 }
 
-/// The platform a project gates on when it has not said otherwise: the one the
-/// runner itself is on, which is also the colocated executor's platform. An
-/// undeclared check counts verdicts only from machines on it.
 pub fn gating_platform() -> &'static str {
     std::env::consts::OS
 }
@@ -253,36 +222,20 @@ pub(crate) fn content_identity(
     }
     field(&mut hasher, &CHECK_RESULT_SCHEMA_VERSION.to_string());
     field(&mut hasher, &CHECK_PARSER_VERSION.to_string());
-    // A selector check whose selection cannot narrow runs its `fullCommand`, so
-    // that command is part of what the verdict attests to. Trailing and only
-    // when declared, so every check without one keeps its key byte for byte.
+    // WHY: each optional field below is appended only when present, so every key stored before the
+    // field existed keeps its bytes.
     if let Some(full_command) = check.full_command.as_deref() {
         field(&mut hasher, "full-command");
         field(&mut hasher, full_command);
     }
-    // An impact-slice verdict was produced from the slice, not a checkout, so
-    // it may not answer for the same check run in a cell (or the reverse).
-    // Trailing and only for `impact`, so every `tree: full` key is unchanged.
     if !check.tree.is_full() {
         field(&mut hasher, "tree");
         field(&mut hasher, check.tree.as_str());
     }
-    // A base-relative verdict answers for its tree measured against one change
-    // ([`change_fingerprint`]), so that change is part of what it attests to.
-    // Trailing and only for such a check, so every other key is unchanged.
     if let Some(change) = change {
         field(&mut hasher, "change");
         field(&mut hasher, change);
     }
-    // A base-subtracting check measured against a distinct base runs a
-    // different measurement from a run of its own base (rust-lint's whole-tree
-    // verdict includes rustfmt; its branch verdict does not), so the mode is
-    // part of what its row attests to. The base's finding set is not: the row
-    // records the tree's set, and the verdict is that set judged against the
-    // base's as the store records it at read time
-    // (`lint_baseline::judge_recorded_row_conn`). Trailing and only for that
-    // mode, so a run of the base itself keeps the key its own row was
-    // recorded under.
     if against_a_base {
         field(&mut hasher, "judged-against-a-base");
     }
@@ -296,19 +249,12 @@ pub(crate) fn content_identity(
     }
 }
 
-/// Workspace-only projection of the policy actually handed to execution.
-/// Population copies mutable files from the primary code checkout, not from
-/// the immutable configuration store. Until those bytes are sealed, no verdict
-/// using population may be reused (including patterns that currently match nothing).
 pub(crate) fn workspace_inputs_reusable(
     policy: &crate::config::project_settings::ExecutionProjectPolicy,
 ) -> bool {
     policy.populate.is_empty()
 }
 
-/// `check` is the selected configured entry, not its expanded command: the
-/// existing key already captures execution, and every planning route must apply
-/// the same projection to that key.
 pub(crate) fn workspace_input_hash(
     existing: &str,
     check: &CheckCommand,
@@ -336,8 +282,6 @@ pub(crate) fn workspace_input_hash(
         &mut hasher,
         &serde_json::to_string(&policy.populate).expect("populate is serializable"),
     );
-    // All domains matter to narrow-memory placement, even declarations whose
-    // globs match no current input. The runner receives this exact declaration set.
     field(&mut hasher, &runner_inputs_json(extra_inputs));
     digest(hasher)
 }
@@ -359,11 +303,6 @@ pub(crate) fn runner_inputs_json(
     .expect("runner input declarations are serializable")
 }
 
-/// The fingerprint of the change a base-relative check was measured against:
-/// the changed paths its inputs select, and, for a check shipped base content,
-/// each bundled path with the base blob it came from (`None` where the base has
-/// no such file). Two evaluations that fingerprint alike handed their command
-/// the same change, so one's verdict answers for the other's.
 pub(crate) fn change_fingerprint(
     paths: &[&str],
     base_content: Option<&[(String, Option<String>)]>,
@@ -447,7 +386,6 @@ pub fn environment_identity(
             &read_variable,
         )
     } else {
-        // Reserved for identities that intentionally bind a verdict to one device.
         let mut hasher = Sha256::new();
         field(&mut hasher, "check-environment-v1");
         field(&mut hasher, &os);
@@ -611,9 +549,6 @@ mod tests {
         assert!(verdict_environment_names(&non_rust).is_empty());
     }
 
-    /// `tree:` enters the key only when it says `impact`: a `tree: full` key is
-    /// the key every existing check already has, and a slice verdict cannot
-    /// answer for the same check run in a cell.
     #[test]
     fn tree_impact_changes_the_key_and_tree_full_does_not() {
         let selector = crate::execution::inputs::InputSelector::from_globs(&["a/**".to_string()]);
@@ -722,8 +657,6 @@ mod tests {
         assert_eq!(verdict_platforms(&check), vec!["linux", "macos"]);
     }
 
-    /// The opt-out is a declaration like any other: a lane that genuinely does
-    /// not care which platform answers says so, rather than being guessed at.
     #[test]
     fn an_empty_declared_list_counts_every_platform() {
         let check = command("command: bun run lint\nverdictPlatforms: []\n");
@@ -740,8 +673,6 @@ mod tests {
             "command: bun run check:rust\nexecutor:\n  os: windows\nverdictPlatforms: [macos]\n",
         );
         assert_eq!(verdict_platforms(&platform), vec!["macos"]);
-        // A toolchain requirement narrows the fleet without settling a
-        // platform, so trust still applies.
         let toolchain =
             command("command: bun run check:rust\nexecutor:\n  requiredToolchains:\n    - rust\n");
         assert_eq!(verdict_platforms(&toolchain), vec![gating_platform()]);

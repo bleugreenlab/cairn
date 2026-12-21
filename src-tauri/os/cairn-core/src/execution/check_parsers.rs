@@ -1,53 +1,3 @@
-//! Structured per-test parsing of project-check output.
-//!
-//! A project check's verdict is its EXIT CODE — a check passes iff its command
-//! exits `0`, and that decision is made by the runners in
-//! [`crate::execution::checks`] / [`crate::execution::checks_turn_end`]. This
-//! module is pure ENRICHMENT layered on top of that verdict: given a check's
-//! command and its captured combined output, it extracts the failing test
-//! identifiers, the pass/fail/skip counts, and (where the runner exposes one) a
-//! short per-failure message. The agent-facing surfaces use that to say WHAT
-//! failed instead of only `exit 101`, so the agent does not have to re-run the
-//! whole suite to learn which tests broke.
-//!
-//! ## Fail-closed
-//!
-//! Parsing NEVER changes a verdict. The exit code stays the sole authority for
-//! pass/fail; a parse only adds detail. A command with no recognized runner, a
-//! missing reporter, or output a parser cannot make sense of yields `None` (or a
-//! zero-failure result), and the surfaces degrade to the raw output tail —
-//! today's behavior — rather than breaking or flipping a failing exit to a pass.
-//!
-//! ## Parser selection
-//!
-//! A structured result file (`CAIRN_CHECK_RESULT_JSON=`, folded into the output
-//! by the executor) names its own parser, so it wins for ANY command: a
-//! per-test result from any test runner in [`TEST_RUNNER_PARSERS`]
-//! (scripts/test-rust-nextest.ts writes `nextest`, scripts/test-frontend.ts
-//! writes `vitest`) or a `rust-lint` verdict (scripts/check-rust.ts). Without
-//! one, the runner family is detected from the COMMAND STRING, not a config
-//! field, so the `checks` schema stays unextended and no new field can drift
-//! across its four consumers (`config/project_settings.rs`, the TS
-//! `CheckCommand`, the editor, and docs). The repo's Rust entry points
-//! (`test:rust`, `nextest`, and `cargo test`) route to the rust parser,
-//! `vitest` and the repo's frontend entry point (`test:frontend`, which shards
-//! vitest) to the vitest parser, `bun test` to the bun parser, and `tsc` to the
-//! tsc parser. A command that names none of them (`bun run test:api`) is still
-//! read when its output carries a runner's own closing summary: bun's
-//! `Ran N tests across M files.` or vitest's `Tests  … (N)`.
-//!
-//! ## The persisted shape (`target_results_json`)
-//!
-//! [`ParsedCheckResult`] is what serializes into the `check_result_cache`
-//! `target_results_json` column. It is deliberately the SUBSTRATE future
-//! baseline/delta work consumes: `failures[].name` is a stable per-test
-//! identifier that can be compared across two sealed trees to attribute a break
-//! to a diff. The column keeps the counts and every `tests[]` entry except the
-//! plain passes ([`CheckTestResult::is_plain_pass`], dropped by
-//! [`without_plain_passes`]): one record per passing test was nearly all of
-//! its bytes, and no reader of the column needs a passing test's name. The full
-//! shape is documented in `docs/checks.md`.
-
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
@@ -56,190 +6,100 @@ use regex::Regex;
 use crate::execution::check_evidence::{EvidenceAccounting, Ingestion, NAMED_IDS, RERUN_PASS};
 use crate::execution::checks::{RustcDiagnostic, RustcSpan};
 
-/// Chars of failure detail inlined per failing check into either surface (the
-/// write-cadence inline summary and the turn-end `### Systematic checks`
-/// section). One constant for both surfaces, sized at the turn-end section's
-/// historical 1500-char cap.
 const FAILURE_EXCERPT_CHARS: usize = 1_500;
 
-/// Failing test names listed inline before collapsing the rest into `+N more`.
 pub(crate) const MAX_FAILURE_NAMES: usize = 5;
 
-/// Cap on a single per-failure message excerpt, keeping the stored JSON and the
-/// rendered lines bounded regardless of a runner's stack-trace verbosity.
 const MESSAGE_CHARS: usize = 240;
 
-/// Cap on a structured result's `report`. Mirrors `LINT_REPORT_CHARS` in
-/// scripts/lib/lint-report.ts; re-applied here because the file is input.
+// WHY: mirrors LINT_REPORT_CHARS in scripts/lib/lint-report.ts; re-applied because the file is
+// command input.
 const REPORT_CHARS: usize = 1_500;
 
-/// The `parser` a `scripts/check-rust.ts` result file names: a static lint
-/// verdict, not a test enumeration.
 pub(crate) const RUST_LINT_PARSER: &str = "rust-lint";
 
-/// The `parser` a `scripts/check-lint.ts` result file names: eslint's verdict,
-/// which on a branch is the findings it adds over its base.
 pub(crate) const ESLINT_PARSER: &str = "eslint";
 
-/// Every `parser` whose result is a static lint verdict: `failed` counts gating
-/// sites, and `complete` says whether the lint measured anything at all.
 const LINT_PARSERS: [&str; 2] = [RUST_LINT_PARSER, ESLINT_PARSER];
 
-/// Whether `parser` names a lint (see [`LINT_PARSERS`]).
 pub(crate) fn is_lint_parser(parser: &str) -> bool {
     LINT_PARSERS.contains(&parser)
 }
 
-/// The most fingerprints a lint result may record as its tree's finding set.
-/// Mirrors `MAX_RECORDED_FINDINGS` in scripts/lib/lint-baseline.ts; a set
-/// past it is dropped rather than truncated, because a truncated baseline
-/// subtracts too little and charges a branch with its base's remainder.
+// WHY: mirrors MAX_RECORDED_FINDINGS in scripts/lib/lint-baseline.ts; a set past it is dropped, not
+// truncated, because a truncated baseline subtracts too little.
 pub(crate) const MAX_LINT_TREE_FINDINGS: usize = 1_000;
 
-/// Cap on one recorded fingerprint. Deterministic, so a base and a branch cap
-/// the same finding to the same string.
 const FINGERPRINT_CHARS: usize = 1_000;
 
-/// The `parser` a `bun test` run is recorded under.
 pub(crate) const BUN_TEST_PARSER: &str = "bun-test";
 
-/// The `parser` plain `cargo test` (libtest) output is recorded under. It is
-/// not nextest's: it prints no `Summary` witness, and its tally is the sum of
-/// each binary's `test result:` line.
 pub(crate) const CARGO_TEST_PARSER: &str = "cargo-test";
 
-/// Every `parser` whose counts are real tests, as opposed to `tsc`'s type-error
-/// tally or `rust-lint`'s gating sites. The one list every verdict, reuse, and
-/// rendering decision consults, and the set of result-file parsers accepted as
-/// per-test results.
 const TEST_RUNNER_PARSERS: [&str; 4] = ["nextest", "vitest", BUN_TEST_PARSER, CARGO_TEST_PARSER];
 
-/// Whether `parser` names a test runner (see [`TEST_RUNNER_PARSERS`]).
 pub(crate) fn is_test_runner_parser(parser: &str) -> bool {
     TEST_RUNNER_PARSERS.contains(&parser)
 }
 
-/// Structured result of parsing one check's output. Serializes (camelCase) into
-/// the `check_result_cache.target_results_json` column. Enrichment only — the
-/// authoritative pass/fail verdict is the exit code, stored separately.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ParsedCheckResult {
-    /// Version of the canonical per-test JSON contract.
     #[serde(default = "current_result_schema_version")]
     pub(crate) schema_version: u32,
-    /// Whether the producer enumerated the complete selected test manifest.
     #[serde(default)]
     pub(crate) complete: bool,
-    /// `full`, `filtered`, `empty`, or `unknown`.
     #[serde(default = "unknown_selection")]
     pub(crate) selection: String,
-    /// Final result for every selected test when `complete` is true. A result
-    /// read back from `check_result_cache` holds only the entries that are not
-    /// plain passes ([`without_plain_passes`]); the counts below cover the rest.
     #[serde(default)]
     pub(crate) tests: Vec<CheckTestResult>,
-    /// Self-skips lacking manifest or environment authority.
     #[serde(default)]
     pub(crate) undeclared_skips: usize,
-    /// Which runner produced this: a [`TEST_RUNNER_PARSERS`] entry, `"tsc"`,
-    /// or [`RUST_LINT_PARSER`].
     pub parser: String,
-    /// Passing test count. `0` for tsc, which has no test concept.
     pub(crate) passed: usize,
-    /// Failing test / error count (the runner's own tally when available).
     pub(crate) failed: usize,
-    /// Suites that failed as a whole without any test failing: a vitest file
-    /// that could not be COLLECTED (unresolved import, `vi.mock` hoisting error,
-    /// throwing top-level). Such a file runs no test, so it contributes nothing
-    /// to `failed` even though it fails the run — leaving a red check with
-    /// nothing named. Zero for runners that have no separate collection phase.
     #[serde(default)]
     pub(crate) suite_failures: usize,
-    /// Skipped / ignored / todo test count.
     pub(crate) skipped: usize,
-    /// Tests the rust-tests fast tier terminated at its per-test budget:
-    /// started, never finished. Neither passed nor failed, so they are outside
-    /// `tests_run()` and can never be counted as a pass. Nonzero only under
-    /// `selection: "fast"`.
     #[serde(default)]
     pub(crate) deferred: usize,
-    /// The failing tests, in report order. This is the substrate future
-    /// baseline/delta work compares across trees, so `name` is a stable
-    /// identifier.
     pub(crate) failures: Vec<CheckFailure>,
-    /// A compact, summary-first rendering of the verdict written by the check
-    /// itself, including nextest's independent Summary witness. The stored output excerpt leads with it, so a
-    /// red's cause survives however much chatter the run printed after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) report: Option<String>,
-    /// Where the lane's wall clock went, when its runner measured it (the
-    /// rust-tests runner does; see `scripts/lib/lane-phases.ts`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) phases: Option<CheckPhases>,
-    /// The run's own statement that its exit vouches for nothing, and why: the
-    /// producer judged the environment it ran in unfit to answer for the change
-    /// (`runtime bun 1.3.13 ≠ pinned 1.4.4`). Taken from the structured result
-    /// whichever parser produced the rest, and a green carrying it is
-    /// unverified however complete the rest of the result is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) unverified: Option<String>,
-    /// The finding sets a lint verdict (`eslint`, `rust-lint`) was read from:
-    /// the linted tree's own set (what makes this row a baseline for a branch
-    /// cut from its tree) and, on a branch, the base it subtracted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lint_findings: Option<LintFindings>,
-    /// The plan audit's one judgment of the lane (`scripts/lib/plan-audit.ts`).
-    /// `None` for a lane that carries no audit. Its rows that gate also appear
-    /// in `failures`, named [`PLAN_AUDIT_FAILURE_PREFIX`] and their identity, so
-    /// a branch's attribution reads them like tests; no test count includes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) plan_audit: Option<ParsedPlanAudit>,
-    /// What the producer's result accounts for, from its runner's starts and
-    /// tally to the rows it handed off ([`EvidenceAccounting`]). `None` for a
-    /// producer that writes none and for an unreadable block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting: Option<EvidenceAccounting>,
-    /// What this core received from a per-test result and kept. Set for every
-    /// parsed test artifact, whatever its producer wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ingestion: Option<Ingestion>,
-    /// rustc's errors with every site they name, from a Rust lane whose
-    /// compile failed (`compileDiagnostics`), as
-    /// [`compile_diagnostics_from_artifact`] admitted them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) compile_diagnostics: Vec<RustcDiagnostic>,
 }
 
-/// What a plan-audit failure's name opens with. The rest is its row's `id`.
 pub(crate) const PLAN_AUDIT_FAILURE_PREFIX: &str = "plan-audit ";
 
-/// The exit a runner leaves with when the audit gates on an otherwise clean
-/// run (`auditExitCode`). Any other nonzero exit is the run's own, so a gating
-/// audit never explains it.
 pub(crate) const PLAN_AUDIT_EXIT_CODE: i32 = 1;
 
-/// See [`ParsedCheckResult::plan_audit`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ParsedPlanAudit {
-    /// `evaluated` or `not-evaluated`.
     pub(crate) state: String,
-    /// Why it was not evaluated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
-    /// No test ran, so there was nothing to judge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) ran_no_test: bool,
-    /// `full`, `filtered` or `empty`.
     #[serde(default = "unknown_selection")]
     pub(crate) selection: String,
     #[serde(default)]
     pub(crate) explained: usize,
     #[serde(default)]
     pub(crate) rows: Vec<PlanAuditRow>,
-    /// The measurements nothing here reads, carried so a reused row renders what
-    /// the row it reuses said.
     #[serde(flatten)]
     pub(crate) measurements: serde_json::Map<String, serde_json::Value>,
 }
@@ -249,11 +109,6 @@ impl ParsedPlanAudit {
         self.state == "evaluated"
     }
 
-    /// Whether a reader is told this run went unjudged. Only a narrow selection that
-    /// ran no test goes unsaid. Silence from tests that did run cannot tell a run that
-    /// reached no statement from a hook that stopped capturing, so a selection whose
-    /// tests touch no database (cairn-tls's own tests alone) says so on
-    /// every head.
     pub(crate) fn tells_it_went_unjudged(&self) -> bool {
         !self.evaluated() && (!self.ran_no_test || self.selection == "full")
     }
@@ -263,12 +118,10 @@ impl ParsedPlanAudit {
     }
 }
 
-/// One `(file, rule, table, statement)` identity's standing in a run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlanAuditRow {
     pub(crate) id: String,
-    /// `failed`, `allowlisted`, `reported` or `stale`.
     pub(crate) status: String,
     pub(crate) file: String,
     pub(crate) rule: String,
@@ -328,27 +181,19 @@ impl PlanAuditRow {
     }
 }
 
-/// Whether a stored finding's status turns a lane red.
 pub(crate) fn plan_audit_status_gates(status: &str) -> bool {
     matches!(status, "failed" | "stale")
 }
 
-/// See [`ParsedCheckResult::lint_findings`] and `scripts/lib/lint-baseline.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LintFindings {
-    /// The `tool|rule|file|message` fingerprint of every finding in the linted
-    /// tree, whatever the verdict subtracted. `None` when the tree held more
-    /// than [`MAX_LINT_TREE_FINDINGS`], so the row can never be a baseline.
     #[serde(default)]
     pub(crate) tree: Option<Vec<String>>,
-    /// The base a branch verdict subtracted; absent for a whole-tree verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) baseline: Option<LintBaselineRecord>,
 }
 
-/// Which base a branch's lint verdict was computed against, so the verdict can
-/// be re-read with its baseline named.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LintBaselineRecord {
@@ -360,31 +205,25 @@ pub struct LintBaselineRecord {
     pub(crate) inherited: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) resolved: Option<usize>,
-    /// Why the base had no finding set to subtract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) missing: Option<String>,
 }
 
 impl ParsedCheckResult {
-    /// The linted tree's whole finding set, when this result recorded one.
     pub(crate) fn lint_tree_findings(&self) -> Option<&[String]> {
         self.lint_findings.as_ref()?.tree.as_deref()
     }
 
-    /// How many of the plan audit's rows gate.
     pub(crate) fn plan_audit_gating(&self) -> usize {
         self.plan_audit
             .as_ref()
             .map_or(0, |audit| audit.gating().count())
     }
 
-    /// Whether `exit` is the plan audit's own red: a clean run the audit turned
-    /// nonzero, as opposed to a run that failed some other way beside it.
     pub(crate) fn exit_is_plan_audits(&self, exit: Option<i32>) -> bool {
         exit == Some(PLAN_AUDIT_EXIT_CODE) && self.plan_audit_gating() > 0
     }
 
-    /// Why the plan audit did not judge this run, when it did not.
     pub(crate) fn plan_audit_not_evaluated(&self) -> Option<String> {
         self.plan_audit
             .as_ref()
@@ -398,16 +237,9 @@ impl ParsedCheckResult {
     }
 }
 
-/// A lane's duration divided into phases on one timeline, so they sum to the
-/// command's wall clock: `setup` (the command's prelude, probes, planning, and
-/// the fast tier's fixture run), `compile` (each cargo pass up to its `Finished`
-/// line), `test` (each pass after it), `doctest`, and `publish` (result
-/// assembly between and after passes).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckPhases {
-    /// `executor` when the timeline starts at the executor's spawn stamp,
-    /// `process` when it starts at the runner script, missing the prelude.
     pub origin: String,
     pub setup_ms: u64,
     pub compile_ms: u64,
@@ -415,15 +247,12 @@ pub struct CheckPhases {
     #[serde(default)]
     pub doctest_ms: u64,
     pub publish_ms: u64,
-    /// Crates cargo compiled across every pass. Zero means nothing was stale.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compiled_units: Option<u64>,
     #[serde(default)]
     pub passes: Vec<CheckPhasePass>,
 }
 
-/// One cargo invocation of a lane: `full`, `related`, `targeted`, the fast
-/// tier's `local`, `warmup`, and `global`, or `doctest`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckPhasePass {
@@ -433,27 +262,18 @@ pub struct CheckPhasePass {
     pub test_ms: u64,
     #[serde(default)]
     pub(crate) compiled_units: u64,
-    /// How many of `compiled_units` were workspace (local-path) crates' lines;
-    /// the rest is dependency work. `None` on results from runners that did
-    /// not count it, where the split is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) local_units: Option<u64>,
-    /// The workspace (local-path) crates among `compiled_units`, by name; the
-    /// registry crates a cold build also compiles are counted, not named.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) compiled_crates: Vec<String>,
-    /// nextest's own `Summary [ Xs ]` for the pass, when it printed one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_ms: Option<u64>,
 }
 
-/// More passes than any lane runs; a result claiming more is not a lane's.
 const MAX_PHASE_PASSES: usize = 16;
 
-/// Far more crates than the workspace holds, so a pass naming more is not one.
 const MAX_PASS_COMPILED_CRATES: usize = 256;
 
-/// A cargo package name: what `Compiling <name>` can carry, and nothing longer.
 fn plausible_crate_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -463,9 +283,6 @@ fn plausible_crate_name(name: &str) -> bool {
 }
 
 impl CheckPhases {
-    /// The `phases` a result file carries, when it is one this core can store.
-    /// The file is the runner's input, so a malformed or implausible object is
-    /// dropped rather than trusted; the rest of the result still parses.
     fn from_artifact(value: &serde_json::Value) -> Option<Self> {
         let phases: Self = serde_json::from_value(value.get("phases")?.clone()).ok()?;
         let representable = [
@@ -532,8 +349,6 @@ pub struct CheckTestResult {
     pub(crate) skip_declaration: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) skip_declaration_source: Option<String>,
-    /// When the runner saw the test start, in milliseconds from the lane's
-    /// timeline origin (`phases.origin`). Only the rust-tests runner stamps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) started_offset_ms: Option<u64>,
 }
@@ -543,11 +358,6 @@ fn one_attempt() -> u32 {
 }
 
 impl CheckTestResult {
-    /// A test that passed on its first attempt and carries nothing beyond its
-    /// identity and timing: no retry, no flake mark, no message, no skip
-    /// provenance. Its whole contribution is one to `passed`, so a store keeps
-    /// it as that count rather than as an entry. Anything else (a failure, a
-    /// skip, a pass that needed a retry or was marked flaky) is kept whole.
     pub(crate) fn is_plain_pass(&self) -> bool {
         self.status == "passed"
             && self.attempts <= 1
@@ -560,15 +370,6 @@ impl CheckTestResult {
     }
 }
 
-/// A serialized [`ParsedCheckResult`] without its plain passes
-/// ([`CheckTestResult::is_plain_pass`]), the shape `check_result_cache` keeps.
-/// `None` when there is nothing to drop: not JSON, no `tests` array, or no plain
-/// pass in it, so the caller keeps the bytes it has.
-///
-/// Only `tests` changes. Every other field, a newer build's included, is
-/// carried as read, and an entry this build cannot read is kept. The shape
-/// stays `schemaVersion` 1: it deserializes into the same struct and every
-/// reader answers from the counts and the kept entries.
 pub(crate) fn without_plain_passes(json: &str) -> Option<String> {
     use serde::Deserialize;
     let mut value: serde_json::Value = serde_json::from_str(json).ok()?;
@@ -578,14 +379,11 @@ pub(crate) fn without_plain_passes(json: &str) -> Option<String> {
     (tests.len() < read).then(|| value.to_string())
 }
 
-/// `json` as `check_result_cache.target_results_json` stores it
-/// ([`without_plain_passes`]), or as given when there is nothing to drop.
 pub(crate) fn stored_result_json(json: Option<String>) -> Option<String> {
     json.map(|json| without_plain_passes(&json).unwrap_or(json))
 }
 
 impl ParsedCheckResult {
-    /// Transfer loss is diagnostic, not lost enumeration or a changed verdict.
     pub fn transfer_notice(&self) -> Option<&str> {
         self.report
             .as_deref()?
@@ -593,26 +391,18 @@ impl ParsedCheckResult {
             .find(|line| line.starts_with("Check result transfer: "))
     }
 
-    /// Whether this parse came from a TEST RUNNER (`nextest`/`vitest`), whose
-    /// pass/fail counts denote real tests, rather than `tsc`, whose `failed` is a
-    /// type-error tally with no "test count" meaning. Verdict surfaces gate the
-    /// `N tests` / `no tests matched` rendering on this so a passing typecheck is
-    /// never labelled with a bogus test count.
     pub(crate) fn is_test_runner(&self) -> bool {
         self.verdict_facts().is_test_runner()
     }
 
-    /// See [`VerdictFacts::is_incomplete_lint`].
     pub(crate) fn is_incomplete_lint(&self) -> bool {
         self.verdict_facts().is_incomplete_lint()
     }
 
-    /// See [`VerdictFacts::tests_run`].
     pub(crate) fn tests_run(&self) -> usize {
         self.verdict_facts().tests_run()
     }
 
-    /// The fields of this result that decide whether its green is verified.
     pub fn verdict_facts(&self) -> VerdictFacts<'_> {
         VerdictFacts {
             parser: Cow::Borrowed(&self.parser),
@@ -625,30 +415,16 @@ impl ParsedCheckResult {
         }
     }
 
-    /// Whether this is a fast-tier lane result: the change's related selection
-    /// run in full, then the rest of the workspace under a per-test budget. Its
-    /// verdict never speaks for the whole suite.
     pub(crate) fn is_fast_tier(&self) -> bool {
         self.selection == FAST_TIER_SELECTION
     }
 
-    /// The one rendering of a fast-tier population, shared by every verdict
-    /// surface so a fast green can never read as a bare one: `fast tier: 8501
-    /// ran, 3596 deferred` (plus `, N skipped` when any were). `None` for any
-    /// other selection.
     pub(crate) fn fast_tier_label(&self) -> Option<String> {
         self.is_fast_tier()
             .then(|| fast_tier_label(self.tests_run(), self.deferred, self.skipped))
     }
 }
 
-/// Everything of a [`ParsedCheckResult`] that
-/// [`crate::execution::checks_status::verdict_evidence`] reads, and nothing else.
-///
-/// The per-test array is the bulk of a stored result (megabytes for a full
-/// rust-tests run) and has no bearing on the verdict, so a reader that needs
-/// only the verdict projects these fields out in SQL with
-/// [`VERDICT_FACTS_SQL`] instead of copying and parsing the whole document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerdictFacts<'a> {
     pub(crate) parser: Cow<'a, str>,
@@ -657,51 +433,28 @@ pub struct VerdictFacts<'a> {
     pub(crate) passed: usize,
     pub(crate) failed: usize,
     pub(crate) skipped: usize,
-    /// See [`ParsedCheckResult::unverified`].
     pub(crate) unverified: Option<Cow<'a, str>>,
 }
 
-/// Projects `target_results_json` onto the [`VerdictFacts`] fields as one small
-/// JSON array, parsed once inside the database. Malformed JSON projects to
-/// NULL, which reads as no structured result exactly as a failed full parse
-/// does, instead of failing the whole query.
 pub const VERDICT_FACTS_SQL: &str = "CASE WHEN json_valid(target_results_json) \
      THEN json_extract(target_results_json,'$.parser','$.selection','$.complete',\
      '$.passed','$.failed','$.skipped','$.unverified') END";
 
 impl VerdictFacts<'_> {
-    /// Whether these facts came from a TEST RUNNER ([`TEST_RUNNER_PARSERS`]),
-    /// whose pass/fail counts denote real tests, rather than `tsc`, whose
-    /// `failed` is a type-error tally with no "test count" meaning.
     pub(crate) fn is_test_runner(&self) -> bool {
         is_test_runner_parser(&self.parser)
     }
 
-    /// A lint result ([`LINT_PARSERS`]) whose lint did not run to completion:
-    /// cargo was not runnable, no crate was selected, clippy died without a
-    /// verdict, or eslint produced no report. Such a result measured nothing, so
-    /// an exit 0 beside it is not a verified pass.
-    ///
-    /// Deliberately not every non-test parse with `complete == false`: tsc sets
-    /// `complete: false` to mean "not a test enumeration", not "never measured".
     pub(crate) fn is_incomplete_lint(&self) -> bool {
         is_lint_parser(&self.parser) && !self.complete
     }
 
-    /// Tests the runner actually executed: passed + failed. Skipped/ignored tests
-    /// did not run, and deferred tests never reached a verdict, so both are
-    /// excluded from the "was anything validated?" tally that distinguishes a
-    /// real green from a zero-selection green.
     pub(crate) fn tests_run(&self) -> usize {
         self.passed + self.failed
     }
 }
 
 impl VerdictFacts<'static> {
-    /// Decodes a [`VERDICT_FACTS_SQL`] projection under the same rules
-    /// [`ParsedCheckResult`] deserializes with: `parser` and the three counts
-    /// are required (a document missing one has no structured result),
-    /// `selection` defaults to `unknown`, and `complete` to false.
     pub fn from_projection(projection: &str) -> Option<Self> {
         type Projection = (
             Option<String>,
@@ -726,10 +479,8 @@ impl VerdictFacts<'static> {
     }
 }
 
-/// The `selection` a fast-tier lane result declares.
 pub const FAST_TIER_SELECTION: &str = "fast";
 
-/// `fast tier: N ran, D deferred[, S skipped]` — the label every surface uses.
 pub(crate) fn fast_tier_label(ran: usize, deferred: usize, skipped: usize) -> String {
     let mut label = format!("fast tier: {ran} ran, {deferred} deferred");
     if skipped > 0 {
@@ -738,39 +489,26 @@ pub(crate) fn fast_tier_label(ran: usize, deferred: usize, skipped: usize) -> St
     label
 }
 
-/// One failing test / error site.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckFailure {
-    /// Stable identifier for the failing test / error site: a nextest
-    /// `<crate> <test::path>`, a vitest full test title, or a tsc
-    /// `file(line,col)`.
     pub(crate) name: String,
-    /// A short, single-line excerpt of the failure message when the runner
-    /// exposes one cleanly (vitest assertion text, tsc error text). `None` for
-    /// nextest, whose per-test panic text is not reliably attributable from its
-    /// human output; callers fall back to the raw output tail there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) message: Option<String>,
 }
 
-/// Runner family a check's output should be parsed as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserKind {
-    /// `cargo nextest` (primary) or `cargo test` (fallback) output.
     Rust,
     Vitest,
     BunTest,
     Tsc,
 }
 
-/// Whether `command` runs Vitest: names it, or is the repo's frontend runner.
 pub(crate) fn is_vitest_command(command: &str) -> bool {
     detect_parser(command) == Some(ParserKind::Vitest)
 }
 
-/// Whether `command` names a test runner, so a run of it that produced no
-/// structured result measured nothing a verdict can rest on.
 pub(crate) fn is_test_runner_command(command: &str) -> bool {
     matches!(
         detect_parser(command),
@@ -778,10 +516,6 @@ pub(crate) fn is_test_runner_command(command: &str) -> bool {
     )
 }
 
-/// Detect the runner family from the command string. Returns `None` for a
-/// command with no recognized runner; [`parse_check_output`] then looks for a
-/// runner's closing summary in the output before degrading to exit code + raw
-/// tail.
 fn detect_parser(command: &str) -> Option<ParserKind> {
     if command.contains("nextest")
         || command.contains("cargo test")
@@ -801,18 +535,6 @@ fn detect_parser(command: &str) -> Option<ParserKind> {
     None
 }
 
-/// Parse one check's combined output into a [`ParsedCheckResult`]. A structured
-/// result file wins regardless of the command; otherwise the parser is selected
-/// from `command`, and for a command that names no runner (a package script such
-/// as `bun run test:api`), from the runner summary its output closes with.
-/// Returns `None` when none of these yields anything — the caller then degrades
-/// to the raw output tail. A recognized runner that simply found no failures
-/// still returns `Some` (a zero-failure result), which is a valid "green at this
-/// tree" record for future baseline work.
-///
-/// A structured result's `unverified` declaration rides on whichever parse wins,
-/// and stands alone (a result with no counts) for a runner Cairn has no parser
-/// for, so a lane can disown its green without first growing a parser.
 pub(crate) fn parse_check_output(command: &str, output: &str) -> Option<ParsedCheckResult> {
     let clean = strip_ansi(output);
     let parsed = parse_structured_artifact(&clean).or_else(|| match detect_parser(command) {
@@ -856,8 +578,6 @@ pub(crate) fn parse_check_output(command: &str, output: &str) -> Option<ParsedCh
     })
 }
 
-/// The independent reporter must agree with a whole-run artifact even when an
-/// older producer incorrectly claimed its enumeration was complete.
 fn reconcile_nextest_summary(mut parsed: ParsedCheckResult, output: &str) -> ParsedCheckResult {
     if parsed.parser != "nextest" || parsed.selection != "full" {
         return parsed;
@@ -886,9 +606,6 @@ fn reconcile_nextest_summary(mut parsed: ParsedCheckResult, output: &str) -> Par
         .iter()
         .filter(|test| test.status == "skipped" && test.skip_reason.is_some())
         .count();
-    // nextest tallies a test its filter left out as skipped but reports no row
-    // for it; the producer names those as its passes' `filteredSkips`. A
-    // rerun's own filtered skips belong to the rerun's Summary, not this one.
     let filtered_skips: usize = parsed.accounting.as_ref().map_or(0, |accounting| {
         accounting
             .passes
@@ -897,8 +614,6 @@ fn reconcile_nextest_summary(mut parsed: ParsedCheckResult, output: &str) -> Par
             .map(|pass| pass.filtered_skips)
             .sum()
     });
-    // A folded rerun moved each failure whose rerun passed (less the reruns
-    // that passed only by self-skipping) from failed to passed.
     let folded = parsed
         .accounting
         .as_ref()
@@ -934,9 +649,6 @@ fn reconcile_nextest_summary(mut parsed: ParsedCheckResult, output: &str) -> Par
     parsed
 }
 
-/// The runner a structured result names and its `unverified` declaration, when
-/// it makes one: a non-blank string, capped like any other excerpt because the
-/// file is the command's input.
 fn declared_unverified(clean: &str) -> Option<(String, String)> {
     let value = structured_artifact(clean)?;
     let reason = value.get("unverified")?.as_str()?.trim();
@@ -956,10 +668,6 @@ use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
 #[cfg(test)]
 use cairn_fleet::check_declaration::{declared_empty_selection, declared_memory_class};
 
-/// Parse the result file. Only parsers this core understands are accepted: a
-/// per-test result from any [`TEST_RUNNER_PARSERS`] runner, or a
-/// [`LINT_PARSERS`] verdict. Anything else (an unknown parser, malformed JSON)
-/// returns `None` so command detection still gets its turn.
 fn parse_structured_artifact(clean: &str) -> Option<ParsedCheckResult> {
     let value = structured_artifact(clean)?;
     match value.get("parser")?.as_str()? {
@@ -969,14 +677,12 @@ fn parse_structured_artifact(clean: &str) -> Option<ParsedCheckResult> {
     }
 }
 
-/// The bounds a runner's `compileDiagnostics` is held to, the same as
-/// `COMPILE_DIAGNOSTIC_LIMITS` in `scripts/lib/adapters/clippy.ts`.
+// WHY: matches COMPILE_DIAGNOSTIC_LIMITS in scripts/lib/adapters/clippy.ts.
 const MAX_COMPILE_DIAGNOSTICS: usize = 200;
 const MAX_SECONDARY_SPANS: usize = 16;
+
 const MAX_SPAN_PATH_CHARS: usize = 4096;
 
-/// A span whose path names a site in any checkout: worktree-relative or
-/// `<external>/…`, never absolute, a drive, a backslash or a `..` step.
 fn portable_span(span: RustcSpan) -> Option<RustcSpan> {
     let file = span.file;
     let portable = !file.is_empty()
@@ -992,10 +698,6 @@ fn portable_span(span: RustcSpan) -> Option<RustcSpan> {
     })
 }
 
-/// The result's `compileDiagnostics`, validated where it crosses into the
-/// core: an entry whose primary site is not portable is dropped, as is any
-/// such secondary site, and every count and string is bounded. A block this
-/// core cannot read is no diagnostics, never a red.
 fn compile_diagnostics_from_artifact(value: &serde_json::Value) -> Vec<RustcDiagnostic> {
     let Some(entries) = value
         .get("compileDiagnostics")
@@ -1030,8 +732,6 @@ fn compile_diagnostics_from_artifact(value: &serde_json::Value) -> Vec<RustcDiag
         .collect()
 }
 
-/// A canonical per-test result. Every count is derived from the rows, so a
-/// writer cannot claim a tally its rows do not carry.
 fn parse_test_artifact(value: &serde_json::Value, parser: &str) -> Option<ParsedCheckResult> {
     let rows: Vec<CheckTestResult> = serde_json::from_value(value.get("tests")?.clone()).ok()?;
     let mut ingestion = Ingestion {
@@ -1060,8 +760,6 @@ fn parse_test_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
                     .duplicate_ids
                     .push(row.id.chars().take(MESSAGE_CHARS).collect());
             }
-            // Preserve a named failure for diagnosis rather than letting a
-            // first pass hide it behind the database's unique key.
             if row.status == "failed" {
                 tests[index] = row;
             }
@@ -1085,13 +783,10 @@ fn parse_test_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
     let passed = tests.iter().filter(|test| test.status == "passed").count();
     let failed = tests.iter().filter(|test| test.status == "failed").count();
     let skipped = tests.iter().filter(|test| test.status == "skipped").count();
-    // A deferred row is counted only as deferred. It is never folded into
-    // `passed` (it did not pass) nor `failed` (no assertion failed).
     let deferred = tests
         .iter()
         .filter(|test| test.status == "deferred")
         .count();
-    // A block this core cannot read is the lane carrying no audit, never a red.
     let plan_audit: Option<ParsedPlanAudit> = value
         .get("planAudit")
         .and_then(|audit| serde_json::from_value(audit.clone()).ok());
@@ -1144,13 +839,6 @@ fn parse_test_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
     })
 }
 
-/// A lint verdict (`scripts/check-rust.ts`, `scripts/check-lint.ts`).
-/// `complete` is taken from the file and read as `false` when missing, so a
-/// result that cannot vouch for a full lint never becomes a clean measurement.
-/// No test counts are invented: `failed` is the gating-site tally, as it is for
-/// tsc. A result's finding sets are kept only when well formed and within
-/// [`MAX_LINT_TREE_FINDINGS`]; a set that is not is recorded as absent, never
-/// truncated.
 fn parse_lint_artifact(value: &serde_json::Value, parser: &str) -> Option<ParsedCheckResult> {
     #[derive(serde::Deserialize)]
     struct LintFailure {
@@ -1219,16 +907,8 @@ fn parse_lint_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
     })
 }
 
-// ---------------------------------------------------------------------------
-// tsc
-// ---------------------------------------------------------------------------
-
-static TSC_ERROR: LazyLock<Regex> = LazyLock::new(|| {
-    // `path(line,col): error TS2322: message` — tsc's line-structured output,
-    // stable across pretty/plain modes once ANSI is stripped (plain when piped,
-    // which is how the check runner captures it).
-    Regex::new(r"(?m)^\s*(\S.*?)\((\d+),(\d+)\): error (TS\d+): (.+)$").unwrap()
-});
+static TSC_ERROR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*(\S.*?)\((\d+),(\d+)\): error (TS\d+): (.+)$").unwrap());
 
 fn parse_tsc(clean: &str) -> Option<ParsedCheckResult> {
     let failures: Vec<CheckFailure> = TSC_ERROR
@@ -1241,9 +921,6 @@ fn parse_tsc(clean: &str) -> Option<ParsedCheckResult> {
             )),
         })
         .collect();
-    // Always `Some`: an empty match set is a coherent zero-error verdict (a
-    // passing typecheck), and a failing exit with no matched errors still
-    // records structured emptiness so callers fall back to the raw tail.
     Some(ParsedCheckResult {
         schema_version: 1,
         complete: false,
@@ -1268,20 +945,13 @@ fn parse_tsc(clean: &str) -> Option<ParsedCheckResult> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// vitest (JSON reporter)
-// ---------------------------------------------------------------------------
-
 fn parse_vitest(clean: &str) -> Option<ParsedCheckResult> {
     parse_vitest_json(clean).or_else(|| parse_vitest_summary(clean))
 }
 
 fn parse_vitest_json(clean: &str) -> Option<ParsedCheckResult> {
-    // The JSON reporter emits one JSON object identified by its leading key. With
-    // the dual `--reporter=default --reporter=json` the object trails the human
-    // output, and combined capture may append stderr after it — so locate the
-    // object by its key and parse the FIRST JSON value from there, letting serde
-    // stop at the value's end and ignore any trailing text.
+    // WHY: under the dual reporter the JSON object trails human output and combined capture may
+    // append stderr after it, so parse the first JSON value from its key.
     let idx = clean.find("{\"numTotalTestSuites\"")?;
     let value: serde_json::Value = serde_json::Deserializer::from_str(&clean[idx..])
         .into_iter::<serde_json::Value>()
@@ -1298,9 +968,6 @@ fn parse_vitest_json(clean: &str) -> Option<ParsedCheckResult> {
         .and_then(|v| v.as_array())
         .unwrap_or(&empty);
 
-    // Vitest reports each file by absolute path, which on a check run is rooted
-    // in an ephemeral build slot. Strip the deepest directory every reported file
-    // shares so a suite name is legible and identical across trees.
     let root = common_dir_prefix(files.iter().filter_map(|f| f.get("name")?.as_str()));
 
     let mut failures = Vec::new();
@@ -1336,11 +1003,8 @@ fn parse_vitest_json(clean: &str) -> Option<ParsedCheckResult> {
                 "passed" => "passed",
                 "failed" => "failed",
                 "todo" | "skipped" => "skipped",
-                // Vitest's `pending` is a test still `run` or `queued`, or one
-                // that never got a result: it never finished, because its worker
-                // died or the run stopped around it. A declared skip is
-                // `skipped`. Same rule as `VITEST_STATUS` in
-                // scripts/lib/structured-test-result.ts.
+                // WHY: vitest reports a test that never finished as `pending`; same rule as
+                // VITEST_STATUS in scripts/lib/structured-test-result.ts.
                 "pending" => {
                     unfinished = true;
                     continue;
@@ -1367,11 +1031,8 @@ fn parse_vitest_json(clean: &str) -> Option<ParsedCheckResult> {
             }
         }
 
-        // A file that failed while no assertion in it did never got as far as
-        // running a test: collection threw. Vitest tallies that only in
-        // `numFailedTestSuites` and puts the reason in the file's own `message`,
-        // so reading `numFailedTests` alone yields a red check with zero named
-        // failures. Record the file as the failure site it is.
+        // WHY: vitest tallies a file whose collection threw only in numFailedTestSuites, with the
+        // reason on the file's own message, so the file is recorded as the failure site.
         if !assertion_failed && file.get("status").and_then(|v| v.as_str()) == Some("failed") {
             suite_failures += 1;
             let name = file
@@ -1389,8 +1050,6 @@ fn parse_vitest_json(clean: &str) -> Option<ParsedCheckResult> {
         }
     }
 
-    // Counted from the rows: vitest's `numPendingTests` folds tests that never
-    // finished in with declared skips.
     let skipped = tests.iter().filter(|test| test.status == "skipped").count();
     let ingestion = printed_ingestion(tests.len(), tests.len(), passed + failed + skipped);
     Some(ParsedCheckResult {
@@ -1417,16 +1076,8 @@ fn parse_vitest_json(clean: &str) -> Option<ParsedCheckResult> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// vitest (printed report, when no JSON reporter ran)
-// ---------------------------------------------------------------------------
-
-static VITEST_ROW: LazyLock<Regex> = LazyLock::new(|| {
-    // ` ✓ src/a.test.ts > suite > name 3ms`. Only a TEST row carries ` > `: the
-    // default reporter's per-file line (` ✓ src/a.test.ts (11 tests) 5ms`) does
-    // not, so it is never counted as a test.
-    Regex::new(r"^\s*([✓×↓])\s+(.+? > .+?)(?:\s+(\d+(?:\.\d+)?)ms)?$").unwrap()
-});
+static VITEST_ROW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*([✓×↓])\s+(.+? > .+?)(?:\s+(\d+(?:\.\d+)?)ms)?$").unwrap());
 
 static VITEST_TESTS_SUMMARY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*Tests\s+(.+?)\s*\((\d+)\)$").unwrap());
@@ -1434,11 +1085,6 @@ static VITEST_TESTS_SUMMARY: LazyLock<Regex> =
 static VITEST_TALLY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(\d+)\s+(passed|failed|skipped|todo)\s*$").unwrap());
 
-/// Vitest's printed report: the `Tests  1 failed | 10 passed (11)` summary each
-/// vitest process closes with (summed, so a sharded run reads as one), and the
-/// verbose reporter's per-test `✓`/`×`/`↓` rows. Complete only when those rows
-/// account for every test the summaries count; the default reporter prints no
-/// passing rows, so it yields counts and an incomplete enumeration.
 fn parse_vitest_summary(clean: &str) -> Option<ParsedCheckResult> {
     let (mut total, mut passed, mut failed, mut skipped) = (0usize, 0usize, 0usize, 0usize);
     let mut summaries = 0usize;
@@ -1482,8 +1128,6 @@ fn parse_vitest_summary(clean: &str) -> Option<ParsedCheckResult> {
             tests.push(test_row(id, status, millis(cap.get(3), false)));
             continue;
         }
-        // The verbose reporter prints a failed row's assertion on the next line
-        // as `   → expected 1 to be 2`.
         if awaiting_message {
             awaiting_message = false;
             if let Some(message) = line.trim_start().strip_prefix("→ ") {
@@ -1526,10 +1170,6 @@ fn parse_vitest_summary(clean: &str) -> Option<ParsedCheckResult> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// bun test
-// ---------------------------------------------------------------------------
-
 static BUN_RAN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Ran (\d+) tests? across (\d+) files?\.").unwrap());
 
@@ -1537,8 +1177,6 @@ static BUN_TALLY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(\d+) (pass|fail|skip|todo|errors?)$").unwrap());
 
 static BUN_ROW: LazyLock<Regex> = LazyLock::new(|| {
-    // `(pass) suite > name [0.48ms]` when piped; the glyph form when bun was
-    // told to color its output.
     Regex::new(
         r"^\s*(?:\((pass|fail|skip|todo)\)|([✓✗»✎]))\s+(.+?)(?:\s+\[(\d+(?:\.\d+)?)(ms|s)\])?$",
     )
@@ -1551,16 +1189,6 @@ static BUN_FILE: LazyLock<Regex> =
 static BUN_RECAP: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\d+ tests? (?:skipped|failed|todo):$").unwrap());
 
-/// `bun test`'s report. Bun prints a `path/to/file.test.ts:` header before each
-/// file's rows, one `(pass)`/`(fail)`/`(skip)`/`(todo)` row per test, then a
-/// recap that repeats the skipped and failed rows without their file, then the
-/// tallies (` 799 pass`, ` 24 skip`, ` 0 fail`, ` 10 errors`) and
-/// `Ran 823 tests across 58 files.`, the line that identifies bun output.
-///
-/// Row ids are `<file> > <test>`, so the recap is skipped rather than deduped:
-/// its rows have no file. The run is complete when its rows account for every
-/// test the tallies count. `errors` are failures bun could not attribute to a
-/// test (an error thrown between tests), so they count as suite failures.
 fn parse_bun_test(clean: &str) -> Option<ParsedCheckResult> {
     #[derive(Default)]
     struct Tally {
@@ -1607,7 +1235,6 @@ fn parse_bun_test(clean: &str) -> Option<ParsedCheckResult> {
         {
             continue;
         }
-        // Tallies are only the lines directly above `Ran …`.
         pending = Tally::default();
         if BUN_RECAP.is_match(line) {
             in_recap = true;
@@ -1632,7 +1259,7 @@ fn parse_bun_test(clean: &str) -> Option<ParsedCheckResult> {
             );
             let mut row = test_row(id.clone(), status, duration);
             if status == "failed" {
-                // Bun prints a failing test's error ABOVE its row.
+                // WHY: bun prints a failing test's error above its row.
                 let message = last_error.take();
                 row.failure_message = message.clone();
                 failures.push(CheckFailure { name: id, message });
@@ -1681,13 +1308,6 @@ fn parse_bun_test(clean: &str) -> Option<ParsedCheckResult> {
     })
 }
 
-/// Distinct identities for the rows of a printed report. A printed report
-/// names a test by its title, and titles repeat: a `test.each` whose title has
-/// no placeholder, or one test path in two libtest binaries. Each repeat is a
-/// test that ran, so the n-th row under a title already taken is kept as
-/// `<title> (#n)` instead of being folded onto the first by the store's
-/// one-row-per-identity key. A lone title keeps its id when a namesake is
-/// added after it.
 #[derive(Default)]
 struct PrintedIdentities {
     taken: std::collections::HashSet<String>,
@@ -1710,11 +1330,6 @@ impl PrintedIdentities {
     }
 }
 
-/// What this core keeps from a printed report's rows: all of them when they
-/// account for the runner's tally (`enumerates`), none otherwise, since a
-/// partial set is whatever survived the capture rather than an enumeration.
-/// The [`Ingestion`] says so, so the tallied tests without a row are never
-/// read as rows the store lost.
 fn printed_enumeration(
     rows: Vec<CheckTestResult>,
     enumerates: bool,
@@ -1735,9 +1350,6 @@ fn printed_ingestion(read: usize, kept: usize, tallied: usize) -> Ingestion {
     }
 }
 
-/// Whether per-test rows read from printed output account for exactly the tests
-/// the runner's own summary counts, status by status. Only then are the rows an
-/// enumeration of the selection rather than whatever survived the capture.
 fn rows_account_for(
     tests: &[CheckTestResult],
     total: usize,
@@ -1753,7 +1365,6 @@ fn rows_account_for(
         && count("skipped") == skipped
 }
 
-/// A printed duration in milliseconds (`seconds` when the unit was `s`).
 fn millis(value: Option<regex::Match<'_>>, seconds: bool) -> Option<u64> {
     let value: f64 = value?.as_str().parse().ok()?;
     Some((if seconds { value * 1000.0 } else { value }).round() as u64)
@@ -1775,9 +1386,6 @@ fn test_row(id: String, status: &str, duration_ms: Option<u64>) -> CheckTestResu
     }
 }
 
-/// The deepest directory shared by every path in `paths`, without a trailing
-/// slash, or `""` when they share none. Each path's own file name is excluded, so
-/// a single path yields its parent directory and reduces to a bare basename.
 fn common_dir_prefix<'a>(paths: impl Iterator<Item = &'a str>) -> String {
     let mut common: Option<Vec<&str>> = None;
     for path in paths {
@@ -1798,8 +1406,6 @@ fn common_dir_prefix<'a>(paths: impl Iterator<Item = &'a str>) -> String {
         .unwrap_or_default()
 }
 
-/// Rewrite every occurrence of `root/` in `s` away, so both a suite's path and
-/// the paths quoted inside its error message read relative to the run root.
 fn strip_root(s: &str, root: &str) -> String {
     if root.is_empty() {
         return s.to_string();
@@ -1807,22 +1413,11 @@ fn strip_root(s: &str, root: &str) -> String {
     s.replace(&format!("{root}/"), "")
 }
 
-// ---------------------------------------------------------------------------
-// rust: cargo-nextest (primary) with a cargo test fallback
-// ---------------------------------------------------------------------------
-
 fn parse_rust(clean: &str) -> Option<ParsedCheckResult> {
-    // nextest is the configured runner; cargo test is the wrapper's degraded
-    // fallback when nextest is not installed. Recognize whichever produced the
-    // output so both machines get structured results.
     parse_nextest(clean).or_else(|| parse_cargo_test(clean))
 }
 
 static NEXTEST_FAIL: LazyLock<Regex> = LazyLock::new(|| {
-    // `FAIL [   0.088s] ( 3/4) <crate> <test::path>` — the optional `(i/N)`
-    // progress counter appears during the run, its index padded to the width
-    // of N. Signal/timeout statuses are failures too; SLOW/PASS lines are
-    // deliberately excluded.
     Regex::new(
         r"(?m)^\s*(?:FAIL|TIMEOUT|ABORT|SIGSEGV)\s+\[[^\]]*\]\s+(?:\(\s*\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$",
     )
@@ -1830,17 +1425,9 @@ static NEXTEST_FAIL: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static NEXTEST_SLOW: LazyLock<Regex> = LazyLock::new(|| {
-    // `SLOW [>  60.000s] <crate> <test::path>` — nextest's marker for a test
-    // still running past its slow-timeout threshold. When a suite is KILLED at
-    // its budget these name the tests that were mid-flight at the kill.
     Regex::new(r"(?m)^\s*SLOW\s+\[[^\]]*\]\s+(?:\(\s*\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$").unwrap()
 });
 
-/// Extract the nextest tests still running when a suite was killed — its
-/// `SLOW […]` lines — from a check's captured output. Deduped, first-seen order.
-/// Empty for any other runner or output with no SLOW lines. Enrichment only:
-/// surfaced beside a `timed_out` verdict so the first agent question ("what was
-/// it doing when it died?") is answerable without re-running the suite.
 pub(crate) fn extract_running_tests(output: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -1857,7 +1444,6 @@ static COUNT_PASSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)\s+pas
 static COUNT_FAILED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)\s+failed").unwrap());
 static COUNT_SKIPPED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+)\s+skipped").unwrap());
 
-/// Independent human-reporter counts, before declared self-skips reclassify passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NextestSummaryCounts {
     pub run: usize,
@@ -1872,19 +1458,6 @@ static NEXTEST_SUMMARY_ROW: LazyLock<Regex> =
 static NEXTEST_SUMMARY_QUALIFIER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\([^)]*\)").unwrap());
 
-/// The runner's own tally for the pass an artifact describes.
-///
-/// The producer leads its report with its pass's Summary line, so that line is
-/// the claim; the lane's output must witness it verbatim as the last Summary it
-/// printed. A lane that widens runs its related pass first, so an earlier,
-/// different Summary is a superseded pass and not a rival witness, while a
-/// report naming an earlier pass, a line the runner never printed, or two lines
-/// at once is not witnessed. A report that names no Summary (an older producer)
-/// needs the output's one unambiguous Summary.
-///
-/// The one later Summary allowed is the runner's in-place rerun's, which the
-/// producer names as `rerun_summary`: the output must then end with the pass's
-/// Summary followed by that one, and its counts come back beside the pass's.
 fn witnessed_pass_summary(
     report: &str,
     output: &str,
@@ -1900,9 +1473,6 @@ fn witnessed_pass_summary(
     };
     let rerun = rerun_summary.map(|line| strip_ansi(line).trim().to_string());
     let mut claimed = summary_rows(report);
-    // The rerun's line is the report's last occurrence of it. Only that one is
-    // set aside: a rerun that failed the same test in the same time prints a
-    // Summary byte-identical to the pass's, which still claims the pass.
     if let Some(at) = rerun
         .as_ref()
         .and_then(|rerun| claimed.iter().rposition(|line| line == rerun))
@@ -1935,9 +1505,6 @@ fn witnessed_pass_summary(
     Some((nextest_summary_counts(&claim)?, rerun))
 }
 
-/// One unambiguous Summary witness. The retained report may repeat the same
-/// line in the tail; different summaries belong to different passes and cannot
-/// silently stand in for the whole lane.
 pub fn nextest_summary_counts(output: &str) -> Option<NextestSummaryCounts> {
     let clean = strip_ansi(output);
     let summaries: std::collections::HashSet<_> = clean
@@ -1984,9 +1551,6 @@ pub fn nextest_summary_counts(output: &str) -> Option<NextestSummaryCounts> {
 }
 
 fn parse_nextest(clean: &str) -> Option<ParsedCheckResult> {
-    // `Summary [   0.093s] 4 tests run: 2 passed, 2 failed, 1 skipped` is the
-    // authoritative tally and the marker that this IS nextest output. No Summary
-    // line ⇒ not nextest; let the cargo-test fallback try.
     let summary = clean.lines().find(|l| {
         let t = l.trim_start();
         t.starts_with("Summary [") && t.contains("tests run:")
@@ -1998,8 +1562,6 @@ fn parse_nextest(clean: &str) -> Option<ParsedCheckResult> {
             .unwrap_or(0)
     };
 
-    // FAIL lines repeat (once during the run, once in the final summary list), so
-    // dedupe by identifier while preserving first-seen order.
     let mut failures = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for cap in NEXTEST_FAIL.captures_iter(clean) {
@@ -2018,9 +1580,8 @@ fn parse_nextest(clean: &str) -> Option<ParsedCheckResult> {
         grab(&COUNT_SKIPPED),
     );
     let rows = nextest_status_rows(clean);
-    // The rows enumerate the run only when nextest's own Summary witnesses the
-    // same tally. Its default status level prints no SKIP line, so a run that
-    // skipped anything has no row for those tests and enumerates nothing.
+    // WHY: nextest's default status level prints no SKIP line, so the rows enumerate the run only
+    // when its own Summary witnesses the same tally.
     let witnessed = nextest_summary_counts(clean).is_some_and(|summary| {
         summary.timed_out == 0
             && (summary.passed, summary.failed, summary.skipped) == (passed, failed, skipped)
@@ -2052,9 +1613,6 @@ fn parse_nextest(clean: &str) -> Option<ParsedCheckResult> {
     })
 }
 
-/// One attempt's terminal status line in nextest's human report:
-/// `PASS [   0.004s] ( 1/4) crate test::path`, `TRY 2 FAIL [ ... ] ...`.
-/// START, SLOW and RETRY lines are not terminal and do not match.
 static NEXTEST_TERMINAL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^\s*(?:TRY (\d+) )?(PASS|LEAK-FAIL|LEAK|FAIL|TIMEOUT|ABORT|SIG[A-Z]+|SKIP)\s+\[[^\]]*\]\s+(?:\(\s*\d+/\s*\d+\)\s+)?(\S+)\s+(\S+)\s*$",
@@ -2062,11 +1620,6 @@ static NEXTEST_TERMINAL: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// The per-test rows of nextest's human report, read from the run itself:
-/// the lines before its first `Summary`, after which nextest repeats the
-/// failures it already reported. A test named on more than one line was
-/// retried; its last attempt is its outcome, and an earlier failure makes a
-/// final pass flaky.
 fn nextest_status_rows(clean: &str) -> Vec<CheckTestResult> {
     let mut rows: Vec<CheckTestResult> = Vec::new();
     let mut index = std::collections::HashMap::<String, usize>::new();
@@ -2111,15 +1664,10 @@ static CARGO_RESULT: LazyLock<Regex> = LazyLock::new(|| {
 static CARGO_FAILED_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^test (\S+) \.\.\. FAILED\s*$").unwrap());
 
-/// One libtest status row: `test path ... ok`, `test path ... FAILED`, or
-/// `test path ... ignored[, reason]`. A doctest's path carries spaces
-/// (`src/lib.rs - item (line 42)`).
 static CARGO_TEST_ROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:,.*)?$").unwrap());
 
 fn parse_cargo_test(clean: &str) -> Option<ParsedCheckResult> {
-    // Sum the per-binary `test result:` lines; their absence means this is not
-    // libtest output at all, so there is nothing to enrich.
     let mut passed = 0;
     let mut failed = 0;
     let mut ignored = 0;
@@ -2146,12 +1694,8 @@ fn parse_cargo_test(clean: &str) -> Option<ParsedCheckResult> {
         }
     }
 
-    // Libtest repeats the authoritative failing names in a `failures:` summary
-    // immediately before each binary's `test result:` line. Collect those too:
-    // inline `... FAILED` status lines can be absent or interleaved in captured
-    // output, while `--no-fail-fast` emits one stable summary per binary.
-    // Candidates are committed only when the block reaches `test result:` so the
-    // earlier `failures:` detail section and its indented panic output are ignored.
+    // WHY: inline `... FAILED` lines can be absent or interleaved in captured output, while
+    // libtest's per-binary `failures:` summary before `test result:` is stable.
     let mut in_failure_summary = false;
     let mut summary_names: Vec<String> = Vec::new();
     for line in clean.lines() {
@@ -2188,9 +1732,6 @@ fn parse_cargo_test(clean: &str) -> Option<ParsedCheckResult> {
         summary_names.clear();
     }
 
-    // Libtest prints a binary's test paths without the binary, so one path in
-    // two binaries is two rows under one title. Binaries run one after another
-    // in a fixed order, so the occurrence a repeat is numbered by is stable.
     let mut identities = PrintedIdentities::default();
     let rows: Vec<CheckTestResult> = clean
         .lines()
@@ -2231,14 +1772,6 @@ fn parse_cargo_test(clean: &str) -> Option<ParsedCheckResult> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Shared rendering helpers (pure) used by both surfaces.
-// ---------------------------------------------------------------------------
-
-/// The failure names a line shows, and how many it leaves out: every plan-audit
-/// identity, then tests up to [`MAX_FAILURE_NAMES`]. Audit rows follow the tests in
-/// `failures`, and a line is the only place a branch's finding is named, so a lane
-/// with five red tests must not lose it to the cap.
 pub(crate) fn shown_failure_names<S: AsRef<str>>(names: &[S]) -> (Vec<&str>, usize) {
     let (audit, tests): (Vec<&str>, Vec<&str>) = names
         .iter()
@@ -2252,7 +1785,6 @@ pub(crate) fn shown_failure_names<S: AsRef<str>>(names: &[S]) -> (Vec<&str>, usi
     (shown, tests.len().saturating_sub(MAX_FAILURE_NAMES))
 }
 
-/// [`shown_failure_names`] on one line, with what it left out counted.
 pub(crate) fn join_failure_names<S: AsRef<str>>(names: &[S]) -> String {
     match shown_failure_names(names) {
         (shown, 0) => shown.join(", "),
@@ -2260,9 +1792,6 @@ pub(crate) fn join_failure_names<S: AsRef<str>>(names: &[S]) -> String {
     }
 }
 
-/// Render the one-line "what failed" fragment for a failing check:
-/// `3 failed: a, b, c +N more`. `None` when the parse carries no failing names
-/// (a degraded parse), so callers fall back to the exit code alone.
 pub(crate) fn format_failure_names(parsed: &ParsedCheckResult) -> Option<String> {
     if parsed.failures.is_empty() {
         return None;
@@ -2283,15 +1812,8 @@ pub(crate) fn format_failure_names(parsed: &ParsedCheckResult) -> Option<String>
     Some(format!("{count}: {names}"))
 }
 
-/// Build the bounded failure-detail excerpt for a failing check. When the parse
-/// carries per-failure messages (vitest / tsc), compose `name: message` lines
-/// from them; otherwise fall back to the raw output tail (nextest, or a degraded
-/// parse). Always bounded to [`FAILURE_EXCERPT_CHARS`].
 pub(crate) fn format_failure_excerpt(parsed: Option<&ParsedCheckResult>, raw_tail: &str) -> String {
     if let Some(p) = parsed {
-        // A check's own report already orders its verdicts ahead of their sites;
-        // re-deriving one from failure messages would lose its headers and its
-        // pre-existing count, and would list sites in whatever order they came.
         if let Some(report) = p.report.as_deref().filter(|r| !r.trim().is_empty()) {
             return report_excerpt(report, raw_tail, FAILURE_EXCERPT_CHARS);
         }
@@ -2307,12 +1829,6 @@ pub(crate) fn format_failure_excerpt(parsed: Option<&ParsedCheckResult>, raw_tai
     anchored_tail(raw_tail, FAILURE_EXCERPT_CHARS)
 }
 
-/// A check's `report` as a renderer shows it: led by whatever the stored
-/// excerpt carries ahead of it (a failure classification and its evidence) and
-/// cut before the `Final output:` chatter that follows it. The report leads
-/// with its verdicts, so its head is what survives `max`. Falls back to the
-/// report alone when the stored excerpt does not carry it (a row written by
-/// another path).
 pub(crate) fn report_excerpt(report: &str, stored_tail: &str, max: usize) -> String {
     let report = report.trim_end();
     let lead = stored_tail
@@ -2321,35 +1837,21 @@ pub(crate) fn report_excerpt(report: &str, stored_tail: &str, max: usize) -> Str
     head_chars(lead.trim_end(), max)
 }
 
-// ---------------------------------------------------------------------------
-// Test report rows, one line at a time
-// ---------------------------------------------------------------------------
-
-/// What a test runner said about the test it named on one line of its report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportedTest {
     Failed,
-    /// Passed, skipped, retried, or still running.
     NotFailed,
 }
 
-static NAMED_GLYPH_ROW: LazyLock<Regex> = LazyLock::new(|| {
-    // Vitest's verbose row and bun's colored row: a status glyph before an id
-    // that carries ` > `. The glyph alone identifies nothing, since Cairn's own
-    // check scripts open their verdict lines with `✓` and `✗`.
-    Regex::new(r"^\s*([✓×✗↓»✎])\s+\S.*? > \S").unwrap()
-});
+static NAMED_GLYPH_ROW: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*([✓×✗↓»✎])\s+\S.*? > \S").unwrap());
 
-/// Vitest's failure-block header (` FAIL  scripts  a.test.ts > suite > name`),
-/// which `scripts/test-frontend.ts` repeats at the end of a sharded run.
 static VITEST_FAIL_HEADER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*FAIL\s+\S.*? > \S").unwrap());
 
 static BUN_PAREN_ROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\((pass|fail|skip|todo)\)\s+\S").unwrap());
 
-/// Every nextest status line that names a test; [`NEXTEST_FAIL`] picks out the
-/// failing ones.
 static NEXTEST_ROW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^\s*(?:(?:TRY \d+ )?(?:PASS|FAIL|FLAKY|SLOW|LEAK|LEAK-FAIL|TIMEOUT|ABORT|SIGSEGV|SIGABRT|SIGBUS|SIGKILL|START|SKIP|CANCEL|SETUP)|RETRY \d+/\d+)\s+\[[^\]]*\]\s+(?:\(\s*\d+/\d+\)\s+)?\S+\s+\S",
@@ -2360,14 +1862,6 @@ static NEXTEST_ROW: LazyLock<Regex> = LazyLock::new(|| {
 static LIBTEST_ROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^test \S+ .*?\.\.\. (ok|FAILED|ignored)\b").unwrap());
 
-/// Whether `line` is a test runner reporting one test by name, and if so
-/// whether that test failed. `None` for every other line.
-///
-/// A test's name is free text, so a report row is never evidence about the
-/// process that printed it: a suite that pins an output classifier names its
-/// cases after the very phrases the classifier matches. Only shapes that carry
-/// a test's identity count (`file > suite > name`, bun's `(fail)`, nextest's
-/// `FAIL [time] crate path`, libtest's `test path ... FAILED`).
 pub(crate) fn reported_test(line: &str) -> Option<ReportedTest> {
     let clean = if line.contains('\x1b') {
         Cow::Owned(strip_ansi(line))
@@ -2403,19 +1897,12 @@ pub(crate) fn reported_test(line: &str) -> Option<ReportedTest> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Small string utilities.
-// ---------------------------------------------------------------------------
-
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").unwrap());
 
-/// Strip ANSI SGR/cursor escape sequences so parsers see plain text regardless of
-/// a runner's color output.
 fn strip_ansi(s: &str) -> String {
     ANSI.replace_all(s, "").into_owned()
 }
 
-/// First non-empty line of `s`, trimmed.
 fn first_line(s: &str) -> &str {
     s.lines()
         .map(str::trim)
@@ -2423,7 +1910,6 @@ fn first_line(s: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Keep the leading `max` chars (char-boundary safe).
 fn head_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -2431,7 +1917,6 @@ fn head_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-/// Keep the trailing `max` chars (char-boundary safe).
 pub(crate) fn tail_chars(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max {
@@ -2440,8 +1925,6 @@ pub(crate) fn tail_chars(s: &str, max: usize) -> String {
     s.chars().skip(n - max).collect()
 }
 
-/// Bound single-line command echoes before they compete with diagnostics for
-/// the window. Preserve the suffix, which often carries the process exit code.
 fn abbreviated_lines(s: &str) -> std::borrow::Cow<'_, str> {
     const LINE_CHARS: usize = 200;
     if !s.lines().any(|line| line.chars().count() > LINE_CHARS) {
@@ -2464,24 +1947,8 @@ fn abbreviated_lines(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(result)
 }
 
-/// What stands between an anchored error and the tail it leads.
 const ANCHOR_ELISION: &str = "\n…\n";
 
-/// The trailing `max` chars of `s`, led by the lines a reader needs most when
-/// the cut would drop them: the first build error and nextest's `Summary`
-/// lines.
-///
-/// A build prints its error once and then however many warnings and footers
-/// follow, so an end-anchored window alone can keep `could not compile … due
-/// to 1 previous error` while losing the one error it counts, and a reader
-/// takes the last warning for the cause. A fast-tier pass prints its Summary
-/// and then one `TIMEOUT` line per deferred test, thousands of them, so the
-/// window keeps the deferrals and loses the one line saying how many tests ran
-/// and for how long.
-///
-/// Each anchor the window misses (the first `error[`/`error:` line with its
-/// diagnostic block, and every `Summary [` line) leads in output order,
-/// within half of `max`, then an elision mark, then the end-anchored remainder.
 pub(crate) fn anchored_tail(s: &str, max: usize) -> String {
     let abbreviated = abbreviated_lines(s);
     let s = abbreviated.as_ref();
@@ -2533,36 +2000,10 @@ pub(crate) fn anchored_tail(s: &str, max: usize) -> String {
     )
 }
 
-/// How an executor item body opens its stderr section. The body is the
-/// command's stdout, then this header and its stderr, then `Exit code: N`
-/// (cairn-exec's `format_process_body`, pinned by its
-/// `nonzero_exit_and_stderr_are_rendered_in_stable_item_body`), and every
-/// check lane, local or remote, hands the core that one body.
+// WHY: matches cairn-exec's format_process_body, pinned by its
+// nonzero_exit_and_stderr_are_rendered_in_stable_item_body test.
 const STDERR_SECTION: &str = "\n\nstderr:\n";
 
-/// [`anchored_tail`] over an executor item body, with each of its two streams
-/// bounded separately so neither can push the other out of the window.
-///
-/// The body is not in arrival order: all of stdout comes before all of
-/// stderr. A plain tail therefore keeps whichever stream is printed last and
-/// is long, whatever the other one said. cargo writes its progress to stderr
-/// and libtest writes its `failures:` block to stdout, so a test red keeps
-/// `error: test failed` and loses every failing test's name. A tool that
-/// does the opposite loses its stderr diagnostic under stdout chatter in the
-/// same way, if stdout is the one long enough to fill the window. A wider
-/// window does not help, because chatter grows with the build.
-///
-/// A nonzero exit says the command failed but not which stream explains it,
-/// so neither stream is favoured. The window is split in half, and a stream
-/// shorter than its half is kept whole and gives what it does not use to the
-/// other. A short failure block survives any amount of chatter in the other
-/// stream. When both streams are long, each keeps its own anchored tail.
-/// The `stderr:` header is always kept, so a reader can see where one stream
-/// ends and the other begins.
-///
-/// The split is at the header's first occurrence. A stdout that prints the
-/// header text itself splits early, and both parts are still kept within the
-/// window.
 pub(crate) fn stream_tail(s: &str, max: usize) -> String {
     let abbreviated = abbreviated_lines(s);
     let s = abbreviated.as_ref();
@@ -2592,9 +2033,6 @@ pub(crate) fn stream_tail(s: &str, max: usize) -> String {
     )
 }
 
-/// One stream within `max` chars. A stream that had to be cut opens with an
-/// elision mark, because a stream now sits mid-window and a reader could
-/// otherwise take its first kept line for its first line.
 fn elided_stream(stream: &str, max: usize) -> String {
     const ELIDED_HEAD: &str = "…\n";
     if stream.chars().count() <= max {
@@ -2607,7 +2045,6 @@ fn elided_stream(stream: &str, max: usize) -> String {
 static NEXTEST_SUMMARY_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*Summary\s+\[\s*[\d.]+s\]").unwrap());
 
-/// The byte spans of every nextest `Summary [ Xs ]` line in `s`.
 fn summary_spans(s: &str) -> Vec<(usize, usize)> {
     let mut offset = 0;
     s.split_inclusive('\n')
@@ -2621,8 +2058,6 @@ fn summary_spans(s: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The first error's diagnostic block, including source, note and help spans.
-/// A blank line or another top-level diagnostic ends the block.
 fn first_error_span(s: &str) -> Option<(usize, usize)> {
     let mut offset = 0;
     let mut lines = s.split_inclusive('\n').map(|line| {
@@ -2651,12 +2086,10 @@ fn first_error_span(s: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// `head_chars` with a distinct name for message-length capping intent.
 fn cap_chars(s: &str, max: usize) -> String {
     head_chars(s, max)
 }
 
-/// Serialize a fixture through the same result contract as a real check.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn parsed_passing_result_for_test(
     parser: &str,
@@ -2710,8 +2143,6 @@ mod tests {
 
     #[test]
     fn extract_running_tests_names_nextest_slow_lines() {
-        // A killed-at-budget nextest run leaves `SLOW [...]` lines for the tests
-        // still in flight; those are exactly what to surface beside a timeout.
         let output = "\
    Compiling cairn-core v0.1.0
         SLOW [>  60.000s] cairn-core jj::tests::big_clone
@@ -2729,16 +2160,11 @@ running 1900 tests";
         );
     }
 
-    // Fixtures harvested from real deliberately-failing runs (see CAIRN-2282).
-
     const TSC_FIXTURE: &str = "\
 bad.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
 bad.ts(2,40): error TS2322: Type 'number' is not assignable to type 'string'.
 bad.ts(3,24): error TS2322: Type 'number' is not assignable to type 'string'.";
 
-    // A faithful subset of the vitest JSON reporter object, prefixed with human
-    // output (dual reporter) and suffixed with stderr noise, to exercise the
-    // locate-and-parse-first-value extraction.
     const VITEST_FIXTURE: &str = concat!(
         " FAIL  sample.test.ts > math suite > fails subtraction\n",
         "{\"numTotalTestSuites\":2,\"numPassedTests\":2,\"numFailedTests\":2,",
@@ -2823,10 +2249,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert_eq!(r.failures[1].name, "top level fail");
     }
 
-    /// A faithful reduction of the JSON Vitest emits when one file fails to
-    /// COLLECT: `numFailedTestSuites` counts it, `numFailedTests` does not, and
-    /// the reason lives on the file entry rather than on any assertion. Paths are
-    /// absolute and rooted in the ephemeral build slot the check ran in.
     const VITEST_SUITE_FAILURE_FIXTURE: &str = concat!(
         "{\"numTotalTestSuites\":2,\"numFailedTestSuites\":1,\"numPassedTests\":881,",
         "\"numFailedTests\":0,\"numPendingTests\":0,\"numTodoTests\":0,\"success\":false,",
@@ -2847,13 +2269,9 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
             VITEST_SUITE_FAILURE_FIXTURE,
         )
         .unwrap();
-        // The run failed, but not one assertion did: without the suite tally this
-        // parse is indistinguishable from a clean pass.
         assert_eq!(r.failed, 0);
         assert_eq!(r.suite_failures, 1);
         assert_eq!(r.failures.len(), 1);
-        // The build-slot root is stripped, so the name is the repo-relative path
-        // rather than a path into a directory that no longer exists.
         assert_eq!(r.failures[0].name, "src/components/FileTabView.test.tsx");
         let message = r.failures[0].message.as_deref().unwrap();
         assert!(
@@ -2868,9 +2286,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn a_vitest_test_that_never_finished_is_not_a_skip() {
-        // Vitest 4.0.17's report for a file whose forks worker was killed under
-        // its only test, beside a declared skip: the file reads passed, the
-        // killed test `pending`, and `numPendingTests` counts both.
         let output = concat!(
             "{\"numTotalTestSuites\":1,\"numPassedTests\":0,\"numFailedTests\":0,",
             "\"numPendingTests\":2,\"numTodoTests\":0,\"success\":true,\"testResults\":[",
@@ -2896,13 +2311,10 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn vitest_without_json_blob_degrades_to_none() {
-        // A vitest command whose output carries no JSON object (reporter absent)
-        // parses to nothing — the caller degrades to the raw tail, never a pass.
         assert!(parse_check_output("bunx vitest run", " FAIL  a.test.ts\n").is_none());
     }
 
-    /// The bytes `scripts/test-api.ts` writes for an off-pin green, pinned by
-    /// `scripts/lib/bun-runtime-pin.test.ts` on the other side.
+    // WHY: scripts/lib/bun-runtime-pin.test.ts pins these bytes on the writer's side.
     const OFF_PIN_DECLARATION: &str = r#"{"schemaVersion":1,"parser":"bun-test","unverified":"runtime bun 1.3.13 ≠ pinned 1.4.4"}"#;
 
     #[test]
@@ -2922,8 +2334,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn a_declared_unverified_result_keeps_the_api_lanes_bun_counts() {
-        // The tail of an off-pin `bun run test:api` green: bun's own summary,
-        // then the declaration the wrapper wrote, which has no per-test rows.
         let output = format!(
             " 801 pass\n 24 skip\n 0 fail\n 2408 expect() calls\nRan 825 tests across 58 files. [5.99s]\n{RESULT_ARTIFACT_JSON_MARKER}{OFF_PIN_DECLARATION}\n"
         );
@@ -3021,8 +2431,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         .unwrap();
         assert!(!parsed.complete);
 
-        // A test the filter left out is in the Summary's skipped tally with no
-        // row; the producer's named `filteredSkips` transfer accounts for it.
         let filtered_summary = "Summary [ 1s] 2 tests run: 2 passed, 2 skipped";
         let mut filtered = value.clone();
         filtered["report"] = filtered_summary.into();
@@ -3046,8 +2454,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         );
     }
 
-    /// A full-pass nextest artifact as the rust-tests producer publishes it: its
-    /// report leads with `summary`, the pass's own Summary line.
     fn nextest_full_artifact(summary: &str, passed: usize, skipped: usize) -> serde_json::Value {
         let tests: Vec<_> = (0..passed)
             .map(|i| serde_json::json!({"id": format!("c::c$pass_{i}"), "status": "passed"}))
@@ -3073,8 +2479,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn a_lane_that_widens_from_related_to_full_reconciles_against_the_full_pass() {
-        // The shape of a real widened lane: the related pass's Summary, the
-        // runner's widening notice, then the full pass and its own Summary.
         let full = "Summary [ 351.199s] 17023 tests run: 17023 passed, 23 skipped";
         let artifact = nextest_full_artifact(full, 17023, 23);
         let output = format!(
@@ -3104,11 +2508,8 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         let printed = "Summary [ 2s] 3 tests run: 2 passed, 1 failed, 0 skipped";
         let fabricated = "Summary [ 2s] 3 tests run: 3 passed, 0 skipped";
         let cases = [
-            // A Summary the runner never printed, beside the ones it did.
             (fabricated, 3, 0, format!("{related}\n{printed}")),
-            // A single pass whose Summary is missing from the output.
             (fabricated, 3, 0, "human output".to_string()),
-            // The superseded related pass passed off as the full one.
             (related, 1, 4, format!("{related}\n{printed}")),
         ];
         for (claimed, passed, skipped, lane) in cases {
@@ -3124,10 +2525,8 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
     fn contradictory_summaries_for_one_pass_are_not_witnessed() {
         let first = "Summary [ 2s] 3 tests run: 3 passed, 0 skipped";
         let second = "Summary [ 2s] 3 tests run: 2 passed, 1 failed, 0 skipped";
-        // The report names two Summaries for its pass.
         let mut both = nextest_full_artifact(first, 3, 0);
         both["report"] = format!("{first}\n{second}").into();
-        // The report names one, and the runner printed a different one after it.
         let later = nextest_full_artifact(first, 3, 0);
         for artifact in [both, later] {
             let output = format!("{first}\n{second}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n");
@@ -3135,7 +2534,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
             assert!(!parsed.complete);
             assert!(parsed.report.unwrap().starts_with(AMBIGUOUS_SUMMARY));
         }
-        // The same line repeated (the stored tail echoes it) is one witness.
         let repeated = nextest_full_artifact(first, 3, 0);
         let output = format!("{first}\n{first}\n{RESULT_ARTIFACT_JSON_MARKER}{repeated}\n");
         assert!(
@@ -3145,9 +2543,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         );
     }
 
-    /// A rerun prints a second Summary after the pass's own. It is witnessed
-    /// only when the producer names it, and only in that order; then the
-    /// pass's Summary reconciles with rows a rerun moved from failed to passed.
     #[test]
     fn the_pass_summary_reconciles_whatever_the_rerun_skipped_beside_its_targets() {
         use crate::execution::check_evidence::rerun_fixture;
@@ -3158,8 +2553,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert!(parsed.complete, "{:?}", parsed.report);
         assert_eq!((parsed.passed, parsed.failed, parsed.skipped), (2, 1, 2));
 
-        // The rerun's own skipped tally (a whole binary's filtered and ignored
-        // tests) is never compared with the rows: only its passes promote.
         let wide_line = "Summary [   0.100s] 2 tests run: 1 passed, 1 failed, 8479 skipped";
         let mut wide = artifact.clone();
         wide["report"] = artifact["report"]
@@ -3183,7 +2576,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert!(parsed.complete, "{:?}", parsed.report);
         assert_eq!((parsed.passed, parsed.failed, parsed.skipped), (2, 1, 0));
 
-        // The producer did not name the rerun's Summary: two claims, no witness.
         let mut unnamed = artifact.clone();
         unnamed["accounting"]
             .as_object_mut()
@@ -3194,14 +2586,12 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert!(!parsed.complete);
         assert!(parsed.report.unwrap().starts_with(AMBIGUOUS_SUMMARY));
 
-        // The rerun's Summary printed before the pass's: not the lane's order.
         let output = rerun_fixture::lane_output(&artifact);
         let lines: Vec<&str> = output.lines().collect();
         let reordered = [lines[0], lines[4], lines[2], lines[3], lines[1], lines[5]].join("\n");
         let parsed = parse_check_output("bun run test:rust", &reordered).unwrap();
         assert!(!parsed.complete);
 
-        // A rerun that promoted nothing cannot explain a pass the Summary lacks.
         let mut unpromoted = artifact.clone();
         unpromoted["accounting"]["rerunSummary"] =
             "Summary [   0.100s] 2 tests run: 0 passed, 2 failed, 1 skipped".into();
@@ -3217,8 +2607,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
             .starts_with("nextest Summary/enumeration mismatch"));
     }
 
-    /// A fixed suite whose one failure failed again on its rerun, in the same
-    /// rounded time: both passes print the same Summary, and both are witnessed.
     #[test]
     fn a_rerun_summary_identical_to_the_pass_still_witnesses_both() {
         use serde_json::json;
@@ -3250,7 +2638,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         let parsed = parse_check_output("bun run test:rust suite -p c --lib", &output).unwrap();
         assert!(parsed.complete, "{:?}", parsed.report);
         assert_eq!((parsed.passed, parsed.failed), (0, 1));
-        // The same lane that printed the Summary only once has lost a pass.
         let once = format!("     {summary}\n{RESULT_ARTIFACT_JSON_MARKER}{artifact}\n");
         assert!(
             !parse_check_output("bun run test:rust suite -p c --lib", &once)
@@ -3280,8 +2667,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
 
     const AUDITED_ARTIFACT: &str = r#"{"schemaVersion":1,"parser":"nextest","complete":true,"selection":"full","undeclaredSkips":0,"tests":[{"id":"c::passes","status":"passed","attempts":1,"retried":false,"flaky":false}],"planAudit":{"state":"evaluated","selection":"full","explained":9,"rows":[{"id":"a.rs|wide-scan|events|aa","status":"failed","file":"a.rs","rule":"wide-scan","table":"events","statement":"aa","lines":[3,7],"columns":["data"],"sqlHead":"SELECT * FROM events"},{"id":"b.rs|wide-scan|events|bb","status":"stale","file":"b.rs","rule":"wide-scan","table":"events","statement":"bb","lines":[4],"columns":[],"issue":"cairn://p/cairn/1"},{"id":"c.rs|wide-scan|events|cc","status":"allowlisted","file":"c.rs","rule":"wide-scan","table":"events","statement":"cc","lines":[5],"columns":[],"issue":"cairn://p/cairn/2","kind":"debt"},{"id":"d.rs|range-past-blob|events|dd","status":"reported","file":"d.rs","rule":"range-past-blob","table":"events","statement":"dd","lines":[6],"columns":[]}],"unseen":["e.rs|wide-scan|events|ee"],"rawSites":{"total":1,"top":[]}}}"#;
 
-    /// Gating rows read like failures to a branch's attribution, and no test
-    /// count moves: the run still passed its one test.
     #[test]
     fn a_plan_audit_block_names_what_gates_and_leaves_the_test_counts_alone() {
         let output = format!("{RESULT_ARTIFACT_JSON_MARKER}{AUDITED_ARTIFACT}\n");
@@ -3301,7 +2686,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         );
     }
 
-    /// A reused row renders what the row it reuses said, measurements included.
     #[test]
     fn a_plan_audit_block_survives_the_stored_round_trip_whole() {
         let output = format!("{RESULT_ARTIFACT_JSON_MARKER}{AUDITED_ARTIFACT}\n");
@@ -3328,8 +2712,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         parse_check_output("bun run test:rust", &output).unwrap()
     }
 
-    /// A narrow selection that ran no test stays stored and is not news. Anything
-    /// else that kept the audit from judging is said, at any selection.
     #[test]
     fn only_a_narrow_selection_that_ran_no_test_goes_unsaid() {
         let said = |selection, ran_no_test| {
@@ -3352,7 +2734,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert!(reread.plan_audit.unwrap().ran_no_test);
     }
 
-    /// A block a core cannot read is the lane carrying no audit, never a red.
     #[test]
     fn an_unreadable_plan_audit_block_is_no_audit() {
         let artifact = AUDITED_ARTIFACT.replace("\"state\":\"evaluated\",", "");
@@ -3363,9 +2744,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert_eq!(parsed.passed, 1);
     }
 
-    /// A fast-tier artifact, shaped as `scripts/test-rust-nextest.ts tiered`
-    /// writes it: one related test run in full, one budget-sized pass, one
-    /// genuine failure that happened before the budget, and two deferrals.
     const FAST_TIER_ARTIFACT: &str = r#"{"schemaVersion":1,"parser":"nextest","complete":true,"selection":"fast","undeclaredSkips":0,"tests":[{"id":"c::c$changed::slow","status":"passed","durationMs":5200,"attempts":1,"retried":false,"flaky":false},{"id":"c::c$other::quick","status":"passed","durationMs":3,"attempts":1,"retried":false,"flaky":false},{"id":"c::c$other::breaks","status":"failed","durationMs":4,"attempts":1,"retried":false,"flaky":false,"failureMessage":"boom"},{"id":"c::c$other::slow_a","status":"deferred","durationMs":1001,"attempts":1,"retried":false,"flaky":false},{"id":"c::c$other::slow_b","status":"deferred","durationMs":1002,"attempts":1,"retried":false,"flaky":false}]}"#;
 
     #[test]
@@ -3391,8 +2769,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
             3,
             "deferred tests never reached a verdict"
         );
-        // A genuine failure before the budget is still the failure it was, and
-        // a deferral is never named as one.
         let failing: Vec<_> = parsed.failures.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(failing, vec!["c::c$other::breaks"]);
     }
@@ -3419,8 +2795,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
             let output = format!("{RESULT_ARTIFACT_JSON_MARKER}{json}\n");
             assert!(!declared_empty_selection(&output), "{selection}");
         }
-        // No marker, a different schema, or an unparseable body: none of them is
-        // a statement that nothing ran.
         assert!(!declared_empty_selection("ℹ️  nothing to run.\n"));
         assert!(!declared_empty_selection(&format!(
             r#"{RESULT_ARTIFACT_JSON_MARKER}{{"schemaVersion":2,"selection":"empty"}}"#
@@ -3440,7 +2814,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
             declared_memory_class(&result("narrow")),
             Some(MemoryClass::Narrow)
         );
-        // The executor's trailing marker speaks for the run.
         assert_eq!(
             declared_memory_class(&format!("{}\n{}", result("narrow"), result("heavy"))),
             Some(MemoryClass::Heavy)
@@ -3461,9 +2834,6 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
         assert_eq!(declared_memory_class("no result\n"), None);
     }
 
-    /// The executor appends its marker after the child exits, so a command that
-    /// prints an empty-selection line of its own earlier in its output does not
-    /// speak for the run.
     #[test]
     fn the_executors_trailing_marker_is_the_one_that_counts() {
         let output = format!(
@@ -3474,9 +2844,7 @@ real work
         assert!(!declared_empty_selection(&output));
     }
 
-    /// The builder in scripts/lib/rust-lint-result.ts must produce exactly this
-    /// file for its specimen inputs (its test asserts so), and this side parses
-    /// it, so neither half of the contract can drift alone.
+    // WHY: scripts/lib/rust-lint-result.ts's test asserts it produces exactly this file.
     const RUST_LINT_FIXTURE: &str = include_str!("fixtures/rust_lint_result.json");
 
     fn result_line(json: &str) -> String {
@@ -3484,8 +2852,7 @@ real work
         format!("{RESULT_ARTIFACT_JSON_MARKER}{value}")
     }
 
-    /// The builder in scripts/lib/eslint-lint-result.ts must produce exactly
-    /// this file for its specimen inputs (its test asserts so).
+    // WHY: scripts/lib/eslint-lint-result.ts's test asserts it produces exactly this file.
     const ESLINT_FIXTURE: &str = include_str!("fixtures/eslint_lint_result.json");
 
     #[test]
@@ -3506,7 +2873,6 @@ real work
         }
         sent.push(entry("src-tauri/a.rs", 0, serde_json::json!([])));
         sent.push(serde_json::json!({"code": "E0425"}));
-        // A machine path among the secondary sites drops that site alone.
         sent.push(entry(
             "src-tauri/a.rs",
             3,
@@ -3585,7 +2951,6 @@ real work
             .unwrap()
             .contains("inherited from main: 1"));
 
-        // The stored document round-trips, so a later branch reads the set back.
         let stored = serde_json::to_string(&parsed).unwrap();
         assert!(stored.contains("\"lintFindings\""));
         let reread: ParsedCheckResult = serde_json::from_str(&stored).unwrap();
@@ -3645,8 +3010,6 @@ real work
         );
         let report = parsed.report.as_deref().unwrap();
         assert!(report.starts_with("❌ clippy: adds 1 clippy finding(s) over main @ 6de7c4d4aa11"));
-        // A rust-lint row is a baseline as an eslint row is: it keeps its
-        // tree's set and the base it subtracted.
         assert_eq!(parsed.lint_tree_findings().map(<[String]>::len), Some(2));
         let baseline = parsed
             .lint_findings
@@ -3696,8 +3059,6 @@ real work
         }
     }
 
-    /// A strict whole-tree rust-lint run says `full`, and the stored row keeps
-    /// it, which is what lets a landed batch's verdict be promoted as the suite.
     #[test]
     fn a_strict_rust_lint_result_stores_a_full_selection() {
         let json = r#"{"schemaVersion":1,"parser":"rust-lint","complete":true,"selection":"full","undeclaredSkips":0,"tests":[],"failures":[],"report":"ok"}"#;
@@ -3766,7 +3127,6 @@ real work
         assert_eq!(r.passed, 2);
         assert_eq!(r.failed, 2);
         assert_eq!(r.skipped, 1);
-        // The two FAIL lines appear twice each in the output but dedupe by name.
         assert_eq!(r.failures.len(), 2);
         assert_eq!(r.failures[0].name, "fixcrate tests::fails_panic");
         assert_eq!(r.failures[1].name, "fixcrate tests::fails_math");
@@ -3775,8 +3135,6 @@ real work
 
     #[test]
     fn rust_parser_falls_back_to_cargo_test() {
-        // No nextest Summary line ⇒ the cargo-test fallback parses libtest output,
-        // and says so: it is not nextest's report.
         let r = parse_check_output("bun run test:rust:nextest", CARGO_TEST_FIXTURE).unwrap();
         assert_eq!(r.parser, CARGO_TEST_PARSER);
         assert!(r.is_test_runner());
@@ -3785,7 +3143,6 @@ real work
         assert_eq!(r.skipped, 1);
         let names: Vec<&str> = r.failures.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["tests::fails_panic", "tests::fails_math"]);
-        // Every tallied test has its row, so the report is an enumeration.
         assert!(r.complete);
         let rows: Vec<(&str, &str)> = r
             .tests
@@ -3804,9 +3161,6 @@ real work
         );
     }
 
-    /// One test path in two binaries is two tests that ran. Each keeps a row,
-    /// the repeat numbered by its occurrence, so the store's one-row-per-id key
-    /// cannot fold them together. An `ignored, reason` row is a skip.
     #[test]
     fn one_test_path_in_two_libtest_binaries_keeps_both_rows() {
         let output = "\
@@ -3836,9 +3190,6 @@ test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out";
         assert_eq!(parsed.tests[2].status, "skipped");
     }
 
-    /// A libtest report whose rows were lost from the capture keeps its tally
-    /// and keeps no partial enumeration, and its ingestion says how many
-    /// tallied tests have no row.
     #[test]
     fn a_cargo_tally_without_its_rows_says_what_it_did_not_enumerate() {
         let output = "test result: ok. 228 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
@@ -3849,9 +3200,6 @@ test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out";
         assert_eq!((ingestion.kept, ingestion.unenumerated), (0, 229));
     }
 
-    /// nextest's human report at its default status level: a PASS or FAIL line
-    /// per test, retries as `TRY n` lines, then the Summary, after which the
-    /// failures are repeated and must not become second attempts.
     const NEXTEST_HUMAN_FIXTURE: &str = "\
     Starting 4 tests across 2 binaries
         PASS [   0.004s] ( 1/4) fixcrate tests::passes
@@ -3884,7 +3232,6 @@ error: test run failed";
                 ("fixcrate::bin/tool cli::works", "passed", 1, false),
             ]
         );
-        // The padded progress counter (`( 3/4)`) still names the failure.
         let failing: Vec<&str> = parsed.failures.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(failing, ["fixcrate tests::fails"]);
         assert_eq!(
@@ -3892,7 +3239,6 @@ error: test run failed";
             ["fixcrate tests::slow"]
         );
 
-        // A skip has no line at the default status level: nothing enumerates.
         let skipped = NEXTEST_HUMAN_FIXTURE.replace("0 skipped", "1 skipped");
         let parsed = parse_check_output("cargo nextest run", &skipped).unwrap();
         assert!(!parsed.complete);
@@ -3900,8 +3246,6 @@ error: test run failed";
         assert_eq!(parsed.ingestion.unwrap().unenumerated, 5);
     }
 
-    /// Specimens a282f65d / dbec1123: `test.each` cases whose title has no
-    /// placeholder print one title per case. Each is a test that ran.
     #[test]
     fn bun_cases_sharing_one_title_keep_a_row_each() {
         let output = "\
@@ -3988,10 +3332,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         );
     }
 
-    /// Specimen 59dbccd5: cairn-core emitted one `error[E0425]` and 32
-    /// warnings; the end-anchored tail kept the warnings and the `could not
-    /// compile … due to 1 previous error` footer but not the error, and a
-    /// builder read the last warning as the cause.
     #[test]
     fn a_truncated_tail_keeps_the_first_error_and_its_location() {
         let mut output = String::from(
@@ -4022,8 +3362,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             "{excerpt}"
         );
 
-        // An untruncated output, a window that already holds the error, and an
-        // output with no error are plain tails.
         assert_eq!(anchored_tail(&output, 100_000), output);
         let late = format!("{}error[E0308]: mismatched types\n", "noise\n".repeat(400));
         assert_eq!(anchored_tail(&late, 300), tail_chars(&late, 300));
@@ -4031,8 +3369,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         assert_eq!(anchored_tail(&quiet, 300), tail_chars(&quiet, 300));
     }
 
-    /// One TIMEOUT line per deferral, as nextest reprints them after a fast-tier
-    /// pass's Summary (specimen c505b3fe deferred 1,029).
     fn timeout_lines(count: usize) -> String {
         (0..count)
             .map(|n| {
@@ -4043,8 +3379,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             .collect()
     }
 
-    /// Every rust-tests fast-tier row on the ledger lost nextest's Summary:
-    /// the global pass's deferral list fills the window behind it.
     #[test]
     fn a_deferral_heavy_tail_keeps_every_nextest_summary() {
         let output = format!(
@@ -4075,7 +3409,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         );
         assert!(excerpt.ends_with("Exit code: 100"), "{excerpt}");
 
-        // A build error and a Summary both above the window lead in output order.
         let both = format!(
             "error[E0425]: cannot find value `x`\n   --> os/cairn-core/src/lib.rs:1:1\n\n{}     Summary [   1.000s] 1 test run: 1 passed\n{}",
             "noise\n".repeat(400),
@@ -4091,8 +3424,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         assert!(excerpt.chars().count() <= 2_000);
     }
 
-    /// libtest's failure block on stdout, then more than the window of cargo's
-    /// progress on stderr: a plain tail keeps only `error: test failed`.
     #[test]
     fn a_short_stream_survives_any_amount_of_chatter_on_the_other() {
         let failures = "failures:\n\n---- claude_session_resumes stdout ----\n\
@@ -4115,7 +3446,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             "{kept}"
         );
 
-        // Both streams long: each keeps its own tail, stdout's under the mark.
         let long_stdout = format!("{}{failures}", "running 1 test\n".repeat(400));
         let body =
             format!("{long_stdout}{STDERR_SECTION}{chatter}error: test failed\n\nExit code: 1");
@@ -4131,7 +3461,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             "{kept}"
         );
 
-        // A body that fits, or has no stderr section, is what it was.
         let short = format!("ok{STDERR_SECTION}warn");
         assert_eq!(stream_tail(&short, 4_000), short);
         assert_eq!(stream_tail(&chatter, 300), anchored_tail(&chatter, 300));
@@ -4221,7 +3550,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         );
         assert_eq!(measured.passes[0].summary_ms, Some(144_635));
         assert_eq!(measured.passes[0].compiled_crates, vec!["cairn-core"]);
-        // They ride into the stored result and back.
         let stored = serde_json::to_string(&parsed).unwrap();
         let back: ParsedCheckResult = serde_json::from_str(&stored).unwrap();
         assert_eq!(back.phases, parsed.phases);
@@ -4239,8 +3567,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         }
     }
 
-    /// rust-lint's clippy pass reports its compile like rust-tests does, so a
-    /// lint row carries `phase_compile_ms` and `compiled_units` too.
     #[test]
     fn a_lint_result_keeps_its_clippy_phases() {
         let phases = r#"{"origin":"executor","setupMs":9000,"compileMs":75900,"testMs":40,"doctestMs":0,"publishMs":300,"compiledUnits":6,"passes":[{"name":"clippy","wallMs":75940,"compileMs":75900,"testMs":40,"compiledUnits":6,"localUnits":6,"compiledCrates":["cairn-core","cairn-exec"]}]}"#;
@@ -4260,7 +3586,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
 
     #[test]
     fn excerpt_prefers_messages_then_raw_tail() {
-        // vitest/tsc: composed name: message lines.
         let with_msgs = ParsedCheckResult {
             schema_version: 1,
             complete: false,
@@ -4289,7 +3614,6 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
         let e = format_failure_excerpt(Some(&with_msgs), "RAW TAIL");
         assert_eq!(e, "suite test: AssertionError: boom");
 
-        // nextest (no messages): raw tail.
         let no_msgs = ParsedCheckResult {
             schema_version: 1,
             complete: false,
@@ -4320,16 +3644,12 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             "panic at src/lib.rs"
         );
 
-        // degraded parse (None): raw tail.
         assert_eq!(
             format_failure_excerpt(None, "exit 101 tail"),
             "exit 101 tail"
         );
     }
 
-    // `bun run test:api` as the executor composes it: bun writes its whole
-    // report to stderr. Rows, a recap that repeats the skip without its file,
-    // then the tallies and the `Ran` line.
     const BUN_PASS_FIXTURE: &str = "\
 stderr:
 $ cd api && bun test --isolate
@@ -4354,8 +3674,6 @@ src/routes/relay-query.test.ts:
 Ran 4 tests across 2 files. [6.53s]
 ";
 
-    // A red: the failing test's error precedes its row, an error thrown between
-    // tests is tallied as `errors`, and the failed recap repeats the row.
     const BUN_RED_FIXTURE: &str = "\
 stderr:
 src/auth.test.ts:
@@ -4413,7 +3731,6 @@ Exit code: 1";
             crate::execution::checks_status::verdict_evidence(true, Some(&parsed)),
             crate::execution::checks_status::VerdictEvidence::Verified
         );
-        // The command names `bun test` itself: the same parse.
         assert_eq!(
             parse_check_output("cd api && bun test --isolate", BUN_PASS_FIXTURE),
             Some(parsed)
@@ -4439,9 +3756,6 @@ Exit code: 1";
         );
     }
 
-    /// The stored tail of ledger observation 948e2911 (an `api` red): the
-    /// tallies survived the capture but most rows did not, so the counts are
-    /// read and the enumeration is not claimed.
     #[test]
     fn a_bun_tail_that_lost_its_rows_keeps_the_counts_but_not_completeness() {
         let tail = "rejects when membership is revoked [0.28ms]
@@ -4498,7 +3812,6 @@ Exit code: 1";
         );
     }
 
-    // Two vitest processes' verbose reports, as a sharded run prints them.
     const VITEST_VERBOSE_FIXTURE: &str = "\
  RUN  v4.0.17 /slot
 
@@ -4532,7 +3845,6 @@ Exit code: 1";
                 message: Some("expected 1 to be 2".to_string()),
             }]
         );
-        // A package script that runs vitest is read from the same summary.
         assert_eq!(
             parse_check_output("npm test", VITEST_VERBOSE_FIXTURE),
             Some(parsed)
@@ -4546,8 +3858,6 @@ Exit code: 1";
         assert_eq!(parsed.passed, 11);
         assert!(!parsed.complete, "a per-file line is not a test row");
         assert!(parsed.tests.is_empty());
-        // Specimen triome 14accab2: the tally with no row is said, so no reader
-        // takes the eleven for rows the store lost.
         let ingestion = parsed.ingestion.unwrap();
         assert_eq!(
             (ingestion.received, ingestion.kept, ingestion.unenumerated),
@@ -4559,7 +3869,6 @@ Exit code: 1";
     fn a_report_row_is_recognized_by_the_test_identity_it_carries() {
         use ReportedTest::{Failed, NotFailed};
         for (line, expected) in [
-            // Vitest verbose, colored and with a project label, as a check captures it.
             (
                 " \x1b[32m✓\x1b[39m \x1b[30m\x1b[46m scripts \x1b[49m\x1b[39m scripts/lib/a.test.ts\x1b[2m > \x1b[22mscan\x1b[2m > \x1b[22mfailed to fill whole buffer\x1b[32m 0\x1b[2mms\x1b[22m\x1b[39m",
                 Some(NotFailed),
@@ -4571,19 +3880,15 @@ Exit code: 1";
                 Some(Failed),
             ),
             ("   FAIL  src/a.test.tsx > suite > name", Some(Failed)),
-            // bun
             ("(pass) api > accepts a token [0.48ms]", Some(NotFailed)),
             ("(fail) api > rejects a stale token [0.20ms]", Some(Failed)),
             ("✗ api > rejects a stale token [0.20ms]", Some(Failed)),
-            // nextest
             ("        PASS [   0.010s] cairn-core execution::tests::ok", Some(NotFailed)),
             ("  TRY 1 FAIL [   0.010s] cairn-core execution::tests::flaky", Some(NotFailed)),
             ("        FAIL [   0.088s] (3/4) cairn-core execution::tests::breaks", Some(Failed)),
             ("     TIMEOUT [ 120.000s] cairn-core execution::tests::hangs", Some(Failed)),
-            // libtest
             ("test execution::tests::ok ... ok", Some(NotFailed)),
             ("test execution::tests::breaks ... FAILED", Some(Failed)),
-            // Not rows: a script's verdict glyph, diagnostics, summaries.
             ("✗ 3 call(s) take the host's default branch:", None),
             ("✓ typecheck: 9 workspace(s) clean", None),
             ("Failed to send data to or receive data from server", None),

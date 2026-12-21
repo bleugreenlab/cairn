@@ -31,8 +31,6 @@ impl Fleet {
             .map_err(|error| error.diagnostic)
     }
 
-    /// Admit a batch context bound to `generation` of `executor_id`, as a
-    /// dispatched batch's would be, for tests that drive a link directly.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn admit_bound_batch_context_for_test(
         &self,
@@ -103,9 +101,6 @@ impl Fleet {
             .is_some_and(|connection| connection.advertisement.capabilities.resident_output_end)
     }
 
-    /// Whether the executor serving `holder` can hold a checkout refresh while
-    /// a terminal there runs a command; `None` when no attached executor
-    /// serves it, so an operation sent there finds it unavailable.
     pub(crate) fn holds_refresh_for_terminal_command(
         &self,
         holder: &cairn_common::executor_protocol::ResidencyHolder,

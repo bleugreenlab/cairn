@@ -1,12 +1,3 @@
-//! The orchestrator's half of model selection: what [`select`] reads, gathered
-//! from where it lives (settings, the project overlay, the catalog, the
-//! credential store, the usage book), and where a choice is stored.
-//!
-//! Nothing here probes a provider. Usage comes from what the book already
-//! holds and the credential store's recorded health, so a preview costs a
-//! catalog build, not a network round trip, and the settings and project
-//! overlay are parsed again only when their files change.
-
 use cairn_config::library::LibraryRoots;
 use std::collections::BTreeMap;
 
@@ -33,106 +24,71 @@ use crate::execution::model_selection::{
 };
 use crate::models::PresetOptionValue;
 
-/// What a selection preview was asked about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewedAllotment {
-    /// The allotment the caller wrote.
     Asked(Vec<String>),
-    /// The workspace's default allotment.
     WorkspaceDefault,
-    /// The workspace's `decisionModel`, which decide selects within.
     DecisionModel(String),
-    /// No `decisionModel` is set: decide takes the catalog's best offer.
     BestDecisionOffer,
 }
 
-/// A selection preview: what was asked about, and what it chose or why it
-/// refused.
 #[derive(Debug, Clone)]
 pub struct SelectionPreview {
     pub asked: PreviewedAllotment,
     pub record: Result<SelectionRecord, String>,
 }
 
-/// The bands, pools and ladder as Settings → Models and
-/// `cairn://models/ladder` show them.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LadderView {
-    /// The band pools, highest first, each with its members.
     pub bands: Vec<LadderBand>,
-    /// The hand-picked pools.
     pub pools: Vec<LadderSet>,
     pub default_models: Vec<AllotmentEntry>,
     pub conversion_notes: Vec<String>,
-    /// Served session models on installed providers that no band holds,
-    /// each with the band the benchmarks suggest. A suggestion is a label:
-    /// it never puts a model in a band.
     pub unplaced: Vec<UnplacedModel>,
-    /// The credit lines the benchmark data's license requires.
     pub benchmark_attribution: Vec<String>,
-    /// What to do when no band can calibrate suggestions yet.
     pub benchmark_note: Option<String>,
 }
 
-/// One band pool and the models in it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LadderBand {
     pub id: String,
-    /// What a person reads: the pool's `name`, else its id.
     pub name: String,
     pub description: String,
-    /// In ladder order; the members of a band are unordered.
     pub members: Vec<LadderMember>,
 }
 
-/// One hand-picked pool.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LadderSet {
     pub id: String,
     pub name: String,
     pub description: String,
-    /// As `provider/model`.
     pub members: Vec<String>,
 }
 
-/// One ladder entry in a band, as the backend reads it against the catalog.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LadderMember {
-    /// `provider/model`.
     pub model: String,
     pub maker: Option<String>,
     pub options: BTreeMap<String, PresetOptionValue>,
-    /// Alias observation provenance, including when benchmarks cannot place it.
     pub identity_note: Option<String>,
-    /// What the shipped benchmark fit says about it, in words, for
-    /// `cairn://models/ladder`.
     pub benchmark: Option<String>,
-    /// A newer release of this model's product line the same provider offers
-    /// (`provider/model`, the newest), when there is one.
     pub superseded_by: Option<String>,
-    /// The hand-picked pools it is also a member of.
     pub pools: Vec<String>,
 }
 
-/// A served model no band holds.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnplacedModel {
-    /// `provider/model`.
     pub model: String,
-    /// The band the benchmarks suggest, which is where an allotment naming
-    /// it selects it.
     pub suggested_band: Option<String>,
     pub identity_note: Option<String>,
     pub benchmark: Option<String>,
 }
 
-/// What the shipped benchmark fit says about `model`, with its alias
-/// provenance: `benchmarks: 0.655 solve rate [..], 3 sources, anchor v1`.
 fn benchmark_text(placer: &BenchmarkPlacer<'_>, provider: &str, model: &str) -> Option<String> {
     let placed = placer.placement(provider, model)?;
     let summary = match placed.basis_note() {
@@ -145,9 +101,6 @@ fn benchmark_text(placer: &BenchmarkPlacer<'_>, provider: &str, model: &str) -> 
     })
 }
 
-/// The newest release of `model`'s product line that `provider` lists after
-/// it, as `provider/model`: what to replace an older rung with. Release order
-/// alone decides; whether the newer one is worth its price is selection's.
 fn superseded_by(provider: &CatalogProvider, model: &str) -> Option<String> {
     let identity = cairn_models::types::identity::identity();
     let (line, at) = identity.release(&provider.canonical(model)?)?;
@@ -166,7 +119,6 @@ fn superseded_by(provider: &CatalogProvider, model: &str) -> Option<String> {
         .map(|(_, newer)| format!("{key}/{newer}"))
 }
 
-/// The ladder view of `models` against `catalog`.
 pub fn ladder_view(models: &ModelsConfig, catalog: &Catalog) -> LadderView {
     let placer = BenchmarkPlacer::new(models, catalog);
     let provider = |key: &str| {
@@ -272,41 +224,30 @@ pub fn ladder_view(models: &ModelsConfig, catalog: &Catalog) -> LadderView {
     }
 }
 
-/// The kinds of definition that name an allotment of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DefinitionKind {
     Agent,
-    /// An agent node's override or a decision node's allotment.
     RecipeNode,
     Response,
 }
 
-/// A definition that names an allotment of its own, and what it names.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllotmentReference {
     pub kind: DefinitionKind,
-    /// How the definition is named where it is edited: an agent's or a
-    /// response's name, a recipe node as `recipe › node`.
     pub name: String,
-    /// The project whose config holds it; `None` for the workspace's.
     pub project_id: Option<String>,
     pub models: Vec<AllotmentEntry>,
 }
 
-/// What a `cairn.ask` completion runs on: a model at or below its caller's
-/// band, at an effort no higher than the caller's own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubModelChoice {
-    /// `provider/model`, as the complete door takes it.
     pub model_ref: String,
-    /// The completion's options; `reasoningEffort` when one applies.
     pub options: std::collections::HashMap<String, PresetOptionValue>,
     pub band: Option<String>,
 }
 
-/// The band and effort a caller runs at, as far as they are known.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct CallerLevel {
     pub band: Option<String>,
@@ -322,7 +263,6 @@ impl CallerLevel {
     }
 }
 
-/// Reasoning efforts, lowest first. Providers spell the same scale.
 const EFFORTS: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
 
 fn effort_rank(effort: &str) -> Option<usize> {
@@ -331,7 +271,6 @@ fn effort_rank(effort: &str) -> Option<usize> {
         .position(|known| known.eq_ignore_ascii_case(effort.trim()))
 }
 
-/// Whether `model` completes by starting a provider process per call.
 fn completes_per_process(catalog: &Catalog, model: &crate::models::ModelSelection) -> bool {
     catalog
         .providers
@@ -345,17 +284,10 @@ fn completes_per_process(catalog: &Catalog, model: &crate::models::ModelSelectio
         .is_some_and(|served| served.wire.spawns_process_per_call())
 }
 
-/// Why a sub-completion never starts a process per call: a cell fans out up
-/// to eight at once, and each would be its own provider process.
 const NO_PROCESS: &str =
     "completes only by starting a provider process per call, which a fan-out of asks cannot afford";
 const SHARED: &str = "a model served over HTTP (an API key, OpenRouter, a custom or local endpoint) or the Codex app-server pool";
 
-/// Choose what a sub-completion runs on without ever escalating past its
-/// caller. `model` is a pool id, a catalog id or `provider/model`; none means
-/// the ladder's lowest band. Offers that start a provider process per call
-/// are never chosen. `select_pool` runs selection over an allotment for the
-/// `complete` verb.
 pub(crate) fn choose_sub_model(
     models: &ModelsConfig,
     catalog: &Catalog,
@@ -371,7 +303,6 @@ pub(crate) fn choose_sub_model(
                 .to_string(),
         );
     };
-    // Bands are highest first, so a smaller index is a higher band.
     let rank = |id: &str| bands.iter().position(|band| band.id == id);
     let (ceiling, ceiling_said) = match caller
         .band
@@ -393,8 +324,6 @@ pub(crate) fn choose_sub_model(
         )),
         _ => Ok(()),
     };
-    // A pool's members that do not start a process per call, named one by
-    // one so selection never reaches such an offer.
     let shared = |pool: &str| -> Result<Vec<AllotmentEntry>, String> {
         let placer = crate::execution::model_selection::BenchmarkPlacer::new(models, catalog);
         let expanded = models.expand(&[AllotmentEntry::Pool(pool.to_string())], &|model| {
@@ -442,8 +371,6 @@ pub(crate) fn choose_sub_model(
             let offer = catalog
                 .offer_for(query(named, None))
                 .map_err(|refusal| format!("cairn.ask cannot complete with {named}: {refusal}"))?;
-            // A bare id that another provider serves without a process per
-            // call is taken there.
             let offer = match offer.served.wire.spawns_process_per_call() {
                 false => offer,
                 true => (!named.contains('/'))
@@ -523,7 +450,6 @@ pub(crate) fn choose_sub_model(
     })
 }
 
-/// The verb a selection preview names: `session` unless asked otherwise.
 pub fn preview_verb(raw: Option<&str>) -> Result<VerbKind, String> {
     match raw.unwrap_or("session") {
         "session" => Ok(VerbKind::Session),
@@ -536,18 +462,6 @@ pub fn preview_verb(raw: Option<&str>) -> Result<VerbKind, String> {
 }
 
 impl Orchestrator {
-    /// The pools and ladder a launch in `project_id` selects within: the
-    /// workspace's `models`, with the project's overlay laid over it.
-    ///
-    /// A workspace or project whose tier grid has not been converted yet is
-    /// converted here in memory, the same conversion the one-time migration
-    /// writes, so a preview never reads an empty ladder.
-    ///
-    /// Every launch, held-launch probe and preview asks this, so the answer is
-    /// kept per project config file until `settings.yaml`, the retired tier
-    /// grid or that file changes. An in-tree project's file is its checkout's
-    /// live `.cairn/config.yaml`; a Workspace project's is the published view of
-    /// its current store commit, so each new commit is a new entry.
     pub fn effective_models(&self, project_id: Option<&str>) -> Result<ModelsConfig, String> {
         let project = project_id
             .map(|id| {
@@ -574,14 +488,11 @@ impl Orchestrator {
         })
     }
 
-    /// [`Self::effective_models`] read from the files themselves.
     fn read_effective_models(
         &self,
         project: Option<&ProjectConfigSource<'_>>,
     ) -> Result<ModelsConfig, String> {
         let settings = self.get_settings();
-        // Until the one-time conversion has written `models` (it runs at
-        // startup), the file's tier grid is converted here the same way.
         let workspace_file = || load_settings_file(&self.config_dir).unwrap_or_default();
         let mut models = match &settings.models {
             Some(models) => models.clone(),
@@ -599,8 +510,6 @@ impl Orchestrator {
                 .map(|(overlay, _)| overlay),
             };
             if let Some(mut overlay) = overlay {
-                // Levels a project wrote with no band table of its own were
-                // written against the workspace's, as it stood then.
                 overlay.resolve_retired_levels(
                     &models,
                     &cairn_config::settings::archived_band_mins(&self.config_dir),
@@ -611,7 +520,6 @@ impl Orchestrator {
         Ok(models)
     }
 
-    /// The ladder view of the pools and ladder `project_id` selects within.
     pub fn models_ladder(&self, project_id: Option<&str>) -> Result<LadderView, String> {
         let catalog = self.catalog(&ModelScope {
             project_id: project_id.map(str::to_string),
@@ -620,11 +528,6 @@ impl Orchestrator {
         Ok(ladder_view(&models, &catalog))
     }
 
-    /// Every agent, recipe node and response, in the workspace and in every
-    /// project, that names an allotment of its own. Renaming or deleting a
-    /// pool, or removing a provider, reads it to say which definitions will
-    /// refuse until they are edited; nothing here rewrites them. A file that
-    /// does not parse names nothing it can be held to.
     pub fn allotment_references(&self) -> Result<Vec<AllotmentReference>, String> {
         use crate::config::{responses, ConfigResult};
         let mut references = Vec::new();
@@ -659,8 +562,6 @@ impl Orchestrator {
                 }
             }
         }
-        // A project's listing also returns the workspace's responses, so
-        // each scope keeps only its own files.
         let mut scopes = vec![(None, LibraryRoots::workspace(&self.config_dir))];
         for (project_id, roots) in self.all_project_library_roots()? {
             scopes.push((Some(project_id), roots));
@@ -686,14 +587,6 @@ impl Orchestrator {
         Ok(references)
     }
 
-    /// What `allotment` would select for `verb` now. Nothing is stored and no
-    /// constraint applies: a preview asks about one node in isolation.
-    ///
-    /// With no allotment it previews what a node naming none runs on: for
-    /// decide, the workspace's `decisionModel`, or the catalog's best decision
-    /// offer when that is unset (what [`Orchestrator::decision_target`]
-    /// leaves to the catalog); for any other verb, the workspace's default
-    /// allotment.
     pub fn preview_selection(
         &self,
         project_id: Option<&str>,
@@ -741,7 +634,6 @@ impl Orchestrator {
         SelectionPreview { asked, record }
     }
 
-    /// The catalog's best decision offer, as the record a pin to it stores.
     fn best_decision_offer_record(
         &self,
         project_id: Option<&str>,
@@ -766,13 +658,6 @@ impl Orchestrator {
         Ok(record)
     }
 
-    /// Choose the model `allotment` runs `verb` on in `project_id`, now.
-    ///
-    /// Reads the effective pools and ladder, the catalog for the project's
-    /// scope, the credential store's accounts with the same recent-assignment
-    /// evidence session routing spreads by, and usage windows the book holds
-    /// for providers the credential store does not route (OpenCode Go). The
-    /// record carries `subject`; storing it is the caller's.
     pub fn select_models(
         &self,
         project_id: Option<&str>,
@@ -806,10 +691,6 @@ impl Orchestrator {
         Ok(record)
     }
 
-    /// Run `f` over what supply reads in `project_id` now: the credential
-    /// store's accounts with the same recent-assignment evidence session
-    /// routing spreads by, and usage windows the book holds for providers the
-    /// credential store does not route (OpenCode Go).
     fn with_supply<T>(&self, project_id: Option<&str>, f: impl FnOnce(SupplyInputs<'_>) -> T) -> T {
         let store = self.get_credential_store();
         let assignments = run_db_blocking({
@@ -840,9 +721,6 @@ impl Orchestrator {
         })
     }
 
-    /// The session model a job outside any recipe node runs on: a call, a
-    /// child task, or a spawn checking its task can launch. It selects within
-    /// its own allotment, else its agent's, else the workspace default.
     pub(crate) fn select_for_agent(
         &self,
         project_id: &str,
@@ -863,14 +741,6 @@ impl Orchestrator {
         .map_err(String::from)
     }
 
-    /// The record a job pinned to `pin` stores in place of a selection.
-    ///
-    /// A pin is never replaced, but it is asked the same supply question a
-    /// selection asks of its candidates: a pin whose every account is out of
-    /// usage, blocked or out of credits is refused with
-    /// [`SelectionRefusal::NoSupply`], so its launch holds instead of dying at
-    /// session routing. Anything else about the pin (a provider not installed,
-    /// no credential at all) is the launch's own error to report.
     pub(crate) fn pinned_selection(
         &self,
         project_id: Option<&str>,
@@ -905,8 +775,6 @@ impl Orchestrator {
         Ok(record)
     }
 
-    /// The selection a recipe node's live attempt ran on, for a constraint
-    /// that names it. `None` while that node has no stored selection.
     pub(crate) fn node_selection(
         &self,
         execution_id: &str,
@@ -940,7 +808,6 @@ impl Orchestrator {
             .transpose()
     }
 
-    /// The selection stored on `job_id` when it launched, if it has one.
     pub(crate) fn job_selection(&self, job_id: &str) -> Result<Option<SelectionRecord>, String> {
         let dbs = self.db.clone();
         let job_id = job_id.to_string();
@@ -965,9 +832,6 @@ impl Orchestrator {
             .transpose()
     }
 
-    /// What a `cairn.ask` from `job_id` completes with: `model` and `effort`
-    /// as asked, never above the band and effort the job itself runs at
-    /// ([`choose_sub_model`]).
     pub fn select_sub_model(
         &self,
         project_id: &str,
@@ -1002,8 +866,6 @@ impl Orchestrator {
         })
     }
 
-    /// The model a job with no stored selection runs on: its own model on
-    /// its current session's provider.
     fn job_pin(&self, job_id: &str) -> Result<Option<crate::models::ModelSelection>, String> {
         let dbs = self.db.clone();
         let job_id = job_id.to_string();
@@ -1032,7 +894,6 @@ impl Orchestrator {
         })
     }
 
-    /// Store `record` as why `job_id` runs on the model it does.
     pub(crate) fn store_job_selection(
         &self,
         job_id: &str,
@@ -1058,8 +919,6 @@ impl Orchestrator {
     }
 }
 
-/// What a launch in this workspace requires before a candidate is ranked:
-/// the retention policy, and a CLI on disk for a provider whose wire runs one.
 struct WorkspaceLaunchRequirements<'a> {
     retention: crate::backends::retention::WorkspaceRetention<'a>,
     managed: &'a cairn_models::managed::ManagedTools,
@@ -1074,16 +933,11 @@ impl crate::execution::model_selection::LaunchRequirements for WorkspaceLaunchRe
         self.retention.rules_out(provider, model)
     }
 
-    /// A managed CLI counts as ready once any release of it can launch, an
-    /// older one behind the pin included: the follow loop swaps it later, and
-    /// until then sessions run on what is there. Nothing here installs.
     fn unready(&self, provider: &str, wire: cairn_models::types::catalog::Wire) -> Option<String> {
         unready_cli(self.managed, provider, wire)
     }
 }
 
-/// Why `provider` cannot carry `wire` on this host: its managed CLI has no
-/// release that can launch. `None` for a wire no CLI carries.
 pub(crate) fn unready_cli(
     managed: &cairn_models::managed::ManagedTools,
     provider: &str,
@@ -1116,8 +970,6 @@ mod sub_model_tests {
         choose_in(catalog(), caller, model, effort)
     }
 
-    /// [`choose`] where Claude completes through its CLI, as a subscription
-    /// install does.
     fn choose_with_claude_cli(
         caller: (Option<&str>, Option<&str>),
         model: Option<&str>,
@@ -1172,7 +1024,6 @@ mod sub_model_tests {
         let choice = choose((Some("lg"), None), None, None).unwrap();
         assert_eq!(choice.band.as_deref(), Some("sm"));
         assert_eq!(choice.model_ref, "claude/haiku");
-        // An unknown caller band still gets the lowest band, and nothing above.
         assert!(choose((None, None), None, None).is_ok());
         let refused = choose((None, None), Some("md"), None).unwrap_err();
         assert!(refused.contains("the lowest band"), "{refused}");
@@ -1201,9 +1052,6 @@ mod sub_model_tests {
         assert!(refused.contains("on no band"), "{refused}");
     }
 
-    /// An offer that starts a process per call never answers an ask: a pool
-    /// falls to its other members, and a pool or model with none is refused
-    /// naming the wire.
     #[test]
     fn offers_that_start_a_process_per_call_are_never_chosen() {
         let choice = choose_with_claude_cli((Some("lg"), None), Some("md")).unwrap();
@@ -1230,7 +1078,6 @@ mod sub_model_tests {
             choice.options.get("reasoningEffort"),
             Some(&PresetOptionValue::Str("low".into()))
         );
-        // An unknown caller effort passes the request through.
         assert!(choose((Some("lg"), None), None, Some("max")).is_ok());
         assert!(choose((Some("lg"), None), None, Some("turbo")).is_err());
     }

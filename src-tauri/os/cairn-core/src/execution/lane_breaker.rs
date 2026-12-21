@@ -1,58 +1,13 @@
-//! The lane breaker: identical infrastructure reds are a verdict about the lane.
-//!
-//! Every other suppression counter in [`crate::execution::cache`] bounds retries
-//! within one repair domain (a head, a platform, a machine, the fleet), and each
-//! one is reset by the repair it names. None of them notices the shape that
-//! cost cairn/5357 hundreds of waves: a review lane that fails as
-//! `infrastructure` the same way on every machine, attempt after attempt, while
-//! no counter in any one domain reaches its bound. A deterministic red the
-//! classifier labels as infrastructure is the usual cause. Rerunning it cannot
-//! produce a verdict, so after [`LANE_IDENTICAL_FAILURE_BOUND`] identical
-//! failures the lane is held until a fact it was judged under moves.
-//!
-//! "Identical" is two persisted facts on each failing observation:
-//!
-//! - its `failure_signature`, a digest of how it failed with the per-run noise
-//!   (numbers, hashes, paths) normalized out; and
-//! - its `placement_facts`, a digest of the machines and fleet it could be
-//!   placed on, which moves when a machine is repaired, re-measured, attached, or
-//!   detached.
-//!
-//! The trip is computed from the observations themselves rather than from a
-//! counter, so it lifts by construction: a new input hash is a new key, moved
-//! placement facts no longer match, and a genuine verdict for the input resets
-//! the window the failures are counted in.
-//!
-//! It applies to turn-end review waves only, and only they consult it (see
-//! [`crate::execution::cache::InfraScopes::lane_breaker`]). A builder's manual
-//! run and the write and main cadences are never held by it, so a mislabelled
-//! red can always be re-run by hand and can never silence the main cadence.
-
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
 
 use crate::execution::cache::{CheckResultCacheEntry, SuppressedCheck, SuppressedScope};
 use cairn_core_base::storage::{DbResult, RowExt};
 
-/// Identical infrastructure failures of one review lane before it is held.
-///
-/// The same number as [`crate::execution::cache::OBSERVED_INFRA_FAILURE_BOUND`]
-/// for the same reason: three is enough to tell a transient stumble from a
-/// standing condition, and few enough that a transient one still gets retries.
 pub const LANE_IDENTICAL_FAILURE_BOUND: i64 = 3;
 
-/// The scope a lane suppression reports itself under, followed by the failure
-/// signature it was tripped on. Never written as a counter row: a lane trip is
-/// read from observations, so the prefix only names the evidence.
 pub(crate) const LANE_SCOPE_PREFIX: &str = "lane:";
 
-/// How a failing observation failed, as a digest that is equal across attempts
-/// that failed the same way.
-///
-/// `cause` is the substrate shape for a failure Cairn's machinery produced, or
-/// the classifier's reason for one it read from the command's output, and
-/// `evidence` is the line that classification rests on (the `Failing step` line
-/// of a substrate failure, the classifier's evidence line otherwise).
 pub(crate) fn failure_signature(
     failure_kind: &str,
     cause: &str,
@@ -64,12 +19,6 @@ pub(crate) fn failure_signature(
     digest([failure_kind, cause, exit_code.as_str(), evidence.as_str()])
 }
 
-/// The digest of the placement facts a lane was attempted under: its fleet
-/// capability scope and every eligible machine's repair identity, sorted.
-///
-/// The head scopes are excluded on purpose. They name this job at this commit,
-/// which is the identity a breaker must hold ACROSS, not a fact about where the
-/// lane can run.
 pub(crate) fn placement_facts(fleet: Option<&str>, environments: &[&str]) -> String {
     let mut environments = environments.to_vec();
     environments.sort_unstable();
@@ -82,18 +31,11 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update(part.as_bytes());
-        // A separator no part can contain, so `("ab", "c")` and `("a", "bc")`
-        // never collide.
         hasher.update([0x1f]);
     }
     format!("{:x}", hasher.finalize())
 }
 
-/// The per-run noise in an evidence line replaced by placeholders: the machine
-/// a producer marker names (`CAIRN_…_EXIT: <tool> exited <code> on <host>`),
-/// absolute paths (a cell's checkout differs per machine), hex runs of seven
-/// characters or more (commits, digests, cell ids), and digit runs (pids,
-/// ports, counts, durations, timestamps).
 pub(crate) fn normalize_evidence(line: &str) -> String {
     use std::sync::LazyLock;
     static MARKER_HOST: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -116,8 +58,6 @@ pub(crate) fn normalize_evidence(line: &str) -> String {
     SPACE.replace_all(&line, " ").into_owned()
 }
 
-/// The line a held lane's sentence quotes: the step a substrate failure names,
-/// else the first line of the stored diagnostic, bounded for a one-line read.
 pub(crate) fn evidence_excerpt(output_tail: &str) -> String {
     const LIMIT: usize = 160;
     let mut lines = output_tail
@@ -142,28 +82,10 @@ pub(crate) fn evidence_excerpt(output_tail: &str) -> String {
     }
 }
 
-/// The first characters of a signature, as a reader quotes it.
 pub(crate) fn short_signature(signature: &str) -> &str {
     &signature[..signature.len().min(12)]
 }
 
-/// Whether a review lane is held by the breaker for this input, under the
-/// placement facts it would be attempted under now, and the suppression that
-/// says so.
-///
-/// Counted: review-cadence observations of `(project, check, input)` at the
-/// current runner build and result schema, failed as `infrastructure`, carrying
-/// these placement facts, newer than the newest genuine verdict for the input.
-/// Grouped by verdict environment and failure signature, so the group that
-/// trips is a set of attempts that were alike in every respect the record can
-/// state. Capacity, not-placeable, and config-unreadable rows are other kinds
-/// and are never counted: each is re-armed on its own fact.
-///
-/// `placement_facts` is the facts the lane would be attempted under now, which
-/// is what a wave and the dormant re-arm ask. `None` asks whether ANY set of
-/// facts holds a tripped group, which is what a surface asks of a lane whose
-/// latest wave only re-stamped it: that wave was held, under facts the record
-/// does not otherwise keep.
 pub(crate) async fn lane_trip_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -246,8 +168,6 @@ pub(crate) async fn lane_trip_conn(
     let Some(row) = rows.next().await? else {
         return Ok(None);
     };
-    // The newest failure of the tripped group stands for it everywhere a
-    // suppression is rendered or re-stamped, and its streak is the group's size.
     let entry = CheckResultCacheEntry {
         source_observation_id: None,
         source_observation_evicted: false,
@@ -294,27 +214,13 @@ pub(crate) async fn lane_trip_conn(
     }))
 }
 
-/// What the dormant re-arm compares against: the newest review failure of one
-/// kind recorded for an input, and whether anything has answered it since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewFailureFacts {
-    /// The placement facts that failure was attempted under; `None` for a row
-    /// written before they were persisted.
     pub(crate) placement_facts: Option<String>,
-    /// A genuine verdict for the same input, runner build, and verdict
-    /// environment has been recorded since.
     pub(crate) answered_since: bool,
-    /// The substrate shape the runner concluded for that failure, as stored on
-    /// the observation. `None` for a failure the classifier read from the
-    /// command's output, for a row written before the shape was persisted, and
-    /// for a token this build does not know.
     pub(crate) substrate_shape: Option<crate::execution::checks::SubstrateFailureShape>,
 }
 
-/// The facts of the newest review-cadence failure of `failure_kind` for
-/// `(project, check, input)` at the current result schema, or `None` when no
-/// observation records one. Review only, like the breaker: a manual re-test
-/// under different machines must not stand in for the review lane's record.
 pub(crate) async fn newest_review_failure_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -349,8 +255,6 @@ pub(crate) async fn newest_review_failure_conn(
         .as_deref()
         .and_then(crate::execution::checks::SubstrateFailureShape::from_stored);
     drop(failures);
-    // A failure that never reached a machine has no verdict environment, so
-    // any verdict at this runner build answers it.
     let mut verdicts = conn
         .query(
             "SELECT 1 FROM check_result_observations
@@ -380,14 +284,6 @@ pub(crate) async fn newest_review_failure_conn(
     }))
 }
 
-/// The breaker holding a review lane as its latest wave left it, for a surface
-/// that has the record but not the fleet.
-///
-/// When that wave only re-stamped the lane (`restamped`), it was held: the
-/// hold is any tripped group, whatever facts it tripped under. When the wave
-/// ran the lane and it failed, it is held only if that failure's own facts
-/// complete a tripped group, which is the next wave's answer while the fleet
-/// stays as it was.
 pub(crate) async fn held_lane_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -410,7 +306,6 @@ pub(crate) async fn held_lane_conn(
     lane_trip_conn(conn, project_id, check_name, input_hash, Some(&facts)).await
 }
 
-/// A review lane the breaker holds, as the executors page lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldLane {
     pub project: String,
@@ -419,10 +314,6 @@ pub struct HeldLane {
     pub sentence: String,
 }
 
-/// Every review lane of live work the breaker holds, across every open
-/// database. Driven from unresolved issues' jobs and their infrastructure rows
-/// (the access path the dormant re-arm uses), so its cost follows live work
-/// rather than the check history.
 pub async fn held_review_lanes(
     dbs: &cairn_core_base::db::DbState,
 ) -> Result<Vec<HeldLane>, String> {
@@ -464,7 +355,6 @@ pub async fn held_review_lanes(
                     drop(rows);
                     let mut held = Vec::new();
                     let mut seen = std::collections::HashSet::new();
-                    // Newest row first, so each lane is judged by its latest wave.
                     for (project_id, project, check_name, input_hash, job_id, restamped) in
                         candidates
                     {
@@ -538,7 +428,6 @@ mod tests {
             assert_eq!(normalize_evidence(one), normalize_evidence(two), "{one}");
             assert!(normalize_evidence(one).contains(" on <host>"), "{one}");
         }
-        // A different tool is a different failure, whatever the machine.
         assert_ne!(
             normalize_evidence("CAIRN_UNCLASSIFIED_EXIT: clippy exited 101 on a"),
             normalize_evidence("CAIRN_UNCLASSIFIED_EXIT: cargo nextest exited 101 on a"),

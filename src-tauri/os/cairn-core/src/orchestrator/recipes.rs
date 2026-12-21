@@ -1,8 +1,3 @@
-//! Orchestrator recipe operations.
-//!
-//! File-based recipe management: workspace-scoped (`~/.cairn/recipes/`) vs
-//! project-scoped (`[project]/.cairn/recipes/`).
-
 use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
@@ -17,7 +12,6 @@ use super::config_resource::{self, merge_optional, ConfigResource};
 use super::config_store_write::ProjectWrite;
 use super::Orchestrator;
 
-/// Convert a file recipe to the API model.
 fn file_recipe_to_model(
     file_recipe: config_recipes::FileRecipe,
     workspace_id: Option<String>,
@@ -37,10 +31,6 @@ impl ConfigResource for RecipeResource {
     type File = config_recipes::FileRecipe;
     type CreateInput = CreateRecipe;
 
-    /// A recipe whose decision nodes cannot be asked, or that nothing in its
-    /// scope can answer, is refused here rather than written: the loader
-    /// would drop a structurally invalid file, and a launch would refuse an
-    /// unanswerable one.
     fn check_before_save(
         orch: &Orchestrator,
         file: &Self::File,
@@ -274,8 +264,6 @@ struct RecipeChangeEvent<'a> {
 }
 
 impl Orchestrator {
-    /// Save `recipe` into `project`'s library layer, or the workspace layer at
-    /// `config_root` when there is no project.
     fn save_recipe_change(
         &self,
         config_root: &Path,
@@ -309,13 +297,7 @@ impl Orchestrator {
                 config_resource::check_staged::<RecipeResource>(&staging, &recipe.id)?;
                 staging.commit(self, &message)?;
             }
-            // The operator's save commits its staged copy once this returns.
             Some(ProjectWrite::Operator { .. }) => {}
-            // Mirror create/update/delete: offer the resolved workspace root as
-            // the push target so a team-workspace duplicate/import pushes the
-            // shared config repo, while personal-workspace and project writes
-            // stay commit-only. commit_and_maybe_push pushes only if that repo
-            // committed AND has a remote.
             _ => crate::config::commit_and_maybe_push(
                 std::slice::from_ref(&saved_path),
                 &message,
@@ -333,7 +315,6 @@ impl Orchestrator {
         Ok(recipe)
     }
 
-    /// List recipe configurations with optional scope filters.
     pub fn list_recipes(
         &self,
         workspace_id: Option<&str>,
@@ -342,7 +323,6 @@ impl Orchestrator {
         config_resource::list_configs::<RecipeResource>(self, workspace_id, project_id)
     }
 
-    /// Get a single recipe by ID.
     pub fn get_recipe(
         &self,
         recipe_id: &str,
@@ -351,8 +331,6 @@ impl Orchestrator {
         config_resource::get_config::<RecipeResource>(self, recipe_id, project_id)
     }
 
-    /// Create a new recipe. `principal` authors the store commit when the
-    /// target project keeps its config in Cairn's store.
     pub fn create_recipe(
         &self,
         input: CreateRecipe,
@@ -361,7 +339,6 @@ impl Orchestrator {
         config_resource::create_config::<RecipeResource>(self, input, principal)
     }
 
-    /// Update an existing recipe.
     pub fn update_recipe(
         &self,
         recipe_id: &str,
@@ -373,8 +350,6 @@ impl Orchestrator {
         self.update_recipe_in_layer(recipe_id, input, project_id, workspace_id, None, principal)
     }
 
-    /// Update a recipe, saving an edit to a pack's recipe as the user's own
-    /// definition in `target_layer` (`workspace` or `project`).
     pub fn update_recipe_in_layer(
         &self,
         recipe_id: &str,
@@ -395,7 +370,6 @@ impl Orchestrator {
         )
     }
 
-    /// Delete a recipe.
     pub fn delete_recipe(
         &self,
         recipe_id: &str,
@@ -412,17 +386,10 @@ impl Orchestrator {
         )
     }
 
-    /// List recipes for a project context with workspace→project shadowing.
-    ///
-    /// Returns every recipe in scope, including system recipes — trigger
-    /// evaluation depends on seeing them. The issue-create picker uses
-    /// [`Self::list_picker_recipes`] instead, which drops system recipes.
     pub(crate) fn list_recipes_for_context(&self, project_id: &str) -> Result<Vec<Recipe>, String> {
         config_resource::list_for_context::<RecipeResource>(self, project_id)
     }
 
-    /// Recipes offered in the issue-create picker: the project-context list
-    /// minus system recipes (backend/machinery workflows a human never picks).
     pub fn list_picker_recipes(&self, project_id: &str) -> Result<Vec<Recipe>, String> {
         Ok(self
             .list_recipes_for_context(project_id)?
@@ -431,7 +398,6 @@ impl Orchestrator {
             .collect())
     }
 
-    /// Copy a recipe from any scope into a target scope under a chosen id.
     pub fn copy_recipe_config(
         &self,
         source_id: &str,
@@ -452,9 +418,6 @@ impl Orchestrator {
         )
     }
 
-    /// Archive a recipe (in file-only mode, same as delete). `workspace_id`
-    /// resolves the same fail-closed root as delete, so archiving a
-    /// team-workspace recipe targets that team's clone, never the personal home.
     pub fn archive_recipe(
         &self,
         recipe_id: &str,
@@ -465,10 +428,6 @@ impl Orchestrator {
         self.delete_recipe(recipe_id, project_id, workspace_id, principal)
     }
 
-    /// Duplicate a recipe with a new name. `workspace_id` resolves the read/write
-    /// root fail-closed (personal `~/.cairn` for "default"/None, a team clone for
-    /// a team-workspace id), so duplicating a team-workspace recipe reads the
-    /// source from and writes the copy into that team's clone.
     pub fn duplicate_recipe(
         &self,
         recipe_id: &str,
@@ -477,9 +436,6 @@ impl Orchestrator {
         workspace_id: Option<&str>,
         principal: Option<&PrincipalRef>,
     ) -> Result<Recipe, String> {
-        // Project-scoped duplicates keep `config_dir` as the base (the
-        // project's roots drive the location); a workspace-scoped duplicate
-        // resolves the team clone, fail-closed.
         let config_root: PathBuf = if project_id.is_some() {
             self.config_dir.clone()
         } else {
@@ -508,8 +464,6 @@ impl Orchestrator {
         new_recipe.created_at = now;
         new_recipe.updated_at = now;
 
-        // The copy lands in the layer the duplicate was asked for, never
-        // inside a pack the source may have come from.
         let target = match project_id {
             Some(pid) if existing.is_project_scoped() => Some(self.project_write(pid, principal)?),
             _ => None,
@@ -531,7 +485,6 @@ impl Orchestrator {
         )
     }
 
-    /// Get recipe version history (stub — file-based recipes have no version history).
     pub fn get_recipe_versions(&self, recipe_id: &str) -> Vec<RecipeVersionInfo> {
         vec![RecipeVersionInfo {
             id: recipe_id.to_string(),
@@ -541,9 +494,6 @@ impl Orchestrator {
         }]
     }
 
-    /// Export a recipe to YAML or JSON. `workspace_id`/`project_id` resolve the
-    /// same root the write paths use, so a team-workspace recipe exports from
-    /// that team's clone rather than the personal `~/.cairn`.
     pub fn export_recipe(
         &self,
         recipe_id: &str,
@@ -567,7 +517,6 @@ impl Orchestrator {
         }
     }
 
-    /// Import a recipe from YAML or JSON content.
     pub fn import_recipe(
         &self,
         content: &str,
@@ -587,10 +536,6 @@ impl Orchestrator {
             return Err(format!("Invalid recipe: {}", validation.errors.join(", ")));
         }
 
-        // The workspace root the import writes into, fail-closed: personal
-        // `~/.cairn` for "default"/None, a team clone for a team-workspace id.
-        // Project-scoped imports keep config_dir as the base (the project's
-        // roots drive the location).
         let config_root: PathBuf = if project_id.is_some() {
             self.config_dir.clone()
         } else {
@@ -625,7 +570,6 @@ impl Orchestrator {
         )
     }
 
-    /// Validate recipe file content without saving.
     pub fn validate_recipe_file(
         &self,
         content: &str,
@@ -645,8 +589,6 @@ impl Orchestrator {
         Ok(self.validate_with_decisions(&file, None))
     }
 
-    /// A recipe file's structural validation plus one check only the
-    /// workspace can make: that something can answer each decision node.
     fn validate_with_decisions(
         &self,
         file: &RecipeFile,
@@ -739,8 +681,6 @@ mod tests {
         assert!(updated.recipe.is_system);
     }
 
-    /// A recipe as stored before decision nodes: its AI condition loads as a
-    /// decision node, so it is checked like one.
     const LEGACY_AI_CONDITION: &str = r#"cairnVersion: 1
 name: Legacy Condition
 trigger: manual

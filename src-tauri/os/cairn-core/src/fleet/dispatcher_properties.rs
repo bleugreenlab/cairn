@@ -1,18 +1,6 @@
-//! The room-driven dispatcher's promises (cairn/7303 step 4), checked on a
-//! real [`Fleet`]: fake machines attached to it, their room announced through
-//! the runner's own `record_room`, the frames sent to them drained, waiting
-//! requests run as `execute_entry` runs them, and the counts read from
-//! [`counters::FleetCounters`] and the profile store's statement counter.
-//!
-//! The pure core's own tests in `dispatcher.rs` hold the arithmetic; these
-//! hold the wiring around it: that a sample, a snapshot, a beat or an
-//! unchanged room reaches no placement code, that a profile write re-figures
-//! only the entries it names and only once per burst, and that the runner's
-//! eligibility rules still decide where work lands now that ranking is gone.
-//!
-//! Real time with a settle step, not paused tokio time: a waiting request's
-//! needs are read from the profile store off the runtime, and a paused clock
-//! jumps to the next timer, a waiting request's horizon, while they are.
+// WHY: real time with a settle step, not paused tokio time: a waiting request's needs are read from
+// the profile store off the runtime, and a paused clock would jump to the next timer, a waiting
+// request's horizon, meanwhile.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant as StdInstant;
@@ -32,8 +20,6 @@ use super::*;
 
 const GIB: u64 = 1 << 30;
 
-/// An eight-core machine's announced room: `free_cores` of its cores not
-/// given out, and `available_gib` of memory.
 fn room(free_cores: u64, available_gib: u64) -> AnnouncedRoom {
     AnnouncedRoom {
         slots: CompileSlots::of(8),
@@ -67,8 +53,6 @@ fn room(free_cores: u64, available_gib: u64) -> AnnouncedRoom {
     }
 }
 
-/// Attach a machine to `fleet` the way a dialled link is attached, with
-/// `edit` applied to it first, and hand back its link and its frames.
 fn attach(
     fleet: &Fleet,
     id: &str,
@@ -87,7 +71,6 @@ fn attach(
     (generation, receiver)
 }
 
-/// `id` announces `room` under a sequence newer than its last.
 fn announce(fleet: &Fleet, id: &str, room: AnnouncedRoom) {
     let (generation, seq) = {
         let connections = fleet.lock_connections();
@@ -100,8 +83,6 @@ fn announce(fleet: &Fleet, id: &str, room: AnnouncedRoom) {
     fleet.record_room(id, generation, seq, room);
 }
 
-/// The machine's side: every offer it is sent is counted and claimed while
-/// `claim` holds, refused otherwise.
 fn answer_offers(
     fleet: &Fleet,
     id: &str,
@@ -137,8 +118,6 @@ fn answer_offers(
     (offers, task)
 }
 
-/// A machine attached, announcing `room_now`, and refusing every offer it is
-/// sent, with `edit` applied to it first. Its link stays open for the test.
 fn machine(
     fleet: &Fleet,
     id: &str,
@@ -151,8 +130,6 @@ fn machine(
     answer_offers(fleet, id, generation, frames, Arc::default()).0
 }
 
-/// The side of a machine whose offer path is wedged: every offer it is sent
-/// is counted and never answered. Its link stays open for the test.
 fn ignore_offers(mut frames: mpsc::UnboundedReceiver<ExecutorMessage>) -> Arc<AtomicUsize> {
     let offers = Arc::new(AtomicUsize::new(0));
     cairn_common::task::spawn({
@@ -183,8 +160,6 @@ fn new_entry(request: &CellRequest) -> queue::NewEntry {
     }
 }
 
-/// One request's wait, as `execute_entry` runs it: wait for an assignment,
-/// offer it there, and wait again when the offer comes back.
 async fn wait_for_a_machine(
     fleet: Fleet,
     request: CellRequest,
@@ -230,8 +205,6 @@ async fn wait_for_a_machine(
     }
 }
 
-/// Where the dispatcher sends `request`, or what it is refused with.
-// The outcome owed, as `await_assignment` returns it.
 #[allow(clippy::result_large_err)]
 async fn lands(fleet: &Fleet, request: &CellRequest) -> Result<String, CellOutcome> {
     let (entry_id, _waiter) = fleet
@@ -264,9 +237,6 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Waits until the counters have stood still for a few hundred
-/// milliseconds: every offer answered, every refusal recorded, every
-/// re-figure done.
 async fn settled(fleet: &Fleet) {
     let deadline = StdInstant::now() + Duration::from_secs(60);
     let mut last = work(fleet);
@@ -284,7 +254,6 @@ async fn settled(fleet: &Fleet) {
     }
 }
 
-/// Work free to move, needing four cores and 4 GiB, waiting an hour.
 fn movable(id: &str) -> CellRequest {
     let mut request = spillable_request();
     request.request_id = id.into();
@@ -299,7 +268,6 @@ fn movable(id: &str) -> CellRequest {
     request
 }
 
-/// A compile whose needs are read from the profile store under `identity`.
 fn compile(id: &str, identity: &str) -> CellRequest {
     let mut request = movable(id);
     request.command_class = CellCommandClass::CargoTest;
@@ -344,10 +312,6 @@ fn sample(n: usize) -> MachineSample {
     }
 }
 
-/// Property 1: with 200 entries parked on ten machines, a thousand samples
-/// and a hundred each of snapshots, beats and re-announced unchanged rooms
-/// cost no placement pass, no fit evaluation, no needs worked out and no
-/// statement, and offer nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parked_entries_cost_nothing_while_their_machines_post() {
     const PARKED: usize = 200;
@@ -431,10 +395,6 @@ async fn parked_entries_cost_nothing_while_their_machines_post() {
     assert_eq!(ended, 0, "every entry is still waiting");
 }
 
-/// Property 3, extended, and the coalesced re-figure: fifty profile writes
-/// naming identity X in one burst work out each waiting X entry's needs once,
-/// not once per write, and touch no Y entry; one real completion of X does
-/// the same, handing the dispatcher at most one new figure per X entry.
 #[tokio::test]
 async fn a_burst_of_profile_writes_refigures_each_named_entry_once_and_no_other() {
     const EACH: usize = 3;
@@ -465,7 +425,6 @@ async fn a_burst_of_profile_writes_refigures_each_named_entry_once_and_no_other(
     .await;
     settled(&fleet).await;
 
-    // The burst lands before the placement task can run: no await between.
     let before = work(&fleet);
     let scope = profile_reads::identity_scope(&x);
     for _ in 0..50 {
@@ -509,11 +468,6 @@ async fn a_burst_of_profile_writes_refigures_each_named_entry_once_and_no_other(
     }
 }
 
-/// Property 4: a room from A evaluates only the entries that may run on A,
-/// none of the fifty pinned to B; a refusal evaluates only the refused
-/// entry, against B, and walks A once for the share A's first refusal under
-/// these figures gives back, evaluating nothing there (its one entry is the
-/// one it refused); a claim evaluates nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_evaluates_only_the_entries_it_can_affect() {
     const PINNED: usize = 50;
@@ -553,9 +507,6 @@ async fn a_change_evaluates_only_the_entries_it_can_affect() {
         "one walk of A, evaluating its one eligible entry"
     );
 
-    // Room for it on A: offered (the walk evaluates it, then checks it again
-    // as it assigns), refused, and matched once more against B alone. The
-    // share the refusal gives back walks A again, which evaluates nothing.
     let before = work(&fleet);
     announce(&fleet, "a", room(4, 300));
     settled(&fleet).await;
@@ -567,8 +518,6 @@ async fn a_change_evaluates_only_the_entries_it_can_affect() {
         "A's walk (2 evaluations), the refused entry against B (1), and A's walk for the share given back (0)"
     );
 
-    // A newer room on A: offered again and claimed. The claim adds nothing
-    // to the walk that offered it.
     claim.store(true, Ordering::SeqCst);
     let before = work(&fleet);
     announce(&fleet, "a", room(4, 250));
@@ -582,7 +531,6 @@ async fn a_change_evaluates_only_the_entries_it_can_affect() {
     );
     assert_eq!(a_offers.load(Ordering::SeqCst), 2);
 
-    // B's room evaluates B's entries.
     let before = work(&fleet);
     announce(&fleet, "b", room(0, 300));
     settled(&fleet).await;
@@ -597,12 +545,6 @@ async fn a_change_evaluates_only_the_entries_it_can_affect() {
     }
 }
 
-/// The per-room bound (cairn/7339 comment 2, restated by comment 11): an
-/// announcement offers what its room fits, and one more for the share a
-/// machine's first refusal under it gives back, never one offer per waiting
-/// entry. K entries that fit nothing get no offer from a newer room; K
-/// entries each fitting a room of one, on a machine refusing everything,
-/// get at most two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_announcement_offers_what_its_room_fits_whatever_is_waiting() {
     for k in [1usize, 200] {
@@ -636,8 +578,6 @@ async fn an_announcement_offers_what_its_room_fits_whatever_is_waiting() {
 
         announce(&fleet, "m", room(4, 400));
         settled(&fleet).await;
-        // Four free cores fit one four-core entry; its refusal gives that
-        // share back once, and the second refusal keeps it.
         let fits = 1;
         assert_eq!(
             offers.load(Ordering::SeqCst),
@@ -651,9 +591,6 @@ async fn an_announcement_offers_what_its_room_fits_whatever_is_waiting() {
     }
 }
 
-/// Roles: of a publish-only, a services-only, an inference-only and a
-/// builds-only machine, an agent's batch lands on the builds-only one even
-/// with the least room; without it, the batch is refused, never offered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_batch_lands_only_on_a_role_that_takes_batches() {
     let roles = [
@@ -707,8 +644,6 @@ async fn a_batch_lands_only_on_a_role_that_takes_batches() {
     }
 }
 
-/// A project that fetches a private GitHub repository goes to the machine
-/// that measured a credential, not the roomier one that measured none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_github_credential_floor_holds_against_more_room() {
     let fleet = Fleet::default();
@@ -759,8 +694,6 @@ async fn the_github_credential_floor_holds_against_more_room() {
     assert_eq!(landed.ok().as_deref(), Some("credential"));
 }
 
-/// Work goes only where its project's setup can run: the roomier machine
-/// that advertises none of the setup's toolchains is passed over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_project_setup_gate_holds_against_more_room() {
     let fleet = Fleet::default();
@@ -787,7 +720,6 @@ async fn the_project_setup_gate_holds_against_more_room() {
     assert_eq!(lands(&fleet, &request).await.ok().as_deref(), Some("ready"));
 }
 
-/// A pinned request goes to its pin, whatever room another machine has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pinned_request_ignores_a_roomier_machine() {
     let fleet = Fleet::default();
@@ -806,8 +738,6 @@ async fn a_pinned_request_ignores_a_roomier_machine() {
     );
 }
 
-/// Nested-Seatbelt evidence: a Mac whose check lanes can nest, one refused
-/// nesting by the operator credential floor alone, and one refused outright.
 fn nesting(capable: bool, floored: bool) -> SandboxCapabilityEvidence {
     let context = NestedSandboxProbeContext {
         launcher: SandboxLauncherClass::Unconfined,
@@ -846,8 +776,6 @@ fn nested_sandbox_lane(id: &str) -> CellRequest {
     request
 }
 
-/// A macOS lane needing a nested Seatbelt write, with the only Mac unable to
-/// apply one, is refused naming that Mac and the capability it lacks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_macos_refusal_names_the_excluded_mac_and_the_capability_it_lacks() {
     let fleet = Fleet::default();
@@ -868,10 +796,6 @@ async fn a_macos_refusal_names_the_excluded_mac_and_the_capability_it_lacks() {
     assert!(diagnostic.contains("nested Seatbelt write"), "{diagnostic}");
 }
 
-/// A Mac refused nesting only by the credential floor takes a lane needing
-/// it only when no Mac that can nest could: with a capable Mac attached and
-/// room on it, the lane goes there, however much more room the floored Mac
-/// has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lane_needing_nesting_prefers_a_capable_mac_to_a_floored_one() {
     let fleet = Fleet::default();
@@ -898,9 +822,6 @@ async fn a_lane_needing_nesting_prefers_a_capable_mac_to_a_floored_one() {
     );
 }
 
-/// Enqueue `request` and join it to the dispatcher directly, as
-/// `await_assignment` does on first use, keeping its channel.
-// The outcome owed, as `join_dispatcher` returns it.
 #[allow(clippy::result_large_err)]
 async fn join(
     fleet: &Fleet,
@@ -914,7 +835,6 @@ async fn join(
         .queue
         .enqueue(new_entry(request), unix_time_ms())
         .expect("the request enqueues");
-    // The entry is the queue's for as long as the test holds the guard.
     std::mem::forget(waiter);
     let joined = super::assignments::JoinedDispatcher {
         pool: fleet.clone(),
@@ -927,7 +847,6 @@ async fn join(
     (joined, deliveries)
 }
 
-/// The next thing `deliveries` is told, within ten seconds.
 async fn next_delivery(
     deliveries: &mut mpsc::UnboundedReceiver<cairn_fleet::placement_state::Delivery>,
 ) -> cairn_fleet::placement_state::Delivery {
@@ -937,8 +856,6 @@ async fn next_delivery(
         .expect("the entry's channel stays open")
 }
 
-/// A machine's link made after the runner is up, as the listener makes it:
-/// attached, then announcing a full room. Its frames are kept open.
 fn attach_late(fleet: &Fleet, id: &str) {
     let (generation, frames) = attach(fleet, id, "linux", |_| {});
     fleet.dispatcher_attached(id, generation);
@@ -946,8 +863,6 @@ fn attach_late(fleet: &Fleet, id: &str) {
     answer_offers(fleet, id, generation, frames, Arc::default());
 }
 
-/// Waits up to five seconds for the dispatcher to hold `entry_id` a
-/// candidate on exactly `expected`.
 async fn candidacy(fleet: &Fleet, entry_id: &str, expected: &[&str]) {
     let deadline = StdInstant::now() + Duration::from_secs(5);
     loop {
@@ -963,11 +878,6 @@ async fn candidacy(fleet: &Fleet, entry_id: &str, expected: &[&str]) {
     }
 }
 
-/// Work only one machine may take, which `admit` turned away there (its link
-/// was stale), is offered on that machine's next room frame once `admit`
-/// would take it, though the frame repeats the figures before it: the frame
-/// clears the runner's note that `admit` turned work away there, and nothing
-/// after it would ask again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_room_frame_repeating_its_figures_offers_work_admit_turned_away() {
     let fleet = Fleet::default();
@@ -1006,9 +916,6 @@ async fn a_room_frame_repeating_its_figures_offers_work_admit_turned_away() {
 
 const OFFER_ANSWER: Duration = Duration::from_millis(400);
 
-/// A silent machine offered a service-horizon request first, and a healthy
-/// one that claims. Returns the two machines' offer counts once the request
-/// has landed, and how long it took.
 async fn silent_then_healthy(fleet: &Fleet) -> (Arc<AtomicUsize>, Arc<AtomicUsize>, Duration) {
     let (silent, silent_frames) = attach(fleet, "silent", "linux", |_| {});
     fleet.dispatcher_attached("silent", silent);
@@ -1033,8 +940,6 @@ async fn silent_then_healthy(fleet: &Fleet) -> (Arc<AtomicUsize>, Arc<AtomicUsiz
         silent_offers.load(Ordering::SeqCst) == 1
     })
     .await;
-    // The healthy machine has room only once the offer is out, so the silent
-    // one is the first offered whatever the dispatcher's order.
     announce(fleet, "healthy", room(8, 500));
     tokio::time::timeout(super::service_placement::ACQUIRE_WAIT, waiting)
         .await
@@ -1043,9 +948,6 @@ async fn silent_then_healthy(fleet: &Fleet) -> (Arc<AtomicUsize>, Arc<AtomicUsiz
     (silent_offers, healthy_offers, started.elapsed())
 }
 
-/// cairn/9448: an offer a machine never answers goes back to the queue after
-/// the offer-answer bound, not the link-freshness bound, so a request with a
-/// service residency's 30 s horizon still reaches a machine that answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_offer_fails_over_inside_a_service_horizon() {
     let fleet = Fleet::default();
@@ -1063,8 +965,6 @@ async fn an_unanswered_offer_fails_over_inside_a_service_horizon() {
     );
 }
 
-/// cairn/9448: a machine whose beat has stopped is not offered work however
-/// many room frames it sends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_announcing_room_without_beating_is_not_offered_work() {
     let fleet = Fleet::default();
@@ -1101,11 +1001,6 @@ async fn a_machine_announcing_room_without_beating_is_not_offered_work() {
     assert_eq!(healthy_offers.load(Ordering::SeqCst), 1);
 }
 
-/// cairn/9448: after a machine lets an offer go unanswered, the next request
-/// routes around it rather than paying the bound again. When the cooldown
-/// runs out, exactly one of the requests waiting for it is offered there as a
-/// probe, though its room holds both; the probe's silence earns a second,
-/// longer cooldown, and any answer from the machine clears what is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_offer_cools_the_machine_down_for_the_next_request() {
     let fleet = Fleet::default();
@@ -1118,7 +1013,6 @@ async fn an_unanswered_offer_cools_the_machine_down_for_the_next_request() {
         Some(cairn_fleet::eligibility::OfferSilence { strikes: 1, .. })
     ));
 
-    // Both machines have room; only the one that answers is chosen.
     announce(&fleet, "silent", room(8, 500));
     announce(&fleet, "healthy", room(4, 100));
     assert_eq!(
@@ -1127,8 +1021,6 @@ async fn an_unanswered_offer_cools_the_machine_down_for_the_next_request() {
     );
     assert_eq!(silent_offers.load(Ordering::SeqCst), 1);
 
-    // The healthy machine is now full. Two requests join during the
-    // cooldown; the silent machine's room holds both.
     let waiting: Vec<_> = ["probe-a", "probe-b"]
         .map(|id| cairn_common::task::spawn(wait_for_a_machine(fleet.clone(), movable(id), None)))
         .into();
@@ -1157,7 +1049,6 @@ async fn an_unanswered_offer_cools_the_machine_down_for_the_next_request() {
         task.abort();
     }
 
-    // A decline, for any entry, proves the offer path works.
     let generation = fleet.lock_connections()["silent"].generation;
     fleet.handle_executor_message(
         "silent",
@@ -1172,10 +1063,6 @@ async fn an_unanswered_offer_cools_the_machine_down_for_the_next_request() {
     assert!(fleet.lock_connections()["silent"].offer_silence.is_none());
 }
 
-/// "Can never fit" is judged against what a machine can ever hold. Work that
-/// joins while the only machine is pressure-braked, or provisioning the
-/// work's project, waits for that to lift and is not refused; it is assigned
-/// there once the machine announces the condition gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn work_joining_while_its_machine_is_braked_or_provisioning_waits_for_it() {
     for condition in ["braked", "provisioning"] {
@@ -1220,9 +1107,6 @@ async fn work_joining_while_its_machine_is_braked_or_provisioning_waits_for_it()
     }
 }
 
-/// A machine that attaches after a joining entry's needs were worked out,
-/// but before the entry is in the dispatcher, becomes its candidate: the
-/// join looks again at the machines attached since its snapshot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_machine_attached_while_an_entry_joins_becomes_its_candidate() {
     let fleet = Fleet::default();
@@ -1236,10 +1120,6 @@ async fn a_machine_attached_while_an_entry_joins_becomes_its_candidate() {
     candidacy(&fleet, &joined.entry_id, &["a", "b"]).await;
 }
 
-/// A re-figure across every machine, from a snapshot taken before a machine
-/// attached, does not take that machine's candidacy away when the attach's
-/// own re-figure committed first. The re-figure is the profile store's:
-/// a write naming the entry's identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_figure_from_an_older_snapshot_keeps_a_machine_attached_since() {
     let db =
@@ -1260,7 +1140,6 @@ async fn a_re_figure_from_an_older_snapshot_keeps_a_machine_attached_since() {
         move |fleet| {
             Box::pin(async move {
                 attach_late(&fleet, "b");
-                // The attach's own re-figure commits before this one does.
                 candidacy(&fleet, &entry_id, &["a", "b"]).await;
                 attached.store(true, Ordering::SeqCst);
             })
@@ -1284,8 +1163,6 @@ async fn a_re_figure_from_an_older_snapshot_keeps_a_machine_attached_since() {
     );
 }
 
-/// The deadline task survives a panic: it is restarted, and the deadline it
-/// panicked at, and a later one, still fire.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_deadline_task_is_restarted_after_a_panic_and_deadlines_still_fire() {
     let fleet = Fleet::default();
@@ -1306,11 +1183,6 @@ async fn the_deadline_task_is_restarted_after_a_panic_and_deadlines_still_fire()
     }
 }
 
-/// The runner's restart, as the dispatcher sees it: a fresh fleet that
-/// knows its enrolled machine but has no link yet, and a request its owner
-/// re-drives at boot (a check request's `rearm_at_boot`, a main-cadence
-/// lane's `arm_at_boot`). The request waits rather than being refused, and
-/// is assigned once the machine attaches and announces room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_re_driven_at_boot_before_any_machine_attaches_lands_when_one_does() {
     let fleet = Fleet::default();
@@ -1336,8 +1208,6 @@ async fn a_request_re_driven_at_boot_before_any_machine_attaches_lands_when_one_
 
 const HOUR_MS: u64 = 60 * 60 * 1_000;
 
-/// A room with every core free, closed to non-interactive work by a CPU
-/// brake: a candidate the dispatcher keeps work waiting on, never assigns.
 fn braked() -> AnnouncedRoom {
     let mut held = room(8, 500);
     held.closures.push(RoomClosure {
@@ -1357,10 +1227,6 @@ fn braked() -> AnnouncedRoom {
     held
 }
 
-/// `member`'s census of the shared 128 GiB host at `boot_ms` on the host's
-/// boot clock: 110 GiB used, 100 GiB of it `general`'s own account (1000),
-/// none of it `publisher`'s (1002). A warm hour of these leaves 10 GiB
-/// standing.
 fn shared_census(member: &str, boot_ms: u64) -> SharedMemoryObservation {
     let general = member == "general";
     SharedMemoryObservation {
@@ -1396,26 +1262,15 @@ fn shared_census(member: &str, boot_ms: u64) -> SharedMemoryObservation {
     }
 }
 
-/// Record `member`'s census at `boot_ms` straight into `history`, received at
-/// `at` on the runner's clock, as `observe_shared_memory` records a posted
-/// one, waking nothing.
 fn record_census(history: &Mutex<host_memory::History>, member: &str, boot_ms: u64, at: u64) {
     observe_census(&mut history.lock().unwrap(), member, boot_ms, at);
 }
 
-/// [`record_census`] into a history the caller already holds.
 fn observe_census(history: &mut host_memory::History, member: &str, boot_ms: u64, at: u64) {
     let census = shared_census(member, boot_ms);
     history.observe_census(member, census.account_uid.unwrap(), &census, at);
 }
 
-/// Both members' aligned censuses for every five-second slot before
-/// `until_boot_ms`, received over the hour ending now on the runner's clock.
-///
-/// The hour is replayed under one hold of the history's lock. Its receipts
-/// are backdated up to an hour, and the live runner projects the history at
-/// the real now: a projection between two of them would see the newest an
-/// hour stale and invalidate the hour half-built.
 fn census_hour(history: &Mutex<host_memory::History>, until_boot_ms: u64) {
     let mut history = history.lock().unwrap();
     let received_from = host_memory::elapsed_ms() - HOUR_MS;
@@ -1426,16 +1281,6 @@ fn census_hour(history: &Mutex<host_memory::History>, until_boot_ms: u64) {
     }
 }
 
-/// cairn/8291's host: `general` and `publisher` share a 128 GiB machine
-/// through `history`, and `publisher` posts a raw standing of 110 GiB, the
-/// sibling's work counted as its own. An unrelated 64 GiB `refuge` can hold
-/// the work. Every room is braked, so nothing is assigned, and `general`
-/// takes no batches: it is there to post the host's census. The returned
-/// compile was measured on the refuge with its named process, and so its
-/// cell, at 23.2 GiB: more than the publisher's raw single-process capacity
-/// (18 GiB), well within what a warm hour proves it has (118 GiB), and the
-/// figure a shared host is charged for it. Answers `general`'s link
-/// generation.
 async fn shared_host(
     fleet: &Fleet,
     db_name: &str,
@@ -1517,8 +1362,6 @@ async fn shared_host(
     (db, request, general)
 }
 
-/// The publisher's raw posted standing and announced compile slots, which
-/// the shared history must never move.
 fn publisher_raw(fleet: &Fleet) -> (Option<u64>, Option<CompileSlots>) {
     let connections = fleet.lock_connections();
     let publisher = &connections["publisher"];
@@ -1528,7 +1371,6 @@ fn publisher_raw(fleet: &Fleet) -> (Option<u64>, Option<CompileSlots>) {
     )
 }
 
-/// The entry is still the one queued at join, and nothing was assigned it.
 fn still_queued(
     fleet: &Fleet,
     entry_id: &str,
@@ -1552,12 +1394,6 @@ fn still_queued(
     }
 }
 
-/// cairn/8291: work queued before the shared host's hour is warm, too big
-/// for the publisher's raw standing, waits on the refuge alone. The census
-/// that completes the hour arrives from the sibling, `general`, through
-/// `apply_machine_sample`, and that wakes the publisher: it becomes a
-/// candidate though nothing it posted moved. A census gap from the sibling
-/// takes the candidacy away again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn typed_attribution_gap_falls_back_and_resumes_dispatcher_standing() {
     let fleet = Fleet::default();
@@ -1575,7 +1411,6 @@ async fn typed_attribution_gap_falls_back_and_resumes_dispatcher_standing() {
     let raw = publisher_raw(&fleet);
     assert_eq!(raw.0, Some(110 * GIB));
 
-    // The hour but its last slot, and the publisher's half of that slot.
     census_hour(&history, HOUR_MS);
     record_census(&history, "publisher", HOUR_MS, host_memory::elapsed_ms());
     assert_eq!(
@@ -1662,13 +1497,6 @@ async fn typed_attribution_gap_falls_back_and_resumes_dispatcher_standing() {
     );
 }
 
-/// A figure taken before shared history warmed is not committed for the
-/// publisher, though everything it posted is as the snapshot saw it: the
-/// history is shared by `Arc`, so the figure is worked out against the warm
-/// hour while its snapshot is of the cold one. The wake that follows the
-/// change figures the publisher afresh. The history here is the
-/// publisher's own, which the runner's five-second walk does not visit, so
-/// nothing else wakes it in between.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_figure_from_before_the_shared_hour_warmed_is_not_committed() {
     let fleet = Fleet::default();
@@ -1691,7 +1519,6 @@ async fn a_figure_from_before_the_shared_hour_warmed_is_not_committed() {
             })
         }
     }));
-    // A raw fact of the publisher moves, re-figuring its entries there.
     Arc::make_mut(
         &mut fleet
             .lock_connections()
@@ -1718,9 +1545,6 @@ async fn a_figure_from_before_the_shared_hour_warmed_is_not_committed() {
     candidacy(&fleet, &entry_id, &["publisher", "refuge"]).await;
 }
 
-/// Stamp `id` with what the runner's shared ledger needs to trust it now: a
-/// second snapshot, fresh progress and daemon size, its census of the last
-/// slot, and a complete commitment inventory of `rows`.
 fn ledger_ready(fleet: &Fleet, id: &str, rows: Vec<SharedMemoryCommitment>) {
     let now = unix_time_ms();
     let mut connections = fleet.lock_connections();
@@ -1754,11 +1578,6 @@ fn ledger_ready(fleet: &Fleet, id: &str, rows: Vec<SharedMemoryCommitment>) {
     });
 }
 
-/// cairn/8291 end to end: the 23.2 GiB publication fits the publisher's warm
-/// hour (118 GiB), but while `general` runs 100 GiB of its own work the
-/// shared host's current commitments leave too little, so lifting the
-/// publisher's own brake assigns nothing. When `general`'s next sample shows
-/// that work gone, the publication is assigned to the publisher.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_publication_waits_for_shared_room_then_is_assigned_once_the_sibling_releases_it() {
     let fleet = Fleet::default();

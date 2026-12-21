@@ -6,8 +6,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-/// A counter that moves whenever merge-queue room may have changed: a room
-/// announced, a machine attached or gone, a merge-queue lane settled.
 #[derive(Clone)]
 pub(crate) struct MergeQueueRoomChanges(Arc<watch::Sender<u64>>);
 
@@ -23,9 +21,6 @@ impl MergeQueueRoomChanges {
     }
 }
 
-/// One machine a probe may count: its room once its running work ends, the
-/// need placement prices each demand at there (`None` where placement would
-/// not offer it).
 struct ProbeHost {
     room: AnnouncedRoom,
     needs: Vec<Option<Need>>,
@@ -43,8 +38,6 @@ fn pool_fits(hosts: &[ProbeHost], demands: usize) -> bool {
 }
 
 impl Fleet {
-    /// Changes whenever merge-queue room may have: wait on it, then ask
-    /// readiness again.
     pub fn merge_queue_room_changes(&self) -> watch::Receiver<u64> {
         self.merge_queue_room.0.subscribe()
     }
@@ -53,9 +46,6 @@ impl Fleet {
         self.merge_queue_room.bump();
     }
 
-    /// The need placement would price each of `lanes` at, on every machine it
-    /// would offer that lane, by executor id. Each lane is prepared, batched
-    /// and planned exactly as its execution is, and nothing is queued.
     pub(crate) async fn merge_queue_lane_needs(
         &self,
         orch: &Orchestrator,
@@ -79,9 +69,6 @@ impl Fleet {
                 .figure(&request, Some(&plan), false, None, None, None)
                 .await;
             priced.push(
-                // A machine away for now (drained, or installing an update)
-                // stays a candidate so its work is worth waiting for, but
-                // dispatch offers it nothing until it returns.
                 figured
                     .candidates
                     .into_iter()
@@ -131,8 +118,6 @@ impl Fleet {
 
 #[cfg(test)]
 impl Fleet {
-    /// Announce `memory_gib` of free and total memory on the attached
-    /// machine `id`.
     pub(crate) fn announce_memory_for_test(&self, id: &str, memory_gib: u64) {
         const GIB: u64 = 1 << 30;
         let generation = self
@@ -147,8 +132,6 @@ impl Fleet {
         );
     }
 
-    /// Whether preparation has recorded anything about `project_id`: its
-    /// known requirements, and that it populates its worktree.
     pub(crate) fn recorded_preparation_for_test(&self, project_id: &str) -> (bool, bool) {
         (
             self.known_project_requirements
@@ -180,8 +163,6 @@ impl Fleet {
         self.lock_placing().core.room(id).unwrap().1.clone()
     }
 
-    /// Teach placement, with confidence, that `identity` peaks at
-    /// `peak_bytes` on the attached machine `id`.
     pub(crate) async fn seed_learned_peak_for_test(
         &self,
         db: Arc<cairn_db::storage::LocalDb>,

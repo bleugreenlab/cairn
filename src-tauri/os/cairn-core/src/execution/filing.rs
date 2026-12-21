@@ -1,15 +1,3 @@
-//! Programmatic execution start via an issue's executions collection.
-//!
-//! Appending `{recipe?, branch?, continuity?, contribution?, lifecycle?, overrides?, after?}`
-//! to `cairn://p/PROJECT/NUMBER/executions` starts a new execution,
-//! on the named recipe or, with none named, on the one Cairn resolves
-//! (`execution::recipe_resolution`). This is the external-driver entry point:
-//! it shares
-//! the same start sequence as the user-facing Tauri command
-//! (`start_recipe_execution_and_advance`) and stamps `initiated_via="external"`
-//! attribution on the snapshot. Local-secret auth (which already gates every
-//! `write`) is the authorization — there is no separate user-only guard.
-
 use cairn_common::protocol::CallbackRequest;
 use cairn_db::turso::params;
 
@@ -19,7 +7,6 @@ use crate::models::ExecutionSnapshot;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
-/// Resolve `(project_id, issue_id, title)` for a project key + issue number.
 pub(crate) async fn resolve_project_and_issue(
     db: &LocalDb,
     project_key: &str,
@@ -51,7 +38,6 @@ pub(crate) async fn resolve_project_and_issue(
     resolved.ok_or_else(|| format!("Issue {}/{} not found", key, number))
 }
 
-/// Validate the launch a new issue would make before filing it.
 pub async fn check_create_launch(
     orch: &Orchestrator,
     project_id: &str,
@@ -74,9 +60,7 @@ pub async fn check_create_launch(
     .await
 }
 
-/// Facts for continuing work without reopening its original issue.
 pub struct ResolvedFiling {
-    /// The resolved issue's id: a successor's filing receipt leaves it out.
     pub issue_id: String,
     pub title: String,
     pub parent: Option<String>,
@@ -86,7 +70,6 @@ pub struct ResolvedFiling {
     pub start: String,
 }
 
-/// Uses the same timestamp predicate that excludes release on resolved issues.
 pub async fn resolved_filing(
     orch: &Orchestrator,
     project_key: &str,
@@ -159,8 +142,6 @@ pub async fn resolved_filing(
                 title,
                 parent,
                 stewards_contribution,
-                // Done work landed nothing, so like closed work it continues
-                // from its branch head, which teardown keeps.
                 resolution: if merged {
                     "merged"
                 } else if done {
@@ -177,16 +158,12 @@ pub async fn resolved_filing(
     .map_err(|error| error.to_string())
 }
 
-/// What an execution create files besides its launch options: the recipe it
-/// resolved and why, and who filed it with what, for the reply and the
-/// resolution record.
 pub struct ExecutionFiling {
     pub(crate) prepared: Option<Box<(crate::models::Recipe, crate::models::ExecutionSnapshot)>>,
     pub contract: Option<crate::models::RequestedExecution>,
     pub principal: Option<crate::execution::gates::cancellation::Actor>,
     pub resolution: crate::execution::recipe_resolution::RecipeResolution,
     pub creator: crate::execution::recipe_resolution::ResolutionCreator,
-    /// The `overrides` exactly as the creator wrote them.
     pub overrides_filed: Option<serde_json::Value>,
 }
 
@@ -197,8 +174,6 @@ impl ExecutionFiling {
             .map(crate::models::LaunchCustomization::Contract)
     }
 }
-/// Resolve the recipe an execution create on issue `number` starts: `named`
-/// exactly, or Cairn's choice when it is `None`.
 pub async fn resolve_filing(
     orch: &Orchestrator,
     project_key: &str,
@@ -256,9 +231,6 @@ pub async fn resolve_contract_filing(
     })
 }
 
-/// Whether filing `filing` on issue `number` would get past the launch's
-/// configuration checks (the recipe loads and is enabled, the overrides
-/// compile, the branch target is one it declares), without filing anything.
 #[allow(clippy::too_many_arguments)]
 pub async fn check_filing(
     orch: &Orchestrator,
@@ -290,11 +262,6 @@ pub async fn check_filing(
     .await
 }
 
-/// Where a just-filed execution stands in this runner's run queue, as one
-/// plain sentence: `running 4/25`, or queued with its place in line. Empty
-/// when it takes no room yet, when the queue cannot be read, or when it does
-/// not hold it (another runner owns it, or it is parked); the filing stands
-/// either way. Never the stored rank.
 async fn queue_standing(orch: &Orchestrator, execution_id: &str) -> String {
     let state = match crate::execution::queue::read(orch).await {
         Ok(state) => state,
@@ -309,14 +276,11 @@ async fn queue_standing(orch: &Orchestrator, execution_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The queue's own state phrase for a just-filed execution (`running 4/25`,
-/// `queued 3`), when this runner's queue holds it.
 async fn queue_state(orch: &Orchestrator, execution_id: &str) -> Option<String> {
     let state = crate::execution::queue::read(orch).await.ok()?;
     state.item(execution_id).map(|item| item.state(None))
 }
 
-/// The filing record's coarse state, from the queue's phrase.
 fn coarse_state(phrase: &str) -> String {
     ["running", "queued", "held"]
         .into_iter()
@@ -334,16 +298,6 @@ fn standing_sentence(item: &crate::execution::queue::QueueItem) -> String {
     }
 }
 
-/// The reply's resolution block: the recipe and why, what it ends in (`ends`,
-/// from [`recipe_end_line`](crate::execution::recipe_resolution::recipe_end_line)),
-/// one line per agent step, and the ways to change it.
-///
-/// The fix hint is keyed to each step's state, so following it changes what
-/// runs. A step that has not launched and is not pinned selects within its
-/// snapshot's `models` at its own launch, so a `models` patch steers it. A
-/// step that has launched never selects again, and a pin wins over `models`,
-/// so either one moves only by a `selection` patch, which reaches it from its
-/// next turn.
 pub fn resolution_lines(
     filing: &ExecutionFiling,
     ends: Option<String>,
@@ -387,8 +341,6 @@ pub fn resolution_lines(
                 ));
             }
         }
-        // Without a preview the steps' state is unknown; `models` is what a
-        // step that has not launched reads.
         Err(_) => fixes.push(format!(
             "change a step: patch {execution_uri} {{agent:\"<agent>\",snapshot:{{models:[...]}}}}"
         )),
@@ -398,8 +350,6 @@ pub fn resolution_lines(
         .ok()
         .and_then(|steps| steps.iter().find_map(|step| step.agent_id.clone()))
         .unwrap_or_else(|| "<agent>".to_string());
-    // The re-run names its recipe, so a re-append cannot drift to whatever
-    // the default has become.
     fixes.push(format!(
         "re-run: append {{recipe:\"{recipe}\",overrides:{{agents:{{{agent}:{{models:[...]}}}}}}}} \
          to {issue_uri}/executions (supersedes execution {seq})",
@@ -409,32 +359,13 @@ pub fn resolution_lines(
     lines.join("\n")
 }
 
-/// What starting an execution did, rendered for each door that starts one.
 pub struct StartedExecution {
-    /// The executions-collection reply: the launch, where it stands, and the
-    /// resolution block with the ways to change it.
     pub account: String,
-    /// The issue-filing reply: one sentence naming the issue, its recipe and
-    /// where it stands, then only what the filer may need to act on. The
-    /// reference material the account carries lives in the affordances of
-    /// the issues collection and in the execution's own read.
     pub filing: String,
-    /// The filing reply's `data.execution`: `{uri, recipe, state, agent,
-    /// model}`, where `agent` and `model` are the first agent step's and
-    /// `state` is the execution's at filing.
     pub record: serde_json::Value,
-    /// The launched execution as inserted, for a door that answers with the
-    /// typed model.
     pub execution: crate::models::Execution,
 }
 
-/// Start a new execution for an issue from an append to its executions
-/// collection, returning the caller-facing account of what the launch did.
-///
-/// Every account carries the resolution: the recipe and why, what each step
-/// would run now, and how to change either. The execution is durable before
-/// any of that is computed, so a preview that fails says so on one line
-/// rather than refusing the write.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_execution_from_collection(
     orch: &Orchestrator,
@@ -463,8 +394,6 @@ pub async fn start_execution_from_collection(
     .map(|started| started.account)
 }
 
-/// [`start_execution_from_collection`], answering with every rendering of
-/// what the launch did.
 #[allow(clippy::too_many_arguments)]
 pub async fn start_execution(
     orch: &Orchestrator,
@@ -495,9 +424,6 @@ pub async fn start_execution(
     .await
 }
 
-/// [`start_execution`] with any launch customization (the composer's
-/// finished graph as well as an agent's deltas), its own `initiated_via`
-/// stamp, and the machine and initiator the launch is placed on.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_execution_placed(
     orch: &Orchestrator,
@@ -513,11 +439,6 @@ pub(crate) async fn start_execution_placed(
     initiated_via: Option<&str>,
     placement: crate::execution::recipe::LaunchPlacement,
 ) -> Result<StartedExecution, String> {
-    // Route the issue lookup to the database that OWNS the project: a team
-    // project's issue rows live wholly in its synced replica (CAIRN-2181), so
-    // resolving against the private DB would never find a team issue and the
-    // execution would never start — the create-then-start half of team memory
-    // triage (CAIRN-2587). `for_project` is a strict no-op for a local project.
     let owning_db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, title) =
         resolve_project_and_issue(&owning_db, project_key, number).await?;
@@ -545,11 +466,6 @@ pub(crate) async fn start_execution_placed(
         }
     };
 
-    // Read BEFORE the launch: after it, the prior canonical execution is
-    // superseded and this would resolve to the new one. Only a launch that will
-    // actually fence something has a prior attempt to report — a parallel
-    // alternative supersedes nothing by declaration, an automatic trigger
-    // nothing by authority.
     let superseded = if matches!(intent, crate::execution::recipe::LaunchIntent::NewAttempt) {
         canonical_execution(&owning_db, &issue_id).await
     } else {
@@ -576,10 +492,6 @@ pub(crate) async fn start_execution_placed(
     .await?;
     let execution = launched.execution;
 
-    // Creation-time evaluation: a gate filed after something that has already
-    // happened releases now, not on an event long past. The execution row is
-    // durable either way, so a failed evaluation is the next tick's to retry,
-    // not this write's to refuse.
     let evaluation = match execution.status {
         crate::models::ExecutionStatus::Held => Some(
             crate::execution::gates::sweep::evaluate_execution(orch, &execution.id)
@@ -595,7 +507,6 @@ pub(crate) async fn start_execution_placed(
         _ => None,
     };
 
-    // Wake any in-flight `watch` so the driving loop re-derives state promptly.
     orch.wake_for_issue(&issue_id).await;
 
     let issue_uri = cairn_uri::build_issue_uri(&key, number);
@@ -680,8 +591,6 @@ pub(crate) async fn start_execution_placed(
     let held_until = held
         .filter(|evaluation| !evaluation.waiting.is_empty())
         .map(|evaluation| format!("after {}", evaluation.waiting.join("; after ")));
-    // Capture only the snapshot used by this reply, after creation-time release.
-    // Held filings need the same overlap check as filings that join the queue.
     let snapshot = crate::execution::placement::filing::filed_held(
         orch,
         &execution.id,
@@ -690,8 +599,6 @@ pub(crate) async fn start_execution_placed(
     )
     .await;
 
-    // The issue-filing reply and its record. Without a snapshot (its capture
-    // missed the shared deadline) the queue's own phrase stands in.
     let standing = match (held, &snapshot) {
         (Some(_), _) => Some(crate::execution::placement::filing::held_standing(
             held_until.as_deref(),
@@ -710,7 +617,6 @@ pub(crate) async fn start_execution_placed(
                 .unwrap_or_default()
         ),
     };
-    // A former recipe name carried to its current recipe opens both replies.
     let renamed = filing
         .resolution
         .renamed_line()
@@ -759,9 +665,6 @@ pub(crate) async fn start_execution_placed(
             .unwrap_or_default();
         return Ok(started(format!("{renamed}{held}{overlap}\n{resolved}")));
     }
-    // Say what starting this did to the issue's lineage. Starting an ordinary
-    // execution IS the supersede decision, so the result has to report it — the
-    // caller does not get a second chance to notice (CAIRN-4665).
     let lineage = match superseded {
         Some(prior) => format!(
             " It supersedes execution {}, whose nodes are fenced: they take no further turns and \
@@ -789,13 +692,6 @@ pub(crate) async fn start_execution_placed(
     )))
 }
 
-/// What filing a held execution reports: that it is held, what it waits on and
-/// what the evidence says about each gate, what it will do to the issue's
-/// attempt when it starts, and the way out if waiting is wrong.
-///
-/// `issue` names the issue as `key/number "title"`. `next_attempt` is `Some(owner_now)` for a held next attempt: it
-/// fenced nothing at filing, and takes the attempt from whichever execution
-/// owns it at release.
 fn held_filing_summary(
     issue: &str,
     seq: i32,
@@ -837,23 +733,12 @@ fn held_filing_summary(
     )
 }
 
-/// A change to a held execution's gates, from a patch on
-/// `cairn://p/PROJECT/NUMBER/executions/{seq}`.
 #[derive(Debug, Clone)]
 pub enum GatePatch {
-    /// `{release: true}`: start now, recording who decided not to wait.
     Release,
-    /// `{after: [...]}`: the full replacement gate list.
     Replace(Vec<crate::routes::TriggerClause>),
 }
 
-/// Apply a [`GatePatch`].
-///
-/// Release acts only on a HELD execution. A replacement acts on a held one, and
-/// also holds a queued one none of whose nodes has launched, under the same
-/// authority as `cancel` ([`crate::execution::gates::authoring::GateEdit`]).
-/// Once a node has launched, adding a gate would be a second, weaker hold with
-/// no defined meaning, and removing one would rewrite why it started.
 pub async fn patch_execution_gates(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -960,7 +845,6 @@ pub async fn patch_execution_gates(
     }
 }
 
-/// Withdraw the addressed held execution, using only routed request authority.
 pub async fn cancel_execution(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -980,9 +864,6 @@ pub async fn cancel_execution(
         .await
 }
 
-/// Who is acting on this request, as a serialized principal: the calling agent
-/// node for an agent's write, this installation for a caller with no run (the
-/// CLI, the UI).
 async fn acting_principal(orch: &Orchestrator, request: &CallbackRequest) -> serde_json::Value {
     let principal = match request.run_id.as_deref() {
         Some(run_id) => {
@@ -1003,9 +884,6 @@ async fn acting_principal(orch: &Orchestrator, request: &CallbackRequest) -> ser
     serde_json::to_value(&principal).unwrap_or(serde_json::Value::Null)
 }
 
-/// The id and `seq` of the execution that owns this issue's attempt right now:
-/// what the launch result says it superseded, and what its resolution record
-/// links the re-run to.
 async fn canonical_execution(
     db: &cairn_core_base::storage::LocalDb,
     issue_id: &str,
@@ -1035,12 +913,6 @@ async fn canonical_execution(
     .ok()
     .flatten()
 }
-/// Edit one agent snapshot within an execution from a `patch` on
-/// `cairn://p/PROJECT/NUMBER/executions/{seq}`. Resolves the execution, enforces
-/// the self-edit privilege guard (resource path only), then routes through the
-/// canonical [`crate::execution::snapshot_edit::update_execution_agent`] — the
-/// exact pipeline the UI command uses, so a URI edit and a UI edit are
-/// byte-for-byte the same operation.
 #[allow(clippy::too_many_arguments)]
 pub async fn edit_execution_agent(
     orch: &Orchestrator,
@@ -1054,8 +926,8 @@ pub async fn edit_execution_agent(
 ) -> Result<String, String> {
     let execution_id = resolve_execution_id(&orch.db.local, project_key, number, exec_seq).await?;
 
-    // Preview for authorization only; persistence merges the original partial
-    // patch again under the execution lock, never this potentially stale copy.
+    // WHY: preview for authorization only; persistence re-merges the original
+    // partial patch under the execution lock, never this possibly stale copy.
     let agent_snapshot = merge_agent_snapshot(
         &orch.db.local,
         &execution_id,
@@ -1064,8 +936,6 @@ pub async fn edit_execution_agent(
     )
     .await?;
 
-    // Guard against the merged/effective snapshot: an omitted `fence` keeps the
-    // stored value (no delta), so a non-fence sibling edit stays allowed.
     enforce_self_edit_guard(orch, request, &execution_id, agent_id, &agent_snapshot).await?;
 
     if dry_run {
@@ -1092,8 +962,6 @@ pub async fn edit_execution_agent(
     ))
 }
 
-/// Re-evaluate a blocked condition node of one execution. A condition that
-/// blocks again is still a successful write: the new reason is the result.
 pub async fn reevaluate_execution_condition(
     orch: &Orchestrator,
     project_key: &str,
@@ -1104,8 +972,6 @@ pub async fn reevaluate_execution_condition(
 ) -> Result<String, String> {
     use cairn_workflow::conditions::ConditionVerdict;
 
-    // A team execution's rows live in the project's replica, not the private
-    // database, so resolve through the project's owning database.
     let owning_db = orch.db.for_project(project_key).await;
     let execution_id = resolve_execution_id(&owning_db, project_key, number, exec_seq).await?;
     let name =
@@ -1136,11 +1002,6 @@ pub async fn reevaluate_execution_condition(
     })
 }
 
-/// Shallow-merge a partial agent-snapshot patch over the stored snapshot for one
-/// agent. The stored base is taken through `config::snapshot_migrate::load`
-/// (migrate-on-read), so the patch merges onto the current-form representation;
-/// the merge itself is the shared [`crate::models::merge_agent_patch`], so this
-/// door and the launch-delta door cannot drift apart in what a patch means.
 async fn merge_agent_snapshot(
     db: &LocalDb,
     execution_id: &str,
@@ -1157,8 +1018,6 @@ async fn merge_agent_snapshot(
     Ok(edited)
 }
 
-/// Load the stored snapshot for one agent (current-form, after migrate-on-read),
-/// or `None` when the execution/agent is absent.
 async fn load_agent_snapshot(
     db: &LocalDb,
     execution_id: &str,
@@ -1169,7 +1028,6 @@ async fn load_agent_snapshot(
     Ok(snapshot.and_then(|snapshot| snapshot.agents.get(agent_id).cloned()))
 }
 
-/// Resolve `execution_id` for `(project_key, number, exec_seq)`.
 pub(crate) async fn resolve_execution_id(
     db: &LocalDb,
     project_key: &str,
@@ -1203,12 +1061,6 @@ pub(crate) async fn resolve_execution_id(
     resolved.ok_or_else(|| format!("Execution {key}-{number}/{exec_seq} not found"))
 }
 
-/// Privilege guard for the resource edit path: an agent must not be able to edit
-/// its OWN snapshot (especially `fence`), nor change the `fence` of ANY agent in
-/// its OWN execution (sibling-fence weakening). Non-fence sibling edits and all
-/// cross-execution edits pass. A caller with no resolvable run/job (a user-driven
-/// external caller; the UI command never reaches this path) has no
-/// self-execution to protect and is allowed.
 async fn enforce_self_edit_guard(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -1226,7 +1078,6 @@ async fn enforce_self_edit_guard(
         return Ok(());
     };
 
-    // The guard only governs edits to the caller's own execution.
     if caller_execution_id != target_execution_id {
         return Ok(());
     }
@@ -1235,7 +1086,6 @@ async fn enforce_self_edit_guard(
         load_stored_agent_fence(&orch.db.local, target_execution_id, agent_id).await?;
     let fence_changed = stored_fence != agent_snapshot.fence;
 
-    // Floor: an agent may never edit its own snapshot.
     if caller_agent_config_id.as_deref() == Some(agent_id) {
         let note = if fence_changed {
             " (a fence change here would self-escalate out of the sandbox)"
@@ -1247,8 +1097,6 @@ async fn enforce_self_edit_guard(
         ));
     }
 
-    // Own-execution fence lock: block any fence change to a sibling agent in the
-    // caller's own execution.
     if fence_changed {
         return Err(format!(
             "Refused: an agent cannot change the fence of any agent ('{agent_id}') in its own execution"
@@ -1258,8 +1106,6 @@ async fn enforce_self_edit_guard(
     Ok(())
 }
 
-/// Resolve the caller's `(execution_id, agent_config_id)` from its job row.
-/// Returns `None` when the job has no execution (project-level run) or no row.
 async fn caller_execution_and_agent(
     db: &LocalDb,
     job_id: &str,
@@ -1291,8 +1137,6 @@ async fn caller_execution_and_agent(
     .map_err(|e| e.to_string())
 }
 
-/// Load the stored `fence` for one agent in an execution snapshot (migrate-on-read
-/// applied), so a fence delta can be detected against the incoming edit.
 async fn load_stored_agent_fence(
     db: &LocalDb,
     execution_id: &str,
@@ -1365,8 +1209,6 @@ mod snapshot_edit_guard_tests {
             description: String::new(),
             prompt: prompt.to_string(),
             models: Vec::new(),
-            // Concrete selection so the canonical pipeline stores verbatim and
-            // skips preset resolution (no config files needed in tests).
             selection: Some(ModelSelection {
                 backend: "claude".to_string(),
                 model: Model::new(Model::SONNET),
@@ -1436,12 +1278,6 @@ mod snapshot_edit_guard_tests {
         .unwrap();
     }
 
-    /// Project CAIRN / issue 1 with two executions. exec-1 (seq 1) is the
-    /// issue's canonical attempt and holds the edited snapshot and two running,
-    /// started agent jobs (builder, planner) with their runs. exec-2 (seq 2) is
-    /// an unrelated execution whose run lets us exercise the cross-execution
-    /// (allowed) path; it is declared `parallel` because an issue has at most one
-    /// canonical execution, and a running sibling is a declared alternative.
     async fn seed(orch: &Orchestrator) {
         let db = &orch.db.local;
         exec(
@@ -1535,7 +1371,6 @@ mod snapshot_edit_guard_tests {
         crate::config::snapshot_migrate::load(&json).unwrap()
     }
 
-    /// The session a job is running, so an edit's effect on it can be asserted.
     async fn current_session_id(db: &LocalDb, job_id: &str) -> Option<String> {
         let job_id = job_id.to_string();
         db.read(|conn| {
@@ -1559,8 +1394,6 @@ mod snapshot_edit_guard_tests {
     async fn self_edit_is_rejected() {
         let orch = seeded_orch().await;
         seed(&orch).await;
-        // builder's own run editing builder's own snapshot — even with no fence
-        // delta — is refused outright.
         edit_execution_agent(
             &orch,
             &request(Some("run-builder")),
@@ -1579,8 +1412,6 @@ mod snapshot_edit_guard_tests {
     async fn own_exec_sibling_fence_change_is_rejected() {
         let orch = seeded_orch().await;
         seed(&orch).await;
-        // builder editing sibling planner's fence within its own execution —
-        // blocked (sibling-fence weakening).
         edit_execution_agent(
             &orch,
             &request(Some("run-builder")),
@@ -1602,11 +1433,6 @@ mod snapshot_edit_guard_tests {
         let orch = seeded_orch().await;
         seed(&orch).await;
         let before = current_session_id(&orch.db.local, "job-planner").await;
-        // builder editing planner's prompt (fence unchanged) within its own
-        // execution is allowed. The edit takes effect on planner's next turn,
-        // which resumes the conversation it is already having: every backend
-        // reassembles the instruction stack on every spawn, so the running
-        // session is not replaced to deliver it (CAIRN-4618).
         edit_execution_agent(
             &orch,
             &request(Some("run-builder")),
@@ -1631,7 +1457,6 @@ mod snapshot_edit_guard_tests {
     async fn cross_execution_edit_is_allowed() {
         let orch = seeded_orch().await;
         seed(&orch).await;
-        // A caller in exec-2 may narrow the builder's fence in exec-1.
         edit_execution_agent(
             &orch,
             &request(Some("run-other")),
@@ -1652,7 +1477,6 @@ mod snapshot_edit_guard_tests {
     async fn user_caller_without_run_is_allowed() {
         let orch = seeded_orch().await;
         seed(&orch).await;
-        // A caller without a run can narrow the fence without operator authority.
         edit_execution_agent(
             &orch,
             &request(None),
@@ -1695,8 +1519,6 @@ mod snapshot_edit_guard_tests {
         let orch = seeded_orch().await;
         seed(&orch).await;
         let before = current_session_id(&orch.db.local, "job-planner").await;
-        // A prompt-only partial patch on a sibling: fence omitted means unchanged
-        // (no delta, allowed), and untouched fields survive the merge.
         edit_execution_agent(
             &orch,
             &request(Some("run-builder")),
@@ -1712,13 +1534,10 @@ mod snapshot_edit_guard_tests {
         let snap = load_snapshot(&orch.db.local, "exec-1").await;
         let planner = &snap.agents["planner"];
         assert_eq!(planner.prompt, "merged prompt");
-        // Omitted fields are preserved from the stored snapshot.
         assert_eq!(planner.fence, Some(Fence::Ask));
         let selection = planner.selection.as_ref().unwrap();
         assert_eq!(selection.backend, "claude");
         assert_eq!(selection.model.as_str(), "sonnet");
-        // And a merge-shaped edit reaches the job the same way, by being there on
-        // its next turn rather than by moving it off the session it holds.
         assert_eq!(
             current_session_id(&orch.db.local, "job-planner").await,
             before

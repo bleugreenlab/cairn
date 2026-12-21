@@ -1,16 +1,3 @@
-//! The one readiness authority for a host's startup recovery.
-//!
-//! A runner bounce leaves the previous generation's streams, outbox, runs, and
-//! waits for recovery to reconcile, and the agent callback gateway (`/api/mcp`)
-//! refuses every call until that finishes. A turn that reaches a provider
-//! process inside that window has no working verb, `waitFor` included, so every
-//! cold agent launch is held in durable admission until the same latch opens.
-//! The transport's 503 hold and the admission promoters read this one object,
-//! so the two can never disagree about whether a turn could be served.
-//!
-//! The latch only ever moves from pending to ready, once per process. Hosts that
-//! run no startup recovery (every test fixture, inert hosts) build it ready.
-
 use std::sync::{Arc, Condvar, Mutex};
 use tokio::sync::watch;
 
@@ -22,9 +9,6 @@ pub struct StartupReadiness {
 struct Inner {
     ready: watch::Sender<bool>,
     workspace_store_failure: std::sync::OnceLock<String>,
-    /// Blocking-pool waiters (admission promotion runs off the async runtime,
-    /// sometimes on a thread with no runtime at all) park here rather than on
-    /// the watch channel.
     blocking: Mutex<()>,
     opened: Condvar,
 }
@@ -55,22 +39,18 @@ impl StartupReadiness {
         }
     }
 
-    /// A latch for a host whose startup recovery has not finished.
     pub fn pending() -> Self {
         Self::with(false)
     }
 
-    /// A latch for a host with no startup recovery to wait on.
     pub fn ready() -> Self {
         Self::with(true)
     }
 
-    /// Open the latch. Returns `true` only for the call that opened it.
     pub fn mark_ready(&self) -> bool {
         let opened = !self.inner.ready.send_replace(true);
-        // Taking the lock orders this wake after any blocking waiter's check of
-        // the flag, so a waiter that read `false` is already parked on the
-        // condvar and receives it.
+        // WHY: taking the lock orders this wake after any blocking waiter's check of
+        // the flag, so a waiter that read `false` is already parked on the condvar.
         drop(
             self.inner
                 .blocking
@@ -96,16 +76,11 @@ impl StartupReadiness {
         *self.inner.ready.borrow()
     }
 
-    /// Resolve once the latch is open.
     pub async fn wait_ready(&self) {
         let mut receiver = self.inner.ready.subscribe();
-        // The sender lives in `inner`, which `self` keeps alive, so the channel
-        // cannot close under this wait.
         let _ = receiver.wait_for(|ready| *ready).await;
     }
 
-    /// Block the calling thread until the latch is open. For the blocking pool
-    /// and plain OS threads only, never an async worker.
     pub fn wait_ready_blocking(&self) {
         let mut guard = self
             .inner

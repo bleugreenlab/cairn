@@ -1,5 +1,3 @@
-//! Orchestrator identity and credential operations.
-
 use crate::credentials::{
     AccountInfo, AccountOverrides, ApiProvider, CredentialStore, CredentialStoreHandle,
     ProviderAuth, RoutedProvider,
@@ -8,8 +6,6 @@ use cairn_core_base::identity::{CredentialStoreExt, GitIdentity, UserIdentity};
 
 use super::Orchestrator;
 
-/// The one measurement of an account in flight. Taken by every probe that
-/// records what it measures, so an account is never probed twice at once.
 pub(super) struct ProviderUsageCaptureReservation {
     captures: super::ProviderUsageCaptures,
     key: (String, String),
@@ -60,9 +56,6 @@ impl Orchestrator {
             requested_model,
             chrono::Utc::now().timestamp(),
         );
-        // Diagnostics list every account of the provider, in scope or not, and
-        // routing sets aside an explicit account the store no longer holds, so
-        // one missing here exists under another provider.
         if override_id.is_some_and(|id| !diagnostics.iter().any(|item| item.account_id == id)) {
             return Some(format!(
                 "the explicitly selected account is not a {} account",
@@ -87,10 +80,6 @@ impl Orchestrator {
         }
     }
 
-    // === Backward-compatible API ===
-
-    /// Get the current user identity, if configured.
-    /// Resolves the multi-account store to a single `UserIdentity`.
     pub fn get_identity(&self) -> Option<UserIdentity> {
         self.credential_store
             .lock()
@@ -98,8 +87,6 @@ impl Orchestrator {
             .and_then(|guard| guard.as_ref().map(|store| store.resolve(None, None)))
     }
 
-    /// Record a probe's measurement of an account, unless the credential it
-    /// read was rewritten while it ran. Answers whether it was recorded.
     pub(super) fn apply_captured_account_usage_if_current(
         &self,
         provider: RoutedProvider,
@@ -131,33 +118,23 @@ impl Orchestrator {
             .resolve_with_provider_account(backend, account_id)
     }
 
-    // === New multi-account API ===
-
-    /// The credential store as this process holds it. See
-    /// [`CredentialStoreHandle`] for the read, save, update, and durable-read
-    /// contract the methods below delegate to.
     pub fn credential_store_handle(&self) -> &CredentialStoreHandle {
         &self.credential_store
     }
 
-    /// The subscription mechanics this runtime was built with.
     pub fn subscriptions(&self) -> &dyn cairn_models::subscription::Subscriptions {
         self.subscriptions.as_ref()
     }
 
-    /// The facet implementations every launch goes through.
     pub fn models_runtime(&self) -> &super::models::ModelRuntime {
         &self.models_runtime
     }
 
-    /// Replace the facet implementations, for a test outside this module
-    /// that scripts a provider.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_models_runtime_for_test(&mut self, runtime: super::models::ModelRuntime) {
         self.models_runtime = runtime;
     }
 
-    /// Get the full identity store.
     pub fn get_credential_store(&self) -> Option<CredentialStore> {
         self.credential_store.get()
     }
@@ -167,7 +144,6 @@ impl Orchestrator {
         self.credential_store.save(store)
     }
 
-    /// Resolve identity for a specific project (with overrides).
     pub(crate) fn resolve_identity_for_project(
         &self,
         project_id: Option<&str>,
@@ -180,8 +156,6 @@ impl Orchestrator {
         })
     }
 
-    /// When the accounts a routing policy may select can next serve, from the
-    /// stored health of each. See [`crate::credentials::CredentialStore::routed_availability`].
     pub(crate) fn routed_availability(
         &self,
         provider: RoutedProvider,
@@ -203,8 +177,6 @@ impl Orchestrator {
             .unwrap_or(crate::credentials::RoutedAvailability::NoCandidates)
     }
 
-    /// Select a subscription account for a provider by remaining usage and
-    /// resolve the runtime identity to it.
     pub(crate) fn select_routed_identity(
         &self,
         provider: RoutedProvider,
@@ -229,10 +201,6 @@ impl Orchestrator {
         )
     }
 
-    /// [`Self::select_routed_identity`] against the assignments given rather
-    /// than the live ones. `diagnose` logs why nothing was selected; a probe
-    /// asked once per listed model leaves it off.
-    // The routing facts are the store's own selection inputs, passed through.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_routed_identity_among(
         &self,
@@ -323,7 +291,6 @@ impl Orchestrator {
             .then(|| store.resolve_with_routed_account(provider, project_id, account_id))
     }
 
-    /// Resolve only the git author/committer identity for a project.
     pub fn resolve_git_identity_for_project(
         &self,
         project_id: Option<&str>,
@@ -342,14 +309,6 @@ impl Orchestrator {
             })
     }
 
-    // === Account CRUD ===
-
-    /// List accounts visible in a scope. Global scope returns shared accounts only;
-    /// project scope returns shared accounts plus accounts private to that project.
-    ///
-    /// Every account here is one Cairn holds a credential for. An installed CLI
-    /// that happens to be signed in is not an account: it cannot be routed by
-    /// usage, ordered against the others, or signed out of from here.
     pub fn list_accounts(&self, project_id: Option<&str>) -> Vec<AccountInfo> {
         let store = match self.get_credential_store() {
             Some(s) => s,
@@ -366,9 +325,6 @@ impl Orchestrator {
             .collect()
     }
 
-    /// Whether `id` names a managed Claude profile visible in this scope.
-    /// Used by re-authentication so a caller can refresh one durable profile
-    /// without creating a duplicate account or crossing a project boundary.
     pub fn is_managed_claude_account(&self, id: &str, project_id: Option<&str>) -> bool {
         self.get_credential_store().is_some_and(|store| {
             store
@@ -426,7 +382,6 @@ impl Orchestrator {
         )
     }
 
-    /// Add a new account to the store.
     pub fn add_account(
         &self,
         api_provider: ApiProvider,
@@ -453,19 +408,9 @@ impl Orchestrator {
         Ok(info)
     }
 
-    /// Store a completed ChatGPT OAuth login as a Cairn-owned Codex account.
-    ///
-    /// Codex refresh tokens are single-use, so Cairn must hold exactly one
-    /// credential per ChatGPT account and replace it in place when that account
-    /// signs in again — a second profile for the same subscription would hold a
-    /// refresh token the provider has already retired, and whichever session
-    /// reached it first would knock the other out. That invariant is per
-    /// account, not global: logins carrying different ChatGPT account ids are
-    /// separate faucets, so they all persist and sessions route across them by
-    /// remaining usage.
-    ///
-    /// The match is on the ChatGPT account id the credential carries rather than
-    /// on its bytes, which every token refresh rewrites.
+    // WHY: Codex refresh tokens are single-use, so a second credential for one ChatGPT
+    // account would hold a token the provider has already retired; logins are keyed by
+    // the ChatGPT account id, which survives every token refresh.
     pub fn upsert_codex_oauth_account(
         &self,
         label: String,
@@ -489,16 +434,15 @@ impl Orchestrator {
         Ok(info)
     }
 
-    /// Record provider-reported metadata after a managed login completes.
     pub fn update_account_metadata(
         &self,
         id: &str,
         email: Option<String>,
         plan: Option<String>,
     ) -> Result<AccountInfo, String> {
-        // Hold the store lock through persistence. Detached probes for different
-        // accounts may finish together; cloning before mutation lets the later
-        // save silently erase the earlier account's health update.
+        // WHY: detached probes for different accounts can finish together, and a clone
+        // taken before mutation lets the later save erase the earlier account's health
+        // update.
         let mut guard = self
             .credential_store
             .lock()
@@ -510,18 +454,10 @@ impl Orchestrator {
         self.clear_provider_account_usage_snapshot("claude", id);
         self.reconcile_subscription_periods();
         self.emit_config_changed();
-        // A completed sign-in is a credential change: it can be what makes
-        // Claude's models usable at all.
         self.spawn_model_catalog_refresh();
         Ok(info)
     }
 
-    /// Record what Cairn last knew about an account's remaining subscription
-    /// usage. This is the only writer of account health, from both of its
-    /// sources: a usage probe (no block) and a blocking rate-limit event.
-    ///
-    /// Returns the account's display label, for the message a caller reporting
-    /// a block writes into the session.
     pub fn record_account_health(
         &self,
         id: &str,
@@ -539,8 +475,6 @@ impl Orchestrator {
             .find(|account| account.id == id)
             .ok_or_else(|| format!("Account not found: {id}"))?;
         let now = chrono::Utc::now().timestamp();
-        // Windows written back unchanged beside a block are the old reading,
-        // not a new one, so they keep the time they were measured.
         let windows_captured_at = match account.health.as_ref() {
             _ if windows.is_empty() => None,
             Some(previous) if previous.windows == windows => previous.windows_captured_at,
@@ -599,9 +533,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Hold an account out of rotation for a refusal no clock heals: credit
-    /// exhaustion, or terms its owner has not accepted. Unlike a rolling
-    /// provider block, it stays unavailable until an operator acts.
     pub fn record_account_hold(
         &self,
         id: &str,
@@ -620,19 +551,10 @@ impl Orchestrator {
         Ok(label)
     }
 
-    /// Authorize one deliberate retry by lifting an account's hold, whatever
-    /// its kind. Automatic usage probes intentionally do not call this: they
-    /// can see neither a credit top-up nor a terms acceptance, and therefore
-    /// cannot safely put the account in rotation.
     pub fn clear_account_hold(&self, id: &str) -> Result<AccountInfo, String> {
         self.lift_account_hold(id, |_| true).map(|(info, _)| info)
     }
 
-    /// Lift a terms hold because an operator explicitly asked to re-measure
-    /// the account, which is how they say they have accepted the terms. The
-    /// usage endpoint is no evidence either way, so the account's next launch
-    /// is the re-probe: refused again, it is held again. A credits hold stays.
-    /// Answers whether a hold was lifted.
     pub(crate) fn admit_terms_reprobe(&self, id: &str) -> Result<bool, String> {
         self.lift_account_hold(id, |hold| {
             hold.kind == crate::credentials::AccountHoldKind::TermsAcceptance
@@ -677,12 +599,6 @@ impl Orchestrator {
         Ok((info, lifted))
     }
 
-    /// Probe a subscription account's remaining usage and record it.
-    ///
-    /// Detached, because the probe drives a provider CLI and the caller — a
-    /// sign-in that just completed — must not wait on it. Nothing depends on it
-    /// finishing: an account with no snapshot is routable at full headroom, and
-    /// this replaces that assumption with a measurement.
     pub fn capture_account_usage(&self, provider: RoutedProvider, account_id: String) {
         let Some(capture_reservation) = ProviderUsageCaptureReservation::acquire(
             self.provider_usage_captures.clone(),
@@ -720,9 +636,6 @@ impl Orchestrator {
         }
     }
 
-    /// Re-probe after a successful managed Claude launch only when that launch
-    /// can advance stale recovery state. Fresh measured snapshots do not need a
-    /// network request and concurrent starts collapse into one capture.
     pub(crate) fn capture_claude_usage_after_launch(&self, account_id: String) {
         const REPROBE_INTERVAL_SECS: i64 = 5 * 60;
 
@@ -757,9 +670,6 @@ impl Orchestrator {
         }
     }
 
-    /// Re-probe Antigravity's quota windows in the background after a session
-    /// starts or settles, throttled so active sessions keep model-pool supply
-    /// fresh without hammering `agy usage`.
     pub(crate) fn capture_agy_usage_after_launch(&self, account_id: Option<&str>) {
         const REPROBE_INTERVAL_SECS: i64 = 5 * 60;
         let backend = crate::backends::agy::AGY_BACKEND_KEY;
@@ -819,8 +729,8 @@ impl Orchestrator {
             return;
         };
         let orch = self.clone();
-        // Turn completion also calls this from the ACP reader's std thread.
-        // Usage refresh must not depend on that caller having entered Tokio.
+        // WHY: turn completion calls this from the ACP reader's std thread, which has
+        // not entered Tokio.
         self.spawn_detached(async move {
             let _reservation = reservation;
             let snapshot = match tokio::time::timeout(
@@ -841,10 +751,8 @@ impl Orchestrator {
         account_id: &str,
         snapshot: cairn_models::types::usage::ProviderUsageSnapshot,
     ) -> Result<(), String> {
-        // Commit the provider-card snapshot and routing health while account
-        // identity is held stable. Removal takes this same lock and then clears
-        // the snapshot, so a probe that started before deletion cannot publish
-        // an orphaned generation after deletion.
+        // WHY: removal takes this same lock and then clears the snapshot, so a probe
+        // that started before deletion cannot publish an orphaned generation after it.
         let mut guard = self
             .credential_store
             .lock()
@@ -906,7 +814,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Update an existing account's label.
     pub fn update_account(&self, id: &str, label: Option<String>) -> Result<AccountInfo, String> {
         let info = self.edit_account_store(|store| Self::set_account_label(store, id, label))?;
         self.reconcile_subscription_periods();
@@ -930,9 +837,6 @@ impl Orchestrator {
         Ok(AccountInfo::from(&*account))
     }
 
-    /// Record which of its candidate plans an ambiguous subscription account
-    /// is on, or clear the choice with `None`. The one writer of a plan
-    /// choice: Settings and `cairn://models/accounts` both reach it.
     pub fn set_account_plan(&self, id: &str, plan: Option<String>) -> Result<AccountInfo, String> {
         let mut guard = self
             .credential_store
@@ -947,11 +851,6 @@ impl Orchestrator {
         Ok(info)
     }
 
-    /// Remove an account from the store, with the project overrides naming
-    /// it. Execution snapshots that selected it stay as recorded: routing sets
-    /// an explicit account the store no longer holds aside at each launch and
-    /// says so in that job's provenance (`AccountPolicy` in
-    /// `orchestrator::session`).
     pub fn remove_account(&self, id: &str) -> Result<(), String> {
         self.edit_accounts_after(
             || self.release_account_profile(id),
@@ -988,7 +887,6 @@ impl Orchestrator {
         self.spawn_model_catalog_refresh();
     }
 
-    /// Reorder accounts within a provider.
     pub fn reorder_accounts(
         &self,
         api_provider: ApiProvider,
@@ -1018,16 +916,12 @@ impl Orchestrator {
         }
     }
 
-    // === Retired logins ===
-
-    /// Anthropic logins the profiles-only migration dropped, still unread.
     pub fn list_retired_logins(&self) -> Vec<crate::credentials::RetiredLogin> {
         self.get_credential_store()
             .map(|store| store.retired_logins)
             .unwrap_or_default()
     }
 
-    /// Acknowledge the retired logins, so settings stops reporting them.
     pub fn dismiss_retired_logins(&self) -> Result<(), String> {
         self.edit_account_store(|store| {
             store.retired_logins.clear();
@@ -1037,16 +931,12 @@ impl Orchestrator {
         Ok(())
     }
 
-    // === Git Identity CRUD ===
-
-    /// List all git identities.
     pub fn list_git_identities(&self) -> Vec<GitIdentity> {
         self.get_credential_store()
             .map(|s| s.git_identities)
             .unwrap_or_default()
     }
 
-    /// Add a new git identity.
     pub fn add_git_identity(
         &self,
         label: String,
@@ -1077,7 +967,6 @@ impl Orchestrator {
         Ok(result)
     }
 
-    /// Update an existing git identity.
     pub fn update_git_identity(
         &self,
         id: &str,
@@ -1109,7 +998,6 @@ impl Orchestrator {
         Ok(result)
     }
 
-    /// Remove a git identity.
     pub fn remove_git_identity(&self, id: &str) -> Result<(), String> {
         self.edit_account_store(|store| {
             let initial_len = store.git_identities.len();
@@ -1124,7 +1012,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Reorder git identities.
     pub fn reorder_git_identities(&self, ordered_ids: &[String]) -> Result<(), String> {
         self.edit_account_store(|store| {
             for (idx, id) in ordered_ids.iter().enumerate() {
@@ -1138,15 +1025,11 @@ impl Orchestrator {
         Ok(())
     }
 
-    // === Project Overrides ===
-
-    /// Get account overrides for a project.
     pub fn get_project_overrides(&self, project_id: &str) -> Option<AccountOverrides> {
         self.get_credential_store()
             .and_then(|store| store.project_overrides.get(project_id).cloned())
     }
 
-    /// Set account overrides for a project.
     pub fn set_project_overrides(
         &self,
         project_id: &str,
@@ -1169,8 +1052,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    // === Helper ===
-
     pub(super) fn emit_config_changed(&self) {
         let _ = self.services.emitter.emit(
             "config-changed",
@@ -1187,7 +1068,6 @@ impl Orchestrator {
     }
 }
 
-/// The host services the cairn-models facet's subscription mechanics run against.
 impl cairn_models::subscription::ModelHost for Orchestrator {
     fn store(&self) -> &CredentialStoreHandle {
         &self.credential_store
@@ -1314,8 +1194,6 @@ mod tests {
         .subscriptions(Arc::new(TempHomes::new(config_dir.join("claude-profiles"))))
     }
 
-    /// Reports whatever credential generation a test sets; every other
-    /// subscription question gets `Unsubscribed`'s answer.
     #[derive(Default)]
     struct Generations(std::sync::Mutex<Option<String>>);
 
@@ -1471,8 +1349,6 @@ mod tests {
         .build()
     }
 
-    /// A build without subscription support still resolves a managed Claude
-    /// account — it is a real row — but refuses to launch it, and says why.
     #[tokio::test(flavor = "multi_thread")]
     async fn without_subscription_support_a_managed_claude_session_is_refused() {
         let orch = test_orchestrator_with(Arc::new(Unsubscribed)).await;
@@ -1691,9 +1567,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn old_claude_probe_cannot_commit_after_credential_generation_changes() {
-        // The subscription support reports which credential generation a probe
-        // would read; the orchestrator's job is to discard a result captured
-        // under an older one.
         let generations = Arc::new(Generations::default());
         let orch = test_orchestrator_with(generations.clone()).await;
         let account = orch
@@ -1750,7 +1623,7 @@ mod tests {
             .contains_key(&("claude".to_string(), Some(account.id))));
     }
 
-    /// Discovery's blocking HTTP clients may not run on a runtime thread.
+    // WHY: discovery's blocking HTTP clients may not run on a runtime thread.
     async fn await_full_catalog_refresh(orch: &Orchestrator) {
         let orch = orch.clone();
         tokio::task::spawn_blocking(move || orch.refresh_model_catalog())
@@ -1758,13 +1631,6 @@ mod tests {
             .unwrap();
     }
 
-    /// A test orchestrator does not rediscover models on its own. Rediscovery
-    /// visits every enabled provider over the network, so in a unit test it is
-    /// a request leaving the machine and a race with any catalog the test
-    /// seeded. An awaited full refresh and the one `add_account` spawns go
-    /// through the same switch, so awaiting the former shows the latter was a
-    /// no-op too; a refresh that ran would record an entry per enabled
-    /// provider even if every one of them failed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_test_orchestrator_does_not_rediscover_models_when_an_account_is_added() {
         let orch = test_orchestrator().await;
@@ -1788,12 +1654,6 @@ mod tests {
         );
     }
 
-    /// A test about rediscovery opts in, and stays offline by enabling only
-    /// providers that answer from what is stored: Claude behind an API key,
-    /// and a custom provider whose models are declared rather than listed.
-    /// Claude stays enabled because it serves the default tiers. The accounts
-    /// are stored without `add_account` so no refresh starts before the
-    /// enabled set is narrowed to them.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_opted_in_test_orchestrator_rediscovers_its_enabled_providers() {
         use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling};
@@ -1837,9 +1697,6 @@ mod tests {
 
         await_full_catalog_refresh(&orch).await;
 
-        // The enabled providers, and the built-in one, whose discovery reads
-        // Cairn's own deployment records (this test database has none, so it
-        // may report that).
         let catalog = orch.get_model_catalog();
         let inference = crate::backends::inference::INFERENCE_BACKEND_KEY;
         assert!(catalog.iter().any(|entry| entry.backend == inference));
@@ -1861,10 +1718,6 @@ mod tests {
             .any(|model| model.id == "local-model"));
     }
 
-    /// Claude's models are offered on the strength of a configured credential,
-    /// never the CLI's own user-level login. The stand-in CLI reports itself
-    /// signed in whenever no profile is named, which is what an ambient
-    /// `~/.claude` login looks like.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn claude_models_follow_configured_accounts_not_the_ambient_login() {
@@ -1916,7 +1769,6 @@ fi"#,
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_claude_api_key_offers_models_without_probing_the_cli() {
-        // Nothing is installed: an API key needs no CLI to offer models.
         let orch = test_orchestrator().await;
         orch.add_account(
             ApiProvider::Anthropic,
@@ -1933,8 +1785,6 @@ fi"#,
         assert!(!models.is_empty());
     }
 
-    /// A store persisted through the orchestrator resolves its managed profiles
-    /// under the same root it was written to, rather than an inferred one.
     #[tokio::test(flavor = "multi_thread")]
     async fn saving_stamps_the_config_root_onto_the_in_memory_store() {
         let orch = test_orchestrator().await;
@@ -1950,9 +1800,6 @@ fi"#,
         assert_eq!(stored.config_dir, orch.config_dir);
     }
 
-    /// A Codex `auth.json` shaped like the one the app-server writes: the
-    /// ChatGPT account id rides in the access token's claims, the label and
-    /// plan in the id token's.
     fn codex_auth_json(chatgpt_account_id: &str, email: &str, refresh_token: &str) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
@@ -1981,8 +1828,6 @@ fi"#,
         .to_string()
     }
 
-    /// Discovery must log in even though the Cairn credential store, not the
-    /// isolated CLI home, owns the subscription.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn fresh_codex_catalog_follows_sign_in_not_an_ambient_home() {
@@ -2102,8 +1947,6 @@ done"#,
             .iter()
             .any(|model| model.model == "gpt-5.6-terra"));
 
-        // The same signed-in account returns an empty listing on its next
-        // request. This is an error, not a new, successfully empty inventory.
         std::fs::write(empty_listing, "").unwrap();
         let failed = orch
             .run_provider_model_catalog_refresh("codex")
@@ -2116,8 +1959,6 @@ done"#,
             .any(|model| model.model == "gpt-5.6-terra"));
     }
 
-    /// The OpenAI subscription credentials the store currently holds. A store
-    /// that was never written holds none, which is what a refused login leaves.
     fn openai_oauth_accounts(orch: &Orchestrator) -> Vec<ProviderAccount> {
         orch.get_credential_store()
             .map(|store| store.accounts)
@@ -2130,8 +1971,6 @@ done"#,
             .collect()
     }
 
-    /// Subscriptions are inventory: signing in to a second ChatGPT account adds
-    /// a faucet rather than replacing the first one.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_second_chatgpt_login_does_not_evict_the_first() {
         let orch = test_orchestrator().await;
@@ -2170,9 +2009,6 @@ done"#,
         );
     }
 
-    /// Reconnecting a subscription replaces that account's credential in place.
-    /// A ChatGPT refresh token is single-use, so a duplicate profile would hold
-    /// one the provider has already retired.
     #[tokio::test(flavor = "multi_thread")]
     async fn reconnecting_a_chatgpt_account_replaces_its_credential_in_place() {
         let orch = test_orchestrator().await;
@@ -2230,8 +2066,6 @@ done"#,
         );
     }
 
-    /// An `auth.json` with no ChatGPT account id cannot be keyed, and storing it
-    /// anyway would make the next reconnect duplicate rather than replace.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_credential_without_a_chatgpt_account_id_is_refused() {
         let orch = test_orchestrator().await;

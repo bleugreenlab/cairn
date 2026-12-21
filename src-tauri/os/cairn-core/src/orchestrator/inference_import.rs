@@ -1,14 +1,3 @@
-//! Importing a published serving profile: the fetching around the facet's
-//! compose compiler (`cairn_inference::import`).
-//!
-//! The repository must be on GitHub: its ref resolves to a full commit, and
-//! the compose and env files are read at that commit, so the profile pins
-//! exactly what was compiled. An image named by tag is resolved to the digest
-//! its registry serves now (ghcr.io, Docker Hub or nvcr.io, each asked
-//! anonymously); a registry that will not answer leaves the import needing the
-//! image in its spec. The weights are the registered model's own files, or a
-//! named derivative's, pinned at a revision with every file's hash.
-
 use cairn_inference::fit::{dtype_label, profile_id};
 use cairn_inference::hf::{HfRepo, WeightFormat};
 use cairn_inference::import::{self, Files, ImportError, ImportSpec, Missing};
@@ -23,7 +12,6 @@ use super::inference::{load_inventory, write_inventory, Authoring, Removals};
 use super::inference_models::{read_repo, Hub};
 use cairn_core_base::storage::LocalDb;
 
-/// `https://github.com/<owner>/<repo>` as `(owner, repo)`.
 fn github_repo(url: &str) -> Result<(String, String), String> {
     let path = url
         .trim_end_matches('/')
@@ -40,7 +28,6 @@ fn github_repo(url: &str) -> Result<(String, String), String> {
     }
 }
 
-/// The full commit sha a ref names.
 pub async fn resolve_commit(hub: &dyn Hub, url: &str, reference: &str) -> Result<String, String> {
     let (owner, repo) = github_repo(url)?;
     let body = hub
@@ -65,7 +52,6 @@ async fn read_file(hub: &dyn Hub, url: &str, commit: &str, path: &str) -> Result
     .ok_or_else(|| format!("{url} has no {path} at {commit}"))
 }
 
-/// A registry's host, the repository within it, and the tag.
 fn image_parts(image: &str) -> Option<(String, String, String)> {
     let (name, tag) = match image.rsplit_once(':') {
         Some((name, tag)) if !tag.contains('/') => (name, tag),
@@ -83,7 +69,6 @@ fn image_parts(image: &str) -> Option<(String, String, String)> {
 
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
-/// `image` pinned to the digest its registry serves for its tag now.
 pub async fn pin_image(hub: &dyn Hub, image: &str) -> Result<String, String> {
     let (host, repo, tag) =
         image_parts(image).ok_or_else(|| format!("{image} is not an image name"))?;
@@ -134,8 +119,6 @@ pub async fn pin_image(hub: &dyn Hub, image: &str) -> Result<String, String> {
     Ok(format!("{name}@sha256:{hex}"))
 }
 
-/// The weight files a profile of `server` pins from `repo`: every safetensors
-/// file for vLLM, the one GGUF file for llama.cpp.
 pub fn weight_files(
     repo: &HfRepo,
     server: Server,
@@ -186,8 +169,6 @@ pub fn weight_files(
     Ok(files)
 }
 
-/// Why an import was refused: the compile's account of the keys its spec
-/// lacks and what it refused, or any other reason in words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportRefusal {
     Compile(ImportError),
@@ -209,16 +190,9 @@ impl std::fmt::Display for ImportRefusal {
     }
 }
 
-/// How a compile treats a variable whose name says it holds a secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Secrets {
-    /// As Compose does: its value comes from the spec, the env files or the
-    /// default. What an import writes.
     Resolve,
-    /// Never resolved: wherever the spec or an env file gives it a value, or
-    /// the compose file reads it with no default, the compiler is handed the
-    /// literal `${NAME}`, so the candidate carries the named reference and no
-    /// value. What a preview shows.
     Reference,
 }
 
@@ -226,24 +200,14 @@ fn reference(name: &str) -> String {
     format!("${{{name}}}")
 }
 
-/// A compose service compiled into a profile, with nothing written: the
-/// spec at its resolved commit, the profile, what the compile said of the
-/// compose file, and the secret-named variables kept as references.
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    /// The spec as compiled: its commit the full sha the ref resolved to.
     pub spec: ImportSpec,
     pub profile: InferenceProfile,
     pub notes: Vec<String>,
-    /// Every variable carried as `${NAME}`, by name. Empty under
-    /// [`Secrets::Resolve`].
     pub references: Vec<String>,
 }
 
-/// Compile `spec` against the records in `inventory`: resolve its commit,
-/// read its files there, compile its service with the facet's parser, pin
-/// its image and weights. It holds no database, so it writes nothing; an
-/// import persists the result, a preview shows it.
 pub async fn resolve(
     inventory: &Inventory,
     hub: &dyn Hub,
@@ -267,10 +231,6 @@ pub async fn resolve(
         files.env_files.push((path.clone(), text));
     }
 
-    // Under `Reference`, every secret-named variable with a value is handed
-    // to the compiler as its own reference. The spec's env wins over every
-    // env file and default, so no value of one reaches the compiled
-    // container; the values are kept only to prove that below.
     let caller_spec = spec.clone();
     let mut references = std::collections::BTreeSet::new();
     let mut withheld: Vec<(String, String)> = Vec::new();
@@ -289,8 +249,6 @@ pub async fn resolve(
         }
     }
     let mut compiled = match import::compile(&spec, &files) {
-        // A secret the compose file reads with no default, and that nothing
-        // sets, is the reference itself rather than a key the spec lacks.
         Err(error) if secrets == Secrets::Reference => {
             let unset: Vec<String> = error
                 .missing
@@ -311,8 +269,6 @@ pub async fn resolve(
         compiled => compiled,
     }
     .map_err(ImportRefusal::Compile)?;
-    // The references were the compiler's input, not the caller's: the
-    // candidate's spec is the one asked for, at its resolved commit.
     let spec = ImportSpec {
         commit: spec.commit,
         ..caller_spec
@@ -377,7 +333,6 @@ pub async fn resolve(
         model: ModelRef {
             name: model.name.clone(),
             weights,
-            // vLLM reads these beside the weights; a GGUF file holds them.
             config_files: match server {
                 Server::Vllm | Server::MlxLm | Server::Omlx => read.config_files.clone(),
                 Server::LlamaCpp => Vec::new(),
@@ -432,7 +387,6 @@ pub async fn resolve(
     })
 }
 
-/// Write `candidate` into the records and say what was written.
 pub async fn persist(db: &LocalDb, candidate: Candidate) -> Result<String, ImportRefusal> {
     let Candidate {
         spec,
@@ -465,8 +419,6 @@ pub async fn persist(db: &LocalDb, candidate: Candidate) -> Result<String, Impor
     Ok(said)
 }
 
-/// Import `spec`: compile its service, pin its image and weights, and write
-/// the profile; or refuse with every key it needs.
 pub async fn import(
     db: &LocalDb,
     hub: &dyn Hub,
@@ -477,11 +429,6 @@ pub async fn import(
     persist(db, candidate).await
 }
 
-/// Preview `spec`: compile it exactly as [`import`] does, with secret-named
-/// variables kept as `${NAME}` references, and write nothing. Answers the
-/// summary and `{preview, profile, source, notes, references, problems,
-/// replaces}`: the candidate as JSON, which a generation submits through its
-/// own `generated` door, citing the source commit.
 pub async fn preview(
     db: &LocalDb,
     hub: &dyn Hub,
@@ -679,8 +626,6 @@ mod tests {
         import(&db, &hub, &elsewhere).await.unwrap_err().to_string();
     }
 
-    /// Every table's row count and the whole inventory: what a write of any
-    /// kind would change.
     async fn snapshot(db: &LocalDb) -> (Vec<(String, i64)>, String) {
         let tables = db
             .query_all(
@@ -752,8 +697,6 @@ mod tests {
         assert!(said.contains("importing this would replace it"), "{said}");
     }
 
-    /// The dspark service reading two secrets: `HF_TOKEN` with no default and
-    /// `GITHUB_TOKEN` with an empty one, the latter set by an env file.
     fn secret_hub() -> FakeHub {
         let mut hub = hub();
         let raw =
@@ -805,7 +748,6 @@ mod tests {
         .await
         .unwrap();
 
-        // An import still needs a secret the compose file reads unset...
         let refusal = import(&db, &hub, &secret_spec()).await.unwrap_err();
         let ImportRefusal::Compile(needs) = &refusal else {
             panic!("{refusal}");
@@ -815,7 +757,6 @@ mod tests {
             "{refusal}"
         );
 
-        // ...where a preview carries it, and the env file's, as references.
         let before = snapshot(&db).await;
         let (said, data) = preview(&db, &hub, &secret_spec()).await.unwrap();
         assert_eq!(snapshot(&db).await, before, "a preview writes nothing");
@@ -837,7 +778,6 @@ mod tests {
         let shown = format!("{said}\n{data}");
         assert!(!shown.contains("ghp_filesecret456789"), "{shown}");
 
-        // A secret the caller gives is not echoed either.
         let given = {
             let mut spec = secret_spec();
             spec.env
@@ -851,7 +791,6 @@ mod tests {
         assert!(!shown.contains("hf_specsecret123456"), "{shown}");
         assert!(!shown.contains("ghp_filesecret456789"), "{shown}");
 
-        // The import itself interpolates as it always has.
         import(&db, &hub, &given).await.unwrap();
         let inventory = load_inventory(&db).await.unwrap();
         let written = &inventory.profiles[&"deepseek-v4-flash-vision-exp-fp8-vllm-x2".into()];
@@ -875,7 +814,6 @@ mod tests {
         let mut spec = secret_spec();
         spec.env
             .insert("HF_TOKEN".into(), "hf_specsecret123456".into());
-        // The same value under a name that is not a secret's.
         spec.env
             .insert("HF_HUB_OFFLINE".into(), "hf_specsecret123456".into());
         let before = snapshot(&db).await;
@@ -923,9 +861,6 @@ mod tests {
             "{problems:?}"
         );
 
-        // The candidate as given is refused by the inventory's own
-        // validation, which every write door (the generated one included)
-        // runs, and the refusal names no value.
         let profile: InferenceProfile = serde_json::from_value(data["profile"].clone()).unwrap();
         let write = |profile: InferenceProfile| {
             let mut records = Inventory::default();
@@ -946,7 +881,6 @@ mod tests {
             assert!(!format!("{said}\n{data}").contains(value));
         }
 
-        // Without the secret entries it validates and writes.
         let mut dropped = profile;
         let Engine::Container(container) = &mut dropped.engine else {
             unreachable!()

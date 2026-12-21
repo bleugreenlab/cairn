@@ -1,5 +1,3 @@
-//! The object-plane inventory is evidence from one enrolled link, never a
-//! fact carried over to its replacement.
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -303,9 +301,6 @@ impl Fleet {
             {
                 let jkt = proof_key_thumbprint(public_key);
                 if link.proof_jkt.as_deref() != Some(jkt.as_str()) {
-                    // Without a journal slot the key stays unregistered: no
-                    // grant can bind it, and this executor fetches from the
-                    // runner until it registers again.
                     link.proof_jkt = plane
                         .grant_events
                         .record_proof_key(&machine(entry), &jkt)
@@ -347,8 +342,6 @@ impl Fleet {
             {
                 let principal = machine(entry);
                 plane.grant_events.record_serve_report(&principal, events);
-                // A miss reported after opt-out says nothing about a store
-                // this runner still routes to.
                 let Some(mirror) = &mut link.mirror else {
                     return true;
                 };
@@ -415,8 +408,6 @@ impl Orchestrator {
             .replicate_object_commit(repository, commit);
     }
 
-    /// The fleet's inspections, each assigned mirror's carrying its grant
-    /// journal counters: the journal is the orchestrator's, not the fleet's.
     pub fn inspect_executors(
         &self,
         captured_at_unix_ms: u64,
@@ -446,7 +437,6 @@ impl Orchestrator {
         }
     }
 
-    /// Called by transport only after enrollment has authenticated the link.
     pub fn handle_object_mirror_message(
         &self,
         executor_id: &str,
@@ -457,8 +447,6 @@ impl Orchestrator {
             .handle_object_message(self, executor_id, generation, message)
     }
 
-    /// Announce opt-in after Ready, and refresh the entire keyset after rotation.
-    /// Seal-store I/O may block; callers on the transport use the blocking pool.
     pub fn refresh_object_mirror_assignments(&self, only: Option<(&str, u64)>) {
         let _refresh = self.fleet.object_mirror_refresh.lock().unwrap();
         let configured_mirrors = match self.fleet.object_mirror_settings.lock().unwrap().as_ref() {
@@ -494,8 +482,6 @@ impl Orchestrator {
             match settings.get(id).filter(|setting| setting.matches(entry)) {
                 Some(setting) => {
                     let Some(keys) = keys.as_ref() else {
-                        // A locked secret store is not an instruction to erase
-                        // a configured mirror's warm objects.
                         continue;
                     };
                     let caps = setting.caps;
@@ -539,8 +525,6 @@ impl Orchestrator {
                     if link.mirror.take().is_some() {
                         self.object_plane.clear_replication(id, entry.generation);
                     }
-                    // A prior assignment can have ended while this machine was
-                    // offline. Repeat the authoritative opt-out on its new link.
                     if !link.opt_out_sent {
                         link.opt_out_sent = entry
                             .sender
@@ -752,9 +736,6 @@ mod tests {
         );
     }
 
-    /// Opt-out ends routes and replication at once, but the revoked mirror's
-    /// flushed outcomes still reach the journal over the same generation.
-    /// A link that was never a mirror in its generation stays unheard.
     #[tokio::test]
     async fn an_opted_out_mirror_drains_its_reports_over_the_same_generation() {
         let dir = tempfile::tempdir().unwrap();
@@ -801,15 +782,11 @@ mod tests {
             1
         );
 
-        // A replacement link for the same machine was never assigned.
         let _mirror = attach(&orch.fleet, MIRROR);
         assert!(orch.handle_object_mirror_message(MIRROR, GENERATION, &report));
         assert_eq!(writer.drain().await, 0);
     }
 
-    /// An unchanged key is not registered twice, and a changed key that
-    /// finds the journal full stays unregistered, so it gets no route,
-    /// rather than waiting in memory for a slot.
     #[tokio::test]
     async fn proof_key_registration_needs_a_journal_slot_and_a_new_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -838,7 +815,6 @@ mod tests {
             ));
         };
         register(2);
-        // The only slot is taken; a repeat that needed one would unregister.
         register(2);
         assert_eq!(registered(), Some(proof_key_thumbprint(&[2; 32])));
 
@@ -906,7 +882,7 @@ mod tests {
         let mut writer = journal
             .writer(orch.db.local.clone(), orch.object_grant_issuer())
             .unwrap();
-        assert_eq!(writer.drain().await, 1); // Registration, not issuance.
+        assert_eq!(writer.drain().await, 1);
         let mut message = frame();
         let pending = orch
             .fleet

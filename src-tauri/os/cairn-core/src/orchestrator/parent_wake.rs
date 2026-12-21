@@ -3,12 +3,6 @@ use cairn_attention::runtime::{DeliveryOutcome, DeliveryRequest};
 use crate::orchestrator::{attention_push, Orchestrator};
 use cairn_core_base::storage::{run_db_blocking, LocalDb};
 
-/// The job a child issue's attention belongs to: its validated spawning node,
-/// whoever currently drives the parent issue, or its parent thread's live
-/// session. One rule, defined once in
-/// [`crate::orchestrator::wakes::coordinating_job_for_child`], so the direct
-/// parent-push path and the subscription path can never disagree about who owns
-/// a child.
 pub fn load_parent_job(db: &LocalDb, child_issue_id: &str) -> Result<Option<String>, String> {
     let child_issue_id = child_issue_id.to_string();
     run_db_blocking(move || async move {
@@ -23,8 +17,6 @@ pub fn load_parent_job(db: &LocalDb, child_issue_id: &str) -> Result<Option<Stri
     })
 }
 
-/// Queue a durable operator signal on the canonical spawning parent/coordinator
-/// without resuming it. Returns `true` only when a new distinct state was queued.
 pub(crate) async fn queue_passive_parent_push(
     db: &LocalDb,
     child_issue_id: &str,
@@ -58,22 +50,6 @@ pub(crate) async fn queue_passive_parent_push(
     Ok(true)
 }
 
-/// Persist one direct delivery and run its recipient: the attention engine's
-/// one way to hand a job a message.
-///
-/// One transaction in the recipient's owning database writes the message row
-/// under the request's message id and its `direct:` push, each only if absent,
-/// and settles the receipts the request carries when they live in that same
-/// database. The nudge runs only after the commit. Receipts that live in the
-/// private database while the recipient's job lives in a team database are
-/// settled right after; they are already bound to this message id, so a retry
-/// re-settles exactly this message and nothing is written twice.
-///
-/// A closed thread accrues nothing: dormancy is checked before anything is
-/// persisted, so reopening does not surface a backlog. A job that has never
-/// run normally takes the direct-message launch path. A request settlement
-/// instead queues a keyed direct even for a job with no run: a launch prompt
-/// cannot atomically retain its delivery receipt.
 pub(crate) async fn deliver_direct(
     orch: &Orchestrator,
     request: DeliveryRequest<'_>,
@@ -99,9 +75,6 @@ pub(crate) async fn deliver_direct(
                     .to_string(),
             );
         }
-        // With no push, the launch's own `user` event carries a person's thread
-        // message, so it records that message's delivery. Only the operator's
-        // message reactivates a goal; one nobody verified does not.
         let carried = request.operator_message_id.or(request.input_message_id);
         let resume = (carried.is_some() || request.reporter_uri.is_some()).then(|| {
             crate::execution::jobs::ResumeContext {
@@ -113,8 +86,6 @@ pub(crate) async fn deliver_direct(
                 ..Default::default()
             }
         });
-        // A message someone sent is theirs; one with no sender and no
-        // person's message behind it is Cairn's notice.
         let message = if request.sender.is_some() || carried.is_some() {
             crate::execution::jobs::ResumeMessage::authored(request.message)
         } else {
@@ -178,8 +149,6 @@ pub(crate) async fn deliver_direct(
                     &content,
                     urgency,
                     &message_id,
-                    // The operator trigger wins: it is the stronger claim, and
-                    // the two are never both set for one message.
                     operator
                         .as_deref()
                         .map(cairn_attention::push::DirectTrigger::Operator)
@@ -343,10 +312,6 @@ mod tests {
         assert_eq!(row, ("passive".to_string(), "state-b".to_string(), 1));
     }
 
-    /// The direct parent-push path takes the same recipient rule the
-    /// subscription path does. Nothing is persisted for a closed thread, so
-    /// reopening does not surface a backlog of pushes queued while it was
-    /// dormant.
     #[tokio::test]
     async fn a_closed_parent_thread_takes_no_passive_push_and_reopening_restores_it() {
         let db = migrated_db().await;
@@ -405,17 +370,11 @@ mod tests {
         assert!(load_parent_job(&db, "child").unwrap().is_none());
     }
 
-    /// Regression for CAIRN-1302: once the coordinator spawns a delegated
-    /// sub-task, that sub-task job shares the coordinator's `issue_id` and is
-    /// newer than the coordinator job. The wake target must remain the
-    /// coordinator's own job (`parent_job_id IS NULL`), not the sub-task job.
     #[tokio::test]
     async fn load_parent_job_ignores_delegated_sub_task_jobs() {
         let db = migrated_db().await;
         seed_parent_child(&db, "complete").await;
 
-        // Delegated sub-task job on the SAME issue as the coordinator, newer,
-        // with its own session and `parent_job_id` pointing at the coordinator.
         db.execute(
             "INSERT INTO jobs(id, project_id, issue_id, status, current_session_id, parent_job_id, created_at, updated_at)
              VALUES('subtask-job', 'p', 'parent', 'complete', 'session-subtask', 'parent-job', 9, 9)",
@@ -430,9 +389,6 @@ mod tests {
         );
     }
 
-    /// The recorded spawning job (`issues.parent_job_id`) is the wake target
-    /// directly — even when a newer coordinator-shaped job also sits on the
-    /// parent issue, which the recency-ordered fallback would otherwise pick.
     #[tokio::test]
     async fn load_parent_job_prefers_recorded_spawning_job() {
         let db = migrated_db().await;
@@ -453,10 +409,6 @@ mod tests {
         );
     }
 
-    /// A spawner that is still perfectly resumable but whose execution has been
-    /// superseded is no longer the wake target: the node driving the parent's
-    /// current execution is. Resumability alone — all this path used to check —
-    /// keeps a retired coordinator receiving children it no longer owns.
     #[tokio::test]
     async fn load_parent_job_drops_a_spawner_whose_execution_was_superseded() {
         let db = migrated_db().await;
@@ -486,8 +438,6 @@ mod tests {
         );
     }
 
-    /// When the recorded spawner is no longer resumable (failed / no session),
-    /// resolution falls back to the coordinator job on the parent issue.
     #[tokio::test]
     async fn load_parent_job_edge_falls_back_when_spawner_unresumable() {
         let db = migrated_db().await;

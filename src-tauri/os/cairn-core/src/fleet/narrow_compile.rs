@@ -1,18 +1,3 @@
-//! Which of an agent's ad hoc Rust compiles are provably the narrow memory
-//! class.
-//!
-//! An agent's batch item is learned under its own command identity
-//! (`resource_profiles::ad_hoc_identity`), and until that identity has measured
-//! itself it is priced on its command class's suite, whose stand-in is the
-//! largest compile the class has run: a cairn-core build (cairn/8490). A
-//! compile that selects only crates whose test build provably reaches none of
-//! the heavy crates is placed and learned under the narrow class suite instead
-//! (`class:<class>:narrow`), which stands on what narrow compiles measured.
-//! The proof is the one a configured check's related run gets
-//! (`narrowMemoryClass` in docs/checks.md): the project's declaration, judged
-//! against the crate graph of the commit the batch runs at. Anything not
-//! provable keeps the heavy class.
-
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -24,8 +9,6 @@ use cairn_fleet::check_declaration::CompileClosure;
 
 use cairn_fleet::check_declaration::item_command;
 
-/// Flags of a selecting compile that take a value and do not change which
-/// workspace crates it builds.
 const VALUED_FLAGS: &[&str] = &[
     "--test",
     "--bin",
@@ -39,7 +22,6 @@ const VALUED_FLAGS: &[&str] = &[
     "--target-dir",
     "--message-format",
     "--color",
-    // nextest's, which `bun run test:rust` hands its arguments to.
     "-E",
     "--filterset",
     "--filter-expr",
@@ -52,8 +34,6 @@ const VALUED_FLAGS: &[&str] = &[
     "--run-ignored",
 ];
 
-/// Flags of a selecting compile that take no value and do not change which
-/// workspace crates it builds.
 const SWITCHES: &[&str] = &[
     "--lib",
     "--bins",
@@ -80,8 +60,6 @@ const SWITCHES: &[&str] = &[
     "--ignore-default-filter",
 ];
 
-/// The manifests a selecting compile may name: the workspace's, from the
-/// repository root or from the workspace root.
 const WORKSPACE_MANIFESTS: &[&str] = &[
     "src-tauri/Cargo.toml",
     "./src-tauri/Cargo.toml",
@@ -94,20 +72,6 @@ enum Selection {
     Workspace,
 }
 
-/// The workspace packages a Rust compile selects, when the command
-/// is provably that one compile of exactly them: `cargo build`, `cargo test`,
-/// `cargo check`, `cargo clippy`, or `bun run test:rust` (its targeted form, which builds what
-/// it selects and prepares the app's prerequisites only for a build that
-/// reaches the app crate).
-///
-/// `None` for anything else: a line that is not one literal command (a second
-/// command after `&&`, `;` or a pipe, a substitution, a variable, an
-/// environment assignment other than a literal build-jobs count), no package or workspace selection,
-/// `--exclude`, a release or other profile, a toolchain override, a manifest
-/// that is not the workspace's, a package spec that is not a plain name, or
-/// any flag this does not know to leave the build's crates alone. Everything
-/// after a bare `--` belongs to the test binary (or clippy's lints) and is not
-/// read.
 fn selection(command: &str) -> Option<Selection> {
     let command = command.trim();
     let workspace_command = command.strip_prefix("cd src-tauri &&");
@@ -148,7 +112,6 @@ fn selection(command: &str) -> Option<Selection> {
             break;
         }
         if !word.starts_with('-') {
-            // A test-name filter.
             continue;
         }
         let (flag, attached) = match word.split_once('=') {
@@ -193,10 +156,6 @@ fn selection(command: &str) -> Option<Selection> {
     }
 }
 
-/// The packages each item selects, index-aligned with `items`: `None` for an
-/// item whose identity its submitter set (a configured check carries its own
-/// split), whose command is not one plain selecting compile, or that is a
-/// shell item with positional arguments its text does not show.
 fn selections(items: &[ProcessBatchItem]) -> Vec<Option<Selection>> {
     items
         .iter()
@@ -211,8 +170,6 @@ fn selections(items: &[ProcessBatchItem]) -> Vec<Option<Selection>> {
         .collect()
 }
 
-/// Each item's compile closure verdict at the tree of `snapshot`, index-aligned with
-/// `items`.
 pub(super) fn classify(
     items: &[ProcessBatchItem],
     declaration: &NarrowMemoryClass,
@@ -232,10 +189,6 @@ pub(super) fn classify(
         .collect()
 }
 
-/// Each item's memory class, index-aligned with `items`, for a batch that runs
-/// at `commit`, read from the project's store at `store`. Every item is unprovable
-/// when none selects packages or the workspace (and then nothing is read), when there is no
-/// store, or when the commit's tree cannot be read.
 pub(super) async fn batch_compile_closures(
     jj: cairn_core_base::jj::JjEnv,
     store: Option<&Path>,
@@ -394,7 +347,6 @@ mod tests {
         }
     }
 
-    /// rust-tests' declaration, as `.cairn/config.yaml` states it.
     fn declaration() -> NarrowMemoryClass {
         NarrowMemoryClass {
             excludes_crates: vec!["cairn-core".into(), "cairn".into()],
@@ -402,11 +354,6 @@ mod tests {
         }
     }
 
-    /// cairn/8582 (report #902): `bun run test:rust -p cairn-config` waited on
-    /// bbs for cairn-core's prior although its build never compiles
-    /// cairn-core. Against the real workspace's graph, a selection is narrow
-    /// only when its test build avoids the heavy crates and selects no crate
-    /// whose own tests need the app's prerequisites.
     #[test]
     fn an_ad_hoc_compile_is_narrow_only_when_its_selection_avoids_the_heavy_crates() {
         let fixture = crate::execution::inputs::fixtures::real_workspace();
@@ -424,9 +371,7 @@ mod tests {
         }
         for heavy in [
             "cargo test -p cairn-core --lib",
-            // Downstream of cairn-core.
             "bun run test:rust -p cairn-resources --lib",
-            // A narrow crate beside a heavy one.
             "cargo test -p cairn-common -p cairn-core",
             "cargo test --workspace",
             "cargo build -p cairn-core",
@@ -439,7 +384,6 @@ mod tests {
             );
         }
         for unknown in [
-            // Its own tests need the app's prerequisites.
             "cargo test -p cairn-vcs",
             "cargo test -p cairn-workspace-hack",
             "cargo test -p no-such-crate",
@@ -451,8 +395,6 @@ mod tests {
             assert_eq!(class_of(unknown), CompileClosure::Unprovable, "{unknown}");
         }
 
-        // An item whose submitter named its identity is a configured check,
-        // whose own declaration splits it.
         let configured = ProcessBatchItem {
             stop_grace_ms: None,
             command_resource_identity: Some(
@@ -464,7 +406,6 @@ mod tests {
             ),
             ..item("cargo test -p cairn-common")
         };
-        // A shell item whose positional arguments the text does not show.
         let positional = ProcessBatchItem {
             stop_grace_ms: None,
             args: vec![
@@ -487,7 +428,6 @@ mod tests {
             ]
         );
 
-        // No graph, no proof.
         let treeless = TreeSnapshot::empty();
         assert_eq!(
             classify(

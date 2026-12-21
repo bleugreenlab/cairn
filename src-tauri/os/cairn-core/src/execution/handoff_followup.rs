@@ -1,219 +1,24 @@
-//! The steers a recipe agent node gets when a work turn ends without its
-//! declared terminal artifact (cairn/8038, cairn/9130).
-//!
-//! A recipe node's contract is its terminal artifact: `create-pr` for a
-//! builder, `plan` for a planner. A completed work turn that leaves it
-//! unwritten derives the node Blocked (`execution::missing_output`), and on its
-//! own that parks the node until a person notices, while its last message may
-//! claim the opposite. cairn/8028's builder said "I've written the PR artifact"
-//! and had not; it sat for forty minutes until the operator asked.
-//!
-//! This seam is the node-level twin of the delegated task's missing-`return`
-//! follow-up (`execution::delegation::runtime::return_followup`). The first
-//! such turn end queues a system steer that states the fact, names the call,
-//! and says how to end a turn early without being reported: ask through
-//! `cairn:~/questions`, wait through `waitFor` or `cairn:~/wakes`. What a later
-//! work turn that saw the steer and still ended without the artifact means
-//! depends on how it ended:
-//!
-//! - It moved the node's branch head: the node is working in steps, and is
-//!   steered again (the continue steer).
-//! - It was cut off mid-work (the watchdog, a runner outage, a provider
-//!   interrupt): the cut is not the node's choice, and it is steered again in
-//!   the words every cut surface uses (`messages::cut_turn`). A first miss that
-//!   was a cut gets those words instead of the reminder.
-//! - Neither: the node stopped with nothing in flight. It is marked idle
-//!   without handoff (`quiet`) and its parent is told.
-//!
-//! Re-steers are bounded: after [`RESTEER_CAP`] of them the next such turn end
-//! marks the node too, as `progress_cap` or `cut`. Nothing resumes a marked
-//! node automatically. The difference from the task path is the final miss: a
-//! task fails so its waiting parent resumes, but failing a recipe node would
-//! cascade through its execution, so the node stays Blocked and resumable and
-//! the fact is surfaced instead.
-//!
-//! Progress is read as the branch head now against the head recorded with the
-//! latest steer. The head is read before the settlement's write, never inside
-//! it, and only for a node with its own branch; a head that cannot be read
-//! counts as no progress, so a failure falls toward telling the parent.
-//!
-//! Every fact lives on the job row (`handoff_followup_turn_id`,
-//! `handoff_followup_head`, `handoff_followup_nudges`, `handoff_unwritten_at`,
-//! `handoff_unwritten_reason`) and each steer is written in the same
-//! transaction as the row update that claims it, conditional on the turn the
-//! previous steer recorded, so a restart or a replayed turn end can neither
-//! repeat a steer nor surface a node that was never asked.
-//!
-//! ## Who owes one
-//!
-//! A top-level recipe node (`recipe_node_id` set, no `parent_job_id`) on an
-//! unresolved issue whose status derives Blocked on a missing output, through
-//! the same rule the sweep and the node summary read. Delegated tasks have
-//! their own `return` follow-up, calls and workflows are one-shot and reaped,
-//! and a thread has no output contract, so none of them reach this.
-//!
-//! A submission-gated node (`jobs.submission_gate`) owes its handoff by head,
-//! not by artifact: a turn end owes one exactly when its logical head is not
-//! its current submission's head and no publication of its PR is in flight,
-//! whatever its status derives. The episode is the same, with the head the
-//! node owes as its progress signal. A new submission ends the episode
-//! (`merge_requests::submission`), and each episode's steers are keyed by the
-//! submission generation it began under, so the next unsubmitted head is asked
-//! afresh.
-//!
-//! ## Self-suspended work is left alone
-//!
-//! A turn that yielded (a `waitFor`, a held batch, a provider hold), failed, or
-//! was stopped by the operator did not end its work and owes nothing. Neither
-//! does a node that something durable will wake: an unanswered question or
-//! permission request, a pending wait, an undelivered queued message, a
-//! detached run batch still parked or running (its settlement queues the owed
-//! notice that resumes the node, or answers its parked call inline; the status
-//! derivation already keeps the job running for every such batch except one
-//! whose call captured it inline, so that is the shape this arm meets), a result Cairn owes it that no turn has
-//! carried yet (a detached batch's, or a suspended call's whose turn had
-//! ended), or a sub-task that has started and is still open. A sub-task that never started does not count: the standard
-//! recipe mints the builder's review task `pending` at launch, and it waits on
-//! the builder, not the other way round. The node summary and census read the
-//! same predicate ([`will_wake_by_itself`]), so they never say "nothing resumes
-//! it" about a node this leaves alone.
-//!
-//! A wake the agent armed itself through `cairn:~/wakes` counts while its
-//! trigger can still fire, judged from the fact that fires it
-//! ([`armed_wake_outstanding`]): a checks subscription while the watched node's
-//! current turn-end wave is in flight (or, on one check request, while that
-//! request is open), a terminal subscription while the terminal is live, a
-//! rebuild subscription until it fires (it is deleted when it does). So does
-//! the one-shot settle wake a checks wait that resolved `not_placed` hands the
-//! node, the one system-created row of that shape. Nothing else counts. Every
-//! node holds standing system-created `peer` and `user` rows, a muted row
-//! wakes nobody, and a row whose trigger is spent is exactly the forty-minute
-//! silence this module exists to break: its mere presence must not turn the
-//! follow-up off. Kinds only a thread arms (schedules, condition SQL,
-//! measures) never reach here.
-//!
-//! A check request the node filed itself (`write cairn:~/checks`) and that has
-//! not reached a terminal state counts too: filing arms its requester the
-//! one-shot settle wake above, and its outcome wakes the requester when it
-//! settles whether or not anything waits on it
-//! (`execution::checks::requests::delivery`). The predicate asks the request
-//! row directly, so it holds even before the wake row is read. Only the
-//! requested cadence does; the cadences' own requests report through their
-//! cadence, and the handoff-cadence lanes are filed by writing the artifact
-//! this module is about, so they never apply.
-//!
-//! A node with a child issue still being worked owes nothing either: an
-//! unresolved child whose canonical execution is running, paused or held behind
-//! an `after` gate (or whose authored next attempt is still held at `pending`),
-//! and whose attention routes to this node
-//! ([`live_child_routed_here`], through the same gate-owner walk the child's
-//! notices take). A coordinator ends many clean turns while its children build,
-//! and the child's review or settlement is what resumes it. A child resting
-//! Idle for its coordinator's review still counts: its review notice has
-//! already reached the coordinator, and what the coordinator owes next is that
-//! review, not a submission. A child with no execution, or a resolved one, does
-//! not count, so the merge of the last live child leaves the coordinator owing
-//! its handoff at its next turn end.
-//!
-//! A profile generation's agent that ended its turn while its draft's trial
-//! (its verification) runs owes nothing either: the trial's settlement wakes
-//! it with what to do next. That fact lives in the private database, so it is
-//! asked before the owning database's predicate ([`trial_running`]).
-//!
-//! ## Two halves of "wakes by itself"
-//!
-//! The predicate is the union of two different facts. What the job *awaits*
-//! (a wait, a question, a permission, a started sub-task, a detached batch, a
-//! check request of its own, an armed wake, a live child issue) is work outside its turn whose own settlement wakes
-//! it, however long that takes. What Cairn *owes* it and has not carried yet (a
-//! queued message, an owed result) is a delivery that should resume it now.
-//! For a turn end both mean the same thing, so [`will_wake_by_itself`] reads
-//! them together. They part ways once time has passed: an owed delivery still
-//! uncarried long after it was due is a symptom, not a reason to wait.
-//!
-//! ## A yielded head nothing drives
-//!
-//! The same facts answer the converse question about a suspended job: a
-//! self-suspended head turn must have something that will continue it. Either
-//! the job still awaits something, a successor turn has started, a launch is
-//! in flight, or the yield is under a recorded intentional disposition (an
-//! active hold, an operator stop or park, a terminal job). A head that has
-//! none of these [`STRANDED_YIELD_SECS`] after the thing it waited on settled
-//! is stranded: cairn/9072's batch permission was denied, its
-//! `permission_response` successor was minted two seconds later, and that
-//! successor sat pending for an hour and a half with its run still live.
-//!
-//! [`stranded_yielded_heads`] reads that shape, a pending successor that never
-//! started counting the same as none, and [`sweep_stranded_yields`] records
-//! each episode once as a `yielded_head_stranded` runner event naming the
-//! predecessor and successor turns, so a metric can count them. It is
-//! detection only: nothing here starts, wakes, or replays anything, because a
-//! blanket continuation from this vantage could rerun work whose outcome is
-//! unknown. A watchdog-cut turn (`interrupted`, cairn/9108) is not a yield and
-//! never reaches it.
-//!
-//! ## Open work after the handoff
-//!
-//! A node outside the submission contract that wrote its artifact and then
-//! took on work it left open owes that work ([`Owed::OpenWork`]): its todos
-//! still open whose last update is later than its newest artifact version. A
-//! stale list left from before the handoff never counts. Writing a new version
-//! of the artifact ends the episode ([`artifact_written_conn`]), so each
-//! version is judged afresh.
-//!
-//! ## After the turn end: the dead-air clock (tenet 1548)
-//!
-//! A turn end that owed nothing yet, because something durable was going to
-//! wake the node, is settled again once that thing has settled without a
-//! turn: the dead-air sweep (`orchestrator::lifecycle::dead_air`) re-runs this
-//! same settlement ([`settle_from_sweep`]) for a node idle past
-//! `execution::dead_air::DEAD_AIR_SETTLE_SECS`. The conditional updates make
-//! the two callers safe against each other. Everything after the mark (the
-//! escalation ladder, the operator fallback, the pauses that hold it) belongs
-//! to `execution::dead_air`.
-
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, RowExt};
 use cairn_db::storage::QueryConn as _;
 use cairn_db::turso::params;
 
-/// What a turn end did about a recipe node's missing terminal artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MissingHandoff {
-    /// Nothing is owed, or nothing is owed yet: the node is not blocked on its
-    /// output after a turn that ended its work, it is waiting on something of
-    /// its own, or it was already surfaced.
     NotOwed,
-    /// The first steer was queued against the turn that just ended.
     Asked,
-    /// A work turn that saw a steer ended without the artifact, but it moved
-    /// the branch or was cut off, and the cap is not reached: it was steered
-    /// again.
     Continued,
-    /// The steer is out, and no work turn that saw it has ended yet. A replay
-    /// of the turn end that sent it lands here too.
     AwaitingReply,
-    /// A work turn that saw a steer also ended without the artifact, and it is
-    /// not steered again. The node is now marked idle without handoff and its
-    /// parent is owed the fact.
     Unhanded(UnhandedNode),
 }
 
-/// How many times a node is steered again after its first steer (the first
-/// steer is not counted), continue and cut steers sharing one budget, before
-/// the next miss tells its parent.
 pub(crate) const RESTEER_CAP: i64 = 3;
 
-/// Why a node was marked idle without handoff (`jobs.handoff_unwritten_reason`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnwrittenReason {
-    /// A turn that saw a steer ended with no new commits and nothing it waits
-    /// on.
     Quiet,
-    /// Its turns kept being cut off mid-work past the cap.
     Cut,
-    /// It kept committing past the cap without handing off.
     ProgressCap,
 }
 
@@ -226,8 +31,6 @@ impl UnwrittenReason {
         }
     }
 
-    /// The stored value; a row marked before reasons were stored reads as
-    /// `quiet`, the only way a node was marked then.
     pub fn from_stored(value: Option<&str>) -> Self {
         match value {
             Some("cut") => Self::Cut,
@@ -237,22 +40,15 @@ impl UnwrittenReason {
     }
 }
 
-/// A node just marked idle without handoff, as its parent hears of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnhandedNode {
     pub(crate) issue_id: String,
     pub(crate) issue_uri: String,
     pub(crate) node_uri: String,
-    /// The work turn that ended without the artifact after the last steer. One
-    /// episode is one turn, so this is the push's fingerprint.
     pub(crate) turn_id: String,
     pub(crate) reason: UnwrittenReason,
 }
 
-/// Settle a recipe node's turn end that may have left its terminal artifact
-/// unwritten. Call after the turn end's recompute, which is what derives the
-/// missing output Blocked, and before the idle flush, which delivers the steer
-/// this may queue.
 pub fn settle_missing_handoff(
     orch: &Orchestrator,
     job_id: &str,
@@ -261,8 +57,6 @@ pub fn settle_missing_handoff(
     settle_with(orch, job_id, run_id, HeadSource::Branch)
 }
 
-/// [`settle_missing_handoff`] with the branch head given rather than read, so
-/// a test can say whether the turn moved it.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn settle_missing_handoff_at_head(
     orch: &Orchestrator,
@@ -279,7 +73,6 @@ pub fn settle_missing_handoff_at_head(
 }
 
 enum HeadSource {
-    /// Read the node's own branch through the version-control store.
     Branch,
     #[cfg(any(test, feature = "test-utils"))]
     Given(Option<String>),
@@ -308,10 +101,6 @@ fn settle_with(
         let gated = cairn_db::storage::pr_submissions::job_is_gated(&db, &job_id)
             .await
             .map_err(|e| e.to_string())?;
-        // The head is read before the write and never inside it, and only for
-        // a node that may owe its handoff: every other turn end skips the
-        // version-control read. A gated node's head is its logical head, the
-        // one its submissions are judged against.
         let head = match head {
             #[cfg(any(test, feature = "test-utils"))]
             HeadSource::Given(head) => head,
@@ -338,10 +127,6 @@ fn settle_with(
     })
 }
 
-/// Settle node `job_id` again from the dead-air sweep, against the run its
-/// latest work turn ran on: the same settlement a turn end makes, re-run once
-/// the thing that excused that turn end has settled. `None` when the node has
-/// no work turn with a run.
 pub(crate) fn settle_from_sweep(
     orch: &Orchestrator,
     job_id: &str,
@@ -368,10 +153,6 @@ pub(crate) fn settle_from_sweep(
     }
 }
 
-/// Whether a run request (`cairn://requests`) filed from one of job `job_id`'s
-/// runs is still open: its settlement wakes the filer. Requests are
-/// install-local, kept in the private database `private`, while the job's
-/// runs live in its owning database `owning`, so the two are asked apart.
 pub(crate) async fn run_request_open(
     private: &cairn_core_base::storage::LocalDb,
     owning: &cairn_core_base::storage::LocalDb,
@@ -404,11 +185,6 @@ pub(crate) async fn run_request_open(
     Ok(false)
 }
 
-/// Whether job `job_id` is a node the settlement may steer and that has a
-/// branch of its own to read progress from. A branchless job resolves to the
-/// project's default branch, which moves with every merge, so it never reads
-/// as having made progress. An idle node may owe work it opened after its
-/// handoff, so one with open todos is read too.
 async fn may_owe_handoff(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
@@ -430,8 +206,6 @@ async fn may_owe_handoff(
     .map_err(|error| error.to_string())
 }
 
-/// The commit run `run_id`'s job branch points at now, or `None` when it
-/// cannot be read.
 async fn branch_head(orch: &Orchestrator, run_id: &str) -> Option<String> {
     match crate::runs::branch::resolve_current_for_run(orch, run_id).await {
         Ok(resolution) => Some(resolution.commit_id),
@@ -442,8 +216,6 @@ async fn branch_head(orch: &Orchestrator, run_id: &str) -> Option<String> {
     }
 }
 
-/// Whether job `job_id`'s agent runs an open profile generation whose draft's
-/// verification is still running: its settlement wakes the agent.
 pub(crate) async fn trial_running(
     private: &cairn_core_base::storage::LocalDb,
     job_id: &str,
@@ -462,9 +234,6 @@ pub(crate) async fn trial_running(
         .map_err(|error| error.to_string())
 }
 
-/// The key of the episode's `nudge`th steer (1-based). The first keeps the
-/// unnumbered key steers had before they were numbered, so a node steered
-/// then still reads its steer as seen.
 fn steer_idempotency_key(job_id: &str, nudge: i64) -> String {
     if nudge <= 1 {
         format!("handoff-followup:{job_id}")
@@ -473,18 +242,12 @@ fn steer_idempotency_key(job_id: &str, nudge: i64) -> String {
     }
 }
 
-/// What a node owes at a turn end.
 pub(crate) enum Owed {
-    /// Its declared terminal artifact, by output name when it has one.
     Artifact(Option<String>),
-    /// A submission of its logical head `head`; `submitted` is the current
-    /// submission's head and generation, if any.
     Submission {
         head: String,
         submitted: Option<(String, i64)>,
     },
-    /// Work it took on after writing its artifact `name` (at `written_at`)
-    /// and left open: `open` todos updated since that version.
     OpenWork {
         name: String,
         written_at: i64,
@@ -493,7 +256,6 @@ pub(crate) enum Owed {
 }
 
 impl Owed {
-    /// What the dead-air telemetry calls this debt.
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Artifact(_) => "artifact",
@@ -502,9 +264,6 @@ impl Owed {
         }
     }
 
-    /// The gerund phrase for what the turn ended without, the past participle
-    /// for what the node has not done, the verb for doing it, and the exact
-    /// call that does it.
     fn phrases(&self) -> (String, String, &'static str, String) {
         match self {
             Self::Artifact(name) => {
@@ -568,9 +327,6 @@ impl Owed {
         }
     }
 
-    /// The key of the episode's `nudge`th steer. A gated node's episode is
-    /// scoped to the submission generation it began under, because a new
-    /// submission ends the episode and the next one starts its steers over.
     fn key(&self, job_id: &str, nudge: i64) -> String {
         match self {
             Self::Artifact(_) => steer_idempotency_key(job_id, nudge),
@@ -579,7 +335,6 @@ impl Owed {
                 steer_idempotency_key(job_id, nudge),
                 submitted.as_ref().map_or(0, |(_, generation)| *generation)
             ),
-            // Each artifact version starts its own episode.
             Self::OpenWork { written_at, .. } => {
                 format!("{}:w{written_at}", steer_idempotency_key(job_id, nudge))
             }
@@ -599,9 +354,6 @@ fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
-/// The first steer. It states the fact first, because the node's own last
-/// message may have claimed the opposite, then the exact call, then how to end
-/// a turn early without being reported, then what happens if it is ignored.
 pub(crate) fn reminder_text(owed: &Owed) -> String {
     if let Owed::OpenWork {
         name,
@@ -645,8 +397,6 @@ pub(crate) fn reminder_text(owed: &Owed) -> String {
     )
 }
 
-/// The steer for a turn that committed since the last steer but still did not
-/// hand off: re-steer `n` of [`RESTEER_CAP`].
 pub(crate) fn continue_text(owed: &Owed, n: i64) -> String {
     let (_, not_done, _, _) = owed.phrases();
     format!(
@@ -658,8 +408,6 @@ pub(crate) fn continue_text(owed: &Owed, n: i64) -> String {
     )
 }
 
-/// The steer for a turn cut off mid-work before the handoff: the cut is named
-/// in the words every cut surface uses.
 pub(crate) fn cut_text(owed: &Owed, cuts: &cairn_db::job_head::CutTurns) -> String {
     let (_, not_done, act, call) = owed.phrases();
     format!(
@@ -669,9 +417,6 @@ pub(crate) fn cut_text(owed: &Owed, cuts: &cairn_db::job_head::CutTurns) -> Stri
     )
 }
 
-/// What job `?1` awaits: work outside its turn whose own settlement wakes it.
-/// Each arm is a fact the node is waiting on, never a guess about whether it
-/// is still working.
 static AWAITED_ARMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "(EXISTS (SELECT 1 FROM agent_waits WHERE job_id = ?1 AND state IN ('pending', 'resolving'))
@@ -694,9 +439,6 @@ static AWAITED_ARMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     )
 });
 
-/// What Cairn owes job `?1` and has not carried yet: delivery resumes it. An
-/// owed-result notice counts while it is inside the horizon (`?2`, its
-/// earliest `created_at`) the delivery path still carries it in.
 static UNDELIVERED_ARMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let owed = crate::messages::side_channel::OWED_RESULT_SOURCE_KINDS
         .map(|kind| format!("'{kind}'"))
@@ -708,7 +450,6 @@ static UNDELIVERED_ARMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(
     )
 });
 
-/// Something durable that will wake the job by itself: either half.
 static SELF_SUSPENDED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT 1 WHERE {} OR {} LIMIT 1",
@@ -727,8 +468,6 @@ fn notice_cutoff(now: i64) -> i64 {
     now - crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS
 }
 
-/// Whether something durable will wake job `job_id` by itself, so a turn that
-/// ended without its handoff is not the end of the story.
 pub(crate) async fn will_wake_by_itself(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -736,7 +475,6 @@ pub(crate) async fn will_wake_by_itself(
     will_wake_by_itself_at(conn, job_id, chrono::Utc::now().timestamp()).await
 }
 
-/// [`will_wake_by_itself`] judged at `now`.
 pub(crate) async fn will_wake_by_itself_at(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -753,8 +491,6 @@ pub(crate) async fn will_wake_by_itself_at(
     awaited_beyond_its_rows(conn, job_id).await
 }
 
-/// The awaited facts the arms cannot spell in SQL: an armed wake whose trigger
-/// can still fire, and a live child issue whose attention routes to the job.
 async fn awaited_beyond_its_rows(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -762,11 +498,6 @@ async fn awaited_beyond_its_rows(
     Ok(armed_wake_outstanding(conn, job_id).await? || live_child_routed_here(conn, job_id).await?)
 }
 
-/// The unresolved child issues of job `?1`'s issue with a live attempt: a
-/// canonical execution running, paused or held behind an `after` gate, or an
-/// authored next attempt still held at `pending`, which is how a hold filed as
-/// a new attempt stands until release. Whether each child's attention routes
-/// to the job is judged per row afterwards.
 const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
     "SELECT child.id FROM jobs me
        JOIN issues child ON child.parent_issue_id = me.issue_id
@@ -783,9 +514,6 @@ const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
       ORDER BY child.id"
 );
 
-/// Whether job `job_id` has a child issue still being worked whose notices
-/// (its questions, its review, its settlement) reach the job: the routing the
-/// child's own facts use, so this never exempts a node the child would not wake.
 pub(crate) async fn live_child_routed_here(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -810,9 +538,6 @@ pub(crate) async fn live_child_routed_here(
     Ok(false)
 }
 
-/// Whether job `job_id` awaits something whose settlement wakes it: the
-/// awaited half of [`will_wake_by_itself`], with the armed wakes and live
-/// children.
 pub(crate) async fn awaits_something(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -827,8 +552,6 @@ pub(crate) async fn awaits_something(
     awaited_beyond_its_rows(conn, job_id).await
 }
 
-/// Whether Cairn owes job `job_id` a delivery it has not carried yet: the
-/// undelivered half of [`will_wake_by_itself`].
 async fn owes_delivery(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -843,39 +566,24 @@ async fn owes_delivery(
         .is_some())
 }
 
-/// How long a self-suspended head may stand with nothing driving it, counted
-/// from when the last thing it waited on settled, before it reads stranded.
-/// Every owner that continues a yield (a wait's resolver, an answered
-/// permission's successor driver, the idle flush, a hold's release) acts well
-/// inside this; it is also the checkpoint the continuation-miss metric uses.
 pub(crate) const STRANDED_YIELD_SECS: i64 = 600;
 
-/// The runner event one stranded episode records, once per predecessor turn.
 pub(crate) const STRANDED_YIELD_EVENT: &str = "yielded_head_stranded";
 
-/// One self-suspended head turn that nothing is continuing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StrandedYield {
     pub(crate) job_id: String,
-    /// The yielded turn: the job's head, or the predecessor of its head.
     pub(crate) predecessor_turn_id: String,
     pub(crate) yield_reason: String,
     pub(crate) run_id: Option<String>,
     pub(crate) run_status: Option<String>,
     pub(crate) run_exit_reason: Option<String>,
-    /// The pending successor heading the job, minted and never started; `None`
-    /// when no successor was minted at all.
     pub(crate) successor_turn_id: Option<String>,
-    /// When the last thing the head waited on settled: the yield itself, the
-    /// successor's minting, a permission answer, or a wait's resolution.
     pub(crate) owed_since: i64,
-    /// A queued message or owed result stands undelivered beside it.
     pub(crate) undelivered: bool,
 }
 
 impl StrandedYield {
-    /// The predecessor run's ending, which separates a continuation lost while
-    /// its process lived (cairn/9072's shape) from one lost with its process.
     pub(crate) fn exit_class(&self) -> String {
         match (&self.run_status, &self.run_exit_reason) {
             (None, _) => "no_run".to_string(),
@@ -885,10 +593,6 @@ impl StrandedYield {
     }
 }
 
-/// Every non-terminal job whose head is a self-suspended turn, or a pending
-/// successor of one, with no started successor, no running turn, no active
-/// hold, and no operator stop or park on it. What it awaits and when it became
-/// owed are judged per row afterwards.
 static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     let reasons = crate::messages::delivery::SELF_SUSPEND_REASONS
         .map(|reason| format!("'{reason}'"))
@@ -925,9 +629,6 @@ static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLoc
     )
 });
 
-/// The self-suspended heads in `db` that nothing has continued for
-/// [`STRANDED_YIELD_SECS`]. `claimed` is the set of jobs with a launch in
-/// flight, held in memory, so it is passed in.
 pub(crate) async fn stranded_yielded_heads(
     db: &cairn_core_base::storage::LocalDb,
     claimed: &std::collections::HashSet<String>,
@@ -969,8 +670,6 @@ pub(crate) async fn stranded_yielded_heads(
     .await
 }
 
-/// Record each stranded episode once, as a runner event keyed by its
-/// predecessor turn, and return the ones recorded now.
 pub(crate) async fn record_stranded_yields(
     db: &cairn_core_base::storage::LocalDb,
     runner_incarnation: &str,
@@ -1016,9 +715,6 @@ pub(crate) async fn record_stranded_yields(
     Ok(recorded)
 }
 
-/// The periodic pass: this host's private database, after this process's
-/// restart resume has had its chance, the same scope and gate as the other
-/// stranded-work sweeps. Observation only.
 pub(crate) async fn sweep_stranded_yields(orch: &Orchestrator) -> usize {
     if !orch.restart_resume_boot_pass_over() {
         return 0;
@@ -1060,10 +756,6 @@ pub(crate) async fn sweep_stranded_yields(orch: &Orchestrator) -> usize {
     recorded.len()
 }
 
-/// The unmuted wakes armed for job `job_id`: the ones its agent made, and the
-/// one-shot condition wake a `not_placed` checks wait left it (`?2`, its
-/// `created_by`). The standing system rows are neither. The `(job_id, state)`
-/// index serves it.
 const ARMED_WAKES_SQL: &str = "SELECT id, job_id, source_kind, source_ref, fact_kinds_json, state,
             mute_until_kind, mute_until_ref, created_by, created_at, updated_at,
             one_shot, match_phrase
@@ -1080,9 +772,6 @@ pub(crate) fn quoted(states: &[&str]) -> String {
         .join(", ")
 }
 
-/// A node's current turn-end wave is still in flight: its lanes have not all
-/// settled, so the settled-checks edge that fires a subscription on them is
-/// still to come. The run queue's own reading of an active attempt.
 pub(crate) static WAVE_IN_FLIGHT_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         format!(
@@ -1093,8 +782,6 @@ pub(crate) static WAVE_IN_FLIGHT_SQL: std::sync::LazyLock<String> =
         )
     });
 
-/// A check request, by its number (`?2`) or its id (`?3`), has not settled,
-/// so its settlement wake is still to come.
 static REQUEST_OPEN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "SELECT 1 FROM check_requests r JOIN projects p ON p.id = r.project_id
@@ -1103,8 +790,6 @@ static REQUEST_OPEN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(
     )
 });
 
-/// Whether a wake armed for job `job_id` is still owed: some active armed
-/// subscription whose trigger can still fire.
 pub(crate) async fn armed_wake_outstanding(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1131,7 +816,6 @@ pub(crate) async fn armed_wake_outstanding(
     Ok(false)
 }
 
-/// Whether the fact that fires `subscription` is still to come.
 async fn trigger_can_fire(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1158,8 +842,6 @@ async fn trigger_can_fire(
     Ok(false)
 }
 
-/// Whether the checks at `uri` are still to settle: one check request that is
-/// still open, or a node's `/checks` whose turn-end wave is in flight.
 async fn checks_unsettled(
     conn: &cairn_core_base::storage::TrackedConnection,
     uri: &str,
@@ -1197,9 +879,6 @@ async fn checks_unsettled(
         .is_some())
 }
 
-/// A rebuild subscription still exists only until it fires. One waiting on an
-/// issue can never fire if that issue was closed without merging, or if it is
-/// the subscriber's own issue, whose merge waits on the very handoff missing.
 async fn rebuild_can_fire(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1225,10 +904,7 @@ struct NodeRow {
     execution_id: String,
     node_id: String,
     followup_turn_id: Option<String>,
-    /// The branch head recorded with the latest steer.
     followup_head: Option<String>,
-    /// Steers sent in this episode, as stored: 0 on a row steered before they
-    /// were counted.
     nudges: i64,
     unwritten: bool,
     issue_id: String,
@@ -1281,13 +957,11 @@ async fn node_row(
     }))
 }
 
-/// What a turn that saw a steer and still ended without the artifact gets.
 enum Next {
     Steer(String),
     Mark(UnwrittenReason),
 }
 
-/// Queue the episode's `nudge`th steer for the node's next turn.
 async fn queue_steer(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1307,8 +981,6 @@ async fn queue_steer(
     Ok(())
 }
 
-/// Whether a publication of the job's PR is in flight: its PR step is still
-/// running, or a held publication waits for the forge.
 pub(crate) async fn publication_in_flight(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1327,10 +999,6 @@ pub(crate) async fn publication_in_flight(
         .is_some())
 }
 
-/// What the node owes at this turn end, or `None` when it owes nothing. A
-/// gated node owes a submission of `head` (its logical head, `None` when
-/// unreadable, which owes nothing it can name); any other node owes its
-/// declared terminal artifact.
 async fn owed_handoff(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1358,8 +1026,6 @@ async fn owed_handoff(
     if node.status == "idle" {
         return open_work(conn, job_id).await;
     }
-    // Read the derivation's verdict rather than re-deriving the contract, so
-    // this seam can never disagree with the job's status.
     if node.status != "blocked" {
         return Ok(None);
     }
@@ -1373,9 +1039,6 @@ async fn owed_handoff(
     .map(|missing| Owed::Artifact(missing.output_name)))
 }
 
-/// The work an idle node took on after its newest artifact version and left
-/// open: its open todos last updated after that version was written. A list
-/// left standing from before the handoff owes nothing.
 async fn open_work(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1407,9 +1070,6 @@ async fn open_work(
     }))
 }
 
-/// What node `job_id` owes now, judged as a turn end would: `None` when it
-/// owes nothing or is not a recipe node on an unresolved issue. `head` and
-/// `gated` are as for [`settle_conn`].
 pub(crate) async fn owed_now(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1422,10 +1082,6 @@ pub(crate) async fn owed_now(
     owed_handoff(conn, job_id, &node, head, gated).await
 }
 
-/// Job `job_id` wrote a new version of an artifact of its own: for a recipe
-/// node outside the submission contract this ends its handoff episode and its
-/// dead-air silence, so the next miss is asked afresh. A gated node's episode
-/// ends at its next submission instead (`merge_requests::submission`).
 pub(crate) async fn artifact_written_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1451,9 +1107,6 @@ pub(crate) async fn artifact_written_conn(
     Ok(())
 }
 
-/// `head` is the node's head as read before the write: its branch head, or a
-/// gated node's logical head. `gated` says the node is under the submission
-/// contract.
 pub(crate) async fn settle_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -1480,8 +1133,6 @@ pub(crate) async fn settle_conn(
         return Ok(MissingHandoff::NotOwed);
     }
 
-    // A turn cut off mid-work did not choose to stop: the same filter the
-    // task's `return` follow-up uses, so only a cut of this very turn counts.
     let cut = if latest.truncated {
         cairn_db::job_head::cut_turns_at_head_conn(conn, job_id)
             .await?
@@ -1524,8 +1175,6 @@ pub(crate) async fn settle_conn(
     {
         return Ok(MissingHandoff::AwaitingReply);
     }
-    // Progress needs both heads: an unreadable one, now or at the steer,
-    // counts as none, so the failure falls toward telling the parent.
     let progressed = matches!(
         (head, node.followup_head.as_deref()),
         (Some(now), Some(then)) if now != then

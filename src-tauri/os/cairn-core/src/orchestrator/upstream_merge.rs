@@ -1,41 +1,3 @@
-//! Automatic sync of a fork's default branch with its upstream (cairn/8587).
-//!
-//! Following upstream (`orchestrator::upstream_sync`) is read-only. Syncing
-//! writes the fork's published default branch, so it takes the operator's
-//! separate consent, `projects.upstream_auto_sync`, which only he sets and
-//! which turning tracking off withdraws. With both on, every poll pass ends
-//! with one attempt for the pair (fork tip, upstream tip):
-//!
-//! - upstream's tip already in the fork's default branch: nothing to do;
-//! - the fork only behind: upstream's tip lands as a fast-forward, so a fork
-//!   that keeps nothing of its own stays a mirror of upstream;
-//! - both ahead: `git merge-tree` merges them, and a clean merge lands as one
-//!   two-parent commit (`PublicationShape::Merge`), never a squash, so
-//!   upstream's history stays an ancestor and the next sync merges only what
-//!   is new;
-//! - conflicted, unrelated histories, or a landing the project's base-merge
-//!   policy or anything else refused: the default branch is left as it was and
-//!   the project's sync episode records why.
-//!
-//! A pair is attempted once: a later pass attempts again only when upstream
-//! or the fork moved, the switch was turned on, or (for a failure that was not
-//! about the commits themselves) the app restarted. The upstream tip comes
-//! from the store's untracked `<branch>@upstream`, which only the poll's own
-//! fetch moves; nothing here reaches the network except the landing's leased
-//! push to origin.
-//!
-//! The sealed head lands through the one landing core as an ownerless subject
-//! (`default_landing::land_upstream_sync`), exactly as sealed: a poll that
-//! moves upstream meanwhile changes nothing about it, and the newer tip is the
-//! next pair.
-//!
-//! A blocked sync is one episode per project (`upstream_sync_episodes`, at
-//! most one open), surfaced as a hold. Its first observation posts once to the
-//! project's oldest open thread; a conflict also opens one Sync with upstream
-//! build issue, and every later conflicting advance in the episode comments on
-//! that issue instead of opening another. A policy refusal is quiet: the switch
-//! said so before it was turned on.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -52,19 +14,13 @@ use cairn_db::turso::params;
 
 const HOLD_SOURCE: &str = "upstream-sync";
 
-/// The label every Sync with upstream issue carries.
 pub const SYNC_ISSUE_LABEL: &str = "upstream-sync";
 
-/// Why an episode's last attempt stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Blocked {
-    /// Upstream's changes and the fork's change the same lines.
     Conflicted,
-    /// The two histories share no commit.
     Unrelated,
-    /// The project's base-merge policy requires the approval ceremony.
     Policy,
-    /// Anything else: the landing refused or failed.
     Failed,
 }
 
@@ -78,11 +34,6 @@ impl Blocked {
         }
     }
 
-    /// Whether an episode in `state` settles its pair, so the pair is not
-    /// attempted again. A failure is about this run, not the commits (a dirty
-    /// checkout, origin unreachable), so a restart attempts it once more. A
-    /// policy block holds only while the policy does: `can_land` says the
-    /// project's base-merge policy now lets the sync land.
     fn settles_its_pair(state: &str, can_land: bool) -> bool {
         match state {
             "conflicted" | "unrelated" => true,
@@ -92,17 +43,10 @@ impl Blocked {
     }
 }
 
-/// The upstream gate held from an upstream sync's final publication admission
-/// until its publication intent is journaled ([`admit_publication`]).
 pub(crate) type SyncAdmission = tokio::sync::OwnedMutexGuard<()>;
 
-/// Admit an upstream sync's publication at its last moment: under the
-/// project's upstream gate, the generation the pair was read at still holds
-/// (no switch changed), both switches are still on, and the base-merge policy
-/// still lets it land. The returned guard keeps all three true until the
-/// landing journals its publication intent; a switch turned after that finds
-/// the push already begun. The landing takes this before the store lock, the
-/// order every holder of the gate takes them in.
+// WHY: the landing takes this gate before the store lock, the order every holder of the
+// gate takes them in.
 pub(crate) async fn admit_publication(
     orch: &Orchestrator,
     project_id: &str,
@@ -132,8 +76,6 @@ pub(crate) async fn admit_publication(
     }
 }
 
-/// A test's hook at the start of [`admit_publication`], by project: where a
-/// switch or policy change lands after every earlier check of the attempt.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod admission_barrier {
     use std::collections::HashMap;
@@ -164,23 +106,18 @@ pub mod admission_barrier {
     }
 }
 
-/// Why a sync under the provably-human base-merge policy does not land.
 const POLICY_REASON: &str = "the project requires provably-human approval to merge into its base \
                              branch, and an automatic upstream sync never takes that ceremony";
 
-/// The sync state the overview and the settings read show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
-    /// `syncing` while an attempt runs, `blocked` while an episode is open,
-    /// else `synced`.
     pub state: &'static str,
     pub reason: Option<String>,
     pub issue_uri: Option<String>,
     pub last_synced_at: Option<DateTime<Utc>>,
 }
 
-/// What the hold source shows for a project's latest episode.
 #[derive(Debug, Clone)]
 struct HoldView {
     id: String,
@@ -190,16 +127,11 @@ struct HoldView {
     released_at: Option<i64>,
 }
 
-/// The sync's per-process state, inside [`UpstreamSyncRegistry`].
 #[derive(Default)]
 pub(crate) struct SyncRegistry {
     in_flight: Mutex<HashSet<String>>,
     rerun: Mutex<HashSet<String>>,
-    /// The pair this process last attempted, by project, with whether the
-    /// base-merge policy let it land then.
     attempted: Mutex<HashMap<String, (String, String, bool)>>,
-    /// The latest episode, by project, as the hold source reads it: written
-    /// whenever an attempt or a status read learns it.
     holds: Mutex<HashMap<String, HoldView>>,
     last_synced: Mutex<HashMap<String, DateTime<Utc>>>,
 }
@@ -227,8 +159,6 @@ impl SyncRegistry {
         self.in_flight.lock().unwrap().contains(project_id)
     }
 
-    /// Record `pair` as attempted under `can_land`; `false` when it already
-    /// was. A policy change makes the same pair a new attempt.
     fn claim_pair(&self, project_id: &str, pair: (&str, &str), can_land: bool) -> bool {
         let mut attempted = self.attempted.lock().unwrap();
         if attempted
@@ -253,26 +183,21 @@ impl SyncRegistry {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl UpstreamSyncRegistry {
-    /// Forget what this process attempted, as a restart does.
     pub fn sync_forget_for_test(&self, project_id: &str) {
         self.sync.forget_pair(project_id);
     }
 
-    /// Whether a spawned attempt (a switch turned on) is still running.
     pub fn sync_in_flight_for_test(&self, project_id: &str) -> bool {
         self.sync.syncing(project_id)
     }
 }
 
-/// What an attempt needs from the project's row: present only while the
-/// project records an upstream and both switches are on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Consent {
     key: String,
     repo: PathBuf,
     full_name: String,
     branch: String,
-    /// The base-merge policy lets an automatic sync land: only `disabled`.
     can_land: bool,
 }
 
@@ -293,8 +218,6 @@ async fn load_consent(db: &LocalDb, project_id: &str) -> Option<Consent> {
     })
 }
 
-/// Whether the stored base-merge policy lets an automatic sync land: only a
-/// readable `disabled` policy does, as `land_upstream_sync` enforces.
 pub(crate) fn policy_lets_sync_land(stored: &str) -> bool {
     use cairn_db::models::{HumanBaseMergePolicyReadState, HumanBaseMergePolicyState};
     matches!(
@@ -312,15 +235,12 @@ fn now_secs() -> i64 {
     Utc::now().timestamp()
 }
 
-/// Start `project_id`'s sync attempt in its own task, or have the running one
-/// run once more. Does nothing for a project without both switches on.
 pub(crate) fn spawn_attempt(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: &str) {
     if !orch.upstream_sync.sync.begin_or_rerun(project_id) {
         return;
     }
     let (orch, db, project_id) = (orch.clone(), db.clone(), project_id.to_string());
     cairn_common::task::spawn(async move {
-        /// Clears the in-flight mark if the attempt panics.
         struct Syncing(Arc<UpstreamSyncRegistry>, String, bool);
         impl Drop for Syncing {
             fn drop(&mut self) {
@@ -342,16 +262,11 @@ pub(crate) fn spawn_attempt(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: 
     });
 }
 
-/// What one attempt ended with.
 enum Attempted {
     Done,
-    /// The fork's default branch moved under the attempt: attempt the new
-    /// pair.
     Again,
 }
 
-/// One attempt for the project's current pair, and at most one more when the
-/// fork's default branch moved before the sealed head could land.
 pub async fn attempt(orch: &Orchestrator, db: &LocalDb, project_id: &str) -> Result<(), String> {
     for _ in 0..2 {
         if let Attempted::Done = attempt_once(orch, db, project_id).await? {
@@ -361,22 +276,15 @@ pub async fn attempt(orch: &Orchestrator, db: &LocalDb, project_id: &str) -> Res
     Ok(())
 }
 
-/// How the pair's two tips relate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Relation {
-    /// Upstream's tip is already in the fork's default branch.
     Current,
-    /// The fork's tip is a proper ancestor of upstream's.
     Behind,
-    /// Each holds commits the other lacks, over a shared merge base.
     Diverged,
-    /// No shared commit.
     Unrelated,
 }
 
-/// Why nothing was sealed.
 enum Unsealed {
-    /// The default branch is no longer the tip the pair was read at.
     Moved,
     Conflicted(Vec<String>),
 }
@@ -404,12 +312,8 @@ async fn attempt_once(
         return Ok(Attempted::Done);
     }
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    // Attempts are one at a time per project, so any sync branch standing now
-    // is a leftover of one that stopped before it journaled a publication.
     sweep_orphans(orch, db, project_id, &jj, &store, &default, &consent.branch).await;
 
-    // The pair, read under the gate (so no switch change is half-seen) and
-    // the store lock, from the store alone.
     let (generation, fork, upstream) = {
         let gate = registry.gate(project_id);
         let _gate = gate.lock().await;
@@ -445,22 +349,15 @@ async fn attempt_once(
     let (Some(fork), Some(upstream)) = (fork, upstream) else {
         return Ok(Attempted::Done);
     };
-    // Only what a successful check of the followed branch imported, never a
-    // bookmark left behind by a check that failed or a remote since removed.
     if registry.observed_tip(project_id).as_deref() != Some(upstream.as_str()) {
         return Ok(Attempted::Done);
     }
     let pair = (fork.as_str(), upstream.as_str());
-    // Before the once-per-pair rule: what a settled episode owes is retried on
-    // every pass until it is done, not only after a restart.
     if let Some(mut open) = open_episode(db, project_id).await? {
         remember_hold(orch, db, project_id, &open).await;
         if (open.last_fork.as_str(), open.last_upstream.as_str()) == pair
             && Blocked::settles_its_pair(&open.state, consent.can_land)
         {
-            // The merge is not attempted again, but what the episode owes
-            // (its issue, its post) is finished if an earlier pass stopped
-            // before it.
             let gate = registry.gate(project_id);
             let _gate = gate.lock().await;
             let paths = open.paths.clone();
@@ -499,9 +396,8 @@ async fn attempt_once(
             if contains(&fork, &upstream) {
                 return Ok(Relation::Behind);
             }
-            // jj's virtual root is every commit's ancestor, so it is no
-            // evidence of a shared history. `latest` names one commit, which
-            // is what a single-commit read resolves.
+            // WHY: jj's virtual root is every commit's ancestor, so it is no evidence
+            // of a shared history.
             let shared = cairn_core_base::jj::revset_commit(
                 &jj,
                 &store,
@@ -555,8 +451,6 @@ async fn attempt_once(
         }
         Relation::Behind | Relation::Diverged => {}
     }
-    // Under the approval policy nothing may land, so nothing is sealed and no
-    // conflict work is started: one quiet episode, as the switch said.
     if !consent.can_land {
         cairn_platform::stack::off_frame(|| {
             block(
@@ -667,8 +561,6 @@ async fn attempt_once(
         }
     };
 
-    // A switch turned or the followed branch changed since the pair was read:
-    // what was sealed is no longer wanted.
     {
         let gate = registry.gate(project_id);
         let _gate = gate.lock().await;
@@ -806,15 +698,12 @@ async fn attempt_once(
     }
 }
 
-/// The pair an attempt read.
 #[derive(Clone, Copy)]
 struct Pair<'a> {
     fork: &'a str,
     upstream: &'a str,
 }
 
-/// End a sync branch that did not land, unless its publication's outcome is
-/// still unknown: then it is landing recovery's to end.
 async fn discard(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -845,8 +734,6 @@ async fn discard(
     }
 }
 
-/// [`discard`] for landing recovery, which has proven the publication did not
-/// land.
 pub async fn discard_sync_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -870,8 +757,6 @@ pub async fn discard_sync_branch(
     .await
 }
 
-/// A sync's landing that recovery proved, as `landed`: close the episode it
-/// ends, and no other.
 pub async fn after_recovered_landing(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -887,9 +772,6 @@ pub async fn after_recovered_landing(
     close_episode_settled_by(orch, db, project_id, landed).await;
 }
 
-/// Close the open episode only if `landed` (a commit now on the fork's
-/// default branch) contains the upstream tip the episode is blocked on: a
-/// landing of an older upstream tip leaves a newer episode open.
 async fn close_episode_settled_by(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -933,10 +815,6 @@ async fn close_episode_settled_by(
     }
 }
 
-/// End every sync branch an attempt left behind without journaling a
-/// publication (it stopped between its seal and its landing): a landed one is
-/// retired, any other discarded. One whose publication is pending is landing
-/// recovery's.
 #[allow(clippy::too_many_arguments)]
 async fn sweep_orphans(
     orch: &Orchestrator,
@@ -1012,7 +890,6 @@ async fn sweep_orphans(
     }
 }
 
-/// The open episode's row.
 #[derive(Debug, Clone)]
 struct EpisodeRow {
     id: String,
@@ -1023,7 +900,6 @@ struct EpisodeRow {
     posted_at: Option<i64>,
     last_fork: String,
     last_upstream: String,
-    /// The last attempt's conflicted paths.
     paths: Vec<String>,
     issue_requested_at: Option<i64>,
 }
@@ -1053,7 +929,6 @@ async fn open_episode(db: &LocalDb, project_id: &str) -> Result<Option<EpisodeRo
     .map_err(|error| format!("the upstream sync episode is unreadable: {error}"))
 }
 
-/// The address of `issue_id`, when it still exists.
 async fn issue_uri(db: &LocalDb, issue_id: &str) -> Option<String> {
     db.query_opt(
         "SELECT p.key, i.number FROM issues i JOIN projects p ON p.id = i.project_id
@@ -1067,7 +942,6 @@ async fn issue_uri(db: &LocalDb, issue_id: &str) -> Option<String> {
     .map(|(key, number)| cairn_uri::build_issue_uri(&key, number as i32))
 }
 
-/// Whether `issue_id` is unresolved.
 async fn issue_open(db: &LocalDb, issue_id: &str) -> bool {
     db.query_opt_text("SELECT status FROM issues WHERE id = ?1", params![issue_id])
         .await
@@ -1076,9 +950,6 @@ async fn issue_open(db: &LocalDb, issue_id: &str) -> bool {
         .is_some_and(|status| !matches!(status.as_str(), "merged" | "closed" | "done"))
 }
 
-/// Whether `issue_id` is the issue linked to the project's open sync episode,
-/// whose pull request lands as a merge with upstream. A closed episode's issue
-/// is an ordinary issue again.
 pub async fn is_sync_issue(db: &LocalDb, project_id: &str, issue_id: &str) -> Result<bool, String> {
     db.query_opt_i64(
         "SELECT 1 FROM upstream_sync_episodes
@@ -1116,8 +987,6 @@ async fn remember_hold(orch: &Orchestrator, db: &LocalDb, project_id: &str, epis
     }
 }
 
-/// Close the project's open episode, if any: upstream's tip is in the fork's
-/// default branch, or the sync no longer runs.
 async fn close_episode(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
     let now = now_secs();
     let closed = db
@@ -1152,18 +1021,11 @@ async fn close_episode(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
     }
 }
 
-/// Stop syncing `project_id` because `why` (its consent was withdrawn, or
-/// upstream went away): the open episode's Sync with upstream issue is closed,
-/// which stops its build and ends its pull request's merge-shaped landing, and
-/// the episode closes. Called under the project's upstream gate.
 pub(crate) async fn stand_down(orch: &Orchestrator, db: &LocalDb, project_id: &str, why: &str) {
     orch.upstream_sync.sync.forget_pair(project_id);
     retire_episode(orch, db, project_id, why).await;
 }
 
-/// Close the open episode, and first its Sync with upstream issue if that is
-/// still open (closing it stops its build), saying `why`. An issue whose pull
-/// request landed is already resolved and is left as it is.
 async fn retire_episode(orch: &Orchestrator, db: &LocalDb, project_id: &str, why: &str) {
     if let Ok(Some(open)) = open_episode(db, project_id).await {
         if let Some(issue) = open.issue_id.as_deref() {
@@ -1194,28 +1056,17 @@ async fn retire_episode(orch: &Orchestrator, db: &LocalDb, project_id: &str, why
     close_episode(orch, db, project_id).await;
 }
 
-/// Upstream went away under a following project (its remote removed, its
-/// branch gone): a blocked sync can no longer resolve, so it stands down.
-/// Called under the project's upstream gate.
 pub(crate) async fn upstream_gone(orch: &Orchestrator, db: &LocalDb, project_id: &str, why: &str) {
     if matches!(open_episode(db, project_id).await, Ok(Some(_))) {
         stand_down(orch, db, project_id, why).await;
     }
 }
 
-/// A switch turned sync on: the current pair is attempted again even if this
-/// process already tried it.
 pub(crate) fn consent_given(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: &str) {
     orch.upstream_sync.sync.forget_pair(project_id);
     spawn_attempt(orch, db, project_id);
 }
 
-/// Record a blocked attempt in the project's episode, under the project's
-/// upstream gate so two attempts can never open two episodes or two issues.
-/// The first observation of an episode posts to the project's oldest open
-/// thread (except a
-/// policy refusal, which the switch announced); a conflict opens the Sync
-/// with upstream issue, or comments on the one already open.
 #[allow(clippy::too_many_arguments)]
 async fn block(
     orch: &Orchestrator,
@@ -1318,13 +1169,6 @@ async fn block(
     Ok(())
 }
 
-/// Finish what an open episode owes, each effect recorded on the episode
-/// once done, so a pass that stopped part way is completed by the next one
-/// and nothing is done twice: a conflict's Sync with upstream issue, linked
-/// to the episode, and the episode's one thread post (none for a
-/// policy block). `advanced` says this pass found a new conflicting tip, which
-/// an issue that already exists is told about. The caller holds the project's
-/// upstream gate.
 #[allow(clippy::too_many_arguments)]
 async fn settle_effects(
     orch: &Orchestrator,
@@ -1353,9 +1197,6 @@ async fn settle_effects(
         }
     }
     if episode.state != Blocked::Policy.as_str() && episode.posted_at.is_none() {
-        // Claimed before it is sent, so an episode is told at most once even
-        // when the process stops between the post and its record; released
-        // only when the post itself failed.
         let now = now_secs();
         let claimed = db
             .execute(
@@ -1385,20 +1226,6 @@ async fn settle_effects(
     Ok(())
 }
 
-/// The episode's Sync with upstream issue, filed at most once per episode.
-///
-/// - The episode's own open issue: told about a new conflicting tip when
-///   `advanced`.
-/// - The episode's own issue, resolved without the sync landing (closed
-///   unmerged by the operator): `None`. No replacement is filed in this
-///   episode, so a project spends at most one build per blocked episode; the
-///   next episode (after a sync succeeds, or the switch is turned off and on)
-///   may file one.
-/// - An issue this installation filed for the episode but never linked (a pass
-///   that stopped between filing and linking): found by this installation's
-///   immutable machine authorship and the exact title, never by the public
-///   label, which anyone can set.
-/// - Otherwise a new one, recorded as requested before it is filed.
 #[allow(clippy::too_many_arguments)]
 async fn sync_issue(
     orch: &Orchestrator,
@@ -1459,8 +1286,6 @@ async fn sync_issue(
             title.clone(),
             Some(sync_issue_description(consent, default, pair, paths)),
             Some(vec![SYNC_ISSUE_LABEL.to_string()]),
-            // Merging upstream is mechanical work whose method the issue already
-            // gives, so it runs unplanned (tenet 1526).
             Some(crate::issues::mutations::CreateExecutionSpec {
                 recipe: Some("chore".to_string()),
                 ..Default::default()
@@ -1473,8 +1298,6 @@ async fn sync_issue(
     .await;
     match created {
         Ok(created) => Ok(Some(created.issue_id)),
-        // The issue exists even when its build did not start; it is the one
-        // issue, and the operator can start it.
         Err(error) => {
             log::warn!("upstream sync of project {project_id}: {error}");
             filed_unlinked(db, project_id, &episode.id, &title, &authorship)
@@ -1485,9 +1308,6 @@ async fn sync_issue(
     }
 }
 
-/// The open issue titled `title` that this installation filed (its immutable
-/// authorship, which no agent or person can write) and no other episode
-/// links: the one an earlier pass filed for this episode but did not link.
 async fn filed_unlinked(
     db: &LocalDb,
     project_id: &str,
@@ -1521,7 +1341,6 @@ fn path_list(paths: &[String]) -> String {
         .join("\n")
 }
 
-/// The Sync with upstream issue's description: everything its builder needs.
 fn sync_issue_description(
     consent: &Consent,
     default: &str,
@@ -1563,18 +1382,13 @@ fn sync_issue_description(
     )
 }
 
-/// How a post to the project's oldest open thread ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Posted {
     Delivered,
-    /// The project has no open thread: there is no one to tell, and nothing to
-    /// retry.
     NoThread,
-    /// The post itself failed; the next pass tries again.
     Failed,
 }
 
-/// Tell the project's oldest open thread about the episode.
 async fn post(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1633,8 +1447,6 @@ async fn post(
     }
 }
 
-/// The project's sync state, or `None` while it does not sync. Reads the
-/// database, so it also makes the hold source current after a restart.
 pub(crate) async fn sync_status(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1690,8 +1502,6 @@ fn announce(orch: &Orchestrator, project_id: &str) {
     );
 }
 
-/// Register the blocked-sync hold source. Registering replaces a source by
-/// name, so this is idempotent.
 fn register(orch: &Orchestrator) {
     orch.register_hold_source(Arc::new(Notices {
         registry: Arc::downgrade(&orch.upstream_sync),

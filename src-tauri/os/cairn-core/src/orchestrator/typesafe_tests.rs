@@ -4,9 +4,6 @@ use crate::backends::typesafe::TYPESAFE_BACKEND_KEY;
 use crate::backends::{backend_for_name, launch};
 use cairn_models::interface::{ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
-/// A request longer than Jev's context is refused as unanswerable as asked,
-/// naming both limits and the header that lifts them, and the model stays
-/// offered: it still answers shorter requests.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_over_long_request_is_unanswerable_naming_the_limits_and_the_header() {
     let (orch, _) = workspace(true, true).await;
@@ -32,7 +29,6 @@ async fn an_over_long_request_is_unanswerable_naming_the_limits_and_the_header()
         })
         .is_ok());
 }
-/// Without a key TypeSafe offers nothing, even for an id it would accept.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_key_typesafe_offers_nothing() {
     let (orch, server) = workspace(false, false).await;
@@ -61,8 +57,6 @@ async fn without_a_key_typesafe_offers_nothing() {
         .is_err());
     assert!(server.sent.lock().unwrap().is_empty());
 }
-/// TypeSafe serves no agent turn and no completion: both launch doors refuse
-/// before the backend is reached, and the backend itself says why.
 #[tokio::test(flavor = "multi_thread")]
 async fn sessions_and_completions_are_refused() {
     let (orch, server) = workspace(true, false).await;

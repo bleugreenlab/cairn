@@ -1,12 +1,6 @@
-//! The legacy bootstrap through the seat migration's own `UPDATE`, on the line
-//! that motivated it: 30 seats holding 15 running entries and 15 waiting on
-//! review, interleaved by rank, with 24 queued behind them.
-
 use super::*;
 use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
 
-/// The migrations that introduce seats, by name. Every other migration
-/// applies first, so the rows below are written to the legacy schema.
 const SEAT_MIGRATIONS: [&str; 2] = ["run_queue_seats", "queue_stop_outbox"];
 const SEATS: usize = 30;
 const QUEUED: usize = 24;
@@ -15,15 +9,10 @@ fn id(rank: usize) -> String {
     format!("e{rank:02}")
 }
 
-/// Odd ranks inside the line run a turn; even ones wait on review.
 fn running(rank: usize) -> bool {
     rank <= SEATS && rank % 2 == 1
 }
 
-/// The legacy list at the 20:55 PST shape, written before the seat columns
-/// exist: workspace, project, and per rank an issue, execution, job and
-/// queue row, with a running turn, a finished turn and an open pull request,
-/// or a job not yet started.
 fn legacy_line() -> String {
     let mut script = String::from(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -66,7 +55,6 @@ fn legacy_line() -> String {
     script
 }
 
-/// Each entry's seat, or its place in the line, as one settle decided it.
 fn places(state: &QueueState) -> Vec<(String, Option<QueuePlace>)> {
     (1..=SEATS + QUEUED)
         .map(|rank| {
@@ -98,7 +86,6 @@ async fn the_seat_migration_bootstraps_a_full_mixed_line_into_its_legacy_seats()
     legacy.execute_script(legacy_line()).await.unwrap();
     drop(legacy);
 
-    // Boot: the runner applies what is pending, the seat migration included.
     let db = LocalDb::open_migrated_without_archive_for_test(&path)
         .await
         .unwrap();
@@ -117,7 +104,6 @@ async fn the_seat_migration_bootstraps_a_full_mixed_line_into_its_legacy_seats()
     })
     .unwrap();
     let db = orch.db.local.clone();
-    // The queued entries' launches were refused by the full line.
     for rank in SEATS + 1..=SEATS + QUEUED {
         crate::orchestrator::wakes::arm_queue_hold(
             &db,
@@ -152,7 +138,6 @@ async fn the_seat_migration_bootstraps_a_full_mixed_line_into_its_legacy_seats()
             "{}",
             id(rank)
         );
-        // Seats number working entries first, each group in rank order.
         let place = match rank {
             r if r > SEATS => QueuePlace::Line { place: r - SEATS },
             r if running(r) => QueuePlace::Seat {
@@ -186,7 +171,6 @@ async fn the_seat_migration_bootstraps_a_full_mixed_line_into_its_legacy_seats()
         "reproducing the legacy seats displaces nobody"
     );
 
-    // A second pass finds nothing left to bootstrap and decides the same.
     let again = settle(&orch).await.unwrap();
     assert_eq!(places(&again), places(&state));
 }

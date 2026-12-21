@@ -1,7 +1,3 @@
-//! Orchestrator skill configuration operations.
-//!
-//! Mirrors the agent pattern for skills — workspace vs project scope resolution.
-
 use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
@@ -13,7 +9,6 @@ use super::config_resource::{self, merge_optional, ConfigResource};
 use super::config_store_write::ProjectWrite;
 use super::Orchestrator;
 
-/// Convert a file skill to the API model.
 fn file_skill_to_config(
     skill: config_skills::FileSkill,
     workspace_id: Option<String>,
@@ -253,8 +248,6 @@ impl ConfigResource for SkillResource {
     }
 
     fn stage_paths(_write_root: &Path, primary_path: &Path) -> Vec<PathBuf> {
-        // primary_path is the skill's SKILL.md; stage the enclosing directory so
-        // .meta.json and package subdirs (references/scripts/assets) commit too.
         vec![primary_path
             .parent()
             .map(Path::to_path_buf)
@@ -263,7 +256,6 @@ impl ConfigResource for SkillResource {
 }
 
 impl Orchestrator {
-    /// List skill configurations with optional scope filters.
     pub fn list_skill_configs(
         &self,
         workspace_id: Option<&str>,
@@ -272,7 +264,6 @@ impl Orchestrator {
         config_resource::list_configs::<SkillResource>(self, workspace_id, project_id)
     }
 
-    /// Get a single skill configuration by ID.
     pub fn get_skill_config(
         &self,
         id: &str,
@@ -281,8 +272,6 @@ impl Orchestrator {
         config_resource::get_config::<SkillResource>(self, id, project_id)
     }
 
-    /// Create a new skill configuration. `principal` authors the store commit
-    /// when the target project keeps its config in Cairn's store.
     pub fn create_skill_config(
         &self,
         input: CreateSkillConfig,
@@ -291,7 +280,6 @@ impl Orchestrator {
         config_resource::create_config::<SkillResource>(self, input, principal)
     }
 
-    /// Update an existing skill configuration.
     pub fn update_skill_config(
         &self,
         id: &str,
@@ -310,8 +298,6 @@ impl Orchestrator {
         )
     }
 
-    /// Update a skill, saving an edit to a pack's skill as the user's own
-    /// definition in `target_layer` (`workspace` or `project`).
     pub fn update_skill_config_in_layer(
         &self,
         id: &str,
@@ -332,7 +318,6 @@ impl Orchestrator {
         )
     }
 
-    /// Delete a skill configuration.
     pub fn delete_skill_config(
         &self,
         id: &str,
@@ -349,7 +334,6 @@ impl Orchestrator {
         )
     }
 
-    /// Preview a local portable `.skill` archive.
     pub fn preview_skill_archive(
         &self,
         path: &Path,
@@ -364,7 +348,6 @@ impl Orchestrator {
         crate::config::skill_archive::parse_skill_archive(&bytes, filename)
     }
 
-    /// Install a local portable `.skill` archive to the selected scope.
     pub fn install_skill_archive(
         &self,
         path: &Path,
@@ -375,7 +358,6 @@ impl Orchestrator {
         self.install_fetched_skill_package(fetched, project_id, principal)
     }
 
-    /// Export the resolved installed package to an exact user-selected `.skill` path.
     pub fn export_skill_archive(
         &self,
         id: &str,
@@ -409,14 +391,9 @@ impl Orchestrator {
         project_id: Option<&str>,
         principal: Option<&PrincipalRef>,
     ) -> Result<SkillConfig, String> {
-        // A project install lands in the project's selected source: its
-        // checkout, or a staged copy of its config store that commits the
-        // whole package at once.
         let project = project_id
             .map(|pid| self.project_write(pid, principal))
             .transpose()?;
-        // A skill is instructions agents load: a versioned checkout's skills
-        // arrive through a reviewed branch, like every other project definition.
         crate::config::ensure_project_config_write_allowed(
             project.as_ref().and_then(ProjectWrite::reviewed_checkout),
         )?;
@@ -427,7 +404,6 @@ impl Orchestrator {
             .map_or(&workspace_roots, ProjectWrite::roots);
         let installed_dir = crate::config::skill_package::install_fetched_skill(&fetched, roots)?;
 
-        // Derive the final skill ID from the installed directory name
         let final_id = installed_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -466,8 +442,6 @@ impl Orchestrator {
         })
     }
 
-    /// List skills for a project context with workspace→project shadowing.
-    /// Copy a skill from any scope into a target scope under a chosen id.
     pub fn copy_skill_config(
         &self,
         source_id: &str,

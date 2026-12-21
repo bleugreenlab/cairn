@@ -1,32 +1,3 @@
-//! Generation-fenced, single-flight materialization of an expensive projection.
-//!
-//! Every whole-project or whole-remote projection in the runner has the same
-//! shape of problem: it costs the same to recompute no matter how little moved,
-//! and it is read by mounted frontend queries that a burst of unrelated
-//! `db-change` traffic can drive far faster than a person can read the result.
-//! Caching the value alone is not enough, because the interesting failure is a
-//! reader whose expensive computation finishes *after* an invalidation and then
-//! publishes a value that was already wrong when it landed.
-//!
-//! The generation is the correctness key. It lives beside the single-flight
-//! cell, so:
-//!
-//! - concurrent misses for one key at one generation share exactly one
-//!   computation (`coalesced`);
-//! - a repeat read at an unchanged generation performs no work at all (`hit`);
-//! - a computation that spanned an invalidation is rejected and retried against
-//!   the new generation (`invalidated_during_compute`) rather than published.
-//!
-//! A cache built this way is only as correct as its invalidation set: every
-//! durable mutation that can change the projection must advance the generation,
-//! and nothing else should. Reaching for a broad "invalidate on any change"
-//! rule reintroduces exactly the amplification this exists to remove.
-//!
-//! [`CadencedCache`] is the sibling for projections that cost seconds and are
-//! invalidated several times a second, where rejecting an overtaken rebuild and
-//! retrying it is itself the failure: it serves the last published value, owns
-//! its own rebuild cadence, and announces only changed answers.
-
 use cairn_core_base::services::EventEmitter;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -38,46 +9,10 @@ use std::time::{Duration, Instant};
 
 pub(crate) type PendingDeliveriesCache = CadencedCache<crate::messages::pending::PendingDeliveries>;
 
-/// The shortest interval between two rebuilds of one key of a whole-project
-/// cadenced projection (provider admission).
-///
-/// Agent writes arrive several times a second, so a projection that rebuilt
-/// per write would never finish one rebuild before the next was owed. Every
-/// input goes through this floor: the cache schedules the trailing rebuild
-/// itself and announces what it publishes, so the last write of a burst
-/// reaches its readers within one floor rather than waiting for a read.
 pub(crate) const STATUS_ROLLUP_FLOOR: Duration = Duration::from_secs(2);
 
-/// The same bound for one job's pending-delivery list.
-///
-/// A rebuild is a handful of index seeks, well under a millisecond on the 11-02
-/// production clone, so the floor is about rate, not cost: the list's inputs
-/// include `events`, and a streaming turn writes several a second.
 pub(crate) const PENDING_DELIVERIES_FLOOR: Duration = Duration::from_secs(1);
 
-/// The tables a job's pending-delivery list reads (`messages::pending`).
-///
-/// The three sources (pushes, side-channel notices, channel messages); the
-/// channel source's scope (the job's session and cursor, its owner, and the runs
-/// whose posts it excludes); a turn boundary, where pending items are delivered;
-/// and what decides whether a push is still live
-/// (`cairn_attention::push::resolve_verdicts`): issues, merge requests,
-/// artifacts, prompts and permission requests. A direct push's card reads its
-/// message too, which `messages` already covers. Whether the job can be
-/// delivered to at all (`messages::delivery::delivery_refusal`) reads the job
-/// and its session, which those entries cover, and its thread and execution,
-/// so closing or reopening a thread and superseding an execution move it too.
-///
-/// None of these frames can be placed against one job: a frame's `jobId` names
-/// the job that owns the row, which for a message is its sender and for a merge
-/// request its producer, not the recipient whose list moved. So each dirties
-/// every list that has a reader. That breadth is affordable here because it
-/// costs no refetch: only a list read within the last minute is rebuilt, at most
-/// once per floor, and an unchanged answer is not announced.
-///
-/// `events` is the one input a frame does place. Delivering a push stamps it in
-/// the same transaction as the event that carries it, and that event's frame,
-/// scoped to the recipient, is the only frame the delivery produces.
 const PENDING_DELIVERY_INPUT_TABLES: &[&str] = &[
     "attention_pushes",
     "suppressed_wakes",
@@ -95,16 +30,6 @@ const PENDING_DELIVERY_INPUT_TABLES: &[&str] = &[
     "permission_requests",
 ];
 
-/// Stored rows a sidebar rollup shows as they are, and the rollup each one's
-/// change announces.
-///
-/// The rollups read stored facts only. The columns this branch of the store
-/// added are written by `cairn_db::stored_status` setters, which announce on
-/// commit. These rows are older, written from many sites that already emit a
-/// project-scoped `db-change` for them, so their frame is the announcement:
-/// an issue's status moving it into or out of the live set, an execution's
-/// lineage, and a pull request's GitHub facts (state, review, mergeability,
-/// checks, number, url) that the issue row shows from the row itself.
 const STORED_ROW_ANNOUNCEMENTS: &[(&str, &str)] = &[
     ("issues", cairn_db::stored_status::projection::ISSUE_STATUS),
     (
@@ -117,11 +42,6 @@ const STORED_ROW_ANNOUNCEMENTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The channel router's three gate sources (`cairn_mcp::channels::router::shared_gates`).
-///
-/// Each is a fact about the workspace that every enabled provider reads, so
-/// each is computed once for the process and invalidated by its own input
-/// tables, listed below.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateKind {
     Question,
@@ -157,16 +77,6 @@ impl GateKind {
     }
 }
 
-/// The tables the question gate source reads.
-///
-/// `QUESTION_GATES_SQL` joins the prompt to its run, job and issue; every
-/// question URI is built from the asking job's home through
-/// `home_uri_for_job_conn`, which adds projects, executions, the parent job and
-/// `threads`. Every gate is then stamped
-/// with its holder (`attention_push::asks_held_by_agent`), which reads the push
-/// rows, the holders' jobs and threads, and their `wake_subscriptions`.
-/// Routing a gate to a Discord surface reads issues, projects and threads,
-/// which every gate list already carries.
 const QUESTION_GATE_INPUT_TABLES: &[&str] = &[
     "prompts",
     "runs",
@@ -179,9 +89,6 @@ const QUESTION_GATE_INPUT_TABLES: &[&str] = &[
     "wake_subscriptions",
 ];
 
-/// The tables the permission gate source reads: `PERMISSION_GATES_SQL`'s
-/// joins, which add the parent job to the question source's, and the same
-/// home-URI fallback and holder stamp.
 const PERMISSION_GATE_INPUT_TABLES: &[&str] = &[
     "permission_requests",
     "runs",
@@ -194,16 +101,6 @@ const PERMISSION_GATE_INPUT_TABLES: &[&str] = &[
     "wake_subscriptions",
 ];
 
-/// The tables the review gate source reads: the unretired review pushes, the
-/// issue titles they name (`issues`, `projects`), what decides each push's
-/// verdict (`attention_push::resolve_verdict_refs`: issue status, merge
-/// requests, and the artifacts reached through `jobs`), and the holder stamp
-/// (`jobs`, `threads`, `wake_subscriptions`).
-///
-/// `events` is absent, and so is every other high-volume table. Delivering a
-/// review stamps its push in the transaction of the event that carries it,
-/// which announces only `events`, and that is correct: delivery is not
-/// retirement, so a delivered review is still the same gate.
 const REVIEW_GATE_INPUT_TABLES: &[&str] = &[
     "attention_pushes",
     "issues",
@@ -215,32 +112,12 @@ const REVIEW_GATE_INPUT_TABLES: &[&str] = &[
     "wake_subscriptions",
 ];
 
-/// One input generation per gate kind, advanced by [`ProjectionInvalidatingEmitter`].
-///
-/// The router's gate sources used to key their staleness to the database's
-/// global mutation counter, which every write advances: an executor heartbeat,
-/// a transcript event, the channel ledger's own bookkeeping, and the review
-/// loader's own retirements. Each of those recomputed the whole review backlog
-/// for nothing. These counters advance only on a committed write to a table
-/// the kind reads.
-///
-/// Unscoped on purpose. Advancing is free and work happens only on the next
-/// read, so there is nothing to save by placing a frame against a project, and
-/// a counter that can only over-invalidate cannot serve a stale gate.
-///
-/// An advance also wakes every channel router through [`Self::subscribe`]:
-/// the routers sleep until something they read moves, and these counters are
-/// how a gate source's inputs say they did.
 pub struct GateInputGenerations {
     generations: [AtomicU64; 3],
     advanced: tokio::sync::watch::Sender<()>,
     tally: Mutex<GateInputTally>,
 }
 
-/// Advances per (table, kind) over the current minute, written at info when
-/// the minute closes (only minutes with an advance write anything). This is the evidence for narrowing which writes advance
-/// which kind: it names the tables that actually drive each source's
-/// recomputes.
 struct GateInputTally {
     started: Instant,
     counts: std::collections::BTreeMap<(String, &'static str), u64>,
@@ -266,12 +143,10 @@ impl GateInputGenerations {
         self.generations[kind.index()].load(Ordering::Acquire)
     }
 
-    /// A receiver that is marked changed by every advance after this call.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
         self.advanced.subscribe()
     }
 
-    /// A committed write to `table` moves every kind that reads it.
     pub fn note_table(&self, table: &str) {
         let mut moved = false;
         for kind in GateKind::ALL {
@@ -308,17 +183,10 @@ impl GateInputGenerations {
     }
 }
 
-/// Inputs whose rows are not owned by any one project, so a `db-change` for
-/// them legitimately carries no `projectId` and invalidates every key.
 #[cfg(test)]
 pub(crate) const WORKSPACE_PROJECTION_INPUT_TABLES: &[&str] =
     &["labels", "projects", "executor_enrollments", "requests"];
 
-/// Every table whose frame announces a sidebar rollup.
-///
-/// The source-scan test over emit sites reads this rather than keeping its own
-/// copy, so adding a table here is what extends the scoping requirement to it:
-/// an unscoped frame names no project to announce.
 #[cfg(test)]
 pub(crate) fn every_projection_input_table() -> Vec<&'static str> {
     let mut tables: Vec<&'static str> = STORED_ROW_ANNOUNCEMENTS
@@ -330,15 +198,6 @@ pub(crate) fn every_projection_input_table() -> Vec<&'static str> {
     tables
 }
 
-/// Dirties projection caches, and announces the rollups whose stored rows a
-/// frame names, at the one boundary every durable mutation already crosses:
-/// the post-commit `db-change` notification.
-///
-/// This is deliberately NOT "the emitted notification is the cache coherence" in
-/// the sense that bit us on PR refresh, where the refresh itself emitted and so
-/// invalidated its own result. Nothing these caches rebuild emits, so the
-/// notification is exactly what it claims to be: a mutation of one of their
-/// inputs, already committed, announced once.
 pub(crate) struct ProjectionInvalidatingEmitter {
     inner: Arc<dyn EventEmitter>,
     pending_deliveries: Arc<PendingDeliveriesCache>,
@@ -366,8 +225,6 @@ impl ProjectionInvalidatingEmitter {
             return;
         };
         self.gate_inputs.note_table(table);
-        // A project's checkout path is the one database fact a context listing
-        // keeps; its file inputs are stamped, not announced.
         if table == "projects" {
             self.context_lists.forget_project_sources();
         }
@@ -386,9 +243,6 @@ impl ProjectionInvalidatingEmitter {
         }
     }
 
-    /// Dirty the pending-delivery lists one committed write could have moved
-    /// (see [`PENDING_DELIVERY_INPUT_TABLES`]). Only lists some reader has asked
-    /// for exist to dirty; a frame never creates one.
     fn note_pending_delivery_input(&self, table: &str, payload: &Value) {
         if table == "events" {
             match payload
@@ -409,8 +263,6 @@ impl ProjectionInvalidatingEmitter {
         }
     }
 
-    /// Emit `projection`'s change frame for `project_id`, past this decorator:
-    /// an announcement is not a write, and nothing here should see it as one.
     fn announce(&self, projection: &str, project_id: &str) {
         let _ = self.inner.emit(
             "db-change",
@@ -432,15 +284,6 @@ impl EventEmitter for ProjectionInvalidatingEmitter {
     }
 }
 
-/// What one flight produced, and the moment it finished.
-///
-/// `value` is `None` when the projection could not be computed, which is never
-/// published and never cached, so a transient failure does not pin an absent
-/// projection until the next unrelated invalidation.
-///
-/// `at` is recorded inside the flight, before the cell becomes visible, so any
-/// reader that can see a settled cell sees exactly when it settled. It is the
-/// one answer to "how old is what is published" for every freshness rule here.
 struct Settled<V> {
     value: Option<V>,
     at: Instant,
@@ -448,23 +291,11 @@ struct Settled<V> {
 
 type Cell<V> = tokio::sync::OnceCell<Settled<V>>;
 
-/// How often a cache writes one line summarizing what it did.
-///
-/// Invalidations arrive far faster than anyone reads about them: on the 11-05
-/// production log the pending-delivery lists alone took about 1,500 a minute,
-/// and one line apiece made this module two thirds of the orchestrator log. The
-/// count is what is worth keeping, and a minute is enough resolution to read a
-/// rate from it.
 const ACTIVITY_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
 
-/// A cadenced rebuild at least this slow is logged at Info even when it
-/// published nothing new; a fast unchanged one is routine and logs at Debug.
 const SLOW_REBUILD: Duration = Duration::from_millis(250);
 
-/// One thing a cache did, for its activity summary.
 enum Activity<'a> {
-    /// A key went dirty. `table` names the input whose frame did it, when one
-    /// did.
     Invalidated {
         key: &'a str,
         reason: &'static str,
@@ -474,18 +305,10 @@ enum Activity<'a> {
     Rebuilt,
 }
 
-/// How a [`CadencedCache`] read was served: from a published value that was
-/// current, from one already invalidated (whose rebuild the read may start),
-/// or by waiting for a first value.
 const READ_SERVED_CLEAN: &str = "served-clean";
 const READ_SERVED_DIRTY: &str = "served-dirty";
 const READ_WAITED: &str = "waited";
 
-/// What a cache did since its last activity summary.
-///
-/// The summary is written lazily, by the first activity at least an interval
-/// after the window opened, so a cache that goes quiet writes nothing and the
-/// line it writes on waking reports the true length of the window it covers.
 #[derive(Default)]
 struct ActivityTally {
     since: Option<Instant>,
@@ -497,8 +320,6 @@ struct ActivityTally {
 }
 
 impl ActivityTally {
-    /// Count `activity`, and return the summary line's body when this closes
-    /// the window.
     fn record(&mut self, activity: Activity<'_>, now: Instant) -> Option<String> {
         let since = *self.since.get_or_insert(now);
         match activity {
@@ -547,53 +368,31 @@ impl ActivityTally {
     }
 }
 
-/// What a read accepts as current.
 #[derive(Clone, Copy, Debug)]
 enum Freshness {
-    /// Whatever is published at the current generation.
     Published,
-    /// Anything that had not yet settled when the demand was made.
     Replace { demanded_at: Instant },
-    /// What is published, if it was published no longer ago than this.
     Within(Duration),
 }
 
-/// Observable behavior of one cache, for tests and for before/after reporting.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GenerationCacheCounters {
-    /// Reads served from an already-materialized cell.
     pub hits: u64,
-    /// Reads that performed the computation themselves.
     pub misses: u64,
-    /// Reads that joined another reader's in-flight computation.
     pub coalesced: u64,
-    /// Computations discarded because their generation was superseded.
     pub invalidated_during_compute: u64,
 }
 
-/// How long a [`GenerationCache`] key may go unread before a sweep may drop
-/// it. Keys are jobs and pull requests, so without this the maps grow with
-/// every job the process has served since boot.
 const IDLE_EVICTION: Duration = Duration::from_secs(10 * 60);
 
-/// The shortest interval between two eviction sweeps of one
-/// [`GenerationCache`], so a sweep's walk over every key is paid at most once
-/// a minute rather than per read.
 const EVICTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 struct GenerationCacheState<V> {
     generations: HashMap<String, u64>,
     cells: HashMap<(String, u64), Arc<Cell<V>>>,
-    /// Invalidations per key since that key was last computed, by reason,
-    /// reported on the `computed` line so cause and effect stay together.
     invalidations_since_compute: HashMap<String, BTreeMap<&'static str, u64>>,
-    /// When each key was last read, for idle eviction.
     last_read: HashMap<String, Instant>,
-    /// The last generation handed out, to any key. Generations are unique
-    /// across the cache, so a key evicted and created again can never present
-    /// a generation that a reader still in flight from before the eviction
-    /// would mistake for its own.
     next_generation: u64,
     last_sweep: Option<Instant>,
     activity: ActivityTally,
@@ -623,7 +422,6 @@ impl<V> GenerationCacheState<V> {
         self.next_generation
     }
 
-    /// The key's generation, giving it a fresh one if it has none.
     fn generation_or_insert(&mut self, key: &str) -> u64 {
         if let Some(generation) = self.generations.get(key) {
             return *generation;
@@ -642,14 +440,6 @@ impl<V> GenerationCacheState<V> {
         }
     }
 
-    /// Drop every key unread for [`IDLE_EVICTION`] whose cells no reader
-    /// holds, at most once per [`EVICTION_SWEEP_INTERVAL`].
-    ///
-    /// A reader holds its cell from before its computation starts until after
-    /// it has checked the generation, so an unheld key has no flight to
-    /// disturb. Dropping it costs the next reader a computation and changes
-    /// nothing else: a missing key reads as no published value, which is what
-    /// any freshness rule already handles.
     fn sweep(&mut self, now: Instant) {
         if self
             .last_sweep
@@ -686,14 +476,10 @@ impl<V> GenerationCacheState<V> {
         self.last_read.retain(|key, _| !cold.contains(key));
     }
 
-    /// What the flight at `generation` settled to, or `None` while it is still
-    /// in flight or was never started.
     fn settled(&self, key: &str, generation: u64) -> Option<&Settled<V>> {
         self.cells.get(&(key.to_string(), generation))?.get()
     }
 
-    /// When the value at a key's current generation was published, or `None`
-    /// when nothing is. A live read's window is measured from here.
     fn published_at(&self, key: &str) -> Option<Instant> {
         self.settled(key, self.current_generation(key))
             .filter(|settled| settled.value.is_some())
@@ -701,10 +487,6 @@ impl<V> GenerationCacheState<V> {
     }
 }
 
-/// Per-key generation plus a single-flight cell per (key, generation).
-///
-/// `label` names the projection in this cache's logs so several caches sharing
-/// the primitive stay distinguishable in one log stream.
 pub struct GenerationCache<V> {
     label: &'static str,
     state: Mutex<GenerationCacheState<V>>,
@@ -736,8 +518,6 @@ impl<V: Clone> GenerationCache<V> {
         }
     }
 
-    /// The current correctness generation for a key. Advancing it is the only
-    /// thing that makes a published value stale.
     #[cfg(test)]
     pub(crate) fn generation(&self, key: &str) -> u64 {
         self.state
@@ -747,9 +527,6 @@ impl<V: Clone> GenerationCache<V> {
             .unwrap_or_default()
     }
 
-    /// Advance a key's generation and drop everything materialized under the old
-    /// one. Must be called with `state` already held so the decision to advance
-    /// and the advance itself cannot be split by another caller.
     fn advance_locked(
         state: &mut GenerationCacheState<V>,
         label: &str,
@@ -777,18 +554,14 @@ impl<V: Clone> GenerationCache<V> {
         generation
     }
 
-    /// Count `activity`, writing the cache's activity summary when it closes an
-    /// interval.
     fn note_locked(state: &mut GenerationCacheState<V>, label: &str, activity: Activity<'_>) {
         if let Some(summary) = state.activity.record(activity, Instant::now()) {
             log::debug!("{label} cache activity {summary}");
         }
     }
 
-    /// Advance a key's generation and drop everything materialized under the old
-    /// one. Call only after the state transition that changes the projection has
-    /// durably committed — an invalidation issued before the write lands can be
-    /// overtaken by a reader that still sees the old row.
+    // WHY: Call only after the mutation commits: an invalidation issued before the write lands can
+    // be overtaken by a reader that still sees the old row.
     pub(crate) fn invalidate(&self, key: &str, reason: &'static str) -> u64 {
         let Ok(mut state) = self.state.lock() else {
             return 0;
@@ -798,7 +571,6 @@ impl<V: Clone> GenerationCache<V> {
         generation
     }
 
-    /// Run an eviction sweep as of `now`, regardless of when the last one ran.
     #[cfg(test)]
     fn sweep_at(&self, now: Instant) {
         let mut state = self.state.lock().unwrap();
@@ -806,16 +578,6 @@ impl<V: Clone> GenerationCache<V> {
         state.sweep(now);
     }
 
-    /// Advance the generation only when the value published at the current
-    /// generation satisfies `stale`, deciding and advancing under one lock.
-    ///
-    /// The caller-owned freshness policy needs this for the same reason: when a
-    /// window elapses, every mounted reader observes the same expired value at
-    /// once. Reading the value and then invalidating as two steps would let all
-    /// of them advance, periodically recreating exactly the fan-out the fence
-    /// exists to remove. Returns whether this caller advanced it; after the
-    /// first does, the new generation has no published value yet, so the rest
-    /// find nothing to replace and join.
     pub fn invalidate_stale(
         &self,
         key: &str,
@@ -826,9 +588,6 @@ impl<V: Clone> GenerationCache<V> {
             .is_some()
     }
 
-    /// [`Self::invalidate_stale`] for a policy with more than one reason to
-    /// replace a value: `stale` names the reason, or returns `None` to keep it.
-    /// Returns the reason this caller advanced the generation for.
     pub fn invalidate_stale_because(
         &self,
         key: &str,
@@ -843,11 +602,6 @@ impl<V: Clone> GenerationCache<V> {
         Some(reason)
     }
 
-    /// Read the published value for a key, computing it exactly once per
-    /// generation across all concurrent readers.
-    ///
-    /// `compute` is `Fn`, not `FnOnce`, because a computation invalidated while
-    /// it was in flight is retried at the new generation rather than published.
     pub async fn get_or_compute<F, Fut>(&self, key: &str, compute: F) -> Option<V>
     where
         F: Fn() -> Fut,
@@ -857,16 +611,6 @@ impl<V: Clone> GenerationCache<V> {
             .await
     }
 
-    /// Read a value no older than `max_age`, computing it once per window across
-    /// all concurrent readers.
-    ///
-    /// For a projection whose inputs move continuously while nothing announces
-    /// each move: a live check wave's lanes and output tails. Every reader past
-    /// the window finds the published value expired, so the first of them
-    /// advances the generation under the state lock and the rest join the
-    /// flight it opened; readers inside the window are hits. Invalidations still
-    /// advance the generation at once, and a computation that spans one is
-    /// retried rather than published, exactly as for [`Self::get_or_compute`].
     pub(crate) async fn get_or_compute_within<F, Fut>(
         &self,
         key: &str,
@@ -881,21 +625,6 @@ impl<V: Clone> GenerationCache<V> {
             .await
     }
 
-    /// A value that had not yet settled when the demand was made: replace
-    /// whatever had, and join or consume whatever had not.
-    ///
-    /// Explicit refresh is a demand, not a durable invalidation. Its answer is
-    /// decided by `demanded_at`, the moment the demand was made, which the
-    /// caller takes where the demand arrives rather than where it reaches this
-    /// cache. That is what makes a burst cost one refresh on any host: every
-    /// member was demanded before the replacement settled, so a member the
-    /// scheduler carries here only after the replacement has published still
-    /// consumes it instead of starting another. A demand made after the
-    /// replacement settled is a new demand and gets a new computation.
-    ///
-    /// The generation advance and the new single-flight cell are installed
-    /// under one lock, so concurrent members cannot observe the gap between
-    /// them and each decide independently that the replacement is theirs.
     pub async fn refresh_or_compute<F, Fut>(
         &self,
         key: &str,
@@ -932,22 +661,12 @@ impl<V: Clone> GenerationCache<V> {
                     let expired = state
                         .published_at(key)
                         .is_none_or(|published_at| published_at.elapsed() >= max_age);
-                    // Deciding and advancing under one lock is what makes a
-                    // burst of expired readers cost one computation: after the
-                    // first advances, the new generation has nothing published
-                    // and the rest join its flight. A retry after an
-                    // invalidation finds nothing published either, so it joins
-                    // rather than advancing again.
                     if published && expired {
                         generation =
                             Self::advance_locked(&mut state, self.label, key, "live-refresh");
                     }
                 }
                 if let Freshness::Replace { demanded_at } = freshness {
-                    // Only an outcome that had already settled when the demand
-                    // was made is one it asks to replace. A flight still running,
-                    // or one that settled since, already answers it, however
-                    // long this caller took to be scheduled here.
                     let settled_before_demand = state
                         .settled(key, generation)
                         .is_some_and(|settled| settled.at < demanded_at);
@@ -955,8 +674,6 @@ impl<V: Clone> GenerationCache<V> {
                         generation =
                             Self::advance_locked(&mut state, self.label, key, "explicit-refresh");
                     }
-                    // An invalidation-during-compute retry must join the generation
-                    // created by that invalidation, not advance it as another demand.
                     freshness = Freshness::Published;
                 }
                 let cell_key = (key.to_string(), generation);
@@ -1010,8 +727,6 @@ impl<V: Clone> GenerationCache<V> {
                 );
             }
 
-            // A key evicted since this read began has no generation, which is
-            // never this one, so the read retries rather than trusting it.
             let current = self
                 .state
                 .lock()
@@ -1019,9 +734,6 @@ impl<V: Clone> GenerationCache<V> {
                 .and_then(|state| state.generations.get(key).copied());
             if current == Some(generation) {
                 if value.is_none() {
-                    // A failed computation is not a fact about the projection.
-                    // Drop the cell so the next reader retries instead of
-                    // inheriting this reader's transient error.
                     if let Ok(mut state) = self.state.lock() {
                         state.cells.remove(&(key.to_string(), generation));
                     }
@@ -1038,8 +750,6 @@ impl<V: Clone> GenerationCache<V> {
     }
 }
 
-/// `invalidations=<total> reasons=<reason>:<count>,...` for a `computed` line;
-/// the total is the sum of the per-reason counts.
 fn invalidation_breakdown(reasons: &BTreeMap<&'static str, u64>) -> String {
     let total: u64 = reasons.values().sum();
     let reasons = if reasons.is_empty() {
@@ -1054,15 +764,11 @@ fn invalidation_breakdown(reasons: &BTreeMap<&'static str, u64>) -> String {
     format!("invalidations={total} reasons={reasons}")
 }
 
-/// Rebuild one key's projection from scratch. Owned by the cache rather than
-/// passed per read, because a cadenced rebuild runs with nobody waiting on it.
 pub(crate) type Rebuild<V> =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Result<V, String>> + Send>> + Send + Sync>;
 
-/// Tell readers that a key's answer changed and is worth asking for again.
 pub(crate) type Announce = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Box an async rebuild into a [`Rebuild`].
 pub(crate) fn rebuild_with<V, F, Fut>(rebuild: F) -> Rebuild<V>
 where
     F: Fn(String) -> Fut + Send + Sync + 'static,
@@ -1075,29 +781,12 @@ where
     )
 }
 
-/// How long after its last read a key keeps being rebuilt in the background.
-///
-/// A collapsed sidebar project stops reading its projections, and rebuilding
-/// them anyway would spend whole-project censuses on answers nobody shows.
-/// Past this horizon a dirty key is left dirty; the first invalidation that
-/// finds it so announces once, which is what brings a mounted-but-quiet reader
-/// back. That reader is served what is published and starts the rebuild, whose
-/// own announcement brings the fresh answer.
 const READ_HORIZON: Duration = Duration::from_secs(60);
 
-/// How long after its last read a [`CadencedCache`] key may be forgotten.
-///
-/// Keys are jobs, so without this a cache keeps a slot for every job seen
-/// since boot and every invalidation of a whole-cache input walks them all.
-/// Only a slot with nothing left to say is forgotten (see
-/// [`Slot::forgettable`]); far past [`READ_HORIZON`] so that a reader answering
-/// an idle announcement is still served the published value.
 const EVICTION_HORIZON: Duration = Duration::from_secs(10 * 60);
 
 struct Published<V> {
     value: V,
-    /// The generation the rebuild that produced this began at. The key is dirty
-    /// while its current generation is ahead of it.
     generation: u64,
     at: tokio::time::Instant,
 }
@@ -1105,25 +794,13 @@ struct Published<V> {
 struct Slot<V> {
     generation: u64,
     published: Option<Published<V>>,
-    /// A driver task owns this key's rebuilds. At most one per key, which is
-    /// what serializes them.
     driving: bool,
-    /// The next rebuild skips the floor. Set only by [`CadencedCache::invalidate_now`].
     urgent: bool,
     last_read: Option<tokio::time::Instant>,
-    /// The idle announcement for the current stretch of staleness was sent.
     idle_announced: bool,
-    /// Readers with nothing usable to serve, waiting for the next rebuild.
     waiters: Vec<tokio::sync::oneshot::Sender<Result<V, String>>>,
-    /// Cuts short a driver waiting out the floor when something arrives that
-    /// may not wait: an urgent invalidation, or a reader with nothing to serve.
     wake: Arc<tokio::sync::Notify>,
-    /// How long the last rebuild took. The next one waits at least this long
-    /// after a publish, so a rebuild slower than the floor still occupies a
-    /// worker at most half the time.
     last_duration: Duration,
-    /// Invalidations since the last rebuild began, reported on its `computed`
-    /// line.
     invalidations: u64,
 }
 
@@ -1160,14 +837,6 @@ impl<V> Slot<V> {
         self.dirty() && (self.urgent || !self.waiters.is_empty() || self.hot(now))
     }
 
-    /// Whether dropping this slot changes nothing but the next read's cost.
-    ///
-    /// No driver or waiter may hold it, and nobody may have read it within
-    /// [`EVICTION_HORIZON`]. It must also owe no announcement: a slot that has
-    /// published is kept until its stale announcement has gone out, because
-    /// a forgotten slot is never announced again and a mounted reader would
-    /// keep its stale answer. Once announced, further invalidations announce
-    /// nothing anyway.
     fn forgettable(&self, now: tokio::time::Instant) -> bool {
         !self.driving
             && !self.urgent
@@ -1179,39 +848,9 @@ impl<V> Slot<V> {
     }
 }
 
-/// A per-key projection the cache keeps current on its own cadence.
-///
-/// [`GenerationCache`] fences a value against invalidations, but leaves WHEN to
-/// rebuild to its readers: every reader of a cold generation waits for a
-/// rebuild, and a rebuild that an invalidation overtakes is thrown away and run
-/// again. For a projection that costs seconds and is invalidated several times
-/// a second, that is a reader riding superseded rebuilds indefinitely, which is
-/// how a sidebar read came to take 60 s during a merge wave.
-///
-/// Here the backend owns cadence and freshness:
-///
-/// - A reader is served the last published value at once whenever one exists.
-///   It waits only when nothing has ever been published.
-/// - An invalidation marks the key dirty. A rebuild starts immediately if the
-///   key has been quiet for a floor (the leading edge) and otherwise at
-///   `published + max(floor, last rebuild's duration)` (the trailing edge), so
-///   a key rebuilds at most once per floor however fast it is written, and a
-///   rebuild slower than the floor still leaves its worker idle half the time.
-/// - A rebuild that spans an invalidation is published anyway. Rebuilds are
-///   serialized per key, so it is never older than what it replaces, and the
-///   key stays dirty so the next one follows within a floor. Nobody retries.
-/// - When a rebuild publishes a value different from the last one (or the
-///   first one), the cache announces it. That announcement is the only thing
-///   readers refetch on.
-///
-/// Drivers run on one long-lived runtime the cache is bound to, never on the
-/// caller's. Writes arrive from agent reader threads with no runtime at all and
-/// from inside short-lived single-threaded runtimes that bridge sync code to
-/// the database; a driver spawned on either would never start, or would be
-/// dropped with it and leave the key believing it is being driven.
-///
-/// Driver tasks hold a [`Weak`] to the cache, so they never keep its owner
-/// alive, and the rebuild closure is expected to hold only weak references too.
+// WHY: Drivers run on the runtime the cache is bound to, never the caller's: writes arrive from
+// agent threads with no runtime and from short-lived current-thread runtimes, where a driver would
+// never start or would be dropped with it.
 pub(crate) struct CadencedCache<V> {
     label: &'static str,
     floor: Duration,
@@ -1221,15 +860,12 @@ pub(crate) struct CadencedCache<V> {
     slots: Mutex<HashMap<String, Slot<V>>>,
     runtime: Mutex<Option<tokio::runtime::Handle>>,
     rebuilds: AtomicU64,
-    /// Never taken while `slots` is held.
+    // WHY: Lock order: never taken while `slots` is held.
     activity: Mutex<ActivityTally>,
     #[cfg(test)]
     activity_summaries: AtomicU64,
 }
 
-/// Hands a key back if its driver ends without doing so itself: cancelled with
-/// its runtime, or unwound by a panicking rebuild. Releases the waiting readers
-/// too, whose receivers then report the rebuild abandoned instead of hanging.
 struct DriverGuard<V>
 where
     V: Clone + PartialEq + Send + Sync + 'static,
@@ -1290,8 +926,6 @@ where
         })
     }
 
-    /// Count `activity`, writing the cache's activity summary when it closes an
-    /// interval.
     fn note(&self, activity: Activity<'_>) {
         let summary = self
             .activity
@@ -1305,31 +939,22 @@ where
         }
     }
 
-    /// How many activity summaries this cache has written.
     #[cfg(test)]
     pub(crate) fn activity_summaries(&self) -> u64 {
         self.activity_summaries.load(Ordering::Relaxed)
     }
 
-    /// Reads counted in the open summary window, by how each was served.
     #[cfg(test)]
     pub(crate) fn activity_reads(&self) -> BTreeMap<&'static str, u64> {
         self.activity.lock().unwrap().reads.clone()
     }
 
-    /// Run this cache's drivers on `runtime` from now on. The orchestrator binds
-    /// its long-lived runtime here when it is built; construction captures the
-    /// current runtime as a default.
     pub(crate) fn bind_runtime(&self, runtime: tokio::runtime::Handle) {
         if let Ok(mut bound) = self.runtime.lock() {
             *bound = Some(runtime);
         }
     }
 
-    /// Where to spawn a driver: the bound runtime, or failing that a current
-    /// multi-threaded one. Never a current-thread runtime nobody bound, which is
-    /// how this codebase bridges sync code to async for the length of one
-    /// `block_on` and then drops.
     fn runtime(&self) -> Option<tokio::runtime::Handle> {
         if let Some(bound) = self.runtime.lock().ok().and_then(|bound| bound.clone()) {
             return Some(bound);
@@ -1341,17 +966,11 @@ where
             })
     }
 
-    /// The value last published for a key, dirty or not, without computing one.
-    ///
-    /// For callers deciding whether a write could touch what is published. A key
-    /// with nothing published answers `None`, which such a caller must read as
-    /// "cannot tell" rather than as "empty".
     pub(crate) fn published(&self, key: &str) -> Option<V> {
         let slots = self.slots.lock().ok()?;
         Some(slots.get(key)?.published.as_ref()?.value.clone())
     }
 
-    /// The current correctness generation for a key.
     #[cfg(test)]
     pub(crate) fn generation(&self, key: &str) -> u64 {
         self.slots
@@ -1361,30 +980,20 @@ where
             .unwrap_or_default()
     }
 
-    /// How many rebuilds this cache has started, across every key.
     #[cfg(test)]
     pub(crate) fn rebuilds(&self) -> u64 {
         self.rebuilds.load(Ordering::Relaxed)
     }
 
-    /// Record that a committed write moved one of this key's inputs. Call only
-    /// after the write commits, or a rebuild may read the row before it lands.
+    // WHY: Call only after the write commits, or a rebuild may read the row before it lands.
     pub(crate) fn invalidate(&self, key: &str, reason: &'static str) {
         self.advance(key, reason, None, false);
     }
 
-    /// The same, rebuilding at once regardless of the floor.
-    ///
-    /// Reserved for a person's own acknowledgement (marking a thread viewed),
-    /// whose effect they are looking at as they make it. Every other write, the
-    /// important ones included, goes through the floor: importance is not what
-    /// the floor protects against, rate is.
     pub(crate) fn invalidate_now(&self, key: &str, reason: &'static str) {
         self.advance(key, reason, None, true);
     }
 
-    /// Invalidate every key the predicate accepts. For workspace-level rows and
-    /// recovery sweeps that really can have moved any key.
     pub(crate) fn invalidate_matching(
         &self,
         reason: &'static str,
@@ -1393,17 +1002,12 @@ where
         self.invalidate_matching_from(reason, None, predicate);
     }
 
-    /// [`Self::invalidate_matching`], tallying the frame's input table in the
-    /// activity summary when one drove it.
     pub(crate) fn invalidate_matching_from(
         &self,
         reason: &'static str,
         table: Option<&'static str>,
         predicate: impl Fn(&str) -> bool,
     ) {
-        // One lock for the whole walk, which also forgets the slots that have
-        // nothing left to say: this runs on every committed write to a
-        // whole-cache input, and is the walk that grew with every key.
         let advanced: Vec<(String, bool)> = {
             let Ok(mut slots) = self.slots.lock() else {
                 return;
@@ -1426,19 +1030,11 @@ where
         }
     }
 
-    /// How many keys this cache holds a slot for.
     #[cfg(test)]
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.lock().unwrap().len()
     }
 
-    /// Invalidate one key once `delay` has passed, on the bound runtime.
-    ///
-    /// For a projection whose answer changes with time alone: a row that only
-    /// becomes an entry once it has stood unchanged for a while produces no
-    /// write when that moment comes, so the rebuild that held it back asks for
-    /// this. Lost on restart, which is harmless: the first rebuild after boot
-    /// asks again.
     pub(crate) fn invalidate_after(&self, key: &str, delay: Duration, reason: &'static str) {
         let Some(runtime) = self.runtime() else {
             return;
@@ -1466,8 +1062,6 @@ where
         }
     }
 
-    /// Advance one key under the held slot map. Returns whether the caller
-    /// owes the key's idle announcement, which it makes after unlocking.
     fn advance_locked(
         &self,
         slots: &mut HashMap<String, Slot<V>>,
@@ -1485,9 +1079,6 @@ where
             self.drive_locked(key, slot);
             false
         } else if slot.published.is_some() && !slot.idle_announced {
-            // Nobody is reading this key, so it is not rebuilt. Saying once
-            // that it went stale is what lets a reader that is still
-            // mounted, but has had no reason to ask lately, come back.
             slot.idle_announced = true;
             true
         } else {
@@ -1495,9 +1086,6 @@ where
         }
     }
 
-    /// Start the key's driver on the bound runtime unless one is already
-    /// running. With no runtime to run it on, nothing is started and the key
-    /// stays dirty for the next caller that has one.
     fn drive_locked(&self, key: &str, slot: &mut Slot<V>) {
         if slot.driving {
             return;
@@ -1513,12 +1101,6 @@ where
         cairn_common::task::spawn_on(&runtime, Self::drive(self.this.clone(), key.to_string()));
     }
 
-    /// The key's current answer.
-    ///
-    /// Served from what is published whenever anything is, dirty or not, and a
-    /// dirty key's read starts its rebuild, whose announcement brings the fresh
-    /// answer. Only a key with nothing published makes its reader wait, and
-    /// every reader waiting on one key shares one rebuild.
     pub(crate) async fn get(&self, key: &str) -> Result<V, String> {
         let waiter = {
             let mut slots = self
@@ -1539,7 +1121,6 @@ where
                 if slot.owes_rebuild(now) {
                     self.drive_locked(key, slot);
                 }
-                // `activity` is never taken while `slots` is held.
                 drop(slots);
                 self.note(Activity::Read(served));
                 return Ok(value);
@@ -1556,8 +1137,6 @@ where
             .map_err(|_| format!("{} rebuild was abandoned", self.label))?
     }
 
-    /// One key's rebuild loop: wait out the floor, rebuild, publish, announce
-    /// a change, and go again for as long as the key owes a rebuild.
     async fn drive(this: Weak<Self>, key: String) {
         let mut guard = DriverGuard {
             cache: this.clone(),
@@ -1593,7 +1172,6 @@ where
             if due > tokio::time::Instant::now() {
                 tokio::select! {
                     () = tokio::time::sleep_until(due) => {}
-                    // Something that may not wait arrived; decide again.
                     () = wake.notified() => continue,
                 }
             }
@@ -1633,8 +1211,6 @@ where
                 };
                 slot.last_duration = duration;
                 let changed = match &outcome {
-                    // The first value published is a change too: a reader whose
-                    // cold read failed has nothing else to bring it back.
                     Ok(value) => {
                         let changed = slot
                             .published
@@ -1647,9 +1223,6 @@ where
                         });
                         changed
                     }
-                    // A failed rebuild is not a fact about the projection.
-                    // Stop driving rather than retrying in a loop; the next
-                    // write or read starts again.
                     Err(_) => {
                         slot.driving = false;
                         guard.armed = false;
@@ -1687,11 +1260,8 @@ where
         }
     }
 
-    /// Wait until the key owes nothing and no rebuild is running, so a test
-    /// can assert on the settled state of a cache driven by real writes.
     #[cfg(test)]
     pub(crate) async fn settle(&self, key: &str) {
-        // Generous: a paused-clock test may wait out a long floor here.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
         loop {
             let busy = self.slots.lock().is_ok_and(|slots| {
@@ -1719,10 +1289,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Barrier;
 
-    /// A concurrent burst of readers for one unchanged key costs exactly one
-    /// computation. This is the property the whole primitive exists for: without
-    /// it, sixteen mounted queries each pay for the same GitHub fetch and `jj`
-    /// fan-out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_concurrent_burst_computes_once() {
         let cache: Arc<GenerationCache<u64>> = Arc::new(GenerationCache::new("test"));
@@ -1762,8 +1328,6 @@ mod tests {
         );
     }
 
-    /// A warm read at an unchanged generation performs no work at all — the idle
-    /// case the runner was burning cores on.
     #[tokio::test(flavor = "current_thread")]
     async fn a_warm_read_computes_nothing() {
         let cache: GenerationCache<u64> = GenerationCache::new("test");
@@ -1781,9 +1345,6 @@ mod tests {
         assert_eq!(cache.counters().hits, 10);
     }
 
-    /// A failed computation is not a fact. It is neither published nor cached, so
-    /// a transient error does not pin an absent projection until something else
-    /// happens to invalidate.
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_computation_is_retried_rather_than_cached() {
         let cache: GenerationCache<u64> = GenerationCache::new("test");
@@ -1802,8 +1363,6 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
-    /// A cold burst also computes once, even when the value is immediately ready
-    /// and independently scheduled peers enter after the first one publishes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_cold_burst_of_explicit_refreshes_computes_once() {
         let cache: Arc<GenerationCache<u64>> = Arc::new(GenerationCache::new("test"));
@@ -1841,19 +1400,11 @@ mod tests {
         assert_eq!(counters.invalidated_during_compute, 0);
     }
 
-    /// N simultaneous demands for fresh state advance the generation once and
-    /// share one computation.
-    ///
-    /// Advancing unconditionally per caller is the regression this guards: each
-    /// advance rejects the readers already computing under the older generation,
-    /// so a burst of refresh presses would recreate the expensive work N times
-    /// instead of collapsing it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_burst_of_refresh_demands_advances_the_generation_once() {
         let cache: Arc<GenerationCache<u64>> = Arc::new(GenerationCache::new("test"));
         let computations = Arc::new(AtomicUsize::new(0));
 
-        // Warm it, so the burst below is a demand to REPLACE a published value.
         cache
             .get_or_compute("k", || async { Some(1u64) })
             .await
@@ -1869,9 +1420,6 @@ mod tests {
             let barrier = barrier.clone();
             readers.push(cairn_common::task::spawn(async move {
                 barrier.wait().await;
-                // Exactly what an explicit refresh does: replace a settled
-                // value and reserve its replacement flight atomically, or join
-                // the flight already producing a fresh one.
                 cache
                     .refresh_or_compute("k", demanded_at, || {
                         let computations = computations.clone();
@@ -1900,9 +1448,6 @@ mod tests {
         );
     }
 
-    /// N observers polling a live projection at once share one computation per
-    /// window, inside the window every read is a hit, and past it one reader
-    /// recomputes for all of them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn live_reads_compute_once_per_window() {
         let cache: Arc<GenerationCache<u64>> = Arc::new(GenerationCache::new("test"));
@@ -1964,10 +1509,6 @@ mod tests {
         );
     }
 
-    /// A live read obeys the generation fence: an invalidation during its
-    /// flight is retried at the new generation rather than published, and an
-    /// invalidation between reads is served at once rather than waiting out
-    /// the window.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_reads_honor_invalidation() {
         let cache: Arc<GenerationCache<u64>> = Arc::new(GenerationCache::new("test"));
@@ -2021,14 +1562,6 @@ mod tests {
         );
     }
 
-    /// Whether an explicit demand computes is decided by when it was made, not by
-    /// when it reached the cache.
-    ///
-    /// The late member is the shape that failed on loaded hosts: one task of a
-    /// burst parked behind the worker running the refresh, polled only after the
-    /// refresh had published. It consumes that refresh however long it waited.
-    /// A demand made after the refresh settled is a new operator action and
-    /// starts a distinct refresh rather than being pinned to the previous one.
     #[tokio::test(flavor = "current_thread")]
     async fn a_demand_is_answered_by_whatever_settled_after_it_was_made() {
         let cache: GenerationCache<u64> = GenerationCache::new("test");
@@ -2045,7 +1578,6 @@ mod tests {
 
         let burst = Instant::now();
         assert_eq!(cache.refresh_or_compute("k", burst, refresh).await, Some(2));
-        // Longer than the scheduling delay a burst member sees on a loaded host.
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
             cache.refresh_or_compute("k", burst, refresh).await,
@@ -2063,14 +1595,11 @@ mod tests {
         assert_eq!(computations.load(Ordering::SeqCst), 2);
     }
 
-    /// The same at a freshness rollover, where every mounted reader observes the
-    /// same expired value at once rather than demanding a refresh explicitly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_burst_at_freshness_rollover_recomputes_once() {
         let cache: Arc<GenerationCache<u64>> = Arc::new(GenerationCache::new("test"));
         let computations = Arc::new(AtomicUsize::new(0));
 
-        // Publish a value the readers below will all agree has expired.
         cache
             .get_or_compute("k", || async { Some(1u64) })
             .await
@@ -2110,8 +1639,6 @@ mod tests {
         assert_eq!(cache.generation("k"), warm_generation + 1);
     }
 
-    /// The `computed` line names why the key went stale, by reason, and its
-    /// total is their sum; a compute consumes the breakdown.
     #[tokio::test(flavor = "current_thread")]
     async fn a_computed_line_breaks_its_invalidations_down_by_reason() {
         let cache: GenerationCache<u64> = GenerationCache::new("test");
@@ -2138,9 +1665,6 @@ mod tests {
         assert_eq!(state.invalidations_since_compute["other"]["settlement"], 1);
     }
 
-    /// A key nobody has read for the idle horizon is dropped, unless a reader
-    /// still holds one of its cells; one read again later computes afresh
-    /// under a generation it never had before.
     #[tokio::test(flavor = "current_thread")]
     async fn idle_keys_are_evicted_unless_a_reader_holds_them() {
         let cache: GenerationCache<u64> = GenerationCache::new("test");
@@ -2182,7 +1706,6 @@ mod tests {
         assert_eq!(computations.load(Ordering::SeqCst), 3);
     }
 
-    /// A value that is still fresh is not disturbed by a reader checking.
     #[tokio::test(flavor = "current_thread")]
     async fn a_fresh_value_is_not_invalidated_by_the_freshness_check() {
         let cache: GenerationCache<u64> = GenerationCache::new("test");
@@ -2194,12 +1717,9 @@ mod tests {
 
         assert!(!cache.invalidate_stale("k", "test", |_| false));
         assert_eq!(cache.generation("k"), generation);
-        // Nothing published yet for an untouched key: nothing to call stale.
         assert!(!cache.invalidate_stale("other", "test", |_| true));
     }
 
-    /// Invalidating one key leaves every other key warm. A PR refresh for one job
-    /// must not cost every other job its snapshot.
     #[tokio::test(flavor = "current_thread")]
     async fn invalidation_is_scoped_to_its_key() {
         let cache: GenerationCache<u64> = GenerationCache::new("test");
@@ -2224,8 +1744,6 @@ mod tests {
         assert_eq!(computations.load(Ordering::SeqCst), 3);
     }
 
-    /// A burst of invalidations inside one interval is one summary line that
-    /// still carries the count, not a line per invalidation.
     #[test]
     fn invalidations_within_an_interval_are_one_summary() {
         let mut tally = ActivityTally::default();
@@ -2269,9 +1787,6 @@ mod tests {
         );
     }
 
-    /// The summary says which table drove the invalidations and how reads were
-    /// served, so a production log can tell "rebuilt for nobody" from "rebuilt
-    /// for a hot key".
     #[test]
     fn the_summary_tallies_tables_and_reads() {
         let mut tally = ActivityTally::default();
@@ -2303,17 +1818,12 @@ mod tests {
         );
     }
 
-    // ── The cadenced cache ──
-
-    /// Every read is counted, by how it was served: waiting for a first value,
-    /// from a current one, and from one already invalidated.
     #[tokio::test(start_paused = true)]
     async fn cadenced_reads_are_counted_by_how_they_were_served() {
         let c = cadenced(Duration::from_secs(30));
         c.cache.get("k").await.unwrap();
         c.cache.get("k").await.unwrap();
         c.cache.get("k").await.unwrap();
-        // Inside the floor, so the rebuild it owes has not run yet.
         c.cache.invalidate("k", "test");
         c.cache.get("k").await.unwrap();
         assert_eq!(
@@ -2326,8 +1836,6 @@ mod tests {
         );
     }
 
-    /// N invalidations of one key write at most one activity summary, and the
-    /// rebuild that follows them is told how many there were.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn invalidating_a_key_n_times_logs_at_most_one_summary() {
         let c = cadenced(Duration::from_secs(1));
@@ -2347,9 +1855,6 @@ mod tests {
         );
     }
 
-    /// A slot unread past the eviction horizon is kept until its stale
-    /// announcement has gone out, then forgotten by the next whole-cache walk;
-    /// a slot read recently is kept regardless.
     #[tokio::test(start_paused = true)]
     async fn quiet_slots_are_forgotten_only_after_their_announcement() {
         let c = cadenced(Duration::from_secs(1));
@@ -2385,9 +1890,6 @@ mod tests {
         );
     }
 
-    /// A cadenced cache over one number, with its rebuild count, the number a
-    /// rebuild will publish, an optional rebuild duration, and every
-    /// announcement it makes.
     struct Cadenced {
         cache: Arc<CadencedCache<u64>>,
         value: Arc<AtomicU64>,
@@ -2429,15 +1931,12 @@ mod tests {
         Arc::new(move |key: &str| log.lock().unwrap().push(format!("{projection}:{key}")))
     }
 
-    /// The property the whole mode exists for: a key written continuously
-    /// rebuilds at the floor's rate, not the writer's.
     #[tokio::test(start_paused = true)]
     async fn a_write_stream_rebuilds_at_most_once_per_floor() {
         let floor = Duration::from_secs(2);
         let c = cadenced(floor);
         c.cache.get("k").await.unwrap();
 
-        // 100 writes over 10 seconds, with the key being read throughout.
         for n in 0..100u64 {
             c.value.store(n, Ordering::SeqCst);
             c.cache.invalidate("k", "test");
@@ -2458,9 +1957,6 @@ mod tests {
         );
     }
 
-    /// Readers never wait on a rebuild that has something to replace. This is
-    /// the 60-second sidebar call: callers that joined a census and then rode
-    /// every superseded one after it.
     #[tokio::test(start_paused = true)]
     async fn readers_during_a_rebuild_are_served_the_last_snapshot_at_once() {
         let floor = Duration::from_secs(2);
@@ -2499,8 +1995,6 @@ mod tests {
         assert_eq!(c.cache.published("k"), Some(2));
     }
 
-    /// Cold readers have nothing to be served, so they wait, but on one shared
-    /// rebuild.
     #[tokio::test(start_paused = true)]
     async fn cold_readers_share_one_rebuild() {
         let c = cadenced(Duration::from_secs(2));
@@ -2518,9 +2012,6 @@ mod tests {
         assert_eq!(c.cache.rebuilds(), 1);
     }
 
-    /// A rebuild an invalidation overtakes is published, not discarded, and the
-    /// write that overtook it reaches the next rebuild within a floor. Nobody
-    /// retries.
     #[tokio::test(start_paused = true)]
     async fn a_rebuild_that_spans_an_invalidation_is_published_and_followed() {
         let floor = Duration::from_secs(2);
@@ -2549,8 +2040,6 @@ mod tests {
         assert!(first_publish.elapsed() <= floor + Duration::from_secs(1));
     }
 
-    /// Only a changed answer is announced; a rebuild that arrives at the same
-    /// value says nothing, so the frontend has nothing to refetch.
     #[tokio::test(start_paused = true)]
     async fn only_a_changed_value_is_announced() {
         let c = cadenced(Duration::from_secs(2));
@@ -2573,10 +2062,6 @@ mod tests {
         assert_eq!(*c.announced.lock().unwrap(), vec!["test:k".to_string()]);
     }
 
-    /// A key nobody has read for the horizon is not rebuilt in the background.
-    /// It says once that it went stale, which is what brings a mounted reader
-    /// back; that reader is served at once and its rebuild announces the fresh
-    /// answer, rather than holding the reader for a whole census.
     #[tokio::test(start_paused = true)]
     async fn an_unread_key_is_not_rebuilt_and_announces_once_that_it_went_stale() {
         let c = cadenced(Duration::from_secs(2));
@@ -2610,9 +2095,6 @@ mod tests {
         );
     }
 
-    /// A rebuild slower than the floor is not followed by another the moment it
-    /// publishes: the next waits as long as the last one took, so a census that
-    /// costs seconds occupies its worker at most half the time.
     #[tokio::test(start_paused = true)]
     async fn a_slow_rebuild_waits_its_own_duration_before_the_next() {
         let c = cadenced(Duration::from_secs(1));
@@ -2626,13 +2108,10 @@ mod tests {
         assert_eq!(c.cache.rebuilds(), 2);
     }
 
-    /// Agent output is handled on plain threads with no runtime. A write from
-    /// one, the last of a turn, must still be rebuilt and announced.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_from_a_thread_with_no_runtime_is_rebuilt_and_announced() {
         let c = cadenced(Duration::from_millis(10));
         c.cache.get("k").await.unwrap();
-        // The first publish announces just after its reader is answered.
         c.cache.settle("k").await;
         c.announced.lock().unwrap().clear();
 
@@ -2647,9 +2126,6 @@ mod tests {
         assert_eq!(*c.announced.lock().unwrap(), vec!["test:k".to_string()]);
     }
 
-    /// Sync code reaches the database through a short-lived current-thread
-    /// runtime and emits from inside it. A driver spawned there would be
-    /// dropped with it and leave the key believing it was being driven.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_write_inside_a_short_lived_runtime_does_not_wedge_the_key() {
         let c = cadenced(Duration::from_millis(10));
@@ -2670,15 +2146,12 @@ mod tests {
         c.cache.settle("k").await;
         assert_eq!(c.cache.published("k"), Some(2));
 
-        // And the key keeps working afterwards.
         c.value.store(3, Ordering::SeqCst);
         c.cache.invalidate("k", "later");
         c.cache.settle("k").await;
         assert_eq!(c.cache.published("k"), Some(3));
     }
 
-    /// A rebuild that panics hands the key back: its waiting readers are told
-    /// it was abandoned instead of hanging, and the next read starts afresh.
     #[tokio::test(start_paused = true)]
     async fn a_panicking_rebuild_hands_the_key_back() {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -2705,8 +2178,6 @@ mod tests {
         assert_eq!(cache.get("k").await, Ok(5));
     }
 
-    /// The acknowledgement path skips the floor, even when a trailing rebuild is
-    /// already waiting it out.
     #[tokio::test(start_paused = true)]
     async fn invalidate_now_skips_the_floor() {
         let c = cadenced(Duration::from_secs(30));
@@ -2722,8 +2193,6 @@ mod tests {
         assert_eq!(c.cache.published("k"), Some(2));
     }
 
-    /// A failed rebuild is not a fact: waiting readers get the error, nothing is
-    /// published, and the next read tries again.
     #[tokio::test(start_paused = true)]
     async fn a_failed_rebuild_reaches_its_readers_and_is_not_published() {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -2751,8 +2220,6 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
-    /// A driver waiting out the floor holds the cache weakly, so dropping its
-    /// owner frees it rather than leaving a task to keep it alive.
     #[tokio::test(start_paused = true)]
     async fn a_waiting_rebuild_does_not_keep_the_cache_alive() {
         let c = cadenced(Duration::from_secs(30));
@@ -2764,10 +2231,6 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
 
-    // ── The emitter ──
-
-    /// The caches wired to the emitter exactly as the orchestrator wires them,
-    /// and the frames it passes on.
     struct Sidebar {
         emitter: ProjectionInvalidatingEmitter,
         frames: Arc<CapturingEmitter>,
@@ -2804,8 +2267,6 @@ mod tests {
             self.emitter.emit("db-change", payload).unwrap();
         }
 
-        /// The projection announcements the decorator emitted, as
-        /// `projection:project`.
         fn announcements(&self) -> Vec<String> {
             self.frames
                 .events_named("db-change")
@@ -2822,7 +2283,6 @@ mod tests {
         }
     }
 
-    /// A key asked to change with time is rebuilt then, with no write.
     #[tokio::test(start_paused = true)]
     async fn a_delayed_invalidation_dirties_its_key_when_it_comes_due() {
         let s = sidebar(PENDING_DELIVERIES_FLOOR);
@@ -2838,10 +2298,6 @@ mod tests {
         assert_eq!(s.pending.generation("other"), 0, "only the asking key");
     }
 
-    /// A job's pending-delivery list cannot be placed against the frame's job for
-    /// any input but `events` (a message names its sender, a merge request its
-    /// producer), so each input dirties every list a reader holds, and nothing
-    /// else does.
     #[tokio::test(start_paused = true)]
     async fn every_pending_delivery_input_dirties_every_read_list() {
         let s = sidebar(PENDING_DELIVERIES_FLOOR);
@@ -2850,9 +2306,7 @@ mod tests {
 
         let (a, b) = (s.pending.generation("job-a"), s.pending.generation("job-b"));
         for frame in [
-            // Its own announcement is not a write.
             serde_json::json!({"table": "pending_deliveries", "action": "published", "jobId": "job-a"}),
-            // Nor is a table no source reads.
             serde_json::json!({"table": "session_positions", "projectId": "proj"}),
         ] {
             s.emit(frame);
@@ -2863,8 +2317,6 @@ mod tests {
         );
     }
 
-    /// A delivery is stamped with the event that carries it, so an event moves
-    /// its own job's list and no other, and never brings a list into being.
     #[tokio::test(start_paused = true)]
     async fn an_event_dirties_only_its_own_jobs_pending_list() {
         let s = sidebar(PENDING_DELIVERIES_FLOOR);
@@ -2899,10 +2351,6 @@ mod tests {
         })
     }
 
-    /// The rollups are stored and announced by their writers, so a frame
-    /// announces one only for the stored rows it shows as they are, and only
-    /// for the project the frame names. Transcript, turn, job and prompt
-    /// traffic announces nothing here.
     #[test]
     fn only_a_stored_rows_frame_announces_its_rollup() {
         let announced = |frame: Value| {
@@ -2946,10 +2394,6 @@ mod tests {
         );
     }
 
-    /// The channel router's gate sources, asserted the same way: each kind
-    /// advances on its own input tables, scoped or not, and on nothing else.
-    /// The high-volume tables that used to recompute the review backlog through
-    /// the database's global counter move none of them.
     #[test]
     fn each_gate_kind_advances_on_its_own_inputs_only() {
         let advances = |frame: Value| {
@@ -2963,7 +2407,6 @@ mod tests {
                 after[2] > before[2],
             )
         };
-        // (question, permission, review)
         let expected = [
             ("prompts", (true, false, false)),
             ("permission_requests", (false, true, false)),
@@ -2996,8 +2439,6 @@ mod tests {
         }
     }
 
-    /// The routers wake on an advance, and only on one: a frame for a table no
-    /// gate source reads leaves them asleep.
     #[test]
     fn a_gate_input_advance_wakes_its_subscribers() {
         let inputs = GateInputGenerations::default();

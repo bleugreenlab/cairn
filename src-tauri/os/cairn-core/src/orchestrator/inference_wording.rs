@@ -1,15 +1,7 @@
-//! How Cairn words an inference measurement wherever it shows one: a
-//! duration, a byte count, and how a model's start divided its time. The
-//! inference resources render with it, and so does the notice a verification
-//! settles with, so an operator reads one phrasing for one measurement.
-
 use cairn_common::executor_protocol::{
     StartTiming, WeightFetchSource, WeightReuseTotals, WeightSourceTotals,
 };
 
-/// A duration in the coarsest units that still say it: seconds, then minutes
-/// and seconds, then hours and minutes.
-/// A duration in milliseconds, to the second.
 pub fn duration(ms: u64) -> String {
     let s = ms / 1_000;
     if s < 60 {
@@ -21,8 +13,6 @@ pub fn duration(ms: u64) -> String {
     }
 }
 
-/// A byte count in decimal units, one decimal place above a kilobyte.
-/// Bytes in decimal units, as a download is usually read: `16.8 GB`.
 pub fn bytes(count: u64) -> String {
     let value = count as f64;
     match count {
@@ -33,11 +23,6 @@ pub fn bytes(count: u64) -> String {
     }
 }
 
-/// How a start that took `total_ms` from start to healthy divided, as its head
-/// clocked it: the engine load first, since that alone is the load time, then
-/// any weight download, named as the one-time cost it is, then the rest. A
-/// start that was not split says so rather than passing its total off as a
-/// load time. The one wording for a start's timing wherever Cairn shows one.
 pub fn startup_phrase(total_ms: u64, timing: Option<&StartTiming>) -> String {
     let total = duration(total_ms);
     let Some(timing) = timing else {
@@ -108,9 +93,6 @@ pub fn startup_phrase(total_ms: u64, timing: Option<&StartTiming>) -> String {
     )
 }
 
-/// What a start placed from elsewhere on its machine: `reused 35.2 GB from
-/// /Users/dev/models/Qwen4-35B-A3B-oQ4e-mtp (7 files, verified and placed in
-/// 28s)`. `None` when it reused nothing.
 fn reuse_phrase(reused: &[WeightReuseTotals]) -> Option<String> {
     if reused.is_empty() {
         return None;
@@ -129,9 +111,6 @@ fn reuse_phrase(reused: &[WeightReuseTotals]) -> Option<String> {
     ))
 }
 
-/// What one source supplied to a start: `weights copied from local (13
-/// files, 28.6 GB in 2m 5s, 229.0 MB/s)`. A peer is named by its public
-/// machine name only.
 fn source_phrase(totals: &WeightSourceTotals) -> String {
     let files = if totals.files == 1 {
         "1 file".to_string()

@@ -1,8 +1,3 @@
-//! Orchestrator agent configuration operations.
-//!
-//! Consolidates scope resolution logic for agent configs:
-//! workspace-scoped (`~/.cairn/agents/`) vs project-scoped (`[project]/.cairn/agents/`).
-
 use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
@@ -13,7 +8,6 @@ use crate::models::{AgentConfig, CreateAgentConfig, UpdateAgentConfig};
 use super::config_resource::{self, merge_optional, ConfigResource};
 use super::Orchestrator;
 
-/// Convert a file agent to the API model.
 fn file_agent_to_config(
     agent: config_agents::FileAgent,
     workspace_id: Option<String>,
@@ -34,7 +28,6 @@ fn file_agent_to_config(
         skills: agent.skills,
         fence: agent.fence,
         icon: agent.icon,
-        // Authoring/display config: no model is chosen until a job launches.
         selection: None,
         extras: None,
     }
@@ -58,7 +51,6 @@ impl ConfigResource for AgentResource {
         config_agents::list_agents(roots)
     }
 
-    /// Listing applies the user's pins over whichever layer an agent came from.
     fn extra_list_inputs(config_dir: &Path) -> Vec<PathBuf> {
         vec![cairn_config::agent_pins::pins_path(config_dir)]
     }
@@ -198,7 +190,6 @@ impl ConfigResource for AgentResource {
             } else {
                 existing.file_path.clone()
             },
-            // No editor exposes these; an update keeps what the file authored.
             seed_budget_tokens: existing.seed_budget_tokens,
             seed_eras: existing.seed_eras,
             read_only: existing.read_only,
@@ -263,11 +254,6 @@ impl ConfigResource for AgentResource {
 }
 
 impl Orchestrator {
-    /// List agent configurations with optional scope filters.
-    ///
-    /// - Both `None`: load from ALL scopes (workspace + all projects)
-    /// - `workspace_id` set: workspace agents only
-    /// - `project_id` set: project agents only
     pub fn list_agent_configs(
         &self,
         workspace_id: Option<&str>,
@@ -276,7 +262,6 @@ impl Orchestrator {
         config_resource::list_configs::<AgentResource>(self, workspace_id, project_id)
     }
 
-    /// Get a single agent configuration by ID.
     pub fn get_agent_config(
         &self,
         id: &str,
@@ -285,8 +270,6 @@ impl Orchestrator {
         config_resource::get_config::<AgentResource>(self, id, project_id)
     }
 
-    /// Create a new agent configuration. `principal` authors the store commit
-    /// when the target project keeps its config in Cairn's store.
     pub fn create_agent_config(
         &self,
         input: CreateAgentConfig,
@@ -295,7 +278,6 @@ impl Orchestrator {
         config_resource::create_config::<AgentResource>(self, input, principal)
     }
 
-    /// Update an existing agent configuration.
     pub fn update_agent_config(
         &self,
         id: &str,
@@ -314,8 +296,6 @@ impl Orchestrator {
         )
     }
 
-    /// Update an agent, saving an edit to a pack's agent as the user's own
-    /// definition in `target_layer` (`workspace` or `project`).
     pub fn update_agent_config_in_layer(
         &self,
         id: &str,
@@ -336,7 +316,6 @@ impl Orchestrator {
         )
     }
 
-    /// Delete an agent configuration.
     pub fn delete_agent_config(
         &self,
         id: &str,
@@ -353,12 +332,10 @@ impl Orchestrator {
         )
     }
 
-    /// List agents for a project context with workspace→project shadowing.
     pub fn list_agents_for_context(&self, project_id: &str) -> Result<Vec<AgentConfig>, String> {
         config_resource::list_for_context::<AgentResource>(self, project_id)
     }
 
-    /// Copy an agent from any scope into a target scope under a chosen id.
     pub fn copy_agent_config(
         &self,
         source_id: &str,
@@ -406,8 +383,6 @@ mod tests {
         .build()
     }
 
-    /// A config file the loader rejects must not vanish: it stays out of the
-    /// valid list but surfaces through `list_invalid_configs` with its error.
     #[tokio::test]
     async fn invalid_agent_file_surfaces_through_list_path() {
         let config_dir = tempfile::tempdir().unwrap();
@@ -437,8 +412,6 @@ mod tests {
         );
     }
 
-    /// An agent the Settings form writes round-trips: it lists normally and
-    /// never appears as invalid.
     #[tokio::test]
     async fn ui_created_agent_lists_without_invalid() {
         use crate::models::CreateAgentConfig;
@@ -474,9 +447,6 @@ mod tests {
         assert!(invalid.is_empty(), "UI-created agent must not be invalid");
     }
 
-    /// The editor's exact save payload for a pin-only change: every field the
-    /// form round-trips (trimmed prompt, explicit default fence) plus the one
-    /// key the user touched.
     fn editor_pin_update(
         agent: &crate::models::AgentConfig,
         models: &str,
@@ -501,12 +471,6 @@ mod tests {
         agent.models.iter().map(ToString::to_string).collect()
     }
 
-    /// Acceptance for cairn/4993, read in place: pinning `models: [claude/opus]`
-    /// / `icon: hammer` on the shipped Build agent through the editor leaves the
-    /// pack's `agents/build.md` byte-identical with the pin in effect, and the
-    /// next pack update advances the prompt while the pin holds. A body edit is
-    /// refused unless it names a layer to define the agent in front of the
-    /// pack's, and pins apply over that definition too.
     #[tokio::test]
     async fn a_pinned_allotment_keeps_a_shipped_agent_updating_in_place() {
         use crate::workspace::bundle::sync_workspace_packs;
@@ -570,14 +534,12 @@ mod tests {
         );
         assert_eq!(named(&updated), ["claude/opus"]);
 
-        // A body edit of the pack's agent is refused without a layer.
         let mut edit = editor_pin_update(&updated, "claude/opus", Some("hammer"));
         edit.prompt = Some("My own prompt.".to_string());
         orch.update_agent_config("build", edit, None, Some("default"), None)
             .unwrap_err();
         assert!(file().contains("Prompt v2."));
 
-        // Choosing the file's own value again un-pins.
         orch.update_agent_config(
             "build",
             editor_pin_update(&updated, "lg", None),
@@ -592,8 +554,6 @@ mod tests {
             .get("build")
             .is_none());
 
-        // Saving the edit as the workspace's own definition puts a file in
-        // front of the pack's, which stays as the pack shipped it.
         let mut edit = editor_pin_update(&unpinned, "lg", None);
         edit.prompt = Some("My own prompt.".to_string());
         let mine = orch
@@ -617,7 +577,6 @@ mod tests {
         let resolved = orch.get_agent_config("build", None).unwrap().unwrap();
         assert!(resolved.prompt.contains("My own prompt."));
 
-        // A layer is chosen only over a pack's item.
         orch.update_agent_config_in_layer(
             "build",
             editor_pin_update(&resolved, "lg", None),
@@ -629,8 +588,6 @@ mod tests {
         .unwrap_err();
     }
 
-    /// An inherited workspace agent disabled for one project drops out of that
-    /// project's effective set without redefinition, and re-enabling restores it.
     #[tokio::test]
     async fn disabled_inherited_agent_drops_from_context_and_returns_on_enable() {
         let config_dir = tempfile::tempdir().unwrap();
@@ -644,7 +601,6 @@ mod tests {
 
         let orch = build_orch(config_dir.path().to_path_buf()).await;
 
-        // A non-workspace project whose repo path resolves for list_for_context.
         let project_dir = tempfile::tempdir().unwrap();
         let repo_path = project_dir.path().to_string_lossy().to_string();
         orch.db

@@ -1,16 +1,3 @@
-//! What the `inference` provider offers is read from the deployments in the
-//! inventory whose profiles are not unpromoted generated drafts
-//! (`inference_route::served_now`). So anything that changes that set (a
-//! verification pass promoting a draft, a generation ending, a profile or
-//! deployment written or removed, a run writing an ordinary deployment) calls
-//! [`invalidate`], never the provider refresh directly.
-//!
-//! Invalidations coalesce: one refresher per orchestrator rediscovers the
-//! provider, and an invalidation that arrives while it runs makes it run once
-//! more rather than starting a second. Refreshes are therefore serial, so an
-//! older snapshot can never land after a newer one. Each refresh announces
-//! the catalog moved (`config-changed` for `model_catalog`) when it lands.
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -18,12 +5,9 @@ use std::sync::{LazyLock, Mutex};
 use super::Orchestrator;
 use crate::backends::inference::INFERENCE_BACKEND_KEY;
 
-/// Per orchestrator (keyed by its config directory): whether a refresher is
-/// running, and how many invalidations have been asked for.
 static REFRESHERS: LazyLock<Mutex<HashMap<PathBuf, (bool, u64)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Ask for the inference provider's catalog to be rediscovered.
 pub fn invalidate(orch: &Orchestrator) {
     if !orch.catalog_rediscovery {
         return;
@@ -39,8 +23,8 @@ pub fn invalidate(orch: &Orchestrator) {
         *running = true;
     }
     let orch = orch.clone();
-    // Discovery builds blocking HTTP clients, which may not be dropped on a
-    // runtime thread, so it runs on a thread of its own.
+    // WHY: discovery builds blocking HTTP clients, which may not be dropped on a
+    // runtime thread.
     std::thread::spawn(move || loop {
         let seen = asked(&key);
         refresh_now(&orch);
@@ -61,8 +45,6 @@ fn asked(key: &PathBuf) -> u64 {
         .map_or(0, |(_, asked)| *asked)
 }
 
-/// Rediscover the inference provider now, on the calling thread (never a
-/// runtime thread), and announce it.
 pub(crate) fn refresh_now(orch: &Orchestrator) {
     orch.refresh_provider_model_catalog_blocking(INFERENCE_BACKEND_KEY);
     let _ = orch.services.emitter.emit(
@@ -133,7 +115,6 @@ machines:
   - {name: box, address: 10.0.0.9}
 "#;
 
-    /// The inference provider's catalog after a refresh, as model ids.
     async fn offered(orch: &Orchestrator) -> Vec<String> {
         let refresher = orch.clone();
         tokio::task::spawn_blocking(move || refresh_now(&refresher))
@@ -390,8 +371,6 @@ machines:
             .unwrap();
         let profile =
             load_inventory(db).await.unwrap().profiles[&InferenceProfileId::from("fresh")].clone();
-        // A generation's draft: its ownership row governs it, and nothing has
-        // promoted it yet.
         db.execute(
             "INSERT INTO inference_generated_profiles
                (profile_id, generation_id, revision, profile_digest, surface_digest, active)
@@ -407,7 +386,6 @@ machines:
             "an unpromoted draft's deployment is never offered"
         );
 
-        // Its verification's pass promotes it.
         db.execute(
             "UPDATE inference_generated_profiles SET promoted_verification_id = 'v' WHERE profile_id = 'fresh'",
             (),
@@ -421,7 +399,6 @@ machines:
             "a promoted draft is offered on the next refresh, with no restart"
         );
 
-        // Its deployment removed: it is no longer served.
         write_inventory(
             db,
             &Authoring::Patch {

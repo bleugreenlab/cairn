@@ -21,21 +21,8 @@ pub(crate) mod tests {
     use cairn_exec::{ExecutorRuntime, Fleet as ExecutorPool};
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
-    /// An orchestrator with a real executor runtime attached, standing in for
-    /// the WebSocket link with the message pump the link would provide.
-    ///
-    /// Both callbacks are wired exactly as production wires them, so a one-shot
-    /// run through this orchestrator meets the real executor's process
-    /// supervision and the real runner's event admission. The pump handles each
-    /// frame's synchronous pool work on the blocking pool, awaited in arrival
-    /// order, as the executor's link-control worker does, so the executor's
-    /// blocking guard sees what it sees in production. What it does not
-    /// reproduce is the skew between an executor's two streams: in process,
-    /// every callback is synchronous and in order.
-    /// Tell this process's executor runtimes that their lineage callback socket
-    /// is served, as the executor binary does once it binds one, and answer its
-    /// path. Nothing listens there: a launch only needs to be named it. Set
-    /// once per process, so a test that needs it runs in a process of its own.
+    // WHY: the served lineage socket is set once per process, so a test that needs it runs in a
+    // process of its own.
     #[cfg(unix)]
     pub(crate) fn name_callback_socket() -> String {
         let path = PathBuf::from(format!("/tmp/cairn-test-cb-{}.sock", std::process::id()));
@@ -130,8 +117,6 @@ pub(crate) mod tests {
             .expect("a resident watch must start on a placed lease");
         (lease, watch)
     }
-    /// Whether a subscription ends on its own, draining whatever it already
-    /// holds, rather than parking for events that are never coming.
     async fn closes_promptly(subscription: &mut ResidentSubscription) -> bool {
         tokio::time::timeout(Duration::from_secs(5), async {
             while subscription.recv().await.is_some() {}
@@ -139,19 +124,12 @@ pub(crate) mod tests {
         .await
         .is_ok()
     }
-    /// An executor that stays away past its reclaim grace discards the cell,
-    /// and the lease comes back to a fresh one under a new incarnation. No
-    /// event will ever match the old watch's fence again, so unless the lease
-    /// closes the watch's stream, the watch parks forever while every one-shot
-    /// on the new cell reports the channel healthy.
     #[tokio::test]
     async fn reacquiring_a_fresh_cell_closes_the_discarded_cells_subscriptions() {
         let (orch, _config) = attached_orchestrator().await;
         let (lease, mut watch) = placed_watch(&orch).await;
         let discarded = lease.fence_for_test();
 
-        // The executor's reaper, done by hand: the cell is gone while the
-        // lease still holds its fence.
         super::super::residency::release(&orch, &discarded)
             .await
             .expect("the placed residency must release");
@@ -171,18 +149,12 @@ pub(crate) mod tests {
         );
         lease.release().await.unwrap();
     }
-    /// An executor that comes back in time readmits the same cell under a
-    /// bumped epoch, and its processes are all exited. Closing on this
-    /// reacquisition too means the watch restarts now, not whenever a later
-    /// snapshot re-sends the executor-lost exit.
     #[tokio::test]
     async fn reacquiring_a_readmitted_cell_closes_its_subscriptions() {
         let (orch, _config) = attached_orchestrator().await;
         let (lease, mut watch) = placed_watch(&orch).await;
         let current = lease.fence_for_test();
 
-        // Readmission bumps the cell's epoch under the same incarnation, so
-        // the fence the lease held before the restart trails the cell's by one.
         let before_restart = ResidencyFence {
             cell_epoch: current
                 .cell_epoch
@@ -217,10 +189,6 @@ pub(crate) mod tests {
             reclaim_grace_ms: 10_000,
         }
     }
-    /// A service held to a machine waits through an outage with nothing ending,
-    /// so only the runner's own judgement can speak for it. It stays quiet inside
-    /// the grace, reports once past it however long the wait goes on, and reports
-    /// the next outage too.
     #[tokio::test]
     async fn a_lease_parked_on_its_named_machine_reports_the_loss_once_past_the_grace() {
         const LOCAL: &str = super::super::COLOCATED_EXECUTOR_ID;
@@ -265,14 +233,9 @@ pub(crate) mod tests {
         lease.report_machine_lost(LOCAL);
         assert!(lost.has_changed().unwrap(), "the next outage reports again");
 
-        // Refused, since its machine is still gone. Releasing is what ends the wait.
         let _ = lease.release().await;
         assert!(parked.await.unwrap().is_err());
     }
-    /// A service free to move, on a machine that stayed away past the grace: the
-    /// real eviction and re-placement, with the fleet choosing the runner's own
-    /// machine. The report must arrive before the process's stream closes,
-    /// because the supervisor stops reading at the exit that closure becomes.
     #[tokio::test]
     async fn an_unnamed_lease_on_a_lost_machine_reports_the_loss_and_recovers_home() {
         const LOCAL: &str = super::super::COLOCATED_EXECUTOR_ID;
@@ -304,7 +267,6 @@ pub(crate) mod tests {
         let mut lost = lease.machine_lost_signal();
         assert_eq!(lease.executor_id().as_deref(), Some(LOCAL));
 
-        // The residency's route as it stood on the service box, which has gone.
         let holder = lease.fence_for_test().holder;
         orch.fleet
             .update_residency_routes(|routes| {
@@ -338,18 +300,6 @@ pub(crate) mod tests {
         assert!(closes_promptly(&mut watch).await);
         lease.release().await.unwrap();
     }
-    /// A renewal task must not keep its own lease alive — least of all while it
-    /// is parked waiting for a machine that is gone.
-    ///
-    /// This is the whole of CAIRN-4205 in one test, and it is deliberately
-    /// staged in the hard state rather than the easy one. Asserting only that a
-    /// freshly spawned renewal does not own its lease passes against a task that
-    /// borrows weakly and then upgrades across `recover()`, because such a task
-    /// owns the lease for the entire duration of an outage — which is exactly
-    /// when an abandoned lease must stop reacquiring a holder that someone else
-    /// now owns. So the executor is taken away first, recovery is left parked in
-    /// `wait_for_named_executor` on a machine that never returns, and only then
-    /// is the last handle dropped.
     #[tokio::test]
     async fn a_lease_dropped_while_recovery_is_parked_dies_at_once() {
         let (orch, _config, link) = attached_orchestrator_with_link().await;
@@ -382,8 +332,6 @@ pub(crate) mod tests {
             "renewal must be handed the lease's state, never a handle to the lease"
         );
 
-        // Take the machine away, so recovery parks for a link that never
-        // reattaches instead of completing.
         assert!(
             orch.fleet
                 .disconnect_advertised_executor(super::super::COLOCATED_EXECUTOR_ID, link),
@@ -392,8 +340,6 @@ pub(crate) mod tests {
         lease.mark_executor_offline_for_test();
 
         let parked = lease.spawn_recovery_for_test();
-        // Let recovery reach its wait. Nothing else can advance it: the executor
-        // is gone and only the lease's own release signal is racing that park.
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let orphaned = Arc::downgrade(&lease);
@@ -416,9 +362,6 @@ pub(crate) mod tests {
         let (orch, config, _link) = attached_orchestrator_with_link().await;
         (orch, config)
     }
-    /// The same orchestrator, plus the connection generation its colocated link
-    /// attached at — the fence `disconnect_advertised_executor` matches on, and
-    /// therefore what a test needs to take the machine away.
     pub async fn attached_orchestrator_with_link() -> (Orchestrator, tempfile::TempDir, u64) {
         let config = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(config.path().join("cairn.turso.db"))
@@ -443,9 +386,8 @@ pub(crate) mod tests {
         let generation = Arc::new(AtomicU64::new(0));
         let (snapshot_fleet, snapshot_generation) = (fleet.clone(), generation.clone());
         let (event_fleet, event_generation) = (fleet.clone(), generation.clone());
-        // The binary establishes its kernel lineage at startup, off the
-        // runtime; without it a process the kernel withholds makes every
-        // cell's cleanup unknown.
+        // WHY: the executor binary establishes its kernel lineage at startup, off the runtime;
+        // without it a process the kernel withholds makes every cell's cleanup unknown.
         let established =
             offload(move || ExecutorRuntime::new(home).with_established_occupancy_lineage()).await;
         let runtime = established
@@ -466,21 +408,14 @@ pub(crate) mod tests {
                     );
                 })
             })
-            // Every placed service is started relayed, and an executor that
-            // serves no relay refuses it, as the executor binary always serves
-            // one. Nothing here calls back, so the address reaches nothing.
             .with_resident_relay(|_identity| cairn_exec::ResidentRelayLease {
                 callback_url: "http://127.0.0.1:9/resident/test/api/mcp".into(),
                 registration: Box::new(()),
             });
         let pool = ExecutorPool::new(runtime);
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        // A service with no named machine requires bun, which every real
-        // executor advertises from its first frame.
         let attached = fleet.attach_executor_with_toolchains(sender, &["bun"]);
         generation.store(attached, Ordering::Release);
-        // The room its own admission leaves, as the executor binary announces
-        // it once the link opens: placement happens only against it.
         let room_fleet = fleet.clone();
         pool.spawn_room_publisher(move |seq, room| {
             room_fleet.handle_executor_message(

@@ -1,19 +1,3 @@
-//! The durable conflict resolution session.
-//!
-//! A conflicting rebase is rolled back the instant it is detected, which is the
-//! safety property and is not negotiable. The cost is that the evidence dies
-//! with it: after the rollback the branch sits on its own clean content and a
-//! later probe finds nothing to enumerate. [`cairn_core_base::jj::ConflictDiagnostic`]
-//! captures that evidence inside the window; this module is where it becomes
-//! durable, so the session outlives the reconcile pass that discovered it and
-//! can be read, acted on, and closed later.
-//!
-//! What is stored is coordinates and classification, never patches. The three
-//! commits are immutable, so either side of the merge is recomputable on demand
-//! and a stored patch could only age. What is NOT recomputable — which paths jj
-//! recorded as conflicting, versus which the incoming change merely carries — is
-//! exactly what the child inventory table holds.
-
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
@@ -24,48 +8,20 @@ use cairn_core_base::jj::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// How many conflicting paths one assessment will look at.
-///
-/// Each path costs a handful of jj subprocess calls, and this runs on a read
-/// path and inside a replay request. A session with hundreds of conflicting
-/// files is already past the point where a per-file answer helps, so the count
-/// stays exact and the detail truncates — which the renderer says out loud.
 pub(crate) const MAX_ASSESSED_PATHS: usize = 25;
 
-/// How long past its budget a bounded assessment's worker is waited for.
-///
-/// The worker observes the budget itself: its jj subprocesses are killed and
-/// reaped at the deadline, and its in-process merge stops at the next stage
-/// boundary ([`cairn_core_base::jj::MergeDeadline`]). The grace covers that last stage. A
-/// worker still running after it is read-only and stops at its next check, so
-/// the caller stops waiting for it rather than hold the item.
 const ASSESSMENT_JOIN_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// An assessment slower than this is logged with its branch and path count.
 const SLOW_ASSESSMENT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Where that line is logged.
 pub(crate) const SLOW_ASSESSMENT_LOG_TARGET: &str = "cairn::slow_store_assessment";
 
-/// What a bounded assessment is, for its timeout and slow-assessment lines.
 pub struct AssessmentScope<'a> {
     pub phase: &'static str,
     pub branch: &'a str,
     pub candidate_paths: usize,
 }
 
-/// Run a read-only store assessment off the async runtime, under `budget`.
-///
-/// `work` runs on the blocking pool with an environment carrying the budget's
-/// deadline, so a slow assessment never holds a runtime worker, and both its
-/// subprocesses and its in-process merge observe that deadline. It must only
-/// read immutable commits: it takes no store lock, and a caller that mutates on
-/// its answer revalidates, under the lock, the coordinates the answer was read
-/// from.
-///
-/// Expiry is an error carrying the canonical timeout phrase, which
-/// `reconcile_failure_kind` classifies as `reconcile_timeout`. It is never a
-/// fallback answer.
 pub async fn bounded_store_assessment<T, F>(
     jj: &JjEnv,
     budget: impl Into<cairn_core_base::jj::ComputeBudget>,
@@ -84,7 +40,6 @@ where
 pub(crate) struct StoreAssessment<T> {
     pub(crate) outcome: Result<T, String>,
     pub(crate) elapsed: std::time::Duration,
-    /// Completed worker time only, excluding blocking-pool queueing and join grace.
     pub(crate) completed_work: Option<std::time::Duration>,
 }
 
@@ -156,27 +111,14 @@ where
     }
 }
 
-/// Schema version of the persisted diagnostic. Bumped when the meaning of a
-/// stored column changes, so a session written by an older build is recognizable
-/// rather than silently misread.
 pub const CONFLICT_DIAGNOSTIC_VERSION: i64 = 1;
 
-/// Whether conflict markers are present in the agent's checkout.
-///
-/// This records what the executor CONFIRMED, never what was requested. A wake or
-/// a resource may only tell an agent to resolve markers when this reads
-/// [`MarkerState::Materialized`] — instructing someone to act on state the
-/// machinery has not made true is the defect this distinction exists to prevent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MarkerState {
-    /// No materialization has been attempted.
     #[default]
     NotMaterialized,
-    /// Requested, not yet confirmed. The durable reconcile worker retries it.
     Pending,
-    /// The executor wrote the files and said so.
     Materialized,
-    /// Materialization was attempted and refused or failed; see the diagnostic.
     Failed,
 }
 
@@ -200,15 +142,11 @@ impl MarkerState {
     }
 }
 
-/// Whether the session is still awaiting resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ResolutionState {
-    /// The branch still needs to absorb the incoming change.
     #[default]
     Open,
-    /// The branch was replayed onto the base cleanly and published.
     Resolved,
-    /// A newer session at a newer destination replaced this one.
     Superseded,
 }
 
@@ -222,25 +160,18 @@ impl ResolutionState {
     }
 }
 
-/// What advanced the base. Carried into the session so the resource can name the
-/// incoming change rather than describing an anonymous "the base moved".
 #[derive(Debug, Clone, Default)]
 pub struct IncomingIdentity {
     pub base_branch: String,
     pub pr_number: Option<i64>,
-    /// Rendered issue reference, e.g. `CAIRN-3352`.
     pub issue: Option<String>,
 }
 
-/// One file the incoming change touches, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionFile {
     pub path: String,
-    /// jj's own name-status word (`M`, `A`, `D`, `R`, …), or `C` for a path jj
-    /// named as conflicting but the inventory did not.
     pub status: String,
     pub(crate) classification: String,
-    /// How materialization treated this path, once confirmed.
     pub marker_disposition: Option<String>,
 }
 
@@ -250,7 +181,6 @@ impl SessionFile {
     }
 }
 
-/// A loaded resolution session: the durable form of one rolled-back conflict.
 #[derive(Debug, Clone)]
 pub struct ConflictSession {
     pub intent_id: String,
@@ -268,63 +198,35 @@ pub struct ConflictSession {
     pub incoming: IncomingIdentity,
     pub marker_state: MarkerState,
     pub marker_diagnostic: Option<String>,
-    /// `open` | `resolved` | `superseded`.
     pub resolution_state: Option<String>,
     pub updated_at: i64,
-    /// When an agent last asked for a replay, if one is outstanding. Cleared
-    /// whenever a fresh conflict is recorded for the branch.
     pub replay_requested_at: Option<i64>,
     pub files: Vec<SessionFile>,
-    /// What each path of the branch's `ours` was resolved against, carried over
-    /// from the session open before this one. See
-    /// [`ConflictSession::resolution_basis_at`].
     pub resolution_basis: ResolutionBasis,
-    /// The tip a take-committed-tip request was assessed at.
     pub replay_requested_tip: Option<String>,
-    /// The destination that request was queued onto. A take-committed-tip
-    /// request is queued onto this session's own `destination_commit`, the
-    /// base its resolution was made against, and is never retargeted; the
-    /// live base's newer commits are the following round it opens.
     pub replay_requested_destination: Option<String>,
-    /// Set when the condition is `heal_refused`: the refusal and the attempt
-    /// that met it.
     pub heal_refusal: Option<RecordedHealRefusal>,
 }
 
-/// An ancestry heal refusal as a session records it: the guard's finding and
-/// the exact attempt that met it.
-///
-/// The heal is deterministic in these four inputs, so an explicit replay
-/// identical in all of them would meet the same refusal and is refused before
-/// it computes (see [`Self::refuses`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecordedHealRefusal {
     pub refusal: cairn_core_base::jj::HealRefusal,
-    /// The branch head the replay started from.
     pub head: String,
-    /// The base commit it was replayed onto.
     pub destination: String,
-    /// [`super::base_advance::replay_cost::resolution_fingerprint`] of what it
-    /// carried.
     pub resolution: String,
     pub engine_version: u32,
 }
 
-/// What the ancestry heal guard found, as one sentence. The rebase page, the
-/// replay answer, the owner's wake and the orchestrator log all say it in
-/// these words.
 pub fn heal_refused_finding(refusal: &cairn_core_base::jj::HealRefusal) -> String {
     format!("The ancestry heal guard found that {}.", refusal.sentence())
 }
 
-/// What an identical repeat meets, as the page and the replay answer say it.
 pub const HEAL_REPEAT_RULE: &str = "The heal is deterministic, so an identical replay is \
      refused before it computes until the branch has a new commit, it carries a different \
      resolution, or the replay engine changes. Waiting for the base to move does not change it: a \
      take-committed-tip replay lands on the base this session recorded, which a base advance \
      leaves the same.";
 
-/// The condition line with its finding, as the log and the wake carry it.
 pub(crate) fn heal_refused_condition(refusal: &cairn_core_base::jj::HealRefusal) -> String {
     format!(
         "Condition: ancestry heal refused. {}",
@@ -333,8 +235,6 @@ pub(crate) fn heal_refused_condition(refusal: &cairn_core_base::jj::HealRefusal)
 }
 
 impl RecordedHealRefusal {
-    /// Whether an attempt at these coordinates, by this build's engine, is
-    /// identical to the one refused.
     pub(crate) fn refuses(&self, head: &str, destination: &str, resolution: &str) -> bool {
         self.engine_version == cairn_core_base::jj::REPLAY_ENGINE_VERSION
             && self.head == head
@@ -343,7 +243,6 @@ impl RecordedHealRefusal {
     }
 }
 
-/// What the reconcile row that processes a replay request last recorded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplayPass {
     pub item_status: Option<String>,
@@ -354,34 +253,16 @@ pub struct ReplayPass {
     pub updated_at: i64,
 }
 
-/// Which paths a take-committed-tip replay places from the committed tip, and
-/// so which paths its guard has to judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayScope {
-    /// A replay that rebases the branch: the carry places the session's
-    /// conflicting paths and every path an earlier resolution covered. A path
-    /// carried by an earlier replay and then rolled back with it is no longer
-    /// conflicting here, and leaving it out would let the next replay conflict
-    /// on it again.
     Carry,
-    /// A merge catch-up: the replay is a merge commit of the base, the tip and
-    /// the incoming side, and only the session's conflicting paths are taken
-    /// from the tip. Every other path is the merge's own result, with both
-    /// sides in its ancestry, so no restore of it can drop incoming work.
     CatchUpMerge,
 }
 
-/// The merge base and incoming side one path was resolved against.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResolvedSide {
     pub(crate) base: String,
     pub theirs: String,
-    /// What earned this side. `None` is content evidence: the path changed
-    /// while a session was open, or its content holds both sides. `Some` is the
-    /// requester's `drop_incoming_reason` for a path content cannot speak for:
-    /// one the tip DELETES, or one both sides ADDED after the fork whose tip
-    /// version edits the incoming file in place. The statement is the only
-    /// evidence there is. A later content change to the path replaces it.
     pub attested: Option<String>,
 }
 
@@ -391,16 +272,6 @@ impl ResolvedSide {
     }
 }
 
-/// What each path of a branch's committed resolution was made against.
-///
-/// A resolution is a linear commit. It holds the incoming side's content
-/// without that side in its ancestry, so every merge-base computed afterwards
-/// still names the stale fork. Without this, a later replay reads the absorbed
-/// content as the branch's own work, or restores it whole over a newer base.
-///
-/// Per path, because evidence of a resolution is per path: a commit that
-/// touches one file says nothing about the others, and a path resolved against
-/// an earlier base keeps that basis until its own content changes again.
 pub(crate) type ResolutionBasis = BTreeMap<String, ResolvedSide>;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -430,9 +301,6 @@ fn encode_basis(basis: &ResolutionBasis) -> Result<Option<String>, String> {
         .map_err(|error| format!("encode resolution basis: {error}"))
 }
 
-/// `basis` without every entry whose incoming side is in `contained`: the
-/// sides the session's merge base already holds. Pure, so the rule is provable
-/// without a store; see [`ConflictSession::without_superseded`].
 fn drop_superseded(basis: ResolutionBasis, contained: &BTreeSet<String>) -> ResolutionBasis {
     basis
         .into_iter()
@@ -440,9 +308,6 @@ fn drop_superseded(basis: ResolutionBasis, contained: &BTreeSet<String>) -> Reso
         .collect()
 }
 
-/// An undecodable basis reads as empty: every path is then judged against the
-/// session's own sides and the carry refuses anything it cannot place, which is
-/// the safe direction.
 fn decode_basis(json: Option<&str>) -> ResolutionBasis {
     json.and_then(|json| serde_json::from_str::<Vec<StoredPathBasis>>(json).ok())
         .unwrap_or_default()
@@ -461,8 +326,6 @@ fn decode_basis(json: Option<&str>) -> ResolutionBasis {
 }
 
 impl ConflictSession {
-    /// The same three-way fingerprint the wake deduplicates on. A request naming
-    /// a fingerprint that no longer matches is acting on a stale view.
     pub fn fingerprint(&self) -> String {
         let field = |value: &Option<String>| value.clone().unwrap_or_else(|| "?".to_string());
         format!(
@@ -489,12 +352,10 @@ impl ConflictSession {
         self.condition == ConflictCondition::Unparseable.as_str()
     }
 
-    /// A catch-up merge that would repeat content the branch already holds.
     pub fn is_duplicated(&self) -> bool {
         self.condition == ConflictCondition::Duplicated.as_str()
     }
 
-    /// The content is resolved; the ancestry heal's guard refused the replay.
     pub fn is_heal_refused(&self) -> bool {
         self.condition == ConflictCondition::HealRefused.as_str()
     }
@@ -503,18 +364,6 @@ impl ConflictSession {
         self.resolution_state.as_deref() == Some(ResolutionState::Open.as_str())
     }
 
-    /// The basis once the branch's tip has resolved `resolved` against this
-    /// session's sides: each of this session's conflicting paths among them
-    /// takes those sides, and every other path keeps what it had. Pure, so the
-    /// per-path rule is provable without a store.
-    ///
-    /// A content change replaces a statement, with one exception: a path whose
-    /// entry is already attested against these very sides and which is in
-    /// `still_deleted` (absent at the tip). That "change" is the attested
-    /// deletion itself, made while this session was open, so it differs from
-    /// `ours` on every read; replacing it would erase the statement the
-    /// moment it was recorded. A file that comes back is not in
-    /// `still_deleted`, and its content takes over.
     pub(crate) fn basis_after(
         &self,
         resolved: &BTreeSet<String>,
@@ -545,17 +394,6 @@ impl ConflictSession {
         basis
     }
 
-    /// `basis` with the requester's statement entered as the resolution of
-    /// every replay path in `attestable` not already attested against this
-    /// session's own sides, and which paths that newly covered.
-    ///
-    /// `attestable` is what content cannot resolve: the paths the tip deletes
-    /// ([`Self::deleted_at`]; a path both sides deleted is not among them), and
-    /// the paths both sides added after the fork that no other evidence placed
-    /// ([`Self::added_on_both_sides_at`]). A path attested against an older
-    /// side is re-attested; one already attested against these sides keeps the
-    /// statement it was attested with. Pure, so the per-path rule is provable
-    /// without a store.
     pub(crate) fn attest(
         &self,
         mut basis: ResolutionBasis,
@@ -591,9 +429,6 @@ impl ConflictSession {
         (basis, attested)
     }
 
-    /// Which of `paths` the tip deletes while this session's `theirs` still
-    /// has them. A failed probe is an error, never "absent everywhere": an
-    /// empty answer would attest or excuse paths nobody looked at.
     pub(crate) fn deleted_at(
         &self,
         jj: &JjEnv,
@@ -609,15 +444,6 @@ impl ConflictSession {
         Ok(at_theirs.difference(&at_tip).cloned().collect())
     }
 
-    /// Which of `paths` the tip and this session's `theirs` both have while
-    /// its merge base does not: added on both sides after the fork.
-    ///
-    /// Merged against an absent base, such a file is one whole-file conflict,
-    /// so content resolves it only when the tip keeps every line of the
-    /// incoming file in order. A tip made from the incoming file with a line
-    /// edited in place never does, and nothing in the content tells it apart
-    /// from a file of the branch's own; the requester's statement is what
-    /// resolves it then. A failed probe is an error, as in [`Self::deleted_at`].
     pub(crate) fn added_on_both_sides_at(
         &self,
         jj: &JjEnv,
@@ -638,21 +464,6 @@ impl ConflictSession {
             .collect())
     }
 
-    /// What each path of `tip` was resolved against.
-    ///
-    /// Two kinds of evidence resolve a conflicting path against this session's
-    /// sides. Its content changed between this session's `ours` and `tip`: it
-    /// was re-resolved while this session was open. Or its content at `tip`
-    /// already holds both sides of this session's merge: it was resolved
-    /// before the session was recorded, in a commit jj's line merge still
-    /// reports as conflicting, and requiring a further edit to it would demand
-    /// a cosmetic change to prove what the content already shows. Any other
-    /// path — including every path of a commit that only touched unrelated
-    /// files — keeps the basis this session inherited.
-    ///
-    /// This is the one answer the replay guard, the replay's carry, and the
-    /// rebase page all read, so none of them can count a resolution another
-    /// refuses.
     pub fn resolution_basis_at(
         &self,
         jj: &JjEnv,
@@ -665,7 +476,6 @@ impl ConflictSession {
         let paths: Vec<String> = self.conflicting().map(|file| file.path.clone()).collect();
         let mut resolved =
             cairn_core_base::jj::paths_changed_between(jj, store, ours, tip, &paths)?;
-        // Base drift has nothing to resolve: its sides already agree.
         if let (false, Some(base), Some(theirs)) = (
             self.is_base_drift(),
             self.base.as_deref(),
@@ -680,8 +490,6 @@ impl ConflictSession {
                 jj, store, base, tip, theirs, &unchanged,
             )?);
         }
-        // Only a changed path already attested against these sides can keep
-        // its statement, so only those are probed; usually there are none.
         let attested_here: Vec<String> = match (self.base.as_deref(), self.theirs.as_deref()) {
             (Some(base), Some(theirs)) => resolved
                 .iter()
@@ -706,25 +514,6 @@ impl ConflictSession {
         self.without_superseded(jj, store, self.basis_after(&resolved, &still_deleted))
     }
 
-    /// `basis` without the entries this session's merge base has superseded.
-    ///
-    /// An entry says the tip holds its `theirs` linearly, without that side in
-    /// its ancestry, so the branch's work on the path is measured from that
-    /// side rather than from the fork. Once this session's base contains the
-    /// side — a later replay or catch-up merge put it into the branch's
-    /// history — the fork is the newer measurement, and judging the path
-    /// against the entry's older sides merges content both sides already share
-    /// a second time: a whole-file restore that drops nothing reads as dropping
-    /// incoming work. Such an entry is no evidence about this session's merge
-    /// either way, so a conflicting path it alone covered is unresolved again.
-    ///
-    /// An entry whose side the base does not contain is kept. That is what a
-    /// replay that carried a path and then rolled back leaves behind: the
-    /// branch did not move, so neither did its base, and the next replay still
-    /// has to place the path.
-    ///
-    /// A store that cannot answer keeps every entry, which can only make a
-    /// replay refuse; a timeout is an error, never an answer.
     pub(crate) fn without_superseded(
         &self,
         jj: &JjEnv,
@@ -754,8 +543,6 @@ impl ConflictSession {
         }
     }
 
-    /// Every path a take-committed-tip replay places from the tip, under
-    /// `scope`; see [`ReplayScope`].
     pub(crate) fn replay_paths(&self, basis: &ResolutionBasis, scope: ReplayScope) -> Vec<String> {
         let conflicting = self.conflicting().map(|file| file.path.clone());
         let paths: BTreeSet<String> = match scope {
@@ -765,86 +552,38 @@ impl ConflictSession {
         paths.into_iter().collect()
     }
 
-    /// Whether this session was written by a build that agrees with this one
-    /// about what the stored columns mean. A session from another version is
-    /// rendered with its identity and inventory but without interpretation —
-    /// silently reading it as current is how a stale schema tells a confident
-    /// lie.
     pub fn version_is_current(&self) -> bool {
         self.diagnostic_version == CONFLICT_DIAGNOSTIC_VERSION
     }
 }
 
-/// What the branch's LIVE tip means for this session.
-///
-/// The session's `ours` is frozen at the pre-rebase tip by design — it is one of
-/// three immutable coordinates. That is exactly why it cannot answer "has the
-/// agent resolved this yet": a resolution is a new commit the frozen coordinate
-/// has never heard of. This probes the bookmark and re-runs the merge against
-/// what is actually there now.
 #[derive(Debug, Clone)]
 pub struct TipAssessment {
-    /// The branch's current tip.
     pub tip: String,
     pub paths: Vec<PathAssessment>,
-    /// Conflicting paths beyond the cap, not looked at. Always zero for an
-    /// exhaustive assessment, which is the only kind the mutation boundary may
-    /// decide on.
     pub truncated: usize,
-    /// This session's conflicting paths the tip has not resolved against any
-    /// side: unchanged since the session was recorded, holding only the
-    /// branch's side, and covered by no earlier resolution. Never capped — it
-    /// comes from the resolution basis, which covers every conflicting path.
     pub unresolved: Vec<String>,
-    /// How many conflicting paths this session has.
     pub(crate) conflicting: usize,
-    /// What a resolution is measured from, so both the page and the refusal
-    /// can say what would count as one.
     pub(crate) recorded: RecordedConflict,
-    /// Every ASSESSED replay path the tip deletes while this session's `theirs`
-    /// still has it, and whether a statement covers that deletion: like
-    /// [`Self::paths`], capped on a read and exhaustive for the guard. A deletion is
-    /// never in [`Self::unresolved`]: no commit to an absent file can resolve
-    /// it, so what it needs is named here instead.
     pub(crate) deletions: BTreeMap<String, DeletionStanding>,
-    /// How many of this session's conflicting paths are deletions no basis
-    /// entry covers at all — neither resolved nor unresolved.
     pub(crate) uncovered_deletions: usize,
-    /// Every replay path both sides added after the fork, and whether a
-    /// statement covers it against this session's sides. Unlike a deletion,
-    /// an unattested one is still judged by its verdict, and is in
-    /// [`Self::unresolved`] when nothing placed it.
     pub(crate) additions: BTreeMap<String, AdditionStanding>,
-    /// Every attested entry of the basis this assessment used, so a request
-    /// can persist exactly those and the page can name them.
     pub(crate) attested: BTreeMap<String, ResolvedSide>,
-    /// The paths this assessment's own request attested.
     pub(crate) newly_attested: Vec<String>,
 }
 
-/// Whether a deletion of a file the base still has is covered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeletionStanding {
-    /// A statement covers the deletion against this session's own sides.
     Attested,
-    /// Nothing covers what the base did to the file since the deletion was
-    /// last measured.
     Outpaced(OutpacedDeletion),
 }
 
-/// Whether a file both sides added after the fork is resolved by a statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdditionStanding {
-    /// A statement covers it against this session's own sides: the tip's file
-    /// was made from the incoming one, so restoring it whole drops nothing
-    /// the requester has not accounted for.
     Attested,
-    /// Only content or an earlier resolution can place it.
     Unattested,
 }
 
-/// What resolves a file both sides added after `theirs`'s fork, worded once
-/// for the rebase page, the replay guard and the carry's refusal.
 pub(crate) fn both_added_remedy(theirs: &str) -> String {
     format!(
         "your branch and `{theirs}` both added this file after your branch forked, so there is \
@@ -857,28 +596,16 @@ pub(crate) fn both_added_remedy(theirs: &str) -> String {
     )
 }
 
-/// A branch's deletion of a file the base has edited since `from`.
-///
-/// The one shape the guard, the carry, and the rebase page all describe, so
-/// [`describe_outpaced_deletion`] can word it once for all three.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutpacedDeletion {
-    /// What the deletion is measured from: the side a statement covered, or
-    /// the fork when nothing did.
     pub(crate) from: String,
-    /// The statement, when `from` is the side it covered.
     pub(crate) attested: Option<String>,
-    /// The version of the file the deletion would land over.
     pub to: String,
-    /// The commits in `from..to` that changed the file, newest first.
     pub(crate) commits: Result<Vec<IncomingCommit>, String>,
 }
 
-/// How many incoming commits one outpaced deletion lists before summarizing.
 const DELETION_COMMITS_LISTED: usize = 10;
 
-/// What the base did to a file the branch deletes, written for the agent.
-/// Never implies a stale resolution: a deletion with no statement has none.
 pub fn describe_outpaced_deletion(deletion: &OutpacedDeletion) -> String {
     let OutpacedDeletion {
         from,
@@ -920,7 +647,6 @@ pub fn describe_outpaced_deletion(deletion: &OutpacedDeletion) -> String {
     out
 }
 
-/// What clears an outpaced deletion, given the version it would land over.
 pub fn deletion_remedy(to: &str) -> String {
     format!(
         "Carry those changes into whatever replaced each file, or confirm they are moot, then \
@@ -929,44 +655,21 @@ pub fn deletion_remedy(to: &str) -> String {
     )
 }
 
-/// The session coordinates that define what counts as a resolution.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RecordedConflict {
-    /// The branch tip when the conflict was recorded. A commit on top of it
-    /// that changes a conflicting file resolves that file.
     pub(crate) ours: Option<String>,
-    /// The incoming side a file's content must already hold to count as
-    /// resolved without such a commit.
     pub(crate) theirs: String,
-    /// When the session was recorded.
     pub(crate) at: i64,
 }
 
-/// Why a path's whole-file restore could not be PROVEN lossless.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unproven {
-    /// Positive evidence that incoming work would be discarded.
     Drops(DroppedWork),
-    /// The merge could not judge this path at all.
     Unjudged(String),
-    /// The tip deletes a file the base edited, and no statement covers that.
     DeletionOutpaced(OutpacedDeletion),
 }
 
 impl TipAssessment {
-    /// Every path whose whole-file restore this assessment cannot PROVE
-    /// lossless.
-    ///
-    /// This is the mutation boundary's question, and it is deliberately not
-    /// [`Self::lossy`]. A read surface reports what it saw, so a path it could
-    /// not judge is worth naming and no more. A restore is about to happen to
-    /// that path either way, and "I could not tell" is not evidence of safety —
-    /// treating it as though it were is how a guard against silent loss comes to
-    /// permit silent loss. The escape hatch is what keeps this from being a dead
-    /// end: an agent who knows the drop is fine says so and proceeds.
-    ///
-    /// A deletion is judged by its [`DeletionStanding`] rather than its
-    /// verdict, which can only ever say a deletion was not assessed.
     pub fn unproven(&self) -> Vec<(&str, Unproven)> {
         self.paths
             .iter()
@@ -990,7 +693,6 @@ impl TipAssessment {
             .collect()
     }
 
-    /// Every deletion no statement covers against this session's sides.
     pub(crate) fn outpaced_deletions(&self) -> Vec<(&str, &OutpacedDeletion)> {
         self.deletions
             .iter()
@@ -1001,9 +703,6 @@ impl TipAssessment {
             .collect()
     }
 
-    /// Whether every path assessed came back lossless, or is a deletion a
-    /// statement covers. Deliberately false when the detail was truncated: an
-    /// answer about 25 of 200 paths is not an answer about the session.
     pub fn every_path_is_resolved(&self) -> bool {
         self.truncated == 0
             && self.unresolved.is_empty()
@@ -1011,23 +710,11 @@ impl TipAssessment {
             && self.unproven().is_empty()
     }
 
-    /// Whether the tip resolves none of this session's conflicting files, so a
-    /// take-committed-tip replay has nothing to take. No stated reason changes
-    /// this: it cannot supply a resolution that does not exist.
-    ///
-    /// A conflicting deletion nothing covers is not a resolution, but it is
-    /// not unresolved either: a statement is what covers it. So a tip whose
-    /// only uncovered paths are deletions is judged by [`Self::unproven`],
-    /// which names what the base did to each file.
     pub fn resolves_nothing(&self) -> bool {
         !self.unresolved.is_empty()
             && self.unresolved.len() + self.uncovered_deletions == self.conflicting
     }
 
-    /// What would count as resolving each unresolved file, and where to get
-    /// the content. The ONE wording behind both the rebase page and the
-    /// replay's refusal, so they cannot describe different requirements.
-    /// `rebase` is the rebase resource's URI as the reader would address it.
     pub fn what_resolves(&self, rebase: &str) -> String {
         let recorded = crate::clock::stamp(self.recorded.at)
             .map(|at| format!(" (recorded {at})"))
@@ -1062,16 +749,6 @@ impl TipAssessment {
     }
 }
 
-/// Run the loss invariant over a session's conflicting paths, against the
-/// branch's live tip, for a READ.
-///
-/// Capped at [`MAX_ASSESSED_PATHS`], because a page costs subprocess calls per
-/// path and a per-file answer about two hundred files does not help anyone. The
-/// truncation is reported, never hidden.
-///
-/// This form must NOT decide a mutation. A capped assessment is silent about
-/// every path past the cap, and a guard that reads silence as safety is not a
-/// guard — see [`assess_session_tip_exhaustively`].
 pub fn assess_session_tip(
     jj: &JjEnv,
     store: &Path,
@@ -1081,40 +758,13 @@ pub fn assess_session_tip(
     assess_session_tip_within(jj, store, session, scope, Some(MAX_ASSESSED_PATHS))
 }
 
-/// What an attempt to prove a whole-file restore safe actually produced.
-///
-/// An `Option` cannot carry this, and conflating the arms is how the guard came
-/// to fail open twice: "there is nothing to prove" and "I could not build the
-/// proof" both arrive as absence, and absence read as permission is exactly the
-/// silent acceptance this whole mechanism exists to prevent. Only the first is
-/// ever grounds to proceed.
 #[derive(Debug, Clone)]
 pub(crate) enum RestoreProof {
-    /// Base drift: every conflicting path is already byte-identical between the
-    /// branch and the destination, so the restore moves no bytes and there is
-    /// genuinely nothing a merge could discard.
     NothingToProve,
-    /// The assessment ran over every path it was asked about.
     Assessed(Box<TipAssessment>),
-    /// The proof could not be constructed at all — a missing coordinate, an
-    /// unresolvable bookmark, a store that would not answer. Carries the reason,
-    /// written for the requester.
     Unavailable(String),
 }
 
-/// The same assessment over EVERY conflicting path, for the replay guard.
-///
-/// The mutation restores every conflicting path whole, so the decision has to
-/// cover every conflicting path. Uncapped deliberately: this runs once per
-/// explicit request against an operation that is already asynchronous and
-/// durable, so paying a subprocess per path is the cheapest thing in the
-/// transaction — far cheaper than discovering the loss from a compiler later.
-///
-/// `attestation` is the requester's `drop_incoming_reason`. With one, every
-/// replay path the tip deletes is entered into the basis against this
-/// session's sides before the assessment runs — see
-/// [`ConflictSession::attest_deletions`] — and the assessment reports which,
-/// for the request to persist once it is accepted.
 pub(crate) fn assess_session_tip_exhaustively(
     jj: &JjEnv,
     store: &Path,
@@ -1167,8 +817,6 @@ pub(crate) fn assess_session_tip_exhaustively(
     };
     let (basis, newly_attested) = match attestation {
         Some(reason) => {
-            // An addition content or an earlier resolution already placed is
-            // measured from that; the statement is for the ones nothing did.
             let attestable: BTreeSet<String> = deleted
                 .iter()
                 .chain(added.iter().filter(|path| !basis.contains_key(*path)))
@@ -1198,19 +846,13 @@ fn assess_session_tip_within(
     session.theirs.as_deref()?;
     let base = session.base.as_deref()?;
     let tip = cairn_core_base::jj::bookmark_commit(jj, store, &session.bookmark)?;
-    // A read reports what it sees. A store that cannot say which files changed
-    // still leaves what the session inherited.
     let basis = session
         .resolution_basis_at(jj, store, &tip)
         .unwrap_or_else(|_| session.resolution_basis.clone());
-    // A store that cannot say which files are deleted leaves each such path
-    // with its own verdict, which reports it as not assessed.
     let replay_paths = session.replay_paths(&basis, scope);
     let deleted = session
         .deleted_at(jj, store, &tip, &replay_paths)
         .unwrap_or_default();
-    // Unknown additions read as ordinary conflicts: the page words them
-    // generically rather than not at all.
     let added = session
         .added_on_both_sides_at(jj, store, &tip, &replay_paths)
         .unwrap_or_default();
@@ -1219,15 +861,6 @@ fn assess_session_tip_within(
     ))
 }
 
-/// Assess every path the replay has to place against what it was resolved
-/// against: a path the basis covers against its own recorded sides, any other
-/// against the session's. Order is path order.
-///
-/// `deleted` is [`ConflictSession::deleted_at`] for the replay paths. Each
-/// such path is resolved only when a statement covers it against this
-/// session's sides; otherwise the commits that edited it since whatever it was
-/// last measured from are named. `added` is
-/// [`ConflictSession::added_on_both_sides_at`] for the same paths.
 #[allow(clippy::too_many_arguments)]
 fn assess_against_basis(
     jj: &JjEnv,
@@ -1245,7 +878,6 @@ fn assess_against_basis(
     let limit = limit.unwrap_or(all.len());
     let truncated = all.len().saturating_sub(limit);
     let session_theirs = session.theirs.clone().unwrap_or_default();
-    // Grouped by the sides alone: an attestation must not split a jj batch.
     let mut groups: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
     for path in all.iter().take(limit) {
         let sides = basis
@@ -1261,8 +893,6 @@ fn assess_against_basis(
         .map(|assessment| (assessment.path.clone(), assessment))
         .collect();
 
-    // Standing, and its history lookup, only for the assessed prefix: the
-    // capped read renders nothing past it, and each lookup is a subprocess.
     let assessed: Vec<String> = all.iter().take(limit).cloned().collect();
     let deletions = deletion_standings(
         &assessed,
@@ -1325,10 +955,6 @@ fn assess_against_basis(
     }
 }
 
-/// The [`DeletionStanding`] of each of `paths` the tip deletes. `commits_since`
-/// lists the base's commits changing a path since a commit, and is asked only
-/// about these paths and only when no statement covers one against this
-/// session's sides.
 fn deletion_standings(
     paths: &[String],
     basis: &ResolutionBasis,
@@ -1366,28 +992,13 @@ fn deletion_standings(
         .collect()
 }
 
-/// What the replay guard decided about a proof attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReplayDecision {
-    /// Nothing blocks the replay.
     Proceed,
-    /// Blocked. The string is the refusal, written for the requester.
     Refuse(String),
-    /// Permitted only because the requester stated a reason. The string is the
-    /// caveat to carry back and record.
     ProceedOnStatedReason(String),
 }
 
-/// Decide whether a `take-committed-tip` replay may proceed.
-///
-/// Pure, and separated from the request path on purpose: this is the whole
-/// safety contract of the mechanism, and it should be provable without a store,
-/// a database, or a fixture. Every arm that is not a completed proof of safety
-/// refuses unless the requester states a reason — except a tip with nothing
-/// resolved, where no reason can supply a resolution that does not exist.
-///
-/// That arm reads the same [`TipAssessment`] the rebase page renders, so the
-/// page cannot recommend a request this refuses.
 pub(crate) fn decide_replay(proof: &RestoreProof, stated_reason: Option<&str>) -> ReplayDecision {
     let blocker = match proof {
         RestoreProof::NothingToProve => return ReplayDecision::Proceed,
@@ -1444,11 +1055,6 @@ pub(crate) fn decide_replay(proof: &RestoreProof, stated_reason: Option<&str>) -
     }
 }
 
-/// The refusal for paths whose whole-file restore cannot be proven lossless.
-///
-/// The two categories are listed apart because their remedies differ: work that
-/// would demonstrably be dropped has a file to commit, while a path the merge
-/// could not judge needs a decision only a person can make.
 fn unproven_refusal(unproven: &[(&str, Unproven)]) -> String {
     let mut out = format!(
         "Refusing this replay: `resolution:\"take-committed-tip\"` restores each conflicting file \
@@ -1522,8 +1128,6 @@ fn unproven_refusal(unproven: &[(&str, Unproven)]) -> String {
     out
 }
 
-/// The refusal's section for deletions no statement covers. `to` is the side
-/// a statement made now would be recorded against.
 fn outpaced_deletions_section(deletions: &[(&str, &OutpacedDeletion)], to: &str) -> String {
     let mut out = String::from("Files your branch deletes that the base has edited since:\n\n");
     for (path, deletion) in deletions {
@@ -1537,9 +1141,6 @@ fn outpaced_deletions_section(deletions: &[(&str, &OutpacedDeletion)], to: &str)
     out
 }
 
-/// The most of one path's dropped-work diff a refusal quotes. The refusal
-/// names the lines so the requester sees what is missing without a second
-/// read; the merged view it points at carries every one of them.
 const REFUSAL_DIFF_LINES: usize = 24;
 
 fn refusal_excerpt(diff: &str) -> String {
@@ -1554,20 +1155,6 @@ fn refusal_excerpt(diff: &str) -> String {
     )
 }
 
-/// Persist the diagnostic captured before the rollback onto the reconcile item
-/// that already exists for this branch, and replace its file inventory.
-///
-/// Called immediately after [`super::base_advance::persist_reconcile_item`] has
-/// written the item row, so the UPDATE always has a row to land on. A conflict
-/// re-detected at the same destination overwrites in place rather than
-/// accumulating: the coordinates are the same merge, so there is one session.
-///
-/// `basis` is what this session inherits: the previous open session's
-/// [`ConflictSession::resolution_basis_at`] this session's `ours`, assessed by
-/// the branch preparer under a bounded budget before it takes the store lock.
-/// The caller computes it from the session open BEFORE this write, which may be
-/// the very row being overwritten (a conflict re-detected under the same
-/// intent).
 pub(crate) async fn record_conflict_session(
     db: &LocalDb,
     intent_id: &str,
@@ -1658,12 +1245,6 @@ pub(crate) async fn record_conflict_session(
     Ok(())
 }
 
-/// Persist a session's resolution basis after a request attested deletions.
-///
-/// `basis` should be what the session inherited plus the attested entries:
-/// the content-evidence entries are recomputed from the store on every read,
-/// so storing a live one would only freeze it. Written BEFORE the request is
-/// queued, because the worker reloads the session from here.
 pub(crate) async fn record_attested_basis(
     db: &LocalDb,
     intent_id: &str,
@@ -1684,8 +1265,6 @@ pub(crate) async fn record_attested_basis(
 const REPLAY_RESOLUTION_PLAIN: &str = "plain";
 const REPLAY_RESOLUTION_TAKE_COMMITTED_TIP: &str = "take-committed-tip";
 
-/// Whether a stored resolution is take-committed-tip. An unknown value is an
-/// error, never read as a plain replay: the request's authority depends on it.
 fn parse_replay_resolution(
     request_id: &str,
     bookmark: &str,
@@ -1701,16 +1280,8 @@ fn parse_replay_resolution(
     }
 }
 
-/// An explicit replay request that no completed attempt has served yet.
-///
-/// It lives on a reconcile item at the destination it was accepted against.
-/// Only [`mark_replay_request_served`] (an attempt that reached a verdict) or
-/// [`close_replay_request`] (a request superseded or unreadable) consumes it,
-/// and both compare by id, so a newer request is never consumed by an older
-/// attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingReplayRequest {
-    /// The compare token: a pass consumes exactly the request it loaded.
     pub(crate) id: String,
     pub(crate) intent_id: String,
     pub(crate) project_id: String,
@@ -1718,31 +1289,13 @@ pub(crate) struct PendingReplayRequest {
     pub(crate) target_branch: String,
     pub(crate) destination_commit: String,
     pub(crate) bookmark: String,
-    /// The tip the request was accepted at. Recovery serves the request only
-    /// while the branch is still there.
     pub(crate) requested_tip: Option<String>,
     pub(crate) take_committed_tip: bool,
     pub(crate) drop_incoming_reason: Option<String>,
-    /// Unix seconds.
     pub(crate) requested_at: i64,
-    /// The request whose landing on its session's base opened this one, the
-    /// following round onto the live base. It carries that request's
-    /// authority. `None` for a request an agent made itself.
     pub(crate) parent_request_id: Option<String>,
 }
 
-/// Durably record an accepted explicit replay request for `bookmark` onto
-/// `destination`.
-///
-/// Ensures the reconcile intent at these coordinates exists and the branch's
-/// item under it, then writes the request onto that item. A new intent is
-/// created `completed` and an existing one is left exactly as it is: demand
-/// preparation refuses a `pending`/`running` coordinate as legacy work, and
-/// recovery finds requests by their item columns, not by intent status, so
-/// nothing needs the intent reopened. An item that already exists keeps its
-/// status, notification and pass history. Every older unserved request for the
-/// same store and branch is stamped served in the same transaction, so the
-/// newest request is the only authority.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_replay_request(
     db: &LocalDb,
@@ -1770,9 +1323,6 @@ pub(crate) async fn queue_replay_request(
     .await
 }
 
-/// Queue the following round of `parent`, which landed `bookmark` on its
-/// session's base `landed`: a plain request onto the live base `destination`
-/// at the tip that landing produced, carrying the parent's authority.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn queue_increment_request(
     db: &LocalDb,
@@ -1949,7 +1499,6 @@ const PENDING_REQUEST_COLUMNS: &str = "i.replay_request_id, i.intent_id, n.proje
      i.replay_resolution, i.replay_drop_incoming_reason, i.replay_requested_at, \
      i.replay_parent_request_id";
 
-/// One unserved request row, with its stored resolution not yet judged.
 fn pending_request_row(
     row: &cairn_db::turso::Row,
 ) -> cairn_db::storage::DbResult<(PendingReplayRequest, Option<String>)> {
@@ -1980,13 +1529,6 @@ fn judged_request(
     Ok(request)
 }
 
-/// The newest unserved explicit replay request for `bookmark` in `store`.
-///
-/// Not filtered by destination: a request keeps its authority for the base it
-/// was recorded against and for the following round its landing opens (a
-/// child request onto the live base), and it is never retargeted onto a newer
-/// base. A row with a request timestamp but no request id predates typed
-/// requests and is never authority.
 pub(crate) async fn load_pending_replay_request(
     db: &LocalDb,
     store: &Path,
@@ -2023,8 +1565,6 @@ pub(crate) async fn load_pending_replay_request(
     .transpose()
 }
 
-/// One unserved request found by [`list_pending_replay_requests`]. The id,
-/// store and branch are known even when the stored resolution is unreadable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ListedReplayRequest {
     pub(crate) id: String,
@@ -2033,12 +1573,6 @@ pub(crate) struct ListedReplayRequest {
     pub(crate) request: Result<PendingReplayRequest, String>,
 }
 
-/// The newest unserved explicit replay request of every (store, branch), for
-/// exact-branch recovery. Read from the item columns whatever the intent's
-/// status: retiring the legacy queue marks old intents `superseded` and leaves
-/// their request columns untouched. Each entry names the request's id even
-/// when its stored resolution is unreadable, so the caller can close exactly
-/// that request instead of guessing a resolution for it.
 pub(crate) async fn list_pending_replay_requests(
     db: &LocalDb,
 ) -> Result<Vec<ListedReplayRequest>, String> {
@@ -2084,7 +1618,6 @@ pub(crate) async fn list_pending_replay_requests(
     Ok(newest)
 }
 
-/// The base commit request `request_id` was queued onto, if it exists.
 pub(crate) async fn replay_request_destination(
     db: &LocalDb,
     request_id: &str,
@@ -2099,40 +1632,22 @@ pub(crate) async fn replay_request_destination(
     .map_err(|error| format!("read replay request `{request_id}`: {error}"))
 }
 
-/// The verdict frozen onto a request when it was served.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ServedReplay {
     pass: ReplayPass,
     destination: String,
 }
 
-/// Where one explicit replay request stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayRequestState {
-    /// No completed pass has served it.
     Pending,
-    /// A pass attempted it; `pass` is what that pass recorded on the item it
-    /// ran, onto `destination`, frozen at the moment it was served.
     Served {
         pass: ReplayPass,
         destination: String,
     },
-    /// A newer request replaced it, or its row is gone. Whatever happens next
-    /// answers the newer request, not this one.
     Superseded,
 }
 
-/// Consume exactly `request`, once a pass has attempted it (landed or failed).
-///
-/// `current_intent_id` is the intent the attempting pass ran, which may differ
-/// from the request's own after a retarget. That pass's item verdict is
-/// snapshotted onto the request's row in the same transaction, so a later pass
-/// over either item cannot rewrite the first result. A serving row that is
-/// missing or carries no outcome or failure is refused with an error and the
-/// request stays pending. Compared by request id, so
-/// a newer request queued while this pass ran is left pending. Returns whether
-/// this call consumed it; `false` means it was already served, superseded, or
-/// overwritten by a newer request.
 pub(crate) async fn mark_replay_request_served(
     db: &LocalDb,
     request: &PendingReplayRequest,
@@ -2174,8 +1689,6 @@ pub(crate) async fn mark_replay_request_served(
                 destination: row.text(6)?,
             };
             drop(rows);
-            // Only a pass that reached a verdict serves a request: a deferral
-            // records neither an outcome nor a failure.
             if served.pass.outcome_kind.is_none() && served.pass.failure_kind.is_none() {
                 return Ok(Err(format!(
                     "mark replay request `{}` served: the serving pass `{current_intent_id}` \
@@ -2183,7 +1696,6 @@ pub(crate) async fn mark_replay_request_served(
                     request.id, request.bookmark
                 )));
             }
-            // Serializing plain strings and integers cannot fail.
             let served = serde_json::to_string(&served).unwrap_or_default();
             let consumed = conn
                 .execute(
@@ -2206,12 +1718,6 @@ pub(crate) async fn mark_replay_request_served(
     .map_err(|error| format!("mark replay request served: {error}"))?
 }
 
-/// Serve exactly the request `request_id` on `bookmark` without an attempt:
-/// it was superseded (the branch moved past the tip it was accepted at, or no
-/// live job owns the branch) or its stored resolution is unreadable. The
-/// reason is frozen as the result's `failure_kind` and `diagnostic`, so the
-/// requester's page says why nothing was replayed. Compared by id; returns
-/// whether this call closed it.
 pub(crate) async fn close_replay_request(
     db: &LocalDb,
     request_id: &str,
@@ -2264,8 +1770,6 @@ pub(crate) async fn close_replay_request(
     .map_err(|error| format!("close replay request: {error}"))
 }
 
-/// Write why `request` could not be served yet onto its own row, without
-/// consuming it: the reason stays visible and the next trigger retries.
 pub(crate) async fn note_replay_request(
     db: &LocalDb,
     request: &PendingReplayRequest,
@@ -2287,21 +1791,14 @@ pub(crate) async fn note_replay_request(
     Ok(())
 }
 
-/// The newest explicit replay request recorded for `bookmark` in the project
-/// of `job_id`, served or not: the rebase page's one source of request status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LatestReplayRequest {
     pub id: String,
-    /// Unix seconds.
     pub requested_at: i64,
-    /// The tip the request was accepted at.
     pub requested_tip: Option<String>,
-    /// The base it was accepted onto, by name and commit.
     pub target_branch: String,
     pub destination_commit: String,
     pub state: ReplayRequestState,
-    /// For a following round: the request whose landing opened it, and the
-    /// session base that request landed on.
     pub opened_by: Option<(String, String)>,
 }
 
@@ -2386,7 +1883,6 @@ pub async fn latest_replay_request(
     }))
 }
 
-/// Where `request` stands, read from the row that owns it.
 pub(crate) async fn replay_request_state(
     db: &LocalDb,
     request: &PendingReplayRequest,
@@ -2435,14 +1931,6 @@ pub(crate) async fn replay_request_state(
     })
 }
 
-/// Supersede every other open session for this branch, so exactly one is active.
-///
-/// An open session's recorded base is the branch's next catch-up step until it
-/// lands: an owner's commit is judged against it and a landing refuses while
-/// it is open (the preparer's `pin_session_base`), so a newer base never
-/// records over it. What this retires is a session whose base already landed
-/// or left the base's history, whose coordinates describe a merge nobody will
-/// perform again.
 pub(crate) async fn supersede_stale_sessions(
     db: &LocalDb,
     bookmark: &str,
@@ -2470,7 +1958,6 @@ const SESSION_COLUMNS: &str = "i.intent_id, i.bookmark, n.project_id, n.store_pa
      i.resolution_state, i.updated_at, i.replay_requested_at, i.resolution_basis_json, \
      i.replay_requested_tip, i.replay_requested_destination, i.heal_refusal_json";
 
-/// The active resolution session for a branch, if one is open.
 pub async fn load_active_session(
     db: &LocalDb,
     bookmark: &str,
@@ -2478,13 +1965,6 @@ pub async fn load_active_session(
     load_session(db, bookmark, true).await
 }
 
-/// The conflicting files of the branch's open resolution session; empty when
-/// none is open.
-///
-/// While a session is open, the branch's resolution commits sit on its
-/// pre-replay tip, so anything regenerated from that tree can only reproduce
-/// the recorded side of these files, which is exactly what a resolution moves
-/// away from.
 pub(crate) async fn pending_conflict_paths(
     db: &LocalDb,
     bookmark: &str,
@@ -2500,13 +1980,6 @@ pub(crate) async fn pending_conflict_paths(
         .unwrap_or_default())
 }
 
-/// The most recent session for a branch whatever its state.
-///
-/// A resolved session is the only thing that can say how a conflict ENDED. Left
-/// unread, a branch that queued a replay and had it published shows the same
-/// bare "no open session" as a branch that never conflicted at all, so the arc
-/// from queued through replaying to published simply vanishes at the moment it
-/// completes.
 pub async fn load_latest_session(
     db: &LocalDb,
     bookmark: &str,
@@ -2514,11 +1987,6 @@ pub async fn load_latest_session(
     load_session(db, bookmark, false).await
 }
 
-/// The session an accepted replay request was accepted against: the one on
-/// the request's own item, while it is open or was superseded by a newer
-/// recording. A request is for that session, never a newer one that replaced
-/// it, so a resolution of its base still lands there. A resolved session (its
-/// base already landed) or an item that never recorded one is `None`.
 pub(crate) async fn load_session_for_request(
     db: &LocalDb,
     request: &PendingReplayRequest,
@@ -2610,9 +2078,6 @@ async fn load_session_where(
                     resolution_basis: decode_basis(row.opt_text(20)?.as_deref()),
                     replay_requested_tip: row.opt_text(21)?,
                     replay_requested_destination: row.opt_text(22)?,
-                    // An undecodable refusal reads as none: the page then shows
-                    // the stored condition without its detail, and nothing is
-                    // refused as a repeat on evidence that cannot be read.
                     heal_refusal: row
                         .opt_text(23)?
                         .and_then(|json| serde_json::from_str(&json).ok()),
@@ -2628,14 +2093,6 @@ async fn load_session_where(
     Ok(session)
 }
 
-/// What the last reconcile pass onto `destination` recorded for `bookmark`.
-///
-/// For a replay request this is the row that processes it: `request_replay`
-/// reopens and runs the intent at the request's destination, so that row — not
-/// the one the session was recorded on — carries what the last pass did. For a
-/// branch with no session it is what the automatic advance did, if anything.
-/// Keyed by store and destination commit rather than base name, because the
-/// base may have been re-resolved to a new name.
 pub async fn load_reconcile_pass(
     db: &LocalDb,
     bookmark: &str,
@@ -2679,7 +2136,6 @@ pub async fn load_reconcile_pass(
     .map_err(|error| format!("load replay pass: {error}"))
 }
 
-/// The incoming change's complete file inventory for one session, path-ordered.
 pub(crate) async fn load_session_files(
     db: &LocalDb,
     intent_id: &str,
@@ -2716,10 +2172,6 @@ pub(crate) async fn load_session_files(
     .map_err(|error| format!("load conflict session inventory: {error}"))
 }
 
-/// Record what materialization did, keyed to what the executor confirmed.
-///
-/// `dispositions` is empty for every state but [`MarkerState::Materialized`];
-/// only a confirmed materialization knows how each path was treated.
 pub(crate) async fn record_marker_state(
     db: &LocalDb,
     intent_id: &str,
@@ -2747,7 +2199,6 @@ pub(crate) async fn record_marker_state(
     Ok(())
 }
 
-/// Close every open session for a branch that has just absorbed its base.
 pub(crate) async fn close_open_sessions_for_branch(
     db: &LocalDb,
     bookmark: &str,
@@ -2831,11 +2282,6 @@ mod tests {
         assert!(matches!(unproven[0].1, Unproven::Drops(_)));
     }
 
-    /// The hole a review caught: "the merge could not judge this" is not
-    /// evidence of safety, and the whole-file restore covers that path either
-    /// way. Treating it as safe is how a guard against silent loss comes to
-    /// permit silent loss — a branch whose only conflicting file is binary would
-    /// have had the incoming version discarded with nothing said.
     #[test]
     fn a_path_the_merge_could_not_judge_is_unproven_rather_than_assumed_safe() {
         let binary = assessment(
@@ -2859,9 +2305,6 @@ mod tests {
         );
     }
 
-    /// The other half of the same hole. A capped assessment says nothing about
-    /// the paths past its cap, and the restore covers them regardless, so a
-    /// truncated assessment can never conclude that a session is resolved.
     #[test]
     fn a_truncated_assessment_never_reads_as_resolved() {
         let truncated = assessment(
@@ -2905,9 +2348,6 @@ mod tests {
         assert_eq!(decide_replay(&proved, None), ReplayDecision::Proceed);
     }
 
-    /// Base drift is the ONE absence that may proceed: the sides are already
-    /// byte-identical, so the restore moves no bytes and there is nothing a
-    /// merge could discard.
     #[test]
     fn base_drift_is_the_only_absence_that_proceeds() {
         assert_eq!(
@@ -2916,10 +2356,6 @@ mod tests {
         );
     }
 
-    /// The second fail-open a review caught: an unresolvable bookmark, a missing
-    /// coordinate, or a store that would not answer used to arrive as the same
-    /// `None` base drift did, and the guard read that absence as permission. A
-    /// transient failure must never become authority to overwrite work.
     #[test]
     fn a_proof_that_could_not_be_built_refuses_rather_than_falling_through() {
         let unavailable = RestoreProof::Unavailable(
@@ -2952,10 +2388,6 @@ mod tests {
         );
     }
 
-    /// Bug-sink #372: the guard read a tip that kept only its own insertion at
-    /// a spot where the incoming side inserted too as lossless, so the replay
-    /// landed without the incoming line. Run through the real merge, the
-    /// refusal must name the dropped line itself, not only count it.
     #[test]
     fn a_tip_lacking_a_same_spot_incoming_insertion_is_refused_naming_the_line() {
         let sides = cairn_core_base::jj::MergeSides {
@@ -3007,8 +2439,6 @@ mod tests {
         assert!(refusal.contains("the decision is yours"), "{refusal}");
     }
 
-    /// Every refusing arm is escapable by stating a reason, so the strict
-    /// default is never a dead end.
     #[test]
     fn a_stated_reason_carries_every_blocked_arm_through_with_a_caveat() {
         let blocked = [
@@ -3083,11 +2513,6 @@ mod tests {
         }
     }
 
-    /// A statement covers each deleted replay path the session's sides do not
-    /// already have one for: an uncovered deletion, one covered against an
-    /// older side, and one content placed against these sides. It keeps the
-    /// statement an earlier request made against these same sides, and never
-    /// reaches a path the tip still has or one outside the replay.
     #[test]
     fn a_statement_attests_only_the_replays_deleted_paths_not_yet_covered_against_its_sides() {
         let mut open = session("c1", "d1", &["fence.rs", "list.txt", "moved.rs"]);
@@ -3133,8 +2558,6 @@ mod tests {
         assert_eq!(unchanged, drift.resolution_basis);
     }
 
-    /// Content evidence outranks a statement: a file attested as deleted that
-    /// comes back and changes is resolved by that content, unattested.
     #[test]
     fn a_content_change_to_an_attested_path_replaces_the_statement() {
         let mut open = session("c1", "d2", &["fence.rs"]);
@@ -3148,11 +2571,6 @@ mod tests {
         );
     }
 
-    /// Review finding on cairn/5473: a file deleted WHILE the session is open
-    /// differs from `ours` on every read. Read as a content change, it erased
-    /// the statement the moment it was recorded — on the worker's reread, the
-    /// page's, and the rollback's inheritance. The same deletion keeps its
-    /// statement; the file coming back replaces it.
     #[test]
     fn a_deletion_attested_during_the_session_keeps_its_statement_until_the_file_returns() {
         let mut open = session("c1", "d1", &["fence.rs"]);
@@ -3167,8 +2585,6 @@ mod tests {
         assert_eq!(returned.get("fence.rs"), Some(&side("d1")));
     }
 
-    /// Review finding on cairn/5473: the capped page read looks up history
-    /// only for the deletions it assesses, never for the paths past its cap.
     #[test]
     fn deletion_history_is_looked_up_only_for_the_paths_assessed() {
         let mut basis = ResolutionBasis::new();
@@ -3244,9 +2660,6 @@ mod tests {
         })
     }
 
-    /// cairn/5473's endgame: the tip's only conflicting files are deletions a
-    /// statement covers against these sides. That is a resolution to take, not
-    /// "resolves none", and nothing about it is unproven.
     #[test]
     fn a_tip_whose_only_conflicts_are_attested_deletions_proceeds() {
         let covered = deleted_assessment(DeletionStanding::Attested);
@@ -3259,9 +2672,6 @@ mod tests {
         );
     }
 
-    /// An uncovered deletion is refused by the commits that edited the file,
-    /// never as "resolves none" (no commit to an absent file can resolve it)
-    /// and never as a stale resolution (there is none).
     #[test]
     fn an_uncovered_deletion_is_refused_naming_the_base_commits_that_edited_it() {
         let mut uncovered = deleted_assessment(outpaced(None));
@@ -3291,8 +2701,6 @@ mod tests {
         assert!(older.contains("`f98e1e1d`"), "{older}");
     }
 
-    /// A tip resolving nothing still says what the base did to the files it
-    /// deletes, so the agent learns both requirements from one refusal.
     #[test]
     fn a_tip_resolving_nothing_also_names_its_uncovered_deletions() {
         let mut nothing = deleted_assessment(outpaced(None));
@@ -3332,8 +2740,6 @@ mod tests {
         paths.iter().map(|path| path.to_string()).collect()
     }
 
-    /// A conflicting file the agent changed while the D1 session was open was
-    /// resolved against D1; one it did not touch has no resolution.
     #[test]
     fn only_a_path_whose_own_content_changed_takes_the_sessions_sides() {
         let open = session("c1", "d1", &["f.txt", "g.txt"]);
@@ -3343,11 +2749,6 @@ mod tests {
         assert_eq!(basis.get("unrelated.txt"), None, "not a conflicting path");
     }
 
-    /// The review's finding: a session recorded over a resolution made against
-    /// D1 must not promote that path to its own D2 because the agent committed
-    /// some OTHER file. The path keeps D1 until its own content changes; the
-    /// same rule covers a conflict re-detected under the same intent, whose
-    /// previous session is the row being overwritten.
     #[test]
     fn a_commit_to_another_file_keeps_each_paths_earlier_basis() {
         let mut over_resolution = session("resolved", "d2", &["list.txt"]);
@@ -3360,8 +2761,6 @@ mod tests {
         assert_eq!(after_reresolving.get("list.txt"), Some(&side("d2")));
     }
 
-    /// A path an earlier replay carried and then rolled back is no longer
-    /// conflicting, and still has to be placed by the next replay.
     #[test]
     fn the_replay_places_every_resolved_path_not_only_the_current_conflicts() {
         let mut retried = session("resolved", "d2", &["g.txt"]);
@@ -3375,9 +2774,6 @@ mod tests {
             retried.replay_paths(&retried.resolution_basis, ReplayScope::Carry),
             vec!["f.txt".to_string(), "g.txt".to_string()]
         );
-        // A catch-up merge takes only the conflicts from the tip; `f.txt` is
-        // the merge's own result there, so neither its placement nor its
-        // deletion is the replay's to judge.
         assert_eq!(
             retried.replay_paths(&retried.resolution_basis, ReplayScope::CatchUpMerge),
             vec!["g.txt".to_string()]
@@ -3391,9 +2787,6 @@ mod tests {
         assert!(attested.is_empty(), "{attested:?}");
     }
 
-    /// An entry whose side the session's base already contains is superseded,
-    /// attested or not; one whose side it does not contain — the rolled-back
-    /// carry above, or a resolution against this session's own sides — stays.
     #[test]
     fn only_entries_whose_side_the_base_contains_are_superseded() {
         let mut basis = ResolutionBasis::new();
@@ -3414,11 +2807,6 @@ mod tests {
         assert!(decode_basis(Some("not json")).is_empty());
     }
 
-    /// A tip whose every conflicting file is still one-sided has nothing to
-    /// take, and a stated reason cannot conjure a resolution. Even though each
-    /// file is LOSSLESS — the incoming change lives entirely inside the
-    /// conflict, which the loss invariant takes from ours — the refusal names
-    /// each file and exactly what would count as resolving it.
     #[test]
     fn a_one_sided_tip_is_refused_by_name_even_with_a_stated_reason() {
         let mut one_sided = assessment(
@@ -3451,10 +2839,6 @@ mod tests {
         }
     }
 
-    /// One resolved file is a resolution to take: the request is judged by the
-    /// loss invariant like any other, and the still-unresolved file is named on
-    /// the page rather than refused here, because the base's declared
-    /// structural merge may yet settle it when the replay carries it.
     #[test]
     fn a_partly_resolved_tip_is_judged_by_the_loss_invariant() {
         let mut partly = assessment(
@@ -3476,8 +2860,6 @@ mod tests {
         );
     }
 
-    /// A stated reason is not a licence to skip the check: a proof that already
-    /// passed does not get labelled as an accepted risk.
     #[test]
     fn a_stated_reason_on_a_clean_proof_is_still_a_plain_proceed() {
         let clean = RestoreProof::Assessed(Box::new(assessment(
@@ -3581,9 +2963,6 @@ mod tests {
             .unwrap();
         }
 
-        /// A queued request is durable: it reads back whole from a reopened
-        /// database, onto a `completed` intent and a pending item the queue
-        /// created.
         #[tokio::test]
         async fn a_queued_request_survives_reopening_the_database() {
             let path = tempfile::tempdir().unwrap().keep().join("reload.db");
@@ -3606,8 +2985,6 @@ mod tests {
             assert_eq!(loaded.destination_commit, "dest-a");
         }
 
-        /// Queueing onto an intent a worker already owns writes the request
-        /// without disturbing the intent or the item's pass state.
         #[tokio::test]
         async fn queueing_leaves_an_existing_intent_and_item_as_they_are() {
             let db = fresh().await;
@@ -3632,10 +3009,6 @@ mod tests {
             assert_eq!(pending(&db).await, Some(queued));
         }
 
-        /// Demand preparation refuses a `pending`/`running` intent as legacy
-        /// work, so queueing never creates or reopens one: a new intent is
-        /// `completed`, a completed one stays completed with its lease as it
-        /// was, and a running one keeps its lease.
         #[tokio::test]
         async fn queueing_never_creates_or_reopens_a_claimable_intent() {
             let db = fresh().await;
@@ -3698,9 +3071,6 @@ mod tests {
             );
         }
 
-        /// A pass that defers, a fresh commit on the branch, and a conflict
-        /// re-recorded on the item all leave the request pending; only serving
-        /// it consumes it, and only the exact request.
         #[tokio::test]
         async fn only_serving_the_exact_request_consumes_it() {
             let db = fresh().await;
@@ -3759,8 +3129,6 @@ mod tests {
             assert!(!serve(&db, &queued, &queued.intent_id).await);
         }
 
-        /// A serving pass that left no row on its intent cannot serve the
-        /// request: nothing is consumed and nothing is frozen.
         #[tokio::test]
         async fn a_missing_serving_row_consumes_nothing() {
             let db = fresh().await;
@@ -3775,8 +3143,6 @@ mod tests {
             );
         }
 
-        /// A failed pass is a verdict too: its failure kind and diagnostic are
-        /// frozen and returned after a later pass rewrites the item.
         #[tokio::test]
         async fn a_rollback_failure_is_frozen_as_the_served_result() {
             let db = fresh().await;
@@ -3815,8 +3181,6 @@ mod tests {
             assert_eq!(pending(&db).await, None);
         }
 
-        /// The first terminal verdict is frozen onto the request: a later pass
-        /// over the same item, or a newer request, does not rewrite it.
         #[tokio::test]
         async fn a_served_result_survives_later_passes_and_newer_requests() {
             let db = fresh().await;
@@ -3827,7 +3191,6 @@ mod tests {
                 assert!(serve(&db, &other, &other.intent_id).await);
                 other.intent_id
             };
-            // `first` was superseded by the dest-b request, served without a result.
             assert_eq!(
                 replay_request_state(&db, &first).await.unwrap(),
                 ReplayRequestState::Superseded
@@ -3869,8 +3232,6 @@ mod tests {
             assert_eq!(pending(&db).await, Some(renewed));
         }
 
-        /// The newest request wins, on the same item or retargeted onto a new
-        /// destination, and a pass still holding the older one cannot consume it.
         #[tokio::test]
         async fn a_newer_request_survives_the_older_ones_consumption() {
             let db = fresh().await;
@@ -3891,7 +3252,6 @@ mod tests {
             assert_eq!(pending(&db).await, None);
         }
 
-        /// Requests are scoped by store and branch.
         #[tokio::test]
         async fn another_store_or_branch_does_not_see_the_request() {
             let db = fresh().await;
@@ -3910,8 +3270,6 @@ mod tests {
             );
         }
 
-        /// A request timestamp written before typed requests carries no
-        /// identity, so it never becomes authority.
         #[tokio::test]
         async fn a_legacy_request_timestamp_is_not_authority() {
             let db = fresh().await;
@@ -3931,9 +3289,6 @@ mod tests {
             assert!(list_pending_replay_requests(&db).await.unwrap().is_empty());
         }
 
-        /// Recovery lists the newest unserved request of each branch, including
-        /// one under an intent the queue retirement marked `superseded`, and a
-        /// served request is not listed.
         #[tokio::test]
         async fn recovery_lists_the_newest_unserved_request_per_branch_whatever_the_intent() {
             let db = fresh().await;
@@ -3981,8 +3336,6 @@ mod tests {
             assert_eq!(remaining[0].id, other.id);
         }
 
-        /// An unreadable stored resolution is an error naming the request, never
-        /// a plain replay, and closing it by id freezes the reason.
         #[tokio::test]
         async fn a_malformed_resolution_refuses_and_is_closed_by_id() {
             let db = fresh().await;

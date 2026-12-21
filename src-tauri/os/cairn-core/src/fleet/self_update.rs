@@ -1,5 +1,3 @@
-//! Persistence boundary between the rollout schedule and executor directives.
-
 #[cfg(test)]
 use std::collections::HashMap;
 
@@ -18,9 +16,6 @@ use cairn_fleet::self_update::{
     apply_required_drains, holds_exact, notice_text, terminal_wait_cycling_result,
 };
 
-/// Commit the proposed owned holds before applying the schedule or sending a
-/// directive. The pass gate excludes a second proposal through application;
-/// connection and rollout locks are never held across a settings write.
 pub fn advance(orch: &Orchestrator, now_unix_ms: u64) -> Result<(), String> {
     if !orch.fleet.drain_projection_initialized() {
         return Err(match orch.fleet.drain_initialization_error() {
@@ -36,9 +31,6 @@ pub fn advance(orch: &Orchestrator, now_unix_ms: u64) -> Result<(), String> {
     if notices.is_empty() {
         return Ok(());
     }
-    // Telling an owner reads the database and queues a message, so it runs
-    // beside the pass rather than inside it. The update does not wait on it:
-    // the restart ends the resident whether or not its owner was reached.
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
             let orch = orch.clone();
@@ -64,19 +56,13 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Who a resident belongs to, as far as the runner can reach them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ResidentOwner {
-    /// The job the message goes to.
     job_id: Option<String>,
-    /// The live terminal session the notice is also written into.
     session_id: Option<String>,
-    /// The resident's own resource, for the message to link.
     uri: Option<String>,
 }
 
-/// The job whose branch a dev instance was built from, as the dev-instance
-/// path itself finds a branch's owner.
 async fn branch_owner_job(
     orch: &Orchestrator,
     project_id: &str,
@@ -102,13 +88,6 @@ async fn branch_owner_job(
         .map_err(|error| error.to_string())
 }
 
-/// The owner of a resident: for a terminal, the row its process key names
-/// (the executor's key for a terminal is its session id); for a dev instance,
-/// the job whose branch it was built from; for anything else, the job
-/// holding the environment it runs in.
-///
-/// `Ok` with no job is a resident nobody owns. `Err` is a lookup that failed,
-/// which the caller reports as not yet delivered so the notice is retried.
 async fn resolve_owner(orch: &Orchestrator, resident: &Resident) -> Result<ResidentOwner, String> {
     let address = &resident.address;
     let holder_job = match &address.holder {
@@ -201,15 +180,6 @@ async fn resolve_owner(orch: &Orchestrator, resident: &Resident) -> Result<Resid
     })
 }
 
-/// `terminal `lab``, `REPL `py``, `dev instance`: the resident as its owner
-/// knows it.
-/// Tell one resident's owner what the update means for it: into the
-/// terminal's own transcript when it is live, by ending a `waitFor` the owner
-/// is parked on for that terminal (the wait answers with the notice), and as
-/// one message to the owner's latest run, idempotent per turn, resident and
-/// notice, so a pass that repeats a notice never tells the owner twice. The
-/// message is a `steer`: an owner mid-turn reads it at its next tool boundary,
-/// and an idle one wakes for it, because the window it describes is short.
 pub(crate) async fn deliver_owner_notice(
     orch: &Orchestrator,
     notice: &OwnerNotice,
@@ -322,10 +292,6 @@ pub(crate) async fn deliver_owner_notice(
     }
 }
 
-/// Commit the holds one pass requires. Runs under the pass gate, before the
-/// schedule applies or any directive is sent. When the committed projection
-/// already holds exactly the remembered tokens, the write would change
-/// nothing, so the pass touches neither the settings file nor the projection.
 fn persist_required(
     orch: &Orchestrator,
     required: &[SelfUpdateDrain],
@@ -392,7 +358,6 @@ mod tests {
         }
     }
 
-    /// An owner and its terminal `lab`, with nothing parked yet.
     async fn owner_with_a_terminal(
         name: &str,
     ) -> (
@@ -434,8 +399,6 @@ mod tests {
         (orch, db)
     }
 
-    /// Park the owner on `waitFor: terminal lab output` (or, with `batch`, a
-    /// run batch beside it) as wait row `id`.
     async fn park(db: &cairn_core_base::storage::LocalDb, id: &str, batch: Option<&str>) {
         use crate::runs::durable_suspend::Condition;
         let condition = Condition::Terminal {
@@ -496,11 +459,6 @@ mod tests {
         )
     }
 
-    /// cairn/7082 required 4. An owner parked on a terminal's output cannot
-    /// read a message, so the 5-minute notice ends the wait itself: the wait
-    /// answers with the notice, the restart time and what the owner can do,
-    /// before any restart is directed. A later Ending notice leaves that
-    /// answered wait alone.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cycling_notice_ends_the_owners_parked_terminal_wait_with_the_notice() {
         let (orch, db) = owner_with_a_terminal("self-update-ends-wait").await;
@@ -542,7 +500,6 @@ mod tests {
         assert_eq!(urgency.as_deref(), Some("steer"));
     }
 
-    /// A wait armed after the 5-minute notice is ended by the Ending one.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_ending_notice_ends_a_wait_armed_after_the_announcement() {
         let (orch, db) = owner_with_a_terminal("self-update-ending-wait").await;
@@ -559,8 +516,6 @@ mod tests {
         answer.unwrap();
     }
 
-    /// A turn with a run batch in flight is never resumed early: the notice
-    /// reaches it as a message, and its waits stay parked.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cycling_notice_never_resumes_a_turn_with_work_in_flight() {
         let (orch, db) = owner_with_a_terminal("self-update-work-in-flight").await;
@@ -574,9 +529,6 @@ mod tests {
         assert_eq!(wait_row(&db, "batch-1").await.0, "pending");
     }
 
-    /// One notice reaches the owner's run once however many passes repeat it,
-    /// the two notices of a turn are two messages, and a resident nobody
-    /// owns is reported as such without failing the pass.
     #[tokio::test]
     async fn an_owner_is_told_each_notice_once() {
         use cairn_core_base::db::DbState;
@@ -649,9 +601,6 @@ mod tests {
             1
         );
 
-        // A dev instance as production records it: its own holder, and an
-        // owner reference that never names a job. Its owner is the job whose
-        // branch it was built from.
         db.execute_script(
             "UPDATE jobs SET branch = 'agent/proj-1-builder-0' WHERE id = 'job-thread';",
         )
@@ -719,8 +668,6 @@ mod tests {
             crate::surface_testing::surface_ports(),
         )
         .build();
-        // Fixtures otherwise start initialized; emulate the untouched startup
-        // gate, before any load failure has supplied an error diagnostic.
         {
             let mut projection = orch.fleet.drain_projection.lock().unwrap();
             projection.initialized = false;
@@ -732,9 +679,6 @@ mod tests {
         assert!(!temp.path().join("settings.yaml").exists());
     }
 
-    /// A stable pass reads the committed projection and stops: the settings
-    /// file is not read (a corrupt one is not noticed) and nothing republishes.
-    /// A changed requirement, a lost record or an orphan takes the full write.
     #[tokio::test]
     async fn a_stable_pass_writes_and_publishes_nothing() {
         use cairn_core_base::db::DbState;
@@ -771,7 +715,6 @@ mod tests {
         assert_eq!(orch.fleet.owned_drain_records("remote-id").len(), 1);
         let committed = std::fs::read_to_string(&settings).unwrap();
 
-        // Prove the stable pass never opens the file: it would refuse this.
         std::fs::write(&settings, "buildSlots: [not, a, fleet").unwrap();
         persist_required(&orch, &desired("build-a"), 2).unwrap();
         persist_required(&orch, &desired("build-a"), 3).unwrap();
@@ -780,7 +723,6 @@ mod tests {
             "buildSlots: [not, a, fleet"
         );
         assert_eq!(revision(), first);
-        // A changed requirement is a real write, so it now meets the file.
         assert!(persist_required(&orch, &desired("build-b"), 4).is_err());
 
         std::fs::write(&settings, committed).unwrap();
@@ -833,7 +775,6 @@ mod tests {
             },
             &tokens
         ));
-        // Nothing required and nothing remembered, but this boot's hold stands.
         assert!(!exact(&config, &[], &HashMap::new()));
 
         let mut orphaned = config.clone();
@@ -849,7 +790,6 @@ mod tests {
         let mut lost = config.clone();
         lost.drains.release_runtime(&tokens["remote-id"]).unwrap();
         assert!(!exact(&lost, &desired("build-a"), &tokens));
-        // Other owners and other boots' records are not this pass's concern.
         let mut shared = config.clone();
         shared
             .drains

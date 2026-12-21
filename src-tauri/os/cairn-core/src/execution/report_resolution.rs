@@ -1,43 +1,12 @@
-//! A report-ending recipe's confirmed terminal artifact resolves its issue
-//! `done`.
-//!
-//! `done` is the resolution for work that succeeds without landing code: an
-//! investigation, a measurement, a profile. Such a recipe ends in an artifact
-//! rather than a pull request, so nothing merges and, before this module, the
-//! issue sat in `complete` or `waiting` forever, holding its run-queue seat.
-//!
-//! The trigger is the confirmation, recorded as a durable intent on the
-//! execution row (`executions.report_resolution_*`) in the same transaction
-//! that confirms the artifact:
-//!
-//! - under `confirmPolicy: auto`, the terminal write itself
-//!   (`mcp::handlers::comments_artifacts`), via `handoff`;
-//! - under `user`, the gate owner's confirmation
-//!   (`execution::checkpoints::confirm_gated_artifact`), via `confirmation`.
-//!
-//! [`drain`] turns the intent into the resolution once the execution has
-//! finished, through the one door every terminal resolution takes
-//! (`issues::status::update_status`). The write that resolves reads the intent
-//! back ([`done_record_conn`]) to record which artifact resolved the issue, and
-//! clears it in the same transaction.
-//!
-//! Intent is only ever written at a live confirmation. An issue that finished
-//! before this existed is never resolved behind its owner's back: it resolves
-//! when an owner marks it done.
-
 use crate::models::{ExecutionSnapshot, RecipeNodeType};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
-/// How a `done` resolution came about. Stored as `issues.done_via`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoneVia {
-    /// An auto-confirmed terminal artifact, at the producing node's handoff.
     Handoff,
-    /// The gate owner confirmed a `user`-gated terminal artifact.
     Confirmation,
-    /// An owner's `status:"done"` patch, with no confirmation behind it.
     Manual,
 }
 
@@ -60,8 +29,6 @@ impl DoneVia {
     }
 }
 
-/// The node types whose presence downstream of an artifact means more work
-/// follows it, so it is not the end of the recipe.
 fn is_downstream_work(node_type: &RecipeNodeType) -> bool {
     matches!(
         node_type,
@@ -74,14 +41,6 @@ fn is_downstream_work(node_type: &RecipeNodeType) -> bool {
     )
 }
 
-/// The artifact name `producer_node_id` ends the recipe with, when its
-/// terminal artifact is a report: the node is an agent whose `context-out`
-/// target is an Artifact node with a schema, nothing that does work depends on
-/// that artifact or follows the producer, and the snapshot holds no `pr` node.
-///
-/// The snapshot is the execution's effective graph: branch-target pruning has
-/// already been applied to it, so a coordinator whose PR was pruned on a base
-/// target is judged on what actually runs.
 pub fn is_report_terminal(snapshot: &ExecutionSnapshot, producer_node_id: &str) -> Option<String> {
     let nodes = &snapshot.recipe.nodes;
     let edges = &snapshot.recipe.edges;
@@ -108,8 +67,6 @@ pub fn is_report_terminal(snapshot: &ExecutionSnapshot, producer_node_id: &str) 
             _ => None,
         };
     }
-    // Living documents (`context-self`) are the producer's own and never end
-    // anything; every other edge out of the producer is considered.
     let outgoing: Vec<_> = edges
         .iter()
         .filter(|edge| {
@@ -147,7 +104,6 @@ pub fn is_report_terminal(snapshot: &ExecutionSnapshot, producer_node_id: &str) 
         .map(|config| config.name.clone())
 }
 
-/// Every `(producer node, artifact name)` that ends the snapshot in a report.
 pub fn report_terminals(snapshot: &ExecutionSnapshot) -> Vec<(String, String)> {
     snapshot
         .recipe
@@ -159,16 +115,10 @@ pub fn report_terminals(snapshot: &ExecutionSnapshot) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Whether the snapshot is a report-ending recipe: it has no `pr` node and at
-/// least one producer ends it in a report. On such an issue `merged` can never
-/// happen and `done` is the only success it has.
 pub fn is_report_recipe(snapshot: &ExecutionSnapshot) -> bool {
     !report_terminals(snapshot).is_empty()
 }
 
-/// Whether issue `issue_id`'s canonical execution runs a report-ending recipe.
-/// An issue with no canonical execution (nothing filed yet, or only a held
-/// filing) is not one: it could still be given a recipe that merges.
 pub async fn issue_runs_report_recipe_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -196,11 +146,6 @@ async fn canonical_execution_conn(
     .await
 }
 
-/// Record the intent to resolve the issue done, when `artifact_id` (just
-/// confirmed, in this transaction) is its producer's report terminal on the
-/// issue's canonical execution. Returns whether intent was recorded. A thread
-/// session's job, a delegated task, a parallel or superseded execution, and
-/// any artifact that is not the report terminal record nothing.
 pub(crate) async fn note_confirmed_conn(
     conn: &TrackedConnection,
     artifact_id: &str,
@@ -258,7 +203,6 @@ pub(crate) async fn note_confirmed_conn(
     Ok(true)
 }
 
-/// What a `done` resolution records on the issue row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DoneRecord {
     pub artifact_uri: Option<String>,
@@ -266,11 +210,6 @@ pub(crate) struct DoneRecord {
     pub via: DoneVia,
 }
 
-/// What the `done` resolution of `issue_id` records, read in the write that
-/// resolves it. The canonical execution's recorded intent names the artifact
-/// and how it was confirmed, and is cleared here. With no intent (a manual
-/// patch) the record is the canonical execution's latest confirmed report
-/// terminal, if there is one.
 pub(crate) async fn done_record_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -326,7 +265,6 @@ pub(crate) async fn done_record_conn(
     })
 }
 
-/// The newest confirmed version of any report terminal on `execution_id`.
 async fn latest_confirmed_report_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -357,9 +295,6 @@ async fn latest_confirmed_report_conn(
     Ok(newest.map(|(_, id)| id))
 }
 
-/// The canonical URI and display title of artifact `artifact_id`: its
-/// producing node's home plus the name it is stored under, and its `title`
-/// field, falling back to that name.
 async fn artifact_reference_conn(
     conn: &TrackedConnection,
     artifact_id: &str,
@@ -392,9 +327,6 @@ async fn artifact_reference_conn(
     Ok((home.map(|home| format!("{home}/{name}")), Some(title)))
 }
 
-/// The unconfirmed report terminal waiting on issue `issue_id`'s gate: the
-/// producing job and the artifact's canonical URI. `None` when the canonical
-/// execution has no report terminal awaiting confirmation.
 pub(crate) async fn pending_report_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -435,7 +367,6 @@ pub(crate) async fn pending_report_conn(
     Ok(None)
 }
 
-/// A report terminal awaiting its gate owner's confirmation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingReport {
     pub job_id: String,
@@ -443,7 +374,6 @@ pub struct PendingReport {
     pub title: String,
 }
 
-/// [`pending_report_conn`] against the issue's owning database.
 pub async fn pending_report(db: &LocalDb, issue_id: &str) -> Result<Option<PendingReport>, String> {
     let issue_id = issue_id.to_string();
     db.read(|conn| {
@@ -454,13 +384,6 @@ pub async fn pending_report(db: &LocalDb, issue_id: &str) -> Result<Option<Pendi
     .map_err(|error| error.to_string())
 }
 
-/// Resolving an issue `done` while its report still waits on its gate is the
-/// gate owner's act: confirm the report as `confirmer`, exactly as the
-/// artifact's own `confirmed:true` patch would, so the confirmation is what the
-/// resolution records. Returns the report confirmed, or `None` when no report
-/// was waiting. A confirmer who may not confirm is refused with the gate's
-/// refusal, which names who may; nothing is written. With `dry_run` the
-/// authorization is checked and nothing is confirmed.
 pub async fn confirm_pending_report(
     orch: &crate::orchestrator::Orchestrator,
     issue_id: &str,
@@ -494,8 +417,6 @@ pub async fn confirm_pending_report(
     }
 }
 
-/// Why [`confirm_pending_report`] did not confirm: the gate's own error, with
-/// the report it concerned when one was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportConfirmError {
     pub report: Option<PendingReport>,
@@ -536,17 +457,11 @@ impl std::fmt::Display for ReportConfirmError {
     }
 }
 
-/// What the drain should do with an execution's recorded intent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Disposition {
-    /// No intent is recorded.
     Nothing,
-    /// The execution is still running another branch; keep the intent.
     Wait,
-    /// The intent can no longer resolve anything; clear it.
     Clear,
-    /// Resolve this issue done, as asked for when the report was confirmed
-    /// (milliseconds).
     Resolve(String, i64),
 }
 
@@ -605,16 +520,6 @@ async fn disposition(db: &LocalDb, execution_id: &str) -> Result<Disposition, St
     .map_err(|error| error.to_string())
 }
 
-/// Turn `execution_id`'s recorded intent into the issue's `done` resolution
-/// when the execution has finished, or clear it when it never can. Idempotent:
-/// an execution with no intent is a single indexed read.
-///
-/// A drain never waits for the issue's resolution guard. While someone holds
-/// it, the issue is being resolved or torn down, and the drain returns with
-/// the intent still recorded: the gate sweep's [`drain_all`], at least once a
-/// minute, gives it another look. Every sweep of an execution drains it, so
-/// a drain that queued on the guard instead would settle the same resolution
-/// once for each sweep that arrived while it ran.
 pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
@@ -630,7 +535,6 @@ pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String
     let Some(guard) = crate::issues::crud::try_lock_resolution(&issue_db, &issue_id) else {
         return Ok(());
     };
-    // Read again under the guard: whoever held it may have resolved the issue.
     match disposition(&db, execution_id).await? {
         Disposition::Nothing | Disposition::Wait => Ok(()),
         Disposition::Clear => clear_intent(&db, execution_id).await,
@@ -650,7 +554,6 @@ pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String
     }
 }
 
-/// Clear `execution_id`'s recorded intent: it can no longer resolve anything.
 async fn clear_intent(db: &LocalDb, execution_id: &str) -> Result<(), String> {
     db.execute(
         "UPDATE executions
@@ -664,11 +567,6 @@ async fn clear_intent(db: &LocalDb, execution_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// [`drain`] every execution holding intent, in every open database: the boot
-/// recovery for an intent recorded just before the host stopped, and the retry
-/// for one whose drain failed. Each gate-sweep pass starts it beside the loop
-/// (`gates::pulse::spawn_report_drain`), never inside the pass, because a
-/// resolution's settlement can outlast many passes.
 pub async fn drain_all(orch: &Orchestrator) {
     for db in orch.db.all_dbs().await {
         let pending = db
@@ -695,8 +593,6 @@ pub async fn drain_all(orch: &Orchestrator) {
     }
 }
 
-/// A report-ending recipe for core's unit tests: one agent whose gated
-/// `context-out` artifact ends the recipe, beside a `context-self` living doc.
 #[cfg(any(test, feature = "test-utils"))]
 pub const REPORT_RECIPE_YAML: &str = r#"# Minimal proof recipe for the port-based context model (CAIRN-1941, Wave 4).
 #

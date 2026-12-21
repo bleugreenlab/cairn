@@ -1,12 +1,3 @@
-//! Action node execution for DAG advancement (framework-agnostic).
-//!
-//! Action nodes are recipe components that execute actions — either built-in
-//! operations like creating PRs, or custom shell commands. They execute inline
-//! during DAG advancement when their dependencies are satisfied.
-//!
-//! The engine advances the action; `PrPort` owns pull-request publication and
-//! records the head actually pushed.
-
 use crate::action_runs::queries::action_run_from_row;
 use crate::models::{
     interpolate_template, ActionConfig, ActionNodeConfig, ActionRun, Artifact, ExecutionSnapshot,
@@ -28,14 +19,6 @@ fn parse_json_option(
         .map_err(|error| DbError::Row(format!("invalid {label} JSON: {error}")))
 }
 
-// ============================================================================
-// Shared helpers — called by both Tauri and cairn-server hosts
-// ============================================================================
-
-/// Complete an action_run after execution: mark it complete in the database.
-///
-/// This is the shared post-execution logic that was duplicated in both
-/// Tauri's `advancement.rs` and cairn-server's `event_loop.rs`.
 pub async fn complete_action_run(
     orch: &Orchestrator,
     action_run_id: &str,
@@ -46,21 +29,7 @@ pub async fn complete_action_run(
     let now = chrono::Utc::now().timestamp() as i32;
     let output_json = result.as_ref().map(|v| v.to_string());
 
-    // A `pr` node normally holds the DAG open: the action ran (PR is open,
-    // `open` port fired) but it is not Complete — it is `Blocked` until the PR
-    // merges or closes. A blocked action_run drives the issue's `NeedsApproval`
-    // attention exactly as a blocked job does (see `issue_progress_attention`),
-    // without being a job. Resolution flips it to Complete. See CAIRN-1220.
-    //
-    // PR preparation never implies permission to merge. In particular, a review
-    // completion and green, running, or verdictless check lanes are all only
-    // evidence for the driver deciding whether to merge; none is merge authority.
-    // Resolution therefore always comes from an explicit node/artifact patch by
-    // the parent thread or operator.
     if node.node_type == crate::models::RecipeNodeType::Pr {
-        // The head the step published, recorded as the producer's submission
-        // in the transaction that settles the attempt (a no-op for a job
-        // launched before the submission contract).
         let published_head = result
             .as_ref()
             .and_then(|r| r.get("published_head"))
@@ -107,12 +76,6 @@ pub async fn complete_action_run(
         {
             log::warn!("Could not acknowledge settled PR dispatch: {error}");
         }
-        // Recompute execution + issue status so the open PR surfaces as
-        // `NeedsApproval` immediately (the blocked action_run is non-terminal, so
-        // the execution stays running and the issue moves to `waiting`). The
-        // sweep recomputes attention even with no job-status changes, but only
-        // emits/wakes when a job flips — so emit the issue change and wake any
-        // in-flight `cairn watch` explicitly here.
         let pr_action_run = get_action_run(&db, action_run_id).await?;
         crate::execution::advancement::recompute_execution_jobs(orch, &pr_action_run.execution_id)?;
         if let Some(issue_id) = pr_action_run.issue_id.as_deref() {
@@ -141,7 +104,6 @@ pub async fn complete_action_run(
         return Ok(result);
     }
 
-    // Mark action_run as complete
     update_action_run_complete(&db, action_run_id, output_json.as_deref(), now).await?;
 
     let change = crate::notify::action_run_db_change_for_id(&db, action_run_id, "update").await;
@@ -151,9 +113,6 @@ pub async fn complete_action_run(
     Ok(result)
 }
 
-/// How a PR node's publish attempt settles, from the step's output: a cut
-/// job's step settles as `contribution` with the seam's answer, every other
-/// as `published` with the PR's URL.
 fn pr_step_settlement(result: Option<&serde_json::Value>) -> (&'static str, String) {
     if let Some(contribution) = result.and_then(|r| r.get("contribution")) {
         let detail = contribution
@@ -169,16 +128,6 @@ fn pr_step_settlement(result: Option<&serde_json::Value>) -> (&'static str, Stri
     ("published", url.to_owned())
 }
 
-/// The review-readiness edge of an action run that has stopped running: its
-/// status, now committed, left `pending`/`running` for `blocked` (a `pr` node
-/// at its open-PR gate), `complete` or `failed`.
-///
-/// A transient action run holds its issue unsettled, so when it is the last
-/// thing to stop, no other edge evaluates the review. The PR-open edge runs
-/// inside the action while its own run is still `running`, and the turn-end
-/// check wave may already have completed: a builder that took its verdicts on
-/// the head before handing off makes that wave settle in seconds, before the
-/// PR has finished opening (rs/2263).
 pub(crate) async fn action_run_stopped(orch: &Orchestrator, action_run_id: &str) {
     let issue_id = match get_action_run_for_orchestrator(orch, action_run_id).await {
         Ok(action_run) => action_run.issue_id,
@@ -192,9 +141,6 @@ pub(crate) async fn action_run_stopped(orch: &Orchestrator, action_run_id: &str)
     }
 }
 
-/// Execute an action node inline during DAG advancement.
-///
-/// Takes an action_run_id to track execution state.
 pub async fn execute_action_node(
     orch: &Orchestrator,
     action_run_id: &str,
@@ -206,16 +152,10 @@ pub async fn execute_action_node(
         action_run_id
     );
 
-    // Load the action_run to get context
     let action_run = get_action_run_for_orchestrator(orch, action_run_id).await?;
 
-    // Resolve input values from context edges
     let inputs = resolve_action_inputs(orch, &action_run).await?;
 
-    // A `pr` node is a first-class action whose vehicle is `builtin:pr` — it has
-    // no `action_configs` row, so it is handled here directly rather than via the
-    // ActionConfig lookup. It opens the PR and holds the DAG open (the action_run
-    // is set to `Blocked` by `complete_action_run`). See CAIRN-1220.
     if node.node_type == crate::models::RecipeNodeType::Pr {
         let implementation = find_implementation_context(orch, &action_run).await?;
         if let Some(upstream) = implementation
@@ -266,13 +206,11 @@ pub async fn execute_action_node(
         .clone()
         .ok_or("Action node has no action config")?;
 
-    // Look up the ActionConfig (a team project's action_configs live in its replica).
     let action_db =
         cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
             .await?;
     let action_config = get_action_config_for_node(&action_db, &node_config).await?;
 
-    // Execute the action
     let result = if action_config.is_builtin {
         execute_builtin_action(orch, &action_run, &action_config, inputs).await?
     } else {
@@ -288,7 +226,6 @@ pub async fn execute_action_node(
     Ok(result)
 }
 
-/// Load an action_run from the database.
 pub async fn get_action_run_for_orchestrator(
     orch: &Orchestrator,
     action_run_id: &str,
@@ -297,12 +234,10 @@ pub async fn get_action_run_for_orchestrator(
     get_action_run(&db, action_run_id).await
 }
 
-/// Get the ActionConfig for a node.
 async fn get_action_config_for_node(
     db: &LocalDb,
     node_config: &ActionNodeConfig,
 ) -> Result<ActionConfig, String> {
-    // Try action_config_id first
     let config_id =
         node_config
             .action_config_id
@@ -325,7 +260,6 @@ async fn get_action_config_for_node(
     get_action_config(db, &config_id).await
 }
 
-/// Execute a built-in action.
 async fn execute_builtin_action(
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -341,8 +275,6 @@ async fn execute_builtin_action(
     }
 }
 
-/// Execute a custom shell action in a disposable executor cell and publish its
-/// delta through the runner-owned logical-head transaction.
 async fn execute_shell_action(
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -390,11 +322,6 @@ async fn execute_shell_action(
     shell_action_result(envelope).map(Some)
 }
 
-/// The `run` callback a custom shell action executes as. It carries no
-/// model-facing origin, because its result is stored for code: the next
-/// action's command template and a condition's expression read it whole. The
-/// one reader that hands it to a model, a decision node, bounds it there
-/// (`cairn_workflow::conditions`).
 fn shell_action_request(
     cwd: String,
     run_id: String,
@@ -419,11 +346,6 @@ fn shell_action_request(
     }
 }
 
-/// A shell action's result from its run batch: the command's whole stdout on
-/// success. A failed command fails the action with the batch text. So does an
-/// output the batch refused for being past the code-facing ceiling, because
-/// the refusal line standing in its place is not the command's output and must
-/// not be recorded, or passed downstream, as if it were.
 fn shell_action_result(
     envelope: cairn_common::read::RunBatchEnvelope,
 ) -> Result<serde_json::Value, String> {
@@ -459,7 +381,6 @@ fn shell_action_result(
     }))
 }
 
-/// Resolve input values for an action from context edges.
 async fn resolve_action_inputs(
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -468,15 +389,12 @@ async fn resolve_action_inputs(
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
 
-    // Load recipe data from execution snapshot
     let snapshot = load_execution_snapshot(&db, &action_run.execution_id).await?;
     let nodes = &snapshot.recipe.nodes;
     let edges = &snapshot.recipe.edges;
 
-    // Build node lookup map
     let node_map: HashMap<&str, &RecipeNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
 
-    // Find incoming context edges for this action node
     let context_edges: Vec<&RecipeEdge> = edges
         .iter()
         .filter(|e| {
@@ -485,12 +403,10 @@ async fn resolve_action_inputs(
         .collect();
 
     for edge in context_edges {
-        // Get source node type from snapshot
         let source_node = node_map.get(edge.source_node_id.as_str());
 
         if let Some(source_node) = source_node {
             if source_node.node_type.to_string() == "trigger" {
-                // Build context from issue
                 if let Some(issue_id) = &action_run.issue_id {
                     let (title, description) = issue_title_description(&db, issue_id)
                         .await
@@ -511,7 +427,6 @@ async fn resolve_action_inputs(
             }
 
             if source_node.node_type.to_string() == "context" {
-                // Context nodes provide static content via context_config
                 if let Some(ref context_cfg) = source_node.context_config {
                     inputs.insert(
                         edge.target_handle.clone(),
@@ -522,7 +437,6 @@ async fn resolve_action_inputs(
             }
 
             if source_node.node_type.to_string() == "action" {
-                // Get output from action_run
                 if let Some(output) =
                     source_action_output(&db, &action_run.execution_id, &edge.source_node_id)
                         .await?
@@ -535,17 +449,10 @@ async fn resolve_action_inputs(
             }
         }
 
-        // Find source job for agent nodes
         let source_job =
             source_job_for_node(&db, &action_run.execution_id, &edge.source_node_id).await?;
 
         if let Some(source_job) = source_job {
-            // Key the load by the producer's resolved terminal CONTRACT name
-            // (e.g. `create-pr`), never the raw edge handle (`context-out`), and
-            // exclude the producer's context-self living-doc names from the
-            // latest-across-job fallback. Without this, a patched, higher-
-            // versioned ctx-self doc (e.g. `plan`) wins the fallback and opens
-            // the PR with the wrong title/body (CAIRN-1953).
             let terminal_name = producer_action_artifact_name(
                 &db,
                 &snapshot,
@@ -580,11 +487,6 @@ async fn resolve_action_inputs(
     Ok(inputs)
 }
 
-// ============================================================================
-// Built-in action handlers
-// ============================================================================
-
-/// Handle the create_pr action using `gh` CLI.
 async fn handle_create_pr(
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -627,9 +529,6 @@ async fn handle_create_pr(
     Ok(Some(serde_json::json!({ "pr_url": opened.url })))
 }
 
-/// A recipe's close-issue action must not discard work it may still need to
-/// read. Explicit status patches can confirm a close; merges instead always
-/// proceed and settle live work through the canonical merge boundary.
 async fn ensure_resolution_not_blocked(
     orch: &Orchestrator,
     issue_id: &str,
@@ -649,19 +548,12 @@ async fn ensure_resolution_not_blocked(
     ))
 }
 
-/// Handle the merge_pr action through the in-app merge path.
 async fn handle_merge_pr(
     orch: &Orchestrator,
     action_run: &ActionRun,
 ) -> Result<Option<serde_json::Value>, String> {
     let mr_job_id = find_mr_job_id_for_action(orch, action_run).await?;
 
-    // The recipe merge is the in-app merge: one call into the canonical merge
-    // boundary and nothing decided ahead of it. Its preparation owns conflict
-    // policy, reporting a typed conflict before anything is bound or validated,
-    // so a conflicted intermediate commit the merge can heal is not refused
-    // here on a policy the in-app merge does not share. Passing `None` selects
-    // the default `squash` shape, one commit per PR.
     let result = orch
         .pr()
         .merge_pr_for_job(
@@ -682,7 +574,6 @@ async fn handle_merge_pr(
     ))
 }
 
-/// Handle the close_pr action through the canonical PR boundary.
 async fn handle_close_pr(
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -703,7 +594,6 @@ async fn handle_close_pr(
     Ok(Some(serde_json::json!({ "closed": true })))
 }
 
-/// Handle the close_issue action.
 async fn handle_close_issue(
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -717,9 +607,6 @@ async fn handle_close_issue(
 
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
-    // The same terminal cascade every other resolution door runs: the guard above
-    // has already refused a close over live work, so this normally has nothing to
-    // stop — but a job that started in between still cannot outlive the close.
     crate::issues::status::resolve_terminal(
         orch,
         &db,
@@ -742,7 +629,6 @@ async fn handle_close_issue(
     Ok(Some(serde_json::json!({ "closed": true })))
 }
 
-/// Find the job_id that has a merge request for this execution.
 async fn find_mr_job_id_for_action(
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -752,17 +638,11 @@ async fn find_mr_job_id_for_action(
     find_mr_job_id_for_execution(&db, &action_run.execution_id).await
 }
 
-// ============================================================================
-// Helper functions
-// ============================================================================
-
-/// Extract PR title and body from inputs or issue.
 pub async fn extract_pr_details(
     inputs: &HashMap<String, serde_json::Value>,
     orch: &Orchestrator,
     action_run: &ActionRun,
 ) -> Result<(String, Option<String>), String> {
-    // Try inputs first
     if let Some(title) = inputs.get("title").and_then(|v| v.as_str()) {
         let body = inputs
             .get("body")
@@ -771,7 +651,6 @@ pub async fn extract_pr_details(
         return Ok((title.to_string(), body));
     }
 
-    // Try pr_details object
     if let Some(pr_details) = inputs.get("pr_details") {
         let title = pr_details.get("title").and_then(|v| v.as_str());
         let body = pr_details
@@ -783,7 +662,6 @@ pub async fn extract_pr_details(
         }
     }
 
-    // Search within all input values for title/body
     for value in inputs.values() {
         if let Some(obj) = value.as_object() {
             if let Some(title) = obj.get("title").and_then(|v| v.as_str()) {
@@ -794,7 +672,6 @@ pub async fn extract_pr_details(
         }
     }
 
-    // Fall back to issue title/description
     if let Some(issue_id) = &action_run.issue_id {
         let db =
             cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
@@ -815,18 +692,15 @@ pub struct ImplementationContext {
     pub base_branch: Option<String>,
 }
 
-/// Find the implementation job's durable branch coordinate via context edges.
 pub async fn find_implementation_context(
     orch: &Orchestrator,
     action_run: &ActionRun,
 ) -> Result<ImplementationContext, String> {
     let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
-    // Load recipe data from execution snapshot
     let snapshot = load_execution_snapshot(&db, &action_run.execution_id).await?;
     let edges = snapshot.recipe.edges;
 
-    // Find incoming context edges for this action node
     let context_edges: Vec<&RecipeEdge> = edges
         .iter()
         .filter(|e| {
@@ -834,7 +708,6 @@ pub async fn find_implementation_context(
         })
         .collect();
 
-    // Look for source jobs with branches
     for edge in context_edges {
         if let Some(context) =
             implementation_job_for_node(&db, &action_run.execution_id, &edge.source_node_id).await?
@@ -844,7 +717,6 @@ pub async fn find_implementation_context(
         }
     }
 
-    // Fallback: any complete job with branch in this execution
     if let Some(context) = latest_complete_implementation_job(&db, &action_run.execution_id).await?
     {
         return Ok(context);
@@ -1076,14 +948,6 @@ async fn producer_action_artifact_name(
     .map_err(|e| format!("Failed to resolve producer terminal artifact name: {e}"))
 }
 
-/// Load the latest artifact a producer job wrote for a consumer edge.
-///
-/// Match first by the resolved `output_name` (the terminal contract name). If
-/// that misses, fall back to the latest artifact across the job — but never one
-/// whose `output_name` is in `exclude_from_fallback`, which carries the
-/// producer's `context-self` living-doc names. This stops a patched, higher-
-/// versioned ctx-self doc (e.g. `plan`) from being served as the terminal input
-/// and opening the PR with the wrong title/body (CAIRN-1953).
 async fn latest_artifact_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -1283,13 +1147,10 @@ pub mod testing {
         let db = LocalDb::open_migrated_for_test(temp.path().join("actions.db"))
             .await
             .unwrap();
-        // Leak the tempdir so the file outlives the test body.
         std::mem::forget(temp);
         db
     }
 
-    /// An orchestrator used only for its lock registries; the rows live in the
-    /// test's own database.
     pub async fn lock_orchestrator() -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();
         let search = std::sync::Arc::new(
@@ -1355,8 +1216,6 @@ mod tests {
         .await;
     }
 
-    /// The recipe merge decides nothing ahead of the canonical merge boundary:
-    /// no conflict probe of its own, exactly one call into `merge_pr_for_job`.
     #[test]
     fn the_recipe_merge_routes_once_through_the_canonical_boundary() {
         let source = include_str!("actions.rs");
@@ -1382,11 +1241,6 @@ mod tests {
         }
     }
 
-    /// A coordinator/pr-shaped job that wrote BOTH a `create-pr` terminal
-    /// artifact (v1) and a higher-versioned `plan` context-self living doc (v2).
-    /// The PR input must resolve to `create-pr`, never the higher-versioned
-    /// `plan` — whether the load is keyed by the terminal contract name or falls
-    /// through to the latest-across-job fallback (CAIRN-1953).
     #[tokio::test]
     async fn pr_input_resolves_to_create_pr_not_higher_versioned_ctx_self() {
         let db = test_db().await;
@@ -1407,22 +1261,18 @@ mod tests {
 
         let exclude = vec!["plan".to_string()];
 
-        // Keyed by the terminal contract name: exact match.
         let by_name = latest_artifact_for_job(&db, "j-coord", "create-pr", &exclude)
             .await
             .unwrap()
             .expect("create-pr artifact");
         assert_eq!(by_name.output_name.as_deref(), Some("create-pr"));
 
-        // Keyed by the raw edge handle: the exact match misses, but the fallback
-        // must skip the higher-versioned `plan` ctx-self doc and return create-pr.
         let by_handle = latest_artifact_for_job(&db, "j-coord", "context-out", &exclude)
             .await
             .unwrap()
             .expect("fallback resolves to create-pr");
         assert_eq!(by_handle.output_name.as_deref(), Some("create-pr"));
 
-        // The `plan` chain remains intact and addressable after the PR resolves.
         let plan = latest_artifact_for_job(&db, "j-coord", "plan", &[])
             .await
             .unwrap()
@@ -1510,8 +1360,6 @@ mod tests {
             }).await.unwrap();
             let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
             let db = Arc::new(DbState::new(local.clone(), search));
-            // The default mock Git client has no merge expectation: any attempted
-            // merge is therefore a test failure in addition to the persisted-state assertion.
             let orch = OrchestratorBuilder::new(
                 db,
                 Arc::new(TestServicesBuilder::new().build()),
@@ -1552,8 +1400,6 @@ mod tests {
         }
     }
 
-    /// A shell action fails from its item's typed status: the text need not
-    /// say anything about an exit for the action to fail with its code.
     #[test]
     fn a_shell_action_fails_from_its_items_exit_status_not_its_text() {
         use cairn_common::read::{RunItemEnd, RunItemStatus};
@@ -1575,9 +1421,6 @@ mod tests {
         assert!(shell_action_result(timed_out).is_err());
     }
 
-    /// A shell action's run is composed for code, so an output past any
-    /// client's delivery limit is recorded whole. The decision node that
-    /// hands it to a model bounds it there.
     #[test]
     fn a_shell_action_records_its_whole_output() {
         let request =

@@ -11,12 +11,6 @@ use cairn_db::turso::params;
 const OLD: &str = "086a7e5f0000000000000000000000000000000a";
 const NEW: &str = "9e77a2750000000000000000000000000000000b";
 
-/// The runner and the server once ran different startup catch-ups and only the
-/// server's started the poll, so production ran without it. Both boot
-/// schedules now call `spawn_default_advance_reconcile` (pinned by
-/// `maintenance_policies_cover_the_same_inventory` in cairn-transport's
-/// `runtime.rs`); this pins that the poll starts there and nowhere else, so a
-/// second catch-up cannot quietly leave it out again.
 #[test]
 fn the_poll_starts_from_the_catch_up_both_boot_schedules_share() {
     const ORCHESTRATOR: &str = include_str!("mod.rs");
@@ -46,8 +40,6 @@ fn test_orchestrator(db: LocalDb, git: Arc<dyn GitClient>) -> Orchestrator {
     test_orchestrator_builder(db, git).build()
 }
 
-/// An orchestrator over real git and jj whose automatic computations run
-/// under the fixture budget.
 fn real_jj_orchestrator(db: LocalDb) -> Orchestrator {
     test_orchestrator_builder(db, Arc::new(cairn_core_base::services::RealGitClient))
         .fixture_compute_budgets()
@@ -76,18 +68,12 @@ fn test_orchestrator_builder_with(
     Orchestrator::builder(db_state, Arc::new(services), config_dir, ports)
 }
 
-/// The pull-request host the base-branch sync reaches: when origin is ahead of
-/// the store it asks the host to read pull requests resolved outside Cairn.
-/// This fixture records each `(project, branch)` it is asked about; every other
-/// pull-request method stays a tripwire, so a test using it still fails on any
-/// reach beyond the sync's.
 #[derive(Default)]
 pub(crate) struct OutsideResolutionReads {
     reads: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl OutsideResolutionReads {
-    /// Surface hosts with this fixture as the pull-request host.
     pub(crate) fn surface_ports(self: &Arc<Self>) -> crate::surface_ports::SurfacePorts {
         crate::surface_ports::SurfacePorts {
             pr: self.clone(),
@@ -95,7 +81,6 @@ impl OutsideResolutionReads {
         }
     }
 
-    /// Wait for the sync's background read of `branch`, which it spawns.
     pub(crate) async fn expect_read(&self, project_id: &str, branch: &str) {
         let wanted = (project_id.to_string(), branch.to_string());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -208,10 +193,6 @@ async fn seed_project(db: &LocalDb, id: &str, repo_path: &str) {
     .unwrap();
 }
 
-// ---------------------------------------------------------------------------
-// Fetch ref-lock races.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn a_lost_race_counts_as_success_only_when_the_ref_holds_the_winner() {
     let repo = tempfile::tempdir().unwrap();
@@ -231,10 +212,6 @@ fn a_lost_race_counts_as_success_only_when_the_ref_holds_the_winner() {
         "fatal: network down"
     ));
 }
-
-// ---------------------------------------------------------------------------
-// The single-flight driver.
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn concurrent_observations_run_exactly_one_pass() {
@@ -344,10 +321,6 @@ async fn a_panicking_pass_is_recorded_as_a_failed_sync_and_does_not_wedge_the_pr
     assert_eq!(registry.snapshot("p", "main").unwrap().last_error, None);
 }
 
-// ---------------------------------------------------------------------------
-// Check recording.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn a_successful_check_clears_a_check_error_but_not_a_sync_error() {
     let registry = BaseBranchSyncRegistry::default();
@@ -376,10 +349,6 @@ fn a_successful_check_clears_a_check_error_but_not_a_sync_error() {
     assert_eq!(state.checked_at, Some(at(4)));
 }
 
-/// A poll's `ls-remote` asked before the store's own publication and answered
-/// after it is the older observation, however late it is recorded: it must not
-/// put the pre-publication tip back. The same order holds for every other way
-/// of learning about origin, and a newer observation still moves the tip.
 #[test]
 fn an_answer_asked_before_a_publication_and_recorded_after_it_is_dropped() {
     let registry = BaseBranchSyncRegistry::default();
@@ -412,8 +381,6 @@ fn an_answer_asked_before_a_publication_and_recorded_after_it_is_dropped() {
     assert_eq!(state.remote_tip_source, Some(Source::Poll));
 }
 
-/// A failed check says nothing about the tip, so an older check that did name
-/// one still records it; the failure stays the newest check outcome.
 #[test]
 fn a_newer_failure_does_not_hide_an_older_answer_s_tip() {
     let registry = BaseBranchSyncRegistry::default();
@@ -506,10 +473,6 @@ async fn a_project_without_origin_is_recorded_as_such() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Fetch serialization.
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_fetches_of_one_repository_never_overlap() {
     let db = cairn_core_base::storage::migrated_test_db("default-branch-fetch-serial.db").await;
@@ -543,8 +506,6 @@ async fn concurrent_fetches_of_one_repository_never_overlap() {
     assert_eq!(fetches.load(Ordering::SeqCst), 3);
 }
 
-/// The work handed to `with_fetch_lock` must not start until the lock is held.
-/// A `spawn_blocking` handle passed in directly would already be running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fetch_work_starts_only_once_the_lock_is_held() {
     let db = cairn_core_base::storage::migrated_test_db("default-branch-fetch-lazy.db").await;
@@ -589,9 +550,6 @@ async fn fetch_work_starts_only_once_the_lock_is_held() {
     assert!(started.load(Ordering::SeqCst));
 }
 
-/// A fetch on the default branch's behalf touches the default branch's tracking
-/// ref and nothing else. A whole-remote fetch that received a lagging
-/// advertisement once rewrote two agent branches' tracking refs backwards.
 #[tokio::test]
 async fn a_default_branch_fetch_leaves_agent_branch_tracking_refs_alone() {
     use cairn_core_base::jj::tests::{git, git_stdout, init_project};
@@ -605,7 +563,6 @@ async fn a_default_branch_fetch_leaves_agent_branch_tracking_refs_alone() {
     git(proj.path(), &["push", "-q", "origin", "main"]);
     let base = git_stdout(proj.path(), &["rev-parse", "HEAD"]);
 
-    // Origin holds an agent branch one commit ahead of base, and main moves on.
     std::fs::write(proj.path().join("agent.rs"), "agent\n").unwrap();
     git(proj.path(), &["add", "-A"]);
     git(proj.path(), &["commit", "-q", "-m", "agent work"]);
@@ -620,7 +577,6 @@ async fn a_default_branch_fetch_leaves_agent_branch_tracking_refs_alone() {
     let advanced = git_stdout(proj.path(), &["rev-parse", "HEAD"]);
     git(proj.path(), &["push", "-q", "origin", "HEAD:main"]);
 
-    // The local tracking refs disagree with origin on both branches.
     git(
         proj.path(),
         &["update-ref", "refs/remotes/origin/main", &base],
@@ -672,14 +628,6 @@ async fn a_recorded_fetch_failure_is_a_check_error() {
     assert_eq!(state.last_error.unwrap().phase, Phase::Check);
 }
 
-// ---------------------------------------------------------------------------
-// End to end: an advance made outside Cairn reaches the store on one poll.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// End to end: a parent's integration branch advanced outside Cairn.
-// ---------------------------------------------------------------------------
-
 const PARENT: &str = "agent/proj-1-builder-0";
 const CHILD: &str = "agent/proj-2-builder-0";
 
@@ -693,12 +641,6 @@ async fn seed_job(db: &LocalDb, id: &str, branch: &str, base_branch: &str) {
     .unwrap();
 }
 
-/// The specimen of cairn/5038: a child's pull request into its parent's
-/// integration branch is merged in GitHub's UI, so origin's copy of the parent
-/// moves and Cairn is told nothing. One poll pass must bring it into the store,
-/// and a child cut afterwards must start from the new tip. The child already
-/// cut from the old tip is not rewritten by the parent's move: the next demand
-/// for it (here a verdict-only branch run) carries it onto the advanced parent.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_carries_its_child()
 {
@@ -734,7 +676,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
     cairn_core_base::jj::ensure_project_store(&jj, &store, Path::new(&repo_path)).unwrap();
 
-    // The parent's integration branch, published, and a child cut from it.
     let seal = |workspace: &Path, branch: &str, file: &str| {
         std::fs::write(workspace.join(file), format!("{file}\n")).unwrap();
         cairn_core_base::jj::seal(&jj, workspace, &format!("edit {file}"), None).unwrap();
@@ -767,7 +708,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         "a branch live work is cut from is tracked"
     );
 
-    // A sibling's pull request into the parent is merged in GitHub's UI.
     let clone = outside.path().join("c");
     git(
         outside.path(),
@@ -794,7 +734,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
     );
     let landed = git_stdout(&clone, &["rev-parse", "HEAD"]);
 
-    // While origin is known to be ahead, a read of the parent says STALE.
     let registry = &orch.base_branch_sync;
     registry.record_tip(
         "proj-parent",
@@ -816,8 +755,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         &["main".to_string(), PARENT.to_string()],
     )
     .await;
-    // Origin ahead of the store means a pull request may have merged outside
-    // Cairn, so the poll asks the pull-request host to read it.
     outside_reads.expect_read("proj-parent", PARENT).await;
     sync(&orch, "proj-parent", PARENT).await;
 
@@ -831,7 +768,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         None
     );
 
-    // A child cut now starts from the new tip.
     let git_rev_parse = |revision: &str| {
         cairn_core_base::services::GitClient::rev_parse(
             &cairn_core_base::services::RealGitClient,
@@ -847,14 +783,12 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         "a child created after the sync is cut from the new tip"
     );
 
-    // The parent's move rewrites nothing on its own.
     assert_eq!(
         cairn_core_base::jj::bookmark_commit(&jj, &store, CHILD).as_deref(),
         Some(child_tip.as_str()),
         "the parent's move must not replay the child eagerly"
     );
 
-    // A demand for the child carries it onto the advanced parent.
     use crate::orchestrator::base_advance::preparation::{prepare_branch, PreparationRequest};
     let request = PreparationRequest::for_run("proj-parent", CHILD, Some("child".to_string()));
     let prepared = prepare_branch(&orch, request)
@@ -874,12 +808,6 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
     );
 }
 
-// ---------------------------------------------------------------------------
-// Publication against origin's copy of a store-owned branch.
-// ---------------------------------------------------------------------------
-
-/// A published parent integration branch with a child cut from it, so the
-/// parent is a tracked base branch.
 struct PublishedParent {
     _dirs: Vec<tempfile::TempDir>,
     orch: Orchestrator,
@@ -945,7 +873,6 @@ impl PublishedParent {
         })
     }
 
-    /// Seal a new file onto the parent's branch in the store, exported.
     fn seal(&self, file: &str) -> String {
         std::fs::write(self.parent_ws.join(file), format!("{file}\n")).unwrap();
         cairn_core_base::jj::seal(&self.jj, &self.parent_ws, &format!("edit {file}"), None)
@@ -962,7 +889,6 @@ impl PublishedParent {
         tip
     }
 
-    /// Push a commit onto origin's `branch` from a clone Cairn knows nothing of.
     fn push_outside(&self, branch: &str, file: &str) -> String {
         use cairn_core_base::jj::tests::{git, git_stdout};
         let outside = tempfile::tempdir().unwrap();
@@ -1012,16 +938,6 @@ impl PublishedParent {
     }
 }
 
-/// The specimen of sink report #398: `main` advances, the parent owner's next
-/// commit prepares the already-published parent onto it (every commit gets a
-/// new id), and origin still holds the pre-rewrite tip, which the poll has just
-/// confirmed. That tip is the store's own replaced publication, not drift: the
-/// replay's publication goes ahead, as a sideways move leased on exactly that
-/// tip.
-///
-/// A poll that asked origin before the publication and is answered after it
-/// still holds the pre-rewrite tip; recording that answer last must not make
-/// the store's own replaced publication read as drift again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip() {
     let Some(f) = PublishedParent::new("base-advance-republish.db").await else {
@@ -1053,7 +969,6 @@ async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip()
         "main's move must not replay the parent eagerly"
     );
 
-    // The parent owner's commit demands the current base, then publishes.
     use crate::orchestrator::base_advance::preparation::{
         prepare_branch, PreparationPurpose, PreparationRequest,
     };
@@ -1107,11 +1022,6 @@ async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip()
     );
 }
 
-/// cairn/7558: child pull requests on GitHub target their parent's branch, so a
-/// carry of the parent that stays in the store is the commit a GitHub merge
-/// into the parent forks from. While an open remote PR targets the parent, the
-/// carry is published in the same preparation and origin equals the store;
-/// with none, the carry stays local until the branch's next publication.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
     let Some(f) = PublishedParent::new("carry-publishes-parent.db").await else {
@@ -1193,8 +1103,6 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
     );
 }
 
-/// The store's commit and a commit pushed to origin outside Cairn, both on
-/// `PARENT`, and a two-parent merge of them made outside Cairn too.
 fn split_parent_and_outside_merge(f: &PublishedParent) -> (String, String, String) {
     use cairn_core_base::jj::tests::{git, git_stdout};
     let store_side = f.seal("store-side.rs");
@@ -1233,10 +1141,6 @@ fn split_parent_and_outside_merge(f: &PublishedParent) -> (String, String, Strin
     (store_side, origin_side, merge)
 }
 
-/// cairn/7558's recovery: the store's name was conflicted between its own
-/// carry and origin's GitHub merge, and origin then held a merge of both. The
-/// fast-forward takes that merge and settles the name, since it drops nothing,
-/// rather than refusing for the conflict.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_conflicted_name_is_settled_onto_an_origin_copy_holding_every_version() {
     let Some(f) = PublishedParent::new("origin-settles-conflicted-name.db").await else {
@@ -1245,7 +1149,6 @@ async fn a_conflicted_name_is_settled_onto_an_origin_copy_holding_every_version(
     };
     use cairn_core_base::jj::tests::git;
     let (store_side, origin_side, merge) = split_parent_and_outside_merge(&f);
-    // Importing origin's move of a bookmark the store also moved conflicts it.
     f.jj.run(
         &f.store,
         &[
@@ -1292,10 +1195,6 @@ async fn a_conflicted_name_is_settled_onto_an_origin_copy_holding_every_version(
     assert_eq!(f.origin_tip(PARENT), merge);
 }
 
-/// When the store and origin each hold a commit the other lacks, the remedy
-/// that loses nothing: one two-parent merge, the store's tip first, pushed to
-/// origin as a fast-forward and taken into the store. Neither side is
-/// rewritten.
 #[tokio::test(flavor = "multi_thread")]
 async fn merge_origin_combines_a_diverged_branch_without_rewriting_either_side() {
     let Some(f) = PublishedParent::new("merge-origin-divergence.db").await else {
@@ -1311,7 +1210,6 @@ async fn merge_origin_combines_a_diverged_branch_without_rewriting_either_side()
         "the divergence names the merge remedy: {refused:?}"
     );
     assert_eq!(f.store_tip(), store_side, "the fast-forward moved nothing");
-    // The integration branch is the head of its own open pull request.
     f.orch
         .db
         .local
@@ -1374,8 +1272,6 @@ async fn merge_origin_combines_a_diverged_branch_without_rewriting_either_side()
     );
 }
 
-/// And when origin's extra commit is a pure fast-forward, the publication's
-/// re-check takes it and goes ahead.
 #[tokio::test(flavor = "multi_thread")]
 async fn publishing_takes_an_outside_fast_forward_first() {
     let Some(f) = PublishedParent::new("publish-takes-fast-forward.db").await else {

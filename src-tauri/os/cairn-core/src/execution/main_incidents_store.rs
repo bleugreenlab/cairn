@@ -1,8 +1,3 @@
-//! Durable incident intents and atomic issue/evidence filing.
-//!
-//! The journal commits before filing. A failed issue/comment transaction leaves
-//! an inspectable, replayable intent; check-observation retention cannot erase it.
-
 use crate::issues::crud::IssueCreationContext;
 use crate::issues::{crud, relations};
 use crate::models::CreateIssue;
@@ -58,8 +53,6 @@ pub(super) async fn pending_status(db: &LocalDb, project_id: &str) -> DbResult<P
     .await
 }
 
-/// Commit intent before attempting to file; an empty batch still retries pending work.
-/// Links include drained work and already-filed deliveries, deduplicated by issue.
 pub(super) async fn ingest(
     db: &LocalDb,
     project_id: &str,
@@ -110,7 +103,6 @@ pub(super) async fn ingest(
     })
     .await?;
     let mut links = drain_pending_scoped(db, Some(&project_id), now).await?;
-    // Historical duplicate events resolve to their original issue even after recurrence.
     for draft in drafts {
         let uri = db
             .query_opt(
@@ -144,8 +136,6 @@ fn merge_link(links: &mut Vec<IncidentLink>, link: IncidentLink) {
     }
 }
 
-/// Startup/heartbeat replay uses stored provenance, not the retrying actor.
-/// Every invocation may create at most ten issues across all projects.
 pub(super) async fn drain_pending(db: &LocalDb, now: i64) -> DbResult<Vec<IncidentLink>> {
     drain_pending_scoped(db, None, now).await
 }
@@ -204,8 +194,6 @@ async fn drain_pending_scoped(
             }
             Ok(None) => {}
             Err(error) => {
-                // Filing rolled back, including issue allocation and comment. Keep
-                // the original snapshot and expose why its durable intent is pending.
                 db.execute(
                     "UPDATE main_incident_evidence SET last_error=?4, attempts=attempts+1
                      WHERE project_id=?1 AND fingerprint=?2 AND event_key=?3 AND filed_at IS NULL",
@@ -222,9 +210,6 @@ async fn drain_pending_scoped(
     }
 }
 
-/// Resolve a durable target before considering ownership claims. Delayed evidence
-/// belongs to the first generation covering its observation time, even if a
-/// newer generation is open.
 async fn linked_target_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -264,8 +249,6 @@ async fn linked_target_conn(
     Ok((None, generation))
 }
 
-/// The first generation of a fingerprint whose issue resolved at or after `?3`.
-/// `+i.project_id`: see [`OPEN_INCIDENT_ISSUE_SQL`].
 const COVERING_GENERATION_SQL: &str = "SELECT m.issue_id,m.generation FROM main_incidents m
      JOIN issues i ON i.id=m.issue_id AND +i.project_id=m.project_id
      WHERE m.project_id=?1 AND m.fingerprint=?2
@@ -274,11 +257,6 @@ const COVERING_GENERATION_SQL: &str = "SELECT m.issue_id,m.generation FROM main_
           OR (i.done_at IS NOT NULL AND ?3<=i.done_at))
      ORDER BY m.generation LIMIT 1";
 
-/// Test incidents are owned per test: while one is unresolved for a class and
-/// test identity, every later red of that test is evidence on it, whatever its
-/// signature. A changed signature is stated on the attached comment, not filed
-/// as a new issue; after resolution the fingerprint alone decides recurrence.
-/// Lane, infrastructure and disk-full incidents are not owned by identity here.
 fn identity_owned(class: &str) -> bool {
     matches!(class, "test-failure" | "evidence-gap")
 }
@@ -289,17 +267,13 @@ struct OpenIdentityIncident {
     signature: String,
 }
 
-/// One active owning-fix link on a main incident's issue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FixLinkRow {
     pub fix_issue_id: String,
-    /// `cairn/9542`, as notes write an issue.
     pub label: String,
-    /// Who stamped it: a thread's name, or `the operator`.
     pub by: String,
 }
 
-/// Who stamps a fix link, kept immutably on the row.
 #[derive(Clone)]
 pub(crate) struct FixStamp {
     pub by: String,
@@ -323,7 +297,6 @@ impl FixStamp {
     }
 }
 
-/// What a fix-link write changed, by `PROJECT/N` label.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FixLinkChange {
     pub added: Vec<String>,
@@ -331,11 +304,6 @@ pub struct FixLinkChange {
     pub cleared: Vec<String>,
 }
 
-/// Replace the active owning-fix links on `incident_issue_id` with `fixes`
-/// (`(issue id, label)` pairs), in one transaction. A link is accepted only
-/// onto an issue with an open main incident the head-of-line tier serves,
-/// from a fix issue of the same project that is open and is not the incident
-/// itself; a refusal names why and applies nothing. An empty `fixes` clears.
 pub(crate) async fn set_fix_links_conn(
     conn: &TrackedConnection,
     incident_issue_id: &str,
@@ -455,7 +423,6 @@ pub(crate) async fn set_fix_links_conn(
     Ok(Ok(change))
 }
 
-/// The active owning-fix links on a main incident's issue, lowest number first.
 pub async fn fix_links(db: &LocalDb, incident_issue_id: &str) -> DbResult<Vec<FixLinkRow>> {
     db.query_all(
         "SELECT f.fix_issue_id, p.key, i.number, f.stamped_by_json FROM main_incident_fixes f
@@ -479,22 +446,16 @@ pub async fn fix_links(db: &LocalDb, incident_issue_id: &str) -> DbResult<Vec<Fi
     .await
 }
 
-/// An incident is open while its issue, aliased `i`, is unresolved.
-///
-/// Every read here that finds an issue by its id and also states its project
-/// writes that term as `+i.project_id`. Without statistics, Turso otherwise
-/// seeks `idx_issues_project_number (project_id=?)` and walks every issue of
-/// the project per joined row instead of `sqlite_autoindex_issues_1 (id=?)`:
-/// minutes per read on a project with thousands of issues.
-/// `filed_compile_observation_tests::every_issue_lookup_seeks_its_id` pins it.
+// WHY: every read here that finds an issue by id and also states its project
+// writes `+i.project_id`. Turso keeps no statistics, so otherwise it seeks
+// idx_issues_project_number and walks the project's issues per joined row:
+// minutes per read on a project with thousands of issues.
 pub(crate) const OPEN_INCIDENT_ISSUE_SQL: &str = concat!(
     "i.status NOT IN (",
     cairn_db::resolved_issue_statuses_sql!(),
     ") AND i.closed_at IS NULL AND i.merged_at IS NULL AND i.done_at IS NULL"
 );
 
-/// The oldest unresolved issue holding an incident of this class and identity,
-/// with the most recent signature recorded on it.
 async fn open_identity_incident_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -532,7 +493,6 @@ fn open_identity_incident_sql() -> String {
     )
 }
 
-/// Attribution's view of the identity owner [`file_conn`] will attach to.
 pub(super) async fn open_identity_issue_uri(
     db: &LocalDb,
     project_id: &str,
@@ -561,8 +521,6 @@ pub(super) async fn open_identity_issue_uri(
     .await
 }
 
-/// Link evidence to its open repair, if filing has caught up. An observation
-/// is evidence without an issue, and closing the issue does not erase it.
 pub(super) async fn open_repair_for_observation(
     db: &LocalDb,
     project: &str,
@@ -601,10 +559,6 @@ pub(super) struct FiledCompileObservation {
     pub(super) evidence: super::checks::StoredCompileEvidence,
 }
 
-/// Open incidents holding filed evidence, with the observation each names.
-/// It never touches `check_result_observations`: that table holds every
-/// check run the project has made, so joining it before knowing which
-/// observations matter scans all of them.
 fn open_filed_evidence_sql() -> String {
     format!(
         "SELECT DISTINCT e.issue_id,e.observation_id
@@ -622,10 +576,6 @@ macro_rules! failed_compile_observation_sql {
     };
 }
 
-/// One failed compile observation an evidence row names, either by raw id
-/// (`?2`) or by its address tail (`?3`), which resolves as the address does:
-/// a positive number (`?4`), else the public handle, else the id. Every
-/// branch is a point lookup on a unique index.
 const FILED_COMPILE_OBSERVATION_SQL: &str = concat!(
     "SELECT id,commit_sha,verdict_platform,ran_at,compile_diagnostic_json FROM check_result_observations
      WHERE id=?2 AND project_id=?1 AND ",
@@ -641,9 +591,6 @@ const FILED_COMPILE_OBSERVATION_SQL: &str = concat!(
     failed_compile_observation_sql!(),
 );
 
-/// The binds for [`FILED_COMPILE_OBSERVATION_SQL`]: the address tail when the
-/// evidence names this project's check-observation address, and the number
-/// when that tail is one as the address would print it.
 fn filed_observation_binds(
     project: &str,
     project_key: &str,
@@ -664,7 +611,6 @@ fn filed_observation_binds(
     ]
 }
 
-/// An incident's class describes how it was filed, not what its compiler saw.
 pub(super) async fn filed_compile_observations(
     db: &LocalDb,
     project: &str,
@@ -702,8 +648,6 @@ pub(super) async fn filed_compile_observations(
                 else {
                     return Ok(Vec::new());
                 };
-                // Sorted as the advisory reads them: newest first, then by
-                // observation and issue; the set also drops duplicate pairs.
                 let mut found = std::collections::BTreeSet::new();
                 for (observation_id, issues) in &issues_by_observation {
                     let mut rows = conn
@@ -774,8 +718,6 @@ pub(super) struct CompileIncidentLinks {
     pub(super) landings: Vec<String>,
 }
 
-/// Read open state and owners together. Resolved owners are not shown, but
-/// their recorded landings can still prove that the branch has the repair.
 pub(super) async fn compile_incident_links(
     db: &LocalDb,
     project: &str,
@@ -840,7 +782,6 @@ pub(super) async fn compile_incident_links(
     .await
 }
 
-/// The incident issue `?2` and its stamped fixes, each with whether it is open.
 fn compile_incident_owners_sql() -> String {
     format!(
         "SELECT 0,i.id,{OPEN_INCIDENT_ISSUE_SQL} FROM issues i WHERE +i.project_id=?1 AND i.id=?2
@@ -876,7 +817,6 @@ fn signature_change_note(prior: &OpenIdentityIncident, draft: &IncidentDraft) ->
     note
 }
 
-/// Attribution and filing share the same historical/current-link precedence.
 pub(super) async fn linked_issue_uri(
     db: &LocalDb,
     project_id: &str,
@@ -933,11 +873,6 @@ const LEGACY_INFRASTRUCTURE_OWNER_SQL: &str = concat!(
      ORDER BY i.number,i.id LIMIT 1"
 );
 
-/// Legacy prose ownership is upgraded once, within the filing transaction.
-/// An issue that already owns a structured shape cannot claim another through
-/// its old row. Duplicate legacy owners choose the lowest open issue number,
-/// matching test-identity ownership, rather than leaving evidence unfiled.
-/// Explicit ownership selected by the caller remains authoritative.
 async fn legacy_infrastructure_owner_conn(
     conn: &TrackedConnection,
     project_id: &str,
@@ -974,7 +909,6 @@ async fn file_conn(
         .next()
         .await?
         .ok_or_else(|| DbError::Row("incident intent missing".into()))?;
-    // This must precede looking at the current issue's resolution.
     if let Some(issue_uri) = row.opt_text(3)? {
         return Ok(Some(IncidentLink {
             issue_uri,
@@ -992,8 +926,6 @@ async fn file_conn(
 
     let (mut target, generation) =
         linked_target_conn(conn, project_id, fingerprint, draft.observed_at).await?;
-    // Decided here, not only when the draft was written: intents queued behind
-    // the creation budget were drafted before any of them had filed.
     let mut identity_owner = None;
     if target.is_none() {
         identity_owner =
@@ -1030,8 +962,6 @@ async fn file_conn(
             return Ok(None);
         }
         None => {
-            // A shared primary-key row, not COUNT-then-insert, protects the rate
-            // budget against concurrent hosts and survives process restarts.
             conn.execute(
                 "INSERT INTO main_incident_budget(project_id,window_started,created_count)
                  VALUES (?1,?2,0) ON CONFLICT(project_id) DO NOTHING",
@@ -1169,8 +1099,6 @@ async fn issue_accepts_evidence(
     let open = closed_at.is_none()
         && merged_at.is_none()
         && !matches!(row.text(0)?.as_str(), "closed" | "merged" | "done");
-    // A delayed observation predating resolution adds history, not recurrence.
-    // Missing time is not evidence that a new event preceded the fix.
     let historical = observed_at
         .zip(closed_at.into_iter().chain(merged_at).max())
         .is_some_and(|(observed, resolved)| observed <= resolved);
@@ -1273,8 +1201,6 @@ mod tests {
         assert_eq!(count(&db, "comments").await, 1);
         assert_eq!(count(&db, "main_incidents").await, 1);
         assert_eq!(*projects.lock().unwrap(), ["p"]);
-        // The store files the incident only; which recipe fixes it is the
-        // owning thread's to choose.
         assert_eq!(count(&db, "executions").await, 0);
     }
 
@@ -1303,7 +1229,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // After resolution the fingerprint alone decides: a recurrence files anew.
         db.execute("UPDATE issues SET status='closed',closed_at=3", ())
             .await
             .unwrap();
@@ -1327,8 +1252,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count(&db, "issues").await, 10);
-        // Two main rows of one carried red, each drafted before either filed and
-        // each with a run nonce in its signature.
         let carried = |fingerprint: &str| IncidentDraft {
             identity: "crate::carried".into(),
             ..draft(fingerprint, fingerprint)
@@ -1416,7 +1339,6 @@ mod tests {
         let db = LocalDb::open_migrated_for_test(temp.path().join("incidents.db"))
             .await
             .unwrap();
-        // A report drains only its project; unrelated issue links never leak.
         let links = ingest(
             &db,
             "p2",
@@ -1525,7 +1447,6 @@ mod tests {
             ]
         );
 
-        // Once linked, the new generation remains authoritative without a hint.
         let followup = ingest(&db, "p", vec![draft("F", "followup")], author(), 6)
             .await
             .unwrap();
@@ -1771,7 +1692,6 @@ mod boundary_tests {
     }
 }
 
-/// A durable report source references canonical observations, never a second verdict.
 #[derive(Debug, Clone)]
 pub(super) struct SourceDraft {
     pub event_key: String,
@@ -1792,7 +1712,6 @@ pub(super) struct IncidentSource {
     pub created_at: i64,
 }
 
-/// For reports with no canonical observation (for example, a launch failure).
 pub(super) async fn enqueue_source(
     db: &LocalDb,
     project_id: &str,
@@ -1844,8 +1763,6 @@ fn source_row(row: &cairn_db::turso::Row) -> DbResult<IncidentSource> {
     })
 }
 
-/// Unacknowledged sources due for preparation at `now`: every one that is not
-/// held for corroboration, and every held one whose wait has ended.
 pub(super) async fn pending_sources(
     db: &LocalDb,
     limit: i64,
@@ -1863,8 +1780,6 @@ pub(super) async fn pending_sources(
     .await
 }
 
-/// The sources on one lane whose observations hold reds for corroboration,
-/// oldest first: a new row on the lane may decide them.
 pub(super) async fn held_sources(
     db: &LocalDb,
     project_id: &str,
@@ -1884,9 +1799,6 @@ pub(super) async fn held_sources(
     .await
 }
 
-/// Leave a prepared source unacknowledged because its observation holds reds
-/// for corroboration until `until` (Unix seconds). It is not a failure: no
-/// attempt is counted, and the retention guard keeps the observation.
 pub(super) async fn hold_source(
     db: &LocalDb,
     project_id: &str,
@@ -1902,9 +1814,6 @@ pub(super) async fn hold_source(
     Ok(())
 }
 
-/// A source is acknowledged only after its evidence intents are durable.
-/// Failure remains pending and records a visible retry reason; either way the
-/// source is no longer held, so a failure is retried at once.
 pub(super) async fn finish_source(
     db: &LocalDb,
     project_id: &str,
@@ -1983,7 +1892,6 @@ mod retry_tests {
         ).await.unwrap();
         assert_eq!(filed, 1);
 
-        // Hinted but invalid work must not monopolize a full retry page.
         let bad = (0..100)
             .map(|n| {
                 let mut bad = draft(&format!("bad-{n:03}"), Some("cairn://p/proj/9999".into()));
@@ -2009,23 +1917,13 @@ mod retry_tests {
     }
 }
 
-/// The bound names an operational failure, not permission to discard its source.
 const SOURCE_STUCK_ATTEMPTS: i64 = 3;
 const SOURCE_STUCK_AGE_S: i64 = 3600;
-/// How long an unattempted source may be in flight before it counts as
-/// backlog. Every lane's report prepares its own source moments after the
-/// observation lands, so a report composed while another lane is finishing
-/// would otherwise count that lane's source; healthy sources are acknowledged
-/// within a few seconds, and a slow one rarely takes more than this.
 pub(crate) const SOURCE_GRACE_S: i64 = 30;
 
 #[derive(Debug)]
 pub struct SourceHealth {
-    /// Overdue for preparation: due (not held, or held past the end of its
-    /// wait) and either already attempted or due for longer than
-    /// [`SOURCE_GRACE_S`]. A source still in flight is not backlog.
     pub pending: i64,
-    /// Waiting for corroboration ([`hold_source`]); not a failure.
     pub held_for_corroboration: i64,
     pub held_observations: i64,
     pub stuck: i64,
@@ -2033,12 +1931,10 @@ pub struct SourceHealth {
 }
 
 impl SourceHealth {
-    /// Sources the cadence has failed to prepare: what a report should name.
     pub(crate) fn backlogged(&self) -> bool {
         self.pending > 0 || self.stuck > 0
     }
 
-    /// A backlog, or reds waiting for corroboration: what retention should log.
     pub(crate) fn holds_anything(&self) -> bool {
         self.backlogged() || self.held_for_corroboration > 0
     }
@@ -2084,17 +1980,12 @@ impl std::fmt::Display for SourceHealth {
     }
 }
 
-/// Incident-source health for `project` (every project when `None`). `own` is
-/// the source of the report this health is printed beneath: that report
-/// already says what became of it, so it is never counted as backlog.
 pub async fn source_health(
     db: &LocalDb,
     project: Option<&str>,
     own: Option<&str>,
     now: i64,
 ) -> DbResult<SourceHealth> {
-    // A held source is waiting, not failing: it is neither pending nor stuck
-    // until its wait ends, and its age counts from then.
     let (pending, held_for_corroboration, held_observations, stuck) = db
         .query_one(
             "SELECT COALESCE(SUM(CASE WHEN (held_until IS NULL OR held_until<=?4)
@@ -2136,7 +2027,6 @@ pub async fn source_health(
             move |r| {
                 let error = r.opt_text(4)?.unwrap_or_else(|| "pending delivery".into());
                 let error: String = error.chars().take(200).collect();
-                // The observation is cited by its number.
                 let observation = match (r.opt_text(1)?, r.opt_i64(5)?, r.opt_text(6)?) {
                     (None, ..) => "none (row-less attempt)".to_string(),
                     (Some(_), Some(number), Some(key)) => {
@@ -2186,8 +2076,6 @@ mod incident_health_tests {
                 exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,cadence,output_tail)
                VALUES('held-red','p','commit','tree','rust-tests','input','env',1,'failed',0,0,1,1,1000,1,'main','raw failure');"
         ).await.unwrap();
-        // In flight (created at 1, never attempted) is not backlog until the
-        // grace ends, and the source's own report never counts it.
         let in_flight = source_health(&db, Some("p"), None, 1 + SOURCE_GRACE_S - 1)
             .await
             .unwrap();
@@ -2229,7 +2117,6 @@ mod incident_health_tests {
                 .unwrap(),
             1
         );
-        // Attempted counts at once, whatever its age.
         let health = source_health(&db, Some("p"), None, 3).await.unwrap();
         assert_eq!(
             (health.pending, health.held_observations, health.stuck),
@@ -2285,8 +2172,6 @@ mod filed_compile_observation_tests {
         (temp, db)
     }
 
-    /// A failed compile observation; `number` must be given explicitly, since
-    /// an insert without one is numbered by trigger.
     fn observation_sql(
         id: &str,
         number: i64,
@@ -2336,7 +2221,6 @@ mod filed_compile_observation_tests {
             observation_sql("numbered", 7, None, "c1", "failed", 200),
             observation_sql("handled", 0, Some("h-1"), "c1", "failed", 300),
             observation_sql("bare", -1, None, "c1", "failed", 400),
-            // Addressed by its number, so its handle is not its address.
             observation_sql("numbered-handle", 11, Some("h-2"), "c1", "failed", 500),
             observation_sql("off-chain", 8, None, "c9", "failed", 600),
             observation_sql("passed", 9, None, "c1", "passed", 700),
@@ -2356,7 +2240,6 @@ mod filed_compile_observation_tests {
                 "open-a",
                 "cairn://p/other/check-observations/7".to_string(),
             ),
-            // A second issue and a duplicate row on the first share one lookup.
             ("e10", "open-b", format!("{URI}7")),
             ("e11", "open-a", format!("{URI}7")),
             ("e12", "open-b", "numbered".to_string()),
@@ -2429,8 +2312,6 @@ mod filed_compile_observation_tests {
         assert!(error.to_string().contains("advisory bound"), "{error}");
     }
 
-    /// Every read that finds an issue by id beside its project seeks the
-    /// primary key, never a project-prefixed index of `issues`.
     #[tokio::test]
     async fn every_issue_lookup_seeks_its_id() {
         use cairn_db::turso::Value;

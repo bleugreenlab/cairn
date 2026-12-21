@@ -1,5 +1,3 @@
-//! Durable projections of a stored review verdict.
-
 use cairn_attention::direct::{insert_direct_message_conn, NewDirect, NewRecipient, OnExisting};
 use cairn_attention::wakes::{mute_downgrade_conn, seed_default_job_subscriptions_conn};
 use cairn_db::{lineage::home_uri_for_job_conn, storage::TrackedConnection, turso::params};
@@ -62,8 +60,6 @@ pub(crate) struct Delivery {
     direct: Option<DirectWake>,
     comment: Option<CommentNotice>,
     approved_cut: Option<String>,
-    /// The reviewed execution and whether the verdict approved: a merge-queue
-    /// repair's verdict re-checks it in or escalates it.
     verdict: Option<(String, bool)>,
 }
 
@@ -81,8 +77,6 @@ struct CommentNotice {
 }
 
 impl Delivery {
-    /// Only post-commit effects live here. A daemon restart can recover the
-    /// durable direct push without rerunning artifact storage.
     pub(crate) async fn notify(self, orch: &Orchestrator) {
         if let Some((execution_id, approved)) = &self.verdict {
             if let Ok(db) =
@@ -140,10 +134,6 @@ impl Delivery {
     }
 }
 
-/// Persist the message, its normal addressed push, and (for an approval) the
-/// issue comment in the artifact version's transaction. The message identity
-/// is the version's receipt: seeing it again means all durable projections
-/// already committed, even if the push was drained or the comment deleted.
 pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> DbResult<Delivery> {
     let key = format!("review-verdict:{artifact_id}");
     let message_id = format!("{key}:message");
@@ -157,9 +147,6 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
         return Ok(Delivery::default());
     }
 
-    // Inherited recipe nodes carry their upstream's job id as parent_job_id.
-    // Checking the shared bookmark and execution prevents sending to a merely
-    // adjacent job, including a parent outside this execution.
     let mut rows = conn
         .query(
             "SELECT a.data, a.written_at_commit, a.output_name, a.version, a.created_at,
@@ -263,8 +250,6 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
     .await?;
 
     let comment = if approved {
-        // Issue comments record only the author kind, so include the specific
-        // reviewer's address in the body as well.
         let content = format!("{content}\n\n[Reviewer]({reviewer_uri})");
         let comment_id = cairn_common::ids::mint_child(&issue);
         cairn_core_base::issues::comments::insert_conn(
@@ -370,7 +355,6 @@ mod tests {
             .await
             .unwrap();
 
-        // A later retry must not re-arm the wake even after the push is gone.
         db.write(|conn| {
             let fixes = fixes.clone();
             let approved = approved.clone();
@@ -440,8 +424,6 @@ mod tests {
         assert_eq!(pushes, vec![("builder".into(), "passive".into())]);
     }
 
-    /// In an execution stewarding an upstream PR an approval is what lets the
-    /// builder file its `update`, so it wakes the builder.
     #[tokio::test]
     async fn an_approval_steers_the_builder_of_a_stewarding_execution() {
         let db = execution().await;

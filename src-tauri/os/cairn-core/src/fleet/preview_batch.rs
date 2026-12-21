@@ -1,18 +1,6 @@
-//! A branch preview's one-off batches (`docs/previews.md`): a runner build, a
-//! dependency install. Each is an ordinary counted command under `local`'s
-//! admission and compile slot, pinned to the colocated executor, and submitted
-//! the way an operator act is: a runner context of its own for the batch's
-//! output, settled when the outcome arrives.
-//!
-//! A preview batch carries no build-service client env: its builds compile
-//! directly. A preview's target lives under `{buildRoot}/previews`, which is no
-//! routed build-service root, so the cache wrapper would compile directly
-//! anyway; and the confined steps cannot even read the wrapper, so naming it as
-//! `RUSTC_WRAPPER` would fail the build before rustc ran. It is withheld here,
-//! not by the batch rule an operator act's goes through
-//! (`cairn_fleet::preparation::takes_build_service_env`), because a preview's dependency fetch
-//! runs as ordinary branch code with nothing on the batch to mark it a
-//! preview's.
+// WHY: a preview batch carries no build-service client env (docs/previews.md). It is withheld here,
+// not by `cairn_fleet::preparation::takes_build_service_env`, because a preview's dependency fetch
+// runs as ordinary branch code with nothing on the batch to mark it a preview's.
 
 use cairn_common::executor_protocol::{CellOutcome, CellRequest, ProcessBatch};
 
@@ -24,9 +12,6 @@ impl Fleet {
         self.queue.claimed_binding_of(identity).is_some()
     }
 
-    /// Run `batch` once as `request`. The request's peer features are taken
-    /// from the batch, so a preview-mode batch is never offered to an executor
-    /// that cannot confine it.
     pub(crate) async fn submit_preview_batch(
         &self,
         orch: &Orchestrator,

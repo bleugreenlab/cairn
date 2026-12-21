@@ -1,34 +1,3 @@
-//! The runner host's fresh-pipe floor (cairn/6023).
-//!
-//! Executors gate their own hosts; this gates the one an executor cannot see:
-//! the runner's, where every Claude CLI session, dedicated Codex app-server and
-//! process-backed call is spawned. The evidence and policy are the shared ones
-//! in [`cairn_common::pipe_health`], sampled here on the runner's own clock.
-//!
-//! While the floor refuses, a launch that would add a process waits queued
-//! with a named shortfall (`LaneShortfall::PipeHealth`), whatever memory says.
-//! A warm continuation, a stream on a resident server, and a stateless HTTP
-//! call add no process and are untouched. When the floor clears, by measured
-//! recovery or by evidence expiring into a named gap, every process lane is
-//! promoted again, so nothing waits on an unrelated process exit.
-//!
-//! The floor is not an operator notification: it clears on measurement and
-//! waits on nothing the operator can do. Where it shows is the executor page,
-//! which renders each engagement from its row.
-//!
-//! Each engagement is a row (`pipe_floor_engagements`, cairn/6440): a
-//! descriptor census taken as the floor engages ([`census`]), then a bounded
-//! release of idle sessions through the canonical Keep-policy retire
-//! ([`release`]) that keeps releasing until the bar admission reopens on
-//! holds, and whose verdict says whether it did. A `not_recovered` verdict disables releases for the build
-//! that reached it; every engagement still takes its census. All of it runs
-//! on a detached task: the sampler only mints the engagement's id, because
-//! its next sample is what detects recovery.
-//!
-//! Ahead of any engagement, the idle pipe budget ([`budget`]) keeps idle
-//! sessions' pipe buffers within a share of the kernel's fixed budget on
-//! every process sweep.
-
 mod budget;
 pub(crate) mod census;
 mod release;
@@ -52,16 +21,11 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::pipe_floor::{self as store, PipeFloorEngagementOpen, Reclamation};
 use cairn_core_base::storage::run_db_blocking;
 
-/// How long the census may take before it reports itself partial.
 const CENSUS_DEADLINE: Duration = Duration::from_secs(3);
-/// How long a released session's leader has to exit before the experiment
-/// stops on an unconfirmed release.
 const EXIT_WAIT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 impl Orchestrator {
-    /// Measure this orchestrator's floor from evidence the test drives, on
-    /// every platform, with no sampler. It admits until engaged.
     pub(crate) fn measure_pipe_floor_for_test(&mut self) {
         self.pipe_health = cairn_common::pipe_health::PipeHealthMonitor::with_evidence(
             cairn_common::pipe_health::PipeHealth::new(true),
@@ -79,13 +43,11 @@ impl Orchestrator {
             ));
     }
 
-    /// A fresh reading below the floor: process launches are refused.
     pub(crate) fn engage_pipe_floor_for_test(&self) {
         let now = chrono::Utc::now().timestamp_millis() as u64;
         self.observe_pipe_capacity_for_test(now, 512);
     }
 
-    /// Two healthy readings spaced as measured recovery requires.
     pub(crate) fn clear_pipe_floor_for_test(&self) {
         use cairn_common::pipe_health::{RECOVERED_AT_BYTES, RECOVERY_SPACING_MS};
         let now = chrono::Utc::now().timestamp_millis() as u64 + 1;
@@ -95,26 +57,19 @@ impl Orchestrator {
 }
 
 impl Orchestrator {
-    /// The runner host's fresh-pipe floor when it refuses new processes now,
-    /// assessed at the moment of asking. `None` admits, including under a
-    /// named gap (never sampled, not applicable, or stale past the hold).
     pub(crate) fn process_floor_refusal(&self) -> Option<PipeHealthAssessment> {
         let assessment = self.pipe_health.assess_now();
         (!assessment.admits()).then_some(assessment)
     }
 
-    /// The floor's answer now, admitting or not, for the surfaces that show it.
     pub fn process_floor(&self) -> PipeHealthAssessment {
         self.pipe_health.assess_now()
     }
 
-    /// Start sampling this host. An engagement is recorded and its census
-    /// and release pass run detached; a clearance promotes every process lane
-    /// at once.
     pub(crate) fn spawn_pipe_floor(&self) {
         let floor = Arc::new(OpenEngagement::default());
-        // Hashing the runner's executable is unbounded disk I/O: do it now, off
-        // the sampler, so no engagement waits on it.
+        // WHY: hashing the runner's executable is unbounded disk I/O, so no engagement
+        // waits on it.
         self.spawn_blocking_detached(|| {
             runner_build_id();
         });
@@ -137,8 +92,6 @@ impl Orchestrator {
                 let open = PipeFloorEngagementOpen {
                     id: uuid::Uuid::new_v4().to_string(),
                     host: LOCAL_EXECUTOR_NAME.into(),
-                    // Resolved by the detached writers: the sampler never
-                    // reads the executable.
                     build_id: String::new(),
                     opened_at_ms: unix_ms() as i64,
                     opening_reading_bytes: transition
@@ -189,13 +142,9 @@ impl Orchestrator {
 }
 
 impl Orchestrator {
-    /// Trim idle sessions to the idle pipe budget, on a blocking task of its
-    /// own so teardown never delays the sweep's lane promotion. One tick at a
-    /// time: a sweep that finds the last still running skips.
     pub(crate) fn trim_idle_pipe_budget(&self) {
-        // The census measures buffers only on macOS, and only there is the
-        // kernel's pipe budget fixed; elsewhere the census is not worth
-        // taking every sweep.
+        // WHY: the census measures buffers only on macOS, and only there is the
+        // kernel's pipe budget fixed.
         if !cfg!(target_os = "macos") || self.warm_gc.is_none() {
             return;
         }
@@ -216,10 +165,6 @@ impl Orchestrator {
         });
     }
 
-    /// This host's latest floor engagement as the executor page shows it: its
-    /// census, each release and the verdict, and whether releases are on;
-    /// then the idle pipe budget's last tick. Reads rows and memory only;
-    /// nothing here probes.
     pub async fn pipe_floor_record(&self) -> String {
         let db = &self.db.local;
         let latest = store::latest_engagement(db, LOCAL_EXECUTOR_NAME).await;
@@ -252,7 +197,6 @@ fn bytes(value: Option<i64>, at_least: bool) -> String {
     }
 }
 
-/// The engagement lines under a host's `New-work admission (fresh pipes)`.
 pub(crate) fn render_engagement(
     latest: Option<&(store::PipeFloorEngagement, Vec<store::PipeFloorRelease>)>,
     disabled_by: Option<&store::PipeFloorEngagement>,
@@ -413,20 +357,14 @@ pub(crate) fn render_engagement(
     out
 }
 
-/// The open engagement, for its clearance: the sampler's own.
 #[derive(Default)]
 struct OpenEngagement(Mutex<Option<PipeFloorEngagementOpen>>);
 
-/// What the floor's release passes and the idle budget's ticks share, on the
-/// orchestrator.
 #[derive(Default)]
 pub(crate) struct PipeFloorShared {
-    /// Release times, so the per-window bound spans engagements. Held for a
-    /// whole pass, so passes run one at a time: an engagement that opens
-    /// while an earlier pass is still ending waits for it rather than
-    /// releasing nothing, since the floor re-engages one sample after it
-    /// clears when queued launches take the room. A budget tick holds it
-    /// too, and skips while a pass does.
+    // WHY: held for a whole pass so passes run one at a time: the floor re-engages one
+    // sample after it clears when queued launches take the room, and an engagement
+    // opening during an earlier pass must wait for it rather than release nothing.
     window: Mutex<VecDeque<u64>>,
     budget: budget::BudgetState,
 }
@@ -438,8 +376,6 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// The running runner's build: a `not_recovered` verdict disables releases
-/// only for the build that reached it.
 fn runner_build_id() -> String {
     static BUILD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     BUILD
@@ -462,8 +398,6 @@ where
     }
 }
 
-/// Persist an engagement, take its census, and run (or skip) its release
-/// pass. Runs on a detached blocking task.
 fn engage(orch: &Orchestrator, mut open: PipeFloorEngagementOpen) {
     open.build_id = runner_build_id();
     let db = orch.db.local.clone();
@@ -493,7 +427,6 @@ fn engage(orch: &Orchestrator, mut open: PipeFloorEngagementOpen) {
     });
 }
 
-/// Decide whether this engagement releases anything, and run the pass if so.
 fn release_pass(orch: &Orchestrator, open: &PipeFloorEngagementOpen) -> (Reclamation, String) {
     let mut window = orch
         .pipe_floor
@@ -526,9 +459,6 @@ fn release_pass(orch: &Orchestrator, open: &PipeFloorEngagementOpen) -> (Reclama
             )
         }
     }
-    // The pass's baseline is taken under the pass lock, not reused from the
-    // engagement's census: a budget tick or an earlier pass may have retired
-    // sessions in between.
     let census = match take_census(orch) {
         Ok((census, _)) => census,
         Err(error) => {
@@ -550,8 +480,6 @@ fn release_pass(orch: &Orchestrator, open: &PipeFloorEngagementOpen) -> (Reclama
     (result.verdict, result.detail)
 }
 
-/// The descriptor census attributed to this runner's registered sessions,
-/// with session admission's counts.
 fn take_census(orch: &Orchestrator) -> Result<(Attribution, AdmissionCounts), String> {
     let registered = orch.process_state.registered_processes();
     let attribution = attribute_now(orch, &registered);
@@ -575,7 +503,6 @@ fn take_census(orch: &Orchestrator) -> Result<(Attribution, AdmissionCounts), St
     Ok((attribution, admission))
 }
 
-/// The descriptor census attributed to `registered`.
 pub(crate) fn attribute_now(
     orch: &Orchestrator,
     registered: &[crate::agent_process::process::RegisteredProcess],
@@ -610,7 +537,6 @@ pub(crate) fn attribute_now(
     census::attribute(&fds, &sessions, std::process::id())
 }
 
-/// The idle budget's tick against this runner.
 struct LiveBudget<'a> {
     orch: &'a Orchestrator,
 }
@@ -673,7 +599,6 @@ fn leader_identity(
     })
 }
 
-/// The release experiment against this runner.
 struct LiveWorld<'a> {
     orch: &'a Orchestrator,
     engagement_id: String,
@@ -706,9 +631,6 @@ impl ReleaseWorld for LiveWorld<'_> {
         let Some(gc) = self.orch.warm_gc.clone() else {
             return Vec::new();
         };
-        // Pooled Codex threads are a measurability filter applied after the
-        // owner test, not a second definition of owned: their teardown frees
-        // no process of their own, so there is no leader exit to await.
         let registered: Vec<_> = self
             .orch
             .process_state

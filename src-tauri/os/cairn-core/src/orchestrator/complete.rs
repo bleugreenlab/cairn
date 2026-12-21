@@ -1,14 +1,3 @@
-//! The `run cairn://models/complete` door: one tool-free completion with a
-//! model the caller names, without a response definition.
-//!
-//! The door selects the named model's offer and prepares the request; the
-//! rest is a named response's own path ([`crate::responses::invoke_prepared`]):
-//! the launch door's verb gate (tenet 1182), the provider's account selection
-//! and retry, the caller's bound and interrupt, the output-schema check with
-//! its one corrective retry, and the response journal, under
-//! [`COMPLETE_RESPONSE_ID`]. Response definitions stay the named, reusable
-//! layer over the same verb.
-
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -26,19 +15,12 @@ use crate::responses::{
     ResponseDefinition,
 };
 
-/// The response id every door completion is journaled under, beside the
-/// workspace's named responses.
 pub const COMPLETE_RESPONSE_ID: &str = "builtin:models-complete";
 
-/// Bounds each provider request: long enough for a reasoning model's answer,
-/// short enough that a hung provider does not hold a run item for hours.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// The per-call options a completion takes, as a response definition's
-/// `options` spells them ([`Preset::to_extras`]).
 const OPTIONS: &[&str] = &["reasoningEffort", "serviceTier", "fastMode"];
 
-/// How many offers a refusal names as the ones that do serve `complete`.
 const ALTERNATIVES_NAMED: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
@@ -55,12 +37,9 @@ pub(crate) struct DoorMessage {
     pub content: String,
 }
 
-/// What `run cairn://models/complete` takes. Nothing here is chosen for the
-/// caller: no workspace default, no tier fallback.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CompleteDoorRequest {
-    /// Optional only so its absence is refused by name.
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -71,15 +50,12 @@ pub(crate) struct CompleteDoorRequest {
     pub system: Option<String>,
     #[serde(default)]
     pub options: HashMap<String, PresetOptionValue>,
-    /// A JSON Schema the answer must meet.
     #[serde(default)]
     pub output: Option<Value>,
-    /// What the deployment that answers must keep to (zero data retention).
     #[serde(default)]
     pub requirements: Requirements,
 }
 
-/// Tokens the completion consumed, where the provider reported them.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompleteUsage {
@@ -89,38 +65,28 @@ pub struct CompleteUsage {
     pub reasoning_tokens: Option<u64>,
 }
 
-/// What the complete door returns.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompleteOutcome {
     pub text: String,
     pub reasoning: Option<String>,
-    /// The answer parsed and checked against `output`, when one was given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured: Option<Value>,
     pub model: String,
     pub provider: String,
     pub usage: CompleteUsage,
-    /// USD: the provider's figure, or the catalog's list price for the tokens
-    /// it reported when it gave none (`cost_source` says which).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_source: Option<CostSource>,
     pub latency_ms: u64,
-    /// The response-history entry this call was journaled as.
     pub history: String,
-    /// How a zero-data-retention requirement was met, when one applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_data_retention: Option<ZeroDataRetention>,
-    /// What a first answer the `output` contract rejected consumed, which
-    /// `usage` leaves out: a budget that counts every request reads it.
     #[serde(skip)]
     pub rejected_usage: Option<CompleteUsage>,
 }
 
-/// The offers serving `complete` in scope, named `provider/model`: at most
-/// [`ALTERNATIVES_NAMED`], then how many more. Empty when there are none.
 fn complete_offers_named(catalog: &Catalog) -> String {
     let all: Vec<String> = catalog
         .offers_serving(VerbKind::Complete)
@@ -139,8 +105,6 @@ fn complete_offers_named(catalog: &Catalog) -> String {
     named
 }
 
-/// Why `schema` cannot be the door's `output` contract, if it cannot. A caller
-/// that spends budget before the door runs asks this first.
 pub fn check_output_schema(schema: &Value) -> Result<(), String> {
     if !schema.is_object() {
         return Err("`output` must be a JSON Schema object.".to_string());
@@ -150,7 +114,6 @@ pub fn check_output_schema(schema: &Value) -> Result<(), String> {
         .map_err(|error| format!("`output` is not a valid JSON Schema: {error}"))
 }
 
-/// The conversation `request` asks for, or why it cannot be sent.
 fn conversation(request: &CompleteDoorRequest) -> Result<Vec<CompletionMessage>, String> {
     let messages = match (&request.prompt, &request.messages) {
         (Some(_), Some(_)) => {
@@ -196,9 +159,6 @@ fn conversation(request: &CompleteDoorRequest) -> Result<Vec<CompletionMessage>,
 }
 
 impl Orchestrator {
-    /// Send one completion with the model `args` names, and only that model:
-    /// the door behind `run cairn://models/complete`. `args` is the item's
-    /// `payload.args_json`; it is journaled as the call's arguments.
     pub async fn complete_named(
         &self,
         project_id: Option<&str>,
@@ -268,9 +228,6 @@ impl Orchestrator {
             check_output_schema(schema)?;
         }
 
-        // Decided here as well as at the launch gate, so the reply can say how
-        // it was met and a refusal comes before the call is journaled; the
-        // gate decides it again when the request is sent.
         let zero_data_retention = crate::backends::retention::admit(
             self,
             &offer.provider,
@@ -388,7 +345,6 @@ impl Orchestrator {
         })
     }
 
-    /// The key of the project `project_id` names, when it names one.
     async fn project_key(&self, project_id: Option<&str>) -> Option<String> {
         self.db
             .local
@@ -403,7 +359,6 @@ impl Orchestrator {
     }
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::CompleteOutcome;
@@ -416,8 +371,6 @@ pub mod testing {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    /// A workspace whose one provider serves the chat model `qwen3`, with its
-    /// completions answered from `answers` in order and every request kept.
     pub async fn workspace(
         answers: Vec<&str>,
     ) -> (Orchestrator, Arc<Mutex<Vec<CompletionRequest>>>, String) {
@@ -566,8 +519,6 @@ mod tests {
             );
         }
     }
-    /// A conversation keeps its turns, and an answer that violates the schema
-    /// is retried once naming the violation, then returned parsed.
     #[tokio::test(flavor = "multi_thread")]
     async fn messages_and_a_schema_round_trip_through_the_contract_retry() {
         let (orch, sent, _) = workspace_with_replies(vec![
@@ -590,7 +541,6 @@ mod tests {
         assert_eq!(outcome.reasoning.as_deref(), Some("accepted attempt"));
         assert_eq!(outcome.usage.cached_input_tokens, Some(7));
         assert_eq!(outcome.usage.reasoning_tokens, Some(7));
-        // The rejected attempt's usage is kept apart from the accepted one's.
         let rejected = outcome
             .rejected_usage
             .expect("the rejected attempt's usage");
@@ -609,7 +559,6 @@ mod tests {
             .content
             .contains("violated"));
     }
-    /// Every refusal comes before anything is sent and says what to change.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_refuses_naming_the_fix_and_sends_nothing() {
         let (orch, sent, _) = workspace(Vec::new()).await;
@@ -620,7 +569,6 @@ mod tests {
             refreshed_at: Some(1),
             error: None,
         });
-        // The workspace's default providers are offered too, ahead of the hub.
         let serving = "offers that serve complete: claude/";
         for (args, expected) in [
             (json!({"prompt": "hi"}), "Name the model to complete with"),

@@ -1,79 +1,19 @@
-//! The stopping rule for a recipe agent node with a `rounds` bound: the `build`
-//! recipe's reviewer (cairn/9070).
-//!
-//! The reviewer is one job per execution, woken by each message the builder
-//! sends it. Nothing in the loop ends it, and over 60 planned issues one ran 84
-//! rounds and 175M tokens. The bound is the node's `rounds` (its
-//! `AgentNodeConfig`, frozen into the execution's snapshot), and it is enforced
-//! here, where a direct message's wake is decided, so it holds whatever the
-//! node's prompt says.
-//!
-//! ## Rounds
-//!
-//! A round is a turn another agent of the node's execution starts by messaging
-//! it; the node's first turn is round 1. A message from inside the execution
-//! asks for the next round, and one that arrives while an earlier request still
-//! waits to be delivered joins that round. `jobs.rounds_run` counts the rounds
-//! started (absent means only the first), and `jobs.rounds_allowed` is how many
-//! may start before the node stops (absent means the bound).
-//!
-//! ## Stopping
-//!
-//! Review stops in one of two ways, and either sets `jobs.rounds_stopped_at`:
-//!
-//! - **The bound.** A message from inside the execution that would start a
-//!   round past `rounds_allowed` does not wake the node; it rides along to the
-//!   node's next turn. In the same transaction the node gets one system message
-//!   ([`stop_notice`]) telling it to write its hand-off to the filer and to
-//!   tell the builder, and that message wakes it.
-//! - **The hand-off.** The node's own direct message to anyone outside its
-//!   execution is its hand-off to the issue's filer. The reviewer sends one when
-//!   the bound stops it, and when a round would only re-raise findings on
-//!   unchanged code ("nothing new"), whatever the round number.
-//!
-//! While stopped, messages from inside the execution never wake the node, and
-//! the sender's reply says so.
-//!
-//! ## Restarting
-//!
-//! A message to a stopped node from outside its execution (the filer, another
-//! thread, the operator) is a request for one more round: it wakes the node as
-//! usual, clears the stop, and allows exactly that round, so the next message
-//! from inside the execution stops review again and the filer hears again.
-//! `jobs.rounds_granted` counts these requests.
-//!
-//! Verdict producers count rounds even without a bound. Only bounded nodes
-//! stop or restart under the stopping rule.
-
 use crate::orchestrator::attention_push::Wake;
 use cairn_core_base::storage::{DbResult, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
-/// What the rounds rule made of one recipient's copy of a direct message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Rounds {
-    /// Neither side is a bounded node, or the message neither asks for a round
-    /// nor ends one.
     Untouched,
-    /// The message starts round `round` of the `of` the node may run.
     Started { round: i64, of: i64 },
-    /// The message starts a round on a verdict producer without a bound.
     UnboundedStarted { round: i64 },
-    /// The message joins a round an earlier message already asked for.
     Joined,
-    /// Review has stopped after `rounds` rounds, so the message did not wake
-    /// the node. `now` is true when this message is the one that stopped it.
     Stopped { rounds: i64, now: bool },
-    /// A message from outside the execution restarted a stopped review for one
-    /// more round, `round`.
     Granted { round: i64 },
-    /// The bounded node's own message to its filer: its hand-off, which stops
-    /// review until the filer answers.
     HandedOff,
 }
 
 impl Rounds {
-    /// What the sender is told about it, beside what became of the wake.
     pub(crate) fn sender_note(&self) -> Option<String> {
         match self {
             Rounds::Untouched | Rounds::Joined => None,
@@ -109,7 +49,6 @@ impl Rounds {
         }
     }
 
-    /// The wake this outcome leaves the recipient's copy with.
     pub(crate) fn wake(&self, planned: Wake) -> Wake {
         match self {
             Rounds::Stopped { .. } => Wake::Passive,
@@ -118,10 +57,8 @@ impl Rounds {
     }
 }
 
-/// A job's place in the rounds rule.
 struct Node {
     execution_id: Option<String>,
-    /// The node's `rounds` bound, when it has one.
     bound: Option<i64>,
     produces_verdict: bool,
     rounds_run: i64,
@@ -178,7 +115,6 @@ async fn node(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Node>> 
 
 pub(crate) use cairn_workflow::output_schemas::REVIEW_VERDICT_PRESET as VERDICT_TYPE;
 
-/// Use the same terminal contract that supplies the launch prompt and write schema.
 pub(crate) async fn verdict_output_conn(
     conn: &TrackedConnection,
     node_id: &str,
@@ -192,9 +128,6 @@ pub(crate) async fn verdict_output_conn(
     }))
 }
 
-/// The `rounds` bound of node `node_id` in an execution snapshot. The text
-/// check spares parsing the snapshot of every execution whose recipe bounds no
-/// node.
 fn node_bound(snapshot: &str, node_id: &str) -> Option<i64> {
     if !snapshot.contains("\"rounds\"") {
         return None;
@@ -209,10 +142,6 @@ fn node_bound(snapshot: &str, node_id: &str) -> Option<i64> {
         .as_i64()
 }
 
-/// Settle one recipient's copy of a direct message under the rounds rule,
-/// inside the transaction that writes the message. `sender_job_id` is absent
-/// for the operator and other callers with no job; `planned` is the wake the
-/// recipient's mutes left.
 pub(crate) async fn settle_conn(
     conn: &TrackedConnection,
     sender_job_id: Option<&str>,
@@ -245,7 +174,6 @@ pub(crate) async fn settle_conn(
         };
     }
 
-    // The bounded node's own message to someone outside its execution.
     if let (Some(sender_job_id), Some(sender)) = (sender_job_id, sender.as_ref()) {
         if sender.bound.is_some() && !same_execution(sender, &recipient) {
             conn.execute(
@@ -267,16 +195,12 @@ pub(crate) async fn settle_conn(
     Ok(Rounds::Untouched)
 }
 
-/// A message from inside the execution: the next round, a round already asked
-/// for, or the stop.
 async fn ask_for_round(
     conn: &TrackedConnection,
     job_id: &str,
     node: &Node,
     planned: Wake,
 ) -> DbResult<Rounds> {
-    // A message that wakes nothing asks for nothing, and one sent before the
-    // node's first turn is read in round 1.
     if !planned.wakes_idle()
         || !node.has_run
         || (node.produces_verdict && node.anchored_round.is_none())
@@ -290,8 +214,6 @@ async fn ask_for_round(
         });
     }
     let pending_round = if node.produces_verdict {
-        // Direct system notices can wake a turn without asking for a round.
-        // Only a request not yet anchored makes later messages join it.
         node.anchored_round
             .is_some_and(|round| round < node.rounds_run)
     } else {
@@ -339,16 +261,12 @@ async fn ask_for_round(
     })
 }
 
-/// The idempotency key of the stop notice for `job_id` after `rounds` rounds.
 fn stop_notice_key(job_id: &str, rounds: i64) -> String {
     format!("{STOP_NOTICE_KEY_PREFIX}{job_id}:{rounds}")
 }
 
 const STOP_NOTICE_KEY_PREFIX: &str = "review-rounds-stop:";
 
-/// Whether a waking direct message to the node still waits to be delivered:
-/// the turn it starts is the round a later message would ask for. A stop
-/// notice still waiting is not one; it starts the hand-off, not a round.
 async fn round_already_asked(conn: &TrackedConnection, job_id: &str) -> DbResult<bool> {
     let notice = format!(
         "{}%",
@@ -367,7 +285,6 @@ async fn round_already_asked(conn: &TrackedConnection, job_id: &str) -> DbResult
     Ok(rows.next().await?.is_some())
 }
 
-/// A message from outside the execution to a stopped node: one more round.
 async fn grant_round(conn: &TrackedConnection, job_id: &str, node: &Node) -> DbResult<Rounds> {
     let round = node.rounds_run + 1;
     conn.execute(
@@ -380,9 +297,6 @@ async fn grant_round(conn: &TrackedConnection, job_id: &str, node: &Node) -> DbR
     Ok(Rounds::Granted { round })
 }
 
-/// The system message that tells a node its rounds are spent: what happened,
-/// the one message it owes the filer and what goes in it, and what it owes the
-/// builder.
 async fn stop_notice(conn: &TrackedConnection, job_id: &str, rounds: i64) -> DbResult<String> {
     let own = cairn_db::lineage::home_uri_for_job_conn(conn, job_id)
         .await?
@@ -407,8 +321,6 @@ async fn stop_notice(conn: &TrackedConnection, job_id: &str, rounds: i64) -> DbR
     ))
 }
 
-/// Where the issue's filer reads a direct message: the node or thread that
-/// filed it, else its parent issue, else the operator through the issue itself.
 async fn filer_address(conn: &TrackedConnection, job_id: &str) -> DbResult<String> {
     let mut rows = conn
         .query(
@@ -457,9 +369,6 @@ mod tests {
     use super::*;
     use cairn_core_base::storage::LocalDb;
 
-    /// One `build` execution: a builder, its reviewer bounded at six rounds,
-    /// and the thread that filed the issue. The reviewer has taken its first
-    /// turn, so round 1 is under way.
     async fn execution(name: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         let snapshot = serde_json::json!({
@@ -502,7 +411,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The system messages the reviewer has been sent, oldest first.
     async fn notices(db: &LocalDb) -> Vec<String> {
         db.query_all(
             "SELECT m.content FROM messages m
@@ -534,7 +442,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Run the builder through the reviewer's six rounds.
     async fn spend_six_rounds(db: &LocalDb) {
         for round in 2..=6 {
             assert_eq!(
@@ -579,7 +486,6 @@ mod tests {
             told[0]
         );
 
-        // A further builder message rides along too, and nobody is told twice.
         let eighth = send(&db, Some("builder"), "review", Wake::Wake).await;
         assert_eq!(
             eighth,
@@ -591,7 +497,6 @@ mod tests {
         assert_eq!(eighth.wake(Wake::Wake), Wake::Passive);
         assert_eq!(notices(&db).await.len(), 1);
 
-        // The reviewer's hand-off to its filer changes nothing already stopped.
         assert_eq!(
             send(&db, Some("review"), "filer", Wake::Wake).await,
             Rounds::HandedOff
@@ -614,8 +519,6 @@ mod tests {
         );
         assert_eq!(state(&db).await, (Some(7), Some(7), 1, false));
 
-        // The builder's reply to round 7 stops review again, and the reviewer
-        // owes the filer a second hand-off.
         assert_eq!(
             send(&db, Some("builder"), "review", Wake::Wake).await,
             Rounds::Stopped {
@@ -627,7 +530,6 @@ mod tests {
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[1].contains("7 review rounds"), "{}", told[1]);
 
-        // So does the operator, who has no job.
         assert_eq!(
             send(&db, None, "review", Wake::Wake).await,
             Rounds::Granted { round: 8 }
@@ -643,7 +545,6 @@ mod tests {
             Rounds::Started { round: 2, of: 6 }
         );
 
-        // Round 2 only re-raised round 1's findings: the reviewer hands off.
         let handed = send(&db, Some("review"), "filer", Wake::Wake).await;
         assert_eq!(handed, Rounds::HandedOff);
         assert!(handed.sender_note().unwrap().contains("review has stopped"));
@@ -672,10 +573,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Round two reaches the builder resting Idle between turns as a wake
-    /// for that same job: the builder's revision starts the round, and the
-    /// reviewer's findings and verdict in it go back to the builder's own job
-    /// without stopping review or creating a job.
     #[tokio::test]
     async fn round_two_wakes_the_same_idle_builder() {
         let db = execution("review-rounds-idle-builder.db").await;
@@ -761,8 +658,6 @@ mod tests {
     async fn a_review_within_its_bound_behaves_as_today() {
         let db = execution("review-rounds-within.db").await;
 
-        // The reviewer's findings to its builder, and anything to an unbounded
-        // node, are untouched.
         assert_eq!(
             send(&db, Some("review"), "builder", Wake::Wake).await,
             Rounds::Untouched
@@ -771,8 +666,6 @@ mod tests {
             send(&db, Some("filer"), "builder", Wake::Wake).await,
             Rounds::Untouched
         );
-        // A passive message asks for no round; neither does the filer's message
-        // to a review that has not stopped.
         assert_eq!(
             send(&db, Some("builder"), "review", Wake::Passive).await,
             Rounds::Untouched
@@ -782,7 +675,6 @@ mod tests {
             Rounds::Untouched
         );
 
-        // A builder message while an earlier one still waits joins its round.
         let started = send(&db, Some("builder"), "review", Wake::Wake).await;
         assert_eq!(started, Rounds::Started { round: 2, of: 6 });
         assert_eq!(started.wake(Wake::Wake), Wake::Wake);
@@ -800,7 +692,6 @@ mod tests {
         assert_eq!(state(&db).await, (Some(2), None, 0, false));
         assert!(notices(&db).await.is_empty());
 
-        // Before its first turn, a message is read in round 1.
         db.execute("DELETE FROM turns", ()).await.unwrap();
         db.execute("DELETE FROM attention_pushes", ())
             .await

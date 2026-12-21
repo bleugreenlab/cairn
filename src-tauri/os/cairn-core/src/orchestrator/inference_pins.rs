@@ -1,21 +1,3 @@
-//! The engine pins this host follows: which release of each engine the
-//! shipped templates run (`cairn_inference::engine_pins`).
-//!
-//! The pins are followed by the managed CLIs' rule
-//! (`cairn_models::managed::follow`): the file published to
-//! `engine-pins-v{schema}` when it validates for this build, else the last one
-//! that did (cached under `<cairn_home>/inference/engine-pins/`), else the one
-//! compiled in; outside production the compiled-in file wins, so a branch's
-//! bump is what its dev instance offers. They are read again at startup and
-//! every [`UPDATE_INTERVAL`].
-//!
-//! Only what new profiles start from follows the pins: generation's starting
-//! profiles and the template list. Nothing is installed here. A native
-//! engine's artifact is installed on the head by the profile's own rendered
-//! start script, into a directory named by its sha256, and a profile embeds
-//! the engine it was made with, so a new pin never changes an existing
-//! profile or a running deployment.
-
 use std::sync::{Arc, OnceLock, RwLock};
 
 use cairn_inference::engine_pins::{self, EnginePins};
@@ -32,8 +14,6 @@ fn embedded() -> Arc<EnginePins> {
         .clone()
 }
 
-/// The engine pins new profiles start from now: the compiled-in ones until
-/// the first follow has read the publication.
 pub fn current() -> Arc<EnginePins> {
     match &*CURRENT
         .read()
@@ -44,7 +24,6 @@ pub fn current() -> Arc<EnginePins> {
     }
 }
 
-/// Read the effective pins once, blocking on the publication's fetch.
 fn follow_once() {
     let source = PublishedPin::new(
         published_url(&engine_pins::release_tag(), engine_pins::ENGINE_PINS_FILE),
@@ -60,8 +39,6 @@ fn follow_once() {
         embedded: EnginePins::embedded(),
         prefer_embedded: cairn_common::paths::is_dev(),
     }
-    // A cached file is validated as it is read back: it deserializes only
-    // through the same check a published one passes.
     .effective(EnginePins::parse, |_| true);
     let mut current = CURRENT
         .write()
@@ -76,8 +53,6 @@ fn follow_once() {
 }
 
 impl super::Orchestrator {
-    /// Follow the published engine pins: once now, then every
-    /// [`UPDATE_INTERVAL`].
     pub fn spawn_engine_pins_follow(&self) {
         cairn_common::task::spawn(async move {
             let mut interval = tokio::time::interval(UPDATE_INTERVAL);

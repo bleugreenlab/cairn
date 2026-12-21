@@ -1,68 +1,3 @@
-//! Verifying a profile on a pool: load it, check its health, benchmark it, and
-//! record what it measured, its memory per machine, load time and speed, or
-//! the stage it failed at and why.
-//!
-//! A verification runs as a background task and returns its id at once. It
-//! writes the profile as deployment `verify-<profile>-<pool>` on the first
-//! machines of a pool placement detects, and pins that deployment for
-//! `verify:<id>`: placement acquires it as it acquires any pinned model,
-//! displacing the unpinned residents on its machines, reserving its room and
-//! draining batches as for any load. A pool another holder has pinned is
-//! refused, naming them. A verification on its own ends with the deployment
-//! unloaded (its pin revoked and it stopped); placement's own rules bring the
-//! pool's models back (a request reacquires one, an idle pool places its warm
-//! model).
-//!
-//! A load of a model with no deployment on the pool verifies first and keeps
-//! what passes: the requester's request for the deployment is recorded while
-//! the verification's pin still holds it, then the pin is released, so the
-//! model stays resident and serving, its idle clock running as for any load,
-//! and is never stopped and started again. A load whose verification fails
-//! ends unloaded like any other.
-//!
-//! A generation's draft verification is kept the same way when an operator's
-//! run of its model (`orchestrator::inference_run`) wants it loaded. That
-//! intent is read from the database when the verification claims its pool,
-//! never taken from whoever starts it, and the deployment is then written
-//! under its final ordinary id (`<profile>-<pool>`) rather than
-//! `verify-<profile>-<pool>`: the id keys its API key, phase, load history,
-//! pins and leases, so it is chosen once and never renamed. A kept pass is
-//! recorded and settled (its revision promoted) before anything is handed
-//! over, and only a promoted pass is handed to an ordinary request; one that
-//! is not promoted is unloaded.
-//!
-//! Settlement ([`Act::settled`]) is the orchestrator's: it promotes or ends
-//! the generation, refreshes what the model catalog offers, and tells the
-//! generation's bound agent how its verification ended, pass or fail.
-//!
-//! A start that fails because the context does not fit the KV cache (vLLM
-//! names the cache's size) is recorded, the profile is revised in place with
-//! its context clamped to that size, and the revision is verified next. A pass
-//! whose measured cache is smaller than the profile's context clamps it too.
-//! Cairn never changes a host's drivers: a driver or runtime mismatch is the
-//! recorded reason, not something fixed.
-//!
-//! A verification left running when the orch stops is failed at the next boot
-//! with "orch restarted", and its deployment is unloaded.
-//!
-//! A running verification can be cancelled ([`cancel`]): by its requester, its
-//! generation's requester or the operator on its own resource, and by Cairn
-//! whenever the run or generation that started it ends without keeping its
-//! draft. Cancelling ends its row `cancelled` with the reason and unloads its
-//! deployment at once (the pin revoked and its stop sent, which aborts a start
-//! still fetching weights), so the pool is free for the next verification as
-//! soon as the call returns. The background task notices at its next poll and
-//! stops without writing anything further.
-//!
-//! Every failed or cancelled verification records whose failure it was
-//! ([`FailureCause`]), classified where it is produced: a failure of the
-//! profile's own (its engine exited, errored, ran out of memory, answered
-//! wrongly) or of the infrastructure's (placement refused or never started it,
-//! a weight transfer broke, the server answering was not its deployment's,
-//! the orch restarted, or someone cancelled it). A generation's draft
-//! revision whose verification failed for the infrastructure may be claimed
-//! again unchanged; one the profile failed needs a new revision.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -99,15 +34,9 @@ use cairn_fleet::pools::{Pool, PoolKey};
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Everything a verification does to the world.
 pub trait Act: Send + Sync {
-    /// Pin `deployment` for `holder`: placement acquires it, displacing the
-    /// unpinned residents on its machines.
     fn pin(&self, deployment: String, holder: String) -> Pending<'_, Result<String, String>>;
-    /// Unload `deployment` for `holder`: revoke its pin and stop it.
     fn unload(&self, deployment: String, holder: String) -> Pending<'_, Result<String, String>>;
-    /// Request `model` on `pool` for `requester`, as a load does; refused
-    /// unless placement leases `deployment` for it.
     fn request(
         &self,
         deployment: String,
@@ -115,10 +44,7 @@ pub trait Act: Send + Sync {
         pool: String,
         requester: String,
     ) -> Pending<'_, Result<String, String>>;
-    /// Release `holder`'s pin on `deployment`, leaving it resident.
     fn unpin(&self, deployment: String, holder: String) -> Pending<'_, Result<String, String>>;
-    /// A GET's body, `None` when it did not answer successfully. Every
-    /// request to the engine carries its deployment's `key`.
     fn get(&self, url: String, key: Option<DeploymentApiKey>) -> Pending<'_, Option<String>>;
     fn chat(
         &self,
@@ -132,7 +58,6 @@ pub trait Act: Send + Sync {
         model: String,
         key: Option<DeploymentApiKey>,
     ) -> Pending<'_, Result<EmbedSample, Failure>>;
-    /// One fixed System One decision, posted to `{api_base}/systemone`.
     fn decide(
         &self,
         api_base: String,
@@ -141,26 +66,16 @@ pub trait Act: Send + Sync {
     ) -> Pending<'_, Result<DecideSample, Failure>>;
     fn sleep(&self, ms: u64) -> Pending<'_, ()>;
     fn now_ms(&self) -> i64;
-    /// How the attached machines are reached now.
     fn network(&self) -> Network;
-    /// Apply serving settings to the copy used to select the benchmark.
     fn declare_capabilities(&self, _profile: &mut InferenceProfile) {}
-    /// Everything that follows once verification `verification`'s outcome is
-    /// stored: promotion, the generation's ending, the catalog, and the bound
-    /// agent's result. Never raises; the outcome stands either way.
     fn settled(&self, verification: String) -> Pending<'_, ()>;
-    /// A run may have moved on: a verification's deployment was handed over
-    /// or let go.
     fn runs_changed(&self) -> Pending<'_, ()>;
-    /// A start was refused after it may have claimed and failed a
-    /// verification: deliver whatever settlement is still owed.
     fn replay_settlements(&self) -> Pending<'_, ()>;
 }
 
 const KEPT: i64 = 20;
 const POLL_MS: u64 = 5_000;
 
-/// Why a verification failed, and whose failure it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub reason: String,
@@ -183,9 +98,6 @@ impl Failure {
     }
 }
 
-/// A benchmark request that failed: the infrastructure's when the server on
-/// the deployment's port refused the key Cairn minted for it, since that
-/// server is not the one this deployment started; the profile's otherwise.
 fn request_failed(what: &str, error: reqwest::Error) -> Failure {
     let reason = format!("the {what} benchmark request failed: {error}");
     match error.status() {
@@ -209,15 +121,10 @@ fn deployment_id(profile: &InferenceProfileId, pool: &PoolKey) -> DeploymentId {
     DeploymentId::new(format!("verify-{profile}-{pool}"))
 }
 
-/// The ordinary deployment of `profile` on `pool`: what a run keeps loaded,
-/// and what a run of a verified profile with no deployment there writes.
 pub(crate) fn ordinary_deployment_id(profile: &InferenceProfileId, pool: &PoolKey) -> DeploymentId {
     DeploymentId::new(format!("{profile}-{pool}"))
 }
 
-/// `profile` deployed as `id` on the first machines of `pool` it needs, on a
-/// port no other deployment of `inventory` on those machines listens on: the
-/// one it already has when it is recorded, so a claim written again keeps it.
 pub(crate) fn deployment_on(
     inventory: &Inventory,
     profile: &InferenceProfile,
@@ -254,8 +161,6 @@ pub(crate) fn deployment_on(
     })
 }
 
-/// Why writing `wanted` would overwrite a different deployment already
-/// recorded under its id; `None` when none is recorded or it is identical.
 pub(crate) fn identity_conflict(inventory: &Inventory, wanted: &Deployment) -> Option<String> {
     let existing = inventory.deployments.get(&wanted.id)?;
     (existing != wanted).then(|| {
@@ -275,7 +180,6 @@ pub(crate) fn identity_conflict(inventory: &Inventory, wanted: &Deployment) -> O
     })
 }
 
-/// The sha256 of a profile's canonical JSON.
 pub fn digest(profile: &InferenceProfile) -> String {
     Sha256::digest(verify::canonical(profile).as_bytes())
         .iter()
@@ -283,7 +187,6 @@ pub fn digest(profile: &InferenceProfile) -> String {
         .collect()
 }
 
-/// One stored verification.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerificationRow {
@@ -301,52 +204,33 @@ pub struct VerificationRow {
     pub reason: Option<String>,
     pub load_ms: Option<i64>,
     pub footprint: Option<BTreeMap<String, u64>>,
-    /// What `footprint` was read from, as its load recorded it
-    /// ([`FootprintSource`]); `None` before sources were recorded.
     pub footprint_source: Option<String>,
-    /// How the load it measured spent its time, when its head split it.
     pub timing: Option<StartTiming>,
-    /// The context the profile configures, confirmed enforced; the endpoint's
-    /// own maximum when the profile configures none.
     pub context_tokens: Option<i64>,
-    /// The longest context the endpoint reported (`/v1/models`
-    /// `max_model_len`), whatever the profile configures.
     pub endpoint_max_tokens: Option<i64>,
     pub kv_tokens: Option<i64>,
     pub ttft_ms: Option<i64>,
     pub decode_tps: Option<f64>,
     pub prefill_tps: Option<f64>,
     pub embed_tps: Option<f64>,
-    /// The median time a whole decision took, for a profile benchmarked
-    /// over its decision wire.
     pub decide_ms: Option<i64>,
     pub engine_version: Option<String>,
-    /// The generation whose draft revision this is the one claim of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<String>,
-    /// The run that wants what passes kept loaded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<i64>,
-    /// Whether this claim wrote its deployment record, rather than finding an
-    /// identical one already there.
     pub created_deployment: bool,
-    /// Whose failure it was, for one that failed or was cancelled; `None`
-    /// while it runs, for a pass, and for one recorded before causes were,
-    /// which reads as the profile's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<FailureCause>,
 }
 
 impl VerificationRow {
-    /// Whether it ended without a pass for a reason outside its profile, so
-    /// the draft revision it verified may be verified again unchanged.
     pub fn infrastructure_failure(&self) -> bool {
         self.outcome != "running"
             && self.outcome != "passed"
             && self.cause == Some(FailureCause::Infrastructure)
     }
 
-    /// The load this verification measured, while it remains in load history.
     pub fn measured_load<'a>(
         &self,
         loads: Option<&'a Vec<super::inference_control::LoadRow>>,
@@ -358,10 +242,6 @@ impl VerificationRow {
         })
     }
 
-    /// Its footprint, when that is evidence of `profile`'s need: on an Apple
-    /// profile only one read from its engine
-    /// ([`requires_attributed_footprint`]). Another is a legacy machine-wide
-    /// reading the controller has since superseded.
     pub fn footprint_evidence(
         &self,
         profile: Option<&InferenceProfile>,
@@ -373,7 +253,6 @@ impl VerificationRow {
             .filter(|_| attributed || !profile.is_some_and(requires_attributed_footprint))
     }
 
-    /// Whether its profile has changed since it ran.
     pub fn stale(&self, inventory: &Inventory) -> bool {
         inventory
             .profiles
@@ -426,7 +305,6 @@ fn row_of(row: &cairn_db::turso::Row) -> Result<VerificationRow, cairn_db::stora
     })
 }
 
-/// One stored verification.
 pub async fn load_verification(db: &LocalDb, id: &str) -> Result<Option<VerificationRow>, String> {
     db.query_opt(
         format!("SELECT {COLUMNS} FROM inference_verifications WHERE id = ?1"),
@@ -437,7 +315,6 @@ pub async fn load_verification(db: &LocalDb, id: &str) -> Result<Option<Verifica
     .map_err(|error| format!("read inference_verifications: {error}"))
 }
 
-/// Every stored verification, newest first.
 pub async fn load_verifications(db: &LocalDb) -> Result<Vec<VerificationRow>, String> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM inference_verifications ORDER BY started_at DESC, id DESC"),
@@ -458,9 +335,6 @@ async fn set_stage(db: &LocalDb, id: &str, stage: Stage) -> Result<(), String> {
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
-/// Store verification `id`'s outcome unless it already ended (a cancel got
-/// there first); whether this stored it. A pass is `None`; a failure is
-/// `Some` of why and whose it was.
 async fn finish(db: &LocalDb, id: &str, failure: Option<Failure>, at: i64) -> Result<bool, String> {
     match failure {
         None => end_as(db, id, "passed", None, None, at).await,
@@ -497,22 +371,12 @@ async fn end_as(
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
-/// Whether verification `id` is still running: nothing has ended or
-/// cancelled it.
 async fn still_running(db: &LocalDb, id: &str) -> Result<bool, String> {
     Ok(load_verification(db, id)
         .await?
         .is_some_and(|row| row.outcome == "running"))
 }
 
-/// The context a verification records for `profile`, whose endpoint reported
-/// `endpoint_max`, and why the verification fails when the profile's own is
-/// not what is served. The configured context is the context; the endpoint's
-/// maximum stands in only for a profile that configures none, and never
-/// overwrites one. A context Cairn enforces through the server's settings
-/// rather than a flag ([`cairn_inference::Native::context`]) must be what the
-/// endpoint reports: another maximum means the profile's budget is not held.
-/// An endpoint that reports no maximum says nothing either way.
 fn served_context(
     profile: &InferenceProfile,
     endpoint_max: Option<u64>,
@@ -533,7 +397,6 @@ fn served_context(
     (context, unenforced)
 }
 
-/// What was measured, written as it is learned.
 #[derive(Debug, Default)]
 struct Measured {
     load_ms: Option<u64>,
@@ -580,33 +443,20 @@ async fn record(db: &LocalDb, id: &str, m: &Measured) -> Result<(), String> {
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
-/// What one verification is of.
 #[derive(Debug, Clone)]
 pub struct Planned {
     pub id: String,
-    /// When it began: a phase older than this belongs to an earlier run of the
-    /// same deployment and says nothing about this one.
     pub started_at: i64,
     pub profile: InferenceProfileId,
     pub pool: PoolKey,
     pub deployment: DeploymentId,
-    /// Where its head is reached, as the plan was rendered.
     pub head: Address,
-    /// Who the deployment stays loaded for once it passes: the operator's
-    /// load that started it, or the run its claim recorded; `None` unloads it
-    /// after measuring.
     pub then_keep: Option<String>,
-    /// The run its claim recorded as wanting what passes kept loaded.
     pub run: Option<i64>,
-    /// Whether its claim wrote the deployment record, so a failure removes
-    /// only what it wrote.
     pub created_deployment: bool,
-    /// It is a generation draft revision's one claim, already running, that a
-    /// repeated start returned rather than starting another.
     pub replayed: bool,
 }
 
-/// The port `profile`'s engine prefers.
 fn default_port(profile: &InferenceProfile) -> u16 {
     profile
         .engine
@@ -614,8 +464,6 @@ fn default_port(profile: &InferenceProfile) -> u16 {
         .map_or(Server::Vllm.default_port(), Server::default_port)
 }
 
-/// The running row a verification claims its pool with, the deployment rows
-/// it writes, and the generation state it binds, all written together.
 #[derive(Clone)]
 struct Claim {
     id: String,
@@ -628,28 +476,18 @@ struct Claim {
     started_at: i64,
     changes: Vec<RowChange>,
     binding: Option<Binding>,
-    /// The re-verify whose candidate this claim verifies.
     reverify: Option<String>,
-    /// The run that wants what passes kept loaded.
     run: Option<i64>,
     created_deployment: bool,
 }
 
-/// What claiming a pool came to.
 enum Claimed {
     New,
-    /// Another verification runs on the pool.
     Busy(String),
-    /// The draft revision's one claim was taken first; this is it.
     Replay(String),
-    /// The generation, or the re-verify, is no longer bound as it was
-    /// checked.
     Unbound,
 }
 
-/// The running verification whose machines include `machine`, if one is.
-/// A whole-machine lease is refused while one runs there
-/// ([`crate::fleet::models::hold_machine`]).
 pub(crate) async fn running_on_machine(
     db: &LocalDb,
     machine: &str,
@@ -671,9 +509,8 @@ pub(crate) async fn running_on_machine(
     }))
 }
 
-/// Why `pool` may not be verified now because a whole-machine lease holds a
-/// member. Read under [`INVENTORY`], which a lease acquire also holds across
-/// its verification check and its row's insert, so the two exclude each other.
+// WHY: read under `INVENTORY`, which a lease acquire also holds across its verification
+// check and its row's insert, so the two exclude each other.
 async fn leased_member(db: &LocalDb, pool: &Pool) -> Result<Option<String>, String> {
     let leases = cairn_db::storage::executor_leases::active_all(db)
         .await
@@ -692,15 +529,9 @@ async fn leased_member(db: &LocalDb, pool: &Pool) -> Result<Option<String>, Stri
         }))
 }
 
-/// Insert `claim`'s running row and its deployment unless a verification is
-/// already running on its pool, and trim the profile's history on the pool to
-/// [`KEPT`] rows. A generation draft's claim also binds the generation's one
-/// verification of this revision, conditionally on its being still exactly
-/// as checked, in the same transaction; nothing is written when it is not.
-/// Two claims of one idle pool each read it idle under their own snapshot,
-/// so the read alone admits both; the partial unique index over running rows
-/// per pool makes the later commit conflict and re-run this closure, which
-/// then finds the earlier claim.
+// WHY: two claims of one idle pool each read it idle under their own snapshot; the
+// partial unique index over running rows per pool makes the later commit conflict and
+// re-run this closure.
 async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
     db.write(move |conn| {
         let claim = claim.clone();
@@ -717,9 +548,6 @@ async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
             }
             drop(running);
             if let Some(binding) = &claim.binding {
-                // A revision has one verification, unless the one it had
-                // failed for the infrastructure: that one said nothing about
-                // the revision, so it is claimed again unchanged.
                 let bound = conn
                     .execute(
                         "UPDATE inference_generations SET verification_id = ?1
@@ -752,8 +580,6 @@ async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
                     return Ok(existing.map_or(Claimed::Unbound, Claimed::Replay));
                 }
             }
-            // A re-verify's candidate is verified only while its re-verify is
-            // under way, and a governed profile's re-verify admits one claim.
             if let Some(reverify) = &claim.reverify {
                 let bound = conn
                     .execute(
@@ -819,12 +645,6 @@ async fn claim_pool(db: &LocalDb, claim: Claim) -> Result<Claimed, String> {
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
-/// Who a claim's pass is kept loaded for. A generation draft's trial is kept
-/// for the profile card awaiting the operator's confirmation
-/// ([`super::inference_generate::trial`]); a run waiting on the generation
-/// adopts it once the profile is confirmed, since the trial already runs
-/// under the run's ordinary id. Any other claim is kept for the run it
-/// recorded, if any.
 fn keeper(generation: Option<&str>, run: Option<i64>) -> Option<String> {
     match generation {
         Some(generation) => Some(super::inference_generate::trial::requester(generation)),
@@ -832,8 +652,6 @@ fn keeper(generation: Option<&str>, run: Option<i64>) -> Option<String> {
     }
 }
 
-/// The plan of a draft revision's claim that is already running, returned to
-/// a repeated start.
 fn replayed(
     inventory: &Inventory,
     claim: &VerificationRow,
@@ -864,14 +682,6 @@ fn replayed(
     })
 }
 
-/// Refuse a verification that cannot start, write its deployment and its row,
-/// and return what to run. Every way a verification starts comes through
-/// here, so this is where a generation's draft is held to its one claim per
-/// revision: the snapshot checked is the snapshot claimed and rendered, read
-/// and claimed under the inventory lock so nothing replaces it in between,
-/// and a refusal writes nothing. A machine it would use whose address is
-/// unknown is refused before anything is written. A repeated start of a draft
-/// revision whose one claim is running returns that claim.
 pub async fn begin(
     db: &LocalDb,
     profile_id: &str,
@@ -942,10 +752,6 @@ pub async fn begin(
             "profile {profile_id} cannot be verified on pool {pool_id}: {problem}"
         ));
     }
-    // A run that wants this draft loaded is read here, from the database,
-    // under the inventory lock the claim is written under: its trial runs
-    // under the final ordinary id, chosen now and never renamed, which the
-    // ordinary load confirming its profile starts afresh.
     let run = match &binding {
         Some(binding) => {
             super::inference_run::active_for_generation(db, &binding.generation).await?
@@ -1030,8 +836,6 @@ pub async fn begin(
             if run.is_some() && created_deployment {
                 remove_deployment(db, &deployment.id).await;
             }
-            // The orchestrator's settlement (the agent's result, the catalog)
-            // follows from the caller's replay of what is owed.
             promotion::settled(db, &id).await;
             return Err(format!(
                 "verification {id} failed at render, before anything was stopped: {reason}"
@@ -1052,8 +856,6 @@ pub async fn begin(
     })
 }
 
-/// Remove deployment `id`'s record, written by a claim whose verification
-/// failed. Logs rather than raises: the verification's outcome stands.
 async fn remove_deployment(db: &LocalDb, id: &DeploymentId) {
     let removal = Authoring::Patch {
         upsert: None,
@@ -1067,20 +869,12 @@ async fn remove_deployment(db: &LocalDb, id: &DeploymentId) {
     }
 }
 
-/// How one verification ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Passed,
     Failed(String),
-    /// It was cancelled while it ran, for this reason; [`cancel`] stored and
-    /// settled it, and nothing after it in the same sequence runs.
     Cancelled(String),
-    /// It failed because the context did not fit; the profile was clamped and
-    /// should be verified again.
-    Clamped {
-        reason: String,
-        context: u64,
-    },
+    Clamped { reason: String, context: u64 },
 }
 
 async fn phase(db: &LocalDb, deployment: &DeploymentId) -> Result<Option<Phase>, String> {
@@ -1090,8 +884,6 @@ async fn phase(db: &LocalDb, deployment: &DeploymentId) -> Result<Option<Phase>,
         .map(|row| row.phase.clone()))
 }
 
-/// Poll `deployment`'s phase until `done`, the bound passes, or, with
-/// `while_running`, that verification stops running (it was cancelled).
 async fn wait_for(
     db: &LocalDb,
     act: &dyn Act,
@@ -1118,8 +910,6 @@ async fn wait_for(
     }
 }
 
-/// Let the verification's deployment go: unload it and wait for it to stop
-/// holding its machines. What went wrong, if anything.
 async fn release(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Vec<String> {
     let mut problems = Vec::new();
     if let Err(why) = act
@@ -1140,11 +930,6 @@ async fn release(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Vec<String> {
     problems
 }
 
-/// Keep a passed verification's deployment loaded for `requester`: record
-/// their request for it while the verification's pin still holds it, then
-/// release the pin, so it is never stopped and started again. A request that
-/// cannot be recorded leaves it to be unloaded as a verification on its own
-/// is. What went wrong, if anything.
 async fn keep(db: &LocalDb, act: &dyn Act, plan: &Planned, requester: &str) -> Vec<String> {
     hand_over(
         db,
@@ -1158,8 +943,6 @@ async fn keep(db: &LocalDb, act: &dyn Act, plan: &Planned, requester: &str) -> V
     .await
 }
 
-/// [`keep`] for verification `id` of `profile` on `pool`, whose pin holds
-/// `deployment`.
 async fn hand_over(
     db: &LocalDb,
     act: &dyn Act,
@@ -1207,9 +990,6 @@ async fn hand_over(
     }
 }
 
-/// Whether `plan`'s pass is still the trial its generation's profile card
-/// awaits confirmation of ([`Gate::trial_of`]): only then is its engine
-/// handed to the card.
 async fn trial_admits(db: &LocalDb, plan: &Planned) -> Result<bool, String> {
     let inventory = load_inventory(db).await?;
     let (Some(profile), Some(deployment)) = (
@@ -1224,9 +1004,6 @@ async fn trial_admits(db: &LocalDb, plan: &Planned) -> Result<bool, String> {
         .is_some_and(|pass| pass.id == plan.id))
 }
 
-/// Whether a pass of a generation's draft promoted it: only a promoted pass
-/// is handed to an ordinary request. A profile no generation owns has nothing
-/// to promote.
 async fn promoted_by(db: &LocalDb, plan: &Planned) -> Result<bool, String> {
     Ok(promotion::load_owned(db)
         .await?
@@ -1234,8 +1011,6 @@ async fn promoted_by(db: &LocalDb, plan: &Planned) -> Result<bool, String> {
         .is_none_or(|owned| owned.promoted.as_deref() == Some(plan.id.as_str())))
 }
 
-/// Rewrite verification `id`'s stored reason with what went wrong after its
-/// outcome was stored.
 async fn add_afterwards(
     db: &LocalDb,
     id: &str,
@@ -1258,27 +1033,6 @@ async fn add_afterwards(
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
-/// Run one verification to its end, then settle it.
-///
-/// One that is not kept is unloaded, then its outcome stored and settled. One
-/// that is kept (for a load, or a run) has its pass stored and settled first,
-/// while its pin still holds the pool, and only then is handed to an ordinary
-/// request; a generated profile that is not promoted is unloaded instead,
-/// never left resident unpromoted.
-///
-/// A generation draft's claim is a trial. Its pass promotes nothing until the
-/// operator confirms the profile Cairn renders from it, but its engine is
-/// kept loaded for that profile's card while it awaits confirmation
-/// ([`super::inference_generate::trial`]), handed over only while the gate
-/// still admits it as that trial. Confirming with a run waiting adopts the
-/// kept engine; otherwise the trial module stops it.
-///
-/// A generation's draft is never revised by its own verification: clamping its
-/// context would change the revision this claim is for and its profile
-/// shows. A draft whose context does not fit its cache fails, naming the cache
-/// it measured, so the generation can write a revision that fits. The same
-/// holds for the candidate of a generated profile's re-verify, which is
-/// exactly the surface its re-verify recorded.
 pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome, String> {
     let generated = promotion::load_owned(db)
         .await?
@@ -1293,7 +1047,6 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
     let trial = claimed.generation_id.is_some();
     set_stage(db, &plan.id, Stage::Start).await?;
     if let Err(why) = act.pin(plan.deployment.to_string(), holder(&plan.id)).await {
-        // Placement refused to hold the pool for it: nothing ran.
         let failure = Failure::infrastructure(why.clone());
         if !finish(db, &plan.id, Some(failure), act.now_ms()).await? {
             return Ok(cancelled(db, act, plan).await);
@@ -1306,9 +1059,6 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
         return Ok(Outcome::Failed(why));
     }
     let mut measured = measure(db, act, plan).await;
-    // A cancel ended it while it measured: whatever measuring came to (most
-    // often a load that stopped answering because the cancel stopped it) is
-    // not its outcome.
     if !still_running(db, &plan.id).await? {
         return Ok(cancelled(db, act, plan).await);
     }
@@ -1336,8 +1086,6 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
             record(db, &plan.id, &m).await?;
             let clamp = m.kv.filter(|kv| m.context.is_some_and(|c| c > *kv));
             if let Some(kv) = clamp {
-                // The pass measured the cache the clamp is cut to, so it is
-                // the measured fit of the revised profile, not a stale one.
                 if let Some(revised) = clamp_profile(db, &plan.profile, kv).await? {
                     set_digest(db, &plan.id, &revised).await?;
                 }
@@ -1409,7 +1157,6 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
             };
             add_afterwards(db, &plan.id, reason, &handed).await?;
         }
-        // Kept only once measured, which is a pass.
         _ => {}
     }
     if outcome != Outcome::Passed && plan.run.is_some() && plan.created_deployment {
@@ -1419,12 +1166,6 @@ pub async fn run(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Outcome,
     Ok(outcome)
 }
 
-/// The task's side of a cancel [`cancel`] already stored and unloaded: unload
-/// again (which changes nothing unless the task pinned its deployment after
-/// the cancel unloaded it) and wait for the stop, then remove the deployment
-/// record its claim wrote for a run and settle it, as a failure is settled.
-/// Settling after the stop is what lets an ended generation's draft be
-/// removed, which is refused while its engine still occupies the machines.
 async fn cancelled(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Outcome {
     let _ = release(db, act, plan).await;
     if plan.run.is_some() && plan.created_deployment {
@@ -1441,18 +1182,10 @@ async fn cancelled(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Outcome {
     Outcome::Cancelled(reason)
 }
 
-/// Cancel running verification `id` for `reason`: end it `cancelled` and
-/// unload its deployment (its pin revoked, a request waiting on it cancelled,
-/// and its stop sent, which aborts a start still fetching weights), so its
-/// pool takes another verification as soon as this returns. Its background
-/// task notices at its next poll, waits for the stop and settles it
-/// ([`cancelled`]). A verification that already ended is refused, naming how.
 pub async fn cancel(db: &LocalDb, act: &dyn Act, id: &str, reason: &str) -> Result<String, String> {
     let row = load_verification(db, id).await?.ok_or_else(|| {
         format!("there is no verification {id}; cairn://inference/verifications lists them")
     })?;
-    // Whoever cancelled it, the profile did not fail: its revision may be
-    // verified again.
     if !end_as(
         db,
         id,
@@ -1472,8 +1205,6 @@ pub async fn cancel(db: &LocalDb, act: &dyn Act, id: &str, reason: &str) -> Resu
     }
     let mut problems = Vec::new();
     if let Err(why) = act.unload(row.deployment.clone(), holder(id)).await {
-        // Nothing was pinned, waiting or running: it was cancelled before
-        // placement acted on it.
         if phase(db, &DeploymentId::from(row.deployment.as_str()))
             .await?
             .is_some_and(|phase| phase.reserves())
@@ -1493,12 +1224,8 @@ pub async fn cancel(db: &LocalDb, act: &dyn Act, id: &str, reason: &str) -> Resu
     Ok(said)
 }
 
-/// The outcome a cancelled verification is stored with.
 pub const CANCELLED: &str = "cancelled";
 
-/// Whether `actor` may cancel verification `row`: whoever requested it, the
-/// agent bound to the generation whose draft it verifies, whoever requested
-/// the run that started that generation, or the operator.
 pub async fn may_cancel(db: &LocalDb, row: &VerificationRow, actor: &str) -> Result<bool, String> {
     if actor == super::inference_overview::OPERATOR || actor == row.requested_by {
         return Ok(true);
@@ -1519,8 +1246,6 @@ pub async fn may_cancel(db: &LocalDb, row: &VerificationRow, actor: &str) -> Res
         .is_some_and(|run| run.requested_by == actor))
 }
 
-/// [`cancel`] verification `id` if it is still running, from a path that ends
-/// what started it; `None` when it had already ended.
 pub async fn cancel_if_running(
     orch: &super::Orchestrator,
     id: &str,
@@ -1532,7 +1257,6 @@ pub async fn cancel_if_running(
     let live = Live::new(orch.clone())?;
     match cancel(&orch.db.local, &live, id, reason).await {
         Ok(said) => Ok(Some(said)),
-        // It ended on its own between the read and the cancel.
         Err(_) if !still_running(&orch.db.local, id).await? => Ok(None),
         Err(why) => Err(why),
     }
@@ -1548,8 +1272,6 @@ async fn set_digest(db: &LocalDb, id: &str, digest: &str) -> Result<(), String> 
     .map_err(|error| format!("write inference_verifications: {error}"))
 }
 
-/// Clamp the profile's context in place; the revised profile's digest when it
-/// changed.
 async fn clamp_profile(
     db: &LocalDb,
     profile: &InferenceProfileId,
@@ -1577,16 +1299,8 @@ async fn clamp_profile(
     Ok(Some(revised_digest))
 }
 
-/// Measure `plan`'s deployment. Each failure is classified where it arises:
-/// a failed start carries the cause its phase recorded; a start never acted on
-/// within the bound, a profile or deployment that went away, a head with no
-/// address and Cairn's own storage errors are the infrastructure's; an
-/// unenforced context and a wrong benchmark answer are the profile's.
 async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured, Failure> {
     let cairn = Failure::infrastructure;
-    // Only a phase this run produced counts: the deployment id is reused
-    // across runs, and placement starts it on its own pass once its machines
-    // have room, so until then the stored phase is the previous run's.
     let started = plan.started_at;
     let reached = wait_for(
         db,
@@ -1610,9 +1324,6 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
             cause,
             ..
         }) if at_ms >= started => return Err(Failure { reason, cause }),
-        // The head reports a start's own failure well inside this bound, so
-        // a start still unreported here is one placement or the head never
-        // got to.
         other => {
             return Err(cairn(format!(
                 "it was not healthy within {START_REPORT_BOUND_SECS}s; it was {}",
@@ -1714,7 +1425,6 @@ async fn measure(db: &LocalDb, act: &dyn Act, plan: &Planned) -> Result<Measured
     Ok(measured)
 }
 
-/// The profile's benchmark against its healthy endpoint.
 async fn benchmark(
     act: &dyn Act,
     kind: Benchmark,
@@ -1761,12 +1471,6 @@ async fn benchmark(
     })
 }
 
-/// A benchmark failure, with what its deployment's own phase says about it.
-/// A deployment that failed meanwhile names its failure and that failure's
-/// cause (the engine exited and stopped answering: the profile's); one that
-/// was stopped meanwhile was stopped by placement or the operator, so the
-/// benchmark lost its engine to the infrastructure. Otherwise the failure
-/// stands as the request classified it.
 async fn benchmark_failure(db: &LocalDb, plan: &Planned, failure: Failure) -> Failure {
     if failure.cause == FailureCause::Infrastructure {
         return failure;
@@ -1796,10 +1500,6 @@ async fn benchmark_failure(db: &LocalDb, plan: &Planned, failure: Failure) -> Fa
     }
 }
 
-/// Fail every verification a stopped orch left running, and undo what it
-/// held. A pass that was stored and settled but not yet handed to its run's
-/// request is not a running verification: its deployment is handed over now
-/// if its pass promoted it, and unloaded otherwise.
 pub async fn recover(db: &LocalDb, act: &dyn Act) -> Result<Vec<String>, String> {
     let rows = load_verifications(db).await?;
     let running: Vec<&VerificationRow> =
@@ -1824,8 +1524,6 @@ pub async fn recover(db: &LocalDb, act: &dyn Act) -> Result<Vec<String>, String>
         recovered.push(row.id.clone());
     }
     let pins = load_pins(db).await?;
-    // A pass stored before the crash is settled first (settling repeats
-    // nothing), so a promotion it earned decides its handover below.
     for stored in pins.values() {
         let Some(id) = stored.pin.holder.strip_prefix("verify:") else {
             continue;
@@ -1875,9 +1573,6 @@ pub async fn recover(db: &LocalDb, act: &dyn Act) -> Result<Vec<String>, String>
     Ok(recovered)
 }
 
-/// The profiles of `model` (its real name, case-insensitive) to try on a pool
-/// of `size` machines of `family` hardware, imported first, then generated,
-/// more precise before less and fewer machines first.
 pub fn candidates(
     inventory: &Inventory,
     model: &str,
@@ -1915,10 +1610,6 @@ pub fn candidates(
     profiles.into_iter().map(|r| r.id.clone()).collect()
 }
 
-/// Verify `profiles` in order on `pool`, each once more after a clamp, until
-/// one passes (or every one, with `all`, unless what passes is kept loaded,
-/// for `then_keep` or for the run a claim recorded). Each verification is its
-/// own row.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_in_order(
     db: &LocalDb,
@@ -1971,8 +1662,6 @@ pub async fn verify_in_order(
             let outcome = run(db, act, &plan).await?;
             results.push((plan.id.clone(), outcome.clone()));
             match outcome {
-                // Cancelling one verification of a sequence cancels the
-                // sequence: whoever cancelled it wants the pool back.
                 Outcome::Cancelled(_) => return Ok(results),
                 Outcome::Clamped { .. } if clamps == 0 => clamps += 1,
                 Outcome::Passed if !all || plan.then_keep.is_some() => return Ok(results),
@@ -1983,8 +1672,6 @@ pub async fn verify_in_order(
     Ok(results)
 }
 
-/// The decision benchmark's fixed questions about [`verify::decide_state`]:
-/// a yes-or-no and a choice, the smallest set that exercises both shapes.
 fn decide_questions() -> Vec<cairn_models::wire::decisions::wire::WireQuestion> {
     use cairn_models::wire::decisions::wire::{WireChoice, WireQuestion};
     let choice = |value: &str| WireChoice {
@@ -2004,8 +1691,6 @@ fn decide_questions() -> Vec<cairn_models::wire::decisions::wire::WireQuestion> 
     ]
 }
 
-/// How many of `questions` `reply` answered: an answer of a shape the wire
-/// recognises under the question's name. A refusal answers nothing.
 fn answered(
     questions: &[cairn_models::wire::decisions::wire::WireQuestion],
     reply: &cairn_models::wire::systemone::wire::SystemOneResponse,
@@ -2030,7 +1715,6 @@ fn answered(
         .count()
 }
 
-/// The live world: placement and HTTP.
 pub struct Live {
     pub orch: super::Orchestrator,
     pub client: reqwest::Client,
@@ -2101,7 +1785,6 @@ impl Act for Live {
         Box::pin(async move {
             let target = PinTarget::Deployment(DeploymentId::new(deployment.clone()));
             match models::release(&self.orch, target, &holder, false).await {
-                // Someone revoked it already: it is resident all the same.
                 Err(why) if why == models::NOTHING_PINNED => {
                     Ok(format!("{deployment} is not pinned"))
                 }
@@ -2317,9 +2000,6 @@ impl Act for Live {
     }
 }
 
-/// Fail what a previous orch left running, once at boot, hand over a kept
-/// pass a crash interrupted, deliver every settlement still owed, and pick up
-/// every unfinished run.
 pub fn spawn_recovery(orch: super::Orchestrator) {
     cairn_common::task::spawn(async move {
         let Ok(live) = Live::new(orch.clone()) else {
@@ -2346,9 +2026,6 @@ pub fn spawn_recovery(orch: super::Orchestrator) {
     });
 }
 
-/// Start verifying `profiles` on `pool` in the background, the first planned
-/// now so a refusal is answered at once; return the first verification's
-/// plan. With `then_keep`, the first that passes stays loaded for them.
 pub async fn spawn(
     orch: &super::Orchestrator,
     profiles: Vec<InferenceProfileId>,
@@ -2361,8 +2038,6 @@ pub async fn spawn(
         .first()
         .ok_or_else(|| format!("no profile to verify on pool {}", pool.key))?
         .clone();
-    // A trial engine its card no longer awaits (a revised draft's) is
-    // stopped before a verification can claim its deployment.
     super::inference_generate::trial::settle(orch).await;
     let plan = match begin(
         &orch.db.local,
@@ -2495,49 +2170,26 @@ machines:
   - {name: box, address: 10.0.0.9}
 "#;
 
-    /// The pool the profiles are verified on: `box`, on its own.
     fn solo() -> Pool {
         Pool::of_one("box")
     }
 
-    /// A world where placement acts at once, through the same stored phases
-    /// and pins the act side writes: a pinned deployment comes up on
-    /// placement's next pass (the next sleep), an unloaded one stops and its
-    /// pin is gone.
     pub(crate) struct Fake<'a> {
         db: &'a LocalDb,
         pub(crate) calls: Mutex<Vec<String>>,
-        /// A pinned deployment's start never finishes (its weights are still
-        /// downloading), and the operator cancels its verification on the
-        /// first poll that finds it starting.
         cancel_while_starting: Mutex<bool>,
-        /// The verification whose start is in progress, to be cancelled.
         starting: Mutex<Option<String>>,
-        /// What that cancel answered.
         cancel_said: Mutex<Option<Result<String, String>>>,
-        /// The reasons the next loads fail with, in order, and whose each is.
         failures: Mutex<Vec<(String, FailureCause)>>,
-        /// The next chat request is answered by another deployment's server,
-        /// which refuses this one's key, as `Live` classifies it.
         foreign_server: Mutex<Option<Failure>>,
         now: Mutex<i64>,
-        /// Placement refuses a pin with this.
         refuse_pin: Mutex<Option<String>>,
-        /// The pinned deployment placement starts on its next pass.
         pending: Mutex<Option<String>>,
-        /// Placement refuses a request with this.
         refuse_request: Mutex<Option<String>>,
-        /// The KV cache the engine's metrics report, in tokens.
         kv_tokens: Mutex<u64>,
-        /// Settlement does nothing: a pass promotes nothing.
         skip_settle: Mutex<bool>,
-        /// The engine is a decision server: it answers System One and
-        /// refuses chat and embeddings, as oMLX's does. Otherwise it serves
-        /// no System One.
         decide_only: Mutex<bool>,
-        /// How many questions each decision answers.
         decide_answers: Mutex<usize>,
-        /// The decisions asked of it.
         decisions: Mutex<u32>,
     }
 
@@ -2580,7 +2232,6 @@ machines:
             self.calls.lock().unwrap().clone()
         }
 
-        /// Record `holder`'s pin on `deployment`, as placement's pin does.
         async fn save_pin(&self, deployment: &str, holder: &str) {
             let inventory = load_inventory(self.db).await.unwrap();
             let model = inventory
@@ -2604,8 +2255,6 @@ machines:
             .unwrap();
         }
 
-        /// The deployment loads: healthy now, or failed with the next queued
-        /// reason.
         async fn come_up(&self, deployment: String) {
             let now = self.now_ms();
             let failure = {
@@ -2885,9 +2534,6 @@ machines:
             ..crate::orchestrator::inference_control::tests::profile("inkling", 1)
         }
         };
-        // The live case: budgeted at 131072, the endpoint serving its
-        // native million. The configured value is recorded, never
-        // overwritten, and the verification fails.
         let (context, unenforced) = served_context(&omlx(Some(131_072)), Some(1_048_576));
         assert_eq!(context, Some(131_072));
         assert_eq!(
@@ -2918,9 +2564,6 @@ machines:
         db
     }
 
-    /// Make `profile` revision 1 of an open generation's draft on `box`. Its
-    /// stored origin says nothing about a generation: the ownership row alone
-    /// governs it.
     async fn own(db: &LocalDb, profile: &str) -> GenerationRow {
         use crate::orchestrator::inference_generate::promotion::tests::{generation, owned};
         let inventory = load_inventory(db).await.unwrap();
@@ -2944,8 +2587,6 @@ machines:
         generation
     }
 
-    /// The operator confirms the profile Cairn rendered from generation
-    /// `g`'s claimed verification of its current draft.
     async fn confirm(db: &LocalDb) {
         db.execute(
             "UPDATE inference_generations SET profile_artifact_id = 'artifact',
@@ -3000,14 +2641,12 @@ machines:
             .unwrap()
             .unwrap();
         assert_eq!(bound.verification_id.as_deref(), Some(plan.id.as_str()));
-        // A repeated start returns the one claim.
         let again = begin(&db, "embed", &solo(), &Network::default(), "agent", 2)
             .await
             .unwrap();
         assert!(again.replayed);
         assert_eq!(again.id, plan.id);
         assert_eq!(load_verifications(&db).await.unwrap().len(), 1);
-        // Neither the draft nor its claim's deployment changes while it runs.
         let refused = edit(&db, "embed", "40960", "32768").await.unwrap_err();
         assert!(String::from(refused).contains(&format!("verification {} is running", plan.id)));
         let removed = crate::orchestrator::inference::delete_profile(&db, "embed").await;
@@ -3016,8 +2655,6 @@ machines:
         let fake = Fake::new(&db);
         *fake.kv_tokens.lock().unwrap() = 262_144;
         assert_eq!(run(&db, &fake, &plan).await.unwrap(), Outcome::Passed);
-        // The pass is a trial: it saves nothing, and its engine is kept for
-        // the profile card, its verification pin released.
         assert_eq!(
             fake.calls()[1..],
             [
@@ -3034,7 +2671,6 @@ machines:
             .unwrap()
             .unpromoted_profiles(&load_inventory(&db).await.unwrap())
             .contains("embed"));
-        // Confirming the profile rendered from that pass promotes it.
         confirm(&db).await;
         assert_eq!(
             promotion::settle(&db, &plan.id).await.unwrap().as_deref(),
@@ -3047,8 +2683,6 @@ machines:
             .unpromoted_profiles(&load_inventory(&db).await.unwrap())
             .contains("embed"));
 
-        // An edit loses the promotion for good: undoing it brings back the
-        // content, not the pass.
         edit(&db, "embed", "40960", "32768").await.unwrap();
         edit(&db, "embed", "32768", "40960").await.unwrap();
         assert_eq!(
@@ -3075,7 +2709,6 @@ machines:
                     .lock()
                     .unwrap()
                     .push(("out of memory".into(), FailureCause::Profile)),
-                // The engine answers its chat benchmark with an error.
                 _ => *fake.decide_only.lock().unwrap() = true,
             }
             let plan = begin(
@@ -3225,7 +2858,6 @@ machines:
 
         let db = seeded("inference-verify-final-start").await;
         own(&db, "embed").await;
-        // A deployment of the draft written by hand, as a stale one would be.
         write_inventory(
             &db,
             &Authoring::Patch {
@@ -3251,7 +2883,6 @@ machines:
             "{phase:?}"
         );
 
-        // The claim's own deployment starts.
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 3)
             .await
             .unwrap();
@@ -3260,7 +2891,6 @@ machines:
             .unwrap();
         launch(&db, &heads, &plan.deployment, 5).await.unwrap();
         assert_eq!(heads.starts(), vec![plan.deployment.to_string()]);
-        // The stale one still does not, while the claim runs.
         request(&db, &heads, "embed-box", Request::Start, 6)
             .await
             .unwrap();
@@ -3384,7 +3014,6 @@ machines:
         );
     }
 
-    /// A verification a load started, planned on `box`.
     async fn load_plan(db: &LocalDb, profile: &str) -> Planned {
         Planned {
             then_keep: Some("operator".into()),
@@ -3677,9 +3306,6 @@ machines:
         );
     }
 
-    /// An enrolled executor needs no machine record: its verification is
-    /// planned at the address its connection came from. A machine neither
-    /// recorded nor attached is refused before anything is written.
     #[tokio::test]
     async fn an_enrolled_executor_is_verified_where_it_connected_from() {
         let db = seeded("inference-verify-observed").await;
@@ -3729,11 +3355,6 @@ machines:
         );
     }
 
-    /// The live case: a verification still downloading its weights is
-    /// cancelled. It ends cancelled with the reason and records nothing it
-    /// did not measure, its deployment is unloaded and its pin gone, and the
-    /// pool takes another verification at once. A second cancel is refused,
-    /// naming how it ended.
     #[tokio::test]
     async fn a_verification_cancelled_mid_download_ends_and_frees_its_pool() {
         let db = seeded("inference-verify-cancel").await;
@@ -3797,7 +3418,6 @@ machines:
         );
     }
 
-    /// Cancelling one verification of a sequence ends the sequence.
     #[tokio::test]
     async fn a_cancel_ends_a_sequence_of_verifications() {
         let db = seeded("inference-verify-cancel-sequence").await;
@@ -3838,9 +3458,6 @@ machines:
         .build()
     }
 
-    /// Cancelling a run whose generation's draft is mid-download cancels that
-    /// verification through the live world: its pin is revoked, its row ends
-    /// cancelled naming why, and the pool takes another verification.
     #[tokio::test]
     async fn cancelling_a_run_cancels_its_verification_and_frees_the_pool() {
         let orch = orchestrator(seeded("inference-verify-run-cancel").await);
@@ -3850,8 +3467,6 @@ machines:
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
             .unwrap();
-        // Placement pinned it for the verification and its start is fetching
-        // weights.
         let fake = Fake::new(&db);
         fake.save_pin(plan.deployment.as_str(), &holder(&plan.id))
             .await;
@@ -3887,8 +3502,6 @@ machines:
         );
     }
 
-    /// Who may cancel: its requester, the generation's bound agent, the
-    /// requester of the run it verifies for, and the operator; nobody else.
     #[tokio::test]
     async fn only_its_requesters_and_the_operator_may_cancel_a_verification() {
         let db = seeded("inference-verify-may-cancel").await;
@@ -3947,15 +3560,12 @@ machines:
         );
     }
 
-    /// A fake whose engine reports a KV cache the served context fits in, as
-    /// a generated draft needs to pass.
     fn roomy(db: &LocalDb) -> Fake<'_> {
         let fake = Fake::new(db);
         *fake.kv_tokens.lock().unwrap() = 300_000;
         fake
     }
 
-    /// An operator's run wanting generation `g`'s draft loaded on `box`.
     async fn wanted(db: &LocalDb) -> i64 {
         db.query_one(
             "INSERT INTO inference_runs (model, pool_id, requested_by, generation_id, created_at, updated_at)
@@ -4062,8 +3672,6 @@ machines:
         let plan = begin(&db, "embed", &solo(), &Network::default(), "agent", 1)
             .await
             .unwrap();
-        // The generation ended while the trial ran: the gate no longer
-        // admits it as the card's trial.
         db.execute(
             "UPDATE inference_generations SET state = 'cancelled' WHERE id = 'g'",
             (),
@@ -4142,7 +3750,6 @@ machines:
         let inventory = load_inventory(&db).await.unwrap();
         let profile = inventory.profiles[&InferenceProfileId::from("embed")].clone();
         let mut other = deployment_on(&inventory, &profile, "embed-box".into(), &solo()).unwrap();
-        // Its port alone would not differ: a claim written again keeps it.
         other.api_path = "/v2".into();
         let mut records = Inventory::default();
         records.insert_deployment(other.clone());
@@ -4177,8 +3784,6 @@ machines:
             .await
             .unwrap();
         run(&db, &roomy(&db), &plan).await.unwrap();
-        // A crash that left the trial's pin holding the deployment: its pass
-        // saved nothing, so it is unloaded rather than handed to the run.
         save_pin(
             &db,
             &DeploymentId::from("embed-box"),
@@ -4192,7 +3797,6 @@ machines:
         )
         .await
         .unwrap();
-        // And a non-run verification's leftover pin.
         save_pin(
             &db,
             &DeploymentId::from("old"),

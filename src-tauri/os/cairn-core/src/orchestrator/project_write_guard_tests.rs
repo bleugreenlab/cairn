@@ -1,21 +1,6 @@
-//! Every function that plans a write into a project's library layer reaches
-//! the reviewed-branch guard.
-//!
-//! `Orchestrator::project_write` hands back the place a project library write
-//! lands, which for an in-tree project is the live checkout. The guard
-//! (`ensure_project_config_write_allowed`, applied to the plan's
-//! `reviewed_checkout`) is what keeps an agent from writing a versioned
-//! checkout's `.cairn/` directly, and it is called by each writer rather than
-//! by the plan. So this scans the crate's source: a function that calls
-//! `project_write(` must name the guard itself, or call a function in the same
-//! file that does. It checks reachability, not order; the invoke-route tests
-//! check that a refused write leaves the checkout unchanged.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Text whose presence in a body means it reaches the guard: the plan's
-/// guarded checkout, or the guard function under any of its names.
 const GUARD_TOKENS: &[&str] = &["reviewed_checkout", "_write_allowed("];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -39,8 +24,6 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-/// The byte length of a raw string literal (`r".."`, `r#".."#`, `br".."`)
-/// starting at `i`, if one does.
 fn raw_string_len(bytes: &[u8], i: usize) -> Option<usize> {
     if i > 0 && is_ident(bytes[i - 1]) {
         return None;
@@ -64,8 +47,6 @@ fn raw_string_len(bytes: &[u8], i: usize) -> Option<usize> {
     Some(j + 1 + body + close.len() - i)
 }
 
-/// The byte length of a char literal starting at the `'` at `i`, or `None`
-/// for a lifetime.
 fn char_literal_len(source: &str, i: usize) -> Option<usize> {
     let rest = &source[i + 1..];
     if let Some(escaped) = rest.strip_prefix('\\') {
@@ -77,8 +58,6 @@ fn char_literal_len(source: &str, i: usize) -> Option<usize> {
         .then(|| ch.len_utf8() + 2)
 }
 
-/// `source` with comments and string and char literals blanked to spaces, so
-/// their braces neither nest nor close and their words never match.
 fn code_only(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
@@ -114,15 +93,12 @@ fn code_only(source: &str) -> String {
     String::from_utf8(out).expect("blanking replaces whole literals and comments")
 }
 
-/// Each `fn` with a body in `code`, as its name and its braced body.
 fn functions(code: &str) -> Vec<(String, &str)> {
     let fn_name = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
     let bytes = code.as_bytes();
     let mut found = Vec::new();
     for caps in fn_name.captures_iter(code) {
         let start = caps.get(0).unwrap().end();
-        // The body opens at the first `{` outside the signature's parentheses
-        // and brackets; a `;` there first means a declaration with no body.
         let mut depth = 0i32;
         let mut open = None;
         for (k, &b) in bytes[start..].iter().enumerate() {
@@ -154,7 +130,6 @@ fn functions(code: &str) -> Vec<(String, &str)> {
     found
 }
 
-/// Whether `body` calls `name` (as a function or a method).
 fn calls(body: &str, name: &str) -> bool {
     body.match_indices(name).any(|(at, _)| {
         let before = at.checked_sub(1).map(|p| body.as_bytes()[p]);
@@ -162,8 +137,6 @@ fn calls(body: &str, name: &str) -> bool {
     })
 }
 
-/// How many functions in `source` plan a project library write, and the names
-/// of those that never reach the guard.
 fn unguarded_planners(source: &str) -> (usize, Vec<String>) {
     let code = code_only(source);
     let fns = functions(&code);
@@ -228,8 +201,6 @@ fn every_project_library_write_plan_reaches_the_reviewed_branch_guard() {
             unguarded.insert(relative, missing);
         }
     }
-    // Create, update, save-as-layer, delete and copy of a library item, the
-    // recipe duplicate and import, and the skill package install.
     assert!(
         planners >= 8,
         "the scan found {planners} functions calling project_write; it has stopped seeing them"

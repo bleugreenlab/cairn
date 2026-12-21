@@ -1,5 +1,3 @@
-//! Fail-closed fleet settings initialization and its existing operator hold.
-
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
@@ -55,8 +53,6 @@ fn load(
     }
 }
 
-/// An unreadable fleet is never an empty fleet. The caller may keep serving the
-/// UI while retrying this controlled load; admission remains closed meanwhile.
 pub fn load_authoritative(orch: &Orchestrator) -> Result<FleetConfig, String> {
     load(
         &orch.config_dir,
@@ -65,12 +61,7 @@ pub fn load_authoritative(orch: &Orchestrator) -> Result<FleetConfig, String> {
     )
 }
 
-/// Initialize admission for every host, including servers with no artifact
-/// plane or remote lifecycle manager. Failed loads do not block the UI and
-/// remain closed while one controlled retry loop owns recovery.
 pub fn start(orch: &Orchestrator) {
-    // Leases are read back from the database alongside the settings; until
-    // they are, admission stays closed (`DrainProjection::leases_loading`).
     super::leases::spawn(orch);
     if load_authoritative(orch).is_ok() {
         return;
@@ -131,11 +122,6 @@ impl HoldSource for InitializationSource {
     }
 }
 
-/// Register the fleet's load failure with the notification center, not a second
-/// drain or notice store. Weak ownership avoids retaining the orchestrator.
-/// Called while the orchestrator is built, before anything can have read the
-/// center through it, so the registration itself announces nothing; the
-/// source announces each load it observes.
 pub(crate) fn register(orch: &Orchestrator) {
     orch.hold_sources.register(Arc::new(InitializationSource {
         fleet: Arc::downgrade(&orch.fleet),
@@ -189,8 +175,8 @@ mod tests {
         tokio::task::yield_now().await;
         std::fs::write(temp.path().join("settings.yaml"), "buildSlots: {}\n").unwrap();
         assert!(cairn_config::settings::read_fleet_strict(temp.path()).is_ok());
-        // Advancing the clock makes the retry runnable, but does not guarantee
-        // that its task has completed before this task is scheduled again.
+        // WHY: advancing tokio's paused clock makes the retry runnable but does not guarantee its
+        // task completes before this task is scheduled again.
         let recovered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !orch.fleet.drain_projection_initialized() {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;

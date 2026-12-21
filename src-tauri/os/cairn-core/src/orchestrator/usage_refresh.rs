@@ -1,18 +1,3 @@
-//! Re-measuring a provider's usage on demand: the one path behind the
-//! Settings card's refresh button, the per-account usage refresh, and
-//! `cairn://models/accounts` `refresh_usage`. Spending an account's usage reset
-//! lives here too, as the one path behind an account row's `Use` and
-//! `cairn://models/accounts` `use_reset`.
-//!
-//! A Claude or Codex account is probed under the same single-flight
-//! reservation a background capture takes, its result is kept only if the
-//! credential it read was not rewritten meanwhile, and a kept measurement is
-//! persisted as the account's health, so every surface that reads usage agrees
-//! and the measurement survives a restart. An account measured in the last
-//! [`USAGE_FRESHNESS_FLOOR_SECS`] is answered from that measurement without a
-//! probe: single flight bounds concurrency, not rate, and a run looping on a
-//! refresh would otherwise send a stream of usage requests on a subscription.
-
 use std::time::Duration;
 
 use cairn_models::types::usage::{ProviderUsageResetResult, ProviderUsageSnapshot};
@@ -24,39 +9,26 @@ use crate::backends::opencode::collect_opencode_usage_snapshot;
 use crate::backends::openrouter::collect_openrouter_usage_snapshot;
 use crate::credentials::RoutedProvider;
 
-/// Hard ceiling for one refresh. Both the Claude PTY probe and the Codex
-/// app-server handshake can hang (a wedged child, a stalled read); without a
-/// backstop the caller never hears back.
+// WHY: the Claude PTY probe and the Codex app-server handshake can both hang, and
+// without a backstop the caller never hears back.
 pub const USAGE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How old an account's persisted measurement must be before a refresh probes
-/// it again.
 pub const USAGE_FRESHNESS_FLOOR_SECS: i64 = 60;
 
-/// What a refresh re-measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageRefreshTarget<'a> {
-    /// Every account in the provider's pool as `project_id` sees it.
     Pool { project_id: Option<&'a str> },
-    /// One account, or the provider's default account when `None`.
     Account(Option<&'a str>),
 }
 
-/// How a refresh answered for one account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageMeasurement {
-    /// Probed now. The snapshot may itself carry the probe's error.
     Probed,
-    /// Measured recently enough that it was not probed again.
     Fresh { age_secs: i64 },
-    /// Another measurement of this account was already running.
     AlreadyMeasuring,
-    /// Probed, but the credential was rewritten while the probe ran, so the
-    /// result was discarded.
     Discarded,
 }
 
-/// One account's answer.
 #[derive(Debug, Clone)]
 pub struct UsageRefresh {
     pub account_id: Option<String>,
@@ -64,7 +36,6 @@ pub struct UsageRefresh {
     pub measurement: UsageMeasurement,
 }
 
-/// What a backend with no provider-side allowance says when asked for one.
 pub fn unsupported_usage_snapshot(backend: &str) -> ProviderUsageSnapshot {
     match backend {
         "ollama" => ProviderUsageSnapshot::unsupported(
@@ -72,17 +43,13 @@ pub fn unsupported_usage_snapshot(backend: &str) -> ProviderUsageSnapshot {
             "ollama_usage",
             "Local models have no provider-side usage or cost.",
         ),
-        // Actual runs inference on hardware the user owns, and the relay
-        // exposes no quota endpoint (`/v1/usage` is a 404), so there is no
-        // budget to report. Counting local tokens and pricing them would invent
-        // a bill nobody is sending.
+        // WHY: Actual's relay exposes no quota endpoint (`/v1/usage` is a 404), and
+        // pricing local tokens would invent a bill nobody is sending.
         "actual" => ProviderUsageSnapshot::unsupported(
             "actual",
             "actual_usage",
             "Inference runs on hardware you own, so Actual reports no token budget or cost.",
         ),
-        // TypeSafe publishes no usage or balance endpoint; each decision
-        // reports its own input tokens instead.
         "typesafe" => ProviderUsageSnapshot::unsupported(
             "typesafe",
             "typesafe_usage",
@@ -108,9 +75,6 @@ fn timed_out(backend: &str) -> ProviderUsageSnapshot {
     )
 }
 
-/// Why a provider's account has no reset to spend here. Claude's limit resets
-/// and usage credits are redeemed only in claude.ai's own web or desktop UI;
-/// there is no API for them.
 pub fn usage_reset_unsupported(backend: &str) -> String {
     match backend {
         "claude" => "Claude has no reset API: limit resets and usage credits are redeemed only at https://claude.ai/settings/usage.".to_string(),
@@ -147,12 +111,6 @@ impl Orchestrator {
         });
     }
 
-    /// Spend one of `account_id`'s usage resets, and keep the usage the
-    /// provider reports after it as that account's measurement.
-    ///
-    /// The outcome is the provider's own word: `reset`, `alreadyRedeemed`,
-    /// `nothingToReset` or `noCredit`; `unsupported` for a provider with no
-    /// resets, and `error` when the attempt itself failed.
     pub async fn use_usage_reset(
         &self,
         backend: &str,
@@ -192,9 +150,6 @@ impl Orchestrator {
         result
     }
 
-    /// Re-measure a provider's usage now. Every result is recorded against the
-    /// account it belongs to and nothing else: one failed probe never hides the
-    /// capacity the others still report.
     pub async fn refresh_provider_usage(
         &self,
         backend: &str,
@@ -210,9 +165,6 @@ impl Orchestrator {
                 .collect(),
         };
 
-        // The metered HTTP providers report usage from Cairn's own recorded
-        // cost rather than a per-account child-process probe, so one call
-        // answers for the whole provider.
         if backend == "openrouter" || backend == "opencode-go" {
             let snapshot = if backend == "openrouter" {
                 collect_openrouter_usage_snapshot(self).await
@@ -325,8 +277,6 @@ impl Orchestrator {
         deadline: tokio::time::Instant,
     ) -> UsageRefresh {
         let backend = provider.backend();
-        // The default account is the first in the pool; with none at all
-        // there is nothing to reserve or persist, and the probe says so.
         let account_id = account_id.or_else(|| {
             self.provider_usage_pool(backend, None)
                 .accounts
@@ -359,9 +309,6 @@ impl Orchestrator {
             None
         };
 
-        // An explicit refresh is how an operator says they accepted the
-        // provider's terms. Admitted before the freshness floor, because the
-        // admission is the point of the refresh and the measurement is not.
         if provider == RoutedProvider::Claude {
             if let Err(error) = self.admit_terms_reprobe(&account_id) {
                 log::warn!("Failed to admit a terms re-probe for {account_id}: {error}");
@@ -437,10 +384,8 @@ impl Orchestrator {
             };
         }
 
-        // Orchestrator: Clone, so the probe owns what it needs and outlives
-        // this frame. On timeout the orphaned blocking task runs to completion,
-        // kills its own child, and releases the reservation; its result is
-        // dropped.
+        // WHY: on timeout the orphaned blocking task runs to completion, kills its own
+        // child, and releases the reservation; its result is dropped.
         let orch = self.clone();
         let probe_account = account_id.clone();
         let probe = tokio::task::spawn_blocking(move || {
@@ -461,8 +406,6 @@ impl Orchestrator {
             ),
             Err(_) => (timed_out(backend), None),
         };
-        // A failed probe takes the same path: it is recorded against the
-        // account it belongs to, and the health it last measured stands.
         let measurement = match self.apply_captured_account_usage_if_current(
             provider,
             &account_id,
@@ -483,7 +426,6 @@ impl Orchestrator {
         }
     }
 
-    /// The account's persisted measurement, if it is younger than the floor.
     fn fresh_measurement(
         &self,
         backend: &str,
@@ -507,8 +449,6 @@ impl Orchestrator {
         Some((age_secs, snapshot))
     }
 
-    /// What is already known about an account: its live snapshot, else its
-    /// persisted health.
     fn current_measurement(
         &self,
         backend: &str,
@@ -527,8 +467,6 @@ impl Orchestrator {
     }
 }
 
-/// An account's persisted health as a snapshot, for a caller that asked for
-/// one and was answered without a probe.
 fn health_snapshot(
     backend: &str,
     health: crate::credentials::ProviderAccountHealth,
@@ -548,7 +486,6 @@ fn health_snapshot(
     }
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -562,21 +499,16 @@ pub mod testing {
     use std::path::Path;
     use std::sync::Arc;
 
-    /// An orchestrator over the database and configuration under `root`, so a
-    /// second one built over the same root is a restart.
     pub async fn orchestrator_at(root: &Path, homes: &TempHomes) -> Orchestrator {
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let db = LocalDb::open_migrated_for_test(root.join("orch.db"))
             .await
             .unwrap();
-        // The search index is not what a restart has to keep, and the first
-        // orchestrator's writer may still hold its lock.
         let search = Arc::new(
             SearchIndex::open_or_create(root.join(format!("search-{}", uuid::Uuid::new_v4())))
                 .unwrap(),
         );
-        // Loaded from disk the way the runtime starts.
         let credentials = crate::credentials::store::load_credential_store(&config_dir)
             .ok()
             .flatten();
@@ -647,8 +579,6 @@ mod tests {
 
     use cairn_models::subscription::testing::TempHomes;
 
-    /// An account measured within the floor answers from that measurement
-    /// without another provider request.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fresh_measurement_is_not_re_probed() {
         let root = tempfile::tempdir().unwrap().keep();
@@ -670,7 +600,6 @@ mod tests {
         ));
         assert_eq!(again[0].snapshot.windows.len(), 1);
     }
-    /// An account already being measured is not probed a second time.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_held_reservation_reports_already_measuring() {
         let root = tempfile::tempdir().unwrap().keep();
@@ -691,8 +620,6 @@ mod tests {
         assert_eq!(refreshed[0].measurement, UsageMeasurement::AlreadyMeasuring);
         assert_eq!(homes.probe_count(), 0);
     }
-    /// A measurement that crossed a credential rewrite is discarded rather
-    /// than recorded against the new credential.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_crossed_credential_generation_is_discarded() {
         let root = tempfile::tempdir().unwrap().keep();

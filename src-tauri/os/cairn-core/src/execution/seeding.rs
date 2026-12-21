@@ -1,26 +1,3 @@
-//! Launch-time seeded nodes: an agent node whose finished output the launch
-//! supplies, so the node is recorded as complete without running.
-//!
-//! A seeded node carries exactly the facts a node that ran to completion leaves
-//! behind, and nothing downstream can tell the two apart:
-//!
-//! - one work turn in `complete` state. Job status is never written by hand:
-//!   the projection derives it from turns and artifacts, and the sweep would
-//!   re-derive a hand-written `complete` back to a launchable `pending`. The
-//!   seed is refused unless that same projection derives `Complete`.
-//! - its terminal artifact, validated against the node's own output contract
-//!   and stored confirmed through the ordinary version-chain insert, carrying
-//!   the commit it was written against as its provenance.
-//!
-//! Consumers resolve that artifact through the same input path as any other
-//! producer's, so the prompt a downstream node launches with is the one a
-//! model-run producer would have handed it. The turn's `seeded` start reason
-//! is the one difference, and it lives on the job's record (where an audit
-//! reads it), never in anything a consumer's prompt renders.
-//!
-//! Seeds are applied in the transaction that creates the execution's jobs, so
-//! there is no moment at which a seeded node is a pending, launchable job.
-
 use cairn_common::ids;
 use cairn_db::turso::params;
 use serde::Deserialize;
@@ -31,24 +8,15 @@ use crate::models::{
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
-/// A node a launch records as already complete, with the output it produced.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SeededNode {
-    /// The node's URI segment (`planner` in `cairn://p/KEY/1/1/planner`). The
-    /// recipe's own node ids are minted afresh for every snapshot, so the
-    /// segment is the one name a caller can know before launching.
     pub node: String,
-    /// The node's terminal artifact, as the node would have written it.
     pub output: serde_json::Value,
-    /// The commit the output was written against: what a node that ran records
-    /// from its branch head. Without it the artifact carries unknown
-    /// provenance, as a branchless writer's does.
     #[serde(default)]
     pub written_at_commit: Option<String>,
 }
 
-/// A seed resolved against the snapshot it is applied to.
 #[derive(Debug, Clone)]
 struct CheckedSeed {
     segment: String,
@@ -162,8 +130,6 @@ async fn check_seeds(
     Ok(checked)
 }
 
-/// Refuse seeds a launch of `recipe_id` could not apply, before anything is
-/// filed, so a refused seed never leaves an execution behind.
 pub async fn check_seeds_for_launch(
     orch: &Orchestrator,
     project_id: &str,
@@ -181,10 +147,6 @@ pub async fn check_seeds_for_launch(
     check_seeds(orch, &db, &snapshot, seeds).await.map(|_| ())
 }
 
-/// Create an execution's jobs with `seeds` already complete.
-///
-/// The seeds are checked again against the stored snapshot (the one advancement
-/// will read), and applied in the same transaction that creates the jobs.
 pub async fn create_jobs_for_execution_seeded(
     orch: &Orchestrator,
     execution_id: &str,
@@ -290,7 +252,6 @@ async fn apply_seed_conn(
         ],
     )
     .await?;
-    // The seeded turn is already complete and now heads the job, so nothing is running.
     let _ = cairn_db::stored_status::jobs::set_head_turn(
         conn,
         &job_id,
@@ -320,8 +281,8 @@ async fn apply_seed_conn(
             seed.segment
         )));
     }
-    // Derivation does not store its answer; the sweep does, through this same write. Storing it
-    // here keeps the row's status the derived one from the moment the transaction commits.
+    // WHY: derivation stores nothing; storing here makes the row's status the
+    // derived one from the moment the transaction commits.
     cairn_workflow::advancement::recompute::write_job_status(
         conn,
         &job_id,
@@ -383,9 +344,6 @@ mod tests {
         include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
     const WRITTEN: &str = "1caebad4b6e8f2ef02c8d03a9105b8b4a1db157f";
 
-    /// The bundled `build` recipe as one fixed snapshot, so two databases
-    /// built from it share node ids and their prompts can be compared byte for
-    /// byte.
     fn build_snapshot() -> ExecutionSnapshot {
         let recipe = RecipeFile::from_yaml(BUILD_YAML)
             .expect("bundled recipe parses")
@@ -512,11 +470,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The seeded Planner hands the Builder exactly what a Planner that ran and
-    /// had its plan confirmed would: the same input resolution produces the
-    /// same launch text, so a replay that seeds the plan is the production
-    /// handoff and not a reconstruction of it. Only the turn's start reason
-    /// tells the two apart.
     #[tokio::test]
     async fn a_seeded_planner_hands_the_builder_what_a_model_run_planner_would() {
         let snapshot = build_snapshot();
@@ -535,8 +488,6 @@ mod tests {
         .await
         .unwrap();
 
-        // A Planner that ran: its completed work turn and its plan, confirmed
-        // by the operator, written at its branch head.
         let (ran_orch, ran_db) = home(&snapshot).await;
         crate::execution::recipe::create_jobs_for_execution(&ran_orch, "e-1")
             .await
@@ -557,7 +508,6 @@ mod tests {
                         conn, &job_id, "plan", "plan", &data, true, Some(WRITTEN), None,
                     )
                     .await?;
-                    // What the sweep does once that turn ends: derive, then store.
                     let derived =
                         cairn_workflow::advancement::recompute_job_status_conn(conn, &job_id)
                             .await?;

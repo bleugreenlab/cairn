@@ -28,7 +28,6 @@ fn snapshot(yaml: &str) -> ExecutionSnapshot {
     )
 }
 
-/// What a base-target launch does to a graph: its PR nodes are pruned.
 fn pruned(mut snapshot: ExecutionSnapshot) -> ExecutionSnapshot {
     let pr: Vec<String> = snapshot
         .recipe
@@ -50,8 +49,6 @@ const REPORT: &str =
 const BUILD: &str = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/build.yaml");
 const CHORE: &str = include_str!("../../../cairn-domain/tests/fixtures/legacy-recipes/chore.yaml");
 
-/// Shape, not name, decides: the bundled report qualifies, and so does any
-/// recipe of the same shape under other names.
 fn agent_id(snapshot: &ExecutionSnapshot) -> Option<String> {
     snapshot
         .recipe
@@ -79,9 +76,6 @@ fn a_lone_agent_ending_in_a_report_is_paced_whatever_it_is_called() {
     .is_some());
 }
 
-/// Shipping work is never paced, and pruning a PR for a base-target launch
-/// does not make it so: a chore has no report, and a build still has two
-/// agents.
 #[test]
 fn shipping_graphs_stay_ordinary_with_or_without_their_pr() {
     for yaml in [BUILD, CHORE] {
@@ -90,8 +84,6 @@ fn shipping_graphs_stay_ordinary_with_or_without_their_pr() {
     }
 }
 
-/// A node that can do anything beyond the agent's own work keeps the graph
-/// ordinary, even when the agent still ends in a report.
 #[test]
 fn an_action_or_routing_node_keeps_a_report_ordinary() {
     let mut with_action = snapshot(REPORT);
@@ -153,42 +145,30 @@ fn health(windows: Vec<ProviderUsageWindow>, measured_ago: i64) -> ProviderAccou
     }
 }
 
-/// Half the week gone and a fifth of it spent projects well over half unused:
-/// behind. The same week with most of it spent is on pace.
 #[test]
 fn an_account_is_behind_when_its_debited_week_still_projects_unused() {
     let behind = pace_reading(&health(vec![weekly(20.0, 84)], 60), None, NOW).unwrap();
     assert_eq!(behind.resets_at, NOW + 84 * HOUR);
     assert!(!behind.late);
-    // 22% used over 84h burns to 44% by reset: 56% unused.
     assert!((behind.projected_unused - 56.0).abs() < 0.01, "{behind:?}");
 
     let ahead = pace_reading(&health(vec![weekly(49.0, 84)], 60), None, NOW).unwrap_err();
     assert!(matches!(ahead, Refusal::Ahead { .. }), "{ahead:?}");
 }
 
-/// The margin is strict and the debit counts: an account that would leave
-/// exactly the target unused, or only clears it before the debit, is on pace.
 #[test]
 fn the_target_is_strict_and_judged_after_the_debit() {
-    // Without the 2-point debit, 47.4% used at half-time projects 5.2%
-    // unused; with it, 49.4% projects 1.2%.
     let refused = pace_reading(&health(vec![weekly(47.4, 84)], 60), None, NOW).unwrap_err();
     assert!(matches!(refused, Refusal::Ahead { projected_unused } if projected_unused < 5.0));
 }
 
-/// In the last six hours the debit doubles and the start is marked late.
 #[test]
 fn the_last_slice_of_a_week_takes_the_larger_debit() {
-    // 162h elapsed of 168; 80% used. Debit 4: 84% used, burn 84/162 per hour,
-    // 6h left: 16 - 3.11 = 12.9% unused.
     let late = pace_reading(&health(vec![weekly(80.0, 6)], 60), None, NOW).unwrap();
     assert!(late.late);
     assert!((late.projected_unused - 12.888).abs() < 0.01, "{late:?}");
 }
 
-/// Readings that cannot speak for the account now refuse rather than guess:
-/// too old, never measured, blocked, held, or with no live account-wide week.
 #[test]
 fn stale_missing_blocked_and_weekless_readings_refuse() {
     let week = || vec![weekly(10.0, 84)];
@@ -238,9 +218,6 @@ fn stale_missing_blocked_and_weekless_readings_refuse() {
     );
 }
 
-/// A session window never sets pace, but a model-scoped week that applies
-/// does: the tightest projection binds. A scoped week for another model is
-/// not this launch's limit.
 #[test]
 fn a_scoped_week_binds_only_the_model_it_names() {
     let windows = vec![
@@ -261,7 +238,6 @@ fn a_scoped_week_binds_only_the_model_it_names() {
     ));
 }
 
-/// Codex reports its week as a seven-day rolling window.
 #[test]
 fn a_seven_day_rolling_window_is_a_week() {
     let codex = health(
@@ -277,7 +253,6 @@ fn a_seven_day_rolling_window_is_a_week() {
     assert!(pace_reading(&codex, None, NOW).is_ok());
 }
 
-/// Seconds of reset jitter are the same week; a replacement days away is not.
 #[test]
 fn reset_jitter_is_the_same_week_and_a_replacement_is_not() {
     let reset = NOW + 84 * HOUR;
@@ -286,8 +261,6 @@ fn reset_jitter_is_the_same_week_and_a_replacement_is_not() {
     assert!(!same_window(Some(reset), Some(reset + 2 * 24 * HOUR)));
 }
 
-// Persist caps without scheduling the production settlement: fixture tests
-// decide when to read the queue or run its effects.
 fn set_queue_caps(orch: &Orchestrator, seats: Option<i32>, paced: Option<i32>) {
     crate::config::settings::update_settings(
         &orch.config_dir,
@@ -308,9 +281,6 @@ fn set_queue_caps(orch: &Orchestrator, seats: Option<i32>, paced: Option<i32>) {
     }
 }
 
-/// A one-seat queue held by running work, a report execution behind it with a
-/// queued launch on a session pinned to `account`, and `account` measured at
-/// the clock's now with `used` percent of a week half gone.
 async fn paced_fixture(used: f64) -> (Orchestrator, String) {
     use crate::execution::queue::testing::{seed_project, seed_stored_status};
     let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
@@ -362,8 +332,6 @@ async fn paced_fixture(used: f64) -> (Orchestrator, String) {
     (orch, account)
 }
 
-/// Record `account`'s weekly reading, half the week gone, measured `ago`
-/// seconds before the orchestrator's clock.
 fn measure(orch: &Orchestrator, account: &str, used: f64, ago: i64) {
     let now = orch.services.clock.now();
     let mut store = orch.get_credential_store().unwrap();
@@ -395,9 +363,6 @@ async fn grant_of(orch: &Orchestrator, execution: &str) -> Option<Grant> {
         .map(|json| serde_json::from_str(&json).unwrap())
 }
 
-/// Behind pace on a full line: the report runs above the seat without taking
-/// it, is never displaced, and its delivery is fenced on its own account.
-/// The turn it delivers carries the paced origin, which publication refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delivery() {
     let (orch, account) = paced_fixture(10.0).await;
@@ -418,7 +383,6 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
     assert_eq!(boundary, None, "a paced entry is not displaced");
     drop(_lock);
 
-    // Account substitution between preparation and delivery is refused.
     let refused = crate::execution::queue::paced_delivery_fence(
         &orch,
         "report",
@@ -436,7 +400,6 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
     );
     assert!(!run_paced_origin(&orch, "r-report").await.unwrap());
 
-    // A later settle may grant it again, after the refusal's cool-down.
     orch.db
         .local
         .execute(
@@ -463,8 +426,6 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
     .unwrap();
     assert_eq!(admitted, Admitted::Paced);
     assert!(run_paced_origin(&orch, "r-report").await.unwrap());
-    // The paced run may not publish; the operator (no run) and an ordinary
-    // run acting on the same job may.
     assert_eq!(
         refuse_paced_actor(&orch, Some("r-report"))
             .await
@@ -473,8 +434,6 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
     );
     refuse_paced_actor(&orch, None).await.unwrap();
     refuse_paced_actor(&orch, Some("r-busy")).await.unwrap();
-    // The stamp is the turn's, so the queue seating the execution later does
-    // not clear it.
     orch.db
         .local
         .execute(
@@ -486,9 +445,6 @@ async fn a_behind_account_paces_a_report_above_a_full_line_and_fences_its_delive
     assert!(run_paced_origin(&orch, "r-report").await.unwrap());
 }
 
-/// With the root already running on its grant and pacing turned off, the
-/// root drains but a new task launch is held at the gate like any unseated
-/// work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_task_start_is_held_once_its_parents_grant_is_out_of_bound() {
     let (orch, _) = paced_fixture(10.0).await;
@@ -523,8 +479,6 @@ async fn a_new_task_start_is_held_once_its_parents_grant_is_out_of_bound() {
     );
 }
 
-// Check the persisted row without a queue read, which would itself rejudge
-// the grant before the delivery fence sees it.
 async fn assert_report_granted_without_seat(orch: &Orchestrator) {
     let unseated = orch
         .db
@@ -539,8 +493,6 @@ async fn assert_report_granted_without_seat(orch: &Orchestrator) {
     assert_eq!(unseated, Some(1), "the listed report needs its grant");
 }
 
-/// A delivery waits out a lane, then meets an aged reading or a bound of
-/// zero: the fence refuses and revokes the still-present grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_paced_delivery_is_refused_when_its_reading_ages_or_pacing_stops() {
     for stop_pacing in [false, true] {
@@ -603,8 +555,6 @@ async fn settlement_revokes_a_stale_grant_before_the_delivery_fence() {
     assert_eq!(stamp_of(&orch, "t-report").await, None);
 }
 
-/// An account on pace grants nothing, and the report waits for a seat like
-/// any other entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_account_on_pace_leaves_the_report_queued() {
     let (orch, _) = paced_fixture(60.0).await;
@@ -615,7 +565,6 @@ async fn an_account_on_pace_leaves_the_report_queued() {
     assert_eq!(grant_of(&orch, "report").await, None);
 }
 
-/// Task `job`, spawned by parent turn `filed_by` as its delegated packet records.
 async fn file_task(orch: &Orchestrator, job: &str, filed_by: &str) {
     orch.db
         .local
@@ -644,13 +593,10 @@ async fn fence_task(orch: &Orchestrator, job: &str, account: &str) -> Result<Adm
     crate::execution::queue::paced_delivery_fence(orch, "report", job, None, Some(account)).await
 }
 
-/// A task runs on the exact grant its parent ran on: not on a grant its
-/// parent never held when it filed the task, and not on a replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
     let (orch, account) = paced_fixture(10.0).await;
     crate::execution::queue::read(&orch).await.unwrap();
-    // An earlier turn of the parent that ran on no grant files a task.
     orch.db
         .local
         .execute_script(
@@ -661,7 +607,6 @@ async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
         .unwrap();
     file_task(&orch, "j-ordinary-child", "t-ordinary").await;
 
-    // The parent's turn runs on the grant; a task it files inherits it.
     let admitted = crate::execution::queue::paced_delivery_fence(
         &orch,
         "report",
@@ -677,14 +622,10 @@ async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
         fence_task(&orch, "j-child", &account).await.unwrap(),
         Admitted::Paced
     );
-    // Against the same live grant, after the stamp: the ordinary child is
-    // still refused, because the turn that filed it never ran on the grant.
     assert!(fence_task(&orch, "j-ordinary-child", &account)
         .await
         .is_err());
 
-    // The grant is revoked and the execution granted afresh: the child of the
-    // old grant does not ride the new one.
     assert!(crate::execution::queue::paced_delivery_fence(
         &orch,
         "report",
@@ -708,8 +649,6 @@ async fn a_task_starts_only_on_the_grant_its_parent_ran_on() {
     assert!(fence_task(&orch, "j-child", &account).await.is_err());
 }
 
-/// A continuation admitted only on a grant says so, and takes durable
-/// admission; one unseated with no grant is held, never read as ordinary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_continuation_is_paced_only_on_a_live_grant_and_held_without_one() {
     let (orch, _) = paced_fixture(10.0).await;
@@ -731,9 +670,6 @@ async fn a_continuation_is_paced_only_on_a_live_grant_and_held_without_one() {
     assert!(held.starts_with("Queued"), "{held}");
 }
 
-/// A prepared turn refused at promotion and promoted again on a fresh grant
-/// records the grant it is delivered on, not the revoked one; delivered on a
-/// seat, it records none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_requeued_turn_records_the_grant_it_is_finally_delivered_on() {
     let (orch, account) = paced_fixture(10.0).await;
@@ -765,7 +701,6 @@ async fn a_requeued_turn_records_the_grant_it_is_finally_delivered_on() {
         Some(first.as_str())
     );
 
-    // Refused at promotion: the grant is revoked, the turn stays undelivered.
     assert!(fence("another".into()).await.is_err());
     db.execute_script(
         "UPDATE run_queue SET paced_note = NULL, paced_note_at = NULL;
@@ -784,7 +719,6 @@ async fn a_requeued_turn_records_the_grant_it_is_finally_delivered_on() {
         "the final claim records the grant it delivers on"
     );
 
-    // Seated before delivery, it carries no paced origin.
     db.execute(
         "UPDATE run_queue SET paced_grant = NULL, seat_place = 1",
         (),
@@ -795,9 +729,6 @@ async fn a_requeued_turn_records_the_grant_it_is_finally_delivered_on() {
     assert_eq!(stamp_of(&orch, "t-next").await, None);
 }
 
-/// The claim runs only while the queue's admission stands, under the queue
-/// lock: a revocation that lands first leaves it unclaimed, and one after it
-/// finds the turn already claimed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_runs_only_while_the_paced_admission_stands() {
     let (orch, account) = paced_fixture(10.0).await;
@@ -825,7 +756,6 @@ async fn a_claim_runs_only_while_the_paced_admission_stands() {
         (true, true),
         "admitted: the claim runs"
     );
-    // Parked before the claim: nothing is claimed.
     orch.db
         .local
         .execute(
@@ -839,7 +769,6 @@ async fn a_claim_runs_only_while_the_paced_admission_stands() {
         (false, false),
         "a park before the claim leaves it unclaimed"
     );
-    // Unparked but the grant revoked before the claim: nothing is claimed.
     orch.db
         .local
         .execute(
@@ -855,15 +784,11 @@ async fn a_claim_runs_only_while_the_paced_admission_stands() {
     );
 }
 
-/// Winning a seat stops a grant admitting new turns, but not counting: the
-/// turn it admitted still spends on its account, so another report on that
-/// account waits until it drains, and then for a reading taken after.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reseated_grant_counts_until_its_turns_drain() {
     let (orch, account) = paced_fixture(10.0).await;
     let db = orch.db.local.clone();
     crate::execution::queue::read(&orch).await.unwrap();
-    // The report's turn is admitted on its grant and runs.
     db.execute_script(
         "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,updated_at)
            VALUES('t-live','s-report','r-report','j-report',2,'pending','follow_up',2,2);",
@@ -880,7 +805,6 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     .await
     .unwrap();
     assert_eq!(admitted, Admitted::Paced);
-    // A second report behind it, on the same account.
     db.execute_script(format!(
         "UPDATE turns SET state = 'running' WHERE id = 't-live';
          UPDATE jobs SET current_turn_id = 't-live', status = 'running' WHERE id = 'j-report';
@@ -903,7 +827,6 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
     .await
     .unwrap();
     crate::execution::queue::testing::seed_stored_status(&db).await;
-    // The running work is parked, so the report takes the one seat.
     db.execute(
         "UPDATE run_queue SET parked_at = 1 WHERE execution_id = 'busy'",
         (),
@@ -918,13 +841,10 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
         grant_of(&orch, "report").await.is_some(),
         "the grant counts while its turn runs"
     );
-    // A fresh reading does not let a second report onto the occupied account.
     measure(&orch, &account, 10.0, 0);
     crate::execution::queue::read(&orch).await.unwrap();
     assert_eq!(grant_of(&orch, "report2").await, None, "account occupied");
 
-    // The turn drains: the grant is released and the drain recorded, so a
-    // reading from before it does not admit the next report.
     db.execute_script(
         "UPDATE turns SET state = 'complete' WHERE id = 't-live';
          UPDATE run_queue SET paced_note = NULL, paced_note_at = NULL;",
@@ -946,7 +866,6 @@ async fn a_reseated_grant_counts_until_its_turns_drain() {
         "a reading no newer than the drain"
     );
 
-    // A reading taken after the drain admits it.
     db.execute_script(
         "UPDATE paced_account_drains SET drained_at = drained_at - 100;
          UPDATE run_queue SET paced_note = NULL, paced_note_at = NULL;",
@@ -970,9 +889,6 @@ async fn note_of(orch: &Orchestrator, execution: &str) -> (Option<String>, Optio
         .unwrap_or_default()
 }
 
-/// The fixture's report moved onto `backend`, which it selected at launch and
-/// whose session holds no account. Its Claude account stays behind pace, so a
-/// grant would be given if the backend drew on it.
 async fn report_on(orch: &Orchestrator, backend: &str) {
     let selection = serde_json::json!({ "chosen": { "backend": backend, "model": "m" } });
     orch.db
@@ -985,9 +901,6 @@ async fn report_on(orch: &Orchestrator, backend: &str) {
         .unwrap();
 }
 
-/// Work on a backend with no subscription is never paced, whatever the Claude
-/// account behind pace could take: it waits for a seat, the note says why,
-/// and the delivery fence finds no grant to refuse it on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn work_on_a_backend_without_a_subscription_is_never_paced() {
     let backend = "openrouter";
@@ -1007,7 +920,6 @@ async fn work_on_a_backend_without_a_subscription_is_never_paced() {
         )
     );
 
-    // Within the cool-down a settle leaves the note as it is.
     orch.db
         .local
         .execute(
@@ -1034,9 +946,6 @@ async fn work_on_a_backend_without_a_subscription_is_never_paced() {
     );
 }
 
-/// A cold start with nothing stored is paced on what its launch would choose:
-/// pinned to an OpenRouter model it waits for a seat, pinned to Claude it is
-/// granted unbound so its held launch reaches the point that picks an account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_start_is_paced_on_the_backend_its_launch_would_choose() {
     let (orch, _) = paced_fixture(10.0).await;
@@ -1067,10 +976,6 @@ async fn a_cold_start_is_paced_on_the_backend_its_launch_would_choose() {
     assert_eq!(grant.account_id, None, "unbound until its launch pins one");
 }
 
-/// An unbound grant stored for work that runs on a backend with no
-/// subscription is released at the next settle, before its launch is driven
-/// onto a refusal: whether the backend is stored, or only what its cold
-/// launch would choose.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stored_unbound_grant_for_unsubscribed_work_is_revoked() {
     let backend = "openrouter";

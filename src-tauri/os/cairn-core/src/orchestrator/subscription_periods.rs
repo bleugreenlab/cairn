@@ -1,13 +1,3 @@
-//! Keeping `subscription_periods` in step with the credential store.
-//!
-//! The credential lifecycle calls [`Orchestrator::reconcile_subscription_periods`]
-//! after every change that can move an account's plan: an account added or
-//! removed, a sign-in recorded, a credential rotated (a new ChatGPT id token
-//! can name a new plan), Claude profile metadata measured with usage, a plan
-//! chosen, a rename. Startup calls it too, which
-//! is how accounts that predate the table get their first period, backdated
-//! to when each was added.
-
 use std::sync::{Arc, Mutex};
 
 use cairn_analytics::subscriptions::{reconcile_periods, HeldSubscription};
@@ -16,12 +6,8 @@ use cairn_models::types::subscription::{resolve, settle, SubscriptionProvider};
 
 use super::Orchestrator;
 
-/// What the store held when periods were last reconciled, so a lifecycle
-/// event that moved no plan costs no database write.
 pub(crate) type ReconciledSubscriptions = Arc<Mutex<Option<Vec<HeldSubscription>>>>;
 
-/// Every subscription account in `store`, with the plan it holds now.
-/// Project-private accounts are included: the workspace pays for them too.
 pub(crate) fn held_subscriptions(store: &CredentialStore) -> Vec<HeldSubscription> {
     store
         .accounts
@@ -83,10 +69,6 @@ impl Orchestrator {
         self.emit_config_changed();
     }
 
-    /// Bring `subscription_periods` in line with what the store holds now.
-    /// Never the reason a lifecycle step fails: a write that does not land is
-    /// logged and retried by the next call, since the memo is only advanced
-    /// on success.
     pub(crate) fn reconcile_subscription_periods(&self) {
         let Ok(mut reconciled) = self.reconciled_subscriptions.lock() else {
             return;
@@ -97,8 +79,6 @@ impl Orchestrator {
                 return;
             };
             if let Some(store) = guard.as_mut() {
-                // A choice the plan outgrew is dropped first, so no period opens
-                // on it.
                 if store.clear_stale_plan_choices() {
                     if let Err(error) = self.credential_store.persist_locked(store) {
                         log::warn!("Could not drop stale plan choices: {error}");
@@ -351,8 +331,6 @@ mod tests {
             }]
         );
 
-        // Model the publication boundary, not the private provider probe:
-        // persist the metadata it read, then call the real host hook.
         let update_metadata = || {
             ModelHost::store(&orch)
                 .update(|store| {
@@ -397,7 +375,6 @@ mod tests {
             }
         );
 
-        // A successful read publishes even when the provider reports the same plan.
         update_metadata();
         ModelHost::credentials_published(&orch);
         ModelHost::credentials_published(&orch);

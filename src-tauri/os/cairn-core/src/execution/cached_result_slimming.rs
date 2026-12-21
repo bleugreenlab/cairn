@@ -1,22 +1,3 @@
-//! The one-time rewrite that brings `check_result_cache` rows earlier builds
-//! stored down to the shape every writer now stores: the structured result
-//! without its plain passes ([`without_plain_passes`]).
-//!
-//! Those rows held one entry per test, passes included: 12.7 GB of the column
-//! on the 11-27 store, a `rust-tests` row about 4 MB. The walk goes by rowid a
-//! few rows a page. Each page is one short write that compare-and-swaps every
-//! row on the exact text it read, so a row a check rewrote in between keeps
-//! what its writer stored, which is already the slim shape. The cursor and the
-//! count advance in that same write; `cached_result_slimming_state` holds them,
-//! so a restart resumes rather than rescans, and its `completed_at` makes every
-//! later start a single read. The logical log is folded by the shared rule as
-//! the walk goes, and it rests between pages so the writer stays free for the
-//! work it serves.
-//!
-//! Nothing waits on it: an unrewritten row reads exactly as before, its
-//! passing entries still present and unread. The freed pages stay inside the
-//! database file until the operator next compacts it.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,15 +8,12 @@ use cairn_core_base::storage::{
     fold_if_due, DbError, DbResult, FoldTally, LocalDb, RowExt, FOLD_AT_LOG_BYTES,
 };
 
-/// How much of the walk one call does.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SlimmingBudget {
-    /// Rows read a page. A row from before the change runs to about 4 MB, so
-    /// this bounds the text one page holds in memory and binds into its write.
+    // WHY: a pre-slimming row runs to about 4 MB, so this bounds the text one page holds in memory
+    // and binds into its write.
     pub page_rows: usize,
-    /// Pages one call walks before it stops; `None` walks to the end.
     pub pages: Option<usize>,
-    /// Rest after each page.
     pub pause: Duration,
 }
 
@@ -47,30 +25,23 @@ impl SlimmingBudget {
     };
 }
 
-/// What one [`slim_cached_results`] call did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SlimmingReport {
     pub rows_read: usize,
     pub rewritten: usize,
-    /// Rows a writer changed between this walk's read and its write.
     pub contended: usize,
-    /// Sizes of the rewritten rows' results, before and after.
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub folds: usize,
-    /// The walk has reached the end, in this call or an earlier one.
     pub completed: bool,
 }
 
-/// One row's rewrite: the text read, and what replaces it.
 struct Rewrite {
     rowid: i64,
     read: String,
     slim: String,
 }
 
-/// Rewrites written and rows contended on one page, with the written rows'
-/// sizes before and after.
 #[derive(Default)]
 struct PageWrite {
     written: usize,
@@ -79,8 +50,6 @@ struct PageWrite {
     bytes_after: u64,
 }
 
-/// Walk `check_result_cache` from where the last call stopped, rewriting
-/// every row whose stored result still carries plain passes, within `budget`.
 pub(crate) async fn slim_cached_results(
     db: &LocalDb,
     budget: SlimmingBudget,
@@ -139,7 +108,6 @@ pub(crate) async fn slim_cached_results(
     Ok(report)
 }
 
-/// Up to `rows` rows past rowid `after` that hold a stored result.
 async fn read_page(db: &LocalDb, after: i64, rows: usize) -> DbResult<Vec<(i64, String)>> {
     db.read(|conn| {
         Box::pin(async move {
@@ -161,8 +129,6 @@ async fn read_page(db: &LocalDb, after: i64, rows: usize) -> DbResult<Vec<(i64, 
     .await
 }
 
-/// Apply one page's rewrites and move the cursor to `cursor`, in one write.
-/// A row whose text no longer matches what the page read is left alone.
 async fn write_page(db: &LocalDb, rewrites: Arc<Vec<Rewrite>>, cursor: i64) -> DbResult<PageWrite> {
     db.write(|conn| {
         let rewrites = rewrites.clone();
@@ -223,11 +189,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Rows an earlier build stored with every passing test are rewritten to
-    /// counts and non-passes, a page at a time: a call stops at its page budget
-    /// with the rest untouched, the next resumes from the recorded cursor, and
-    /// once the walk reaches the end a start does nothing. A result with no
-    /// per-test list and one that is not JSON are left exactly as they were.
     #[tokio::test]
     async fn the_walk_slims_earlier_rows_stops_at_its_budget_and_resumes() {
         let db = cache_db().await;
@@ -313,8 +274,6 @@ mod tests {
         );
     }
 
-    /// A row a check rewrote between the walk's read and its write keeps what
-    /// the check stored.
     #[tokio::test]
     async fn a_row_changed_under_the_walk_is_left_to_its_writer() {
         let db = cache_db().await;

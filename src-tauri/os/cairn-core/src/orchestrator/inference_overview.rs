@@ -1,21 +1,3 @@
-//! The Inference page's one seam: everything it shows, as [`InferenceOverview`]
-//! and [`RunningDetail`], and every operation it offers, as the named actions
-//! below. The desktop commands call these and nothing else, and each action
-//! goes through the same function the `cairn://inference` writes do, so the
-//! page and an agent change a pool the same way.
-//!
-//! The overview is read from placement's view of local models
-//! ([`crate::fleet::models::view`]: the detected pools with their link, warm
-//! model and windows, the residents and their pins, where each deployment may
-//! run, and the requests), the inventory, the act side's phases and load
-//! history, the fleet's executor health, and the engines' live metrics. Its
-//! actions are placement's doors.
-//!
-//! A machine's memory is its discrete GPUs' VRAM when it has any, otherwise
-//! its system memory (unified memory: a GB10 Spark, Strix Halo). A machine
-//! with no reading contributes nothing, and a pool with no reading has no
-//! memory at all rather than a zero.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_common::executor_protocol::{
@@ -42,10 +24,8 @@ use crate::fleet::models::settings::SettingOrigin;
 use crate::fleet::models::{self, ModelsView, PinTarget, PoolView};
 use cairn_fleet::pools::PoolKey;
 
-/// Who the page acts as.
 pub const OPERATOR: &str = "operator";
 
-/// How long a failed load stays on its pool's line.
 const FAILED_SHOWN_MS: i64 = 30 * 60_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -60,11 +40,9 @@ pub struct InferenceOverview {
 pub struct InferencePool {
     pub id: String,
     pub machines: Vec<InferenceMachine>,
-    /// The interconnect joining the pool's machines, as detection measured it.
     pub link: Option<InferenceLink>,
     pub memory: Option<PoolMemory>,
     pub running: Vec<RunningModel>,
-    /// The model (real name) the pool loads when idle.
     pub warm: Option<String>,
     pub loadable: Vec<LoadableModel>,
     pub unload_idle: UnloadIdle,
@@ -120,32 +98,20 @@ pub struct RunningModel {
 #[serde(rename_all = "camelCase")]
 pub struct Loading {
     pub elapsed_ms: u64,
-    /// What a reload of this deployment costs now: its latest measured
-    /// engine load, as its pool's windows weigh it
-    /// ([`inference_control::reference_load`]).
     pub expected_ms: Option<u64>,
-    /// Requests waiting for it.
     pub waiting: u32,
-    /// What its start is doing now, as its head last reported; `None` before
-    /// the head said anything, and for a start Cairn did not render.
     pub step: Option<StartStep>,
-    /// How far its pinned files have arrived, with the same provenance.
     pub download: Option<DownloadProgress>,
 }
 
-/// A start's pinned files so far.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadProgress {
-    /// Bytes on the machines now: transferred by this start, in flight
-    /// included, plus those already cached.
     pub bytes: u64,
-    /// Every rank's pinned bytes; `None` when a file pins no size.
     pub total: Option<u64>,
 }
 
 impl DownloadProgress {
-    /// How far the start `progress` reports has fetched its pinned files.
     pub(crate) fn of(progress: &StartProgress) -> Self {
         Self {
             bytes: progress.weights.done + progress.weights.cached,
@@ -165,15 +131,9 @@ pub struct Rates {
 #[serde(rename_all = "camelCase")]
 pub struct LoadableModel {
     pub model: String,
-    /// The profile a load runs: its deployment's on the pool, or the one it
-    /// verifies first.
     pub profile: Option<String>,
     pub size_bytes: Option<u64>,
-    /// Why it cannot load on this pool, in a few words; `None` when it can.
     pub blocked: Option<String>,
-    /// No deployment of it is on the pool yet, but a container profile of it
-    /// fits: a load verifies `profile` there first and keeps it loaded if it
-    /// passes.
     pub verifies: bool,
 }
 
@@ -181,22 +141,17 @@ pub struct LoadableModel {
 #[serde(rename_all = "camelCase")]
 pub struct UnloadIdle {
     pub secs: u64,
-    /// Derived from measured loads, not set by the operator.
     pub auto: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InferenceModel {
-    /// The real name, the checkpoint's Hugging Face repository id.
     pub name: String,
-    /// Who published it: the part of the name before the slash.
     pub maker: Option<String>,
     pub facts: ModelFacts,
     pub profiles: Vec<ModelProfile>,
-    /// Why none of its deployments can run now, in a few words.
     pub blocked: Option<String>,
-    /// Its profile generations, newest first.
     pub generations: Vec<super::inference_generate::GenerationView>,
 }
 
@@ -214,30 +169,16 @@ pub struct ModelFacts {
 pub struct ModelProfile {
     pub id: String,
     pub quantization: Option<String>,
-    /// What runs it: the server of a container profile, else the engine kind.
     pub engine: String,
     pub machines: u32,
-    /// authored, imported or generated.
     pub origin: String,
-    /// How a generated profile was made.
     pub provenance: Option<ProfileProvenance>,
     pub in_use: bool,
-    /// A container profile, which verification can measure on a pool.
     pub verifiable: bool,
-    /// Verified before, but only as it was before an edit: those
-    /// verifications no longer count, and a load verifies it first.
     pub edited: bool,
-    /// A profile a generation owns, not promoted as it stands, that nothing
-    /// works on now: a fresh generation may regenerate it in place.
     pub regenerable: bool,
-    /// The engine it runs, when that is not its template's current engine
-    /// pin: a newer release new profiles would start from. The profile keeps
-    /// running, and is measured as, the engine it embeds until a re-verify
-    /// moves it.
     pub behind_pin: Option<cairn_inference::engine_pins::PinLag>,
-    /// Re-verifying it onto that pin, when it is behind one.
     pub reverify: Option<super::inference_reverify::ReverifyOffer>,
-    /// Its measured fit per pool; empty when nothing is measured yet.
     pub fit: Vec<ProfileFit>,
     pub loadable: Vec<ProfileLoadable>,
 }
@@ -249,8 +190,6 @@ pub struct ProfileLoadable {
     pub verifies: bool,
 }
 
-/// How a generated profile was made: the run that wrote it, the template it
-/// started from, what it cited and what the operator answered.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileProvenance {
@@ -287,15 +226,10 @@ pub struct ProfileFit {
     pub peak_bytes: Option<u64>,
     pub load_ms: Option<u64>,
     pub decode_tokens_per_sec: Option<f64>,
-    /// The passing verification's time to first token.
     pub first_token_ms: Option<u64>,
-    /// When the passing verification finished.
     pub verified_at: Option<i64>,
     pub failed: Option<String>,
-    /// A verification on the pool is under way.
     pub verifying: bool,
-    /// `memory_bytes` is predicted from what the profile runs: nothing
-    /// measured it and the profile states none.
     pub predicted: bool,
 }
 
@@ -308,14 +242,11 @@ pub struct RunningDetail {
     pub config: RunningConfig,
 }
 
-/// How a running model is run, never its start or stop shell.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunningConfig {
     pub profile: String,
     pub engine: String,
-    /// The container image, native artifact, or the description of a command
-    /// profile.
     pub runs: Option<String>,
     pub context_tokens: Option<u64>,
     pub kv_cache_tokens: Option<u64>,
@@ -323,7 +254,6 @@ pub struct RunningConfig {
     pub port: u16,
 }
 
-/// A short answer from a running model.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TryAnswer {
@@ -331,19 +261,12 @@ pub struct TryAnswer {
     pub tokens_per_sec: Option<f64>,
 }
 
-/// One machine as the overview reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MachineFacts {
-    /// The GPUs a model runs on ([`model_gpus`]), named by the first.
     pub gpu: Option<String>,
-    /// Their maker, which decides the profiles that suit it.
     pub family: Option<AcceleratorFamily>,
-    /// Total and free bytes of the memory a model lives in.
     pub memory: Option<(u64, u64)>,
-    /// What the machine's GPUs hold now; never Apple's driver counter
-    /// ([`cairn_fleet::model_room::gpu_allocated_bytes`]).
     pub gpu_allocated_bytes: Option<u64>,
-    /// The memory each native engine on it holds, attributed to it.
     pub engines: Measurement<Vec<EngineMemoryReading>>,
 }
 
@@ -396,36 +319,21 @@ impl MachineFacts {
     }
 }
 
-/// Everything the overview is assembled from.
 pub(crate) struct Sources<'a> {
-    /// The inventory as served: settings declarations laid over the profiles.
     pub inventory: &'a Inventory,
     pub phases: &'a BTreeMap<DeploymentId, Phase>,
     pub loads: &'a BTreeMap<DeploymentId, Vec<LoadRow>>,
-    /// Each starting deployment's latest progress from its head.
     pub progress: &'a BTreeMap<DeploymentId, StartProgress>,
-    /// What placement holds and decides about local models.
     pub models: &'a ModelsView,
     pub machines: &'a BTreeMap<String, MachineFacts>,
     pub engines: &'a BTreeMap<DeploymentId, EngineSummary>,
     pub measures: &'a BTreeMap<DeploymentId, EngineMeasure>,
-    /// The verifications, newest first, without those of a profile changed
-    /// since they ran.
     pub verifications: &'a [VerificationRow],
-    /// The profiles edited since they were verified: every verification of
-    /// one ran against content it no longer has.
     pub edited: &'a BTreeSet<String>,
-    /// Generated profiles no verification has promoted as they stand: never
-    /// offered or loaded, whether or not a deployment of one is here.
     pub unpromoted: &'a BTreeSet<String>,
-    /// Generated profiles a fresh generation may regenerate in place.
     pub regenerable: &'a BTreeSet<String>,
-    /// The engine pins new profiles start from now.
     pub pins: &'a cairn_inference::engine_pins::EnginePins,
-    /// What re-verifying each profile behind its pin would be, by profile id.
     pub reverify: &'a BTreeMap<String, super::inference_reverify::ReverifyOffer>,
-    /// Re-verify candidates: records only their re-verify runs, not
-    /// profiles the page lists.
     pub candidates: &'a BTreeSet<String>,
     pub now: i64,
 }
@@ -434,8 +342,6 @@ fn since(now: i64, at: i64) -> u64 {
     u64::try_from(now.saturating_sub(at)).unwrap_or(0)
 }
 
-/// Whether two real names name one model: the join between a model record and
-/// the profiles that serve it.
 fn same_model(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
@@ -448,8 +354,6 @@ fn engine_label(engine: &Engine) -> String {
     }
 }
 
-/// The server an engine runs (`llama.cpp`, `oMLX`), or its kind when it names
-/// none.
 pub(crate) fn server_label(engine: &Engine) -> String {
     match engine {
         Engine::Container(container) => container.server.label().to_string(),
@@ -458,8 +362,6 @@ pub(crate) fn server_label(engine: &Engine) -> String {
     }
 }
 
-/// A model and the profiles that serve it, joined by real name. A profile
-/// whose model has no record still makes a model of its own name.
 struct ModelGroup<'a> {
     name: String,
     record: Option<&'a Model>,
@@ -485,8 +387,6 @@ impl Sources<'_> {
         inference_control::reference_load(self.loads.get(deployment)?)?.engine_load_ms()
     }
 
-    /// The reference load of a deployment of `profile` on the pool keyed
-    /// `pool`.
     fn profile_load_ms(&self, profile: &InferenceProfile, pool: &str) -> Option<u64> {
         self.inventory
             .deployments
@@ -499,9 +399,6 @@ impl Sources<'_> {
             .find_map(|d| self.reference_load_ms(&d.id))
     }
 
-    /// The newest measured footprint, per machine, among those that are
-    /// evidence of its profile's need
-    /// ([`inference_control::requires_attributed_footprint`]).
     fn footprint(&self, deployment: &DeploymentId) -> BTreeMap<String, u64> {
         let attributed_only = self
             .inventory
@@ -512,7 +409,6 @@ impl Sources<'_> {
         inference_control::last_footprint(self.loads.get(deployment), attributed_only)
     }
 
-    /// The deployments placement may place on `pool`, and those resident there.
     fn deployments_of(&self, pool: &PoolView) -> Vec<DeploymentId> {
         let mut ids: BTreeSet<DeploymentId> = self
             .models
@@ -560,8 +456,6 @@ impl Sources<'_> {
                 (RunningState::Failed, None, Some(reason.clone()))
             }
             _ => {
-                // Placed and not started yet, or asked for and not placed
-                // yet: loading from the earlier of the two.
                 let first = resident
                     .map(|r| r.chosen_at)
                     .into_iter()
@@ -590,7 +484,6 @@ impl Sources<'_> {
         })
     }
 
-    /// The smallest memory a machine of `pool` has, of those that report.
     fn smallest_machine(&self, pool: &PoolView) -> Option<u64> {
         pool.members
             .iter()
@@ -599,10 +492,6 @@ impl Sources<'_> {
             .min()
     }
 
-    /// What `deployment` takes: its whole size, the most it needs of one
-    /// machine, and whether that is predicted rather than measured or stated
-    /// ([`inference_control::need_of`]). The whole size is unknown while a
-    /// machine whose share it is has not reported its memory.
     fn size(&self, deployment: &DeploymentId) -> (Option<u64>, Option<u64>, bool) {
         let Some(record) = self.inventory.deployments.get(deployment) else {
             return (None, None, false);
@@ -626,8 +515,6 @@ impl Sources<'_> {
         )
     }
 
-    /// What `profile` declares it takes: its whole size and its size on one
-    /// machine.
     fn declared_size(profile: &InferenceProfile) -> (Option<u64>, Option<u64>) {
         let per_machine = profile.requirements.memory.map(|memory| match memory {
             MemoryPerMachine::Unified { system } => system.0,
@@ -679,8 +566,6 @@ impl Sources<'_> {
                         .any(|m| m.as_str() == name)
                 })
                 .collect();
-            // What the holders' own engines hold, when every one was read;
-            // else what the GPUs hold; else their recorded footprints.
             let attributed: Option<u64> = holders
                 .iter()
                 .map(|id| {
@@ -715,9 +600,6 @@ impl Sources<'_> {
         memory
     }
 
-    /// The newest verification that ran as `deployment`, when it is one's.
-    /// The newest verification of `deployment` that judged it: a cancelled
-    /// one judged nothing.
     fn verification_of(&self, deployment: &DeploymentId) -> Option<&VerificationRow> {
         self.verifications.iter().find(|row| {
             row.deployment == deployment.as_str()
@@ -757,10 +639,6 @@ impl Sources<'_> {
         groups.into_values().collect()
     }
 
-    /// Every model with a profile, as `pool`'s load menu offers it: those a
-    /// deployment here can run first, then those that cannot, each with why.
-    /// A pool busy with batch work still offers every model: a request stops
-    /// new batches there, so loading is never withheld for it.
     fn loadable(
         &self,
         pool: &PoolView,
@@ -771,7 +649,6 @@ impl Sources<'_> {
         let mut offered: Vec<LoadableModel> = groups
             .iter()
             .filter(|group| !group.profiles.is_empty())
-            // A model here, or on its way down, is not offered until it is down.
             .filter(|group| {
                 !running
                     .iter()
@@ -783,16 +660,12 @@ impl Sources<'_> {
         offered
     }
 
-    /// The hardware family of `pool`'s machines, from the first that reports.
     fn family(&self, pool: &PoolView) -> Option<AcceleratorFamily> {
         pool.members
             .iter()
             .find_map(|m| self.machines.get(m.machine.as_str())?.family)
     }
 
-    /// The container profiles of `group` that suit `pool`'s machines, in the
-    /// order verification tries them, each with whether its declared size
-    /// fits the pool.
     fn verifiable_here<'s>(
         &'s self,
         pool: &PoolView,
@@ -815,10 +688,6 @@ impl Sources<'_> {
         .collect()
     }
 
-    /// The profiles a load of `model` on `pool` verifies before it keeps the
-    /// first that passes, in order; `None` when the load is a plain request
-    /// (a deployment of it is here) or cannot load at all. The menu offers it
-    /// as verifying first by the same rule.
     pub(crate) fn load_verifies(
         &self,
         pool: &PoolKey,
@@ -839,14 +708,6 @@ impl Sources<'_> {
         )
     }
 
-    /// How a run of `model` on `pool` gets it loaded: a deployment here that
-    /// a load would take as it is, else a profile verified here (its pass
-    /// current, and promoted if generated) that fits, else a generation. A
-    /// profile that fits but nothing has verified here is not taken: a run
-    /// generates rather than quietly verify it.
-    ///
-    /// With `source` (a build's repository), only a profile whose weights
-    /// come from that repository is taken.
     pub(crate) fn run_choice(
         &self,
         pool: &PoolKey,
@@ -886,9 +747,6 @@ impl Sources<'_> {
         if group.profiles.is_empty() {
             return Ok(RunChoice::Generate);
         }
-        // Only a current pass on this pool vouches for a profile here: the
-        // load menu also offers a deployment nothing has verified, a run does
-        // not.
         let passed_here = |profile: &str| {
             self.verifications.iter().any(|row| {
                 row.profile == profile && row.pool == pool.key.as_str() && row.outcome == "passed"
@@ -915,9 +773,6 @@ impl Sources<'_> {
         })
     }
 
-    /// Per detected pool, what a run of `model` there loads as it is: the
-    /// size, quantization and engine of the verified profile [`Self::run_choice`]
-    /// takes, or `None` where a run would generate.
     pub(crate) fn ready_lines(
         &self,
         model: &str,
@@ -941,8 +796,6 @@ impl Sources<'_> {
             .collect()
     }
 
-    /// `34 GiB · 4bit · oMLX`: what `profile` takes on `pool`, measured where
-    /// it was, else declared, and how it runs.
     fn profile_line(&self, pool: &PoolView, profile: &InferenceProfile) -> String {
         let memory = self
             .profile_fit(profile)
@@ -1022,8 +875,6 @@ impl Sources<'_> {
             .filter_map(|id| Some((id, self.model_of(id)?)))
             .filter(|(_, profile)| group.profiles.iter().any(|p| p.id == profile.id))
             .filter(|(_, profile)| !self.unpromoted.contains(profile.id.as_str()))
-            // A deployment of a profile edited since it was verified runs
-            // content nothing has vouched for: a load verifies it first.
             .filter(|(_, profile)| !self.edited.contains(profile.id.as_str()))
             .map(|(id, profile)| {
                 let (size, per_machine, _) = self.size(id);
@@ -1052,9 +903,6 @@ impl Sources<'_> {
         }
     }
 
-    /// How `pool` offers `group`, which has no deployment there: loadable,
-    /// verifying first, when a container profile of it fits, else greyed with
-    /// why.
     fn unverified(&self, pool: &PoolView, group: &ModelGroup<'_>) -> LoadableModel {
         let verifiable = self.verifiable_here(pool, group);
         let (profile, verifies) = match verifiable.iter().find(|(_, fits)| *fits) {
@@ -1074,11 +922,8 @@ impl Sources<'_> {
         }
     }
 
-    /// Why `group`, with no deployment on `pool` and no container profile that
-    /// suits it, cannot load there, in a few words.
     fn not_here(&self, pool: &PoolView, group: &ModelGroup<'_>) -> String {
         let members: BTreeSet<&str> = pool.members.iter().map(|m| m.machine.as_str()).collect();
-        // A gang reaching past this pool's machines: they are not linked.
         for placement in self
             .models
             .deployments
@@ -1109,8 +954,6 @@ impl Sources<'_> {
         "no deployment here".to_string()
     }
 
-    /// Why none of `group`'s deployments can run now, in a few words; `None`
-    /// when one can, one is resident, or it has none.
     fn model_blocked(&self, group: &ModelGroup<'_>) -> Option<String> {
         let placements: Vec<_> = self
             .models
@@ -1146,9 +989,6 @@ impl Sources<'_> {
         })
     }
 
-    /// A profile's fit per pool: the newest verification there that was not
-    /// cancelled, else what its deployment's loads measured, else nothing (not
-    /// measured).
     fn profile_fit(&self, profile: &InferenceProfile) -> Vec<ProfileFit> {
         let mut fits: BTreeMap<String, ProfileFit> = BTreeMap::new();
         for row in self.verifications.iter().filter(|row| {
@@ -1172,8 +1012,6 @@ impl Sources<'_> {
                         .and_then(LoadRow::peak_evidence)
                         .filter(|_| passed)
                         .map(|peak| peak.values().sum()),
-                    // The engine's own load: a verification's startup total
-                    // may be mostly its first download.
                     load_ms: row
                         .timing
                         .as_ref()
@@ -1287,9 +1125,6 @@ impl Sources<'_> {
         }
     }
 
-    /// The models: each model record with the profiles that serve it, its
-    /// facts read from the model (falling back to its first profile's), and
-    /// each profile's fit per pool.
     fn model_list(
         &self,
         groups: &[ModelGroup<'_>],
@@ -1416,7 +1251,6 @@ impl Sources<'_> {
     }
 }
 
-/// Read every source once and call `with` on them.
 async fn with_sources<T>(
     orch: &Orchestrator,
     with: impl FnOnce(&Sources<'_>) -> T,
@@ -1435,8 +1269,6 @@ async fn with_sources<T>(
         .collect();
     let engines = super::inference_metrics::summaries();
     let measures = super::inference_route::measures();
-    // Staleness is judged against the records as written: the served inventory
-    // lays settings declarations over them, which would read as a change.
     let records = super::inference::load_inventory(db).await?;
     let (verifications, stale) = current_verifications(
         super::inference_verify::load_verifications(db).await?,
@@ -1480,8 +1312,6 @@ async fn with_sources<T>(
     }))
 }
 
-/// The verifications of each profile as its records are now, and the profiles
-/// edited since they were verified: verified only as they were before.
 fn current_verifications(
     rows: Vec<VerificationRow>,
     records: &Inventory,
@@ -1501,8 +1331,6 @@ fn current_verifications(
     (current, edited)
 }
 
-/// How a run of `model` on `pool` gets it loaded, by the same sources and
-/// rules the page and a load read.
 pub(crate) async fn run_choice(
     orch: &Orchestrator,
     pool: &PoolKey,
@@ -1512,7 +1340,6 @@ pub(crate) async fn run_choice(
     with_sources(orch, |sources| sources.run_choice(pool, model, source)).await?
 }
 
-/// [`Sources::ready_lines`], read from the same sources a run reads.
 pub(crate) async fn ready_lines(
     orch: &Orchestrator,
     model: &str,
@@ -1544,11 +1371,6 @@ pub async fn running_detail(
         .ok_or_else(|| format!("there is no deployment {deployment}"))
 }
 
-/// Load `model` (its real name) on `pool`: a request, so the model loads and
-/// its idle clock starts. A model with no deployment on the pool whose
-/// container profiles fit it is verified there first, in the background, and
-/// the first profile that passes stays loaded for the operator as if the
-/// request had loaded it.
 pub async fn load(
     orch: &Orchestrator,
     pool: &str,
@@ -1592,10 +1414,6 @@ pub async fn load(
     Ok(format!("Request #{}: {}", handle.id, status.describe()))
 }
 
-/// Unload `deployment` now, whoever pinned it and whatever waits for it. A
-/// running verification holding it is cancelled, which unloads it and frees
-/// its pool; unloading under it would leave the verification claiming the
-/// pool.
 pub async fn unload(orch: &Orchestrator, deployment: &str) -> Result<String, String> {
     let id = DeploymentId::from(deployment);
     let verification = models::store::load_pins(&orch.db.local)
@@ -1619,8 +1437,6 @@ pub async fn unload(orch: &Orchestrator, deployment: &str) -> Result<String, Str
     models::unload(orch, &id, OPERATOR).await
 }
 
-/// Pin `deployment` against eviction, or unpin it. The operator outranks
-/// another holder: a pin in its way is revoked rather than refusing.
 pub async fn set_pinned(
     orch: &Orchestrator,
     deployment: &str,
@@ -1636,7 +1452,6 @@ pub async fn set_pinned(
     }
 }
 
-/// Set the model `pool` places when idle, or none.
 pub async fn set_warm(
     orch: &Orchestrator,
     pool: &str,
@@ -1651,7 +1466,6 @@ pub async fn set_warm(
     .await
 }
 
-/// Override the pool's unload-idle window in minutes, or derive it again.
 pub async fn set_unload_idle(
     orch: &Orchestrator,
     pool: &str,
@@ -1669,7 +1483,6 @@ pub async fn set_unload_idle(
     .await
 }
 
-/// Ask `model` (its real name) one short question through the models facet.
 pub async fn try_prompt(
     orch: &Orchestrator,
     model: &str,
@@ -1700,8 +1513,6 @@ pub async fn try_prompt(
     })
 }
 
-/// Register a model by its Hugging Face repository id, reading its facts, as
-/// `append cairn://inference/models {repo}` does.
 pub async fn register_model(
     orch: &Orchestrator,
     repo: &str,
@@ -1716,14 +1527,10 @@ pub async fn search_models(
     super::inference_models::search(&super::inference_models::Web::new()?, query).await
 }
 
-/// The quantized builds of `base` Hugging Face lists, for the page's build
-/// override.
 pub async fn model_builds(base: &str) -> Result<Vec<super::inference_models::Build>, String> {
     super::inference_models::builds(&super::inference_models::Web::new()?, base.trim()).await
 }
 
-/// What running `model` (with `source`, a build's repository, when named)
-/// would mean on each pool.
 pub async fn run_options(
     orch: &Orchestrator,
     model: &str,
@@ -1732,8 +1539,6 @@ pub async fn run_options(
     super::inference_options::run_options(orch, model, source).await
 }
 
-/// A started generation as the page needs it: its record's id and the
-/// ordinary issue it runs in, which the page opens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartedGeneration {
@@ -1741,12 +1546,6 @@ pub struct StartedGeneration {
     pub issue_uri: String,
 }
 
-/// Start generating a profile for `model` on `pool`: one agent on an ordinary
-/// issue filed in `project_id`, the project Settings has open. Every machine's
-/// hardware is its executor's report; a pool with a machine that reports none
-/// is refused here, before any issue is filed, naming the machine to attach.
-/// `replacement` names the existing profile the generation regenerates in
-/// place; only an operator's invoke reaches this.
 pub async fn start_generation(
     orch: &Orchestrator,
     project_id: &str,
@@ -1763,9 +1562,6 @@ pub async fn start_generation(
     })
 }
 
-/// Run `model` on `pool` for the operator: the same run the resource action
-/// starts (`inference_run::start`). `project_id` is the project Settings has
-/// open, which a run that has to generate files its issue in.
 pub async fn start_run(
     orch: &Orchestrator,
     project_id: Option<&str>,
@@ -1776,41 +1572,32 @@ pub async fn start_run(
     super::inference_run::start(orch, model, pool, project_id, OPERATOR, source).await
 }
 
-/// Cancel run `id` for the operator.
 pub async fn cancel_run(orch: &Orchestrator, id: i64) -> Result<String, String> {
     super::inference_run::cancel(orch, id, OPERATOR).await
 }
 
-/// Every run, newest first, each with its stage.
 pub async fn runs(orch: &Orchestrator) -> Result<Vec<super::inference_run::RunView>, String> {
     super::inference_run::views(orch).await
 }
 
-/// One profile's record YAML, for its editor.
 pub async fn profile_yaml(orch: &Orchestrator, profile: &str) -> Result<String, String> {
     super::inference::profile_yaml(&orch.db.local, profile).await
 }
 
-/// One reason a profile's save was refused, at the editor field it is about.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileProblem {
-    /// `id`, `image`, `args`, `env`, `weights`, `weights.<n>`, or `yaml` for
-    /// the rest of the profile; `None` when it is about another record.
     pub field: Option<String>,
     pub message: String,
 }
 
-/// How a profile's save went: written, or every problem at its field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedProfile {
     pub message: String,
-    /// Empty once it is written.
     pub problems: Vec<ProfileProblem>,
 }
 
-/// The editor field one refusal of a profile's save is about.
 fn problem_field(
     refusal: &Refusal,
     profile: Option<&InferenceProfile>,
@@ -1824,7 +1611,6 @@ fn problem_field(
         Refusal::Invalid(problem) => problem,
     };
     let about = match problem {
-        // A deployment left naming the profile's old id: the rename did it.
         V::UnknownProfile { profile: id, .. } => {
             return (replacing == Some(id.as_str())).then(|| "id".into());
         }
@@ -1872,9 +1658,6 @@ fn problem_field(
     })
 }
 
-/// Every refusal of a profile's save, each at its field. A problem placed at
-/// a field drops the `profile <id> ` its sentence opens with, which the
-/// field already says.
 fn profile_problems(
     refusals: &[Refusal],
     yaml: &str,
@@ -1896,10 +1679,6 @@ fn profile_problems(
         .collect()
 }
 
-/// Save a profile from its editor: its record YAML in place of `replacing`
-/// (its id before the edit), or as a new profile when that is `None`. It is
-/// validated with the whole inventory as every `cairn://inference` write is,
-/// and a refusal is an answer naming each problem at its field, not an error.
 pub async fn save_profile(
     orch: &Orchestrator,
     replacing: Option<&str>,
@@ -1918,20 +1697,15 @@ pub async fn save_profile(
     }
 }
 
-/// Remove a profile and its deployments, refused while one of them runs.
 pub async fn delete_profile(orch: &Orchestrator, profile: &str) -> Result<String, String> {
     Ok(super::inference::delete_profile(&orch.db.local, profile).await?)
 }
 
-/// A weight file as Hugging Face lists it, pinned: its revision's sha, its
-/// sha256 and its size.
 pub async fn weight_file(repo: &str, revision: &str, path: &str) -> Result<WeightFile, String> {
     let hub = super::inference_models::Web::new()?;
     super::inference_models::weight_file(&hub, repo.trim(), revision.trim(), path.trim()).await
 }
 
-/// Verify `profile` on `pool` in the background, as
-/// `patch cairn://inference/profiles/<id> {verify}` does.
 pub async fn verify_profile(
     orch: &Orchestrator,
     profile: &str,
@@ -1953,10 +1727,6 @@ pub async fn verify_profile(
     ))
 }
 
-/// Re-verify `profile` on `pool` onto its template's current engine pin, in
-/// the background; `surface` is the candidate the page showed. For a
-/// generated profile this, the operator's own act, approves the engine
-/// change.
 pub async fn reverify_profile(
     orch: &Orchestrator,
     profile: &str,
@@ -2044,8 +1814,6 @@ deployments:
         }
     }
 
-    /// The two pools placement detects for the inventory: the Sparks joined by
-    /// their link, and the Fedora box alone.
     fn placement() -> ModelsView {
         ModelsView {
             pools: vec![
@@ -2107,7 +1875,6 @@ deployments:
         }
     }
 
-    /// A start whose whole time was its engine's load.
     fn engine_loaded(ms: u64) -> cairn_common::executor_protocol::StartTiming {
         cairn_common::executor_protocol::StartTiming {
             total_ms: ms,
@@ -2247,9 +2014,6 @@ deployments:
         );
         assert_eq!(sparks.warm.as_deref(), Some(DSV4));
         assert_eq!(sparks.machines[0].gpu.as_deref(), Some("NVIDIA GB10"));
-        // The running model is not offered for loading. The other one deployed
-        // here declares 200 GB against 122 GiB machines, and the embedder has
-        // no deployment here: both are listed, each with why.
         assert_eq!(
             sparks
                 .loadable
@@ -2292,7 +2056,6 @@ deployments:
             },
         );
         let overview = world.overview();
-        // Nothing runs on the Fedora box, so the 4 GiB in use is not a model's.
         assert_eq!(
             pool(&overview, "fedora").memory,
             Some(PoolMemory {
@@ -2343,9 +2106,6 @@ deployments:
         );
     }
 
-    /// Inkling-2-Mini's case: a first load of 8m 44s, 8m 31s of it fetching
-    /// weights and 5 s of engine load, then a reload under way. The reload is
-    /// expected to take the 5 s, and the page sees how far its weights are.
     #[test]
     fn a_loading_model_expects_its_engine_load_and_shows_its_download() {
         use cairn_common::executor_protocol::{StartTiming, WeightBytes};
@@ -2464,15 +2224,11 @@ deployments:
         let overview = world.overview();
         let sparks = pool(&overview, SPARKS);
         let qwen = sparks.loadable.iter().find(|l| l.model == QWEN).unwrap();
-        // 200 GB declared against a 122 GiB machine.
         assert_eq!(qwen.blocked.as_deref(), Some("won't fit"));
         assert_eq!(qwen.size_bytes, Some(200_000_000_000));
         let deepseek = sparks.loadable.iter().find(|l| l.model == DSV4).unwrap();
         assert_eq!(deepseek.blocked, None);
         assert_eq!(deepseek.profile.as_deref(), Some("dsv4f-tp2"));
-        // Stating no memory, it is predicted at vLLM's default share of each
-        // Spark (its description names vLLM but no release, so 0.34's whole
-        // device, the safe side).
         assert_eq!(deepseek.size_bytes, Some(2 * 122 * GIB));
         let model = overview.models.iter().find(|m| m.name == QWEN).unwrap();
         assert!(!model.profiles[0].fit[0].fits);
@@ -2489,7 +2245,6 @@ deployments:
                 auto: true
             }
         );
-        // 6 × 2 min is under the 15-minute floor.
         let two_minutes = Some(MeasuredLoad { secs: 120 });
         world.sparks().settings = EffectiveSettings::derive(None, two_minutes);
         assert_eq!(
@@ -2537,7 +2292,6 @@ deployments:
         );
         let overview = world.overview();
         let names: Vec<&str> = overview.models.iter().map(|m| m.name.as_str()).collect();
-        // By real name, case-insensitively.
         assert_eq!(names, [DSV4, EMBED, QWEN]);
         let deepseek = &overview.models[0];
         assert_eq!(deepseek.maker.as_deref(), Some("deepseek-ai"));
@@ -2567,7 +2321,6 @@ deployments:
         );
         let embedder = &overview.models[1];
         assert_eq!(embedder.facts.outputs, [Modality::Embeddings]);
-        // Nothing measured on its pool: no fit, which the page says as such.
         assert_eq!(embedder.profiles[0].fit, []);
     }
 
@@ -2622,7 +2375,6 @@ deployments:
         assert_eq!(fresh.facts.parameters, Some(7_000_000_000));
         assert_eq!(fresh.facts.context_tokens, Some(32_768));
         assert_eq!(fresh.blocked, None);
-        // No profile, so no pool offers it for loading.
         assert!(overview
             .pools
             .iter()
@@ -2678,8 +2430,6 @@ deployments:
     #[test]
     fn every_pool_offers_every_model_and_greys_only_what_cannot_run_there() {
         let mut world = World::new();
-        // The Sparks without their link: each is a pool of its own, and the
-        // two-machine deployment has nowhere to run.
         world.models.pools = vec![
             pool_view(&["sp1"], QWEN),
             pool_view(&["sp2"], QWEN),
@@ -2694,7 +2444,6 @@ deployments:
             placed("qwen36-fast", QWEN, "sp1"),
             placed("qwen3-embed-4b", EMBED, "fedora"),
         ];
-        // Batch work on sp1 does not withhold loading there.
         world.models.pools[0].idle_since = Some(599_000);
         let overview = world.overview();
         let offered = |id: &str| {
@@ -2766,8 +2515,6 @@ deployments:
         assert_eq!(blocked(&world), None);
     }
 
-    /// A llama.cpp profile of the embedder declaring `bytes` of unified memory
-    /// on its one machine.
     fn embed_container(bytes: u64) -> InferenceProfile {
         Inventory::from_yaml(&format!(
             r#"
@@ -2796,8 +2543,6 @@ profiles:
         .unwrap()
     }
 
-    /// The Sparks reporting their memory, with the embedder's container
-    /// profile declaring `bytes`.
     fn sparks_with_embed_container(bytes: u64) -> World {
         let mut world = World::new();
         world.machines.insert("sp1".into(), spark(None));
@@ -2922,7 +2667,6 @@ profiles:
             sources.load_verifies(&PoolKey::from(SPARKS), EMBED),
             Some(vec![InferenceProfileId::from("qwen3-embed-4b-gguf")])
         );
-        // Deployed here already: a load is a plain request.
         assert_eq!(sources.load_verifies(&PoolKey::from(SPARKS), DSV4), None);
         let fedora = pool(&overview, "fedora");
         let embed = fedora.loadable.iter().find(|l| l.model == EMBED).unwrap();
@@ -2931,7 +2675,6 @@ profiles:
             (Some("qwen3-embed-4b"), false)
         );
         assert_eq!(sources.load_verifies(&PoolKey::from("fedora"), EMBED), None);
-        // A model with only command profiles has nothing to verify.
         let qwen = fedora.loadable.iter().find(|l| l.model == QWEN).unwrap();
         assert_eq!(
             (qwen.blocked.as_deref(), qwen.verifies),
@@ -2949,7 +2692,6 @@ profiles:
             sources.exact_load(&SPARKS.into(), EMBED, GGUF).unwrap(),
             Some(vec![GGUF.into()])
         );
-        // The model has another deployed profile on Fedora, but not this one.
         assert!(sources
             .exact_load(&SPARKS.into(), EMBED, "qwen3-embed-4b")
             .is_err());

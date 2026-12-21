@@ -35,7 +35,6 @@ async fn blocked(orch: &Orchestrator) -> Result<HashMap<String, Vec<String>>, St
             }
             let placed = batch.settlement.as_ref().and_then(|s| s.placed_on.as_ref());
             let holder = detached::holder_of(orch, &batch.request_id, placed).await?;
-            // A closed runner's never-claimed entry cannot be on any machine.
             if matches!(holder, detached::Holder::NeverClaimed { .. }) {
                 continue;
             }
@@ -95,8 +94,6 @@ async fn deliver(orch: &Orchestrator) -> Result<(), String> {
     Ok(())
 }
 
-/// Called serially by the runner's monitor. All notice transitions are committed
-/// with their outbox row before delivery; retries use the same system-direct key.
 pub(crate) async fn sweep(orch: &Orchestrator) -> Result<(), String> {
     let now = cairn_fleet::unix_time_ms();
     let local = &orch.db.local;
@@ -141,8 +138,6 @@ pub(crate) async fn sweep(orch: &Orchestrator) -> Result<(), String> {
             .map_err(|e| e.to_string())?
             .map(|seconds| (seconds.max(0) as u64).saturating_mul(1000));
         state.blocked = blocked.get(&name).cloned().unwrap_or_default();
-        // No I/O between this atomic connection observation and the transition.
-        // The early fleet snapshots enumerate identities only.
         let (observed_ms, absent) = {
             let connections = orch.fleet.lock_connections();
             let observed_ms = cairn_fleet::unix_time_ms();
@@ -203,7 +198,6 @@ pub(crate) async fn sweep(orch: &Orchestrator) -> Result<(), String> {
     deliver(orch).await
 }
 
-/// Read-only projection: resource reads neither advance the clock nor deliver.
 pub async fn incident_lines(orch: &Orchestrator) -> Result<HashMap<String, String>, String> {
     let states = load(&orch.db.local).await?;
     let (now, current) = {

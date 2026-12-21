@@ -1,46 +1,3 @@
-//! One "run this model on this pool" action (cairn/7917).
-//!
-//! [`start`] is the one function behind the resource action
-//! (`append cairn://inference/runs {model, pool}`) and the desktop's
-//! `inference_run`. It records a durable run, at most one unfinished per
-//! model and pool (a repeated start returns the same run), and then takes one
-//! of two paths:
-//!
-//! - **Load.** A current, verified profile of the model fits the pool: a
-//!   deployment of it here is requested as any load is, or, when the verified
-//!   profile has no deployment here, its ordinary deployment
-//!   (`<profile>-<pool>`) is written first. Fit, eligibility and freshness are
-//!   the Inference page's own (`inference_overview::run_choice`).
-//! - **Generate.** Otherwise a profile generation starts, exactly as Settings
-//!   starts one, and the run is bound to it. Its draft's verification is a
-//!   trial: it reads that binding when it claims its pool, and is released
-//!   once it passes (`inference_verify`). The operator then confirms the
-//!   profile Cairn renders from the pass, which saves it, and this run makes
-//!   an ordinary load of it under the deployment id the claim chose.
-//!
-//! A run of a model that is unverified on the pool generates; it never quietly
-//! verifies an imported profile on the operator's behalf.
-//!
-//! A run holds an ordinary request (`run:<id>`), never a pin: once ready, the
-//! model's residency is placement's, as for any load.
-//!
-//! The run's stage is not stored. [`view`] reads it from the rows that own
-//! each fact (the generation, its questions and profile, its verification,
-//! the deployment's phase and the run's request), so it survives restart for
-//! free. Only how a run ended is stored: `ready` once its request is ready
-//! and its deployment healthy, or `failed` or `cancelled` with a one-line
-//! reason. [`reconcile`] moves unfinished runs on: at startup, after a
-//! verification settles or a generation ends, and on a short watch while any
-//! run is unfinished. A verified generation whose handover a crash
-//! interrupted gets its ordinary (cached) load here.
-//!
-//! A starting deployment reads as `downloading {bytes, total}` while its head
-//! reports the weight-fetch step, and as `loading` before the head says
-//! anything and once it reports any later step. The counts are the head's
-//! (`inference_overview::DownloadProgress`), `null` while it has not reported
-//! them; no stage or count is ever inferred from elapsed time or an
-//! artifact's size.
-
 use cairn_common::executor_protocol::StartStep;
 use cairn_db::turso::params;
 use cairn_inference::control::Phase;
@@ -61,13 +18,10 @@ use crate::fleet::models::{self, store::load_pins};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_fleet::pools::PoolKey;
 
-/// Who a run's ordinary request is for.
 pub fn requester(run: i64) -> String {
     format!("run:{run}")
 }
 
-/// One run as `inference_runs` keeps it. Its id is a short number, its
-/// address `cairn://inference/runs/<id>`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunRow {
@@ -87,7 +41,6 @@ pub struct RunRow {
     pub request_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_id: Option<String>,
-    /// `ready`, `failed` or `cancelled` once it ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,7 +49,6 @@ pub struct RunRow {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
-    /// The build (a Hugging Face repository) the run was started with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
@@ -130,7 +82,6 @@ fn db_error(error: impl std::fmt::Display) -> String {
     format!("inference_runs: {error}")
 }
 
-/// Every run, newest first.
 pub async fn list_runs(db: &LocalDb) -> Result<Vec<RunRow>, String> {
     db.query_all(
         format!("SELECT {COLUMNS} FROM inference_runs ORDER BY created_at DESC, id DESC"),
@@ -161,8 +112,6 @@ async fn unfinished(db: &LocalDb) -> Result<Vec<RunRow>, String> {
     .map_err(db_error)
 }
 
-/// The unfinished run bound to generation `generation`: what a verification
-/// of its draft is kept loaded for.
 pub(crate) async fn active_for_generation(
     db: &LocalDb,
     generation: &str,
@@ -177,8 +126,6 @@ pub(crate) async fn active_for_generation(
     .map_err(db_error)
 }
 
-/// The run verification `row` was claimed for, or the newest run bound to its
-/// generation.
 pub(crate) async fn run_of_verification(
     db: &LocalDb,
     row: &VerificationRow,
@@ -198,10 +145,8 @@ pub(crate) async fn run_of_verification(
     .map_err(db_error)
 }
 
-/// Record a run of `model` on `pool` unless one is unfinished; answers the
-/// run and whether this call recorded it. Two starts that each read none
-/// conflict on the partial unique index, and the later re-runs this and
-/// finds the earlier.
+// WHY: two starts that each read none conflict on the partial unique index, and the
+// later re-runs this closure and finds the earlier.
 pub async fn claim(
     db: &LocalDb,
     model: &str,
@@ -275,7 +220,6 @@ pub async fn claim(
     .map_err(db_error)
 }
 
-/// What a run is bound to, each written once it is known.
 #[derive(Debug, Default)]
 struct Binding {
     generation: Option<String>,
@@ -307,7 +251,6 @@ async fn bind(db: &LocalDb, id: i64, binding: Binding) -> Result<(), String> {
     .map_err(db_error)
 }
 
-/// End run `id` with `outcome` unless it already ended; whether this ended it.
 async fn finish(
     db: &LocalDb,
     id: i64,
@@ -325,66 +268,41 @@ async fn finish(
     .map_err(db_error)
 }
 
-// ---------------------------------------------------------------------------
-// The stage
-// ---------------------------------------------------------------------------
-
-/// Where a run stands, as the page shows it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RunStage {
-    /// Working out how to run it: a generation's agent researching or
-    /// writing a draft, or the run about to choose.
     Choosing,
-    /// The generation's agent asked the operator something.
     Question,
-    /// The trial passed, and the profile Cairn rendered from it waits for the
-    /// operator to confirm, which saves it. `job_id` is the generation's agent
-    /// job, whose gated artifact the confirmation confirms.
     #[serde(rename_all = "camelCase")]
-    Confirm { job_id: String },
-    /// Its deployment's head reports fetching the pinned weights. The counts
-    /// are the head's, unknown (`null`) until it reports them; `total` is
-    /// also unknown when a file pins no size. They are never estimated.
+    Confirm {
+        job_id: String,
+    },
     Downloading {
         bytes: Option<u64>,
         total: Option<u64>,
     },
-    /// Its deployment is starting, or its request waits on placement.
     Loading,
-    /// The verification is checking its health or benchmarking it.
     Checking,
-    /// Its ordinary deployment is healthy under its request.
     Ready,
-    /// It was cancelled: by the operator, or its request or generation was.
     Cancelled,
-    /// It did not start, or its latest attempt failed while its generation
-    /// is still open and trying again.
     #[serde(rename_all = "camelCase")]
     Failed {
-        /// What broke, in one line.
         reason: String,
-        /// The last line of the error output the engine or placement gave.
         #[serde(skip_serializing_if = "Option::is_none")]
         engine_error: Option<String>,
-        /// Set while its generation is open with candidates left: Cairn is
-        /// trying again.
         #[serde(skip_serializing_if = "Option::is_none")]
         retrying: Option<Retrying>,
     },
 }
 
-/// The attempt a generation is making after a failed one.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Retrying {
-    /// The engine its newer draft runs, once it wrote one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
 }
 
 impl RunStage {
-    /// A failure with nothing more known than `reason`.
     pub fn failed(reason: impl Into<String>) -> Self {
         Self::Failed {
             reason: reason.into(),
@@ -394,8 +312,6 @@ impl RunStage {
     }
 }
 
-/// The last non-empty line of `text`: an engine's error output ends with what
-/// broke.
 fn last_line(text: Option<&str>) -> Option<String> {
     text?
         .lines()
@@ -404,8 +320,6 @@ fn last_line(text: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A failure read from `text`: its first line, and its last when there is
-/// more than one.
 fn failure_of(text: &str) -> RunStage {
     let reason = text
         .lines()
@@ -421,7 +335,6 @@ fn failure_of(text: &str) -> RunStage {
     }
 }
 
-/// What a failed verification at `stage` broke, in one line.
 fn attempt_failed(stage: &str) -> String {
     match stage {
         "health" => "It failed its health check".to_string(),
@@ -430,7 +343,6 @@ fn attempt_failed(stage: &str) -> String {
     }
 }
 
-/// Where to look for each part of a run.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLinks {
@@ -438,12 +350,10 @@ pub struct RunLinks {
     pub generation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
-    /// The generation's bound agent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
-    /// The profile artifact waiting for the operator to confirm.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -456,7 +366,6 @@ pub struct RunLinks {
     pub request: Option<i64>,
 }
 
-/// One run as the page and the resource read it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunView {
@@ -467,7 +376,6 @@ pub struct RunView {
     pub project_id: Option<String>,
     pub requested_by: String,
     pub stage: RunStage,
-    /// What the stage is waiting on, in a few words, where that is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     pub links: RunLinks,
@@ -475,19 +383,16 @@ pub struct RunView {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
-    /// The build it was started with, which a retry runs again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }
 
-/// A question a generation's agent still waits on.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pending {
     pub id: String,
     pub segment: String,
 }
 
-/// Everything a run's stage is read from.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
     pub generation: Option<GenerationRow>,
@@ -495,11 +400,8 @@ pub struct Facts {
     pub verification: Option<VerificationRow>,
     pub request: Option<(Request, Option<Wait>)>,
     pub phase: Option<Phase>,
-    /// What the deployment's start is doing, as its head last reported.
     pub step: Option<StartStep>,
-    /// How far that start has fetched its pinned files, as its head reported.
     pub download: Option<DownloadProgress>,
-    /// The engine the generation's current draft runs.
     pub draft_engine: Option<String>,
     pub now: i64,
 }
@@ -519,8 +421,6 @@ fn why_ended(generation: &GenerationRow) -> String {
     }
 }
 
-/// Whether the deployment's head reports its start fetching the pinned
-/// weights, and the stage that is: `downloading` then, else `loading`.
 fn starting(facts: &Facts) -> (RunStage, bool) {
     let fetching = matches!(facts.phase, Some(Phase::Starting { .. }))
         && facts.step == Some(StartStep::Weights);
@@ -538,8 +438,6 @@ fn starting(facts: &Facts) -> (RunStage, bool) {
 
 const FETCHING: &str = "its deployment is fetching its weights";
 
-/// Whether `generation`'s profile, rendered from `verification`'s pass,
-/// waits for the operator to confirm it.
 fn awaiting_confirmation(generation: &GenerationRow, verification: &VerificationRow) -> bool {
     generation.profile_artifact_id.is_some()
         && generation.profile_confirmed_at.is_none()
@@ -547,7 +445,6 @@ fn awaiting_confirmation(generation: &GenerationRow, verification: &Verification
         && generation.profile_verification_id.as_deref() == Some(verification.id.as_str())
 }
 
-/// The stage `run` is at, read from `facts`, and what it waits on.
 pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>) {
     match run.outcome.as_deref() {
         Some("ready") => return (RunStage::Ready, None),
@@ -667,9 +564,6 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
     if !facts.pending.is_empty() {
         return (RunStage::Question, None);
     }
-    // Its latest attempt failed and the generation is still open: what broke
-    // shows until the next attempt is asked for or verified, beside what
-    // Cairn is trying instead.
     if let Some(verification) = facts
         .verification
         .as_ref()
@@ -700,8 +594,6 @@ pub(crate) fn project(run: &RunRow, facts: &Facts) -> (RunStage, Option<String>)
     (RunStage::Choosing, None)
 }
 
-/// The questions job `job_id` still waits on, in the database its prompts
-/// live in.
 async fn pending_prompts(orch: &Orchestrator, job_id: &str) -> Vec<Pending> {
     if job_id.is_empty() {
         return Vec::new();
@@ -726,8 +618,6 @@ async fn pending_prompts(orch: &Orchestrator, job_id: &str) -> Vec<Pending> {
         .unwrap_or_default()
 }
 
-/// The request run `run` holds: the one bound to it, else the newest made for
-/// it (a kept verification's handover records one before the run knows it).
 async fn request_of(db: &LocalDb, run: &RunRow) -> Result<Option<Request>, String> {
     match run.request_id {
         Some(id) => models::store::load_request(db, id).await,
@@ -862,7 +752,6 @@ async fn links(orch: &Orchestrator, run: &RunRow, facts: &Facts) -> RunLinks {
     links
 }
 
-/// `run` as the page and the resource read it.
 pub async fn view(orch: &Orchestrator, run: RunRow) -> Result<RunView, String> {
     let facts = facts(orch, &run).await?;
     let (stage, detail) = project(&run, &facts);
@@ -883,7 +772,6 @@ pub async fn view(orch: &Orchestrator, run: RunRow) -> Result<RunView, String> {
     })
 }
 
-/// Every run, newest first, as the page reads them.
 pub async fn views(orch: &Orchestrator) -> Result<Vec<RunView>, String> {
     let mut views = Vec::new();
     for run in list_runs(&orch.db.local).await? {
@@ -892,23 +780,13 @@ pub async fn views(orch: &Orchestrator) -> Result<Vec<RunView>, String> {
     Ok(views)
 }
 
-// ---------------------------------------------------------------------------
-// Starting a run
-// ---------------------------------------------------------------------------
-
-/// How a run of a model on a pool gets it loaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunChoice {
-    /// A deployment of `profile` here is eligible: request it.
     Load { profile: String },
-    /// `profile` is verified here and fits, with no deployment here: write
-    /// its ordinary deployment, then request it.
     Materialize { profile: String },
-    /// Nothing verified fits: generate a profile.
     Generate,
 }
 
-/// The registered model `model` names, by its real name in any case.
 async fn registered_model(orch: &Orchestrator, model: &str) -> Result<String, String> {
     let inventory = load_inventory(&orch.db.local).await?;
     let wanted = model.trim();
@@ -928,13 +806,6 @@ async fn registered_model(orch: &Orchestrator, model: &str) -> Result<String, St
         })
 }
 
-/// Run `model` on `pool` for `requested_by`: the one action behind the
-/// resource and the desktop. A run that has to generate files its issue in
-/// `project`, and is refused before anything is written without one, or when
-/// nothing of the model fits the pool. With `source` (a build's repository),
-/// only a verified profile with that build's weights loads as it is, and a
-/// generation is asked to run that build. Answers the run, which a repeated
-/// start for the same model and pool returns while it is unfinished.
 pub async fn start(
     orch: &Orchestrator,
     model: &str,
@@ -948,8 +819,6 @@ pub async fn start(
     let pool_key = detected.key.clone();
     let project = project.map(str::trim).filter(|project| !project.is_empty());
     let source = source.map(str::trim).filter(|source| !source.is_empty());
-    // A finished-in-fact run (ready, or its request failed) is ended first, so
-    // this start rechecks health and eligibility rather than returning it.
     for run in unfinished(&orch.db.local).await? {
         if run.model == model && run.pool == pool_key.as_str() {
             reconcile_run(orch, &run).await?;
@@ -1014,8 +883,6 @@ async fn begin(
         }
         RunChoice::Generate => {
             let project = project.ok_or("no project to file the generation in")?;
-            // The generation is bound to this run in the transaction that
-            // records it, before its agent can start.
             generate::launch(
                 orch,
                 project,
@@ -1031,13 +898,6 @@ async fn begin(
     }
 }
 
-/// Cancel run `id` for `by`: its generation's agent is stopped and the
-/// generation ends cancelled, a verification it started that is still running
-/// is cancelled (its deployment unloaded and its pool freed), a request still
-/// waiting is cancelled, and the run ends `cancelled`. A request already
-/// answered ready has nothing left to cancel: what it loaded stays under
-/// placement's ordinary rules, as any load's does, and unloading it is its
-/// own act.
 pub async fn cancel(orch: &Orchestrator, id: i64, by: &str) -> Result<String, String> {
     let db = &orch.db.local;
     let run = get_run(db, id)
@@ -1052,8 +912,6 @@ pub async fn cancel(orch: &Orchestrator, id: i64, by: &str) -> Result<String, St
             log::warn!("inference: cancelling run {id}'s generation failed: {error}");
         }
     }
-    // Ending the generation cancels its verification; this covers one the
-    // generation's ending did not reach.
     if let Some(verification) = run.verification_id.as_deref() {
         let reason = format!("its run {id} was cancelled by {by}");
         if let Err(error) =
@@ -1079,14 +937,10 @@ pub async fn cancel(orch: &Orchestrator, id: i64, by: &str) -> Result<String, St
     ))
 }
 
-/// Held while a run's ordinary request is looked for and, if there is none,
-/// made: start, the watch, settlement and boot all reconcile runs, and two of
-/// them finding no request must not both make one.
+// WHY: start, the watch, settlement and boot all reconcile runs, and two of them
+// finding no request must not both make one.
 static REQUESTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Ask for `profile` on the run's pool, as an ordinary load does, and bind
-/// the request; a waiting or ready request already made for the run (by an
-/// earlier call, or a verification's handover) is the one bound instead.
 async fn request(orch: &Orchestrator, run: &RunRow, profile: &str) -> Result<(), String> {
     ensure_request(&orch.db.local, run, profile, || async {
         models::request_profile(
@@ -1102,7 +956,6 @@ async fn request(orch: &Orchestrator, run: &RunRow, profile: &str) -> Result<(),
     .await
 }
 
-/// [`request`], with `make` asking placement for the request.
 async fn ensure_request<F, Fut>(
     db: &LocalDb,
     run: &RunRow,
@@ -1133,9 +986,6 @@ where
     .await
 }
 
-/// Write verified `profile`'s ordinary deployment on `pool`, unless an
-/// identical one is recorded; a different deployment under that id is
-/// refused, never overwritten.
 async fn materialize(
     orch: &Orchestrator,
     profile: &str,
@@ -1176,12 +1026,6 @@ async fn materialize(
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Moving runs on
-// ---------------------------------------------------------------------------
-
-/// Whether verification `id` still pins its deployment: its pass is being
-/// handed over, and the run waits for that rather than asking again.
 async fn handing_over(db: &LocalDb, verification: &str) -> Result<bool, String> {
     let holder = format!("verify:{verification}");
     Ok(load_pins(db)
@@ -1190,8 +1034,6 @@ async fn handing_over(db: &LocalDb, verification: &str) -> Result<bool, String> 
         .any(|stored| stored.pin.holder == holder))
 }
 
-/// Move one unfinished run on from what its linked rows say now. Answers
-/// whether it changed anything.
 async fn reconcile_run(orch: &Orchestrator, run: &RunRow) -> Result<bool, String> {
     if run.outcome.is_some() {
         return Ok(false);
@@ -1231,8 +1073,6 @@ async fn reconcile_run(orch: &Orchestrator, run: &RunRow) -> Result<bool, String
         });
     }
     let Some(generation) = &facts.generation else {
-        // A run that never chose (its start was interrupted) is ended once it
-        // is clearly not still starting.
         if now_ms() - run.created_at > 120_000 {
             return finish(
                 db,
@@ -1262,8 +1102,6 @@ async fn reconcile_run(orch: &Orchestrator, run: &RunRow) -> Result<bool, String
             )
             .await;
         };
-        // The handover did not record a request (a crash, or placement would
-        // not lease it): ask for the verified profile as any load does.
         if let Err(why) = request(orch, run, &profile).await {
             return finish(db, run.id, "failed", Some(&why)).await;
         }
@@ -1280,7 +1118,6 @@ async fn reconcile_run(orch: &Orchestrator, run: &RunRow) -> Result<bool, String
     Ok(false)
 }
 
-/// Move every unfinished run on.
 pub async fn reconcile(orch: &Orchestrator) -> Result<(), String> {
     let mut changed = false;
     let mut failures = Vec::new();
@@ -1300,7 +1137,6 @@ pub async fn reconcile(orch: &Orchestrator) -> Result<(), String> {
     }
 }
 
-/// [`reconcile`] in the background, from a path that must not wait on it.
 pub fn spawn_reconcile(orch: &Orchestrator) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
@@ -1312,8 +1148,6 @@ pub fn spawn_reconcile(orch: &Orchestrator) {
 
 const WATCH_MS: u64 = 5_000;
 
-/// While any run is unfinished, reconcile on a short interval: a request
-/// turning ready under placement has no hook of its own.
 pub fn spawn_watch(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         loop {
@@ -1333,7 +1167,6 @@ pub fn spawn_watch(orch: Orchestrator) {
     });
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -1487,8 +1320,6 @@ mod tests {
             ),
             RunStage::Question
         );
-        // A pass of an open generation's draft waits on its agent's profile,
-        // then on the operator's confirmation of it; never on a load.
         assert_eq!(
             stage(
                 &run(),
@@ -1557,7 +1388,6 @@ mod tests {
                 RunStage::Checking
             );
         }
-        // A pass alone is not ready: the ordinary request is.
         assert_eq!(
             stage(
                 &run(),
@@ -1915,12 +1745,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((again.id, created), (a.0.id, false));
-        // Another pool is another run.
         let (other, created) = claim(&db, "org/Model", "halo", None, "agent", 2, None)
             .await
             .unwrap();
         assert!(created && other.id != a.0.id);
-        // Once it ended, a start records a new run, and the old one stays readable.
         assert!(finish(&db, a.0.id, "ready", None).await.unwrap());
         assert!(!finish(&db, a.0.id, "failed", Some("late")).await.unwrap());
         let (next, created) = claim(&db, "org/Model", "box", None, "operator", 3, None)
@@ -1929,7 +1757,6 @@ mod tests {
         assert!(created && next.id != a.0.id);
         let ended = get_run(&db, a.0.id).await.unwrap().unwrap();
         assert_eq!(ended.outcome.as_deref(), Some("ready"));
-        // The build a run starts with is kept for its retry.
         let (built, _) = claim(
             &db,
             "org/Model",
@@ -1960,7 +1787,6 @@ mod tests {
         let made = std::sync::atomic::AtomicUsize::new(0);
         let make = || async {
             made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            // Placement takes its time, as a real request's pass does.
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             let id = models::store::insert_request(
                 &db,

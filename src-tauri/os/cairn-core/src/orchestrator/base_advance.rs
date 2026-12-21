@@ -1,19 +1,3 @@
-//! Base-branch movement and the branch-scoped work it still owes.
-//!
-//! Base advance is lazy. Moving a base (a Cairn landing, an origin import, a
-//! placed batch) records nothing about the branches cut from it and touches
-//! none of them: no sibling is enumerated, replayed, noted or resumed. A branch
-//! is carried onto its current base only when work needs that base, at its
-//! next commit, a requested check or `run branch:`, or its merge, by the
-//! branch-scoped preparer in [`preparation`]; an owner's explicit `/rebase`
-//! replay goes through the same preparer ([`replay_requests`]).
-//!
-//! What stays here is the work a base movement genuinely owns: importing an
-//! advance into the store, base-branch checks, service and code-map
-//! notifications, re-pointing children of a merged parent, and the shared
-//! records and messages the preparer uses. The queue the previous, eager
-//! design left behind is settled once by [`retirement`].
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -53,21 +37,13 @@ pub use replay_requests::{
     serve_pending_replay_requests, HEAL_REFUSED, HEAL_REPEAT_REFUSED, REPEAT_REFUSED,
 };
 
-/// The one project whose store holds a branch, the database that owns its
-/// records, and whether that project manages the branch.
 pub(crate) struct BranchOwner {
     pub(crate) project_id: String,
     pub(crate) db: Arc<LocalDb>,
-    /// Named by one of the project's jobs, and the default branch of no project
-    /// on the store: the only kind of branch whose publication may rewrite
-    /// origin's copy.
     managed: bool,
 }
 
 impl BranchOwner {
-    /// The acceptance evidence a rewrite of origin's copy may use. `None` grants
-    /// no sideways publication authority: integration defaults and unmanaged
-    /// refs stay fast-forward-only, regardless of matching commit ids.
     async fn publication_claims(
         &self,
         store: &Path,
@@ -92,27 +68,15 @@ impl BranchOwner {
     }
 }
 
-/// Whether any job in project `?1` names branch `?2`. Runs per project on
-/// every publication; its plan is pinned by
-/// `live_job_lookups_by_branch_seek_project_and_branch` (migration
-/// `0403_index_jobs_project_branch`).
 const BRANCH_NAMED_BY_A_JOB_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM jobs j WHERE j.project_id = ?1 AND j.branch = ?2)";
 
-/// The project that owns `branch` in `store`, matched on the store's canonical
-/// identity, so any spelling of the store finds the same project.
-///
-/// Several projects on one store resolve to the one that names the branch (as
-/// its default, or in one of its jobs); when that is not exactly one, the
-/// answer is ambiguous and fails closed rather than pick a journal. `None` when
-/// no project's store is this one.
 pub(crate) async fn branch_owner(
     orch: &Orchestrator,
     store: &Path,
     branch: &str,
 ) -> Result<Option<BranchOwner>, String> {
     let store_key = preparation::journal_store_key(store)?;
-    // (project, the branch is its default, one of its jobs names the branch)
     let mut candidates: Vec<(String, bool, bool)> = Vec::new();
     for db in orch.db.all_dbs().await {
         let projects: Vec<String> = db
@@ -132,8 +96,6 @@ pub(crate) async fn branch_owner(
             .await
             .map_err(|error| format!("resolve the project owning `{branch}`: {error}"))?;
         for project_id in projects {
-            // A team project's synced path names another machine's checkout:
-            // the store is derived from this machine's clone, when it has one.
             let Some(repo_path) = load_project_repo_path(&orch.db, &project_id).await? else {
                 continue;
             };
@@ -207,9 +169,6 @@ pub(crate) async fn branch_owner(
     }))
 }
 
-/// The acceptance evidence a managed branch may use to publish its own rewrite.
-/// `None` grants no sideways publication authority: integration defaults and
-/// unmanaged refs remain fast-forward-only, regardless of matching commit ids.
 pub(crate) async fn managed_publication_claims(
     orch: &Orchestrator,
     store: &Path,
@@ -245,8 +204,6 @@ impl From<super::store_lock::BranchAdmissionRefusal> for ManagedPublicationError
     }
 }
 
-/// Publish a managed branch on behalf of an ordinary host operation.
-/// Answers the head origin now holds, as [`publish_managed_branch_head`] does.
 pub async fn publish_managed_branch_from_host(
     orch: &Orchestrator,
     store: &Path,
@@ -261,42 +218,6 @@ pub async fn publish_managed_branch_from_host(
     .await
 }
 
-/// Publish a managed branch's store head to origin: one push, leased on exactly
-/// the copy of origin the store recorded, so origin moves only from that copy.
-///
-/// The branch is reserved first and stays reserved until the publication is
-/// recorded, so nothing in Cairn moves it while the store lock is released.
-/// Under the lock, the branch's write permit settles its acceptance journal and
-/// refuses while an install is owed; the head and origin's recorded copy are
-/// then read from one settled operation. The push and its read-back run with the
-/// lock released. A push origin accepted is recorded under the lock again, as a
-/// write of this branch's refs alone (no import), so an unrelated branch's
-/// reservation never holds it up; an exact read-back of a managed branch also
-/// checkpoints its acceptance journal.
-///
-/// A fast-forward always publishes. A sideways move is allowed only for a
-/// branch its project manages, and only when the accepted installs prove that
-/// origin loses nothing but what this store replaced or dropped. When origin's
-/// copy is not the one the store recorded, its current copy is fetched once
-/// into an observation ref and judged under the lock: a strict fast-forward of
-/// the head is taken (inside the store-mutation bracket, since taking it
-/// imports), and a copy the head contains, or for a managed branch a copy it may
-/// prove it replaced, is recorded as origin's and leased on. A copy
-/// holding work the store cannot account for is never overwritten. The
-/// publication is refused, naming both commits.
-///
-/// Origin having accepted is the publication, whatever happens to its
-/// read-back or record: a failure there is logged, nothing is rolled back, and
-/// the next publication finds origin's copy and records it. A push whose
-/// outcome is unknown is reported as such, and the open pull request's cached
-/// verdict is downgraded; the store records nothing, and the next publication
-/// re-sends the same head under the same lease, which origin already holding
-/// it accepts.
-///
-/// `admission` is the run batch this push publishes the sealed result of, if
-/// any. The push runs after that batch landed its commit but before its call
-/// answers, so its own durable row still holds the branch; naming it here lets
-/// the push go ahead while every other batch on the branch still refuses it.
 pub async fn publish_managed_branch(
     orch: &Orchestrator,
     store: &Path,
@@ -308,11 +229,6 @@ pub async fn publish_managed_branch(
         .map(|_| ())
 }
 
-/// [`publish_managed_branch`], answering the head origin now holds for the
-/// branch, read from the same settled operation the push carried. `None` when
-/// the project has no `origin`. A caller that labels what it published (a pull
-/// request's head) records this rather than resolving the bookmark again, which
-/// may have moved since the push.
 pub async fn publish_managed_branch_head(
     orch: &Orchestrator,
     store: &Path,
@@ -367,8 +283,6 @@ pub async fn publish_managed_branch_head_typed(
         admission,
     };
     let published = publisher.publish().await?;
-    // Still under the reservation, so no drain marked a row `unpublished`
-    // after the head this push carried was read.
     crate::runs::batches::held::settle_unpublished(&orch.db.local, &owner.project_id, branch).await;
     let observation = orch.base_branch_sync.observe();
     crate::orchestrator::base_branch_sync::record_publication(
@@ -382,21 +296,6 @@ pub async fn publish_managed_branch_head_typed(
     Ok(Some(published))
 }
 
-/// Publish a branch the preparer just carried onto an advanced base when a
-/// remote pull request needs it on origin, asking the commit verbs' own rule
-/// ([`crate::merge_requests::queries::publication_requirement_for_managed_branch`]).
-/// Answers whether it published.
-///
-/// GitHub presents and merges a child pull request against origin's copy of
-/// its base. A carried base the store holds but origin does not is therefore
-/// one a GitHub merge forks from: origin's copy and the store's each gain a
-/// commit the other lacks, and the store's fast-forward-only take refuses.
-/// Publishing in the same operation as the carry keeps the two equal. A branch
-/// no open remote pull request touches stays local until its next publication
-/// barrier, exactly as a commit would leave it.
-///
-/// The caller holds no reservation on the branch: this reserves it, through
-/// [`publish_managed_branch`], which `admission` is passed to.
 pub(crate) async fn publish_carried_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -420,8 +319,6 @@ pub(crate) async fn publish_carried_branch(
     }
 }
 
-/// The database holding `store`'s recovery fences: the one whose transaction
-/// recorded them, the database owning the project the store serves.
 pub async fn recovery_fence_db(orch: &Orchestrator, store: &Path) -> Arc<LocalDb> {
     let path = store.to_string_lossy().into_owned();
     for db in orch.db.all_dbs().await {
@@ -441,25 +338,17 @@ pub async fn recovery_fence_db(orch: &Orchestrator, store: &Path) -> Arc<LocalDb
     Arc::clone(&orch.db.local)
 }
 
-/// Where a publication starts: the branch's store head, and the store's
-/// recorded copy of origin's branch, which the push leases on.
 #[derive(Debug, Clone)]
 struct PublicationPoint {
     head: String,
     origin: Option<String>,
 }
 
-/// How one recovery from a moved origin copy ended.
 enum OriginMove {
-    /// The store took origin's fast-forward of the head: origin already holds
-    /// the branch's head, which is this commit.
     Taken(String),
-    /// Publish again, leased on this observation of origin's copy.
     Lease(Option<String>),
 }
 
-/// One publication's fixed context. The reservation keeps the branch still
-/// across every release of the store lock.
 struct Publisher<'a> {
     orch: &'a Orchestrator,
     jj: &'a cairn_core_base::jj::JjEnv,
@@ -467,13 +356,10 @@ struct Publisher<'a> {
     branch: &'a str,
     owner: &'a BranchOwner,
     reservation: &'a crate::orchestrator::BranchReservation,
-    /// Passed to every write permit this publication mints.
     admission: crate::orchestrator::BatchAdmission<'a>,
 }
 
 impl Publisher<'_> {
-    /// Push the head, recovering once when origin's copy is not the one the
-    /// store recorded. Answers the commit origin holds for the branch.
     async fn publish(&self) -> Result<String, ManagedPublicationError> {
         let branch = self.branch;
         let mut point = self.read_point().await?;
@@ -527,8 +413,6 @@ impl Publisher<'_> {
         }
     }
 
-    /// The store lock, with the branch admitted under it: reserved by this
-    /// publication and owing no acceptance once its journal is settled.
     async fn admitted_guard(
         &self,
         purpose: String,
@@ -554,15 +438,11 @@ impl Publisher<'_> {
         Ok(guard)
     }
 
-    /// The head and origin's recorded copy, from one settled operation read
-    /// under an admitted lock.
     async fn read_point(&self) -> Result<PublicationPoint, ManagedPublicationError> {
         let branch = self.branch;
         let guard = self
             .admitted_guard(format!("read the publication point of {branch}"))
             .await?;
-        // Every managed push reads its head here. A fenced bookmark's live
-        // position is not trusted, so it is never read and published.
         let fence_db = recovery_fence_db(self.orch, self.store).await;
         crate::orchestrator::branch_recovery::refuse_if_fenced(
             &fence_db,
@@ -597,10 +477,6 @@ impl Publisher<'_> {
         })
     }
 
-    /// The leased push and its read-back, both network I/O, with the store
-    /// lock released. The read-back answers whether origin holds exactly the
-    /// accepted head (`true`) or a descendant carrying it (`false`). A worker
-    /// that did not finish leaves the outcome unknown.
     async fn send(
         &self,
         point: &PublicationPoint,
@@ -640,13 +516,6 @@ impl Publisher<'_> {
         })
     }
 
-    /// Record a publication origin accepted as the store's copy of origin's
-    /// branch: a write of this branch's refs alone, under the admitted lock,
-    /// so another branch's reservation never holds it up. When origin was read
-    /// back at exactly `head` and the record landed, a managed branch's
-    /// journal checkpoints the publication. Nothing here un-publishes: a
-    /// refused admission, a refused record or a read-back that did not confirm
-    /// is logged, and the next publication finds origin's copy and records it.
     async fn record(
         &self,
         heads: cairn_core_base::jj::AcceptedHeads,
@@ -660,8 +529,8 @@ impl Publisher<'_> {
             .await
         {
             Ok(guard) => {
-                // In place, with no await until it returns: a caller that stops
-                // awaiting cannot release the guard while the record still writes.
+                // WHY: No await until it returns, so a caller that stops awaiting cannot release
+                // the guard while the record still writes.
                 let (jj, store) = (self.jj, self.store);
                 let recorded = cairn_core_base::jj::in_place_blocking(|| {
                     cairn_core_base::jj::record_leased_push(jj, store, &heads)
@@ -713,16 +582,6 @@ impl Publisher<'_> {
         }
     }
 
-    /// Origin's copy is not the one the store recorded. Fetch its current copy
-    /// into the observation ref (network, lock released), then judge it under
-    /// the lock with this branch's write permit. A strict fast-forward of
-    /// `head` is taken; a copy that `head` contains, or one a managed branch
-    /// may prove it replaced, is recorded as origin's copy (the local bookmark
-    /// untouched) and leased on, and the retried push's own proof decides the
-    /// rewrite. Both writes touch this branch's refs alone, so another
-    /// branch's reservation never holds them up, and both run in place, with
-    /// no await while they write. Anything else is refused, and origin's copy
-    /// is left alone.
     async fn absorb_origin_move(&self, head: &str) -> Result<OriginMove, ManagedPublicationError> {
         let branch = self.branch;
         let (fetch_store, fetch_branch) = (self.store.to_path_buf(), branch.to_string());
@@ -751,8 +610,6 @@ impl Publisher<'_> {
                     format!("judge origin's copy of {branch}"),
                 )
                 .await;
-            // The permit borrows the guard, so it ends with this block, before
-            // the guard is released.
             let permit = guard
                 .branch_write_permit(
                     &self.owner.db,
@@ -828,8 +685,6 @@ impl Publisher<'_> {
         }
     }
 
-    /// Whether `ancestor` is `descendant` or one of its ancestors in the
-    /// store's backing repository: a pure read of objects already present.
     async fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, String> {
         let (store, ancestor, descendant) = (
             self.store.to_path_buf(),
@@ -864,9 +719,6 @@ impl Publisher<'_> {
     }
 }
 
-/// Delete the branch's observation ref once its fetch has been judged: its
-/// lifecycle is one fetch-and-judge, and the judged commit is named in the
-/// answer. Best effort; the next fetch overwrites a leftover.
 fn forget_origin_observation(store: &Path, branch: &str) {
     let Some(git_dir) = cairn_core_base::jj::store_git_dir(store) else {
         return;
@@ -878,14 +730,6 @@ fn forget_origin_observation(store: &Path, branch: &str) {
         .output();
 }
 
-/// What a replay measures the branch's own work from, path by path.
-///
-/// The fork — the live merge-base of the tip and the destination — is right for
-/// every path the branch simply edited. It is wrong for a path the branch
-/// RESOLVED against a newer base: that resolution is a linear commit holding the
-/// newer base's content without the newer base in its ancestry, so measured from
-/// the fork the absorbed content reads as the branch's own. Such a path is
-/// measured from the side it was resolved against instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReplayBaseline {
     pub(crate) fork: String,
@@ -900,29 +744,14 @@ impl ReplayBaseline {
         }
     }
 
-    /// The side `path` was resolved against, when a resolution covered it.
     pub(crate) fn resolved_against(&self, path: &str) -> Option<&str> {
         self.basis.get(path).map(|side| side.theirs.as_str())
     }
 
-    /// What the branch's work on `path` is measured from.
     pub(crate) fn baseline_for(&self, path: &str) -> &str {
         self.resolved_against(path).unwrap_or(&self.fork)
     }
 
-    /// This baseline with the basis narrowed to the paths `tip` provably holds
-    /// the resolved side of: restoring the tip's file whole over the basis's
-    /// merge drops nothing from it.
-    ///
-    /// A session's basis is a claim about the branch's commits, and only an
-    /// explicit replay has had that claim checked by the request guard. An
-    /// automatic advance gets it checked here, per path, because measuring an
-    /// unresolved file from the newer side would read the newer side's lines as
-    /// deletions the branch made.
-    ///
-    /// An attested deletion never survives this: a deleted path is never
-    /// assessed lossless. That is right, because an automatic advance carries
-    /// no content, so a deletion lands only through an explicit replay.
     pub(crate) fn verified(self, jj: &cairn_core_base::jj::JjEnv, store: &Path, tip: &str) -> Self {
         let mut by_side: BTreeMap<(&str, &str), Vec<String>> = BTreeMap::new();
         for (path, side) in &self.basis {
@@ -959,9 +788,6 @@ struct StructuralMergePlan {
     edits: Vec<crate::orchestrator::landing::bind::FileEdit>,
 }
 
-/// Read immutable sides and prove candidate content without writer exclusion.
-/// `regenerated` names paths settled by declared regeneration instead, which
-/// the plan leaves alone.
 fn prepare_structural_merge(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1022,13 +848,6 @@ fn prepare_structural_merge(
     }))
 }
 
-/// One path whose carry conflicted: the destination's declared structural
-/// merge of it, or why it is refused. `sides` are the revision it was
-/// resolved against, the committed tip, and the destination.
-///
-/// What one path's sides hold is never a reason to abandon the others: a side
-/// that is absent or unreadable refuses this path alone (`Ok(Err(why))`). Only
-/// a store timeout is an error, since the remaining paths would meet it too.
 fn settle_conflicted_carry(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1043,8 +862,6 @@ fn settle_conflicted_carry(
     for (index, revision) in sides.into_iter().enumerate() {
         match cairn_core_base::jj::text_at_revision(jj, store, revision, path) {
             Ok(Some(text)) => texts.push(text),
-            // Measured from the fork, a file the fork lacks was added on both
-            // sides: a statement, not a merge, is what places it.
             Ok(None) if index == 0 && baseline.resolved_against(path).is_none() => {
                 let theirs = session.theirs.as_deref().unwrap_or(destination);
                 return Ok(Err(
@@ -1083,14 +900,9 @@ fn settle_conflicted_carry(
         }))
 }
 
-/// Where `pre_tip` left `dest`: their live merge-base, and nothing else.
-///
-/// `jobs.base_commit` is deliberately not consulted. It is an archival record
-/// (see [`advance_sibling_durable_base`]), a branch can have several job rows
-/// holding different generations of it, and a fork read from an older one puts
-/// the base's own increments between fork and tip — which the resolver then
-/// attributed to the branch. A merge-base that does not resolve to one commit
-/// returns `None`, and the caller refuses before touching the graph.
+// WHY: jobs.base_commit is deliberately not consulted: it is archival, a branch can have several
+// job rows holding different generations of it, and a fork read from an older one attributes the
+// base's own increments to the branch.
 fn branch_fork_point(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1100,8 +912,6 @@ fn branch_fork_point(
     cairn_core_base::jj::revset_commit(jj, store, &format!("heads(::{pre_tip} & ::{dest})"))
 }
 
-/// Evidence about a replay's own patch, not about equality of its trees.
-/// Unknown evidence keeps existing work but never authorizes verdict reuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayComparison {
     Unchanged,
@@ -1119,10 +929,6 @@ impl ReplayComparison {
     }
 }
 
-/// Compare the branch's own diff at both immutable tips, with the fork point
-/// `before` shares with `dest` whenever both patches were read: the base the
-/// unreplayed head contains. A missing tip or failed store read is missing
-/// evidence, never evidence that the patch changed.
 fn read_replayed_patch(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1153,9 +959,6 @@ fn read_replayed_patch(
     }
 }
 
-/// Run every comparison off-runtime with one absolute cooperative store budget.
-/// Timing out is an observation failure, not a patch change; no result is cached,
-/// so the next advance measures again.
 pub(crate) async fn compare_replayed_patch_bounded(
     jj: cairn_core_base::jj::JjEnv,
     store: std::path::PathBuf,
@@ -1169,8 +972,6 @@ pub(crate) async fn compare_replayed_patch_bounded(
         .0
 }
 
-/// [`compare_replayed_patch_bounded`], with `before`'s fork point against
-/// `dest` whenever the comparison read both patches.
 pub(crate) async fn read_replayed_patch_bounded(
     jj: cairn_core_base::jj::JjEnv,
     store: std::path::PathBuf,
@@ -1204,8 +1005,6 @@ pub(crate) async fn read_replayed_patch_bounded(
     }
 }
 
-/// A committed resolution carried onto one replay destination, and the paths
-/// that could not be.
 struct CarryPlan {
     carry: cairn_core_base::jj::ResolutionCarry,
     refused: Vec<(String, String)>,
@@ -1228,20 +1027,6 @@ impl CarryPlan {
     }
 }
 
-/// Carry a session's committed resolution onto `destination`, path by path.
-///
-/// Each conflicting path is merged three ways: the side it was resolved
-/// against, the committed tip, and the destination. A destination that has not
-/// touched the path since takes the committed file whole — today's restore,
-/// exactly right. One that changed it elsewhere has those changes merged in.
-/// One that changed the very region the agent resolved has produced a conflict
-/// nobody has resolved, and is refused unless the destination declares a
-/// structural merge for the file (`landing.merge`) that settles it into a file
-/// that still parses. An incoming hunk is therefore always kept: merged in,
-/// merged structurally, or the replay is refused.
-///
-/// The committed side is the tip the request was assessed at; the rebase
-/// refuses if the branch has moved off it since.
 fn plan_resolution_carry(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1263,9 +1048,6 @@ fn plan_resolution_carry(
         fork,
         basis: session.resolution_basis_at(jj, store, &committed)?,
     };
-    // Every path the replay has to place, not only the current conflicts: a
-    // path an earlier replay carried and then rolled back is no longer
-    // conflicting here, and leaving it out would let it conflict again.
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for path in session.replay_paths(
         &baseline.basis,
@@ -1333,8 +1115,6 @@ fn plan_resolution_carry(
             }
         }
     }
-    // An expired budget turns the remaining paths into refusals above; that
-    // is a timeout, not a plan.
     jj.merge_deadline().check("resolution carry plan")?;
     Ok(CarryPlan {
         carry: cairn_core_base::jj::ResolutionCarry {
@@ -1345,13 +1125,6 @@ fn plan_resolution_carry(
     })
 }
 
-/// The [`ReplayBaseline`] of `pre_tip` onto `dest`: the live fork, and the open
-/// session's resolution basis narrowed to the paths the tip provably holds.
-///
-/// A basis that cannot be read for any reason other than time is replaced by
-/// the session's stored one, which `verified` then narrows, and says so. An
-/// expired budget is an error: the item times out rather than replay on an
-/// answer nobody computed.
 fn replay_baseline_at(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1381,7 +1154,6 @@ fn replay_baseline_at(
             }
         };
     let baseline = ReplayBaseline { fork, basis }.verified(jj, store, pre_tip);
-    // `verified` reads an expired budget as "not provably held" and narrows.
     jj.merge_deadline().check(&ctx)?;
     Ok(Some(baseline))
 }
@@ -1399,8 +1171,6 @@ fn quarantine_blocks_automatic_replay(
     label: &str,
 ) -> bool {
     if quarantine.failure_kind == RECONCILE_TIMEOUT {
-        // A new destination does not make the unchanged stack any cheaper. An
-        // owner's explicit replay runs under its own budget and is never held.
         return !replay_is_explicit(label)
             && quarantine.observed_tip() == current_tip.unwrap_or("missing")
             && chrono::Utc::now().timestamp() < quarantine.retry_at();
@@ -1412,11 +1182,6 @@ fn quarantine_blocks_automatic_replay(
             || !replay_is_explicit(label))
 }
 
-/// Invalidate every cached GitHub verdict for a branch that moved locally but
-/// did not reach origin. The live artifact compares GitHub's head with the store
-/// and names both commits; this cache downgrade closes the window before anyone
-/// opens that artifact, so the desktop cannot continue presenting the old head's
-/// green mergeability as current.
 async fn mark_publication_unconfirmed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1452,14 +1217,9 @@ async fn mark_publication_unconfirmed(
     })
     .await
     .map_err(|error| format!("invalidate stale pull-request verdict for `{branch}`: {error}"))?;
-    // The row's own cached verdict has just been downgraded, so any snapshot
-    // published from it describes a head the branch has moved past. Advance the
-    // generation for every job whose PR this touched, by the same predicate the
-    // update used, so the next read recomputes instead of serving the old head.
     for job_id in merge_request_jobs_for_branch(db, project_id, branch).await {
         orch.invalidate_pr_refresh(&job_id, "source-head-unpublished");
     }
-    // Every open request on the branch moved, all within this one project.
     let _ = orch.services.emitter.emit(
         "db-change",
         crate::notify::merge_request_db_change_ids("update", None, None, None, project_id, None),
@@ -1467,8 +1227,6 @@ async fn mark_publication_unconfirmed(
     Ok(())
 }
 
-/// The jobs owning every unresolved merge request on a branch — the exact set a
-/// branch-scoped `merge_requests` mutation moves.
 async fn merge_request_jobs_for_branch(
     db: &LocalDb,
     project_id: &str,
@@ -1501,50 +1259,23 @@ async fn merge_request_jobs_for_branch(
     .unwrap_or_default()
 }
 
-/// How [`InflightRunBatch::hold_clause`] opens, and what follows the batch's
-/// description in it. A refusal stored as text (a held publication's last
-/// error) is rendered later as history by cutting the clause out between these
-/// two, because by then the batch and its cancel command are usually stale.
 pub(crate) const HOLD_CLAUSE_LEAD: &str = "run batch `";
 pub(crate) const HOLD_CLAUSE_RELEASE: &str =
     ", which carries a commit_msg and may commit to this branch; cancel it with ";
 
-/// A `run` batch whose durable suspension row is still open: the thing that
-/// holds a branch at the base-advance mutation boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InflightRunBatch {
-    /// The job whose turn the batch parked. Not necessarily the node reading
-    /// about it: child tasks share their parent's branch, so a child's batch
-    /// holds the parent's branch too.
     pub job_id: String,
-    /// That job's home URI, when it resolves: the batch's own address
-    /// (`<holder>/batches/<n>`) sits under it.
     pub holder: Option<String>,
-    /// The batch's placement request, the internal key every lookup uses.
     pub request_id: String,
-    /// The number its ledger row took within its job: its `batches/{n}`
-    /// handle, resolved with the holder.
     pub number: Option<u64>,
     pub label: Option<String>,
-    /// When the batch parked its turn (Unix milliseconds). The batch itself
-    /// started up to one synchronous window before that.
     pub parked_at_ms: i64,
-    /// Why no call waits for the batch any more, when it runs detached (its
-    /// wait was abandoned, its run stopped, its carrier could not park it).
-    /// `parked_at_ms` is then when it detached. The agent that stopped waiting
-    /// is exactly the one that no longer knows the batch holds its branch, so
-    /// the hold says so.
     pub detached_because: Option<String>,
-    /// Where the batch stands now, when this runner holds its task: the item
-    /// running and for how long, or what it queues for. `None` for a batch
-    /// this runner does not hold, and wherever the reader has no fleet to ask
-    /// ([`Self::with_live_progress`]).
     pub progress: Option<crate::runs::batches::detached::BatchProgress>,
 }
 
 impl InflightRunBatch {
-    /// ``run batch `REQUEST` ("LABEL") on cairn://p/…, parked since 2026-10-18 04:28 PDT;
-    /// now running item 3 of 5 (`cargo nextest run`) for 14m 2s``
     pub fn describe(&self) -> String {
         self.describe_at(chrono::Utc::now().timestamp_millis())
     }
@@ -1581,13 +1312,10 @@ impl InflightRunBatch {
         format!("{HOLD_CLAUSE_LEAD}{batch}`{label}{owner}{parked}{progress}")
     }
 
-    /// Its handle segment: its number, or its request id for a batch received
-    /// before the ledger numbered batches.
     fn segment(&self) -> String {
         crate::runs::batches::detached::batch_segment(self.number, &self.request_id)
     }
 
-    /// The capability behind every branch refusal, with its direct release.
     pub fn hold_clause(&self) -> String {
         format!(
             "{}{HOLD_CLAUSE_RELEASE}{}",
@@ -1596,21 +1324,16 @@ impl InflightRunBatch {
         )
     }
 
-    /// The batch's own resource, which reads its lifecycle and whose
-    /// `action:"cancel"` patch ends it.
     pub(crate) fn cancel_uri(&self) -> Option<String> {
         self.holder.as_deref().map(|holder| {
             crate::runs::batches::detached::batch_uri_under(holder, self.number, &self.request_id)
         })
     }
-    /// Fill in where the batch stands now, when this runner holds its task.
     pub fn with_live_progress(mut self, orch: &crate::orchestrator::Orchestrator) -> Self {
         self.progress = crate::runs::batches::detached::live_progress(orch, &self.request_id);
         self
     }
 
-    /// Fill in the holder's home URI. Best effort: an unresolved URI falls
-    /// back to the job id, which still identifies it.
     async fn resolve_holder(mut self, db: &LocalDb) -> Self {
         use cairn_db::storage::address_numbers::{number_of, Numbered};
         self.holder = cairn_core_base::jobs::queries::home_uri_for_job(db, &self.job_id)
@@ -1625,13 +1348,6 @@ impl InflightRunBatch {
     }
 }
 
-/// The batch named by one `agent_waits` row, if the row is a run batch that
-/// holds its branch ([`Condition::holds_branch`]). A host batch (a long
-/// response item) holds no working tree and cannot commit, so it never holds
-/// the boundary: deferring a rebase for minutes behind a model call would
-/// protect nothing.
-///
-/// [`Condition::holds_branch`]: crate::runs::durable_suspend::Condition::holds_branch
 fn run_batch_from_wait(
     job_id: String,
     condition_json: &str,
@@ -1659,7 +1375,6 @@ fn run_batch_from_wait(
     }
 }
 
-/// A batch that outlived its call and still runs, as the boundary names it.
 fn run_batch_from_detached(
     row: &cairn_db::turso::Row,
 ) -> Result<Option<InflightRunBatch>, cairn_core_base::storage::DbError> {
@@ -1678,8 +1393,6 @@ fn run_batch_from_detached(
     }))
 }
 
-/// [`inflight_run_batch_except`] as job `job_id` sees it: within that job's
-/// project, its own batch first, nothing exempt. Read by views of the hold.
 pub async fn inflight_run_batch_on_branch(
     db: &LocalDb,
     job_id: &str,
@@ -1698,38 +1411,6 @@ pub async fn inflight_run_batch_on_branch(
     inflight_run_batch_except(db, &project_id, branch, Some(job_id), None).await
 }
 
-/// The open run batch that holds `branch` of `project_id` at the mutation
-/// boundary, across every live job on it: a node-only lookup would report
-/// "nothing holds it" to a parent whose child task, sharing the branch, still
-/// has a batch open. This is the one reader every writer admission uses.
-///
-/// For mutation admission, `exempt` is one publication's own `(job, sealed
-/// request)`, named only after its immutable sealed delta was captured. Pure
-/// run capture also excludes its own provisional durable request, which may
-/// have been recorded by its call before capture; that grants no permission
-/// to move a bookmark. Only that exact request is skipped and the scan
-/// continues, so a child task or a second batch still prevents admission. `prefer_job`'s batch is reported first when
-/// several are open, since that is the one its reader can end itself.
-///
-/// A committing batch holds from its machine grant until its commit barrier
-/// finishes or every durable row settles, whichever is first. A file `write`
-/// does not consult this ([`crate::orchestrator::BatchAdmission::FileWrite`]):
-/// it only appends descendants of the batch's bound base, onto which the
-/// batch's delta is merged when it publishes. A detached row
-/// holds only while `running`; a `parked` row also suppresses its open
-/// run-batch wait (`pending` or `resolving`). A legacy wait with no detached
-/// row fails closed. Neither holds after the row records `published_ms`. Past that
-/// its call may still wait inline for write checks, which moves nothing on
-/// the branch. Commitless batches hold nothing, including legacy
-/// detached rows whose cached hold bit says otherwise. A wait
-/// abandoned while its batch ran, or cancelled by a stop of its run, becomes
-/// such a detached row in the same write, so the agent losing interest never
-/// ends the hold; the batch's settlement does. The source is
-/// these durable rows, not the in-memory fleet registry: the boundary
-/// revalidates inside the store-lock bracket that moves the bookmark, where a
-/// durable row can be read and the registry cannot, and the registry is
-/// per-incarnation, so for minutes after a boot it reads "not in flight" for
-/// remote batches that are running.
 pub(crate) async fn inflight_run_batch_except(
     db: &LocalDb,
     project_id: &str,
@@ -1740,8 +1421,6 @@ pub(crate) async fn inflight_run_batch_except(
     inflight_run_batch_for_landing(db, project_id, branch, prefer_job, exempt, None).await
 }
 
-/// A reserved landing consumes committed store state without touching executor
-/// cells. Other writers and other issues retain their durable batch holds.
 pub(crate) async fn inflight_run_batch_for_landing(
     db: &LocalDb,
     project_id: &str,
@@ -1864,9 +1543,6 @@ pub(crate) async fn inflight_run_batch_for_landing(
     })
 }
 
-/// Whether `job_id` and `other` are both on one live branch of one project:
-/// a node and the tasks that share its branch, which hold it together at the
-/// mutation boundary ([`inflight_run_batch_on_branch`]).
 pub async fn shares_live_branch(db: &LocalDb, job_id: &str, other: &str) -> Result<bool, String> {
     let sql = format!(
         "SELECT EXISTS(
@@ -1880,12 +1556,6 @@ pub async fn shares_live_branch(db: &LocalDb, job_id: &str, other: &str) -> Resu
     .map_err(|error| format!("read whether two jobs share a branch: {error}"))
 }
 
-/// What a deferral at the mutation boundary is waiting on, read from the live
-/// suspension rows of every job on the branch: the batch that holds it, that
-/// nothing does any more, or that this could not be read; and, after it, any
-/// terminal checkout on the branch that a running command keeps behind it
-/// ([`terminal_checkout_hold`]). Shared by the rebase page and the replay
-/// request's answer so the two never describe the same hold differently.
 pub fn mutation_boundary_hold(
     batch: &Result<Option<InflightRunBatch>, String>,
     terminals: &[TerminalCheckoutHold],
@@ -1897,11 +1567,6 @@ pub fn mutation_boundary_hold(
     }
 }
 
-/// The terminal half of [`mutation_boundary_hold`], said on its own where no
-/// rebase was deferred: the branch moved, and these checkouts did not follow it
-/// because a command is running in one of their terminals, or because their
-/// executor could not take a lock it shares with other work and a retry is
-/// pending.
 pub fn terminal_checkout_hold(holds: &[TerminalCheckoutHold]) -> Option<String> {
     if holds.is_empty() {
         return None;
@@ -1967,8 +1632,6 @@ fn batch_boundary_hold(batch: &Result<Option<InflightRunBatch>, String>) -> Stri
     }
 }
 
-/// The copy-paste cancel for a holding batch, or where to find it when its
-/// owner's home did not resolve.
 pub fn cancel_action(batch: &InflightRunBatch) -> String {
     match batch.cancel_uri() {
         Some(uri) => format!(
@@ -1986,8 +1649,6 @@ pub fn cancel_action(batch: &InflightRunBatch) -> String {
 struct MergedJob {
     id: String,
     project_id: String,
-    /// The branch that just merged, and is about to be deleted. Anything cut
-    /// from it is stranded the moment it goes.
     branch: Option<String>,
     base_branch: Option<String>,
 }
@@ -2001,14 +1662,11 @@ struct ReconcileQuarantine {
 }
 
 impl ReconcileQuarantine {
-    /// A merge catch-up's quarantine names both coordinates, `tip:dest`: the
-    /// same pair is never retried, and a newer destination is.
     fn is_merge_catch_up(&self) -> bool {
         self.failure_kind == crate::orchestrator::catch_up::MERGE_CONFLICT_QUARANTINE
             || self.failure_kind == cairn_core_base::jj::MERGE_CATCH_UP_REFUSED
     }
 
-    /// The destination a merge catch-up quarantine was recorded against.
     fn observed_dest(&self) -> Option<&str> {
         self.is_merge_catch_up()
             .then(|| self.fingerprint.split_once(':').map(|(_, dest)| dest))
@@ -2017,7 +1675,6 @@ impl ReconcileQuarantine {
 
     fn observed_tip(&self) -> &str {
         if self.failure_kind == RECONCILE_TIMEOUT || self.is_merge_catch_up() {
-            // Both coordinates are immutable commit ids, which cannot contain ':'.
             self.fingerprint
                 .split_once(':')
                 .map_or(self.fingerprint.as_str(), |(tip, _)| tip)
@@ -2032,8 +1689,6 @@ impl ReconcileQuarantine {
     }
 }
 
-/// Five minutes buys foreground work a useful window; doubling up to one hour
-/// avoids hammering an expensive unchanged stack while still probing recovery.
 fn timeout_backoff_seconds(strikes: i64) -> i64 {
     (300_i64 * (1_i64 << strikes.saturating_sub(1).clamp(0, 4))).min(3600)
 }
@@ -2072,9 +1727,6 @@ async fn load_reconcile_quarantine(
     .map_err(|error| format!("load reconcile quarantine: {error}"))
 }
 
-/// Persist the circuit breaker and the owning issues' explanation together.
-/// Notification delivery is not a precondition: an idle/missing run must not
-/// turn an expensive timeout back into a retry on every advance.
 async fn record_reconcile_timeout(
     db: &LocalDb,
     project_id: &str,
@@ -2173,9 +1825,6 @@ async fn release_reconcile_quarantine(
     .map_err(|error| format!("release reconcile quarantine: {error}"))
 }
 
-/// Delete the branch's automatic timeout cooldown only when it was recorded at
-/// `tip`. Every other quarantine (a merge catch-up's, a rolled-back conflict's,
-/// a timeout at another tip) is left as it is.
 async fn release_timeout_cooldown_at(
     db: &LocalDb,
     project_id: &str,
@@ -2183,8 +1832,6 @@ async fn release_timeout_cooldown_at(
     bookmark: &str,
     tip: &str,
 ) -> Result<(), String> {
-    // The fingerprint is `tip:destination` (see `record_reconcile_timeout`);
-    // commit ids never contain ':', so the prefix names exactly one tip.
     db.execute(
         "DELETE FROM jj_reconcile_quarantines
          WHERE project_id = ?1 AND store_path = ?2 AND bookmark = ?3
@@ -2206,17 +1853,9 @@ async fn release_timeout_cooldown_at(
 pub(super) struct SiblingJob {
     pub(super) id: String,
     base_commit: Option<String>,
-    /// Whether the job owns the branch rather than sharing it with the job
-    /// that delegated it ([`OWNS_BRANCH`]).
     pub(super) owns_branch: bool,
 }
 
-/// The jobs on a branch that are told about it: its owners. A task working on
-/// its delegating parent's branch shares the branch but is not the one to
-/// resolve, carry or decide anything about it. When none of the live jobs owns
-/// the branch (its owner ended while a task it delegated still runs), the
-/// jobs sharing it stand in, as they do for
-/// [`preparation::live_branch_owner`].
 pub(super) fn branch_owners(jobs: &[SiblingJob]) -> Vec<&SiblingJob> {
     let owners: Vec<&SiblingJob> = jobs.iter().filter(|job| job.owns_branch).collect();
     if owners.is_empty() {
@@ -2236,8 +1875,6 @@ pub(crate) struct DefaultReconcileProject {
     pub(crate) upstream_tracking: bool,
 }
 
-/// Queue non-waking notifications for in-flight siblings whose changes overlap
-/// a merged job that advanced their shared base branch.
 pub async fn notify_downstream_of_base_advance(
     orch: &Orchestrator,
     merged_job_id: &str,
@@ -2265,9 +1902,6 @@ pub async fn notify_downstream_of_base_advance(
         return Ok(());
     };
 
-    // What a landing owes the base it moved: the default's origin import,
-    // base checks and service/code-map notices, and re-pointing work cut from
-    // the merged branch. No branch cut from the base is touched here.
     let Some(repo_path) = load_project_repo_path(&orch.db, &merged_job.project_id).await? else {
         log::debug!(
             "Skipping base advance reconcile for job {}: no project repo_path",
@@ -2278,13 +1912,6 @@ pub async fn notify_downstream_of_base_advance(
     reconcile_jj_downstream(orch, &db, &merged_job, base_branch, &repo_path).await
 }
 
-/// Project conflict markers into every live checkout holding this branch, and
-/// report back only what the executor CONFIRMED.
-///
-/// The return value is the marker state to persist. It is deliberately
-/// pessimistic: with no live checkout there is nothing to mark, and an executor
-/// that could not be reached leaves the session `Pending` so the retry pass picks
-/// it up rather than a wake claiming markers exist.
 async fn materialize_markers_for_branch(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2375,8 +2002,6 @@ async fn materialize_markers_for_branch(
             ResidencyResult::Failed {
                 kind, diagnostic, ..
             } => {
-                // An unreachable executor is a fact about the link, not about
-                // this branch: keep the request alive for the retry pass.
                 retryable |= matches!(
                     kind,
                     cairn_common::executor_protocol::ResidencyFailureKind::Unavailable
@@ -2387,12 +2012,6 @@ async fn materialize_markers_for_branch(
         }
     }
 
-    // Marker state is stored once per branch, but materialization happens per
-    // CHECKOUT. So a partial success cannot be recorded as `Materialized`: the
-    // resource would then tell an agent whose checkout got nothing that markers
-    // are present in it, which is precisely the false claim this whole design
-    // exists to prevent. Only unanimity is confirmation; anything short of it
-    // stays retryable and reads as "not confirmed".
     if confirmations == attempts && confirmations > 0 {
         (MarkerState::Materialized, last_error, confirmed)
     } else if confirmations > 0 {
@@ -2417,7 +2036,6 @@ async fn materialize_markers_for_branch(
 struct ResidencyRefresh {
     failed: usize,
     deferred: Vec<(String, String)>,
-    /// Leases whose refresh a command running in one of their terminals holds.
     held: Vec<TerminalCheckoutHold>,
 }
 
@@ -2427,7 +2045,6 @@ fn terminal_holds(
     orch.pty_state.terminal_checkouts.holds()
 }
 
-/// The terminal checkouts on `branch` that a running command holds behind it.
 pub fn terminal_checkout_holds(
     orch: &Orchestrator,
     project_id: &str,
@@ -2446,15 +2063,9 @@ fn short_commit(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// Pause between rechecks of a held terminal checkout, doubling to the
-/// ceiling. A command delivered to the terminal aligns its checkout at once,
-/// so this bounds only how long an idle terminal sits behind its branch.
 const HELD_RECHECK_FIRST: std::time::Duration = std::time::Duration::from_secs(2);
 const HELD_RECHECK_CEILING: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Record `hold` for the lease `holder_key`, telling the job's owner when it
-/// starts holding or what holds it changes kind (a running command, or a
-/// pending retry), and keep one watcher rechecking the job until its holds end.
 fn hold_terminal_checkout(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2474,8 +2085,6 @@ fn hold_terminal_checkout(
             hold.cause
         );
         if let Some(run_id) = latest_run_for_job(db, &hold.job_id) {
-            // A command holding the checkout is the owner's to know about
-            // before its next compile; a pending retry needs nothing from it.
             let (label, urgency) = match hold.cause {
                 CheckoutHoldCause::Command(_) => ("Terminal checkout held", DeliveryUrgency::Steer),
                 CheckoutHoldCause::Contended(_) => (
@@ -2498,8 +2107,6 @@ fn hold_terminal_checkout(
     watch_held_terminal_checkouts(orch.clone(), hold.job_id);
 }
 
-/// The lease `holder_key` reached `head`: end its hold, if it had one, with a
-/// line in each of its terminals' output and a note to the job's owner.
 async fn release_terminal_checkout_hold(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2550,12 +2157,6 @@ async fn release_terminal_checkout_hold(
     }
 }
 
-/// Installed once per runner. A batch granted into a job's home moves the
-/// home's checkout to the branch head as it enters, under whatever that job's
-/// terminals are still running, so any hold on them ends there and is said in
-/// their output. Only the grant counts: a batch still queued, cancelled or
-/// refused has moved nothing. Holds only the parts it needs, never the
-/// orchestrator, which owns the fleet this is subscribed to.
 pub fn observe_home_grants(orch: &Orchestrator) {
     let pty_state = orch.pty_state.clone();
     let services = orch.services.clone();
@@ -2619,11 +2220,6 @@ async fn announce_batch_moved_checkout(
     }
 }
 
-/// Recheck job `job_id`'s held terminal checkouts, backing off to
-/// [`HELD_RECHECK_CEILING`], until none is held or the runner stops. One
-/// watcher per job. A unit test starts one only for a job it drives
-/// (`tests::drive_watcher`), whose pauses end on the test's tick instead of
-/// the clock.
 fn watch_held_terminal_checkouts(orch: Orchestrator, job_id: String) {
     #[cfg(test)]
     let Some(tick) = tests::watcher_tick(&job_id) else {
@@ -2650,8 +2246,6 @@ fn watch_held_terminal_checkouts(orch: Orchestrator, job_id: String) {
             }
             wait = (wait * 2).min(HELD_RECHECK_CEILING);
             {
-                // Under the watch lock, so a hold recorded after this look
-                // finds no watcher and starts one.
                 let mut watches = orch.pty_state.terminal_checkouts.watches();
                 if !terminal_holds(&orch)
                     .values()
@@ -2699,15 +2293,12 @@ async fn live_terminal_sessions(db: &LocalDb, holder_key: &str) -> Vec<String> {
     })
 }
 
-/// How one terminal lease's refresh came out.
 enum LeaseRefresh {
     Settled,
     Held(TerminalCheckoutHold),
     Failed,
 }
 
-/// A vacancy refresh deliberately resolves the job's branch again. Multiple
-/// advances can have happened while its batch held the executor operation lock.
 pub fn refresh_vacated_job_terminals(orch: Orchestrator, job_id: String) {
     cairn_common::task::spawn(async move {
         let result: Result<(), String> = async {
@@ -2786,8 +2377,6 @@ async fn refresh_residencies_for_branch(
     result
 }
 
-/// All refresh producers share this ordering, including vacancy callbacks.
-/// Weak entries retain no per-home lock after the last active/queued refresh.
 fn terminal_refresh_order(holder: &str) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::LazyLock<
         std::sync::Mutex<
@@ -2804,20 +2393,8 @@ fn terminal_refresh_order(holder: &str) -> Arc<tokio::sync::Mutex<()>> {
     lock
 }
 
-/// Bring every live terminal lease on `branch` (or only `only_job`'s) to the
-/// branch's current head, except where what runs there must not have its tree
-/// moved: a run batch in the job's home defers it to that batch's release, and
-/// a command running in one of its terminals holds it
-/// ([`TerminalCheckoutHold`]) until a recheck finds every terminal there at its
-/// prompt. A terminal that is its own command (an agent's `shell -c`) holds it
-/// for its whole life, so its checkout never moves under it.
-///
-/// `require_clean: false` is deliberate. With a live process in the cell the
-/// executor aligns by carrying forward (`git checkout`, never a reset or a
-/// capture): a file a command wrote is carried with the tree, or the advance is
-/// refused over it, so nothing a terminal wrote is discarded. What broke a
-/// running command was the move itself, which the hold keeps from happening
-/// under it.
+// WHY: require_clean is false deliberately: with a live process in the cell the executor aligns by
+// carrying forward, never by a reset or capture, so nothing a terminal wrote is discarded.
 async fn refresh_terminal_residencies(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2868,9 +2445,9 @@ async fn refresh_terminal_residencies(
             } else {
                 None
             };
-        // Resolve only after acquiring both ordering and the home reservation.
-        // An older callback must never send its captured head after a newer
-        // refresh, and a batch must not enter between this decision and reply.
+        // WHY: Resolve only after taking both the refresh order and the home reservation, so an
+        // older callback never sends its captured head after a newer refresh and no batch enters
+        // between this decision and the reply.
         let (db, current_head) = match vacated_job_head(orch, &job_id).await {
             Ok(Some((db, _, _, head))) => (db, head),
             Ok(None) => continue,
@@ -2888,8 +2465,6 @@ async fn refresh_terminal_residencies(
             head: current_head.clone(),
             cause,
         };
-        // Fail closed: an executor that cannot hold the refresh would move the
-        // tree under whatever runs there, so it is sent none.
         if orch.fleet.holds_refresh_for_terminal_command(&holder) == Some(false) {
             let hold = hold_at(
                 None,
@@ -2903,22 +2478,19 @@ async fn refresh_terminal_residencies(
             refresh.held.push(hold);
             continue;
         }
-        // Where an earlier hold saw the checkout, a later one that cannot see
-        // it still says so.
         let known_checkout = terminal_holds(orch)
             .get(&residency_holder)
             .and_then(|hold| hold.checkout.clone());
         let held_at = hold_at(known_checkout, CheckoutHoldCause::Command(String::new()));
-        // Dispatch transfers ownership before the first send. Dropping the
-        // observing JoinHandle (for example, after_install's timeout) cannot
-        // release the home or let a newer refresh overtake this remote work.
+        // WHY: Dispatch transfers ownership before the first send, so dropping the observing
+        // JoinHandle cannot release the home or let a newer refresh overtake this remote work.
         let orch = orch.clone();
         let completion = cairn_common::task::spawn(async move {
             let _ordered = ordered;
             let _reservation = reservation;
             let new_tip = current_head.as_str();
-            // After restart the executor lock also covers previously placed batches
-            // which the process-local occupancy registry cannot see.
+            // WHY: After a restart the executor lock also covers previously placed batches, which
+            // the process-local occupancy registry cannot see.
             let result = orch
                 .fleet
                 .operate_residency(
@@ -2960,10 +2532,6 @@ async fn refresh_terminal_residencies(
                 ..
             } = result
             {
-                // The executor waited out a lock it shares with other work and
-                // changed nothing, so the lease is as it was and the same
-                // refresh is safe to ask again: held, the recheck watcher
-                // retries it until it moves.
                 if contended {
                     log::warn!(
                         "terminal lease {residency_holder} was not refreshed to {new_tip}: its executor waited out a shared lock ({diagnostic}); retrying"
@@ -2981,13 +2549,6 @@ async fn refresh_terminal_residencies(
                 );
                     return LeaseRefresh::Failed;
                 }
-                // A lease its executor no longer has, or has moved to a newer cell
-                // epoch, holds none of the processes this branch's running
-                // terminals were bound to, so there is no checkout of theirs left to
-                // refresh. Those terminals are not this path's to settle: terminal
-                // liveness reconciliation ends each one through the ordinary exit
-                // with the reason its executor gave, which is what a waiting agent
-                // needs, rather than a blocking note about a refresh that is moot.
                 if matches!(
                     kind,
                     cairn_common::executor_protocol::ResidencyFailureKind::NotFound
@@ -3000,9 +2561,6 @@ async fn refresh_terminal_residencies(
                     return LeaseRefresh::Settled;
                 }
                 log::error!("committed branch advance could not refresh terminal lease {residency_holder}: {diagnostic}");
-                // A failure no retry outlives ends any hold, so the recheck
-                // watcher stops asking and the owner is not told a retry is
-                // still pending.
                 let stopped = terminal_holds(&orch)
                     .remove(&residency_holder)
                     .is_some_and(|hold| matches!(hold.cause, CheckoutHoldCause::Contended(_)));
@@ -3038,8 +2596,6 @@ async fn refresh_terminal_residencies(
             }
         }
     }
-    // A hold on a lease that no longer has a running terminal is owed to
-    // nobody: the command that held it has ended with its terminal.
     terminal_holds(orch).retain(|key, hold| {
         live.contains(key)
             || hold.project_id != project_id
@@ -3083,22 +2639,15 @@ async fn load_live_terminal_leases(
     .await
 }
 
-/// A landing that moved `base_branch`, as its follow-ups need it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BaseAdvance<'a> {
     pub(crate) project_id: &'a str,
     pub(crate) base_branch: &'a str,
     pub(crate) repo_path: &'a str,
-    /// The branch that landed, when work may have been cut from it (a pull
-    /// request's source). `None` for a branch nothing is ever cut from, such
-    /// as an operator request's.
     pub(crate) merged_branch: Option<&'a str>,
-    /// Who moved the base, for log lines.
     pub(crate) label: &'a str,
 }
 
-/// The base-movement follow-up of a pull request's landing, through
-/// [`follow_base_advance`].
 async fn reconcile_jj_downstream(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3121,14 +2670,6 @@ async fn reconcile_jj_downstream(
     .await
 }
 
-/// The base-movement follow-up of every landing, whoever owns it: for a
-/// default base, import
-/// origin's copy and start base checks and service and code-map notices; for
-/// any base, re-point work cut from the merged branch onto the base it merged
-/// into. Branches cut from the base keep their literal heads until their own
-/// next commit, requested check or run, or merge. It reads no job: a pull
-/// request's merge reaches it through [`notify_downstream_of_base_advance`],
-/// and an operator request's landing calls it directly.
 pub(crate) async fn follow_base_advance(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3143,14 +2684,8 @@ pub(crate) async fn follow_base_advance(
     } = *advance;
     #[cfg(any(test, feature = "test-utils"))]
     follow_probe::record(repo_path, base_branch);
-    // The store owns the LOCAL fold, but it does not own what origin did with the
-    // pull request. An operator squash-merging on GitHub mints a commit id the
-    // store has never seen, so origin moves and the store's local default
-    // bookmark does not — and this path used to neither fetch nor import, on the
-    // reasoning that a Cairn-driven fold needs neither. That reasoning holds for
-    // the fold and fails for the merge, which is why nearly every merge left the
-    // bookmark to conflict. Reconcile before the sibling gate, and fetch first so
-    // the commit origin holds is actually in the store to reconcile onto.
+    // WHY: A squash merge on GitHub mints a commit the store has never seen, so origin moves while
+    // the store's default bookmark does not; fetch and reconcile here, before the sibling gate.
     if branch_is_project_default(db, &orch.config_dir, project_id, base_branch).await {
         let repo = Path::new(repo_path);
         if project_has_origin(orch, repo) {
@@ -3167,8 +2702,6 @@ pub(crate) async fn follow_base_advance(
             .await
             {
                 Ok(()) => {
-                    // Logged inside; the merged-job path has no sync state to
-                    // report it to, and the next poll re-checks the bookmark.
                     let _ = reconcile_store_default_bookmark(
                         orch,
                         db,
@@ -3191,25 +2724,14 @@ pub(crate) async fn follow_base_advance(
             base_branch.to_string(),
             crate::execution::checks_main::Trigger::Merge,
         );
-        // A merged commit that lists live publish targets is published.
         crate::publications::note_base_advance(orch, project_id);
-        // A live merge-queue batch on the old tip is stale now.
         crate::orchestrator::merge_queue::note_base_advance(orch, project_id);
-        // The code map projects the base tree, so this merge is exactly what
-        // makes the stored one describe a tree that is no longer the base.
-        // A service runs its package as it stands at the base tip, so this
-        // merge may have changed what one of them should be running.
         crate::project_services::supervisor::note_base_advance(orch, project_id);
         crate::projects::codemap::note_base_advance(orch, db, project_id, repo_path, base_branch)
             .await;
-        // Search holds the base tree's files, so the merge changes them too.
         crate::search::sources::files::note_base_advance(orch, project_id, repo_path, base_branch);
     }
 
-    // Anything cut FROM the branch that just merged loses its base the moment
-    // that branch is deleted. Re-point it before the sibling set is read, so
-    // those children inherit this advance in the same pass instead of being
-    // stranded by it.
     if let Some(merged_branch) =
         merged_branch.filter(|branch| !branch.is_empty() && *branch != base_branch)
     {
@@ -3246,8 +2768,6 @@ pub(crate) async fn follow_base_advance(
     Ok(())
 }
 
-/// Which bases [`follow_base_advance`] was run for, by checkout, so a test can
-/// see a landing's follow-ups ran without racing the other tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod follow_probe {
     use std::collections::HashSet;
@@ -3273,27 +2793,6 @@ pub mod follow_probe {
     }
 }
 
-/// Bring the store's local bookmark for the project's default branch back into
-/// agreement with origin, under the per-store lock.
-///
-/// Every caller runs this BEFORE deciding whether any sibling needs rebasing.
-/// That ordering is the whole point: the import and repair used to be reachable
-/// only through store provisioning, downstream of an `if siblings.is_empty()`
-/// return, so the overwhelmingly common shape — a PR merges with nothing else in
-/// flight — reconciled nothing at all and left the tracked bookmark to conflict
-/// on the next operation that touched it. Reconciliation is not a step the
-/// sibling rebase needs; it is what keeps the store able to answer for the
-/// default branch.
-///
-/// The backward repair is gated HERE rather than at each call site, so no caller
-/// can reach it with a branch origin does not own. `branch` must be the
-/// project's configured default branch; an integration or agent branch
-/// legitimately holds sealed work origin has not seen and is left untouched.
-///
-/// Non-fatal end to end. A reconciliation failure is operator-facing diagnostic
-/// output; it never becomes a message to an agent. The result is returned so
-/// the default-branch sync can report a store whose `main` did not move as
-/// stale and retry it, instead of reading `<default>@origin` as success.
 async fn reconcile_store_default_bookmark(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -3366,8 +2865,6 @@ async fn reconcile_store_default_bookmark_with_budget(
         log::warn!("{ctx}: ensure jj store failed; skipping default bookmark reconcile: {error}");
         return Err(format!("ensure jj store failed: {error}"));
     }
-    // The reconcile imports (which may move any bookmark) and then moves this
-    // one: admit this branch's writer, and bracket the import for every other.
     let owning = owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
@@ -3416,18 +2913,6 @@ async fn reconcile_store_default_bookmark_with_budget(
     }
 }
 
-/// Bring origin's advanced default branch into the shared store: the default
-/// bookmark only. Branches cut from it are not touched; each is carried onto
-/// the new tip at its own next commit, requested check or run, or merge.
-///
-/// Reached only through `base_branch_sync::sync`, which single-flights it per
-/// project. Its triggers are the GitHub `push` webhook, the default-branch poll
-/// floor, and Cairn's own GitHub merge path; startup catch-up has its own
-/// before/after variant below.
-///
-/// Returns `Err` when the store could not be brought to origin (the fetch or the
-/// import failed), so the caller can say the store is stale and why. Failures
-/// past that point are logged and do not make the store's copy of origin wrong.
 pub(crate) async fn reconcile_default_advance(
     orch: &Orchestrator,
     project_id: &str,
@@ -3460,9 +2945,6 @@ async fn reconcile_default_advance_with_budget(
         log::debug!("Skipping external advance reconcile: no repo_path for project {project_id}");
         return Ok(());
     };
-    // Arm independently of sibling reconciliation. Its own retry refreshes and
-    // reconciles the canonical bookmark, so a transient failure below cannot
-    // erase the observed main advance.
     crate::execution::checks_main::spawn(
         orch,
         project_id.to_string(),
@@ -3471,14 +2953,9 @@ async fn reconcile_default_advance_with_budget(
         crate::execution::checks_main::Trigger::Merge,
     );
     crate::project_services::supervisor::note_base_advance(orch, project_id);
-    // Bring the advanced tip into the shared store and reconcile the default
-    // bookmark onto it — BEFORE looking at siblings, because this is owed whether
-    // or not anything downstream needs rebasing.
     let repo_path_path = Path::new(&repo_path);
-    // Transfer objects and update the ordinary Git repository's origin-tracking
-    // refs before entering the jj critical section. Git object writes are
-    // content-addressed and additive; jj observes the fetched refs only when the
-    // locked import below runs, preserving the store's single-writer discipline.
+    // WHY: Git object writes are content-addressed and additive, so the fetch runs outside the jj
+    // critical section; jj observes the fetched refs only at the locked import below.
     crate::orchestrator::base_branch_sync::fetch_origin_serialized(
         orch,
         repo_path_path,
@@ -3489,9 +2966,6 @@ async fn reconcile_default_advance_with_budget(
         }),
     )
     .await?;
-    // Provision and import the store before anything downstream depends on it
-    // resolving. A store that cannot be provisioned aborts the whole reconcile
-    // rather than letting the sibling pass fail on an unresolvable dest.
     {
         let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path_path);
@@ -3520,10 +2994,6 @@ async fn reconcile_default_advance_with_budget(
         )
         .await?;
         let jj = jj.preserving_import_bookmarks(preserved);
-        // Origin is the authority for the branch just fetched, so its import
-        // observes it wherever it went, backwards included: admit that
-        // branch's writer. Every other tracked branch stays guarded, and the
-        // bracket marks any owed branch the import moved anyway.
         store_guard
             .branch_write_permit(
                 &db,
@@ -3557,8 +3027,6 @@ async fn reconcile_default_advance_with_budget(
         )
         .await?;
     }
-    // A bookmark that did not move is reported after the downstream work, which
-    // rebases onto `<default>@origin` and does not need it.
     let bookmark = reconcile_store_default_bookmark_with_budget(
         orch,
         &db,
@@ -3578,15 +3046,10 @@ async fn reconcile_default_advance_with_budget(
             default_branch,
         )
         .await;
-        // Publication resolves the default bookmark immediately; notifying
-        // before the import/reconcile races it against the previous commit.
-        // After base synchronization recovers, the heartbeat catches a
-        // missed publication.
+        // WHY: Publication resolves the default bookmark immediately, so notifying before the
+        // import and reconcile races it against the previous commit.
         crate::publications::note_base_advance(orch, project_id);
-        // An advance the poll or a webhook observed stales the queue's live
-        // batches as one it landed does.
         crate::orchestrator::merge_queue::note_base_advance(orch, project_id);
-        // Search reads the default bookmark too, for the same reason.
         crate::search::sources::files::note_base_advance(
             orch,
             project_id,
@@ -3597,21 +3060,6 @@ async fn reconcile_default_advance_with_budget(
     bookmark
 }
 
-/// Bring an advance made on origin to a STORE-OWNED base branch (an issue
-/// parent's integration branch) into the store, and reconcile everything
-/// downstream of it: the jobs whose own branch it is, and every live child cut
-/// from it, which is replayed onto the new tip through the ordinary base-advance
-/// path exactly as a Cairn-driven merge into the branch would replay it.
-///
-/// The store owns this branch, so origin's copy is taken only when it is a
-/// pure fast-forward ([`cairn_core_base::jj::fast_forward_branch_from_origin`]): a pull
-/// request into the branch merged in GitHub's UI, GitHub's "update branch".
-/// Anything else is reported, to the sync state and to the branch's own jobs,
-/// and moves nothing.
-///
-/// Reached only through `base_branch_sync::sync`, which single-flights it per
-/// branch. Returns `Err` when the store did not take origin's copy, so reads
-/// and publication can say why the store is behind.
 pub(crate) async fn reconcile_base_branch_advance(
     orch: &Orchestrator,
     project_id: &str,
@@ -3709,18 +3157,10 @@ pub(crate) async fn reconcile_base_branch_advance(
     }
 }
 
-/// A commit id as a sentence names it: its first twelve characters.
 fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// Take origin's `observed` copy of a store-owned `branch` into the store when
-/// it is a fast-forward of every version the store holds
-/// ([`cairn_core_base::jj::fast_forward_branch_from_origin`]), under the store lock with
-/// this branch's writer admitted. The caller holds `reservation` on the branch.
-/// Before the lock is released, the branch's open pull requests are pointed at
-/// the head the take settled on; projecting the current head too lets a retry
-/// repair a projection an earlier take could not record.
 async fn take_origin_copy(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -3749,9 +3189,6 @@ async fn take_origin_copy(
     )
     .await?;
     let jj = jj.preserving_import_bookmarks(preserved);
-    // The fast-forward is a refs-only take of this one branch: admit its
-    // writer before it moves. The bracket around it is kept, though the take
-    // imports and moves no other bookmark.
     guard
         .branch_write_permit(
             db,
@@ -3800,19 +3237,6 @@ async fn take_origin_copy(
     Ok(outcome)
 }
 
-/// Combine a store-owned `branch` whose store and origin copies each hold
-/// commits the other lacks, losing nothing and rewriting nothing: one
-/// two-parent merge of the store's tip and origin's, pushed to origin as a
-/// fast-forward of exactly origin's copy, then taken into the store as
-/// origin's fast-forward of the store's.
-///
-/// The branch is reserved throughout, so nothing in Cairn moves it between the
-/// plan, the push and the take. The plan reads the store's versions under the
-/// store lock and writes only the merge object; the push runs with the lock
-/// released. When origin's copy already contains the store's, there is
-/// nothing to merge and this is the ordinary fast-forward; when the store's
-/// contains origin's, the branch's next publication sends it. A merge that
-/// conflicts writes nothing and is reported with its paths.
 pub async fn merge_origin_into_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -4010,25 +3434,6 @@ pub async fn merge_origin_into_branch(
     }
 }
 
-/// The stewarded form of [`merge_origin_into_branch`]: merge origin's copy of
-/// the upstream PR's head branch, which someone pushed to while this round
-/// held it, into the round's own `branch`, losing nothing and rewriting
-/// nothing, and push nothing.
-///
-/// Origin's copy of the round's own bookmark never exists, so what the round
-/// publishes to is the PR's `head_ref`. It is fetched into the contribution's
-/// observation ref (no `<head_ref>@origin`, no jj operation), merged with the
-/// round's tip as first parent and origin's as second, and the bookmark moves
-/// to the merge in the store alone, by compare-and-swap against the tip the
-/// plan read. Origin is written only by an operator-accepted `update`, which
-/// then fast-forwards from exactly the tip merged here.
-///
-/// Origin must still be the PR's head repository, as `adopt` and `update`
-/// require, so the branch fetched is the adopted PR's and no other fork's. The
-/// fetch lands in an observation ref private to this call, never the one an
-/// `adopt` of the next round may hold, and that private ref is deleted on
-/// every exit. The round must still stand both when the call starts and when
-/// the bookmark moves.
 pub async fn merge_pr_head_into_round(
     orch: &Orchestrator,
     project_id: &str,
@@ -4123,7 +3528,6 @@ pub async fn merge_pr_head_into_round(
     answer
 }
 
-/// Refuse unless `execution_id` is the contribution's live round.
 async fn round_stands(
     db: &LocalDb,
     contribution: &crate::models::ContributionTarget,
@@ -4149,8 +3553,6 @@ async fn round_stands(
     }
 }
 
-/// Run between a stewarded merge's plan and its install, so a test can move
-/// the round's bookmark in that window.
 #[cfg(test)]
 pub(crate) static BEFORE_ROUND_INSTALL: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);
@@ -4288,8 +3690,6 @@ async fn merge_observed_pr_head(
                 crate::orchestrator::BatchAdmission::None,
             )
             .await?;
-        // The round may have ended while the merge was planned; one that no
-        // longer stands moves nothing.
         round_stands(db, contribution, execution_id).await?;
         let (move_jj, move_store, move_branch, move_expected, move_target, move_tip) = (
             jj.clone(),
@@ -4386,9 +3786,6 @@ fn conflicted_round(branch: &str, versions: &[String]) -> String {
     )
 }
 
-/// Tell the owners of `branch` ([`branch_owners`]) something about it, once
-/// per `key`. A task sharing the branch neither publishes it nor decides how
-/// a divergence from origin is combined.
 async fn notify_on_branch_jobs(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -4440,11 +3837,6 @@ fn build_origin_divergence_note(branch: &str, local: &str, remote: &str) -> Stri
     )
 }
 
-/// One-time startup catch-up for remote default-branch advances that landed while
-/// Cairn was closed. This is intentionally not a sweep: no-remote projects are
-/// skipped because nothing outside Cairn can advance them, and remote projects
-/// only reconcile when fetching `origin` actually changes the stored remote
-/// default tip. An unchanged base never reaches the sibling rebase path.
 pub(crate) async fn reconcile_startup_remote_default_advances(orch: &Orchestrator) {
     let projects = match load_projects_for_default_reconcile(orch).await {
         Ok(projects) => projects,
@@ -4491,7 +3883,6 @@ async fn reconcile_startup_remote_default_advance(
             )
             .await;
         let jj = jj.with_operation_budget(orch.automatic_compute_budget);
-        // The store import may move any bookmark; owed branches are bracketed.
         let (import_jj, import_store, import_repo, default_branch) = (
             jj.clone(),
             store.clone(),
@@ -4529,13 +3920,6 @@ async fn reconcile_startup_remote_default_advance(
         return Ok(());
     }
 
-    // Reconcile the default bookmark unconditionally on the way through. A
-    // restart is exactly when the store is most likely to be holding a bookmark
-    // that conflicts with what origin did while Cairn was closed, and the old
-    // shape — gated on in-flight siblings, gated again on the tip having moved —
-    // meant a restart could not heal it either.
-    // Logged inside; a bookmark left behind here is what the poll's local
-    // bookmark check catches and re-syncs.
     let _ = reconcile_store_default_bookmark(
         orch,
         db,
@@ -4556,12 +3940,6 @@ fn project_has_origin(orch: &Orchestrator, repo_path: &Path) -> bool {
         .is_some_and(|url| !url.trim().is_empty())
 }
 
-/// Run one pass of a periodic loop so that a panic inside it becomes a value
-/// here instead of unwinding the caller.
-///
-/// A panic that escapes into a background loop retires that loop for the
-/// lifetime of the process without a log line. Joining a child task converts
-/// the panic into an `Err` the loop can report and continue past.
 pub(crate) async fn supervised_sweep_pass<F>(pass: F) -> Result<(), String>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
@@ -4571,14 +3949,6 @@ where
         .map_err(|error| format!("sweep pass did not complete: {error}"))
 }
 
-/// Re-attempt marker materializations left pending, typically because the
-/// executor holding the checkout was unreachable at conflict time.
-///
-/// Pending is deliberately a state rather than a silent failure: the wake told
-/// the agent markers were not confirmed, and this is what eventually makes that
-/// sentence change. A session whose markers land here is not re-notified — the
-/// agent already has the coordinates and the resource — so this only upgrades
-/// what `cairn:~/rebase` reports.
 pub(super) async fn retry_pending_materializations(orch: &Orchestrator, db: &LocalDb) {
     let pending = match load_pending_materializations(db).await {
         Ok(pending) => pending,
@@ -4591,9 +3961,6 @@ pub(super) async fn retry_pending_materializations(orch: &Orchestrator, db: &Loc
         let session =
             match crate::orchestrator::conflict_session::load_active_session(db, &bookmark).await {
                 Ok(Some(session)) if session.intent_id == intent_id => session,
-                // The session closed or was superseded while this was queued. There
-                // is nothing left to mark, and marking it would be scaffolding for a
-                // merge nobody will perform.
                 Ok(_) => continue,
                 Err(error) => {
                     log::warn!("could not reload pending session for {bookmark}: {error}");
@@ -4728,33 +4095,9 @@ async fn persist_reconcile_item(db: &LocalDb, item: ReconcileItemUpdate<'_>) -> 
     .map_err(|error| format!("persist reconcile item progress: {error}"))
 }
 
-/// Filter a set of reconciled sibling branches down to those this reconcile
-/// actually rewrote: a branch whose commit id changed between the before/after
-/// snapshots. A double-fire reconcile at the same dest tip is a `jj rebase` no-op,
-/// so the commit id is unchanged → the branch is filtered out and not re-notified
-/// (conflicted or clean). When either snapshot is missing (an unexpected resolve
-/// failure), notify conservatively rather than silently dropping a real change.
-/// Record where a sibling's branch now sits after this reconcile rebased it.
-///
-/// `jobs.base_commit` is a **record of where a branch was last anchored**, not a
-/// coordinate any surface resolves against: every reader that presents or acts
-/// on a base coordinate derives it live from the store (CAIRN-3224). What is
-/// left of the row is archival — a seed for `pack_anchor` and a degraded
-/// fallback — and archival values do not need ordering.
-///
-/// This deliberately does not compare-and-swap, because the CAS it replaces
-/// never provided ordering to begin with (CAIRN-3226). Its lost-race branch
-/// re-read the row and then swapped against whatever it found, writing this
-/// call's value unconditionally: two reconciles racing on one job always ended
-/// with the later writer's value, exactly as a plain write does. The ceremony
-/// bought nothing and cost two real things — a null row aborted the write with a
-/// manufactured error, and a doubly-lost race produced an operator-facing
-/// diagnostic for a non-event, the same shape that turned zero-delta planner
-/// branches into ⛔ BLOCKING directs (CAIRN-3094 comment #4).
-///
-/// A write that matches no row means the job was deleted mid-reconcile. That is
-/// the graph moving on, not a failure of this bookkeeping, so it is logged and
-/// swallowed.
+// WHY: A plain write, deliberately not a compare-and-swap: jobs.base_commit is an archival record
+// that every reader derives live from the store, and racing reconciles already ended with the later
+// writer's value.
 async fn advance_sibling_durable_base(
     db: &LocalDb,
     sibling: &SiblingJob,
@@ -4789,12 +4132,8 @@ async fn advance_sibling_durable_base(
     Ok(())
 }
 
-/// How many incoming files a wake lists by name before summarizing the rest. A
-/// base advance can legitimately carry hundreds; the point is to make the shape
-/// of the incoming change obvious, not to paste a manifest into a message.
 const MAX_LISTED_INCOMING: usize = 40;
 
-/// Render one classification's file list, capped and counted.
 fn render_incoming_group(label: &str, paths: &[String]) -> String {
     if paths.is_empty() {
         return String::new();
@@ -4813,27 +4152,6 @@ fn render_incoming_group(label: &str, paths: &[String]) -> String {
     format!("\n{label} ({}): {}{more}", paths.len(), listed.join(", "))
 }
 
-/// Append the conflict diagnostic to a base-advance note: the incoming change's
-/// whole file set, the immutable three-way coordinates, and guidance specific to
-/// the condition that was actually found.
-///
-/// The two lists are the point. A merged PR is one coordinated change across
-/// many files, and a report naming only the conflicting subset is how an agent
-/// comes to resolve the file it was told about, stop compiling, and have no idea
-/// why (CAIRN-3337). Naming the clean-on-retry siblings makes it visible that
-/// the tree is mid-change.
-///
-/// No patch text goes in here. The coordinates are immutable objects, so both
-/// sides of the merge are recomputable on demand and a wake stays a wake.
-/// What the agent may be told about markers, given only what was confirmed.
-///
-/// The standing rule is that machinery never instructs an agent to act on state
-/// it has not made true. A wake saying "resolve the markers" when none exist is a
-/// defect, so every branch here is keyed to the executor's own answer.
-/// The condition decides whether editing files is even the right instruction, so
-/// it is threaded in: under base drift the two sides already agree, and telling
-/// that agent to "write the merged result" is the exact wasted round CAIRN-3327
-/// and CAIRN-3328 each burned.
 fn marker_guidance(
     state: MarkerState,
     condition: cairn_core_base::jj::ConflictCondition,
@@ -4870,15 +4188,8 @@ fn marker_guidance(
     }
 }
 
-/// The step that moves a conflicted branch onto its base. Committing merged
-/// content does not: the branch's ancestry stays on the old base until a replay
-/// is requested on the session. Every note that asks for content work first ends
-/// on this one phrase, so no note can stop at "commit it" while another names
-/// the replay.
 const REQUEST_THE_REPLAY: &str = "then request the replay on `cairn:~/rebase`";
 
-/// The guidance for a genuine content conflict, as its four steps in order:
-/// open the session, write the merge, commit it, request the replay.
 fn content_conflict_guidance() -> String {
     format!(
         "\nThis is a CONTENT CONFLICT: the two sides genuinely disagree, and your branch has NOT \
@@ -4895,13 +4206,6 @@ fn content_conflict_guidance() -> String {
     )
 }
 
-/// Guidance for a replay withheld because its attempted tree carried conflict
-/// scaffolding, whether or not jj also recorded a native conflict.
-///
-/// It must not read as "nothing to resolve": the branch did NOT take the new
-/// base, and a replay requested without new work meets the same tree. It names
-/// the refused commit and the entries so the agent (or an operator reading over
-/// its shoulder) can see exactly what was refused.
 fn scaffolding_guidance(
     refusal: &cairn_core_base::jj::ScaffoldingRefusal,
     ours: Option<&str>,
@@ -4997,9 +4301,6 @@ fn append_conflict_diagnostic(
     )
 }
 
-/// What an agent is told when its replay merged "cleanly" into a file that
-/// does not parse: the parser's first error per file, which is the whole
-/// diagnosis, since there are no markers to find.
 fn unparseable_guidance(refusal: Option<&cairn_core_base::jj::ValidationRefusal>) -> String {
     let failures = refusal
         .map(|refusal| {
@@ -5020,9 +4321,6 @@ fn unparseable_guidance(refusal: Option<&cairn_core_base::jj::ValidationRefusal>
     )
 }
 
-/// What an agent is told when its catch-up merge would have inserted a second
-/// copy of content its branch already holds: where each file repeats, and that
-/// its own committed file is usually already the answer.
 fn duplicated_guidance(refusal: Option<&cairn_core_base::jj::ValidationRefusal>) -> String {
     let findings = refusal
         .map(|refusal| {
@@ -5250,39 +4548,13 @@ async fn load_execution_snapshot_conn(
     crate::config::snapshot_migrate::load_conn(conn, execution_id, &snapshot_json).await
 }
 
-/// Joins `delegator` to job `j` when `j` works on the branch of the job that
-/// delegated it: a sub-agent task (or a workflow agent) on its parent's
-/// branch. Read through [`OWNS_BRANCH`].
 const DELEGATOR_ON_BRANCH_JOIN: &str = "LEFT JOIN jobs delegator
              ON delegator.id = j.parent_job_id
             AND delegator.project_id = j.project_id
             AND delegator.branch = j.branch";
 
-/// Whether job `j` owns its branch, over [`DELEGATOR_ON_BRANCH_JOIN`]: it did
-/// not inherit the branch from the job that delegated it. A task sharing its
-/// parent's branch holds it at the mutation boundary like its owner does
-/// ([`shares_live_branch`]), but the branch's declaration, its conflicts and
-/// the notices about it belong to the owner. The one owner predicate: owner
-/// resolution ([`preparation::live_branch_owner`]) and every notice about a
-/// branch ([`branch_owners`]) read it, so the two cannot name different owners.
 const OWNS_BRANCH: &str = "(delegator.id IS NULL)";
 
-/// Re-point everything cut from a branch that has just merged.
-///
-/// A child issue's execution records its parent's integration branch in
-/// `jobs.base_branch`, and merging the parent deletes that branch. From that
-/// moment the record names nothing, and it is the name through which the child's
-/// diff range, its pull request's target, the next base advance, and the replay
-/// that would rescue it all resolve. What the parent merged INTO is where those
-/// children were always going — it is what GitHub itself retargets their open
-/// pull requests onto — and it is knowable at exactly this moment rather than
-/// reconstructable later from a name that no longer resolves.
-///
-/// Both records that hold it are corrected, because both are read: the job's
-/// base branch, and the target of any open pull request still naming the merged
-/// branch. Cairn landings invoke this while still reserving the merged branch,
-/// before another child can bind a landing onto it. Observed external merges
-/// use the same operation on recovery. No child bookmark is replayed or moved.
 pub async fn repoint_children_of_merged_branch(
     db: &LocalDb,
     _guard: &crate::orchestrator::JjStoreGuard,
@@ -5301,8 +4573,8 @@ pub async fn repoint_children_of_merged_branch(
     let project = project_id.to_string();
     let merged = merged_branch.to_string();
     let base = new_base.to_string();
-    // SQL only: LocalDb may retry this transaction. The store guard, held by
-    // the caller, serializes the relationship with bookmark publication.
+    // WHY: SQL only, because LocalDb may retry this transaction; the caller's store guard
+    // serializes it with bookmark publication.
     let (jobs, pull_requests) = db
         .write(move |conn| {
             let (project, merged, base, jobs_sql) = (
@@ -5340,15 +4612,6 @@ pub async fn repoint_children_of_merged_branch(
     Ok(())
 }
 
-/// The non-default branches of a project the base-branch sync tracks against
-/// origin: every branch live work is cut from, and every branch that work was
-/// ever cut from while the job owning it is still live.
-///
-/// The second half is not redundant. Once its children have merged, a parent's
-/// integration branch has no live child, and it is exactly then that an
-/// operator's UI merge of the last child leaves the store's copy behind origin
-/// while the parent itself goes on to publish, open its own pull request and
-/// cut its next child from it.
 pub(crate) async fn load_tracked_base_branches(
     db: &LocalDb,
     project_id: &str,
@@ -5381,8 +4644,6 @@ pub(crate) async fn load_tracked_base_branches(
             let mut branches = Vec::new();
             while let Some(row) = rows.next().await? {
                 let branch = row.text(0)?;
-                // A read-only upstream base is upstream's, moved only by the
-                // upstream poll: origin has no such branch to track.
                 if cairn_common::upstream_base::UpstreamBase::parse(&branch).is_none() {
                     branches.push(branch);
                 }
@@ -5396,8 +4657,6 @@ pub(crate) async fn load_tracked_base_branches(
     .map_err(|error| error.to_string())
 }
 
-/// Active jobs whose durable branch is the branch that just advanced. Every
-/// one of them records the advanced base; only its [`branch_owners`] are told.
 pub(super) async fn load_on_branch_jobs(
     db: &LocalDb,
     project_id: &str,
@@ -5435,14 +4694,6 @@ pub(super) async fn load_on_branch_jobs(
     .map_err(|error| error.to_string())
 }
 
-/// Whether `branch` is the project's configured default branch, and so the one
-/// branch for which origin is the sole authority.
-///
-/// The gate on the backward repair in `reconcile_tracked_bookmark`: a Coordinator
-/// integration branch or an agent branch legitimately holds sealed work origin
-/// has not seen, and must never be reset onto origin. An unreadable project row
-/// answers `false` — declining to reconcile is always safe, resetting the wrong
-/// branch is not.
 async fn branch_is_project_default(
     db: &LocalDb,
     home: &Path,
@@ -5488,8 +4739,6 @@ pub async fn load_project_default_branch(
     let Some((repo_path, stored)) = row else {
         return Ok(None);
     };
-    // A project with no checkout on this machine names no config; one with a
-    // checkout reads its selected source, never an assumed tree.
     let config = match repo_path.filter(|path| !path.trim().is_empty()) {
         Some(_) => Some(
             crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -5507,8 +4756,6 @@ pub async fn load_project_default_branch(
     ))
 }
 
-/// The git-backed checkout path for a project (the source of the jj-managed
-/// signal and the anchor for the shared jj store).
 pub async fn load_project_repo_path(
     dbs: &cairn_core_base::db::DbState,
     project_id: &str,
@@ -5519,10 +4766,6 @@ pub async fn load_project_repo_path(
         .map_err(|error| error.to_string())
 }
 
-/// Projects eligible for startup default-advance catch-up: those with a local git
-/// checkout (`repo_path`) and a known `default_branch`. Remote presence is checked
-/// against live git config after this query so local-only projects stay cheap to
-/// skip and cloud-only projects never enter the path.
 pub(crate) async fn load_projects_for_default_reconcile(
     orch: &Orchestrator,
 ) -> Result<Vec<(Arc<LocalDb>, DefaultReconcileProject)>, String> {
@@ -5668,8 +4911,6 @@ mod tests {
         );
     }
 
-    /// A pass that panics must cost one cycle and not the loop. Unsupervised, a
-    /// single panic retires a periodic loop for the lifetime of the process.
     #[tokio::test]
     async fn a_panicking_sweep_pass_does_not_retire_the_loop() {
         let passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5695,15 +4936,6 @@ mod tests {
         );
     }
 
-    /// The refusal that used to greet every sessionless replay is gone, but the
-    /// two payload keys that only mean something ALONGSIDE a session must still
-    /// be refused, and each must say which artifact is missing rather than
-    /// silently doing a different thing.
-    ///
-    /// `take-committed-tip` matters most: it restores a session's CONFLICTING
-    /// paths from the branch tip, so with no session there is no such set, and
-    /// accepting it would mean choosing some other set on the requester's
-    /// behalf.
     #[tokio::test]
     async fn a_sessionless_replay_refuses_the_keys_that_need_a_session() {
         let db = Arc::new(migrated_db().await);
@@ -5748,7 +4980,6 @@ mod tests {
         );
     }
 
-    /// Read one text column keyed by id.
     async fn text_field(db: &LocalDb, sql: &'static str, id: &str) -> Option<String> {
         let id = id.to_string();
         db.read(move |conn| {
@@ -5841,11 +5072,6 @@ mod tests {
         }
     }
 
-    /// A child issue's branch is cut from its parent's, and the parent's merge
-    /// deletes that branch. Re-pointing is what keeps the child placeable
-    /// afterwards, so it has to reach BOTH records that hold the dead name and
-    /// leave the child in the same pass's sibling set — which is how it inherits
-    /// the advance instead of being stranded by it.
     #[tokio::test]
     async fn merging_a_parent_re_points_the_work_cut_from_its_branch() {
         let db = migrated_db().await;
@@ -5922,10 +5148,6 @@ mod tests {
         );
     }
 
-    /// End to end over a real store: a branch whose recorded base was deleted
-    /// when its parent merged asks for a replay and gets an answer — the base
-    /// it is actually measured against, and a corrected record — instead of the
-    /// resolution error that used to be the end of the road.
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_replay_after_its_parent_merged_lands_on_the_surviving_base() {
@@ -6007,12 +5229,6 @@ mod tests {
         }))
     }
 
-    /// The 5222 specimen: the hold named the batch by its description and
-    /// advised "stopping the turn", which an agent reads as ending its own
-    /// turn, which releases nothing. The hold now names the item running and
-    /// for how long, offers the batch's own cancel as a copy-paste action and
-    /// the one-step replay, names the operator's node Stop, and says ending a
-    /// turn does not release it.
     #[test]
     fn the_hold_names_the_running_item_and_offers_the_batch_cancel() {
         use crate::runs::batches::detached::BatchProgress;
@@ -6074,9 +5290,6 @@ mod tests {
         assert!(!said.contains("ba0e0085"), "{said}");
     }
 
-    /// A host batch parks on a run-batch row too, but it holds no tree and
-    /// cannot commit, so it must not hold its branch at the boundary. A row
-    /// written before the marker existed reads as a tree batch and still holds.
     #[test]
     fn a_host_run_batch_does_not_hold_the_branch() {
         let host = r#"{"kind":"run_batch","request_id":"r","commits":false,"host":true}"#;
@@ -6088,9 +5301,6 @@ mod tests {
         );
     }
 
-    /// Old detached rows can claim a hold even though the batch never had
-    /// commit authority. Neither that cached bit nor a home wait may fence a
-    /// branch on behalf of a commitless check wrapper.
     #[tokio::test]
     async fn commitless_waits_and_legacy_detached_holds_leave_the_branch_free() {
         let db = migrated_db().await;
@@ -6145,10 +5355,6 @@ mod tests {
         );
     }
 
-    /// A committing batch's call can stay open for minutes after its commit
-    /// is published, waiting inline for write checks, through a held or
-    /// parked wait and its inline-capture row alike. Once that row records
-    /// `published_ms`, neither holds the branch.
     #[tokio::test]
     async fn a_published_batch_holds_nothing_while_its_call_waits() {
         let db = migrated_db().await;
@@ -6248,10 +5454,6 @@ mod tests {
         );
     }
 
-    /// A child task shares its parent's branch, so the automatic guard defers
-    /// the parent's branch on the CHILD's batch. The reported hold has to see
-    /// the same thing: a node-only lookup told an idle parent that nothing held
-    /// the boundary while every sweep kept deferring it.
     #[tokio::test]
     async fn the_reported_hold_spans_every_live_job_sharing_the_branch() {
         let db = migrated_db().await;
@@ -6266,7 +5468,6 @@ mod tests {
             db.execute(sql, ()).await.unwrap();
         }
 
-        // The parent is idle; its child's batch is what holds the branch.
         let hold = inflight_run_batch_on_branch(&db, "job-overlap", "agent/overlap").await;
         let batch = hold
             .clone()
@@ -6293,8 +5494,6 @@ mod tests {
             "another branch's batch holds nothing here"
         );
 
-        // With both open, the reader's own batch leads: it is the one the
-        // reader can end itself.
         for sql in [
             "INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at) VALUES ('session-parent','job-overlap','open','backend',1,1)",
             "UPDATE runs SET session_id='session-parent' WHERE id='run-job-overlap'",
@@ -6372,16 +5571,10 @@ mod tests {
         );
     }
 
-    /// cairn/6145 and cairn/6205: a batch holds its branch while any durable row
-    /// for it is unsettled. A batch running detached (no wait row at all, as a
-    /// Codex carrier's batch or one whose wait was abandoned) holds it, whether
-    /// or not this runner's registry knows it; only settlement releases it,
-    /// and a verdict-only batch never holds.
     #[tokio::test]
     async fn a_batch_running_detached_holds_its_branch_until_it_settles() {
         let db = migrated_db().await;
         seed_base_advance_fixture(&db).await;
-        // The 6205 shape: the agent's wait was cancelled, the batch lives on.
         for sql in [
             "INSERT INTO run_batch_detached(request_id,job_id,run_id,label,commits,holds_branch,state,reason,created_ms) VALUES('req-detached','job-overlap','run-job-overlap','cargo test',1,1,'running','its wait was abandoned while the batch ran',7)",
             "INSERT INTO run_batch_detached(request_id,job_id,run_id,label,commits,holds_branch,state,reason,created_ms) VALUES('req-verdict','job-clean','run-job-clean','branch: main',0,0,'running','x',7)",
@@ -6463,11 +5656,6 @@ mod tests {
         cairn_core_base::storage::migrated_test_db("base-advance-test.db").await
     }
 
-    /// Both statements bind a job's project and branch. Without an index
-    /// leading with both, Turso seeks `idx_jobs_project_base_branch` or walks
-    /// the project's jobs: the owner lookup once per project on every
-    /// publication, the preparer's owner lookup on every preparation. Results
-    /// are identical either way, so only the plan witnesses the regression.
     #[tokio::test]
     async fn live_job_lookups_by_branch_seek_project_and_branch() {
         let db = migrated_db().await;
@@ -6489,7 +5677,6 @@ mod tests {
                     && step.contains("INDEX idx_jobs_project_branch (project_id=? AND branch=?)")),
                 "{name}: jobs must be sought on project and branch, got\n{plan}"
             );
-            // `SCAN CONSTANT ROW` is the outer `SELECT EXISTS(...)` row, not a table.
             assert!(
                 !plan
                     .lines()
@@ -6499,11 +5686,6 @@ mod tests {
         }
     }
 
-    /// A replay follows declared dependents one parent at a time under the
-    /// snapshot guard's hard budget, so each lookup must seek
-    /// `jobs(project_id, base_branch)` (migration 0267). Walking the project's
-    /// jobs instead returns the same branches, which is why only the plan
-    /// witnesses the regression.
     #[tokio::test]
     async fn the_dependent_lookup_seeks_project_and_base_branch() {
         let db = migrated_db().await;
@@ -6654,8 +5836,6 @@ mod tests {
             .unwrap()
             .is_empty());
 
-        // The same tip against a different target grows, rather than resets,
-        // the persisted penalty. Expiry makes it eligible without an edit.
         record_reconcile_timeout(
             &db,
             "proj-1",
@@ -6816,7 +5996,6 @@ mod tests {
         ));
     }
 
-    /// Only an automatic timeout recorded at the named tip is released.
     #[tokio::test]
     async fn releasing_a_timeout_cooldown_at_a_tip_spares_every_other_quarantine() {
         let db = migrated_db().await;
@@ -6844,7 +6023,6 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // A tip that merely starts with another tip's id names a different tip.
         release_timeout_cooldown_at(&db, "proj-1", store, "agent/b", "tip")
             .await
             .unwrap();
@@ -6873,7 +6051,6 @@ mod tests {
         );
     }
 
-    /// The durable base record this reconcile leaves on a job.
     async fn recorded_durable_base(db: &LocalDb, job_id: &str) -> Option<String> {
         db.query_opt_text(
             "SELECT base_commit FROM jobs WHERE id = ?1",
@@ -6883,14 +6060,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A concurrent reconcile that wrote the same value is agreement.
-    ///
-    /// A caller's snapshot of the job's coordinate can be stale, so a write
-    /// routinely finds a row another writer has already advanced to exactly
-    /// this target. The row holds what the call
-    /// wanted to put there; calling that a failure is what turned zero-delta
-    /// planner branches into ⛔ BLOCKING directs that resumed deliberately
-    /// parked sessions (CAIRN-3094 comment #4).
     #[tokio::test]
     async fn a_durable_base_already_at_the_target_is_agreement() {
         let db = migrated_db().await;
@@ -6917,13 +6086,6 @@ mod tests {
         );
     }
 
-    /// A snapshot that lost to a writer heading somewhere ELSE still lands on
-    /// this reconcile's target.
-    ///
-    /// This is the assertion the retired compare-and-swap also made, and making
-    /// it identically against a plain write is the evidence that the CAS never
-    /// ordered anything (CAIRN-3226): its retry swapped against the freshly read
-    /// value and wrote this call's target regardless of what it found.
     #[tokio::test]
     async fn a_stale_snapshot_still_records_this_reconciles_target() {
         let db = migrated_db().await;
@@ -6950,12 +6112,6 @@ mod tests {
         );
     }
 
-    /// A job with no recorded base is recorded, not refused.
-    ///
-    /// The retired CAS needed a non-null expected value and aborted with a
-    /// manufactured error without one, so a job whose bookkeeping had never been
-    /// written could never acquire it — substrate state failing a step that has
-    /// nothing to fail about.
     #[tokio::test]
     async fn a_job_with_no_recorded_base_is_recorded_not_refused() {
         let db = migrated_db().await;
@@ -6982,8 +6138,6 @@ mod tests {
         );
     }
 
-    /// A job deleted mid-reconcile is the graph moving on, not a failure of this
-    /// bookkeeping.
     #[tokio::test]
     async fn a_vanished_job_does_not_fail_the_record() {
         let db = migrated_db().await;
@@ -7033,8 +6187,6 @@ mod tests {
         std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Notify>>>,
     > = std::sync::LazyLock::new(Default::default);
 
-    /// Let `job`'s held checkouts start a real recheck watcher, each of whose
-    /// pauses ends when the returned tick is notified.
     fn drive_watcher(job: &str) -> Arc<tokio::sync::Notify> {
         WATCHER_TICKS
             .lock()
@@ -7118,8 +6270,6 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        // The vacancy worker has captured A, but a newer ordinary refresh B
-        // dispatches before that worker is allowed to enumerate leases.
         let mut newest = h.commit(&h.branch_ws, BRANCH, "newest.txt", "newest head\n");
         assert_ne!(newest, old_head);
         let orch = h.orch.clone();
@@ -7172,8 +6322,6 @@ mod tests {
             assert_eq!(fence.incarnation_id, residency.incarnation_id);
             assert_eq!(fence.cell_epoch, cell.cell_epoch);
             if round == 0 {
-                // Abort only the observer after its actual frame was sent, while
-                // the fake executor deliberately withholds completion.
                 let observer = ordinary.take().unwrap();
                 observer.abort();
                 assert!(observer.await.err().unwrap().is_cancelled());
@@ -7237,8 +6385,6 @@ mod tests {
         .expect("all refresh ownership releases after the final executor reply");
     }
 
-    /// A job of the preparation harness's project with a live run and one
-    /// running terminal on the job's home, whose transcript is returned.
     async fn held_terminal_fixture(
         h: &super::preparation::tests::Harness,
         job: &str,
@@ -7320,8 +6466,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The next checkout refresh the fake executor is sent, with whether it
-    /// asked to be held for a terminal's command.
     async fn next_refresh(
         executor: &mut tokio::sync::mpsc::UnboundedReceiver<
             cairn_common::executor_protocol::ExecutorMessage,
@@ -7355,16 +6499,6 @@ mod tests {
         (correlation_id, base_commit, hold_for_terminal_command)
     }
 
-    /// A command running in a terminal holds a base advance's refresh of its
-    /// checkout: nothing moves, the owner is steered with where the branch and
-    /// the checkout stand, and the boundary's description carries it. A
-    /// recheck that finds the terminal at its prompt moves it, writes
-    /// `checkout advanced X -> Y by base advance` into the transcript and leaves
-    /// the owner a note. An idle terminal is then refreshed at once and
-    /// silently, as before. A refresh its executor answers `contended` (a
-    /// shared lock waited out, nothing changed) is held the same way with a
-    /// retry pending, rechecked at the same head until it moves, and a
-    /// refusal no retry outlives ends the hold so nothing retries forever.
     #[tokio::test(flavor = "current_thread")]
     async fn a_held_terminal_refresh_is_rechecked_until_the_checkout_moves() {
         use super::preparation::tests::{harness_or_skip, BRANCH};
@@ -7435,7 +6569,6 @@ mod tests {
             "nothing moved, so nothing said"
         );
 
-        // The recheck finds the terminal at its prompt.
         let rechecking = refresh_job();
         let (correlation_id, _, held) = next_refresh(&mut executor).await;
         assert!(held);
@@ -7458,7 +6591,6 @@ mod tests {
         assert_eq!(told.len(), 2, "{told:?}");
         assert!(told[1].contains("[Terminal checkout advanced]"), "{told:?}");
 
-        // An idle terminal is refreshed at once and silently, as before.
         let idle = refresh_job();
         let (correlation_id, _, _) = next_refresh(&mut executor).await;
         answer(
@@ -7482,9 +6614,6 @@ mod tests {
                 .filter(|hold| matches!(hold.cause, CheckoutHoldCause::Contended(_)))
                 .count()
         };
-        // Contention holds the checkout instead of failing the refresh, and
-        // the owner learns once that a retry is pending. From here the job's
-        // recheck watcher runs for real, paced by `tick`.
         let tick = drive_watcher(job);
         let refreshing = refresh_job();
         let (correlation_id, base_commit, _) = next_refresh(&mut executor).await;
@@ -7494,16 +6623,12 @@ mod tests {
         assert_eq!((refresh.failed, refresh.held.len()), (0, 1));
         assert_eq!(contended_holds(), 1);
         assert_eq!(owner_messages(&h.db, job).await.len(), 3);
-        // The same contention on the recheck says nothing new.
         let rechecking = refresh_job();
         let (correlation_id, _, _) = next_refresh(&mut executor).await;
         answer(correlation_id, contended());
         assert_eq!(rechecking.await.unwrap().failed, 0);
         assert_eq!(contended_holds(), 1);
         assert_eq!(owner_messages(&h.db, job).await.len(), 3);
-        // The watcher, not the test, asks again: its next pause ends, it
-        // reissues the refresh at the committed head, and the lock free, the
-        // checkout moves and the owner hears so.
         tick.notify_one();
         let (correlation_id, base_commit, _) = next_refresh(&mut executor).await;
         assert_eq!(base_commit, head, "the retry asks for the committed head");
@@ -7527,8 +6652,6 @@ mod tests {
         );
         assert_eq!(owner_messages(&h.db, job).await.len(), 4);
 
-        // A refusal no retry outlives ends a pending retry: the hold goes, so
-        // the watcher stops asking.
         let refreshing = refresh_job();
         let (correlation_id, _, _) = next_refresh(&mut executor).await;
         answer(correlation_id, contended());
@@ -7550,11 +6673,6 @@ mod tests {
         assert_eq!(owner_messages(&h.db, job).await.len(), 6);
     }
 
-    /// An executor that does not advertise the hold would move the tree under
-    /// the command, so it is sent no refresh: the checkout is held, and the
-    /// owner told why. A batch granted into the home moves the checkout
-    /// itself, so its grant ends the hold and says so in the terminal's
-    /// output; a grant into another job's home leaves this one held.
     #[tokio::test(flavor = "current_thread")]
     async fn an_executor_that_cannot_hold_is_sent_no_refresh_and_a_run_batch_ends_the_hold() {
         use super::preparation::tests::{harness_or_skip, BRANCH};
@@ -7640,8 +6758,6 @@ mod tests {
             vec![("job-overlap".into(), "occupied-refresh-batch".into())]
         );
         drop(tenancy);
-        // With no executor attached this same operation must fail if attempted.
-        // A zero failure count above therefore witnesses that no operation ran.
         let refresh = refresh_terminal_residencies(
             &orch,
             &db,
@@ -7688,10 +6804,6 @@ mod tests {
     async fn on_branch_query_selects_only_the_coordinator_on_the_branch() {
         let db = migrated_db().await;
         seed_base_advance_fixture(&db).await;
-        // The Coordinator: a running job whose BRANCH *is* the integration branch
-        // (it sits ON it), branched FROM 'main'. The fixture's other jobs have
-        // base_branch = 'integration' and a NULL branch (children branched FROM
-        // it). The two queries must be disjoint.
         db.execute_script(
             "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at)
              VALUES ('issue-coord', 'proj-1', 5, 'Coord', 'active', 1, 1);
@@ -7767,8 +6879,6 @@ mod tests {
         .expect("publication acquires the canonical store lock while reconcile fetch is stalled");
 
         release_tx.send(()).unwrap();
-        // `/repo` is not a real repository, so the import after the fetch
-        // fails; what this test owns is that the fetch held no store lock.
         let _ = reconcile.await.unwrap();
         assert!(!main_moved(), "a bookmark that never moved signals nothing");
     }
@@ -7827,7 +6937,6 @@ mod tests {
             });
         let orch = test_orchestrator(db, git_client);
 
-        // The store is provisioned and tracking origin, exactly as a live project's is.
         let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
         cairn_core_base::jj::ensure_project_store(&jj, &store, Path::new(&repo_path)).unwrap();
@@ -7897,7 +7006,6 @@ mod tests {
             cairn_core_base::jj::file_show(&jj, &store, &resolved.commit_id, "merged.rs").unwrap();
         assert_eq!(String::from_utf8_lossy(&content), "landed\n");
 
-        // And a fresh job provisions off it — the verb a conflicted `main` kills.
         let wts = tempfile::tempdir().unwrap();
         cairn_core_base::jj::add_workspace(
             &jj,
@@ -7915,12 +7023,6 @@ mod tests {
         assert!(!wts.path().join("job/local.rs").exists());
     }
 
-    /// Base advance is lazy. An advance made on origin is imported into the
-    /// store's default bookmark and touches nothing cut from it: three live
-    /// siblings of `main` (one no pull request needs, one with its own open
-    /// pull request, and an integration branch an open child pull request
-    /// targets) keep their exact heads, locally and on origin. The PR-less
-    /// branch still publishes when its pull request opens.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn an_origin_advance_moves_and_publishes_no_sibling() {
@@ -8022,8 +7124,6 @@ mod tests {
             )
             .unwrap();
         }
-        // What already needed origin before the advance is already there: the
-        // open PR's head, and the base its child PR was opened against.
         for branch in [OPEN, INTEGRATION] {
             publish_managed_branch(
                 &orch,
@@ -8050,7 +7150,6 @@ mod tests {
             "no commit has published the PR-less branch"
         );
 
-        // A PR merges on GitHub: origin's default branch advances.
         git(proj.path(), &["checkout", "-q", "--detach"]);
         std::fs::write(proj.path().join("landed.rs"), "landed\n").unwrap();
         git(proj.path(), &["add", "-A"]);
@@ -8110,8 +7209,6 @@ mod tests {
             "published heads are not rewritten on origin"
         );
 
-        // Opening a pull request publishes first (`PrVcs::publish`), through
-        // this barrier.
         publish_managed_branch(
             &orch,
             &store,
@@ -8123,11 +7220,6 @@ mod tests {
         assert_eq!(origin_head(LOCAL), store_tip(LOCAL));
     }
 
-    /// A branch that is NOT the project default is never reset onto origin: a
-    /// Coordinator integration branch and an agent branch legitimately hold sealed
-    /// work origin has not seen. The gate lives in the reconciler so no call site
-    /// can bypass it — the GitHub-merge caller passes a PR's target branch and
-    /// only asserted in a comment that it is always the default.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_non_default_branch_is_never_reconciled_onto_origin() {
         let db = migrated_db().await;
@@ -8209,9 +7301,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn default_reconcile_projects_skip_cloud_only_and_branchless() {
         let db = migrated_db().await;
-        // p-ok: a local checkout with a default branch — eligible. p-no-repo: no
-        // local checkout (cloud-only) — nothing to advance. p-no-branch: no
-        // default branch — nothing to reconcile onto.
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
              VALUES ('p-ok', 'default', 'Ok', 'OK', '/repo/ok', 'main', 1, 1);
@@ -8264,9 +7353,6 @@ mod real_store_collision_tests {
     use tempfile::TempDir;
 
     struct Fixture {
-        // Held only for their lifetime: the jj environment and the store live
-        // under `_home`, and the store is imported from the git repository in
-        // `_repo`, so both must outlive every use of `jj` and `store`.
         _home: TempDir,
         _repo: TempDir,
         workspaces: TempDir,
@@ -8284,8 +7370,6 @@ mod real_store_collision_tests {
         std::fs::create_dir_all(registry.parent().unwrap()).unwrap();
         std::fs::create_dir_all(repo.path().join("src-tauri/turso_migrations")).unwrap();
         std::fs::create_dir_all(repo.path().join(".cairn")).unwrap();
-        // The destination's declared landing rules, which every replay onto
-        // `main` reads at `main`.
         std::fs::write(
             repo.path().join(".cairn/config.yaml"),
             "landing:\n  merge:\n    - paths: [src-tauri/os/cairn-db/src/storage/migrations.rs, src-tauri/**/mod.rs]\n      kind: ordered-set\n",
@@ -8517,13 +7601,6 @@ mod real_store_collision_tests {
         assert_eq!(text_at(&fx, branch, "outside.txt"), "branch\n");
     }
 
-    /// cairn/8097: the branch resolved, in the very commit its session records
-    /// as `ours`, a module both sides added after the fork, taking main's file
-    /// and editing a line in place. Content cannot show that holds main's file,
-    /// and the path has a declared structural merge. Without a statement the
-    /// replay refuses that path alone and still carries the rest, rather than
-    /// abandoning the plan on the fork's missing version; with one, the replay
-    /// lands the tip's file.
     #[test]
     #[serial_test::serial(jj)]
     fn a_module_both_sides_added_is_placed_by_a_statement_and_never_aborts_the_carry() {
@@ -8601,8 +7678,6 @@ mod real_store_collision_tests {
             heal_refusal: None,
         };
 
-        // No statement: the page names the route, and the carry refuses the
-        // module alone while the content-resolved file still carries.
         let RestoreProof::Assessed(unstated) =
             assess_session_tip_exhaustively(&fx.jj, &fx.store, &session, None, ReplayScope::Carry)
         else {
@@ -8643,7 +7718,6 @@ mod real_store_collision_tests {
             )]
         );
 
-        // The statement resolves the module against `theirs`, and the replay lands.
         let reason = "search/mod.rs is main's module with ReadLimits threaded through";
         let proof = assess_session_tip_exhaustively(
             &fx.jj,

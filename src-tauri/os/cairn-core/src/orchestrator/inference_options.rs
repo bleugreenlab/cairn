@@ -1,16 +1,3 @@
-//! What running a model on each pool would mean, for the Inference page's
-//! model card. A pool where a verified profile fits loads it as it is
-//! (`ready`), and says what that profile takes; any other pool says what Cairn
-//! predicts it would run there (the size and build of the weight source it
-//! would choose) or why nothing fits. A run that would generate on a pool
-//! where nothing fits is refused by the same reading ([`generate_refusal`]).
-//!
-//! Read only when a model is picked, never inside the overview: an
-//! unprofiled pool's answer reads the model's weight sources from Hugging
-//! Face, which takes seconds. The fit itself is
-//! [`inference_generate::fit_on`](super::inference_generate::fit_on), the one
-//! reading `cairn://inference/fit` also answers from.
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,32 +14,24 @@ use super::Orchestrator;
 
 const GIB: f64 = (1u64 << 30) as f64;
 
-/// How long a model's weight sources are reused: the page asks again each
-/// time the operator picks a build.
 const FILES_FRESH: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunOptions {
-    /// Every detected pool, in placement's order.
     pub pools: Vec<PoolOption>,
 }
 
-/// What running the model on one pool would mean.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolOption {
     pub pool: String,
     pub fits: bool,
-    /// `16 GiB · 4bit MLX`: what it would run, when something fits.
     pub line: Option<String>,
-    /// Why nothing fits, when nothing does.
     pub why: Option<String>,
-    /// A verified profile fits: a run is a plain load.
     pub ready: bool,
 }
 
-/// `bytes` as the page writes memory: `16 GiB`, `4.5 GiB`.
 pub(crate) fn gib(bytes: u64) -> String {
     let value = bytes as f64 / GIB;
     if value >= 10.0 {
@@ -70,16 +49,11 @@ fn format_label(format: WeightFormat) -> &'static str {
     }
 }
 
-/// Whether source `key` (`<repo>@<quantization>`) is from `repo`.
 fn from_repo(key: &str, repo: &str) -> bool {
     key.split_once('@')
         .is_some_and(|(of, _)| of.eq_ignore_ascii_case(repo))
 }
 
-/// Of `answers`, the source Cairn would run on a pool: one that fits and that
-/// an engine serving the pool reads; on the fewest machines, at four bits or
-/// more where that fits, read by the pool's preferred engine (the shipped
-/// templates' order), smallest first.
 pub(crate) fn preferred<'a>(
     answers: &'a [FitAnswer],
     files: &RepoFiles,
@@ -107,9 +81,6 @@ pub(crate) fn preferred<'a>(
         .map(|(_, answer)| answer)
 }
 
-/// The option of a pool with no verified profile of the model, from what
-/// fits there: every source's fit, narrowed to `source`'s repository when one
-/// is named.
 fn unprofiled(
     pool: String,
     answers: &[FitAnswer],
@@ -147,7 +118,6 @@ fn unprofiled(
     } else if answers.iter().any(|answer| answer.predicted.is_some()) {
         "no engine for this pool reads the weights that fit".to_string()
     } else {
-        // The smallest source came closest.
         answers
             .iter()
             .min_by_key(|answer| answer.resident_bytes)
@@ -167,8 +137,6 @@ type ReposCache = Mutex<BTreeMap<(String, Option<String>), (Instant, Arc<Vec<HfR
 
 static REPOS: ReposCache = Mutex::new(BTreeMap::new());
 
-/// The repositories weight discovery reads for `model` (its own and its
-/// trusted quantizers'), reused for [`FILES_FRESH`].
 async fn discovered(hub: &dyn Hub, model: &Model) -> Result<Arc<Vec<HfRepo>>, String> {
     let key = (model.name.clone(), model.revision.clone());
     if let Some((_, repos)) = REPOS
@@ -188,10 +156,6 @@ async fn discovered(hub: &dyn Hub, model: &Model) -> Result<Arc<Vec<HfRepo>>, St
     Ok(repos)
 }
 
-/// `model`'s weight sources from `repos`, with the chosen build `source` read
-/// in when discovery did not list it: the build picker offers every
-/// publisher's builds, discovery only the trusted ones. A repository that is
-/// not a build of the model is refused.
 async fn files_with(
     hub: &dyn Hub,
     model: &Model,
@@ -218,15 +182,12 @@ async fn files_with(
     Ok(hf::classify(&repos, model.facts.dtype.as_deref()))
 }
 
-/// `model`'s weight sources as Hugging Face lists them, `source` among them
-/// when named.
 async fn files(model: &Model, source: Option<&str>) -> Result<RepoFiles, String> {
     let hub = super::inference_models::Web::new()?;
     let repos = discovered(&hub, model).await?;
     files_with(&hub, model, &repos, source).await
 }
 
-/// The registered model `name` names, in any case.
 async fn registered(orch: &Orchestrator, name: &str) -> Result<Model, String> {
     let inventory = load_inventory(&orch.db.local).await?;
     let wanted = name.trim();
@@ -243,8 +204,6 @@ async fn registered(orch: &Orchestrator, name: &str) -> Result<Model, String> {
         .ok_or_else(|| format!("model {wanted} is not registered"))
 }
 
-/// What running `model` would mean on each pool; with `source` (a build's
-/// repository), what running that build would.
 pub async fn run_options(
     orch: &Orchestrator,
     model: &str,
@@ -288,10 +247,6 @@ pub async fn run_options(
     Ok(RunOptions { pools })
 }
 
-/// Why a run that would generate a profile of `model` on `pool` is refused
-/// before anything is filed: nothing of it (of `source`'s repository, when
-/// named) fits there. `None` when something fits, or when the fit cannot be
-/// read, which the generation's own preflight then answers.
 pub(crate) async fn generate_refusal(
     orch: &Orchestrator,
     model: &str,

@@ -1,24 +1,3 @@
-//! Following a fork's upstream (cairn/8586).
-//!
-//! A project whose repository is a fork records the repository it was forked
-//! from (`projects.upstream_full_name`) and that repository's default branch.
-//! While `projects.upstream_tracking` is on, every base-branch poll pass asks
-//! upstream where its default branch is with one bounded `git ls-remote
-//! --symref`. When the tip moved, the branch is fetched with plain git under the
-//! repository's fetch lock, then imported under the store lock as the untracked
-//! remote bookmark `<branch>@upstream`. How far the fork's default branch is
-//! ahead of it and behind it is counted locally from the store.
-//!
-//! Upstream is read-only, by what Cairn does: only `ls-remote` and `fetch` run
-//! against it, general store imports leave the remote out, the one import that
-//! brings it in never tracks it, and publication refuses it. The operator's git
-//! configuration and their checkout's `refs/remotes/upstream/*` are theirs:
-//! nothing here writes the one or deletes the other.
-//!
-//! A project without an upstream, or with tracking off, issues no command
-//! naming `upstream`. The state is in memory, like origin's: a restart resets it
-//! to `Pending`.
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,23 +11,14 @@ use crate::orchestrator::base_advance::DefaultReconcileProject;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::LocalDb;
 
-/// The git remote a fork's upstream is reached through. S6 names it.
 pub(crate) const UPSTREAM_REMOTE: &str = cairn_core_base::jj::READ_ONLY_REMOTE;
 
-/// How long one `ls-remote` of upstream may take. Well inside the poll
-/// interval, so a hung upstream is reported by the next tick.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// How long one fetch of upstream may hold the repository's fetch lock, and so
-/// the most an unhealthy upstream can delay origin's own fetch once per backoff
-/// step.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Longest wait between fetch attempts after failures. Only fetches back off;
-/// the `ls-remote` keeps running every pass so recovery is noticed.
 const FETCH_BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
 
-/// Ahead and behind are counted up to this many commits.
 const COUNT_CAP: usize = 1000;
 
 const COUNT_LIMIT: Duration = Duration::from_secs(10);
@@ -56,28 +26,21 @@ const COUNT_LIMIT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UpstreamPhase {
-    /// Asking upstream where its branch is.
     Check,
-    /// Bringing upstream's branch into the store.
     Fetch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum UpstreamState {
-    /// Not checked since launch.
     #[default]
     Pending,
-    /// The store holds upstream's tip as of `checkedAt`.
     Current,
-    /// Upstream could not be read or imported; `message` is the first line of
-    /// why.
     Unreachable {
         phase: UpstreamPhase,
         message: String,
         since: DateTime<Utc>,
     },
-    /// Upstream answered but has no such branch.
     NoBranch,
 }
 
@@ -91,9 +54,7 @@ pub struct Count {
 struct Counts {
     fork_tip: String,
     upstream_tip: String,
-    /// Fork commits upstream lacks.
     ahead: Count,
-    /// Upstream commits the fork lacks.
     behind: Count,
 }
 
@@ -105,29 +66,19 @@ struct Entry {
     fetch_failures: u32,
     next_fetch_at: Option<Instant>,
     counts: Option<Counts>,
-    /// This process has already made the store agree that upstream has no
-    /// such branch. Not persisted: after a restart the first answer of absence
-    /// forgets whatever bookmark an earlier run left.
     absence_settled: bool,
 }
 
-/// Per-process registry behind [`Orchestrator::upstream_sync`].
 #[derive(Default)]
 pub struct UpstreamSyncRegistry {
     entries: Mutex<HashMap<String, Entry>>,
     in_flight: Mutex<HashSet<String>>,
-    /// Projects whose switch was turned on while a check was already running;
-    /// that check runs once more when it ends.
     rerun: Mutex<HashSet<String>>,
-    /// Bumped, under the project's gate, by every switch change. A check that
-    /// began before the change finds a different value and stands down.
     generations: Mutex<HashMap<String, u64>>,
-    /// One per project, held for a check's store and state changes and for a
-    /// switch change, never across network I/O.
+    // WHY: held for a check's store and state changes and for a switch change, never
+    // across network I/O.
     gates: Mutex<HashMap<String, Arc<TokioMutex<()>>>>,
-    /// Projects whose settle is running.
     settling: Mutex<HashSet<String>>,
-    /// The automatic sync's state (`orchestrator::upstream_merge`).
     pub(crate) sync: crate::orchestrator::upstream_merge::SyncRegistry,
 }
 
@@ -152,9 +103,6 @@ impl UpstreamSyncRegistry {
         self.in_flight.lock().unwrap().remove(project_id);
     }
 
-    /// Begin a check, or, when one is running, have it run once more. One
-    /// step under the in-flight lock, so it cannot fall between a running
-    /// check's last look at its rerun mark and its leaving.
     fn begin_or_rerun(&self, project_id: &str) -> bool {
         let mut in_flight = self.in_flight.lock().unwrap();
         if in_flight.insert(project_id.to_string()) {
@@ -164,8 +112,6 @@ impl UpstreamSyncRegistry {
         false
     }
 
-    /// A running check is done: claim a pending rerun (`true`, still in
-    /// flight) or leave, in one step under the in-flight lock.
     fn rerun_or_end(&self, project_id: &str) -> bool {
         let mut in_flight = self.in_flight.lock().unwrap();
         if self.rerun.lock().unwrap().remove(project_id) {
@@ -184,10 +130,6 @@ impl UpstreamSyncRegistry {
             .clone()
     }
 
-    /// Upstream's tip as the last successful check imported it, while that
-    /// check's answer stands: `None` before the first one, after a failure, and
-    /// when upstream has no such branch. Only this tip may be synced, never a
-    /// bookmark a failed or overtaken check left in the store.
     pub(super) fn observed_tip(&self, project_id: &str) -> Option<String> {
         self.entries
             .lock()
@@ -197,7 +139,6 @@ impl UpstreamSyncRegistry {
             .and_then(|entry| entry.imported_tip.clone())
     }
 
-    /// Change the project's generation, as a switch change does.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn bump_generation_for_test(&self, project_id: &str) {
         self.bump_generation(project_id);
@@ -208,13 +149,11 @@ impl UpstreamSyncRegistry {
         self.generation(project_id)
     }
 
-    /// Record a failed check, as `check` does when upstream cannot be read.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn fail_for_test(&self, project_id: &str) {
         self.fail(project_id, UpstreamPhase::Check, "no upstream remote");
     }
 
-    /// Record `tip` as a successful check's import, as `check` does.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn observe_for_test(&self, project_id: &str, tip: &str) {
         self.with_entry(project_id, |entry| {
@@ -241,8 +180,6 @@ impl UpstreamSyncRegistry {
             .or_default() += 1;
     }
 
-    /// Record a failure, warning only when it is new: an upstream that fails
-    /// the same way every minute should not flood the log.
     fn fail(&self, project_id: &str, phase: UpstreamPhase, message: &str) {
         let message = first_line(message);
         self.with_entry(project_id, |entry| {
@@ -295,7 +232,6 @@ fn fetch_backoff(failures: u32) -> Duration {
     Duration::from_secs(minutes * 60).min(FETCH_BACKOFF_CAP)
 }
 
-/// The upstream a project follows, when it records one and tracking is on.
 pub(crate) fn followed(project: &DefaultReconcileProject) -> Option<(&str, &str)> {
     if !project.upstream_tracking {
         return None;
@@ -306,9 +242,6 @@ pub(crate) fn followed(project: &DefaultReconcileProject) -> Option<(&str, &str)
     ))
 }
 
-/// Start `project`'s upstream check in its own task, apart from origin's, so
-/// a slow upstream never delays origin's check or anything after it. `false`
-/// when the project follows no upstream or its previous check still runs.
 pub(crate) fn spawn_check(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -328,12 +261,9 @@ fn spawn(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: &str) -> bool {
     true
 }
 
-/// Run checks for a project this caller has marked in flight, until no rerun
-/// is pending.
 fn run_claimed(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: &str) {
     let (orch, db, project_id) = (orch.clone(), db.clone(), project_id.to_string());
     cairn_common::task::spawn(async move {
-        /// Clears the in-flight mark if the check panics.
         struct Checking(Arc<UpstreamSyncRegistry>, String, bool);
         impl Drop for Checking {
             fn drop(&mut self) {
@@ -345,8 +275,6 @@ fn run_claimed(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: &str) {
         let mut checking = Checking(orch.upstream_sync.clone(), project_id.clone(), false);
         loop {
             check(&orch, &db, &project_id).await;
-            // Every pass ends with the automatic sync's look at the pair it
-            // left, which does nothing without the operator's consent.
             crate::orchestrator::upstream_merge::spawn_attempt(&orch, &db, &project_id);
             if !orch.upstream_sync.rerun_or_end(&project_id) {
                 checking.2 = true;
@@ -356,12 +284,6 @@ fn run_claimed(orch: &Orchestrator, db: &Arc<LocalDb>, project_id: &str) {
     });
 }
 
-/// On every poll pass, for every project that records an upstream (tracking
-/// on or off), hold its store to the rule that the only `@upstream` bookmark
-/// is the branch the project follows, and none at all when tracking is off.
-/// This is the enforcement: a stray left by a failed restore, a failed forget
-/// after store creation, a shell import, or a store from before this rule is
-/// gone within one pass. Store-side only: no command reaches upstream.
 pub(crate) fn spawn_settle(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -392,8 +314,6 @@ pub(crate) fn spawn_settle(
     });
 }
 
-/// One settle. Cheap when there is nothing to do: one in-process read of the
-/// store's view, no lock, no operation recorded.
 async fn settle(orch: &Orchestrator, db: &LocalDb, project_id: &str) -> Result<(), String> {
     let gate = orch.upstream_sync.gate(project_id);
     let _gate = gate.lock().await;
@@ -430,15 +350,12 @@ async fn settle(orch: &Orchestrator, db: &LocalDb, project_id: &str) -> Result<(
     forget_locked(orch, &store, Forget::AllBut(keep)).await
 }
 
-/// What a check needs from the project's row, read fresh each time.
 #[derive(PartialEq, Eq)]
 struct Followed {
     repo: PathBuf,
     branch: String,
 }
 
-/// The project's upstream as the database records it now, or `None` when it
-/// is not followed.
 async fn load_followed(db: &LocalDb, project_id: &str) -> Option<Followed> {
     let project = cairn_core_base::projects::crud::get_db(db, project_id)
         .await
@@ -456,8 +373,6 @@ async fn load_followed(db: &LocalDb, project_id: &str) -> Option<Followed> {
     })
 }
 
-/// Whether a check that began at `generation` following `expected` may still
-/// change anything. Called holding the project's gate.
 async fn still_followed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -469,16 +384,6 @@ async fn still_followed(
         && load_followed(db, project_id).await.as_ref() == Some(expected)
 }
 
-/// One look at upstream: ask where its default branch is, fetch and import it
-/// when the store does not hold that tip, and recount ahead/behind.
-///
-/// Network I/O (the `ls-remote` and the fetch) runs with no lock but the
-/// repository's fetch lock. Everything that changes the store, the database or
-/// the recorded state runs under the project's gate, and only after
-/// re-reading that the project still follows the same branch and that no
-/// switch change happened since the check began. A check overtaken by a
-/// switch change therefore changes nothing, though a fetch already under way
-/// may still finish writing the checkout's own tracking ref.
 pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
     let registry = &orch.upstream_sync;
     let generation = registry.generation(project_id);
@@ -510,7 +415,6 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
     .and_then(|answer| answer);
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &followed.repo);
 
-    // Judge the answer, under the gate.
     let fetch_needed = {
         let gate = registry.gate(project_id);
         let _gate = gate.lock().await;
@@ -541,8 +445,6 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
             .as_deref()
             .filter(|head| *head != followed.branch)
         {
-            // The old bookmark goes first: were the column moved and this then
-            // lost, nothing would ask about the old name again.
             if let Err(error) = forget_locked(orch, &store, Forget::One(&followed.branch)).await {
                 registry.fail(
                     project_id,
@@ -582,8 +484,6 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
         }
         let now = Utc::now();
         let Some(tip) = tip else {
-            // Forgotten by what the store holds, not by this process's memory,
-            // which a restart empties while the bookmark stays.
             if !registry.with_entry(project_id, |entry| entry.absence_settled) {
                 if let Err(error) = forget_locked(orch, &store, Forget::One(&followed.branch)).await
                 {
@@ -621,13 +521,9 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
     };
 
     if fetch_needed {
-        // The fetch holds only the repository's fetch lock.
         let (fetch_store, fetched_branch) = (store.clone(), followed.branch.clone());
         let fetched =
             crate::orchestrator::base_branch_sync::with_fetch_lock(orch, &store, || async {
-                // Admitted only now that the fetch lock is held, under the
-                // gate for this instant alone: a check that queued behind
-                // another fetch while the switch went off never starts git.
                 {
                     let gate = registry.gate(project_id);
                     let _gate = gate.lock().await;
@@ -654,7 +550,6 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
             return;
         };
 
-        // Take what was fetched, under the gate.
         let gate = registry.gate(project_id);
         let _gate = gate.lock().await;
         if !still_followed(orch, db, project_id, generation, &followed).await {
@@ -697,7 +592,6 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
                 entry.state = UpstreamState::Current;
             }),
             Err(error) => {
-                // Backs off from the first failure.
                 registry.with_entry(project_id, |entry| {
                     entry.fetch_failures = entry.fetch_failures.saturating_add(1);
                     entry.next_fetch_at =
@@ -722,7 +616,6 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
     }
 }
 
-/// Import `<branch>@upstream` from its Git tracking ref, under the store lock.
 async fn import_locked(
     orch: &Orchestrator,
     store: &Path,
@@ -747,7 +640,6 @@ async fn import_locked(
     .map_err(|error| format!("upstream import task failed: {error}"))?
 }
 
-/// Which `@upstream` bookmarks [`forget_locked`] makes absent.
 #[derive(Clone, Copy)]
 enum Forget<'a> {
     One(&'a str),
@@ -757,10 +649,6 @@ enum Forget<'a> {
 #[cfg(test)]
 static FAIL_NEXT_FORGET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Make `@upstream` bookmarks absent from the store, under the store lock. The
-/// checkout's own `refs/remotes/upstream/*` are the operator's and are left
-/// alone; general imports keep that remote out, so nothing brings the bookmark
-/// back.
 async fn forget_locked(orch: &Orchestrator, store: &Path, which: Forget<'_>) -> Result<(), String> {
     #[cfg(test)]
     if FAIL_NEXT_FORGET.swap(false, std::sync::atomic::Ordering::SeqCst) {
@@ -803,7 +691,6 @@ async fn forget_locked(orch: &Orchestrator, store: &Path, which: Forget<'_>) -> 
     .map_err(|error| format!("upstream forget task failed: {error}"))?
 }
 
-/// Recount ahead/behind when either tip moved since the last count.
 async fn refresh_counts(orch: &Orchestrator, project_id: &str, store: &Path, default_branch: &str) {
     let registry = &orch.upstream_sync;
     let Some(upstream_tip) = registry.with_entry(project_id, |entry| entry.imported_tip.clone())
@@ -829,8 +716,6 @@ async fn refresh_counts(orch: &Orchestrator, project_id: &str, store: &Path, def
         .await
     {
         Ok(ancestry) => registry.with_entry(project_id, |entry| {
-            // `ancestry(from = fork, to = upstream)`: its `ahead` is upstream's
-            // own commits, which is how far the fork is behind.
             entry.counts = Some(Counts {
                 fork_tip,
                 upstream_tip,
@@ -850,32 +735,23 @@ async fn refresh_counts(orch: &Orchestrator, project_id: &str, store: &Path, def
     }
 }
 
-/// What the overview and the settings read show about a project's upstream.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamStatus {
     pub full_name: String,
     pub branch: String,
     pub tracking: bool,
-    /// The operator's consent to syncing the default branch automatically.
     pub auto_sync: bool,
-    /// The automatic sync's state; `None` while it is off.
     pub sync: Option<crate::orchestrator::upstream_merge::SyncStatus>,
-    /// Whether the project's base-merge policy lets an automatic sync land:
-    /// only `disabled` does, which the switch says before it is turned on.
     pub sync_can_land: bool,
     pub state: UpstreamState,
     pub ahead: Option<usize>,
     pub behind: Option<usize>,
-    /// Either count stopped at the cap; the true value is at least it.
     pub capped: bool,
     pub upstream_tip: Option<String>,
     pub checked_at: Option<DateTime<Utc>>,
 }
 
-/// The project's upstream status, or `None` when it records no upstream.
-/// Reads only the database, the in-memory registry and the local store, so it
-/// never waits on upstream.
 pub async fn status(
     orch: &Orchestrator,
     project_id: &str,
@@ -941,15 +817,6 @@ pub async fn status(
     }))
 }
 
-/// Turn following a project's upstream on or off. Off forgets everything this
-/// process knew about it and every `<x>@upstream` bookmark in the store, and
-/// leaves the operator's `upstream` remote and its tracking refs alone. On
-/// checks at once rather than at the next tick. Refused for a project that
-/// records no upstream.
-///
-/// Never waits on upstream: the gate it takes is held only for store and state
-/// changes, and a check that began before this call stands down on its
-/// changed generation.
 pub async fn set_tracking(
     orch: &Orchestrator,
     project_id: &str,
@@ -973,8 +840,6 @@ pub async fn set_tracking(
         }
         orch.upstream_sync.bump_generation(project_id);
         if !tracking {
-            // Off is recorded only once the store holds no upstream bookmark,
-            // so a failed cleanup leaves the switch on, to be turned off again.
             if !project.repo_path.is_empty() {
                 let store = cairn_core_base::jj::project_store_dir(
                     &orch.config_dir,
@@ -984,7 +849,6 @@ pub async fn set_tracking(
             }
             orch.upstream_sync.forget(project_id);
         }
-        // Off also withdraws the consent to sync automatically.
         cairn_core_base::projects::crud::set_upstream_tracking_db(&db, project_id, tracking)
             .await
             .map_err(|error| error.to_string())?;
@@ -999,21 +863,12 @@ pub async fn set_tracking(
             return Ok(());
         }
     }
-    // A check already running began before the switch turned on, so it runs
-    // once more.
     if orch.upstream_sync.begin_or_rerun(project_id) {
         run_claimed(orch, &db, project_id);
     }
     Ok(())
 }
 
-/// Give or withdraw the operator's consent to syncing the project's default
-/// branch with upstream automatically (`orchestrator::upstream_merge`).
-/// Refused for a project that records no upstream, and turning it on is
-/// refused while tracking is off: tracking is the read-only half, and syncing
-/// only ever follows it. On attempts the current pair at once, even one this
-/// process already tried. Off stops any attempt that has not begun landing
-/// (its generation changed) and closes the blocked episode.
 pub async fn set_auto_sync(
     orch: &Orchestrator,
     project_id: &str,
@@ -1086,8 +941,6 @@ mod tests {
         assert_eq!(followed(&project(None, true)), None);
     }
 
-    /// A recorded upstream is followed by default; the switch is refused where
-    /// nothing is recorded, and turning it off is what the status reports.
     #[tokio::test]
     async fn tracking_defaults_on_toggles_and_is_refused_without_an_upstream() {
         let root = tempfile::tempdir().unwrap().keep();
@@ -1155,7 +1008,6 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
-    /// Push one new commit to `remote`'s `branch` from a throwaway clone.
     fn advance(root: &Path, remote: &Path, branch: &str, name: &str) -> String {
         let clone = root.join(name);
         let remote = remote.to_string_lossy();
@@ -1221,7 +1073,6 @@ mod tests {
         .build()
     }
 
-    /// An `upstream` URL that records each connection in `log` before serving.
     fn logged_url(upstream: &Path, log: &Path) -> String {
         let script = format!(
             "echo x >> {l}; exec git %s {u}",
@@ -1231,8 +1082,6 @@ mod tests {
         format!("ext::sh -c {}", script.replace(' ', "% "))
     }
 
-    /// An `upstream` URL whose first connection is served at once and every
-    /// later one waits for `gate` to exist; `started` appears with the first.
     fn gated_url(upstream: &Path, started: &Path, gate: &Path) -> String {
         let script = format!(
             "if [ -f {s} ]; then while [ ! -f {g} ]; do sleep 0.1; done; fi; touch {s}; \
@@ -1244,15 +1093,6 @@ mod tests {
         format!("ext::sh -c {}", script.replace(' ', "% "))
     }
 
-    /// The real poll against a real store, through every promise the switch
-    /// makes: an upstream advance is imported untracked and counted in the same
-    /// pass; Cairn writes nothing to the operator's git config; tracking turned
-    /// off while a fetch is held open returns without waiting for it, and the
-    /// overtaken check changes nothing; with tracking off, the operator's own
-    /// fetch followed by a general import brings no upstream bookmark into the
-    /// store, and with it on, a branch the poll never fetched stays out too; no
-    /// cleanup deletes a checkout ref; absence after a restart and a renamed
-    /// default branch are followed.
     #[tokio::test]
     async fn the_poll_follows_upstream_and_never_outlives_its_switch() {
         let Some(jj) = cairn_core_base::jj::tests::jj_bin() else {
@@ -1333,8 +1173,6 @@ mod tests {
             )
         };
 
-        // An advance is imported untracked and counted in the same pass, and
-        // the operator's git config is exactly as it was.
         let tip = advance(&root, &upstream, "main", "one");
         check(&orch, &db, "fork").await;
         let first = status(&orch, "fork").await.unwrap().unwrap();
@@ -1351,8 +1189,6 @@ mod tests {
             config_before
         );
 
-        // Off while a fetch is held open: the switch does not wait for it,
-        // and the overtaken check takes nothing once the fetch finishes.
         let (started, gate) = (root.join("started"), root.join("gate"));
         git(
             &repo,
@@ -1389,8 +1225,6 @@ mod tests {
             "the checkout's ref is the operator's and stays"
         );
 
-        // Off while a fetch waits for the repository's fetch lock: once the
-        // lock frees, git never starts.
         cairn_core_base::projects::crud::set_upstream_tracking_db(&db, "fork", true)
             .await
             .unwrap();
@@ -1428,7 +1262,6 @@ mod tests {
         );
         assert!(!remote_bookmarks(&orch, &store).contains("@upstream"));
 
-        // Off: the operator's own fetch and a general import bring nothing in.
         git(&repo, &["remote", "set-url", "upstream", &upstream_url]);
         advance(&root, &upstream, "feature", "feature");
         git(&repo, &["fetch", "-q", "upstream"]);
@@ -1436,8 +1269,6 @@ mod tests {
         assert!(!remote_bookmarks(&orch, &store).contains("@upstream"));
         assert!(upstream_refs().contains("refs/remotes/upstream/feature"));
 
-        // On: the followed branch comes back untracked; a branch the poll
-        // never fetched stays out of every general import.
         set_tracking(&orch, "fork", true).await.unwrap();
         check(&orch, &db, "fork").await;
         cairn_core_base::jj::import_git(&env, &store).unwrap();
@@ -1445,8 +1276,6 @@ mod tests {
         assert!(on.contains("main@upstream false"), "{on}");
         assert!(!on.contains("feature@upstream"), "{on}");
 
-        // Off whose cleanup fails is not recorded: the switch stays on and
-        // the bookmark stays, until Off is asked again and succeeds.
         FAIL_NEXT_FORGET.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(set_tracking(&orch, "fork", false).await.is_err());
         assert!(
@@ -1462,12 +1291,7 @@ mod tests {
         set_tracking(&orch, "fork", true).await.unwrap();
         check(&orch, &db, "fork").await;
 
-        // A general import whose restore fails after `jj git import`
-        // published leaves a stray; the next import completes the restore,
-        // and in any case one settle pass removes it, every pass, not once.
         for next_import_first in [true, false] {
-            // Clearing jj's record of the ref makes the next `jj git import`
-            // bring `feature@upstream` in.
             cairn_core_base::jj::forget_remote_bookmarks(&env, &store, "upstream", Some("feature"))
                 .unwrap();
             cairn_core_base::jj::FAIL_NEXT_RESTORE.with(|fail| fail.set(true));
@@ -1482,8 +1306,6 @@ mod tests {
             assert!(settled.contains("main@upstream false"), "{settled}");
         }
 
-        // Tracking off and a stray present: one pass removes it, and nothing
-        // reaches upstream.
         set_tracking(&orch, "fork", false).await.unwrap();
         cairn_core_base::jj::import_remote_bookmark(&env, &store, "upstream", "feature").unwrap();
         let quiet = root.join("quiet");
@@ -1503,8 +1325,6 @@ mod tests {
         set_tracking(&orch, "fork", true).await.unwrap();
         check(&orch, &db, "fork").await;
 
-        // A store created after the operator fetched upstream, whose forget
-        // after `jj git init` failed, is repaired by one pass.
         let fresh_home = root.join("fresh-home");
         let fresh_env = cairn_core_base::jj::environment(&jj, &fresh_home);
         cairn_core_base::jj::FAIL_NEXT_INIT_FORGET.with(|fail| fail.set(true));
@@ -1518,8 +1338,6 @@ mod tests {
         let repaired = remote_bookmarks(&fresh, &fresh_store);
         assert!(!repaired.contains("feature@upstream"), "{repaired}");
 
-        // A restart forgets this process's state, not the store's bookmark;
-        // the checkout's ref is still the operator's.
         let restarted = orchestrator(db.clone(), &root, &jj);
         git(&upstream, &["update-ref", "-d", "refs/heads/main"]);
         check(&restarted, &db, "fork").await;
@@ -1528,7 +1346,6 @@ mod tests {
         assert!(!remote_bookmarks(&restarted, &store).contains("main@upstream"));
         assert!(upstream_refs().contains("refs/remotes/upstream/main"));
 
-        // Upstream's default branch is renamed: the column follows it.
         let trunk = advance(&root, &upstream, "trunk", "three");
         git(&upstream, &["symbolic-ref", "HEAD", "refs/heads/trunk"]);
         check(&restarted, &db, "fork").await;
@@ -1540,9 +1357,6 @@ mod tests {
         assert!(!bookmarks.contains("main@upstream"), "{bookmarks}");
     }
 
-    /// Turning tracking on while a check runs either starts a check or has the
-    /// running one run again, never neither: the running check's last look at
-    /// its rerun mark and its leaving are one step.
     #[test]
     fn turning_on_mid_check_always_gets_a_check() {
         let registry = UpstreamSyncRegistry::default();

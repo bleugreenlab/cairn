@@ -1,5 +1,3 @@
-//! Commit-bound review approval and the replay evidence it can inherit.
-
 use std::{collections::HashSet, path::Path, time::Duration};
 
 use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
@@ -9,17 +7,14 @@ use super::review_rounds::VERDICT_TYPE;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ReplayTolerance {
-    /// No evidence of a changed patch is enough to avoid waking a watcher.
     KeepsReviewWake,
-    /// Only an affirmative comparison carries a review to a different SHA.
     ProvenUnchanged,
 }
 
-// Past the bound, wake deduplication may re-fire and approval cannot transfer.
 const REPLAY_CHAIN_LIMIT: usize = 256;
 
-// Keep the accepted predicate spelled as the partial index spells it, so each
-// step seeks by head rather than scanning the branch-advance journal.
+// WHY: spelled as the partial index spells it, so each step seeks by head
+// rather than scanning the branch-advance journal.
 macro_rules! replay_predecessor {
     ($proof:literal) => {
         concat!(
@@ -39,9 +34,6 @@ macro_rules! replay_predecessor {
 }
 
 pub(crate) const REPLAY_PREDECESSOR_SQL: &str = replay_predecessor!("");
-// The acceptance stores a canonicalized path, while comparison telemetry
-// stores the spelling it was passed. The project, branch and immutable commit
-// pair identify the proof across both records.
 const PROVEN_PREDECESSOR_SQL: &str = replay_predecessor!(
     " AND EXISTS (
          SELECT 1 FROM replay_comparisons c
@@ -52,7 +44,6 @@ const PROVEN_PREDECESSOR_SQL: &str = replay_predecessor!(
 
 pub(crate) struct ReplayPredecessor {
     pub(crate) head: String,
-    /// The base installed by the carry *from* this head.
     pub(crate) carried_onto: String,
 }
 
@@ -120,7 +111,6 @@ async fn walk_replays(
     .map_err(|error| error.to_string())
 }
 
-/// The last head that would have woken reviewers for this branch.
 pub(crate) async fn replay_invariant_head(
     db: &LocalDb,
     project_id: &str,
@@ -144,7 +134,6 @@ pub(crate) async fn replay_invariant_head(
     })
 }
 
-/// Earlier heads with the same patch, nearest first, proven by recorded carries.
 pub(crate) async fn proven_unchanged_predecessors(
     db: &LocalDb,
     project_id: &str,
@@ -162,7 +151,6 @@ pub(crate) async fn proven_unchanged_predecessors(
     .await
 }
 
-/// Whether a recorded review (or round anchor) at `before` applies to `head`.
 pub async fn proven_unchanged_replay(
     db: &LocalDb,
     project_id: &str,
@@ -265,14 +253,6 @@ fn next_round(reviewer_node: &str, stopped: bool) -> String {
     }
 }
 
-/// The review whose verdict can approve a contribution round's `update`: a
-/// node that reviews the round on its own branch
-/// ([`reviews_contribution_round`](crate::execution::branch_target::reviews_contribution_round))
-/// and whose terminal contract is the review verdict. The one answer to
-/// whether a stewarding recipe produces a verdict, and to whose verdict counts.
-/// A round has one builder and one such review, so a recipe with more than one
-/// node that ends the round, or more than one verdict-producing review of it,
-/// has no unambiguous review and gets `None`.
 pub(crate) async fn verdict_node_conn(
     conn: &TrackedConnection,
     snapshot: &crate::models::ExecutionSnapshot,
@@ -321,14 +301,11 @@ pub(crate) async fn verdict_node_conn(
     Ok(found.cloned())
 }
 
-/// The refusal for an execution stewarding an upstream PR on a recipe whose
-/// review writes no verdict: its `update` could never be approved.
 pub(crate) const NO_VERDICT_RECIPE: &str = "`contribution` needs a recipe with one builder whose \
      one review follows it on its branch and produces a review verdict (`cairn:~/verdict`), such \
      as `build`: an `update` is refused until the \
      latest verdict approves the round's head. Nothing was filed.";
 
-/// Refuse a stewarding snapshot whose recipe produces no review verdict.
 pub(crate) async fn require_verdict_node(
     db: &LocalDb,
     snapshot: &crate::models::ExecutionSnapshot,
@@ -349,15 +326,11 @@ pub(crate) async fn require_verdict_node(
 }
 
 fn no_verdict_recipe(head: &str) -> Gate {
-    // An execution started on such a recipe before stewardship required a
-    // verdict: no reviewer can approve it, so none is named.
     Gate::Refused(format!(
         "This execution's recipe has no single review of its builder that produces a review verdict, so head `{head}` can never be approved. Start a new round of this pull request on a recipe whose review writes one (`cairn:~/verdict`), such as `build`."
     ))
 }
 
-/// The node of the round's review on `branch`, newest first, and whether it
-/// has reached its round limit; `None` before it has run.
 async fn round_review_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -383,8 +356,6 @@ async fn round_review_conn(
     Ok(Some((reviewer_node, stopped)))
 }
 
-/// The node whose verdict gates `branch`'s `update` in `execution_id`, once
-/// that review has run.
 pub async fn round_reviewer(
     db: &LocalDb,
     execution_id: &str,
@@ -591,10 +562,6 @@ async fn require_review_verdict_conn(
     Ok(())
 }
 
-/// Require the latest verdict in the execution to approve this exact head, or
-/// a predecessor reached only through accepted and proven-unchanged replays.
-/// A refusal says why and how to get a review; the caller appends what its
-/// refusal means (nothing filed, nothing pushed).
 pub async fn require_approval(
     db: &LocalDb,
     store: &Path,
@@ -614,8 +581,6 @@ pub async fn require_approval(
             execution_id.clone(), project_id.clone(), branch.clone(), requested_head.clone(),
         );
         Box::pin(async move {
-            // Only the verdict of the review that follows the builder on its
-            // branch counts; a row on any other job is not this round's review.
             let Some(snapshot) =
                 cairn_workflow::inputs::load_execution_snapshot_conn(conn, &execution_id).await?
             else {
@@ -877,8 +842,6 @@ mod tests {
                 initiated_via: None,
             },
         );
-        // Shaped as a stewarding launch shapes it: the review follows the
-        // builder on its branch.
         crate::execution::branch_target::prune_for_contribution(&mut build).unwrap();
         let snapshot = build.to_json().unwrap().replace('\'', "''");
         db.execute_script(format!(
@@ -966,11 +929,8 @@ mod tests {
         assert!(refused.contains("requested changes at `R2`"));
         assert!(refused.contains("1 open findings"));
         assert!(refused.contains("filer to grant another round"));
-        // The gate speaks for no caller's consequence.
         assert!(!refused.contains("Nothing was"), "{refused}");
 
-        // Only the reviewer's own verdict counts. A row on the reviewer's job
-        // written by the builder is ignored, so the genuine approval decides.
         db.execute_script(
             "INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,node_name,uri_segment,status,created_at,updated_at)
                VALUES('builder','e','builder-node','i','p','Builder','builder','idle',1,1);
@@ -984,8 +944,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(approval("G").await.unwrap().version, 3);
-        // A verdict a builder, a sub-task or an ad-hoc reviewer task wrote on
-        // its own job never approves anything.
         for job in ["builder", "sub", "adhoc"] {
             db.execute_script(format!(
                 "INSERT INTO artifacts(id, job_id, artifact_type, schema_version, data, version, output_name, created_at, updated_at, written_at_commit, written_by_job_id)
@@ -999,8 +957,6 @@ mod tests {
                 .unwrap();
         }
 
-        // An execution whose recipe produces no verdict (started before
-        // stewardship required one) names no reviewer to message.
         let mut bare = build.clone();
         bare.recipe.nodes.clear();
         bare.recipe.edges.clear();
@@ -1024,8 +980,6 @@ mod tests {
             "{stale}"
         );
 
-        // Stewardship accepts the bundled build recipe and refuses it without
-        // its verdict.
         require_verdict_node(&db, &build).await.unwrap();
         let mut unjudged = build.clone();
         let verdict = unjudged
@@ -1044,8 +998,6 @@ mod tests {
         let refused = require_verdict_node(&db, &unjudged).await.unwrap_err();
         assert!(refused.contains("such as `build`"), "{refused}");
 
-        // A review that keeps its verdict contract but mints its own branch
-        // cannot store a verdict for the builder, so it is refused too.
         let mut isolated = build.clone();
         isolated
             .recipe
@@ -1059,9 +1011,6 @@ mod tests {
         let refused = require_verdict_node(&db, &isolated).await.unwrap_err();
         assert!(refused.contains("follows it on its branch"), "{refused}");
 
-        // A round has one builder and one review. Two builder-and-review
-        // pairs, or a second verdict-producing review of the one builder, are
-        // refused rather than resolved by recipe order.
         let duplicate = |snapshot: &crate::models::ExecutionSnapshot, names: &[&str]| {
             let mut out = snapshot.clone();
             let copied: std::collections::HashMap<String, String> = snapshot

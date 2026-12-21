@@ -1,5 +1,3 @@
-//! Orchestrator doc operations.
-
 use std::path::PathBuf;
 
 use crate::docs;
@@ -96,24 +94,20 @@ impl Orchestrator {
         Ok((PathBuf::from(repo_path), doc_roots_from_config(config_json)))
     }
 
-    /// List documentation files for a project.
     pub fn list_docs(&self, project_id: &str) -> Result<Vec<DocFile>, String> {
         let (repo_path, roots) = self.project_docs_config(project_id)?;
         docs::scan_docs(&repo_path, &roots)
     }
 
-    /// Read a documentation file's content.
     pub fn read_doc(&self, project_id: &str, doc_path: &str) -> Result<DocContent, String> {
         let repo_path = self.project_repo_path(project_id)?;
         docs::read_doc(&repo_path, doc_path)
     }
 
-    /// Write a documentation file and git commit.
     pub fn write_doc(&self, project_id: &str, doc_path: &str, content: &str) -> Result<(), String> {
         let repo_path = self.project_repo_path(project_id)?;
         docs::write_doc(&repo_path, doc_path, content)?;
 
-        // Git add + commit
         let commit_msg = format!("Update {} via Cairn", doc_path);
         let output = cairn_common::spawn::command("git")
             .current_dir(&repo_path)
@@ -144,7 +138,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Attach a doc reference to an issue.
     pub fn attach_doc(&self, issue_id: &str, doc_path: &str) -> Result<DocReference, String> {
         let db = self.db.local.clone();
         let id = ids::mint_child(issue_id);
@@ -187,7 +180,6 @@ impl Orchestrator {
         })
     }
 
-    /// Detach a doc reference.
     pub fn detach_doc(&self, reference_id: &str) -> Result<(), String> {
         let db = self.db.local.clone();
         let reference_id = reference_id.to_string();
@@ -208,7 +200,6 @@ impl Orchestrator {
         })
     }
 
-    /// List doc references for an issue.
     pub fn list_doc_references(&self, issue_id: &str) -> Result<Vec<DocReference>, String> {
         let db = self.db.local.clone();
         let issue_id = issue_id.to_string();

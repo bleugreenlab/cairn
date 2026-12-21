@@ -1,19 +1,3 @@
-//! The image verb as agents and scripts call it (`run cairn://models/image`).
-//!
-//! The facet draws; this module decides with what and where. The model is
-//! the caller's, else the workspace's `imageModel` default, else a refusal
-//! naming that setting ([`super::model_defaults`]), so an unset default is
-//! the off switch. It is then selected through the facet's one request-aware
-//! walk ([`cairn_models::interface::Catalog::admitting_offer`]), which only
-//! walks offers of that model: a model that cannot take the request is
-//! refused naming the offers that could, never answered by another.
-//!
-//! Where an offer is drawn follows from the wire it declares: OpenRouter's
-//! Image API on this workspace's key, a custom OpenAI Images provider at its
-//! own address, or Codex's image tool on a pooled app-server signed in to
-//! ChatGPT. Nothing is kept here: the result carries the bytes, and the
-//! caller decides where they live.
-
 use std::time::Duration;
 
 use cairn_models::image::{admit, image, request_problems};
@@ -27,7 +11,6 @@ use cairn_models::types::catalog::{self, VerbKind, Wire};
 use super::model_defaults::DefaultedVerb;
 use super::Orchestrator;
 
-/// The facet call for `offer` on `route`.
 fn image_call<'a>(
     route: &'a ImageRoute,
     offer: &'a SelectedOffer,
@@ -44,19 +27,12 @@ fn image_call<'a>(
     }
 }
 
-/// Which deployment draws an offer, and over what.
 enum Drawer {
-    /// One of the HTTP image wires, through the runtime's image transport.
     Http(ImageRoute),
-    /// Codex's image tool, on a pooled app-server.
     Codex(cairn_models::image::codex::CodexImages),
 }
 
 impl Orchestrator {
-    /// Draw `request` with `model` (or the workspace's `imageModel` when it
-    /// names none), narrowed to `provider`'s offers when given, within
-    /// `timeout` (at most the facet's own [`IMAGE_TIMEOUT`]). Blocking: it
-    /// posts to the provider, or waits on Codex's image workers.
     pub fn draw_blocking(
         &self,
         project_id: Option<&str>,
@@ -109,7 +85,6 @@ impl Orchestrator {
             .map_err(|error| error.to_string())
     }
 
-    /// Where `offer` is drawn, with this workspace's credentials for it.
     fn drawer(&self, project_id: Option<&str>, offer: &SelectedOffer) -> Result<Drawer, String> {
         let provider = offer.provider.as_str();
         let unavailable = |why: String| format!("{provider} {why}");
@@ -145,7 +120,6 @@ impl Orchestrator {
     }
 }
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth};
@@ -162,8 +136,6 @@ pub mod testing {
 
     pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\nlighthouse";
 
-    /// An OpenAI Images server that draws one PNG per call and records what
-    /// it was sent, by the backend key the route is attributed to.
     #[derive(Default)]
     pub struct Studio {
         pub posts: Mutex<Vec<(String, Value)>>,
@@ -191,8 +163,6 @@ pub mod testing {
         }
     }
 
-    /// A workspace whose one image provider is a custom OpenAI Images server
-    /// offering `gpt-image-1`, answered by [`Studio`].
     pub async fn workspace() -> (Orchestrator, Arc<Studio>, String) {
         let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let studio = Arc::new(Studio::default());
@@ -204,8 +174,6 @@ pub mod testing {
             .add_custom_provider(
                 "Studio".into(),
                 ProviderAuth::custom_endpoint(
-                    // Refused at once, with no name to resolve, so the
-                    // discovery the fixture runs fails fast.
                     "http://127.0.0.1:1/v1",
                     CustomProtocol::OpenAiImages,
                     Some("sk-studio"),
@@ -225,8 +193,8 @@ pub mod testing {
         (orch, studio, key)
     }
 
-    /// Rediscover `key`'s models off the async runtime: discovery posts with
-    /// a blocking HTTP client, which may not be dropped on an async thread.
+    // WHY: discovery posts with a blocking HTTP client, which may not be dropped on an
+    // async thread.
     pub async fn refresh(orch: &Orchestrator, key: &str) {
         let orch = orch.clone();
         let key = key.to_string();

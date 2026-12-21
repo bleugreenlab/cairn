@@ -1,18 +1,3 @@
-//! The speech verb as agents and scripts call it (`run cairn://models/speak`).
-//!
-//! The facet streams: text in through a feed, audio events out. A `run` item
-//! has one reply, so this door speaks the one-string case ([`whole_text`]) and
-//! gathers the stream into a finished clip. The model is the caller's, else
-//! the workspace's `speechModel` default, else a refusal naming that setting
-//! ([`super::model_defaults`]). Selection is the facet's request-aware walk
-//! over that model's offers only ([`cairn_models::interface::Catalog::speech_offer`]),
-//! so a voice, format, speed or instruction an offer cannot serve is refused
-//! naming the offers that could.
-//!
-//! Cancellation follows the facet's contract: dropping [`Speech`] closes the
-//! upstream connection, so a clip that outruns its deadline, or the
-//! attachment ceiling, is dropped at once rather than left to finish.
-
 use std::time::Instant;
 
 use cairn_models::interface::speak::{
@@ -26,19 +11,15 @@ use cairn_models::types::usage::MeteredUsage;
 use super::model_defaults::DefaultedVerb;
 use super::Orchestrator;
 
-/// A finished clip: one playable file's bytes and how it was made.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Spoken {
-    /// A complete file: MP3 frames, chained Ogg Opus, or PCM wrapped in WAV.
     pub audio: Vec<u8>,
-    /// The format the provider served, before any WAV wrapping.
     pub format: AudioFormat,
     pub usage: MeteredUsage,
     pub offer: SelectedOffer,
 }
 
 impl Spoken {
-    /// The file extension and media type the clip is stored under.
     pub fn file_type(&self) -> (&'static str, &'static str) {
         match self.format.encoding {
             AudioEncoding::Mp3 => ("mp3", "audio/mpeg"),
@@ -48,8 +29,6 @@ impl Spoken {
     }
 }
 
-/// How far one clip may go before it is dropped: past `deadline`, or past
-/// `max_bytes` of audio (the most an attachment holds).
 #[derive(Debug, Clone, Copy)]
 pub struct ClipLimits {
     pub deadline: Instant,
@@ -57,10 +36,6 @@ pub struct ClipLimits {
 }
 
 impl Orchestrator {
-    /// Speak `text` with `model` (or the workspace's `speechModel` when it
-    /// names none), narrowed to `provider`'s offers when given, as one clip
-    /// within `limits`. Blocking: it holds the provider's stream until the
-    /// clip ends.
     pub fn speak_blocking(
         &self,
         project_id: Option<&str>,
@@ -159,7 +134,6 @@ impl Orchestrator {
         })
     }
 
-    /// Where `offer` is spoken, with this workspace's credentials for it.
     fn speech_route(
         &self,
         project_id: Option<&str>,
@@ -175,8 +149,6 @@ impl Orchestrator {
     }
 }
 
-/// Mono 16-bit little-endian PCM at `sample_rate` Hz as a WAV file, which raw
-/// PCM is not: without the header the bytes cannot be played.
 fn wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     const CHANNELS: u16 = 1;
     const BITS: u16 = 16;
@@ -200,7 +172,6 @@ fn wav(pcm: &[u8], sample_rate: u32) -> Vec<u8> {
     out
 }
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -216,12 +187,8 @@ pub mod testing {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// What one clip asked for: model, text, format and voice-style instructions.
     pub type Asked = (String, String, String, Option<String>);
 
-    /// An `audio/speech` server that answers every clip with the same chunks,
-    /// each after `hold`, and records the model, text, format and voice-style
-    /// instructions it was asked for.
     pub struct Voicebox {
         pub chunks: Vec<Vec<u8>>,
         pub hold: Duration,
@@ -302,13 +269,10 @@ pub mod testing {
         }
     }
 
-    /// A workspace whose one speech provider is a custom OpenAI speech server
-    /// offering `tts-1`, answered by `voicebox`.
     pub async fn workspace(voicebox: Voicebox) -> (Orchestrator, Arc<Voicebox>, String) {
         offering(voicebox, &["tts-1"]).await
     }
 
-    /// [`workspace`], its speech server offering the models `ids` instead.
     pub async fn offering(
         voicebox: Voicebox,
         ids: &[&str],

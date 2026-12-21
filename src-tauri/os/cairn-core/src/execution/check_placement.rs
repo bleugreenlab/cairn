@@ -1,28 +1,9 @@
-//! A request's placement selector for one configured check lane.
-//!
-//! A configured check already declares where it may run (`executor`) and whose
-//! answer counts as its verdict (`verdictPlatforms`). A request — `cairn check
-//! run --os linux`, an SDK call, or the pin of the batch whose shell started the
-//! check — may NARROW both, and nothing else:
-//!
-//! - it changes where the lane is placed and which recorded platforms (or which
-//!   machine) a cached verdict may be reused from;
-//! - it never changes the check's identity. The cache key is computed from the
-//!   configured definition, because configured trust already says a Linux
-//!   answer and a macOS answer are the same verdict.
-//!
-//! A request that contradicts the configuration is refused when the caller
-//! asked for it explicitly, and dropped (with a note) when it was inherited
-//! from a batch pin: the batch was pinned for its own work, not to overrule a
-//! suite's declaration.
-
 use cairn_common::executor_protocol::{
     executor_names_match, CheckSelectorSource, ExecutorSelector,
 };
 
 use crate::config::project_settings::CheckCommand;
 
-/// A validated request to narrow one check lane's placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckPlacementOverride {
     selector: ExecutorSelector,
@@ -30,7 +11,6 @@ pub struct CheckPlacementOverride {
 }
 
 impl CheckPlacementOverride {
-    /// Accept a selector that states only a machine name or a platform.
     pub fn new(selector: ExecutorSelector, source: CheckSelectorSource) -> Result<Self, String> {
         let selector = ExecutorSelector {
             os: selector.os.map(|os| os.trim().to_ascii_lowercase()),
@@ -48,7 +28,6 @@ impl CheckPlacementOverride {
         self.source
     }
 
-    /// The pin as a reader writes it: `os=linux` or `name=fedora`.
     fn label(&self) -> String {
         match (&self.selector.name, &self.selector.os) {
             (Some(name), _) => format!("name={name}"),
@@ -58,21 +37,13 @@ impl CheckPlacementOverride {
     }
 }
 
-/// Where one check lane may run and whose answer counts, after a request's
-/// override has been applied to the configured check.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EffectiveCheckPlacement {
-    /// The selector placement is asked with: the configured capability
-    /// requirements, with the request's name or platform.
     pub selector: Option<ExecutorSelector>,
-    /// The platforms whose observations may answer this request.
     pub verdict_platforms: Vec<String>,
-    /// The machine a `name` request restricted the lane to. Reuse is then
-    /// limited to that machine's own observations.
     pub executor_name: Option<String>,
     #[serde(default)]
     pub explicit_name_override: bool,
-    /// Why an inherited batch pin was not applied, for the caller to read.
     pub note: Option<String>,
 }
 
@@ -84,18 +55,6 @@ impl EffectiveCheckPlacement {
     }
 }
 
-/// Apply a request's override to a configured check.
-///
-/// The configured selector keeps its toolchains, sandbox and containment
-/// requirements; the override supplies `name` or `os`. An `os` narrows the
-/// verdict platforms to `{os}` (and must be one the check trusts); a `name`
-/// leaves them as configured.
-///
-/// A named machine's platform is checked here too, through `machine_os`,
-/// while the request's source is still known: placement would refuse an
-/// incompatible machine as well, but by then an inherited pin could no longer
-/// step aside for the configuration. A name `machine_os` cannot resolve is
-/// left to placement, which refuses it with the fleet's own words.
 pub(crate) fn resolve_check_placement(
     check_name: &str,
     check: &CheckCommand,
@@ -167,12 +126,6 @@ pub(crate) fn resolve_check_placement_with_roles(
     }
 }
 
-/// Why a request's own machine name (explicit, or inherited from a batch pin)
-/// cannot be honoured: `unknown_name` says it names no enrolled executor.
-///
-/// Only a configured `executor.name` describes the lane, so only a configured
-/// pin may record the lane's configuration warning. A request's name is the
-/// requester's mistake and is answered to the requester alone.
 pub(crate) fn unknown_request_pin(
     pin: &CheckPlacementOverride,
     unknown_name: impl Fn(&str) -> Option<String>,
@@ -188,10 +141,6 @@ pub(crate) fn unknown_request_pin(
     ))
 }
 
-/// [`unknown_request_pin`] for a request name that placement would actually
-/// use. A configured `executor.name` owns the lane's warning, and an inherited
-/// pin the configuration dropped never reaches placement, so neither is the
-/// request's to refuse.
 pub(crate) fn unknown_applied_request_pin(
     check: &CheckCommand,
     effective: &EffectiveCheckPlacement,
@@ -206,7 +155,6 @@ pub(crate) fn unknown_applied_request_pin(
     unknown_request_pin(pin, unknown_name)
 }
 
-/// Refuse an incompatible explicit pin and point to suites that can take it.
 pub(super) fn validate_requested_placement(
     checks: &std::collections::HashMap<String, CheckCommand>,
     suite: &str,
@@ -214,7 +162,6 @@ pub(super) fn validate_requested_placement(
     machine_os: impl Fn(&str) -> Option<String>,
 ) -> Result<(), String> {
     let Some(check) = checks.get(suite) else {
-        // A managed capture can inherit a suite introduced on its target.
         return Ok(());
     };
     let Err(mut conflict) = resolve_check_placement(suite, check, Some(pin), &machine_os) else {
@@ -239,8 +186,6 @@ pub(super) fn validate_requested_placement(
     Err(format!("Nothing was filed: {conflict}"))
 }
 
-// Ignore only simple leading shell assignments when suggesting another suite.
-// This is discovery, not proof that two commands produce equivalent verdicts.
 fn command_family(mut command: &str) -> &str {
     command = command.trim();
     while let Some((word, rest)) = command.split_once(char::is_whitespace) {
@@ -303,9 +248,6 @@ fn narrow(
                 ));
             }
         }
-        // Naming a machine settles its platform, and a selector never states
-        // both. A configured platform therefore moves from the selector into
-        // the trust set, where it still refuses a machine on another platform.
         if let Some(configured_os) = selector.os.take() {
             if platforms.is_empty() {
                 platforms = vec![configured_os];
@@ -419,10 +361,8 @@ mod tests {
         let typo = name("typo", CheckSelectorSource::Explicit);
         applied(&open, &typo).unwrap();
         applied(&open, &name("typo", CheckSelectorSource::Inherited)).unwrap();
-        // The configured name owns the lane's warning, even when the request repeats it.
         let pinned = check("command: x\nexecutor:\n  name: typo\n");
         assert_eq!(applied(&pinned, &typo), None);
-        // An inherited name the configuration dropped never reached placement.
         let other = check("command: x\nexecutor:\n  name: bgsrv\n");
         assert_eq!(
             applied(&other, &name("typo", CheckSelectorSource::Inherited)),
@@ -653,10 +593,6 @@ mod tests {
         }
     }
 
-    /// The real contract: `executor-macos-check` counts only macOS. A batch
-    /// pinned to a Linux machine by name must step aside for it, exactly as a
-    /// batch pinned to `os: linux` does, rather than leave a name no macOS
-    /// machine answers to.
     fn executor_macos_check() -> CheckCommand {
         check(
             "command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-common\nexecutor:\n  requiredToolchains:\n  - rust\nverdictPlatforms:\n- macos\n",
@@ -730,8 +666,6 @@ mod tests {
         .unwrap();
         assert_eq!(trusted.executor_name.as_deref(), Some("bgsrv-mac"));
         assert_eq!(trusted.note, None);
-        // A name the fleet cannot place is left to placement, which refuses
-        // it with the fleet's own words.
         let unknown = resolve_check_placement(
             "executor-macos-check",
             &executor_macos_check(),

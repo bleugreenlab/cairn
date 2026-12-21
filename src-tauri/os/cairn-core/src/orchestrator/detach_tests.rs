@@ -6,8 +6,6 @@ fn must_not_fail() -> impl FnOnce() + Send + 'static {
     || panic!("on_spawn_failure must not fire when a runtime is available")
 }
 
-/// Off any runtime (the common turn-end case: the backends' stdout threads),
-/// the task still runs to completion, on a runtime of its own.
 #[test]
 fn runs_without_any_runtime() {
     assert!(
@@ -26,9 +24,6 @@ fn runs_without_any_runtime() {
         .expect("detached task should complete without any runtime");
 }
 
-/// A detached task that spawns work for others and returns at once: the shape of
-/// a turn-end wave that opens a shared execution, or releases a check ref, and
-/// is then cancelled.
 async fn spawns_a_child_that_reports_later(report: mpsc::Sender<()>) {
     cairn_common::task::spawn(async move {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -36,8 +31,6 @@ async fn spawns_a_child_that_reports_later(report: mpsc::Sender<()>) {
     });
 }
 
-/// Started from a thread with no runtime, onto a runtime that outlives it, the
-/// task's children outlive the task.
 #[test]
 fn what_a_detached_task_spawns_outlives_it_on_a_lasting_runtime() {
     let host = tokio::runtime::Builder::new_multi_thread()
@@ -62,9 +55,6 @@ fn what_a_detached_task_spawns_outlives_it_on_a_lasting_runtime() {
         .expect("the child must finish after its parent returned");
 }
 
-/// The hazard the lasting runtime exists to avoid, pinned so the doc on
-/// [`spawn_onto`] stays true: on a runtime built for the task, the task's
-/// children are dropped unfinished as soon as the task returns.
 #[test]
 fn what_a_detached_task_spawns_dies_with_a_runtime_built_for_it() {
     let (tx, rx) = mpsc::channel();

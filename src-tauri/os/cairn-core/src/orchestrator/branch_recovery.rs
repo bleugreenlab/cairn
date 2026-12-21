@@ -1,27 +1,3 @@
-//! Durable recovery fences for budgeted reconcile rollbacks that could not be
-//! verified, and the deferred targeted repair that clears them.
-//!
-//! A budgeted reconcile transaction restores its saved operation immediately,
-//! under the original store lock (`cairn_vcs::jj::restore_operation`). When that
-//! restore, its export, or their verification falls short, the transaction's
-//! ledger carries typed [`RecoveryCoordinates`]. The holder of the store lock
-//! persists them here BEFORE releasing it, so no queued writer can act on the
-//! uncertain state first, and a restart finds the fence where it was left.
-//!
-//! A fence is cleared only by a verified repair: tip movement, a new base,
-//! cooldown expiry, an explicit replay and ordinary reads leave it in place.
-//! The repair runs from the reconcile sweep on a persisted backoff, five
-//! minutes doubling to an hour, under the store lock with its own bounded
-//! allowance. It never restores a historical operation; it moves only the
-//! recorded bookmarks and their Git heads, by compare-and-swap on the current
-//! view (`cairn_vcs::jj::repair_branch_recovery`). A store-scope fence is first
-//! validated (`validate_store_recovery`) and downgraded to a branch fence only
-//! on affirmative evidence.
-//!
-//! Not covered here, and owned by cairn/6201: a crash between the forward
-//! mutation and this record, publishers already running when the fence is
-//! written, and writers that bypass Cairn's managed boundaries.
-
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -33,11 +9,9 @@ use cairn_vcs::jj::{RecoveryCoordinates, RecoveryScope, RepairVerdict, StoreVali
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The budget class of the attempt that left a fence, as it is reported.
 pub(crate) const BUDGET_AUTOMATIC: &str = "automatic";
 pub(crate) const BUDGET_EXPLICIT: &str = "explicit";
 
-/// One repair attempt's allowance under the store lock.
 const REPAIR_ALLOWANCE: Duration = Duration::from_secs(20);
 
 #[cfg(test)]
@@ -55,19 +29,14 @@ fn repair_allowance() -> Duration {
     REPAIR_ALLOWANCE
 }
 
-/// Pauses a repair worker after it is admitted to write, for the rendezvous
-/// test of a repair that outlives its allowance.
 #[cfg(test)]
 type RepairHook = Box<dyn Fn() + Send + Sync>;
 #[cfg(test)]
 static TEST_REPAIR_HOOK: Mutex<Option<RepairHook>> = Mutex::new(None);
 
-/// Repair workers this process started, by recovery id, with whether each has
-/// finished. A repair is in process and cannot be cancelled, so one that
-/// outlives its allowance keeps running after the store lock is released; this
-/// is what stops a later attempt from validating or clearing its fence while
-/// it may still commit. A restart empties it, correctly: the worker died with
-/// the process that ran it.
+// WHY: A repair worker is in process and cannot be cancelled, so one that outlives its allowance
+// keeps running after the store lock is released; this registry stops a later attempt from
+// validating or clearing its fence meanwhile.
 static ACTIVE_REPAIRS: Mutex<Vec<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>> =
     Mutex::new(Vec::new());
 
@@ -79,14 +48,12 @@ fn repair_worker_active(id: &str) -> bool {
     active.iter().any(|(active_id, _)| active_id == id)
 }
 
-/// Where a recovery that could not be written to the database is kept, inside
-/// the store's own `.jj` directory (which jj ignores), so it survives a restart
-/// and every refusal sees it.
+// WHY: Inside the store's own `.jj` directory, which jj ignores, so the marker survives a restart
+// and every refusal sees it.
 fn unrecorded_marker(store: &Path) -> PathBuf {
     store.join(".jj").join("cairn-unrecorded-recoveries.json")
 }
 
-/// One recovery the database refused, kept in the marker until migrated.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct UnrecordedRecovery {
     project_id: String,
@@ -119,15 +86,12 @@ fn write_marker(store: &Path, entries: &[UnrecordedRecovery]) -> Result<(), Stri
         };
     }
     let text = serde_json::to_string_pretty(entries).map_err(|error| error.to_string())?;
-    // Written whole and renamed into place, so a crash mid-write cannot leave
-    // a marker that parses as fewer recoveries than it held.
     let staging = path.with_extension("json.tmp");
     std::fs::write(&staging, text)
         .and_then(|()| std::fs::rename(&staging, &path))
         .map_err(|error| format!("write the unrecorded-recovery marker: {error}"))
 }
 
-/// Forget everything this process holds about recoveries, as a restart does.
 #[cfg(test)]
 pub(crate) fn forget_process_state_for_test() {
     UNRECORDED
@@ -136,13 +100,8 @@ pub(crate) fn forget_process_state_for_test() {
         .clear();
 }
 
-/// Threads told about a store-scope fence: a whole-store fence is a project
-/// outage, and these own where work runs and how models reach it.
 const STORE_FENCE_THREADS: &[&str] = &["execution", "models"];
 
-/// Stores whose recovery could not be recorded durably. Admission to them stays
-/// refused for this process's lifetime: an unrecorded failure must not reopen
-/// the store merely because the database write failed.
 static UNRECORDED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
 
 fn unrecorded_refusal(store: &Path) -> Option<String> {
@@ -154,8 +113,6 @@ fn unrecorded_refusal(store: &Path) -> Option<String> {
         .map(|(_, reason)| reason.clone())
 }
 
-/// Five minutes, doubling to an hour: the same curve as the reconcile timeout
-/// cooldown, so a repair that keeps failing does not hammer a loaded store.
 fn repair_backoff_seconds(attempts: i64) -> i64 {
     (300_i64 * (1_i64 << attempts.saturating_sub(1).clamp(0, 4))).min(3600)
 }
@@ -181,7 +138,6 @@ pub struct RecoveryRecord {
 }
 
 impl RecoveryRecord {
-    /// Whether this fence covers a mutation touching any of `bookmarks`.
     pub(crate) fn fences(&self, bookmarks: &[&str]) -> bool {
         self.scope == RecoveryScope::Store
             || bookmarks
@@ -197,9 +153,6 @@ impl RecoveryRecord {
         }
     }
 
-    /// The answer a refused write, replay or publication returns: which
-    /// recovery, which bookmark, which budget class failed, and the one
-    /// supported route.
     pub(crate) fn refusal(&self, bookmark: Option<&str>, action: &str) -> String {
         let subject = match (self.scope, bookmark) {
             (RecoveryScope::Store, _) => "this project's branch store".to_string(),
@@ -327,16 +280,6 @@ fn record_from_row(
     })
 }
 
-/// Persist every recovery a transaction left. The caller still holds the
-/// store lock and releases it only after this returns.
-///
-/// A failed database write falls back to a marker file in the store's `.jj`
-/// directory, which every refusal honours and which survives a restart; the
-/// sweep migrates it into the table, removing it only after the insert
-/// succeeds. The store is also refused for this process's lifetime, so even a
-/// marker that cannot be written leaves admission closed until a restart, and
-/// the failure is returned for the caller to report. A crash before the
-/// failure was observed at all is cairn/6201's pre-mutation journal.
 pub(crate) async fn record_recoveries(
     db: &LocalDb,
     project_id: &str,
@@ -485,7 +428,6 @@ async fn load(
     .map_err(|error| format!("load branch recoveries: {error}"))
 }
 
-/// Every fence standing on `store`.
 pub(crate) async fn fences(db: &LocalDb, store: &Path) -> Result<Vec<RecoveryRecord>, String> {
     load(
         db,
@@ -495,11 +437,6 @@ pub(crate) async fn fences(db: &LocalDb, store: &Path) -> Result<Vec<RecoveryRec
     .await
 }
 
-/// Refuse `action` when a fence covers any of `bookmarks` (or the whole
-/// store). Fails closed: a fence table that cannot be read refuses too.
-///
-/// Call it at the locked mutation boundary, after the store lock is held, so
-/// a fence recorded by the transaction that held the lock just before is seen.
 pub async fn refuse_if_fenced(
     db: &LocalDb,
     store: &Path,
@@ -519,9 +456,6 @@ pub async fn refuse_if_fenced(
     }
 }
 
-/// Every fence on `store`, after the refusals that stand outside the table:
-/// this process's unrecorded failures and the restart-durable marker. Fails
-/// closed on anything unreadable.
 async fn standing_fences(
     db: &LocalDb,
     store: &Path,
@@ -553,8 +487,6 @@ async fn standing_fences(
     })
 }
 
-/// Store admission is the union of every open database's live fences. A
-/// historical row in one database must not hide another database's obligation.
 pub(crate) async fn preserved_import_bookmarks(
     orch: &Orchestrator,
     store: &Path,
@@ -580,12 +512,6 @@ pub(crate) async fn refuse_coordinate_if_fenced(
     Ok(())
 }
 
-/// Refuse an import of Git refs into `store` (an origin fast-forward, a
-/// default-branch import, job preparation's import) that a fence forbids.
-///
-/// A store fence refuses every import. Explicitly moving a fenced branch also
-/// refuses. Other branch fences become an import scope: their local and remote
-/// Git inputs must remain unobserved until recovery settles them.
 pub(crate) async fn refuse_import_if_fenced(
     db: &LocalDb,
     store: &Path,
@@ -611,9 +537,6 @@ pub(crate) async fn refuse_import_if_fenced(
         .collect())
 }
 
-/// Record every recovery a marker holds, removing each from the marker only
-/// once its row is written. Entries for projects another database owns are
-/// left for that database's sweep.
 async fn migrate_unrecorded_markers(orch: &Orchestrator, db: &LocalDb) {
     let stores = match std::fs::read_dir(orch.config_dir.join("jj-stores")) {
         Ok(entries) => entries
@@ -695,7 +618,6 @@ async fn record_recoveries_once(
         coordinates: entry.coordinates.clone(),
         generation: 1,
         repair_attempts: 0,
-        // Validated on its own backoff from now, like any new fence.
         next_repair_at: now,
         last_repair_outcome: None,
         created_at: now,
@@ -703,9 +625,6 @@ async fn record_recoveries_once(
     insert(db, &record).await.map(|()| record.id)
 }
 
-/// Bring the named branch's recoveries forward to now, for the managed
-/// `{action:"repair"}` route. The attempt itself runs bounded, under the
-/// store lock, through [`run_due_recoveries`].
 pub async fn repair_now(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -754,10 +673,6 @@ pub async fn repair_now(
     Ok(lines.join("\n"))
 }
 
-/// Affirmative lifecycle evidence for recreating a recorded, merged head.
-/// Absence alone is not permission to export a branch again. No landing graph
-/// proof is needed: squash merges need not contain the recorded commit, and
-/// repair preserves that commit rather than deleting the bookmark.
 async fn merged_missing_heads(
     orch: &Orchestrator,
     store: &Path,
@@ -828,7 +743,6 @@ async fn merged_missing_heads(
                 {
                     continue;
                 }
-                // Even an unpublished open PR holds the branch here.
                 lifecycle.pull_request(
                     &status,
                     github.as_deref(),
@@ -863,21 +777,10 @@ async fn merged_missing_heads(
 enum Attempt {
     Cleared(String),
     Downgraded(RecoveryCoordinates, String),
-    /// The worker outlived its allowance and may still commit: the record
-    /// becomes a store fence with fresh baselines, and the lock is released
-    /// without waiting for it.
     Escalated(RecoveryCoordinates, String),
     Kept(String),
 }
 
-/// One bounded attempt, under the caller's store guard.
-///
-/// The worker is in process and cannot be cancelled, so the bound is kept by
-/// not waiting for it: past the allowance the store is fenced whole, the
-/// worker is left registered as active, and the guard can be released with
-/// exclusion intact. No attempt runs while an earlier worker for the same
-/// record is still alive, so nothing validates or clears a fence it might
-/// still be changing.
 async fn run_one_attempt(
     store: &Path,
     record: &RecoveryRecord,
@@ -926,9 +829,6 @@ async fn run_one_attempt(
                  whole until it has finished and the view is validated",
                 allowance.as_secs_f64()
             );
-            // Validation may have narrowed a store fence before admitting the
-            // repair. Escalate its actual admitted coordinates, not a broader
-            // snapshot with a different set of targets.
             let mut repairing = record.clone();
             if let Some(coordinates) = admitted
                 .lock()
@@ -944,15 +844,11 @@ async fn run_one_attempt(
     }
 }
 
-/// Store-scope coordinates for an attempt that outlived its allowance, read
-/// from the current view with a bound of its own. A read that does not answer
-/// leaves no baseline, and the fence then stays until one can be taken.
 async fn escalation_coordinates(store: &Path, record: &RecoveryRecord) -> RecoveryCoordinates {
     let mut fallback = record.coordinates.clone();
     fallback.scope = RecoveryScope::Store;
     fallback.phase = cairn_vcs::jj::RollbackFailurePhase::RepairInterrupted;
     if record.scope != RecoveryScope::Branch {
-        // A store record keeps the baselines it was being validated against.
         fallback.evidence.push(
             "a validation or narrowed repair outlived its allowance; the store stays fenced".into(),
         );
@@ -1009,8 +905,6 @@ fn attempt(
             }
         }
     }
-    // Admission to write: an allowance already spent by validation is not
-    // spent again on a write that may then outlive the lock.
     {
         let mut admitted = admitted
             .lock()
@@ -1043,9 +937,6 @@ fn attempt(
     }
 }
 
-/// Attempt every fence whose backoff has elapsed, and deliver pending notices.
-/// Run from the reconcile sweep, so startup and the periodic sweep both reach
-/// it without anyone poking the worker.
 pub(crate) async fn run_due_recoveries(orch: &Orchestrator, db: &LocalDb) {
     migrate_unrecorded_markers(orch, db).await;
     let now = chrono::Utc::now().timestamp();
@@ -1071,8 +962,6 @@ pub(crate) async fn run_due_recoveries(orch: &Orchestrator, db: &LocalDb) {
                 format!("targeted branch recovery {}", due_record.id),
             )
             .await;
-        // Re-read under the lock: another attempt may have repaired, escalated
-        // or narrowed this record while this one waited for the guard.
         let record = match load(db, "id = ?1 AND status = 'fenced'", due_record.id.clone()).await {
             Ok(mut rows) if !rows.is_empty() => rows.remove(0),
             Ok(_) => continue,
@@ -1224,8 +1113,6 @@ async fn persist_attempt(
         .map_err(|error| format!("record recovery attempt: {error}"))
 }
 
-/// Deliver every pending notice, independent of the fence: a notice that
-/// cannot be delivered is retried on the next sweep and never reopens a store.
 pub(crate) async fn deliver_pending_notices(orch: &Orchestrator, db: &LocalDb) {
     let pending = match load(db, "notice_pending = ?1", "1".to_string()).await {
         Ok(pending) => pending,
@@ -1288,8 +1175,6 @@ async fn announce(
     record: &RecoveryRecord,
     notice: &str,
 ) -> Result<(), String> {
-    // Owning issues of every affected branch (and the principal) hear about
-    // their own branches.
     let mut branches: Vec<String> = record.affected.clone();
     if let Some(principal) = record.principal.as_ref() {
         if !branches.contains(principal) {
@@ -1340,8 +1225,6 @@ async fn announce(
             serde_json::json!({"table":"comments", "action":"insert"}),
         );
     }
-    // A whole-store fence is an outage of the project's branch store; so is a
-    // fence nobody owns. Either reaches the threads that run the fleet.
     if record.scope == RecoveryScope::Store || owners_told == 0 {
         let mut delivered = 0;
         for name in STORE_FENCE_THREADS {
@@ -1379,8 +1262,6 @@ async fn announce(
             }
         }
         if delivered == 0 && owners_told == 0 {
-            // No owner and no fleet thread: the log line is the notice, and the
-            // rebase page and refusals still carry every coordinate.
             log::error!(
                 "jj branch recovery {} (no owner or fleet thread): {notice}",
                 record.id
@@ -1390,7 +1271,6 @@ async fn announce(
     Ok(())
 }
 
-/// The fences a rebase page shows for `branch`.
 pub async fn fences_for_branch(
     db: &LocalDb,
     store: &Path,
@@ -1403,7 +1283,6 @@ pub async fn fences_for_branch(
         .collect())
 }
 
-/// One fence rendered for the rebase page.
 pub fn render_for_page(record: &RecoveryRecord) -> String {
     format!(
         "- Recovery `{}`: {} scope, phase `{}`, {} budget, affected {}; saved operation `{}`; \
@@ -1479,8 +1358,6 @@ mod tests {
                VALUES ('r','p','j','live',1,1);",
         ).await.unwrap();
         const REPORTER: &str = "cairn://reporters/jj-branch-recovery";
-        // Only the exact reporter may cross this broad peer mute. A missing or
-        // different reference cannot produce the push asserted below.
         mute(&db, "j", "peer", None, None, None, None, "agent")
             .await
             .unwrap();

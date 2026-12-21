@@ -1,9 +1,3 @@
-//! Persisting usage refreshes as a per-account time series
-//! (`usage_window_readings`), and refitting how fast each window drains from
-//! it (`cairn_models::types::drain`) once new readings land. The in-memory
-//! `UsageBook` stays the panel's source; this appends what a refresh measured
-//! and keeps the `DrainBook` current.
-
 use std::sync::Arc;
 
 use cairn_analytics::drain_inputs::{drain_inputs, drain_watermark};
@@ -15,12 +9,6 @@ use cairn_models::usage::drain::DrainBook;
 
 use super::Orchestrator;
 
-/// The windows of a stored snapshot that are a reading of `account_id`, or
-/// `None` when the snapshot is not one: an unknown account (the live Claude
-/// rate-limit event is stored under none), a failed probe (the book keeps the
-/// older windows beside the error, and those were already recorded when they
-/// were measured), or a snapshot with no windows (the credential-generation
-/// placeholder).
 pub(crate) fn readings_of(
     account_id: Option<&str>,
     stored: &ProviderUsageSnapshot,
@@ -55,7 +43,6 @@ fn scope_name(scope: ProviderUsageScope) -> &'static str {
     }
 }
 
-/// Read the inputs and fit them, off the async runtime.
 async fn fit_now(
     db: &LocalDb,
     now: i64,
@@ -72,9 +59,6 @@ async fn fit_now(
     Ok((fit, watermark))
 }
 
-/// Refit the window drain when it is due (see `DrainBook::due`), no other
-/// refit is running, and the inputs moved past the held watermark. Answers
-/// the new fit, or `None` when nothing was refitted.
 pub(crate) async fn refit_drain(
     db: &LocalDb,
     book: &Arc<DrainBook>,
@@ -98,7 +82,6 @@ pub(crate) async fn refit_drain(
 }
 
 impl Orchestrator {
-    /// The served window-drain fit, fitted here once when none is held yet.
     pub async fn drain_fit(&self) -> Result<Arc<DrainFit>, String> {
         if let Some(fit) = self.drain_book.fit() {
             return Ok(fit);
@@ -108,14 +91,8 @@ impl Orchestrator {
         Ok(self.drain_book.store(fit, watermark, now))
     }
 
-    /// Append a stored snapshot's windows to the account's reading series, in
-    /// the background, then refit the window drain if that is due. The refit
-    /// is attempted after every recorded refresh, including one that changed
-    /// nothing: a reading that landed while the last refit was too recent
-    /// moved the watermark, and only a later refresh comes back for it. The
-    /// store path runs synchronously on backend event threads, so this never
-    /// blocks it, and a failed write or refit is only logged: nothing waits on
-    /// either.
+    // WHY: the store path runs synchronously on backend event threads, so this never
+    // blocks it.
     pub(super) fn record_usage_readings(
         &self,
         account_id: Option<&str>,
@@ -249,14 +226,11 @@ mod tests {
         orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), measured(40.0));
         assert_eq!(readings_eventually(&orch, "acct-a", 1).await, 1);
 
-        // A failed probe outranked by the stored snapshot is not a reading.
         orch.store_provider_account_usage_snapshot(
             Some("acct-a".to_string()),
             ProviderUsageSnapshot::error("claude", "provider_usage", "probe failed", None),
         );
-        // An account-less snapshot is not one either.
         orch.store_provider_account_usage_snapshot(None, measured(10.0));
-        // A later measurement is, and is what the series waits on.
         orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), measured(35.0));
         assert_eq!(readings_eventually(&orch, "acct-a", 2).await, 2);
         let rows = list_usage_readings(&orch.db.local, "acct-a", Some("Opus"), None)
@@ -275,15 +249,11 @@ mod tests {
         let orch = test_orchestrator().await;
         let book = orch.drain_book.clone();
         let db = orch.db.local.clone();
-        // Empty: the first refit runs.
         let first = refit_drain(&db, &book, 10_000).await.unwrap();
         assert!(first.is_some());
-        // Too soon: nothing is read.
         assert!(refit_drain(&db, &book, 10_001).await.unwrap().is_none());
-        // Due, but the inputs have not moved: the fit is kept.
         let later = 10_000 + cairn_models::usage::drain::REFIT_INTERVAL_SECS;
         assert!(refit_drain(&db, &book, later).await.unwrap().is_none());
-        // A new reading moves the watermark, and the next due refit runs.
         record_usage_readings(
             &db,
             "claude",
@@ -317,8 +287,6 @@ mod tests {
         assert!(fitted_eventually(&orch.drain_book).await);
         let fitted = orch.drain_book.watermark();
 
-        // 90% used lands well inside the refit interval: the coefficients
-        // are kept, and the capacity read serves the new reading anyway.
         let mut later = measured(10.0);
         later.captured_at = 2_000;
         orch.store_provider_account_usage_snapshot(Some("acct-a".to_string()), later);
@@ -336,7 +304,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refresh_that_records_nothing_new_still_refits_when_due() {
         let orch = test_orchestrator().await;
-        // The reading is already stored, so the refresh below inserts no row.
         record_usage_readings(
             &orch.db.local,
             "claude",

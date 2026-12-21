@@ -1,32 +1,3 @@
-//! Delivering a revised artifact to the jobs that were launched with an earlier
-//! version of it.
-//!
-//! A job's launch prompt resolves each upstream artifact once, at launch
-//! (`prepare_job`). A later write to the same artifact — most often a thread
-//! patching a confirmed plan a minute after the builder started — would
-//! otherwise never reach that job: a patch is a pure edit that re-gates and
-//! restarts nothing. This module closes that gap in three parts:
-//!
-//! - At launch, [`record_launch_inputs`] stores which artifact version each
-//!   input resolved to (`job_artifact_inputs`), from the structured resolution
-//!   rather than the prompt text.
-//! - On each artifact write, [`schedule_after_write`] notes the write in a
-//!   per-artifact quiet-period debouncer held on the orchestrator, so a burst of
-//!   patches settles before anything is sent.
-//! - When the burst settles, [`deliver_artifact_revision`] sends every
-//!   non-terminal consumer one queued system message carrying the net diff from
-//!   the version it holds to the latest, then advances its record. A consumer
-//!   whose held content already equals the latest receives nothing.
-//!
-//! A `context-self` living doc gated `confirmPolicy: user` (a resume gate, such
-//! as a Lead's plan) is the exception: its consumers hold confirmed versions
-//! only. A pending version delivers nothing, and confirming it delivers at once
-//! (`checkpoints::confirm_artifact`), with no quiet period to wait out.
-//!
-//! Delivery rides the ordinary system-direct queue at `Steer` urgency, so a busy
-//! consumer takes it at its next tool boundary, an idle one is woken, and a
-//! self-suspended one receives it when its own wait resolves.
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -38,24 +9,12 @@ use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
-/// How long an artifact must go unwritten before its revision is delivered. A
-/// thread revising a plan in place lands several patches seconds apart (one
-/// specimen: five versions in twelve seconds); waiting for the burst to end is
-/// what makes the consumer receive one message with the net change.
+// WHY: a thread revising a plan lands several patches seconds apart (five versions in twelve seconds
+// measured), so delivery waits for the burst to end.
 pub(crate) const DEFAULT_QUIET_PERIOD: Duration = Duration::from_secs(15);
 
-/// The longest a revision waits behind a burst that never goes quiet, so a
-/// steadily patched artifact still reaches its consumers.
 const MAX_COALESCE: Duration = Duration::from_secs(120);
 
-// ---------------------------------------------------------------------------
-// Launch record
-// ---------------------------------------------------------------------------
-
-/// Record the artifact version each of `job_id`'s inputs resolved to. Called
-/// with the same resolution that composed the launch prompt, so the record is
-/// exactly what the job holds. A relaunch re-resolves to the latest version and
-/// overwrites the record with it.
 pub(crate) async fn record_launch_inputs(
     db: &LocalDb,
     job_id: &str,
@@ -107,11 +66,6 @@ pub(crate) async fn record_launch_inputs(
     .map_err(|e| format!("Failed to record launch inputs for job {label}: {e}"))
 }
 
-// ---------------------------------------------------------------------------
-// Quiet-period coalescing
-// ---------------------------------------------------------------------------
-
-/// One artifact's version chain: the producer job and the artifact name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ArtifactKey {
     pub producer_job_id: String,
@@ -122,13 +76,9 @@ pub(crate) struct ArtifactKey {
 struct PendingRevision {
     first_write: Instant,
     last_write: Instant,
-    /// Who wrote during this burst, in first-write order, without repeats.
     writers: Vec<String>,
 }
 
-/// Per-artifact debouncer for revision delivery, held on the orchestrator. It
-/// owns only the timing; what a consumer receives is always computed fresh from
-/// the stored versions when the burst settles.
 #[derive(Debug)]
 pub struct RevisionDeliveries {
     quiet: Duration,
@@ -143,9 +93,6 @@ impl RevisionDeliveries {
         }
     }
 
-    /// Note a write. Returns `true` when this write opens a new burst, in which
-    /// case the caller starts the one waiter that will deliver it; a write into
-    /// an open burst only extends it.
     fn note_write(&self, key: &ArtifactKey, writer: &str, now: Instant) -> bool {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         match pending.get_mut(key) {
@@ -170,8 +117,6 @@ impl RevisionDeliveries {
         }
     }
 
-    /// Close the burst if it has gone quiet (or hit the coalescing cap),
-    /// returning its writers; otherwise how much longer to wait.
     fn take_if_settled(&self, key: &ArtifactKey, now: Instant) -> Result<Vec<String>, Duration> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let Some(burst) = pending.get(key) else {
@@ -192,9 +137,6 @@ impl Default for RevisionDeliveries {
     }
 }
 
-/// After an artifact write lands, schedule delivery of the revision to any job
-/// that was launched with an earlier version of it. A no-op when no job has
-/// consumed this artifact, which is nearly every write.
 pub async fn schedule_after_write(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -271,8 +213,6 @@ async fn has_consumers(
     .map_err(|e| e.to_string())
 }
 
-/// Who made a write, as the revision message names them: the writing node's
-/// URI, or the operator when the write came from no agent run.
 async fn writer_label(db: &LocalDb, run_id: Option<&str>) -> String {
     let Some(run_id) = run_id else {
         return "the operator".to_string();
@@ -288,18 +228,6 @@ async fn writer_label(db: &LocalDb, run_id: Option<&str>) -> String {
     uri.unwrap_or_else(|| format!("run {run_id}"))
 }
 
-// ---------------------------------------------------------------------------
-// Delivery
-// ---------------------------------------------------------------------------
-
-/// Deliver every revision a restart left behind. The coalescing timer lives in
-/// memory, so a host that stops inside a quiet period loses the scheduled
-/// delivery while the stored record still shows the consumer on an older
-/// version. This pass finds every artifact with an unfinished consumer behind
-/// its latest version, across every open database, and delivers it now.
-/// Delivery is keyed by consumer and target version, so this cannot double-send
-/// against a timer that also fires. Who wrote the revision was held only by the
-/// lost timer, so a recovered message does not name a writer.
 pub async fn deliver_pending_revisions(orch: &Orchestrator) -> usize {
     let mut artifacts: Vec<ArtifactKey> = Vec::new();
     for db in orch.db.all_dbs().await {
@@ -363,14 +291,6 @@ struct StoredVersion {
     confirmed: bool,
 }
 
-/// Deliver the latest version of `producer_job_id`'s `output_name` artifact to
-/// every non-terminal job holding an earlier one, as one message per job with
-/// the net change. Returns how many messages were queued.
-///
-/// Safe to call repeatedly: a consumer already at the latest version is
-/// skipped, the message is keyed by consumer and target version so a repeat
-/// cannot queue it twice, and the record only advances from the version the
-/// delivery was computed against.
 pub async fn deliver_artifact_revision(
     orch: &Orchestrator,
     producer_job_id: &str,
@@ -380,8 +300,6 @@ pub async fn deliver_artifact_revision(
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, producer_job_id)
         .await
         .map_err(|e| e.to_string())?;
-    // A resume gate's pending version waits on its gate owner; consumers move
-    // only when it is confirmed (`checkpoints::confirm_artifact` delivers then).
     let confirmed_only = is_resume_gate(&db, producer_job_id, output_name).await?;
     let latest = if confirmed_only {
         load_confirmed_latest(&db, producer_job_id, output_name).await?
@@ -419,8 +337,6 @@ pub async fn deliver_artifact_revision(
             .map(|v| artifact_text(&v.data))
             .unwrap_or_default();
         if held.is_some() && old_text == new_text {
-            // Nothing the consumer holds has changed; it already has this
-            // version's content, so record that and send nothing.
             advance_record(&db, &consumer, producer_job_id, output_name, latest.version).await?;
             continue;
         }
@@ -505,7 +421,6 @@ async fn load_live_consumers(
     .map_err(|e| e.to_string())
 }
 
-/// One stored version of the artifact: `version` when given, else the latest.
 async fn load_version(
     db: &LocalDb,
     producer_job_id: &str,
@@ -552,8 +467,6 @@ async fn load_version(
     .map_err(|e| e.to_string())
 }
 
-/// Whether `output_name` is one of the producer node's `context-self` living
-/// docs gated `confirmPolicy: user` in its execution snapshot: a resume gate.
 async fn is_resume_gate(
     db: &LocalDb,
     producer_job_id: &str,
@@ -597,7 +510,6 @@ async fn is_resume_gate(
     .map_err(|e| e.to_string())
 }
 
-/// The latest confirmed stored version of the artifact.
 async fn load_confirmed_latest(
     db: &LocalDb,
     producer_job_id: &str,
@@ -674,13 +586,6 @@ async fn latest_run(db: &LocalDb, job_id: &str) -> Option<String> {
     .flatten()
 }
 
-// ---------------------------------------------------------------------------
-// Rendering
-// ---------------------------------------------------------------------------
-
-/// An artifact version as text for diffing: its title, summary, and content
-/// first (the fields a reader takes in that order), then any other fields in
-/// key order, each under its own heading so a hunk says which field moved.
 pub(crate) fn artifact_text(data: &serde_json::Value) -> String {
     let Some(object) = data.as_object() else {
         return format!(
@@ -724,9 +629,6 @@ pub(crate) struct Revision<'a> {
     pub new_text: &'a str,
 }
 
-/// The message a consumer receives: which artifact moved, from which version
-/// to which, who moved it, that the artifact outranks its launch copy, and the
-/// net change — as a diff, or as the full new text when that is shorter.
 pub(crate) fn render_revision_message(revision: &Revision<'_>) -> String {
     let writers = if revision.writers.is_empty() {
         String::new()
@@ -763,8 +665,6 @@ pub(crate) fn render_revision_message(revision: &Revision<'_>) -> String {
     message
 }
 
-/// Fence `body` with more backticks than any run inside it, so a plan's own
-/// code fences cannot close the block early.
 fn fenced(lang: &str, body: &str) -> String {
     let mut longest = 0;
     let mut run = 0;
@@ -795,7 +695,6 @@ mod tests {
     fn a_burst_of_writes_settles_once_after_the_last_goes_quiet() {
         let deliveries = RevisionDeliveries::new(Duration::from_secs(15));
         let t0 = Instant::now();
-        // 5073's shape: five versions twelve seconds apart in total.
         assert!(deliveries.note_write(&key(), "thread", t0));
         for offset in [3, 6, 9, 12] {
             assert!(
@@ -803,7 +702,6 @@ mod tests {
                 "a write inside an open burst starts no second waiter"
             );
         }
-        // Fifteen seconds after the FIRST write is not quiet: the last was at 12.
         assert_eq!(
             deliveries.take_if_settled(&key(), t0 + Duration::from_secs(15)),
             Err(Duration::from_secs(12))
@@ -812,7 +710,6 @@ mod tests {
             deliveries.take_if_settled(&key(), t0 + Duration::from_secs(27)),
             Ok(vec!["thread".to_string()])
         );
-        // The burst is closed; the next write opens a new one.
         assert!(deliveries.note_write(&key(), "thread", t0 + Duration::from_secs(40)));
     }
 

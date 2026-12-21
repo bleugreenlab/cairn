@@ -1,14 +1,3 @@
-//! Coordinate and owner-resource cleanup at issue and project lifecycle boundaries.
-//!
-//! Agent jobs have no filesystem checkout to follow or remove. Durable branches
-//! remain the recoverable history, scratch is disposable process residence, and
-//! terminals/REPLs are executor lifetime resources released by their owner fence.
-//!
-//! Resolving an issue is also the transcript immutability boundary: before its
-//! branches are deleted, every execution of the issue is archived
-//! ([`cairn_core_base::archival`]) against its landed or live range. Project deletion and
-//! issue deletion skip archival because the rows are deleted with them.
-
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::archival::{ArchiveRange, ArchiveTarget};
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -17,19 +6,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub enum TeardownScope {
-    /// A resolved issue, as of the resolution generation that resolved it:
-    /// its transcripts become immutable, so they are archived before its
-    /// branches go. The teardown runs only while that resolution still owes
-    /// it, so a task delayed past a reopen and a later resolution never
-    /// applies its branch policy to the newer one.
     Issue { issue_id: String, generation: i64 },
-    /// An issue being deleted: its jobs, runs, and events are deleted right
-    /// after teardown, so archiving them would be wasted work.
     DeletedIssue(String),
 }
 
-/// Release the issue's dev-instance process trees while terminal resolution can
-/// still refuse to commit. The later full cleanup repeats this idempotently.
 pub(crate) async fn release_issue_dev_instances(
     orch: &Orchestrator,
     issue_id: &str,
@@ -51,7 +31,6 @@ pub(crate) async fn release_issue_dev_instances(
     stop_issue_previews(orch, issue_id, &dev_targets).await
 }
 
-/// Stop the branch previews of a resolving issue, beside its dev instances.
 async fn stop_issue_previews(
     orch: &Orchestrator,
     issue_id: &str,
@@ -72,9 +51,6 @@ async fn stop_issue_previews(
 pub enum TeardownReason {
     Merged,
     Discarded,
-    /// The issue resolved done: nothing landed through a PR, but report work
-    /// often commits what it must not lose, so its branches take the merged
-    /// retention rule (unlanded commits keep the branch) rather than a discard.
     Done,
 }
 
@@ -128,8 +104,6 @@ async fn issue_targets(
     Ok((job_ids, targets))
 }
 
-/// The branches an issue's jobs hold: the ones [`cleanup_issue_jobs`] decides
-/// whether to retire.
 pub(crate) async fn issue_branches(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, String> {
     let (_, targets) = issue_targets(db, issue_id).await?;
     let mut branches: Vec<String> = targets.into_iter().map(|target| target.branch).collect();
@@ -137,9 +111,6 @@ pub(crate) async fn issue_branches(db: &LocalDb, issue_id: &str) -> Result<Vec<S
     Ok(branches)
 }
 
-/// Settle processes independently of the producing job's projected status.
-/// Terminal rows live on the runner; job coordinates and durable batches belong
-/// to the issue's metadata database. A stop acknowledgement is not an exit event.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn settle_issue_resources(
     orch: &Orchestrator,
@@ -152,7 +123,6 @@ pub async fn settle_issue_resources(
         .resources
 }
 
-/// Enrol a resolved fixture, mark its tail settled, and settle its resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn settle_issue_resources_for_test(
     orch: &Orchestrator,
@@ -174,23 +144,17 @@ pub async fn settle_issue_resources_for_test(
     settle_issue_resources(orch, db, issue_id, resolution).await;
 }
 
-/// What one resource settlement found, and how long each of its steps took.
 pub(crate) struct ResourceSettlement {
     pub resources: Vec<crate::issues::status::SettlementResource>,
-    /// Each step's name and duration in milliseconds, in the order it ran.
     pub steps: Vec<(&'static str, u64)>,
 }
 
-/// [`settle_issue_resources`], with the duration of each of its steps.
 pub(crate) async fn settle_issue_resources_timed(
     orch: &Orchestrator,
     db: &LocalDb,
     issue_id: &str,
     resolution: crate::transitions::Resolution,
 ) -> ResourceSettlement {
-    // Read before anything settles: an acquisition, re-resolution or
-    // reopen-then-resolve that enrols the issue while this pass runs writes a
-    // new token, and that enrolment must not be marked settled by this pass.
     let enrolment = crate::execution::resolution_cleanups::issue_enrolment(db, issue_id).await;
     let job_ids = match issue_resource_jobs(db, issue_id).await {
         Ok(ids) => ids,
@@ -217,18 +181,12 @@ pub(crate) async fn settle_issue_resources_timed(
     .await
 }
 
-/// How long settlement waits for a machine to answer a terminal stop or an
-/// environment release. The machine serialises operations on one environment,
-/// so an answer can wait behind whatever that environment is still doing (a
-/// batch's deferred dependency-catalog publication held one for 59 minutes);
-/// settlement must not wait with it. An unanswered operation is reported
-/// pending, and the resolved-resource reconcile pass retries it.
+// WHY: a machine serialises operations on one environment, so an answer can
+// wait behind its other work (a deferred dependency-catalog publication held
+// one for 59 minutes); settlement reports it pending and reconcile retries.
 pub(crate) const EXECUTOR_TEARDOWN_ANSWER_BOUND: std::time::Duration =
     std::time::Duration::from_secs(30);
 
-/// `operation` answered within [`EXECUTOR_TEARDOWN_ANSWER_BOUND`], or why not.
-/// Dropping a residency operation mid-wait is safe: its dispatch guard forgets
-/// the correlation, so a late answer is discarded.
 async fn bounded_teardown<T>(
     what: &str,
     operation: impl std::future::Future<Output = Result<T, String>>,
@@ -256,10 +214,6 @@ async fn issue_uri(db: &LocalDb, issue_id: &str) -> String {
     .unwrap_or_else(|| "cairn://".into())
 }
 
-/// The rows `sql` reads for every job in `job_ids`, in bound lists of at most
-/// [`cairn_db::sql::IN_LIST_CHUNK`] jobs. Each `{jobs}` in `sql` is one list,
-/// so a statement reading two tables binds it twice. A constant number of
-/// statements however many jobs an issue holds.
 pub(crate) async fn rows_for_jobs<T: Send + 'static>(
     db: &LocalDb,
     sql: &str,
@@ -285,7 +239,6 @@ pub(crate) async fn rows_for_jobs<T: Send + 'static>(
     Ok(out)
 }
 
-/// Every run of `job_ids`: `(job, run, status)`.
 async fn job_runs(
     db: &LocalDb,
     job_ids: &[String],
@@ -299,7 +252,6 @@ async fn job_runs(
     .await
 }
 
-/// Home URIs, read once per job and only for a job that reports a resource.
 #[derive(Default)]
 struct JobHomes(std::collections::HashMap<String, Option<String>>);
 
@@ -317,7 +269,6 @@ impl JobHomes {
     }
 }
 
-/// Run `work` as the step `step`, recording its duration in `steps`.
 async fn timed<T>(
     steps: &mut Vec<(&'static str, u64)>,
     step: &'static str,
@@ -329,10 +280,6 @@ async fn timed<T>(
     output
 }
 
-/// [`settle_issue_resources`] over `job_ids`, the issue's resource jobs as
-/// [`issue_resource_jobs`] lists them. Nothing pending and no process live
-/// marks the resources of `enrolment` settled, which the caller read before it
-/// listed the jobs.
 async fn settle_job_resources(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -425,8 +372,6 @@ async fn settle_job_resources(
         .iter()
         .any(|resource| resource.outcome == SettlementOutcome::CleanupPending);
     if let (true, Some(enrolment)) = (settled, enrolment) {
-        // An agent process whose job has no environment is not reported
-        // above, but is still owed its stop until it exits.
         match live_processes(orch, db, job_ids).await {
             Ok(live) if live.is_empty() => {
                 if let Err(error) = crate::execution::resolution_cleanups::mark_resources_settled(
@@ -446,8 +391,6 @@ async fn settle_job_resources(
     ResourceSettlement { resources, steps }
 }
 
-/// Stop every terminal `job_ids` hold, and report each one's settlement. The
-/// terminals are read in one statement; each stop is waited for in turn.
 async fn stop_job_terminals(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -487,7 +430,6 @@ async fn stop_job_terminals(
                     })
                     .await
                 };
-                // Only the exit event (or liveness reconciliation) finalizes output.
                 let ended = orch
                     .db
                     .local
@@ -538,8 +480,6 @@ async fn stop_job_terminals(
     resources
 }
 
-/// The jobs among `job_ids` with an agent process starting, live, or retained
-/// by this runner, in the order of `job_ids`.
 async fn live_processes(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -561,8 +501,6 @@ async fn live_processes(
         .collect())
 }
 
-/// Stopping branch-dependent work does not resolve its owning issue or start
-/// the expiry clock for that other issue's retained output.
 async fn issue_output_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, String> {
     db.query_all(
         "WITH RECURSIVE owned(id) AS (
@@ -577,11 +515,6 @@ async fn issue_output_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, 
     .map_err(|error| error.to_string())
 }
 
-/// The jobs whose resources settle under the issue: its own, the issue-owned
-/// work cut from one of their branches, and every delegated descendant of
-/// either. Index seeks from the issue's own jobs
-/// (`issue_resource_jobs_seek_their_indexes` pins the plan): an `OR` across
-/// the two seeds would scan every job.
 pub(crate) async fn issue_resource_jobs(
     db: &LocalDb,
     issue_id: &str,
@@ -593,7 +526,6 @@ pub(crate) async fn issue_resource_jobs(
     .map_err(|error| error.to_string())
 }
 
-/// [`issue_resource_jobs`]' statement, binding the issue id as `?1`.
 pub(crate) const ISSUE_RESOURCE_JOBS_SQL: &str = "WITH RECURSIVE seed(id) AS (
              SELECT id FROM jobs WHERE issue_id=?1
              UNION SELECT j.id FROM jobs source JOIN jobs j
@@ -604,8 +536,6 @@ pub(crate) const ISSUE_RESOURCE_JOBS_SQL: &str = "WITH RECURSIVE seed(id) AS (
              UNION SELECT j.id FROM jobs j JOIN owned o ON j.parent_job_id=o.id
          ) SELECT id FROM owned";
 
-/// Release only environments whose output and execution owners have settled.
-/// The residency remains the retry evidence while any boundary is unconfirmed.
 #[cfg(test)]
 pub(crate) async fn release_settled_job_environments(
     orch: &Orchestrator,
@@ -616,8 +546,6 @@ pub(crate) async fn release_settled_job_environments(
     release_job_environments(orch, db, job_ids, fallback_uri, &mut JobHomes::default()).await
 }
 
-/// How many environment releases one settlement has in flight at once, so N
-/// unanswered releases cost one [`EXECUTOR_TEARDOWN_ANSWER_BOUND`], not N.
 const ENVIRONMENT_RELEASE_WIDTH: usize = 16;
 
 async fn release_job_environments(
@@ -630,8 +558,6 @@ async fn release_job_environments(
     use crate::issues::status::{SettlementOutcome, SettlementResource};
     use cairn_common::executor_protocol::ResidencyHolder;
     use futures_util::StreamExt;
-    // A settling job holds no machine: its leases end with it, before its
-    // environments, so the work they kept off the machine can land.
     for job_id in job_ids {
         cairn_fleet::leases::release_for_holder(orch, job_id).await;
     }
@@ -712,10 +638,6 @@ async fn release_job_environments(
     resources
 }
 
-/// Why each of `job_ids` whose environment may not be released yet must
-/// wait, keyed by job. Each fact is read once for the whole set, so the cost
-/// does not grow with the number of jobs; a job that waits on several gets the
-/// first in the order below.
 async fn environments_pending(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -792,12 +714,6 @@ async fn environments_pending(
     Ok(pending)
 }
 
-/// The jobs among `job_ids` with a turn a resolution cancelled whose calls
-/// are still open. Existing cancelled turns and unanswered transcript calls
-/// survive process finalization, so retries are scoped to those turns, never
-/// to a job that may have acquired a new session after reopening. Only a turn
-/// still enrolled as owing its calls (`resolution_cleanups` `calls`) is read
-/// for them: the entry is cleared only once none is open.
 async fn resolution_calls_pending(db: &LocalDb, job_ids: &[String]) -> Result<Vec<String>, String> {
     let turns = rows_for_jobs(
         db,
@@ -827,17 +743,10 @@ async fn resolution_calls_pending(db: &LocalDb, job_ids: &[String]) -> Result<Ve
     Ok(pending)
 }
 
-/// Retry the resolution cleanups still owed, as `resolution_cleanups` records
-/// them. Calls are settled before issues. An issue whose resolution guard is
-/// held is skipped untouched: whoever holds it is settling the issue. An entry
-/// the pass leaves owed is deferred, and a pass reads only the entries that
-/// are due, so an idle pass (nothing owed, or nothing due) is one read per
-/// database.
 pub async fn reconcile_resolved_resources(orch: &Orchestrator) {
     reconcile_resolved_resources_at(orch, chrono::Utc::now().timestamp_millis()).await
 }
 
-/// [`reconcile_resolved_resources`] as of `now_ms` (unix milliseconds).
 pub async fn reconcile_resolved_resources_at(orch: &Orchestrator, now_ms: i64) {
     use crate::execution::resolution_cleanups::{self, Cleanup};
     use std::time::Instant;
@@ -909,8 +818,6 @@ pub async fn reconcile_resolved_resources_at(orch: &Orchestrator, now_ms: i64) {
                 continue;
             };
             issues += 1;
-            // Someone is resolving or tearing the issue down; neither this
-            // pass nor its schedule may interleave with them.
             let Some(guard) = crate::issues::crud::try_lock_resolution(&db, issue_id) else {
                 held += 1;
                 continue;
@@ -945,8 +852,6 @@ pub async fn reconcile_resolved_resources_at(orch: &Orchestrator, now_ms: i64) {
     }
 }
 
-/// Name a deferred entry and why it is still owed: at INFO the first time, and
-/// whenever the reason changes; an unchanged repeat only at DEBUG.
 fn log_deferral(kind: &str, subject: &str, attempts: i64, previous: &Option<String>, reason: &str) {
     let retry_in_ms = crate::execution::resolution_cleanups::retry_delay_ms(attempts);
     let attempts = attempts + 1;
@@ -959,8 +864,6 @@ fn log_deferral(kind: &str, subject: &str, attempts: i64, previous: &Option<Stri
     }
 }
 
-/// Answer a resolution-cancelled turn's open calls, and retire its entry once
-/// none is open. Why the entry is still owed, when it is.
 async fn settle_resolution_calls(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1001,34 +904,17 @@ async fn settle_resolution_calls(
     None
 }
 
-/// How long after a resolution's tail [`settle_owed`] leaves the teardown to
-/// the caller that resolved the issue. Those callers spawn it once the guard
-/// is free, and a merge first reconciles the project checkout, so a pass that
-/// took the guard in between would otherwise run the same teardown beside
-/// them. A tail [`settle_owed`] finished itself (a restart cut the resolution
-/// short) has no caller left to tear down, so its teardown runs at once.
 pub(crate) const TEARDOWN_GRACE_MS: i64 = 10 * 60 * 1000;
 
-/// What [`settle_owed`] did.
 #[derive(Debug, Default)]
 pub(crate) struct OwedSettlement {
-    /// The issue had an entry owing something for its current resolution.
     pub owed: bool,
-    /// What the resource settlement found, when one ran.
     pub resources: Vec<crate::issues::status::SettlementResource>,
-    /// What is still owed beyond the resources above: a process that has not
-    /// exited, an unreadable fact, a failed teardown, scratch held by a
-    /// terminal. A teardown merely waiting for its resolver is not here.
     pub unsettled: Vec<String>,
-    /// Why the entry is still owed, when it is: every reason, for the deferral.
     pub pending: Option<String>,
-    /// The only thing still owed is a teardown its resolver has yet to run.
     pub awaiting_teardown_only: bool,
 }
 
-/// The teardown reason a resolution takes when nobody is left to say why it
-/// resolved: a merge or done keeps unlanded branches, a close discards them.
-/// Keeping a branch is the cheap mistake.
 fn owed_teardown_reason(resolution: crate::transitions::Resolution) -> TeardownReason {
     match resolution {
         crate::transitions::Resolution::Merged => TeardownReason::Merged,
@@ -1037,14 +923,6 @@ fn owed_teardown_reason(resolution: crate::transitions::Resolution) -> TeardownR
     }
 }
 
-/// Settle whatever the issue's `resolution_cleanups` entry still owes, under
-/// the issue's resolution guard, which the caller holds: the reconcile pass,
-/// and a repeat resolution of an issue that already reads its resolution. In
-/// order: the steps after the row, if a restart cut them short; the issue's
-/// resources, stopping live processes first; the teardown, once it is due
-/// ([`TEARDOWN_GRACE_MS`]); and the scratch a teardown had to leave while the
-/// resources were owed. An entry the issue no longer reads (reopened,
-/// re-resolved) is stale and goes. Records no settlement event.
 pub(crate) async fn settle_owed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1091,7 +969,6 @@ pub(crate) async fn settle_owed(
         return OwedSettlement::default();
     }
     let resolution = entry.resolution;
-    // What is owed beyond a pending resource, and the pending resources.
     let mut unsettled = Vec::new();
     let mut resource_reasons = Vec::new();
     let mut settled = OwedSettlement {
@@ -1099,9 +976,6 @@ pub(crate) async fn settle_owed(
         ..OwedSettlement::default()
     };
 
-    // The teardown retires branches and archives transcripts, so it runs only
-    // after the tail is durably settled: marked before, or finished and marked
-    // here.
     let mut tail_finished_here = false;
     let mut tail_settled = entry.tail_settled_at_ms.is_some();
     if !tail_settled {
@@ -1142,7 +1016,6 @@ pub(crate) async fn settle_owed(
                                 log::warn!("Resolution process cleanup pending for {job}: {error}");
                             }
                         }
-                        // Only a process still live after its stop is owed.
                         let still = if live.is_empty() {
                             Ok(live)
                         } else {
@@ -1164,8 +1037,6 @@ pub(crate) async fn settle_owed(
                         unsettled.push(format!("process census pending: {error}"));
                     }
                 }
-                // The token is the one read under the guard before the jobs
-                // were listed, so an acquisition since keeps its enrolment owed.
                 let resources = settle_job_resources(
                     orch,
                     db,
@@ -1199,7 +1070,6 @@ pub(crate) async fn settle_owed(
 
     let mut awaiting_teardown = false;
     if entry.teardown_settled_at_ms.is_none() && !tail_settled {
-        // The tail's own reason is above; the teardown waits for it.
     } else if entry.teardown_settled_at_ms.is_none() {
         let due = tail_finished_here
             || entry
@@ -1216,8 +1086,6 @@ pub(crate) async fn settle_owed(
             awaiting_teardown = true;
         }
     } else if entry.scratch_settled_at_ms.is_none() {
-        // The teardown ran while resources were still owed, and left the
-        // scratch; it goes once they are settled.
         if let Err(error) = scratch_owed(orch, db, issue_id, entry.generation).await {
             unsettled.push(error);
         }
@@ -1233,8 +1101,6 @@ pub(crate) async fn settle_owed(
     settled
 }
 
-/// Whether the issue's resources are settled, read under its guard. An
-/// unreadable or missing entry is not evidence that they are.
 async fn resources_settled(db: &LocalDb, issue_id: &str) -> bool {
     crate::execution::resolution_cleanups::issue_entry(db, issue_id)
         .await
@@ -1243,8 +1109,6 @@ async fn resources_settled(db: &LocalDb, issue_id: &str) -> bool {
         .is_some_and(|entry| entry.resources_settled_at_ms.is_some())
 }
 
-/// Run the teardown `entry` owes, under the issue's guard, which the caller
-/// holds, and mark it settled; the scratch too when it could go.
 async fn teardown_owed(
     orch: &Orchestrator,
     issue_id: &str,
@@ -1275,8 +1139,6 @@ async fn teardown_owed(
     Ok(())
 }
 
-/// Remove the scratch a teardown left while the resources were owed, once
-/// they are settled, and mark it. Why it is still owed, when it is.
 async fn scratch_owed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1298,11 +1160,6 @@ async fn scratch_owed(
         .map_err(|error| format!("the scratch's mark was not written: {error}"))
 }
 
-/// Remove the scratch of `job_ids` and close the issue's portable scratch,
-/// unless a terminal of theirs has not exited: retained terminal output is
-/// independent of scratch, but an unconfirmed exit or an in-flight batch may
-/// still own capture state or a recoverable delta. Whether every residence is
-/// gone.
 async fn remove_issue_scratch(orch: &Orchestrator, issue_id: &str, job_ids: &[String]) -> bool {
     let has_terminals = match orch
         .db
@@ -1324,17 +1181,10 @@ async fn remove_issue_scratch(orch: &Orchestrator, issue_id: &str, job_ids: &[St
     for job_id in job_ids {
         removed &= crate::scratch::remove_job_scratch_dir(job_id);
     }
-    // Portable scratch has its own repair sweep; only the local residences
-    // decide whether this scratch is still owed.
     crate::node_scratch::lifecycle::close_for_issue(orch, issue_id).await;
     removed
 }
 
-/// A delegated child may have no issue, and branch-dependent work may belong
-/// to a different, still-open issue. Both retain their source resolution.
-///
-/// The issue lookup is a seek per source (`i.id IN (...)`), not a join that
-/// re-walks the sources for every issue.
 pub(crate) async fn resolved_resource_issues(
     db: &LocalDb,
     job_id: &str,
@@ -1346,7 +1196,6 @@ pub(crate) async fn resolved_resource_issues(
     .map_err(|error| error.to_string())
 }
 
-/// [`resolved_resource_issues`]' statement, binding the job id as `?1`.
 pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str = concat!(
     "WITH RECURSIVE ancestors(id,issue_id,parent_job_id,project_id,base_branch) AS (
              SELECT id,issue_id,parent_job_id,project_id,base_branch FROM jobs WHERE id=?1
@@ -1362,21 +1211,6 @@ pub(crate) const RESOLVED_RESOURCE_ISSUES_SQL: &str = concat!(
     ")"
 );
 
-/// Tear down an issue's jobs: a resolved issue's (`Issue`) or a deleted
-/// one's (`DeletedIssue`).
-///
-/// A resolved issue's teardown runs under its resolution guard, so a
-/// reconcile pass cannot run it at the same time and a reopen waits for its
-/// branch retirement. Under the guard it runs only for the resolution that
-/// asked for it: the issue's `resolution_cleanups` entry must still owe a
-/// teardown at `generation`, and the issue must still read that resolution.
-/// With no such entry the teardown already ran or is no longer this
-/// resolution's to run. It marks the teardown settled when it ends, and the
-/// scratch when that could go too. A caller must not hold the issue's guard:
-/// every caller spawns this after its resolution returns.
-///
-/// It does not settle resources: the resolution that preceded it did, under
-/// the guard, and the entry says whether anything is left.
 pub async fn cleanup_issue_jobs(
     orch: &Orchestrator,
     scope: TeardownScope,
@@ -1403,8 +1237,6 @@ pub async fn cleanup_issue_jobs(
     let entry = crate::execution::resolution_cleanups::issue_entry(&db, &issue_id)
         .await
         .map_err(|error| error.to_string())?;
-    // A tail not yet durably settled leaves the teardown to the reconcile
-    // pass, which runs it once it has finished that tail.
     let Some(entry) = entry.filter(|entry| {
         entry.generation == generation
             && entry.teardown_settled_at_ms.is_none()
@@ -1435,16 +1267,11 @@ pub async fn cleanup_issue_jobs(
     teardown_owed(orch, &issue_id, &entry, reason).await
 }
 
-/// What a teardown is for.
 enum Teardown {
-    /// A resolved issue: its transcripts are archived, and its scratch goes
-    /// unless its resources are still owed.
     Resolved { resources_settled: bool },
-    /// A deleted issue: its rows go with it, so nothing is archived.
     Deleted,
 }
 
-/// Tear the issue's jobs down. Whether their scratch was removed.
 async fn teardown_jobs(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -1453,9 +1280,6 @@ async fn teardown_jobs(
     teardown: Teardown,
 ) -> Result<bool, String> {
     let (job_ids, targets) = issue_targets(db, issue_id).await?;
-    // The issue's resolution has committed, and it moves every one of its
-    // nodes' `/checks` projections from the live branch to the plan recorded
-    // for its last head. Nothing else announces that move to the cache.
     for job_id in &job_ids {
         orch.invalidate_node_check_status(job_id, "issue-resolution");
     }
@@ -1483,9 +1307,6 @@ async fn teardown_jobs(
     stop_issue_previews(orch, issue_id, &dev_targets).await?;
     let scratch_removed = !cleanup_pending && remove_issue_scratch(orch, issue_id, &job_ids).await;
 
-    // The issue's agents were stopped before teardown, so its transcripts are
-    // now immutable. Archive them while their branches still resolve; the
-    // per-execution pack keeps the branch's objects after deletion and `git gc`.
     if archive {
         archive_issue_executions(orch, db, issue_id).await;
     }
@@ -1496,17 +1317,6 @@ async fn teardown_jobs(
     Ok(scratch_removed)
 }
 
-/// Retire one of a resolved issue's branches, or keep it and say why.
-///
-/// Retirement is a compare-and-swap of what the decision saw. The branch is
-/// reserved before the decision and until the end, so no owner commit or
-/// landing can move it in between unseen; the decision and the local delete run
-/// under the store lock, off the runtime, in one worker that owns the lock; and
-/// the decision's metadata reads hold the store's object lease. Anything
-/// uncertain keeps the branch: a kept branch costs a stale ref, a wrong delete
-/// costs commits. The origin copy goes only after both local copies are gone,
-/// by a delete leased on the store's tracked origin value
-/// ([`retire_remote_copy`]), never an unleased one.
 async fn retire_branch(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -1567,8 +1377,6 @@ async fn retire_branch(
         merge_target.as_deref(),
     )
     .await;
-    // The lock ends with the local half; the reservation outlives it, through
-    // the remote delete and its record.
     drop(guard);
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -1599,8 +1407,6 @@ async fn retire_branch(
     }
 }
 
-/// Why a retirement kept a branch: a stable key to count kept branches by,
-/// and the sentence that says why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Kept {
     pub(crate) reason: &'static str,
@@ -1616,17 +1422,6 @@ impl Kept {
     }
 }
 
-/// The one judgement of whether a resolved branch's local copies may go, and
-/// their retirement when they may. Teardown runs it when an issue resolves;
-/// the ref-store prune runs it for branches finished before teardown retired
-/// bookmarks at all.
-///
-/// The caller holds `branch` reserved and then the store lock (`guard`), in
-/// that order. `merge_target` is `None` for a discarded (closed) issue, whose
-/// branch needs no landing proof; a merged one is retired only as its landing
-/// recorded it (see [`retire_locally`]). Only the local copies are touched:
-/// a retired branch's origin copy, if the store still tracks one, is named in
-/// the result for the caller to retire or leave.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn retire_local_copies(
     orch: &Orchestrator,
@@ -1639,9 +1434,6 @@ pub(crate) async fn retire_local_copies(
     merge_target: Option<&str>,
 ) -> Result<LocalRetirement, Kept> {
     let store = guard.store_path().to_path_buf();
-    // Recording a recovery takes this same lock, so a fence recorded just
-    // before is seen here. A head a fence holds is kept: its coordinates are
-    // the repair's, not this retirement's to change.
     crate::orchestrator::branch_recovery::refuse_coordinate_if_fenced(
         orch,
         &store,
@@ -1650,8 +1442,6 @@ pub(crate) async fn retire_local_copies(
     )
     .await
     .map_err(|refusal| Kept::new("fenced", refusal))?;
-    // Read under the reservation and the lock: work cut from the branch, or a
-    // new owner, may have appeared while this waited for them.
     match protection(db, project_id, branch, merge_target).await {
         Ok(None) => {}
         Ok(Some(why)) => return Err(Kept::new("in-use", why)),
@@ -1669,10 +1459,6 @@ pub(crate) async fn retire_local_copies(
         None => None,
     };
     let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    // Admission immediately before the decision and the delete: the branch is
-    // reserved by this caller and owes no acceptance (a write whose acceptance
-    // is unsettled may or may not be in its bookmark, so its content is not
-    // known). Refused means kept, locally and on origin.
     let permit = guard
         .branch_write_permit(
             db,
@@ -1683,10 +1469,6 @@ pub(crate) async fn retire_local_copies(
         )
         .await
         .map_err(|refusal| Kept::new("not-admitted", refusal.to_string()))?;
-    // The judgement and the delete are blocking jj and git work; the permit
-    // borrows the guard, so they run in place on this worker thread, handed
-    // off from the runtime, rather than on a pooled task.
-    // Timed as a store-lock phase, so its cost under the lock is in the log.
     let outcome = guard.blocking_phase("judge and retire a branch's local copies", || {
         cairn_core_base::jj::in_place_blocking(|| {
             retire_locally(
@@ -1707,15 +1489,6 @@ pub(crate) async fn retire_local_copies(
     }
 }
 
-/// Delete `branch` on origin, leased on the copy the store last recorded
-/// there (`origin`), after its local copies were retired.
-///
-/// The push and the read-back are network I/O, so they run off the store lock
-/// while `reservation` still holds the branch. Recording the result re-takes
-/// the lock, re-admits the branch, and retires only this branch's tracking
-/// copy, by compare-and-swap on `origin`. Every failure keeps the remote copy: origin moving
-/// off `origin` means someone pushed since, and their commits are not this
-/// retirement's to drop.
 async fn retire_remote_copy(
     orch: &Orchestrator,
     db: &std::sync::Arc<LocalDb>,
@@ -1770,12 +1543,6 @@ async fn retire_remote_copy(
             );
         }
     };
-    // The lock was released for the network, so the branch is admitted again
-    // under this one before the store records anything about it. The record
-    // touches only this branch's tracking ref and its view entry, by
-    // compare-and-swap, so the branch's own admission is the whole gate.
-    // The permit borrows the guard, so it lives in this block and ends before
-    // the guard is released.
     let recorded = {
         let permit = match guard
             .branch_write_permit(
@@ -1810,9 +1577,6 @@ async fn retire_remote_copy(
     }
 }
 
-/// What keeps a branch from retirement, first match wins. Every lookup binds
-/// the project and the branch; the owner lookup is pinned to
-/// `idx_jobs_project_branch` by `protection_seeks_jobs_on_project_and_branch`.
 const PROTECTION_SQL: &str = "SELECT CASE
      WHEN EXISTS (SELECT 1 FROM projects p WHERE p.id = ?1 AND p.default_branch = ?2)
        THEN 'it is the project default branch'
@@ -1830,9 +1594,6 @@ const PROTECTION_SQL: &str = "SELECT CASE
        THEN 'live work still owns it'
    END";
 
-/// Why `branch` must not be retired, if anything says so: it is the project's
-/// default, it is the branch its own work merged into, or live work still uses
-/// it as a base, a pull request target, or its own branch.
 async fn protection(
     db: &LocalDb,
     project_id: &str,
@@ -1852,7 +1613,6 @@ async fn protection(
     Ok(reason)
 }
 
-/// The source commit the issue's merged pull request for `branch` recorded.
 async fn recorded_source_commit(
     db: &LocalDb,
     issue_id: &str,
@@ -1869,7 +1629,6 @@ async fn recorded_source_commit(
     .map_err(|error| format!("the landing record is unreadable: {error}"))
 }
 
-/// What the local half of a retirement did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LocalRetirement {
     Retired { tracked_origin: Option<String> },
@@ -1877,14 +1636,6 @@ pub(crate) enum LocalRetirement {
     Partial(String),
 }
 
-/// Judge and retire `branch`'s local copies. Runs on a blocking worker that
-/// holds the store lock; the judgement's reads also hold the object lease,
-/// which is released before anything is deleted and never upgraded.
-///
-/// `merge_target` is `None` for a discarded issue, whose branch needs no
-/// landing proof. For a merged one, the branch landed exactly while its
-/// bookmark holds the source commit the landing recorded; a row that names none
-/// falls back to the ancestry proof alone.
 fn retire_locally(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -1925,7 +1676,6 @@ fn retire_locally(
     )
 }
 
-/// Why the local copies in `state` must be kept, if anything says so.
 fn retirement_refusal(
     state: &cairn_core_base::jj::LocalBranchState,
     merged: bool,
@@ -1953,7 +1703,6 @@ fn retirement_refusal(
     None
 }
 
-/// One issue job's archival coordinates.
 struct ArchivalJob {
     job_id: String,
     execution_id: String,
@@ -1987,12 +1736,6 @@ async fn load_archival_jobs(db: &LocalDb, issue_id: &str) -> Result<Vec<Archival
     .map_err(|e| format!("loading issue jobs for archival: {e}"))
 }
 
-/// Archive every execution of a resolved issue. Fail-soft: an error is logged
-/// and leaves that execution's rows `full` for the recurring sweep, and never
-/// blocks the branch deletion that follows.
-///
-/// A proved landing determines the display pair. Otherwise a nonlanding job
-/// contributes its live range, if available.
 async fn archive_issue_executions(orch: &Orchestrator, db: &LocalDb, issue_id: &str) {
     let jobs = match load_archival_jobs(db, issue_id).await {
         Ok(jobs) => jobs,
@@ -2037,8 +1780,6 @@ async fn archive_issue_executions(orch: &Orchestrator, db: &LocalDb, issue_id: &
     }
 }
 
-/// Resolve the landed delta before consulting mutable bookmarks. The
-/// bookmarks still supply replay candidates and the pack's durable exclusion.
 async fn resolve_archive_range(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2110,8 +1851,6 @@ async fn resolve_archive_range(
             }
         }
     };
-    // Only the default branch outlives every agent branch, including a child
-    // issue's integration target. Do not exclude the landed pair's base.
     let durable_head = if landing.is_none() && job.integration_target == job.default_branch {
         range.target_head.clone()
     } else {
@@ -2178,7 +1917,6 @@ async fn project_process_ids(
     .map_err(|e| format!("Failed to load project process ids for cleanup: {e}"))
 }
 
-/// Stop resources owned by a project's jobs before their rows are deleted.
 pub async fn cleanup_project_jobs(orch: &Orchestrator, project_id: &str) -> Result<(), String> {
     let (job_ids, run_ids) = project_process_ids(&orch.db.local, project_id).await?;
     for run_id in &run_ids {
@@ -2214,10 +1952,6 @@ pub async fn cleanup_project_jobs(orch: &Orchestrator, project_id: &str) -> Resu
     Ok(())
 }
 
-/// Resolve the merge target branch a torn-down `source_branch` should have landed
-/// in: the issue's MR `target_branch` first (the real destination), then a
-/// producing job's `base_branch` (its fork point), then the project default
-/// branch. `None` only when the issue's project cannot be resolved at all.
 pub(crate) async fn resolve_merge_target_for_source(
     db: &LocalDb,
     issue_id: &str,
@@ -2232,7 +1966,6 @@ pub(crate) async fn resolve_merge_target_for_source(
         let source_branch = source_branch.clone();
         let job_ids = job_ids.clone();
         Box::pin(async move {
-            // 1. The MR's recorded target branch (the true merge destination).
             let mut rows = conn
                 .query(
                     "SELECT target_branch FROM merge_requests
@@ -2247,7 +1980,6 @@ pub(crate) async fn resolve_merge_target_for_source(
                 }
             }
             drop(rows);
-            // 2. A producing job's base_branch (what it forked from).
             for job_id in &job_ids {
                 let mut rows = conn
                     .query(
@@ -2261,7 +1993,6 @@ pub(crate) async fn resolve_merge_target_for_source(
                     }
                 }
             }
-            // 3. The project default branch.
             let mut rows = conn
                 .query(
                     "SELECT p.default_branch FROM projects p
@@ -2283,9 +2014,6 @@ pub(crate) async fn resolve_merge_target_for_source(
     .flatten()
 }
 
-/// Kill every live interpreter belonging to these jobs. The durable rows stay:
-/// teardown ends the process, not the record, so the transcript remains readable
-/// until the job's rows cascade away with it.
 async fn kill_repls_for_jobs(orch: &Orchestrator, job_ids: &[String]) {
     let mut killed = false;
     for (_job_id, slug, session) in orch.repl_state.remove_for_jobs(job_ids) {
@@ -2333,8 +2061,6 @@ async fn retain_execution_outputs(
         .map_err(|error| error.to_string())
 }
 
-// A generic missing-residency response can come from routing, not the
-// executor. Only the release acknowledgment proves it closed the writer.
 async fn release_confirms_pty_shutdown(
     orch: &Orchestrator,
     fence: cairn_common::executor_protocol::ResidencyFence,
@@ -2356,8 +2082,6 @@ async fn release_confirms_pty_shutdown(
     }
 }
 
-/// Destructive deletion stops PTYs and expires retained output. Normal issue
-/// resolution uses `settle_issue_resources` and preserves pending exit evidence.
 async fn kill_terminals_for_jobs(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -2374,7 +2098,6 @@ async fn kill_terminals_for_jobs(
     .await
     .map_err(|error| format!("Could not file capture cleanup for deleted jobs: {error}"))?;
 
-    // Stop live executor-hosted PTYs before releasing their lease authority.
     match load_running_terminals_for_jobs(&orch.db.local, job_ids).await {
         Ok(running) => {
             for (terminal_id, session_id) in &running {
@@ -2394,8 +2117,6 @@ async fn kill_terminals_for_jobs(
         }
     }
 
-    // Explicit deletion is destructive, unlike normal resolution: the rows
-    // below disappear and cannot serve as evidence for a deferred release.
     for job_id in job_ids {
         let holder = cairn_common::executor_protocol::ResidencyHolder::Job {
             job_id: job_id.clone(),
@@ -2420,20 +2141,10 @@ async fn kill_terminals_for_jobs(
         serde_json::json!({"table": "job_terminals", "action": "delete"}),
     );
 
-    // Node-scoped browsers are torn down with their jobs (project browsers
-    // persist). Core cannot touch the live webview handle, so it sends a Close
-    // over the channel for the app-side drain task to destroy it, then deletes
-    // the rows.
     close_browsers_for_jobs(orch, db, job_ids).await;
     Ok(())
 }
 
-/// Close live native webviews for the given jobs and delete their browser rows.
-///
-/// The live `Webview` handles live app-side; core reaches them only by sending
-/// [`BrowserCommand::Close`](cairn_core_base::browsers::BrowserCommand) over the channel.
-/// On hosts without a webview layer the channel is `None` and only the rows are
-/// cleared.
 async fn close_browsers_for_jobs(orch: &Orchestrator, db: &LocalDb, job_ids: &[String]) {
     if job_ids.is_empty() {
         return;
@@ -2580,12 +2291,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A resolved issue's branch is retired only as its landing recorded it,
-    /// under the store's own exclusions, and only when nothing still uses it:
-    /// busy maintenance, a git ref the bookmark does not account for, an owner
-    /// commit after the landing, a row naming no commit with ancestry saying no,
-    /// live work cut from the branch, and the project default all keep it. A
-    /// retirement removes the bookmark and the git ref together.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial(jj)]
     async fn a_resolved_branch_is_retired_only_as_its_landing_recorded_it() {
@@ -2729,8 +2434,6 @@ mod tests {
             "the project default is never retired"
         );
 
-        // A write to the branch whose acceptance is unsettled: its content is
-        // not known, so the branch owes a repair and is not retired.
         let owed = sealed("agent/owed", "owed.rs");
         jj.run(&store, &["git", "export"], "export the owed branch")
             .unwrap();
@@ -2756,8 +2459,6 @@ mod tests {
             "an unsettled write keeps the branch, even discarded"
         );
 
-        // A recovery fence on the branch keeps it: recording a recovery takes
-        // the store lock retirement holds, and the fenced head is the repair's.
         let fenced = sealed("agent/fenced", "fenced.rs");
         jj.run(&store, &["git", "export"], "export the fenced branch")
             .unwrap();
@@ -2876,9 +2577,6 @@ mod tests {
         );
     }
 
-    /// The owner lookup binds project and branch. Without an index leading
-    /// with both it reads every job in the project; results are the same
-    /// either way, so only the plan witnesses the regression.
     #[tokio::test]
     async fn protection_seeks_jobs_on_project_and_branch() {
         let db = cairn_core_base::storage::migrated_test_db("teardown-protection-plan.db").await;
@@ -2895,7 +2593,6 @@ mod tests {
         );
     }
 
-    /// Deleting an issue deletes its events with it, so teardown skips archival.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deleted_issue_teardown_does_not_archive() {
         let home = tempfile::tempdir().unwrap();

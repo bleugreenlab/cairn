@@ -1,16 +1,3 @@
-//! Execution engine — DAG advancement, job lifecycle, recipe execution.
-//!
-//! This module contains all business logic for executing recipes:
-//! - DAG node/edge management and job creation
-//! - Execution advancement (determining which jobs are ready)
-//! - Condition evaluation for conditional edges
-//! - Checkpoint approval/rejection
-//! - Job lifecycle (start, continue, complete)
-//! - Recipe execution startup
-//!
-//! All functions take `&Orchestrator` instead of framework-specific handles.
-//! Host layers (Tauri, cairn-server) provide thin wrappers.
-
 pub mod accumulator;
 pub mod actions;
 pub mod advancement;
@@ -86,8 +73,4 @@ pub mod terminal_slug;
 pub mod triggers;
 pub(crate) mod wire;
 
-/// Resolver key for auto-started DAG jobs and cold resumes. Defined in
-/// `models::execution`; re-exported here so existing `crate::execution::Initiator`
-/// callers (and the `cairn_core::internal::execution::Initiator` seam) keep
-/// resolving.
 pub use crate::models::Initiator;

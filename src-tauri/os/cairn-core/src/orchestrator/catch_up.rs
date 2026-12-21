@@ -1,32 +1,12 @@
-//! The per-branch catch-up mode: the single owner of whether a store bookmark
-//! catches up with its base by ONE merge commit instead of a replay.
-//!
-//! The mode is narrow by construction. It names one bookmark of one store; it
-//! is set and cleared only on the operator's authority (the `/rebase`
-//! `catch-up-mode` action asks for it); every set, clear, expiry and use is
-//! recorded in `branch_catch_up_events` and logged with the branch name; and it
-//! ends by itself when the branch lands or its owning issue resolves. A branch
-//! without a row runs exactly the replay it always has.
-//!
-//! With the mode come two small records the landing gate reads: the declared
-//! review-required path globs, fixed when the mode is set, and the base commit
-//! the owner has reviewed the incoming changes through, which only the owner
-//! (or the operator) moves forward with `mark-reviewed`.
-
 use std::path::Path;
 
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// The one mode a row can hold.
 pub(crate) const MODE_MERGE: &str = "merge";
 
-/// Quarantine kind of a merge catch-up that conflicted and was undone. Its
-/// fingerprint is `tip:dest`: the same pair is never attempted twice, and a
-/// newer destination re-attempts, which costs one merge.
 pub(crate) const MERGE_CONFLICT_QUARANTINE: &str = "merge_catch_up_conflict";
 
-/// The audit vocabulary of `branch_catch_up_events.kind`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CatchUpEventKind {
     Set,
@@ -56,7 +36,6 @@ impl CatchUpEventKind {
     }
 }
 
-/// One branch's catch-up mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatchUpMode {
     pub(crate) project_id: String,
@@ -72,13 +51,11 @@ pub struct CatchUpMode {
 }
 
 impl CatchUpMode {
-    /// The declared review-required paths among `paths`, in input order.
     pub(crate) fn review_hits(&self, paths: &[String]) -> Vec<String> {
         review_path_hits(&self.review_paths, paths)
     }
 }
 
-/// One recorded event, for the rebase page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatchUpEvent {
     pub kind: String,
@@ -87,7 +64,6 @@ pub struct CatchUpEvent {
     pub at: i64,
 }
 
-/// What setting the mode records.
 #[derive(Debug, Clone)]
 pub struct SetCatchUpMode<'a> {
     pub project_id: &'a str,
@@ -99,7 +75,6 @@ pub struct SetCatchUpMode<'a> {
     pub reviewed_through: &'a str,
 }
 
-/// The same declared base used by demand catch-up preparation.
 pub async fn base_branch(
     db: &LocalDb,
     home: &Path,
@@ -128,10 +103,6 @@ fn glob_matcher(pattern: &str) -> Result<globset::GlobMatcher, String> {
         .map_err(|error| format!("review path `{pattern}` is not a valid glob: {error}"))
 }
 
-/// Validate the declared review-path globs: each non-empty and compilable. A
-/// glob matches whole repository-relative paths, `*` within one directory
-/// level and `**` across levels; a glob ending in `/` covers everything below
-/// that directory.
 pub fn validate_review_paths(paths: &[String]) -> Result<(), String> {
     for pattern in paths {
         if pattern.trim().is_empty() {
@@ -150,7 +121,6 @@ fn normalized_glob(pattern: &str) -> String {
     }
 }
 
-/// The entries of `paths` that any of `globs` matches, in input order.
 pub(crate) fn review_path_hits(globs: &[String], paths: &[String]) -> Vec<String> {
     let matchers: Vec<globset::GlobMatcher> = globs
         .iter()
@@ -223,8 +193,6 @@ async fn load_rows(
     .map_err(|error| format!("load catch-up mode: {error}"))
 }
 
-/// Why a mode has ended by itself, if it has: its owning job is gone, its
-/// issue resolved, or the branch landed.
 async fn expiry_reason(db: &LocalDb, mode: &CatchUpMode) -> Result<Option<String>, String> {
     let job_id = mode.job_id.clone();
     let project_id = mode.project_id.clone();
@@ -266,9 +234,6 @@ async fn expiry_reason(db: &LocalDb, mode: &CatchUpMode) -> Result<Option<String
     .map_err(|error| format!("check catch-up mode expiry: {error}"))
 }
 
-/// The branch's catch-up mode, if it has one that is still in force. A mode
-/// whose owner has finished is expired here, lazily, with an `expired` event,
-/// so no reader ever acts on a mode that should have ended.
 pub async fn mode_for(
     db: &LocalDb,
     project_id: &str,
@@ -289,7 +254,6 @@ pub async fn mode_for(
     Ok(Some(mode))
 }
 
-/// Record one event in the branch's audit trail, and log it.
 pub(crate) async fn record_event(
     db: &LocalDb,
     project_id: &str,
@@ -322,7 +286,6 @@ pub(crate) async fn record_event(
     .map_err(|error| format!("record catch-up event: {error}"))
 }
 
-/// The branch's most recent events, newest first.
 pub async fn recent_events(
     db: &LocalDb,
     project_id: &str,
@@ -362,9 +325,6 @@ pub async fn recent_events(
     .map_err(|error| format!("load catch-up events: {error}"))
 }
 
-/// Set (or re-set) a branch's merge mode. The caller has established the
-/// operator's authority, resolved `reviewed_through` to a commit in the
-/// branch base's history, and refused the default branch itself.
 pub async fn set(db: &LocalDb, request: SetCatchUpMode<'_>) -> Result<CatchUpMode, String> {
     validate_review_paths(request.review_paths)?;
     let at = now();
@@ -410,8 +370,6 @@ pub async fn set(db: &LocalDb, request: SetCatchUpMode<'_>) -> Result<CatchUpMod
         ),
     )
     .await?;
-    // A replay-era cooldown on this branch describes a shape it no longer
-    // takes; the next pass attempts the merge.
     release_quarantine(
         db,
         request.project_id,
@@ -498,13 +456,10 @@ async fn remove(
         detail,
     )
     .await?;
-    // A merge-era cooldown would otherwise park the replay the branch now
-    // takes again.
     release_quarantine(db, &mode.project_id, store, &mode.bookmark, Some(())).await?;
     Ok(true)
 }
 
-/// Clear a branch's mode. Returns whether there was one.
 pub async fn clear(
     db: &LocalDb,
     project_id: &str,
@@ -523,9 +478,6 @@ pub async fn clear(
     remove(db, &mode, CatchUpEventKind::Cleared, actor, detail).await
 }
 
-/// End the mode of every branch an issue's jobs own, inside the transaction
-/// that resolves the issue: an `cleared` event by `system` for each, the mode
-/// rows removed, and any merge-era cooldown released.
 pub(crate) async fn clear_for_issue_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -566,8 +518,6 @@ pub(crate) async fn clear_for_issue_conn(
     Ok(())
 }
 
-/// End a landed branch's mode, right after its landing is recorded. Advisory:
-/// the lazy expiry in [`mode_for`] ends it on the next read regardless.
 pub async fn end_on_landing(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -590,9 +540,6 @@ pub async fn end_on_landing(
     }
 }
 
-/// Record that the owner reviewed the incoming base changes through `through`.
-/// The caller has proven `through` lies in the branch base's history, at or
-/// after the current mark. The branch need not contain it yet.
 pub async fn mark_reviewed(
     db: &LocalDb,
     mode: &CatchUpMode,
@@ -627,11 +574,6 @@ pub async fn mark_reviewed(
     .await
 }
 
-/// The landing gate's question: which declared review paths has the base
-/// changed since the owner's review mark, as of `target_tip`?
-///
-/// `Err` is a refusal reason: the mark is not in the target's history, so
-/// nothing can be measured from it, and the gate fails closed.
 pub fn unreviewed_base_paths(
     jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
@@ -650,8 +592,6 @@ pub fn unreviewed_base_paths(
     Ok(mode.review_hits(&changed))
 }
 
-/// [`mode_for`] against the database that owns the project, for callers that
-/// hold an orchestrator rather than a database (the landing).
 pub async fn mode_for_project(
     orch: &crate::orchestrator::Orchestrator,
     project_id: &str,
@@ -666,17 +606,6 @@ pub async fn mode_for_project(
     mode_for(&db, project_id, store, bookmark).await
 }
 
-/// The landing's review gate for a merge-mode branch, judged against the
-/// pinned `target_tip` before anything is merged. A landing whose base changed
-/// a declared review path since the owner's mark is refused with the paths
-/// named, an event, and one Steer wake to the owner per target tip; a delta
-/// only on undeclared paths passes. A mark that is not in the target's
-/// history cannot be measured from and is refused (fail closed).
-///
-/// This refusal is an approval policy the operator chose, for one bookmark:
-/// setting the mode turns it on, the operator declares its paths, it asks for
-/// no evidence or check verdict (only the owner's own mark), every refusal
-/// names the act that clears it, and it ends with the mode.
 pub async fn landing_review_gate(
     orch: &crate::orchestrator::Orchestrator,
     mode: &CatchUpMode,
@@ -745,7 +674,6 @@ pub async fn landing_review_gate(
     Err(reason)
 }
 
-/// Record a landing's catch-up merge in the branch's audit trail. Advisory.
 pub async fn record_landing_merged(
     orch: &crate::orchestrator::Orchestrator,
     mode: &CatchUpMode,
@@ -780,7 +708,6 @@ pub async fn record_landing_merged(
     }
 }
 
-/// How many base-side paths a merge note lists before eliding the rest.
 const LISTED_PATHS: usize = 60;
 
 fn list_paths(paths: &[String]) -> String {
@@ -801,8 +728,6 @@ fn list_paths(paths: &[String]) -> String {
     out
 }
 
-/// The note a clean catch-up merge sends its owner: the merge, the base range
-/// it brought in, and the base-side paths, review-required ones first.
 pub fn merge_note(
     branch: &str,
     target: &str,
@@ -844,10 +769,6 @@ pub fn merge_note(
     note
 }
 
-/// Record a merge-mode branch's reconcile outcome in its audit trail and, for
-/// a clean merge, tell the owner what came in: a Steer wake when the base
-/// changed a declared review path, otherwise a passive note that wakes nobody.
-/// Advisory: a failure here is logged and never undoes the graph move.
 pub(crate) async fn announce_reconcile_outcome(
     orch: &crate::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -884,8 +805,6 @@ pub(crate) async fn announce_reconcile_outcome(
                 .cloned()
                 .collect();
             let note = merge_note(branch, target, merged, &hits, &others);
-            // A clean demand catch-up is learned at the owner's next turn;
-            // review-path hits gate landing, but never wake an idle builder.
             let urgency = crate::messages::queued::DeliveryUrgency::Passive;
             let jobs = super::base_advance::load_on_branch_jobs(db, project_id, branch).await?;
             for job in super::base_advance::branch_owners(&jobs) {
@@ -951,11 +870,6 @@ pub(crate) async fn announce_reconcile_outcome(
             )
             .await?;
         } else if let Some(reason) = report.merge_refused.get(branch) {
-            // A refused merge never succeeds on its own: until the tip or the
-            // base changes, every attempt meets the same ambiguous base. The
-            // owner is woken once per refusal (it names the destination and the
-            // candidate bases, so a new pair is a new key), not left to find it
-            // on the rebase page.
             if let Some(run_id) = crate::messages::delivery::latest_run_for_job(db, &mode.job_id) {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();

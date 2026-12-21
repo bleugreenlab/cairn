@@ -1,64 +1,3 @@
-//! Pending approvals: the one definition of "a gated artifact is waiting on its
-//! approver".
-//!
-//! A job's approval is pending when the job is top-level and has not ended, it
-//! owns no pull request (a PR's lifecycle is its own approval), its issue is
-//! unresolved, and the newest version of one of its artifact chains is
-//! unconfirmed. The per-job rule is `cairn_db::pending_approval_artifact_sql!`,
-//! which the issue's `needs_approval` attention and its attention wake read
-//! too, so an issue needs approval when this census lists one not deferred. The
-//! census, the notification center, the gated-artifact affordance and the
-//! ask-condition sweep all read it here, with the issue-resolution check added.
-//!
-//! ## Not keyed on `blocked`
-//!
-//! A planner whose plan waits can still be stored `running` (a warm run, or a
-//! follow-up turn), so a check on `jobs.status = 'blocked'`
-//! misses it. Confirmability is already decoupled from `blocked`
-//! (`cairn_workflow::checkpoints::validate_confirmable`, CAIRN-1576); this is
-//! the same rule.
-//!
-//! ## Which chain is the gate, without the snapshot
-//!
-//! Confirmation targets the job's gated chain, whose name comes from the
-//! execution snapshot or from a parked wait. Loading a snapshot here would read
-//! hundreds of kilobytes per job on every census. It is not needed: the write
-//! path gives a `user` confirm policy only to the terminal name (or the generic
-//! alias) and to a `context-self` resume gate (`addressed_confirm_policy` in
-//! `mcp::handlers::comments_artifacts`), and each is told apart by its own row:
-//!
-//! - A terminal chain's versions carry `resumes_producer = 0`. Once it is
-//!   confirmed every later write keeps it confirmed (`resolve_confirmed`), so
-//!   its unconfirmed newest version is the terminal artifact awaiting a human.
-//! - A resume gate's versions carry `resumes_producer = 1`, and each one is
-//!   stored unconfirmed. Its newest version is pending only while a parked
-//!   `artifact_gate` wait names its chain (`cairn_db::pending_artifact_gate_sql!`):
-//!   a version whose wait ended on the gate owner's feedback stays unconfirmed
-//!   and waits on no one.
-//!
-//! A legacy chain may have a NULL `output_name` (written before names were
-//! stored); its versions are compared among themselves by a separate probe,
-//! because `NULL = NULL` is never true.
-//!
-//! ## Index-only on `artifacts`
-//!
-//! Every artifact column these statements take is in
-//! `idx_artifacts_awaiting_confirmation` (partial on `confirmed = 0`), and the
-//! newer-version probe is covered by `idx_artifacts_output_job_version`, so no
-//! artifact row is ever read. The tests pin both plans.
-//!
-//! ## The review state line
-//!
-//! [`review_state_conn`] answers where one job's gated artifact stands for a
-//! single reader: awaiting its approver, deferred (until what, by whom, since
-//! when), confirmed, or closed without a verdict. Its [`ReviewState::line`] is
-//! the one sentence the artifact's read, its node's summary and the artifact's
-//! reference preview (and so a review wake, resolved at delivery) all print,
-//! so a late wake for a version already deferred or confirmed says so from the
-//! same derivation the read does. Publishing a new version clears an open
-//! deferral on the old one (the sweep latches it `cleared` and wakes nobody),
-//! and the new version's line says that it did.
-
 use std::collections::HashMap;
 
 use cairn_db::turso::Value as SqlValue;
@@ -67,58 +6,38 @@ use crate::execution::gates::authoring::gate_vocabulary;
 use crate::routes::TriggerClause;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// How long an undeferred approval may wait before it reads `stale`. A mark,
-/// never a wake: nothing is sent when an approval crosses it (cairn/5708).
 pub const STALE_AFTER_SECS: i64 = 7 * 86_400;
 
-/// The `ask_conditions.ask_kind` of a pending gated artifact.
 pub const ASK_KIND_ARTIFACT: &str = "artifact";
 
-/// A deferral that has not fired: the approver asked to be woken when `until`
-/// comes true.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenDeferral {
     pub condition_id: String,
     pub until: Vec<TriggerClause>,
-    /// The clauses as the held-execution census renders them, joined by `and`.
     pub until_rendered: String,
     pub created_at: i64,
-    /// Who deferred: the deferring node's home, `operator`, or unrecorded.
     pub created_by: Option<String>,
 }
 
-/// One gated artifact waiting on its approver.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingApproval {
     pub job_id: String,
     pub issue_id: String,
     pub issue_number: i64,
     pub issue_title: String,
-    /// The node's display name (`node_name`, else its URI segment).
     pub node_name: String,
     pub exec_seq: Option<i64>,
-    /// The exact pending version.
     pub artifact_id: String,
     pub version: i64,
     pub output_name: Option<String>,
-    /// The artifact's canonical named address (`/plan`, never the `/artifact`
-    /// alias, CAIRN-1219).
     pub artifact_uri: String,
-    /// The producing node's own address (its `/messages` is where feedback
-    /// goes).
     pub node_uri: String,
-    /// When this version was written: the age of the wait.
     pub pending_since: i64,
     pub deferral: Option<OpenDeferral>,
-    /// The newest deferral on this version that fired because its cause came
-    /// true or could no longer come true. Its id makes the operator's
-    /// re-surfaced notification a new occurrence.
     pub resurfaced_by: Option<String>,
 }
 
 impl PendingApproval {
-    /// What is waiting, by name: `plan`, `create-pr`, or `output` for an
-    /// unnamed checkpoint artifact.
     pub fn what(&self) -> &str {
         self.output_name.as_deref().unwrap_or("output")
     }
@@ -127,14 +46,10 @@ impl PendingApproval {
         now.saturating_sub(self.pending_since).max(0)
     }
 
-    /// Stale means waiting longer than [`STALE_AFTER_SECS`] with no deferral.
-    /// A deferral is its own explanation, so a deferred approval never is.
     pub fn is_stale(&self, now: i64) -> bool {
         self.deferral.is_none() && self.age(now) > STALE_AFTER_SECS
     }
 
-    /// The first instant [`Self::is_stale`] holds, for an undeferred approval
-    /// that is not stale yet, so a cached projection knows when to rebuild.
     pub fn stale_from(&self) -> Option<i64> {
         self.deferral
             .is_none()
@@ -142,7 +57,6 @@ impl PendingApproval {
     }
 }
 
-/// Which jobs to look at.
 #[derive(Debug, Clone)]
 pub enum ApprovalScope {
     Issues(Vec<String>),
@@ -150,8 +64,6 @@ pub enum ApprovalScope {
     Project(String),
 }
 
-/// The pending-approval statement, scope clause appended. Exposed to the tests
-/// that pin its plan.
 const PENDING_SQL: &str = concat!(
     "SELECT j.id, j.issue_id, COALESCE(j.node_name, j.uri_segment), j.uri_segment,
         e.seq, i.number, p.key, a.id, a.output_name, a.version, a.created_at, i.title
@@ -197,8 +109,6 @@ fn scoped_statements(scope: &ApprovalScope) -> Vec<(String, Vec<SqlValue>)> {
     }
 }
 
-/// Every pending approval in `scope`, at most one per job (its newest pending
-/// chain), each with its open deferral and its last re-surfacing cause.
 pub async fn pending_approvals_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     scope: &ApprovalScope,
@@ -270,7 +180,6 @@ pub async fn pending_approvals_conn(
     Ok(approvals)
 }
 
-/// [`pending_approvals_conn`] on its own read.
 pub async fn pending_approvals(
     db: &LocalDb,
     scope: ApprovalScope,
@@ -282,10 +191,6 @@ pub async fn pending_approvals(
     .await
 }
 
-/// The artifact a job's review surface shows, and whether it is the version
-/// its gate awaits: the pending version when one waits (whatever was written
-/// after it, on any chain), else the job's latest artifact. Write recency never
-/// hides an outstanding gate.
 pub async fn artifact_for_review(
     db: &LocalDb,
     job_id: &str,
@@ -305,7 +210,6 @@ pub async fn artifact_for_review(
         .map(|artifact| (artifact, false)))
 }
 
-/// The pending approval on one job, if there is one.
 pub async fn pending_approval_for_job_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -367,35 +271,32 @@ async fn attach_conditions(
     Ok(())
 }
 
-/// Where a gated artifact's review stands, for one reader.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewState {
-    /// Waiting on `approver` since version `version` was published at `since`.
-    /// `cleared` is the deferral an older version carried, which publishing a
-    /// newer one cleared.
     Awaiting {
         approver: String,
         version: i64,
         since: i64,
         cleared: Option<ClearedDeferral>,
     },
-    /// Set aside by `by` at `since` until every clause of `until` holds.
     Deferred {
         by: Option<String>,
         until: String,
         since: i64,
         version: i64,
     },
-    /// Version `version` was confirmed at `at`.
-    Confirmed { version: i64, at: i64 },
-    /// Unconfirmed, and no longer waiting on anyone.
-    Closed { version: i64 },
-    /// A resume gate's version that its gate owner answered with feedback
-    /// instead of confirming: its producer resumed to revise it.
-    Answered { version: i64 },
+    Confirmed {
+        version: i64,
+        at: i64,
+    },
+    Closed {
+        version: i64,
+    },
+    Answered {
+        version: i64,
+    },
 }
 
-/// A deferral on an older version that a newer version's publication cleared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClearedDeferral {
     pub version: i64,
@@ -403,12 +304,10 @@ pub struct ClearedDeferral {
 }
 
 impl ReviewState {
-    /// Whether the version needs a verdict now.
     pub fn is_pending(&self) -> bool {
         matches!(self, Self::Awaiting { .. } | Self::Deferred { .. })
     }
 
-    /// The status line: one sentence, the same wherever it is printed.
     pub fn line(&self) -> String {
         let stamp = |at: i64| crate::clock::stamp(at).unwrap_or_else(|| at.to_string());
         match self {
@@ -462,10 +361,6 @@ impl ReviewState {
     }
 }
 
-/// Where `job_id`'s gated artifact stands, or `None` when the job has no gate.
-/// `chain` is the artifact name a reader is looking at; another chain's state
-/// is not its. A non-pending gate is read from the execution snapshot, so this
-/// is for single reads, never a census.
 pub async fn review_state_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -510,9 +405,6 @@ pub async fn review_state_conn(
     })
 }
 
-/// Where a resume gate's newest version stands once nothing waits on it:
-/// confirmed, or answered with feedback. `None` when `chain` is not a resume
-/// gate (its newest version was not written as one).
 async fn settled_resume_gate_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
@@ -546,7 +438,6 @@ async fn settled_resume_gate_conn(
     }))
 }
 
-/// Whom a pending approval waits on, by address.
 async fn approver_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     issue_id: &str,
@@ -560,9 +451,6 @@ async fn approver_conn(
     })
 }
 
-/// The deferral an older version of `approval`'s chain carried when a newer
-/// version was published: its newest condition, when that was still open or
-/// was latched `cleared` (the sweep's verdict on a superseded version).
 async fn cleared_deferral_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     approval: &PendingApproval,
@@ -594,13 +482,10 @@ async fn cleared_deferral_conn(
     }))
 }
 
-/// A stored `until_json`, as clauses. A row this code wrote is always an array
-/// of objects; anything else reads as no clauses rather than failing a census.
 pub fn parse_until(until_json: &str) -> Vec<TriggerClause> {
     serde_json::from_str(until_json).unwrap_or_default()
 }
 
-/// Clauses as prose, the way the held-execution census renders `after:` gates.
 pub fn render_until(
     vocabulary: &crate::execution::gates::vocabulary::GateVocabulary,
     until: &[TriggerClause],
@@ -612,13 +497,10 @@ pub fn render_until(
         .join(" and ")
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
 
-    /// Project `prj`, issue 4 on execution 1 with a planner job (stored
-    /// `running`, as 4527's was while its plan waited).
     pub async fn approvals_fixture(name: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(
@@ -663,8 +545,6 @@ pub mod testing {
         .unwrap()
     }
 
-    /// The plan steps that read `alias`, whether Turso names it bare
-    /// (`SCAN a …`) or with its table (`SCAN executions AS ex …`).
     pub fn steps_reaching<'a>(plan: &'a str, alias: &str) -> Vec<&'a str> {
         plan.lines()
             .filter(|line| {
@@ -675,7 +555,6 @@ pub mod testing {
             .collect()
     }
 
-    /// Every plan step that reaches `alias` reads only an index.
     pub fn assert_index_only(plan: &str, aliases: &[&str]) {
         for alias in aliases {
             let steps = steps_reaching(plan, alias);
@@ -759,8 +638,6 @@ pub(crate) mod tests {
             assert!(pending(&db).await.is_empty(), "{case}");
         }
     }
-    /// A legacy chain with no `output_name` (openpnp-mcp/5's plan): only its
-    /// newest version is pending, and confirming that one settles it.
     #[tokio::test]
     async fn an_unnamed_legacy_chain_is_pending_only_at_its_newest_version() {
         let db = approvals_fixture("approvals-unnamed.db").await;
@@ -810,11 +687,6 @@ pub(crate) mod tests {
         assert!(!deferred.is_stale(10 * STALE_AFTER_SECS));
         assert_eq!(deferred.stale_from(), None);
     }
-    /// The issue needs approval exactly when this census lists one, because
-    /// both read `cairn_db::pending_approval_artifact_sql!`. A blocked job
-    /// that waits on its own agent (a missing output, a task's return) rests
-    /// idle. The one deliberate asymmetry is an open merge request: the issue
-    /// arm counts it as an approval the census does not model.
     #[tokio::test]
     async fn the_issue_needs_approval_exactly_when_the_census_lists_one() {
         const PLAN: &str = "INSERT INTO artifacts(id, job_id, artifact_type, data, version, output_name, confirmed, created_at, updated_at)
@@ -1124,10 +996,6 @@ pub(crate) mod tests {
             "out of the queue again"
         );
     }
-    /// The loader runs on every census, notification rebuild and affordance
-    /// render, so it must never read an artifact row (cairn/5894: a row read
-    /// assembles the row's `data`). Every scope's plan is index-only on both
-    /// artifact aliases.
     #[tokio::test]
     async fn the_pending_approval_reads_never_touch_an_artifact_row() {
         let db = approvals_fixture("approvals-plan.db").await;
@@ -1157,9 +1025,6 @@ pub(crate) mod tests {
         assert!(plan.contains("idx_ask_conditions_ask"), "{plan}");
         assert!(!plan.contains("SCAN ask_conditions"), "{plan}");
     }
-    /// The executions step is one primary-key seek per pending approval. It is
-    /// index-only once cairn/5894's `idx_executions_hold_facts` (keyed by id,
-    /// carrying `seq`) exists, applied here with that migration's exact DDL.
     #[tokio::test]
     async fn the_execution_seq_is_index_only_under_the_hold_facts_index() {
         let db = approvals_fixture("approvals-plan-executions.db").await;

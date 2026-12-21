@@ -1,23 +1,3 @@
-//! The act side of the cairn-inference facet: the orch starts, stops and
-//! health-checks deployments through their head executors, and records how
-//! long each load took and how much GPU memory it settled at.
-//!
-//! The rules are the facet's (`cairn_inference::control`); this module is their
-//! host. It keeps one row per deployment Cairn has acted on
-//! (`inference_deployment_state`) and one per finished load
-//! (`inference_deployment_loads`), and a single background task applies the
-//! head's reports, probes deployments, watches a starting or healthy
-//! deployment's GPU memory for its engine dying, records settled footprints
-//! and fails a command that outlives its bound. A request itself only moves the stored
-//! phase (and sends a stop, which needs no wait), inside one database
-//! transaction, so a request and the task never act on two different readings
-//! of a phase.
-//!
-//! What runs when is not decided here. Execution's placement
-//! ([`crate::fleet::models`]) holds a running model as a resident on its
-//! gang's machines: it asks for the start, drains the gang while the start is
-//! reserving, and sends it ([`launch`]) once every machine has the room.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,14 +36,9 @@ use cairn_fleet::model_room::{
     PeerHolder, RunningBatch,
 };
 
-/// How often the task looks at every deployment it controls.
 pub const TICK: Duration = Duration::from_secs(5);
-/// How often a deployment Cairn controls is probed while no command runs.
 pub const PROBE_INTERVAL_MS: i64 = 30_000;
-/// How long a healthy deployment runs before its GPU memory is recorded as
-/// its footprint, so the reading is the settled one and not the climb.
 pub const SETTLE_MS: i64 = 60_000;
-/// Loads kept per deployment.
 const LOADS_KEPT: i64 = 50;
 const PROBE_PREFIX: &str = "probe-";
 
@@ -75,33 +50,14 @@ fn new_command_id(kind: &str) -> String {
     format!("{kind}-{}", uuid::Uuid::new_v4())
 }
 
-/// One attached machine's readings, as the controller uses them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MachineReading {
-    /// Memory the machine's GPUs hold: the GPU-attributed share on a
-    /// unified-memory machine, VRAM used on discrete cards. `None` when no
-    /// GPU memory was measured, and always on Apple silicon, whose driver
-    /// counter is not a model's memory ([`gpu_allocated_bytes`]).
     pub gpu_allocated_bytes: Option<u64>,
-    /// The memory each native engine on the machine holds, attributed to it
-    /// ([`Self::held`]).
     pub engines: Measurement<Vec<EngineMemoryReading>>,
-    /// Memory a deployment could take: free VRAM on discrete cards, otherwise
-    /// the host's available memory.
     pub free_bytes: Option<u64>,
-    /// Whether `free_bytes` is the host's memory, the memory batch work uses
-    /// (a unified-memory machine, or one with no discrete card), rather than
-    /// VRAM no batch touches.
     pub free_is_host_memory: bool,
     pub capacity_limited: bool,
-    /// The whole of the memory `free_bytes` is of, which an engine's memory
-    /// share is a share of. `None` when unmeasured.
     pub total_bytes: Option<u64>,
-    /// What models may take of the machine's memory, all of them together
-    /// ([`cairn_inference::fit::MachineHw::usable_bytes`]): what placement
-    /// fits residents sharing it within. `None` when its hardware is not
-    /// known well enough to say, as on an Apple machine reporting no Metal
-    /// working set.
     pub usable_bytes: Option<u64>,
 }
 
@@ -146,15 +102,10 @@ impl MachineReading {
         }
     }
 
-    /// What `deployment`'s own engine holds here.
     pub fn held(&self, deployment: &DeploymentId) -> Attributed {
         deployment_held(&self.engines, deployment.as_str())
     }
 
-    /// What `deployment` holds here, as its footprint and its engine's
-    /// survival are judged: its engine's attributed memory where one was read
-    /// (none, once the engine is gone), else what the GPUs hold, which is
-    /// unmeasured on Apple silicon.
     pub fn deployment_bytes(&self, deployment: &DeploymentId) -> Option<(u64, FootprintSource)> {
         match self.held(deployment) {
             Attributed::Held(bytes) => Some((bytes, FootprintSource::EngineTree)),
@@ -166,9 +117,6 @@ impl MachineReading {
     }
 }
 
-/// What the act side and placement's model pass need of the fleet: sending to
-/// a head, reading the attached machines and the batches on them, and stopping
-/// one to make room.
 #[async_trait::async_trait]
 pub trait Heads: Send + Sync {
     fn reserve_startup(
@@ -206,22 +154,13 @@ pub trait Heads: Send + Sync {
         deployment: &str,
         operation: DeploymentOperation,
     ) -> Result<(), String>;
-    /// Every attached machine's readings, by public name.
     fn readings(&self) -> BTreeMap<String, MachineReading>;
-    /// The batches running on these machines, by public name.
     fn running(&self, machines: &BTreeSet<String>) -> BTreeMap<String, Vec<RunningBatch>>;
-    /// Stop one running batch to make room; false when it has already ended.
     fn preempt(&self, request_id: &str, attempt_id: &str, preemption: Preemption) -> bool;
-    /// How the attached machines are reached now: where each one's connection
-    /// came from, and each pooled machine's address on the fast link joining
-    /// its pool as placement detects the pools now.
     fn network(&self) -> Network;
-    /// The machines that may serve weights to a start headed by `target`,
-    /// and what `target` holds itself; `None` when it takes no peer sources.
     fn peer_holders(&self, _target: &str) -> Option<(Option<Arc<Holdings>>, Vec<PeerHolder>)> {
         None
     }
-    /// Ask `holder` to serve `grants`; `None` when it cannot be asked.
     fn grant_blobs(
         &self,
         _holder: &str,
@@ -229,9 +168,7 @@ pub trait Heads: Send + Sync {
     ) -> Option<tokio::sync::oneshot::Receiver<BlobAck>> {
         None
     }
-    /// Remember a start's grants, holder by holder, so its end revokes them.
     fn remember_grants(&self, _command_id: &str, _grants: Vec<(String, Vec<String>)>) {}
-    /// The start `command_id` ended or was never sent: revoke its grants.
     fn revoke_grants(&self, _command_id: &str) {}
 }
 
@@ -361,18 +298,13 @@ impl Heads for Fleet {
     }
 }
 
-/// One deployment's stored row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StateRow {
     pub phase: Phase,
-    /// The start or stop its head is running, while one is. A deployment
-    /// that became healthy while its start script was still running keeps the
-    /// start's, so the script's own end can still be matched to it.
     pub command_id: Option<String>,
     pub updated_at: i64,
 }
 
-/// One finished load, newest first in [`load_history`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadRow {
     pub profile: String,
@@ -382,33 +314,21 @@ pub struct LoadRow {
     pub healthy: bool,
     pub load_ms: Option<u64>,
     pub reason: Option<String>,
-    /// What the deployment held per machine once the load had settled.
     pub footprint: Option<BTreeMap<String, u64>>,
-    /// The attributed engine's load peak, per machine.
     pub peak: Option<BTreeMap<String, u64>>,
-    /// What `footprint` was read from. `None` on a row recorded before the
-    /// source was, which was always the GPU reading.
     pub footprint_source: Option<FootprintSource>,
-    /// How the start spent its time, as its head clocked it: `None` for a
-    /// load whose start was not split (one Cairn did not render, an executor
-    /// that predates the split, or a load recorded before it).
     pub timing: Option<StartTiming>,
 }
 
 impl LoadRow {
-    /// The engine's own load, from its launch to health: what a reload from
-    /// the machines' caches costs.
     pub fn engine_load_ms(&self) -> Option<u64> {
         self.timing.as_ref()?.engine_load_ms
     }
 }
 
-/// What a recorded footprint was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FootprintSource {
-    /// The deployment's own engine processes ([`MachineReading::held`]).
     EngineTree,
-    /// What the machine's GPUs held ([`MachineReading::gpu_allocated_bytes`]).
     GpuReading,
 }
 
@@ -427,11 +347,9 @@ impl FootprintSource {
     }
 }
 
-/// Whether only a footprint read from the deployment's own engine is evidence
-/// of what `profile` needs: an Apple profile, whose machine's GPU reading is
-/// a machine-wide driver counter that excludes MLX's memory. A footprint
-/// recorded from that counter (every Apple row recorded before engines were
-/// read) is not what the model holds, and is ignored, never corrected.
+// WHY: on Apple silicon the machine's GPU reading is a machine-wide driver counter that
+// excludes MLX's memory, so only a footprint read from the deployment's own engine is
+// evidence there.
 pub fn requires_attributed_footprint(profile: &InferenceProfile) -> bool {
     profile
         .requirements
@@ -446,8 +364,6 @@ impl LoadRow {
             .filter(|_| self.footprint_source == Some(FootprintSource::EngineTree))
     }
 
-    /// Its footprint, when that is evidence of the need
-    /// ([`requires_attributed_footprint`]).
     pub fn footprint_evidence(&self, attributed_only: bool) -> Option<&BTreeMap<String, u64>> {
         self.footprint.as_ref().filter(|_| {
             !attributed_only || self.footprint_source == Some(FootprintSource::EngineTree)
@@ -455,15 +371,6 @@ impl LoadRow {
     }
 }
 
-/// The load a deployment's reload is judged by, from its loads newest first:
-/// the newest healthy load whose engine load was measured apart from its
-/// downloads and preparation ([`LoadRow::engine_load_ms`]). A first load
-/// that fetched every weight is as good a sample as any, since its engine
-/// load excludes the fetch. A load that was not split is never one: its
-/// startup total says nothing of what a reload costs, so with none measured
-/// the windows stay at their built-in values. Never the slowest on record,
-/// which would let one load on a saturated machine set its pool's windows
-/// for as long as the record keeps it.
 pub fn reference_load(loads: &[LoadRow]) -> Option<&LoadRow> {
     loads
         .iter()
@@ -545,8 +452,6 @@ pub async fn load_history(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Vec<Loa
     Ok(history)
 }
 
-/// The footprint the newest measured load recorded, per machine, counting
-/// only footprints that are evidence ([`LoadRow::footprint_evidence`]).
 pub fn last_footprint(
     loads: Option<&Vec<LoadRow>>,
     attributed_only: bool,
@@ -558,16 +463,6 @@ pub fn last_footprint(
         .unwrap_or_default()
 }
 
-/// While loading or awaiting admission, the last attributed peak raises the ordinary
-/// need; once healthy, only the settled need remains. No peak is estimated.
-/// A deployment's ordinary need on each of its machines: its newest measured load when
-/// that covers every machine, else what its profile states, else what
-/// [`predict_need`] (`cairn_inference::fit`) predicts from what the profile
-/// runs (a share of a machine's memory is taken of `total_of` it, and the
-/// followed engine pins name the vLLM release of an image shown only by its
-/// digest). Refused,
-/// naming what is missing, when the profile gives nothing to predict from:
-/// the one placement may not weigh, so its start is refused, never sent blind.
 pub fn need_of(
     inventory: &Inventory,
     deployment: &Deployment,
@@ -640,8 +535,6 @@ fn settled_need(
 
 type Decide = dyn Fn(Option<&StateRow>) -> Option<(Phase, Option<String>)> + Send + Sync;
 
-/// Apply `decide` to the stored row in one transaction. Returns the phase
-/// before and the row after when it changed anything.
 async fn transition(
     db: &LocalDb,
     id: &DeploymentId,
@@ -680,7 +573,6 @@ async fn transition(
                 return Ok(None);
             };
             let json = serde_json::to_string(&phase).expect("phases serialize");
-            // A start's progress is kept only while that same start runs.
             let keeps_progress = matches!(phase, Phase::Starting { .. })
                 && current
                     .as_ref()
@@ -762,8 +654,6 @@ async fn record_load(
     .map_err(|error| format!("write inference_deployment_loads: {error}"))
 }
 
-/// Note on the load that made this healthy phase how its start script ended,
-/// when it ended badly after health had answered.
 async fn record_late_exit(
     db: &LocalDb,
     id: &DeploymentId,
@@ -780,10 +670,6 @@ async fn record_late_exit(
     .map_err(|error| format!("write inference_deployment_loads: {error}"))
 }
 
-/// Record on the load that made `id` healthy how its start, `command_id`,
-/// spent its time. Health may have been seen first by a probe, so the load is
-/// found through the start the row still holds, not through the transition
-/// the report made; a start the row no longer holds records nothing.
 async fn record_timing(
     db: &LocalDb,
     id: &DeploymentId,
@@ -810,9 +696,6 @@ async fn record_timing(
     .map_err(|error| format!("write inference_deployment_loads: {error}"))
 }
 
-/// Keep a starting deployment's latest progress, when it is the progress of
-/// the start its row holds and the row is still starting. A superseded
-/// start's progress, arriving late, is dropped.
 async fn record_progress(
     db: &LocalDb,
     id: &DeploymentId,
@@ -837,7 +720,6 @@ async fn record_progress(
     .map_err(|error| format!("write inference_deployment_state: {error}"))
 }
 
-/// Each starting deployment's latest progress, from its head.
 pub async fn start_progress(db: &LocalDb) -> Result<BTreeMap<DeploymentId, StartProgress>, String> {
     let rows = db
         .query_all(
@@ -854,11 +736,6 @@ pub async fn start_progress(db: &LocalDb) -> Result<BTreeMap<DeploymentId, Start
         .collect())
 }
 
-/// Record the settled footprint, and what it was read from, on the load that
-/// made this healthy phase. A footprint already there stays, unless only an
-/// attributed one is evidence (`attributed_only`) and the one there is not:
-/// that one is replaced, which is how a deployment measured before engines
-/// were read is measured again, on its own load row.
 async fn record_footprint(
     db: &LocalDb,
     id: &DeploymentId,
@@ -888,10 +765,6 @@ async fn record_footprint(
     .map_err(|error| format!("write inference_deployment_loads: {error}"))
 }
 
-/// Each deployment's phase as the act side holds it. A deployment with no row
-/// is missing from the map: unknown, not stopped, since the act side has never
-/// acted on it. A read that fails is an error, never an empty map, so a pass
-/// never acts on phases it could not read.
 pub(crate) async fn deployment_phases(
     db: &LocalDb,
 ) -> Result<BTreeMap<DeploymentId, Phase>, String> {
@@ -902,7 +775,6 @@ pub(crate) async fn deployment_phases(
         .collect())
 }
 
-/// What the head runs for one deployment.
 struct Plan {
     dedicated: bool,
     workers: Vec<RenderedRank>,
@@ -910,12 +782,8 @@ struct Plan {
     stop: Option<String>,
     cleanup: Option<String>,
     health_url: String,
-    /// Where the head is reached, which the health URL is formed from.
     head: Address,
-    /// The key its engine requires, which every command carries.
     api_key: Option<DeploymentApiKey>,
-    /// What makes its health its own, where its server lists what it serves
-    /// ([`cairn_inference::Server::models_path`]).
     serves: Option<DeploymentServes>,
 }
 
@@ -1051,9 +919,6 @@ fn head_health(
     Ok((head, serves))
 }
 
-/// Where Cairn reaches `deployment`'s head once its start and stop render, or
-/// why they cannot: what a start would refuse, asked before anything is
-/// stopped to make room for it.
 pub(crate) fn rendered_head(
     inventory: &Inventory,
     deployment: &Deployment,
@@ -1062,22 +927,12 @@ pub(crate) fn rendered_head(
     Plan::of(inventory, deployment, network, None).map(|plan| plan.head)
 }
 
-/// Which stored command an observation must belong to.
 #[derive(Clone)]
 enum Matching {
-    /// The task's own observation of the phase.
     Any,
-    /// The head's report on this start or stop.
     Command(String),
 }
 
-/// Apply an observation and record the load it finished. `command` is the
-/// command id the phase holds afterwards when it is one in flight; `None`
-/// keeps the one it held.
-///
-/// A probe that finds a deployment Cairn has never acted on answering gives it
-/// a healthy row, so placement adopts it as a resident instead of placing work
-/// on memory a model it did not know of holds.
 async fn apply(
     db: &LocalDb,
     inventory: &Inventory,
@@ -1128,7 +983,6 @@ async fn apply(
     Ok(Some(after.phase))
 }
 
-/// What follows any change of phase: the load it finished, and a log.
 async fn settle(
     db: &LocalDb,
     inventory: &Inventory,
@@ -1150,8 +1004,6 @@ async fn settle(
             record_load(db, deployment, before, outcome, now_ms).await?;
         }
     }
-    // Nothing answers with the key any more, so the next start is given a
-    // fresh one.
     if matches!(after, Phase::Stopped { .. }) {
         if let Err(why) = inference_keys::forget(id) {
             log::warn!("inference: deployment {id} stopped, and its API key was kept: {why}");
@@ -1160,17 +1012,10 @@ async fn settle(
     Ok(())
 }
 
-/// How long a stop waits for the calls it cut off to close their connections
-/// before it sends the stop anyway. Closing takes milliseconds; a call still
-/// open after this is one the stop then waits on, as before.
 const WITHDRAW_WAIT: Duration = Duration::from_secs(10);
 
-/// Take `id` out of every call before its server is asked to exit: routes to
-/// it are refused from now on, and each call in flight is cut off, its
-/// connection closed. A server whose graceful shutdown waits for its open
-/// requests (oMLX's, with no timeout) aborts a generation once its client's
-/// connection closes, so with Cairn's calls gone its stop no longer waits
-/// on the longest of them. A client outside Cairn still holds it.
+// WHY: oMLX's graceful shutdown waits on its open requests with no timeout, so Cairn's
+// calls are cut off before the server is asked to exit.
 async fn withdraw_calls(id: &DeploymentId) {
     let withdrawal = inference_route::withdraw(id);
     let cut = withdrawal.in_flight();
@@ -1202,7 +1047,6 @@ fn machine_list(deployment: &Deployment) -> String {
         .join(", ")
 }
 
-/// Start or stop one deployment, answering with what was done or why not.
 pub(crate) async fn request(
     db: &LocalDb,
     heads: &dyn Heads,
@@ -1352,7 +1196,6 @@ pub(crate) async fn request(
     }
 }
 
-/// Map the head's report onto the facet's vocabulary.
 fn report_of(phase: DeploymentPhaseReport) -> Report {
     match phase {
         DeploymentPhaseReport::Starting { .. } => Report::Starting,
@@ -1373,7 +1216,6 @@ fn report_of(phase: DeploymentPhaseReport) -> Report {
     }
 }
 
-/// Apply one report from a head.
 pub(crate) async fn on_report(
     db: &LocalDb,
     report: DeploymentReportReceived,
@@ -1430,9 +1272,6 @@ pub(crate) async fn on_report(
     Ok(matches!(applied, Some(Phase::Stopped { .. })))
 }
 
-/// A start script that ended badly after its deployment was already healthy:
-/// noted on the load, and the row lets go of the start, while the phase stays
-/// as health has it. Returns whether the report was that.
 async fn note_late_start_failure(
     db: &LocalDb,
     id: &DeploymentId,
@@ -1471,10 +1310,6 @@ async fn note_late_start_failure(
     Ok(true)
 }
 
-/// The task's own state between ticks: when each deployment was last probed,
-/// how far each starting or healthy deployment's GPU memory has climbed, and
-/// which deployments Cairn never acted on were already probed since their head
-/// attached.
 #[derive(Debug, Default)]
 pub(crate) struct Probes {
     last: HashMap<DeploymentId, i64>,
@@ -1540,10 +1375,6 @@ fn probe(
     }
 }
 
-/// Each gang machine's memory held for the deployment against its footprint
-/// there: its need ([`need_of`]), measured, stated or predicted. What it holds
-/// is its own engine's memory where that is read, else the GPUs' reading
-/// ([`MachineReading::deployment_bytes`]).
 fn allocations_of(
     inventory: &Inventory,
     deployment: &Deployment,
@@ -1578,10 +1409,6 @@ fn allocations_of(
         .collect()
 }
 
-/// What `deployment` holds on every one of its machines, to record as its
-/// footprint: `None` unless each machine has a reading that is evidence. Its
-/// engine's own memory wherever that was read whole; a gone engine holds
-/// nothing worth recording.
 fn settled_footprint(
     deployment: &Deployment,
     readings: &BTreeMap<String, MachineReading>,
@@ -1605,7 +1432,6 @@ fn settled_footprint(
     Some((footprint, source))
 }
 
-/// A peak counts only when every machine attributes a complete reading to this engine.
 fn load_peak(
     deployment: &Deployment,
     readings: &BTreeMap<String, MachineReading>,
@@ -1623,7 +1449,6 @@ fn load_peak(
         .collect()
 }
 
-/// One pass over every deployment Cairn controls.
 pub(crate) async fn tick(
     db: &LocalDb,
     heads: &dyn Heads,
@@ -1655,15 +1480,10 @@ pub(crate) async fn tick(
             probes.allocations.remove(id);
         }
         match &row.phase {
-            // Placement drains the gang and launches the start. A model that
-            // already answers while it waits is adopted as it stands, rather
-            // than waiting for memory it is itself using.
             Phase::Reserving { .. } => {
                 probe(heads, probes, deployment, &inventory, &readings, now_ms);
             }
             Phase::Starting { .. } | Phase::Healthy { .. } => {
-                // Probed while starting too: health answering is what makes
-                // it healthy, whether or not the start script has ended.
                 probe(heads, probes, deployment, &inventory, &readings, now_ms);
                 let allocations = allocations_of(
                     &inventory,
@@ -1698,9 +1518,6 @@ pub(crate) async fn tick(
                     .profiles
                     .get(&deployment.profile)
                     .is_some_and(requires_attributed_footprint);
-                // Unrecorded too when what is recorded is not evidence, so a
-                // deployment measured from the wrong reading is measured
-                // again, healthy as it stands.
                 let unrecorded =
                     history
                         .get(id)
@@ -1752,12 +1569,6 @@ pub(crate) async fn tick(
     Ok(())
 }
 
-/// Probe every deployment Cairn has never acted on, once each time its head
-/// attaches: one that answers gets a healthy row, which placement adopts as a
-/// resident, so what is left running from before Cairn acted on it is held,
-/// not ignored. One that does not answer is not asked again until its head is
-/// seen detached and attached again (a power cycle, say), when a model may
-/// have come up with it.
 pub(crate) async fn probe_unknown(
     db: &LocalDb,
     heads: &dyn Heads,
@@ -1786,7 +1597,6 @@ pub(crate) async fn probe_unknown(
     Ok(())
 }
 
-/// Record what a reserving start waits on, in placement's words.
 pub(crate) async fn note_waiting(
     db: &LocalDb,
     id: &DeploymentId,
@@ -1807,7 +1617,6 @@ pub(crate) async fn note_waiting(
     .map(|_| ())
 }
 
-/// Fail a reserving start placement cannot weigh, naming why.
 pub(crate) async fn refuse(
     db: &LocalDb,
     id: &DeploymentId,
@@ -1828,15 +1637,9 @@ pub(crate) async fn refuse(
     .map(|_| ())
 }
 
-/// Send a reserving start to its head: placement found every machine of its
-/// gang with the room it needs. A start that cannot be sent fails, naming why.
-///
-/// This is the one place a container start leaves Cairn, so it is where a
-/// generation-origin profile is held to its promotion
-/// ([`super::inference_generate::promotion::Gate::start_refusal`]), against the
-/// same inventory snapshot the start is rendered from: whatever route asked
-/// for the start, an unpromoted draft fails here, and so does a promotion
-/// that cannot be read.
+// WHY: this is the one place a container start leaves Cairn, so a generated profile's
+// promotion gate is checked here, against the inventory snapshot the start is rendered
+// from.
 pub(crate) async fn launch(
     db: &LocalDb,
     heads: &dyn Heads,
@@ -1867,8 +1670,6 @@ pub(crate) async fn launch(
         .await?;
         return Ok(());
     }
-    // The key the server will hold: the one kept for the deployment, else a
-    // fresh one. A start with no key is not sent.
     let plan = match inference_keys::ensure(id) {
         Ok(key) => Plan::of_heads(&inventory, deployment, heads, Some(key)).await,
         Err(why) => Err(format!("its API key could not be kept: {why}")),
@@ -2077,8 +1878,6 @@ async fn stop_worker_scripts<'a>(
     .collect()
 }
 
-/// The machines of every other deployment that is starting now: their disks
-/// and links are busy with their own load, and their files may be partial.
 async fn starting_machines(
     db: &LocalDb,
     inventory: &Inventory,
@@ -2100,12 +1899,10 @@ async fn starting_machines(
         .collect()
 }
 
-/// Everything the deployment pages render about what Cairn has done.
 #[derive(Debug, Clone, Default)]
 pub struct ControlView {
     pub states: BTreeMap<DeploymentId, StateRow>,
     pub loads: BTreeMap<DeploymentId, Vec<LoadRow>>,
-    /// Attached machines' readings, by public name.
     pub readings: BTreeMap<String, MachineReading>,
 }
 
@@ -2117,16 +1914,9 @@ pub async fn load_control_view(orch: &Orchestrator) -> Result<ControlView, Strin
     })
 }
 
-/// Act on deployments for the life of the process: apply every report, tick
-/// every [`TICK`], and wake placement's model pass whenever a phase may have
-/// moved. Every deployment Cairn has never acted on is probed once each time
-/// its head attaches, so a model left running is adopted.
 pub fn spawn_deployment_control(orch: Orchestrator) {
     crate::fleet::containment_gate::spawn_paired_linux_refresh(orch.clone());
     cairn_common::task::spawn(async move {
-        // Before the first tick, so a profile generated before ownership was
-        // recorded, or a pass a stopped orch did not promote, is settled
-        // before anything weighs whether it may start.
         if let Err(error) = promotion::reconcile(&orch.db.local).await {
             log::warn!("inference: generated profiles could not be reconciled: {error}");
         }
@@ -2166,8 +1956,6 @@ pub fn spawn_deployment_control(orch: Orchestrator) {
     });
 }
 
-/// The act side's test fixtures, shared with placement's model tests.
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -2248,7 +2036,6 @@ pub mod testing {
                 },
             );
         }
-        /// Say models may take `gib` of an attached machine's memory.
         pub fn usable(&self, name: &str, gib: u64) {
             let mut readings = self.readings.lock().unwrap();
             readings.get_mut(name).expect("attached first").usable_bytes = Some(gib << 30);
@@ -2256,8 +2043,6 @@ pub mod testing {
         pub fn detach(&self, name: &str) {
             self.readings.lock().unwrap().remove(name);
         }
-        /// Make an attached machine read as Apple silicon does: no GPU
-        /// figure a model is measured by, and these engines' own readings.
         pub fn apple(&self, name: &str, engines: Vec<EngineMemoryReading>) {
             let mut readings = self.readings.lock().unwrap();
             let reading = readings.get_mut(name).expect("attached first");
@@ -2305,7 +2090,6 @@ pub mod testing {
 
     pub const QWEN: &str = "qwen36-fast";
 
-    /// What a GB10 Spark reports as its memory.
     pub const SPARK_TOTAL_GIB: u64 = 122;
 
     pub fn profile(id: &str, machines: u32) -> InferenceProfile {
@@ -2331,10 +2115,6 @@ pub mod testing {
             engine: Engine::Command {
                 start: format!("./start-{id}.sh"),
                 stop: Some(format!("./stop-{id}.sh")),
-                // As adopted from bginf: only the description names the
-                // engine and its pre-0.34 image, so the need is that vLLM
-                // release's default share, 0.90 of each Spark's 122 GiB
-                // (109.8 GiB).
                 description: Some("vllm (vllm/vllm-openai:v0.32.0)".into()),
             },
             requirements: Requirements {
@@ -2361,8 +2141,6 @@ pub mod testing {
         }
     }
 
-    /// sp1 and sp2 with their addresses: `dsv4f-tp2` spans both and
-    /// `qwen36-fast` is on sp1. Each profile's model is named by its id.
     pub async fn sparks_db(name: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         let mut inventory = Inventory::default();
@@ -2372,7 +2150,6 @@ pub mod testing {
         inventory.insert_deployment(deployment(DSV4F, &[SP1, SP2]));
         inventory.insert_profile(profile(QWEN, 1));
         let mut qwen = deployment(QWEN, &[SP1]);
-        // Beside dsv4f-tp2 on sp1, so on a port of its own.
         qwen.api_port = 8001;
         inventory.insert_deployment(qwen);
         for (name, address) in [(SP1, "10.20.20.40"), (SP2, "10.20.20.41")] {
@@ -2435,8 +2212,6 @@ pub mod testing {
             .clone()
     }
 
-    /// An Apple profile stating its need as the live Inkling one does: 34 GB
-    /// of unified memory on one Mac.
     pub fn apple(id: &str) -> InferenceProfile {
         InferenceProfile {
             decide_wire: None,
@@ -2477,7 +2252,6 @@ pub mod testing {
         }
     }
 
-    /// The 8m44s first load of a model whose weights were not on the machine.
     pub fn split_timing() -> StartTiming {
         StartTiming {
             total_ms: 524_000,
@@ -2546,7 +2320,6 @@ pub(crate) mod tests {
         assert_eq!(cleanup.unwrap().script, "./stop-dsv4f-tp2.sh");
         assert_eq!(phase(&db, DSV4F).await.label(), "starting");
 
-        // A report for some other command changes nothing.
         on_report(
             &db,
             report(
@@ -2604,7 +2377,6 @@ pub(crate) mod tests {
             (true, Some(300_000), 1_000, Some(2_000))
         );
 
-        // Settled: the GPU memory each Spark holds becomes the footprint.
         heads.attach(SP1, 10, 100);
         heads.attach(SP2, 10, 98);
         tick(&db, &heads, &mut probes, 302_000 + SETTLE_MS)
@@ -2687,7 +2459,6 @@ pub(crate) mod tests {
             (false, Some("the start command exited 127: not found"))
         );
     }
-    /// Start dsv4f-tp2 on two attached Sparks and return the start's id.
     async fn started(db: &LocalDb, heads: &FakeHeads) -> String {
         request(db, heads, DSV4F, Request::Start, 1_000)
             .await
@@ -2708,9 +2479,7 @@ pub(crate) mod tests {
         start_id
     }
     const STUDIO: &str = "bginf-studio";
-    /// What the driver counter read when the live Inkling load settled.
     const LEGACY: u64 = 291_127_296;
-    /// What that engine's own process tree held.
     const ENGINE: u64 = 17_003_132_344;
     fn settled(bytes: u64, source: Option<FootprintSource>) -> LoadRow {
         LoadRow {
@@ -2750,7 +2519,6 @@ pub(crate) mod tests {
         assert_eq!(attributed.basis, DeploymentNeedBasis::Measured);
         assert_eq!(attributed.per_machine[STUDIO], ENGINE);
 
-        // Off Apple a GPU reading is the evidence it always was.
         let mut elsewhere = Inventory::default();
         elsewhere.insert_profile(profile(QWEN, 1));
         let gpu = need(&elsewhere, vec![settled(LEGACY, None)]);
@@ -2834,7 +2602,6 @@ pub(crate) mod tests {
                 settled_bytes
             );
         }
-        // A low peak must not replace a larger settled footprint.
         load.peak = Some(BTreeMap::from([(STUDIO.to_string(), 1)]));
         let loads = vec![load];
         assert_eq!(
@@ -2867,12 +2634,10 @@ pub(crate) mod tests {
                 &inventory, &on_studio, &readings, &history, None,
             ))
         };
-        // Loaded past half its stated 34 GB: counted.
         assert_eq!(
             observe(reading(EngineMemoryState::Complete, Some(ENGINE), None)),
             None
         );
-        // A tiny machine figure beside a whole engine reading is not a loss.
         assert_eq!(
             observe(reading(
                 EngineMemoryState::Complete,
@@ -2881,7 +2646,6 @@ pub(crate) mod tests {
             )),
             None
         );
-        // A partial or unidentified reading never counts either way.
         assert_eq!(
             observe(reading(
                 EngineMemoryState::Partial {
@@ -2904,9 +2668,6 @@ pub(crate) mod tests {
             "{lost}"
         );
     }
-    /// The live Inkling case: healthy, its load row holding the driver
-    /// counter's 0.3 GiB. Nothing rewrites that row until the engine is read;
-    /// then the same row is measured again, under the same deployment.
     #[tokio::test]
     async fn a_healthy_apple_deployment_is_measured_again_from_its_own_engine() {
         use cairn_common::executor_protocol::EngineMemoryState;
@@ -2948,7 +2709,6 @@ pub(crate) mod tests {
             )
         };
 
-        // No engine reading yet: the legacy row stays, and is not evidence.
         tick(&db, &heads, &mut probes, 1_000 + SETTLE_MS)
             .await
             .unwrap();
@@ -2987,7 +2747,6 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(healthy_need.per_machine[SP1], ENGINE);
 
-        // Measured now, it is not measured again.
         heads.apple(
             SP1,
             vec![engine(QWEN, EngineMemoryState::Complete, Some(ENGINE + 1))],
@@ -3007,9 +2766,6 @@ pub(crate) mod tests {
         .await
         .unwrap();
     }
-    /// The dspark script warms the model up before it exits: the model is
-    /// healthy when its probe answers, the load is timed to that, and the
-    /// script's own late failure is noted without unloading a working model.
     #[tokio::test]
     async fn health_answering_before_the_start_script_exits_is_healthy() {
         let db = sparks_db("inference-control-health-first").await;
@@ -3052,7 +2808,6 @@ pub(crate) mod tests {
             "the start script is still running"
         );
 
-        // The head's own sighting of health, then the script's bad exit.
         on_report(
             &db,
             report(
@@ -3099,8 +2854,6 @@ pub(crate) mod tests {
             (true, Some(401_000), Some(late))
         );
     }
-    /// A start's timing lands on its load whether its own report or a probe
-    /// saw health first, and another command's lands nowhere.
     #[tokio::test]
     async fn a_starts_timing_lands_on_its_load_and_a_superseded_ones_does_not() {
         let timed = DeploymentPhaseReport::Healthy {
@@ -3163,8 +2916,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(engine(&db).await, [(Some(211_000), Some(5_000))]);
     }
-    /// A starting deployment keeps its own start's latest progress, drops a
-    /// superseded start's, and lets it go once it is no longer starting.
     #[tokio::test]
     async fn only_the_running_starts_progress_is_kept_and_only_while_it_runs() {
         use cairn_common::executor_protocol::{StartStep, WeightBytes};
@@ -3303,9 +3054,6 @@ pub(crate) mod tests {
         );
         assert!(!failed.reserves(), "both Sparks are released");
     }
-    /// bginf's agent killed the engine on 10-31 while Cairn read `starting`
-    /// and held both Sparks: GPU memory that falls from the footprint to
-    /// nothing now fails the start, and a healthy model, on its own.
     #[tokio::test]
     async fn gpu_memory_collapsing_under_a_start_or_a_healthy_model_fails_it() {
         let db = sparks_db("inference-control-collapse").await;
@@ -3336,7 +3084,6 @@ pub(crate) mod tests {
             (false, Some(reason.as_str()))
         );
 
-        // Healthy, then the worker on sp2 dies.
         heads.attach(SP2, 110, 0);
         request(&db, &heads, DSV4F, Request::Start, 20_000)
             .await
@@ -3459,7 +3206,6 @@ pub(crate) mod tests {
             .unwrap_err()
             .starts_with("there is no deployment nope"));
 
-        // From reserving, a stop sends nothing.
         let said = request(&db, &heads, DSV4F, Request::Stop, 1_004)
             .await
             .unwrap();
@@ -3506,10 +3252,6 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(phase(&db, DSV4F).await.label(), "healthy");
     }
-    /// A model left running before Cairn acted on it is found by one probe and
-    /// given a healthy row, which placement adopts; one that does not answer
-    /// is left alone until its head attaches again, and neither is ever sent a
-    /// start or a stop for it.
     #[tokio::test]
     async fn a_deployment_cairn_never_touched_is_probed_once_and_adopted_if_it_answers() {
         let db = sparks_db("inference-control-untouched").await;

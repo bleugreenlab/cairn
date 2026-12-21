@@ -1,18 +1,3 @@
-//! When the weekly integrity sweep starts: once the cadence says it is due, and
-//! only when the host has CPU headroom.
-//!
-//! `PRAGMA integrity_check` reads the whole file in one statement, at about
-//! 65 MB/s (8 min 9 s over 31 GB at boot load on 2026-11-09). It cannot yield,
-//! and nothing can fold the logical log behind the snapshot it holds, so its
-//! cost scales with the file rather than with any work and the one lever on
-//! what it costs everything else is when it runs. The startup gate's quiet
-//! signal never arrives on a working runner, so on its own it would start the
-//! sweep at the ten-minute deadline, in the middle of whatever the fleet is
-//! doing. The sweep therefore also waits for measured CPU headroom
-//! ([`crate::pressure::load_admission`], shared with the preview seed
-//! refresh), looking again every [`SWEEP_CPU_CHECK`]. A postponement is never
-//! a skip: it records nothing, so the sweep stays due until it runs.
-
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -25,30 +10,20 @@ use cairn_core_base::storage::{
     IntegritySweepOutcome, LocalDb,
 };
 
-/// How often a postponed sweep checks CPU headroom again.
 pub(crate) const SWEEP_CPU_CHECK: Duration = Duration::from_secs(5 * 60);
 
-/// Past this since the last sweep, a postponement line is a WARN: two
-/// cadences without verification means the host has not cooled down for a
-/// week, and that should be visible rather than silent.
 const OVERDUE_AFTER: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 
-/// How one wait for the sweep ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SweepRun {
-    /// The cadence did not call for a sweep; one row was read.
     NotDue,
-    /// The process began shutting down while the sweep was postponed.
     ShutDown,
     Swept {
         outcome: IntegritySweepOutcome,
-        /// Load checks that postponed it before it was admitted.
         postponed_checks: usize,
     },
 }
 
-/// Wait for CPU headroom, then sweep. The production entry point for both
-/// startup schedules.
 pub(crate) async fn run(db: &LocalDb, fleet: &Fleet, mut shutdown: watch::Receiver<bool>) {
     if let Err(error) = sweep_when_host_allows(
         db,
@@ -62,10 +37,6 @@ pub(crate) async fn run(db: &LocalDb, fleet: &Fleet, mut shutdown: watch::Receiv
     }
 }
 
-/// The sweep's admission loop, over any async admission source and check interval.
-///
-/// Each check reads the cadence first, so a sweep that stopped being due
-/// while it waited (another process swept the same database) ends the wait.
 pub(crate) async fn sweep_when_host_allows<F: std::future::Future<Output = LoadAdmission>>(
     db: &LocalDb,
     shutdown: &mut watch::Receiver<bool>,

@@ -1,18 +1,3 @@
-//! No callback credential reaches the launch environment of a Claude process,
-//! a Codex app-server, or the `cairn-cmd` shim either starts, on macOS and
-//! Linux (tenet #1381, `cairn_common::auth::FORBIDDEN_LAUNCH_ENV`).
-//!
-//! Each test launches through `launch::start_session`, the path every run
-//! takes, with the real Claude and Codex providers on a host that spawns for
-//! real. Only the CLI is a stand-in: a script that writes its argv and its
-//! environment to files and exits. Every credential is planted where a launch
-//! could pick it up: a canary for each in the runner's own environment (the
-//! test runs again in a child holding them, `launch_canary::in_planted_child`),
-//! and the credentials the launch itself composes, the run's bearer and the
-//! account's key, which are searched for by value. The shim's environment is
-//! what the CLI's own environment and its rendered `cairn` server entry give
-//! it, so both are searched.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,12 +14,9 @@ use super::Orchestrator;
 use crate::backends::{backend_for_name, launch};
 
 const HOME_URI: &str = "cairn://p/COVERAGE/1/1/builder";
-/// What the coverage identity signs Claude in with, delivered on a descriptor.
 const CLAUDE_KEY: &str = "sk-ant-coverage-claude-key";
-/// What it signs Codex in with, delivered in a JSON-RPC login.
 const CODEX_KEY: &str = "sk-coverage-codex-key";
 
-/// A stand-in CLI that records how it was launched into `dir` and exits.
 fn stand_in(dir: &Path) -> String {
     format!(
         "printf '%s\\n' \"$@\" > '{dir}/args'\nenv > '{dir}/env.part'\nmv '{dir}/env.part' '{dir}/env'\nexit 0",
@@ -42,8 +24,6 @@ fn stand_in(dir: &Path) -> String {
     )
 }
 
-/// The local host, spawning the planted CLIs for real, with a Codex home that
-/// needs no signed-in model refresh.
 struct StandInHost {
     local: LocalSessionHost,
     codex_home: PathBuf,
@@ -71,7 +51,6 @@ impl SessionHost for StandInHost {
 
 struct Launched {
     orch: Orchestrator,
-    /// Where the stand-in for `cli` records its launch.
     claude: PathBuf,
     codex: PathBuf,
     _temp: tempfile::TempDir,
@@ -91,8 +70,6 @@ async fn orchestrator() -> Launched {
         &stand_in(&codex),
     );
     let mut orch = seeded_orchestrator().await;
-    // Every facet but the host and its CLIs stays the real one the builder
-    // installs, Claude and Codex included.
     orch.models_runtime = ModelRuntime {
         host: Arc::new(StandInHost {
             local: LocalSessionHost::new(
@@ -125,8 +102,6 @@ async fn seed_run(orch: &Orchestrator, run_id: &str, session_id: &str) {
         .unwrap();
 }
 
-/// Launch `backend` for a new run as the orchestrator composes it: the runner's
-/// own stdio attachment and a bearer minted for it. Answers the bearer's value.
 async fn launch(orch: &Orchestrator, backend: &'static str, ephemeral: bool) -> String {
     let (run_id, session_id) = (format!("run-{backend}"), format!("session-{backend}"));
     seed_run(orch, &run_id, &session_id).await;
@@ -149,9 +124,6 @@ async fn launch(orch: &Orchestrator, backend: &'static str, ephemeral: bool) -> 
     let bearer_value = crate::callback::run_bearer::service_credential(&bearer, &audience).unwrap();
     launch_config.mcp_bearer = Some(bearer);
     let launch_orch = orch.clone();
-    // The stand-in exits at once, so the launch may well report a failure;
-    // what it spawned is the evidence. On a thread of its own, so the test's
-    // runtime does not wait out whatever the launch then waits for.
     let runtime = tokio::runtime::Handle::current();
     std::thread::spawn(move || {
         let _entered = runtime.enter();
@@ -165,7 +137,6 @@ async fn launch(orch: &Orchestrator, backend: &'static str, ephemeral: bool) -> 
     bearer_value
 }
 
-/// The stand-in's argv and environment, once it has written them.
 async fn recorded(dir: &Path) -> (String, String) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !dir.join("env").is_file() {
@@ -188,8 +159,6 @@ fn socket(orch: &Orchestrator) -> String {
         .to_string()
 }
 
-/// The process and its shim are given nothing a canary or a composed
-/// credential could be found in, and the shim is told its callback socket.
 fn assert_launch_clean(class: &str, orch: &Orchestrator, args: &str, env: &str, composed: &[&str]) {
     launch_canary::assert_no_credential(class, env, composed);
     launch_canary::assert_no_credential(&format!("{class}'s argv"), args, composed);
@@ -238,8 +207,6 @@ async fn a_codex_session_and_its_shim_carry_no_callback_credential() {
     );
 }
 
-/// The pool's bearer is minted inside its start and never presented on Unix,
-/// so it is searched for by name; the canaries and the account key by value.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pooled_codex_server_and_its_shim_carry_no_callback_credential() {
     if !launch_canary::in_planted_child(

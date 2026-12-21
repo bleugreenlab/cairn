@@ -1,24 +1,3 @@
-//! Which LAN peers serve a start's pinned files, and the grants that let them
-//! (cairn/8318).
-//!
-//! Just before a start is sent to its head, every pinned file the head does
-//! not already hold is matched against what the other attached machines
-//! report holding ([`cairn_fleet::model_room::Holdings`]): the same repo,
-//! revision (or a ref resolving to the held commit) and path, at exactly the
-//! pinned size. Holders are ranked by how many of the start's files they
-//! hold, so one holder serves most of them and one reach probe covers them,
-//! then by how recently they reported; each file keeps its first
-//! [`HOLDERS_PER_FILE`]. A holder that is itself starting a model is passed
-//! over, its disk and network already busy and its own files possibly still
-//! partial.
-//!
-//! Each (file, holder) pair gets its own grant: a 32-byte random bearer for
-//! this requester, expiring with the start's bound. Holders answer within
-//! [`ACK_WAIT`] with where they serve, or are dropped. What they accepted
-//! travels to the head as the start's `peer_sources`, in preference order, and
-//! is revoked when the start ends. The holder never proves the bytes: the
-//! head checks every file against its pin, and falls back to Hugging Face.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -29,12 +8,9 @@ use cairn_inference::InferenceProfile;
 use super::inference_control::Heads;
 use cairn_fleet::model_room::{Holdings, PeerHolder};
 
-/// How many holders each file is offered from.
 pub(crate) const HOLDERS_PER_FILE: usize = 2;
-/// How long a holder has to acknowledge its grants.
 const ACK_WAIT: Duration = Duration::from_secs(3);
 
-/// A pinned file a peer could serve: one pinned by sha256 with a known size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Wanted {
     pub sha256: String,
@@ -44,9 +20,6 @@ pub(crate) struct Wanted {
     pub size: u64,
 }
 
-/// The profile's files a peer could serve, in the order the start fetches
-/// them. A file pinned only by git blob, or with no size, comes from Hugging
-/// Face.
 pub(crate) fn wanted(profile: &InferenceProfile) -> Vec<Wanted> {
     let configs = profile.model.config_files.iter().filter_map(|file| {
         Some(Wanted {
@@ -81,9 +54,6 @@ fn holds(holdings: &Holdings, file: &Wanted) -> Option<String> {
         })
 }
 
-/// For each of `wanted` that `own` lacks, the holders to offer it from, best
-/// first, each with the file's path under its hub. Files no holder has are
-/// left out.
 pub(crate) fn choose(
     wanted: &[Wanted],
     own: Option<&Holdings>,
@@ -138,10 +108,6 @@ fn token() -> String {
         .collect()
 }
 
-/// The peer sources of a start of `profile` headed by `target`, granted for
-/// `timeout_secs` from `now_ms`. Empty when the head cannot take them or no
-/// peer holds anything it lacks. The grants are remembered under
-/// `command_id`, so the start's end revokes them.
 pub(crate) async fn sources_for(
     heads: &dyn Heads,
     profile: &InferenceProfile,
@@ -160,7 +126,6 @@ pub(crate) async fn sources_for(
         return Vec::new();
     }
     let expires_at_unix_ms = now_ms + timeout_secs * 1_000;
-    // Holder, then (file, grant).
     let mut minted: BTreeMap<usize, Vec<(usize, BlobGrant)>> = BTreeMap::new();
     for (file, offered) in &chosen {
         for (holder, rel_path) in offered {
@@ -197,9 +162,7 @@ pub(crate) async fn sources_for(
         waits.push((*holder, answer));
     }
     heads.remember_grants(command_id, sent);
-    // Every holder was asked at once, so one deadline bounds them all.
     let deadline = tokio::time::Instant::now() + ACK_WAIT;
-    // (file, holder) to the source a holder that answered serves it as.
     let mut granted: BTreeMap<(usize, usize), PeerBlobSource> = BTreeMap::new();
     for (holder, answer) in waits {
         let answer = tokio::time::timeout_at(deadline, answer).await;

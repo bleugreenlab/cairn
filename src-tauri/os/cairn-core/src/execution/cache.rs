@@ -1,8 +1,3 @@
-//! Checkpoint cache query operations.
-//!
-//! Caching system for command results at checkpoint nodes to avoid
-//! re-executing expensive operations.
-
 use crate::authorization::normalize::normalize_command;
 use crate::execution::check_parsers::CheckPhases;
 use crate::orchestrator::Orchestrator;
@@ -11,28 +6,12 @@ use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Value};
 use std::sync::Arc;
 
-/// The PRIMARY KEY index of `check_result_cache`: `(project_id, check_name,
-/// input_hash, environment_fingerprint, result_schema_version)`.
-///
-/// Lookups by `(project, check, input hash)` name it explicitly. Turso keeps
-/// no table statistics, and without them it plans those lookups through a
-/// secondary index that leads with `project_id` alone, walking every row the
-/// project has: 355 ms per check against 2 ms through the key, measured on a
-/// production database of 80k rows (cairn/5206). SQLite names a table's first
-/// automatic index this way, and `check_lookups_seek_the_primary_key` fails if
-/// the schema ever stops providing it.
+// WHY: Turso keeps no table statistics, so lane lookups that do not name this index plan through a
+// project_id-only index and walk the project's whole history (355 ms vs 2 ms).
 pub(crate) const CHECK_RESULT_CACHE_KEY_INDEX: &str = "sqlite_autoindex_check_result_cache_1";
 
-/// The partial unique index `(project_id, public_handle) WHERE public_handle IS
-/// NOT NULL` on `check_result_observations`: the one path to the observation a
-/// permalink handle names.
-///
-/// Turso substitutes a partial index only when the WHERE clause restates its
-/// predicate; it does not infer `public_handle IS NOT NULL` from
-/// `public_handle = ?`. Without the restated clause the lookup plans through
-/// `project_id` alone and walks every observation the project has, and naming
-/// the index without it is refused outright ("no query solution").
-/// `observation_lookups_seek_their_index` pins the plan.
+// WHY: Turso substitutes this partial index only when the WHERE clause restates `public_handle IS
+// NOT NULL`; naming it without the clause is refused.
 const CHECK_OBSERVATION_HANDLE_INDEX: &str = "idx_check_result_observations_public_handle";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,49 +33,10 @@ impl RowFamily {
     }
 }
 
-/// The SQL predicate selecting verdict rows (as opposed to infrastructure
-/// suppression rows) of `check_result_cache` under `column`.
 pub fn verdict_row_predicate(column: &str) -> String {
     RowFamily::Verdict.predicate(column)
 }
 
-/// One node head's OWN evaluations: the latest row per check written at this
-/// head's tree for the check's input hash at it, plus infrastructure rows scoped
-/// to this head. A check this build holds no answer for is answered by the
-/// newest answer an earlier runner build recorded at the tree under the key it
-/// made ([`HeadVerdictKeys::earlier_builds`]), marked with that build: a
-/// rebuild re-keys every check, and the head's own evaluations must not vanish
-/// with the old keys. Rows another tree wrote are deliberately absent; the
-/// `/checks` projection admits those only through the engine's reuse predicate
-/// ([`crate::execution::checks::head_verdicts`]), never through a weaker rule of
-/// its own.
-///
-/// Two typed row families share `check_result_cache`:
-///
-/// * VERDICT rows, projected from an immutable observation. Their fingerprint is
-///   the verdict environment identity that produced them — or `''` on rows
-///   written before that identity existed.
-/// * INFRASTRUCTURE rows, written by [`store_check_result`] purely for retry and
-///   suppression diagnosis. The ones this listing shows are keyed by the
-///   [`infra_suppression_scope`] string, which binds a row to the one job and
-///   commit that hit the failure so a stumble on one head cannot render on
-///   another.
-///
-/// What a head may SEE and what BOUNDS a check are no longer the same question.
-/// A suppression may be bounded by a machine's repair identity or by the fleet's
-/// capability set, neither of which any head owns — but whichever domain bounded
-/// it, `record_suppressed_check` re-stamps a head-scoped row at each head's own
-/// tree, so this listing needs no knowledge of the other domains.
-///
-/// The predicate below selects, per check and input hash, every verdict row at
-/// this head's tree plus infrastructure rows belonging to this head. Family membership never
-/// depends on the shape of an environment identity.
-///
-/// One input hash can hold several verdicts for one check, one per environment
-/// that ran it, so the newest row wins and the caller gets one row per check
-/// name. Each lookup seeks the table's primary key, named explicitly through
-/// [`CHECK_RESULT_CACHE_KEY_INDEX`]. It reads on a connection the caller
-/// already holds, so a projection's lookups share one transaction.
 pub(crate) async fn list_check_results_for_inputs_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -140,14 +80,11 @@ pub(crate) async fn list_check_results_for_inputs_conn(
                 if crate::execution::checks_status::entry_existence(&earlier.row)
                     .answers_the_lane() =>
             {
-                // This build's attempt that answered nothing stays visible
-                // beside the earlier answer, as any newer attempt does.
                 earlier.newer_attempt = current
                     .map(|lane| lane.row)
                     .filter(|attempt| attempt.ran_at > earlier.row.ran_at);
                 out.push(earlier);
             }
-            // Neither answered: this build's own attempt speaks for the lane.
             (_, Some(current)) => out.push(current),
             (earlier, None) => out.extend(earlier),
         }
@@ -163,8 +100,6 @@ struct OwnLaneScope<'a> {
 
 impl OwnLaneScope<'_> {
     fn accepts_platform(self, platform: Option<&str>) -> bool {
-        // Legacy own rows may lack an attestation. That does not make them
-        // reusable; reuse requires its own platform and environment proof.
         self.platforms.is_empty()
             || platform.is_none_or(|platform| {
                 self.platforms
@@ -174,7 +109,6 @@ impl OwnLaneScope<'_> {
     }
 }
 
-/// The lane rows `head` holds at its own tree under one `(check, input hash)`.
 async fn own_lane_rows(
     conn: &cairn_core_base::storage::TrackedConnection,
     sql: &str,
@@ -207,8 +141,6 @@ async fn own_lane_rows(
             .as_deref()
             .and_then(crate::execution::checks::CheckFailureKind::from_stored)
             .is_some_and(crate::execution::checks::CheckFailureKind::is_infrastructure);
-        // Equal code is not equal governing configuration. Another snapshot's
-        // answer enters only through the reuse predicate, never as an own run.
         if matches!(
             head.governing_revision,
             ConfigRevision::WorkspaceCommit { .. }
@@ -252,13 +184,6 @@ async fn own_lane_rows(
     Ok(lane)
 }
 
-/// What earlier runner builds recorded for one check at `head`'s own tree: the
-/// newest build's answer, red or green alike, or, when none answered, the
-/// newest build's attempt that produced no verdict.
-///
-/// A row matches only under the key that build made for this head, so it was
-/// evaluated on these inputs, measured against this change, on this platform
-/// and toolchain; only the build differs.
 async fn earlier_build_lane(
     conn: &cairn_core_base::storage::TrackedConnection,
     sql: &str,
@@ -287,16 +212,6 @@ async fn earlier_build_lane(
     Ok(attempt)
 }
 
-/// The check-semantics identities other than this build's under which a
-/// verdict row at `tree_hash` was keyed, newest first, at most
-/// [`EARLIER_SEMANTICS_LIMIT`].
-///
-/// A row recorded before observations carried the identity was keyed under its
-/// runner build id in the same slot, so that id stands in for it: deriving
-/// keys under it reproduces the key the row was stored by.
-///
-/// It seeks the cache by tree and fresh aliases by commit, then each source
-/// observation by its key, so it never walks the observation history.
 pub(crate) fn earlier_semantics_at_tree(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -370,13 +285,8 @@ pub(crate) fn earlier_semantics_at_tree(
     })
 }
 
-/// How many earlier check-semantics identities a head projection looks back
-/// through. A head rarely outlives more than a few rebuilds that change check
-/// semantics before it moves; each costs a key derivation and a lookup per lane
-/// still unanswered.
 pub(crate) const EARLIER_SEMANTICS_LIMIT: usize = 4;
 
-/// `?first, ?first+1, …` for `n` numbered placeholders.
 fn numbered_placeholders(first: usize, n: usize) -> String {
     (0..n)
         .map(|index| format!("?{}", first + index))
@@ -384,8 +294,6 @@ fn numbered_placeholders(first: usize, n: usize) -> String {
         .join(",")
 }
 
-/// A passing verdict row for one `(check, input hash)` lane, in any
-/// environment; the caller filters by environment.
 fn passing_row_sql() -> String {
     format!(
         "SELECT project_id, tree_hash, input_hash, check_name, exit_code,
@@ -402,9 +310,6 @@ fn passing_row_sql() -> String {
     )
 }
 
-/// The verdict row that projects observation `observation_id` of `check_name`
-/// at `input_hash`, while the cache still holds it: a later run at the same
-/// key replaces it.
 pub(crate) async fn check_result_for_observation_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -444,9 +349,6 @@ pub(crate) async fn check_result_for_observation_conn(
 }
 
 impl CheckResultCacheEntry {
-    /// A row standing for `observation` once the cache no longer holds the one
-    /// that projected it: its exit and its stored compact result, which
-    /// carries the run's own declaration but no finding set.
     pub(crate) fn standing_for_observation(
         project_id: &str,
         observation: crate::execution::checks_status::RecordedObservation<'_>,
@@ -484,24 +386,6 @@ impl CheckResultCacheEntry {
     }
 }
 
-/// The newest recorded finding set a lint result `parser` wrote carries for one
-/// `(check, input hash)` lane, of either verdict: the set describes the tree,
-/// not the verdict computed from it, so a branch run's red over its base and
-/// main's own whole-tree red record the same set for the same inputs. A row
-/// that recorded no set (written before sets were, or past the cap) is passed
-/// over rather than read as an empty one.
-///
-/// Only rows executed on one of `verdict_platforms` count, the platforms whose
-/// answer is the check's verdict (tenet 1525). The input hash names the
-/// orchestrator's platform, not the executor's, so a main lane on another
-/// platform shares the key, and a finding that compiles only there (a cfg, a
-/// type alias of a different width) would otherwise reach the subtraction. A
-/// row with no recorded platform is not a baseline; nor is anything when
-/// `verdict_platforms` is empty.
-///
-/// `workspace_provenance` admits only rows whose known Workspace provenance
-/// names this project, so neither an InTree nor a legacy row of unknown
-/// provenance can stand as a Workspace baseline. InTree lookups stay key-only.
 pub(crate) fn latest_lint_tree_findings(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -541,9 +425,6 @@ pub(crate) fn latest_lint_tree_findings(
     })
 }
 
-/// [`latest_lint_tree_findings`] on a connection the caller already holds, so
-/// a projection judging its lint lanes reads their bases in its own
-/// transaction.
 pub(crate) async fn latest_lint_tree_findings_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -589,7 +470,6 @@ pub(crate) async fn latest_lint_tree_findings_conn(
         let Ok(parsed) = serde_json::from_str::<ParsedCheckResult>(&document) else {
             continue;
         };
-        // A scoped run's findings are a slice of the tree, never its baseline.
         if matches!(parsed.selection.as_str(), "filtered" | "partial" | "empty") {
             continue;
         }
@@ -603,7 +483,6 @@ pub(crate) async fn latest_lint_tree_findings_conn(
     Ok(None)
 }
 
-/// The infrastructure rows of one lane under `scopes` scope strings.
 fn infra_rows_sql(scopes: usize) -> String {
     format!(
         "SELECT project_id, tree_hash, input_hash, check_name, exit_code,
@@ -621,8 +500,6 @@ fn infra_rows_sql(scopes: usize) -> String {
     )
 }
 
-/// Latch one infrastructure scope's escalation once its streak reaches the
-/// bound.
 fn claim_escalation_sql() -> String {
     format!(
         "UPDATE check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
@@ -635,7 +512,6 @@ fn claim_escalation_sql() -> String {
     )
 }
 
-/// Charge one more observed failure to `scopes` scopes still under the bound.
 fn charge_streak_sql(scopes: usize) -> String {
     format!(
         "UPDATE check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
@@ -649,7 +525,6 @@ fn charge_streak_sql(scopes: usize) -> String {
     )
 }
 
-/// Clear the streak and escalation of `scopes` scopes after a real verdict.
 fn reset_streak_sql(scopes: usize) -> String {
     format!(
         "UPDATE check_result_cache INDEXED BY {CHECK_RESULT_CACHE_KEY_INDEX}
@@ -662,7 +537,6 @@ fn reset_streak_sql(scopes: usize) -> String {
     )
 }
 
-/// The newest own-evaluation row for one `(check, input hash)` lane of a head.
 fn head_rows_sql() -> String {
     format!(
         "SELECT r.project_id, r.tree_hash, r.input_hash, r.check_name, r.exit_code,
@@ -682,8 +556,6 @@ fn head_rows_sql() -> String {
     )
 }
 
-/// A fresh verdict survives replacement of the same input key in the reuse
-/// cache. A reuse alias is not an own verdict: it still needs the reuse checks.
 fn own_alias_rows_sql() -> String {
     let aliases = check_aliases_sql(
         "project_id = ?1 AND commit_sha = ?2 AND check_name = ?3
@@ -708,51 +580,25 @@ fn own_alias_rows_sql() -> String {
     )
 }
 
-/// Everything [`list_check_results_for_inputs_conn`] needs to know about one head.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeadVerdictKeys<'a> {
-    /// The head's sealed tree. Rows written at it are this head's own evaluations.
     pub tree_hash: &'a str,
-    /// Check name → input hash at this head, from
-    /// [`crate::execution::checks::check_input_hashes`].
     pub input_hashes: &'a std::collections::HashMap<String, String>,
-    /// The head scope infrastructure rows are bound to.
     pub job_id: &'a str,
     pub commit_sha: &'a str,
-    /// The merge base this head's lanes are judged against, when the reader
-    /// knows it. A base-subtracting lane's row is judged against a base's
-    /// recorded finding set at read time, this one's even when the row
-    /// subtracted another (`lint_baseline::judge_recorded_row_conn`).
     pub base_commit: Option<&'a str>,
-    /// `base_commit` keyed for each subtracting check, which a row that
-    /// subtracted another base is judged against; `None` when the reader could
-    /// not resolve the keys.
     pub base_lint: Option<&'a crate::execution::lint_baseline::ReaderBaseKeys>,
-    /// The keys earlier runner builds made for this head's checks, newest
-    /// build first. Each finds only what that build recorded at this tree;
-    /// none is a key anything is reused by. Empty where the caller holds no
-    /// tree to derive them from, such as a recorded wave plan.
     pub earlier_builds: &'a [BuildInputHashes],
     pub governing_revision: &'a ConfigRevision,
-    /// The toolchain identity this head's checks expect to run under
-    /// (`cairn_checkenv::expected_toolchain_identity_in` at its checkout). A
-    /// verdict borrowed from another tree answers only if it was produced
-    /// under the same versions of the check's runtime instruments.
     pub expected_toolchain: &'a str,
 }
 
-/// The input hashes an earlier build made for a head's checks
-/// ([`crate::execution::checks::check_input_hashes_under_semantics`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BuildInputHashes {
-    /// The check-semantics identity the hashes were made under, or a legacy
-    /// row's runner build id ([`earlier_semantics_at_tree`]).
     pub build: String,
     pub input_hashes: std::collections::HashMap<String, String>,
 }
 
-/// [`HeadVerdictKeys`] holding its own copies, for a read whose future must own
-/// what it reads by.
 #[derive(Clone, Debug)]
 pub(crate) struct OwnedHeadVerdictKeys {
     pub tree_hash: String,
@@ -852,7 +698,6 @@ fn row_to_check_result(
     })
 }
 
-/// Result of querying the checkpoint command cache for a job.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointCacheResult {
@@ -863,10 +708,6 @@ pub struct CheckpointCacheResult {
     ran_at: i32,
 }
 
-/// Get a cached project-declared check result by project, check name, and the
-/// per-check INPUT hash (the content identity of just that check's impact-matched
-/// files). Keying on the input hash — rather than the whole sealed tree — is what
-/// lets a commit that touched none of a check's inputs reuse the stored verdict.
 pub(crate) fn get_check_result(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -906,19 +747,12 @@ pub(crate) fn get_check_result(
     })
 }
 
-/// Load the most recent reusable verdict admitted by the project's declared trust set.
 pub(crate) struct ReusableCheckLookup<'a> {
     pub project_id: &'a str,
     pub check_name: &'a str,
     pub input_hash: &'a str,
     pub verdict_platforms: &'a [String],
-    /// When set, only observations these machines produced may answer. A
-    /// request that named a machine wants that machine's answer, not a
-    /// sibling's on the same platform.
     pub executor_ids: Option<&'a [String]>,
-    /// The check-semantics identity a stored verdict must have been recorded
-    /// under (`cairn_checkenv::check_semantics_identity`). A row recorded
-    /// before the identity existed carries none and never answers.
     pub check_semantics_id: &'a str,
     pub verdict_environment_hash: &'a str,
     pub result_schema_version: i64,
@@ -926,8 +760,6 @@ pub(crate) struct ReusableCheckLookup<'a> {
 }
 
 impl ReusableCheckLookup<'_> {
-    /// Whether any row could satisfy this lookup. An empty trust set, executor
-    /// list, or identity admits nothing, so the read is skipped.
     fn is_answerable(&self) -> bool {
         !(self.verdict_platforms.is_empty()
             || self.executor_ids.is_some_and(<[String]>::is_empty)
@@ -937,8 +769,6 @@ impl ReusableCheckLookup<'_> {
     }
 }
 
-/// [`ReusableCheckLookup`] holding its own copies, for a read whose future must
-/// own what it reads by.
 struct OwnedReusableCheckLookup {
     project_id: String,
     check_name: String,
@@ -1003,8 +833,6 @@ pub(crate) fn get_reusable_check_result(
     })
 }
 
-/// An exact-head gate reads the immutable observation, never a cache row or alias
-/// that could have been stamped onto this head by an evaluation elsewhere.
 pub(crate) fn get_exact_check_observation(
     db: Arc<LocalDb>,
     lookup: ReusableCheckLookup<'_>,
@@ -1071,8 +899,6 @@ pub(crate) fn get_exact_check_observation(
     })
 }
 
-/// The newest reusable verdict for one lane, admitted by `platforms` trusted
-/// verdict platforms and, when `executors` is set, only that many machines.
 fn reusable_check_result_sql(
     platforms: usize,
     executors: Option<usize>,
@@ -1118,7 +944,6 @@ fn reusable_check_result_sql(
     )
 }
 
-/// [`get_reusable_check_result`] on a connection the caller already holds.
 pub(crate) async fn get_reusable_check_result_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     lookup: ReusableCheckLookup<'_>,
@@ -1168,137 +993,46 @@ pub(crate) async fn get_reusable_check_result_conn(
     }))
 }
 
-/// Consecutive OBSERVED infrastructure failures one
-/// `(project_id, check_name, input_hash)` triple may accumulate before Cairn
-/// stops executing it.
-///
-/// An infrastructure failure is not a verdict, so [`get_check_result`] never
-/// reuses its row — which means the triple re-executes on every subsequent
-/// evaluation with nothing to stop it. Three attempts is enough to distinguish a
-/// transient stumble (a slot that lost a race, a daemon mid-restart) from a
-/// standing defect like the sccache adoption failure that struck three separate
-/// times, and cheap enough that a genuinely transient failure still gets its
-/// retries. It is a constant rather than a setting because an operator with a
-/// broken toolchain needs the loop stopped, not a knob to tune.
-///
-/// **What this bounds, precisely: RETRIES taken after a failure has been
-/// observed.** It is not a cap on the total number of times a command can run.
-/// Evaluations that begin simultaneously, before any failure has been recorded,
-/// are all admitted — at that instant nothing has come back and there is no
-/// evidence to refuse them with, and refusing on suspicion would strip a healthy
-/// check of its verdict and blame infrastructure for it (see
-/// `concurrent_evaluations_of_a_healthy_triple_are_all_admitted`). So `K`
-/// simultaneous first attempts cost `K` executions, after which the counter
-/// governs and the triple converges on suppression rather than looping. Removing
-/// that residue needs deduplication of identical concurrent work, not a stricter
-/// counter: CAIRN-3271.
 pub(crate) const OBSERVED_INFRA_FAILURE_BOUND: i64 = 3;
 
-/// The scope grammar for infrastructure rows, in one place.
-///
-/// `check_result_cache.environment_fingerprint` answers two different questions
-/// for an infrastructure row: which head may SEE it, and which counter BOUNDS a
-/// retry. The head scope answers both, and only for a condition a new commit can
-/// clear. The other two answer only the second, for failures no source commit
-/// repairs. Every form is namespaced so all three share the column without ever
-/// colliding, and the head form is byte-identical to what it has always been so
-/// existing rows keep matching.
-///
-/// The head scope: this job at this commit.
 pub(crate) fn infra_suppression_scope(job_id: &str, commit_sha: &str) -> String {
     format!("infra:{}:{job_id}:{commit_sha}", job_id.len())
 }
 
-/// The head scope on one platform: this job at this commit, as `os` runs it.
-/// A command that stalls at a commit on one platform (a platform-specific
-/// hang) says nothing about whether it finishes on another, so its counter
-/// must not refuse the others. Namespaced so it can never collide with the
-/// head form above, which stays byte-identical.
 pub(crate) fn infra_platform_head_scope(job_id: &str, commit_sha: &str, os: &str) -> String {
     format!("infra:platform:{os}:{}:{job_id}:{commit_sha}", job_id.len())
 }
 
-/// One machine's current repair identity. It moves when that machine's measured
-/// facts change or its operator declares it repaired — which is exactly when a
-/// host defect observed on it is worth attempting again.
 pub(crate) fn infra_env_scope(digest: &str) -> String {
     format!("infra:env:{digest}")
 }
 
-/// The capability set a check's selector can reach across the whole fleet. It
-/// moves when a machine that changes the answer to "is there anywhere to run
-/// this at all?" attaches, detaches, changes what it advertises, recovers its
-/// telemetry, or is declared repaired. Repair epochs belong only to the
-/// eligible machines, so an unrelated machine's repair re-arms nothing.
 pub(crate) fn infra_fleet_scope(digest: &str) -> String {
     format!("{INFRA_FLEET_SCOPE_PREFIX}{digest}")
 }
 
-/// Every fleet-domain scope begins with this, so a store-wide sweep can tell a
-/// fleet counter from the others without knowing any digest.
 pub(crate) const INFRA_FLEET_SCOPE_PREFIX: &str = "infra:fleet:";
 
-/// Which repair makes a suppressed check worth attempting again.
-///
-/// A domain earns its place only if we can compute an identity that MOVES when
-/// its repair happens, and only if reaching the bound implies the right
-/// consequence. These four do; a fifth would have to prove the same.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Copy)]
 pub(crate) enum InfraRepairDomain {
-    /// A new commit. Cell races, lost links, capacity — conditions local to one
-    /// attempt at one head, which must stay narrow and retryable elsewhere.
     Head,
-    /// A new commit, counted per platform. A command that stops making
-    /// progress at a commit does so as one platform runs it, so reaching the
-    /// bound on one platform removes that platform from the request; only
-    /// every platform bounded refuses it.
     HeadOnPlatform,
-    /// Repairing one machine. Reaching the bound here means AVOID that machine,
-    /// not refuse the check: somewhere else may still be healthy.
     Environment,
-    /// Changing the input, the machines the lane can be placed on, or a genuine
-    /// verdict landing for the input. Read from observations rather than
-    /// counted, and only for review lanes: see [`crate::execution::lane_breaker`].
-    /// Never a domain a failure is written under.
     Lane,
-    /// Changing what the fleet can do at all. Reaching the bound here means
-    /// refuse — there is nowhere to run.
     Fleet,
 }
 
-/// Every suppression counter one triple is live against at this moment.
-///
-/// Built by the caller that can see the fleet, and consumed by a cache layer
-/// that never decides which domain a failure belongs to — it only learns about
-/// a SET of scopes and reports which of them bounded the check.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InfraScopes {
     pub(crate) head: String,
-    /// Present when the fleet's capability identity for this check could be
-    /// computed. Absent means the caller had no fleet view, not that the fleet
-    /// is empty — an empty eligible set has its own stable digest.
     pub(crate) fleet: Option<String>,
-    /// `(executor_id, scope)` for every machine currently eligible to run this
-    /// check, sorted by executor id so an avoid set is deterministic.
     pub(crate) environments: Vec<(String, String)>,
-    /// `(os, scope)` for every platform whose answer this request counts,
-    /// sorted by platform. Empty when the request counts any platform, and
-    /// then a stall is charged to the head scope.
     pub(crate) platform_heads: Vec<(String, String)>,
-    /// The eligible machines that were measurement-blind when `fleet` was
-    /// computed, by name. Their blindness is part of the fleet identity, so a
-    /// fleet suppression read under it lifts the moment their telemetry is
-    /// fresh again, and this is how its message names that repair.
     pub(crate) fleet_blind: Vec<String>,
-    /// Whether the lane breaker ([`crate::execution::lane_breaker`]) holds this
-    /// lane. Set only on the scopes a turn-end review wave reads, so a manual
-    /// run and the write and main cadences are never held by it.
     pub(crate) lane_breaker: bool,
 }
 
 impl InfraScopes {
-    /// The head domain alone. The honest scope set wherever no fleet view is
-    /// available, and the resting state of every path that has not been widened.
     pub(crate) fn head_only(job_id: &str, commit_sha: &str) -> Self {
         Self {
             head: infra_suppression_scope(job_id, commit_sha),
@@ -1310,10 +1044,6 @@ impl InfraScopes {
         }
     }
 
-    /// The digest of where this lane can be placed: the fleet scope and every
-    /// eligible machine's scope, without the head scopes that name this job.
-    /// Persisted on each failing observation, and compared by the dormant
-    /// re-arm and the lane breaker to tell whether the machines moved.
     pub(crate) fn placement_facts(&self) -> String {
         crate::execution::lane_breaker::placement_facts(
             self.fleet.as_deref(),
@@ -1325,7 +1055,6 @@ impl InfraScopes {
         )
     }
 
-    /// One head scope per platform this request counts.
     pub(crate) fn platform_heads_for(
         job_id: &str,
         commit_sha: &str,
@@ -1354,7 +1083,6 @@ impl InfraScopes {
             .map(|(_, scope)| scope.clone())
     }
 
-    /// Every live scope, head first.
     pub(crate) fn all(&self) -> Vec<&str> {
         let mut scopes = vec![self.head.as_str()];
         if let Some(fleet) = self.fleet.as_deref() {
@@ -1365,21 +1093,12 @@ impl InfraScopes {
         scopes
     }
 
-    /// The scopes a genuine VERDICT is evidence about, and so the only ones it
-    /// may clear.
-    ///
-    /// A pass proves three things and no more: this head ran the check, the
-    /// machine it ran on works for it, and the current capability set can
-    /// satisfy its selector. It proves nothing whatsoever about a sibling
-    /// machine, so a sibling's counter is never touched.
     pub(crate) fn verdict_scopes(
         &self,
         executor_id: Option<&str>,
         platform: Option<&str>,
     ) -> Vec<String> {
         let mut scopes = vec![self.head.clone()];
-        // A verdict on one platform proves the command finishes there, and
-        // nothing about another platform's stalls.
         if let Some(scope) = self.platform_head(platform) {
             scopes.push(scope);
         }
@@ -1397,13 +1116,6 @@ impl InfraScopes {
         scopes
     }
 
-    /// The scope a failure classified into `domain` is written under.
-    ///
-    /// Both fallbacks are deliberate. An environment failure whose provenance
-    /// does not name a live eligible executor belongs to a machine state this
-    /// scope set cannot address, and a fleet failure with no computed capability
-    /// identity has nothing durable to bind to. In each case the head domain is
-    /// the narrow, always-correct answer.
     pub(crate) fn scope_for(
         &self,
         domain: InfraRepairDomain,
@@ -1411,8 +1123,6 @@ impl InfraScopes {
         platform: Option<&str>,
     ) -> String {
         match domain {
-            // A lane trip is read from observations, never charged, so a
-            // failure is never classified into it; the head is the narrow answer.
             InfraRepairDomain::Head | InfraRepairDomain::Lane => self.head.clone(),
             InfraRepairDomain::HeadOnPlatform => self
                 .platform_head(platform)
@@ -1430,35 +1140,15 @@ impl InfraScopes {
     }
 }
 
-/// How one write moves a triple's consecutive-infrastructure-failure counter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InfraStreakOp {
-    /// A completed infrastructure failure. It OPENS the streak (`0` → `1`) but
-    /// does not advance one that is already open: every retry past the first is
-    /// counted by [`claim_check_execution`] at the moment it is RESERVED, so
-    /// counting it again on completion would charge one attempt twice.
     OpenStreak,
-    /// A completed infrastructure failure charged to a FLEET scope. A fleet
-    /// counter counts arm cycles that died, not attempts: it opens at `1` and
-    /// advances only when this failure comes from a different head (job and
-    /// tree) than the one that last charged it. Retrying one head against an
-    /// unchanged fleet asks the same question again and is the same failure,
-    /// so three retries inside one blind window are one, and only distinct
-    /// heads dying against the same fleet reach the bound. The reservation
-    /// never charges a fleet scope, because only here is the head known to be
-    /// a new one.
     ChargeArm,
-    /// A genuine verdict — a pass, or a red the agent's own change owns. The
-    /// substrate demonstrably works, so the streak and its escalation stamp go.
     Reset,
-    /// A cache-hit re-stamp, which reports an older verdict onto the current tree
-    /// rather than executing anything, and so must move nothing.
     Hold,
 }
 
 impl InfraStreakOp {
-    /// The bound parameter form. `CASE` on a bound integer keeps the whole
-    /// decision in one place in Rust rather than reconstructing it in SQL.
     fn as_param(self) -> i64 {
         match self {
             InfraStreakOp::ChargeArm => 2,
@@ -1470,11 +1160,6 @@ impl InfraStreakOp {
 }
 
 impl CheckResultCacheWrite {
-    /// Whether this payload records an infrastructure failure.
-    ///
-    /// Two independent questions read it: which row family the row belongs to,
-    /// and whether a fresh execution opens a streak. They are not the same
-    /// question and must not be answered from each other.
     pub(crate) fn is_infrastructure_failure(&self) -> bool {
         !self.passed
             && self
@@ -1484,14 +1169,10 @@ impl CheckResultCacheWrite {
                 .is_some_and(crate::execution::checks::CheckFailureKind::is_infrastructure)
     }
 
-    /// How this write moves the triple's counter. Derived from the payload rather
-    /// than passed in by the caller, so no store site can forget to maintain it.
     pub(crate) fn infra_streak_op(&self) -> InfraStreakOp {
         if self.cached == Some(true) {
             return InfraStreakOp::Hold;
         }
-        // A lane never offered to placement attempted nothing, so it neither
-        // opens a streak nor proves the substrate healthy.
         if self
             .failure_kind
             .as_deref()
@@ -1501,9 +1182,6 @@ impl CheckResultCacheWrite {
             return InfraStreakOp::Hold;
         }
         if self.is_infrastructure_failure() {
-            // Recorded so the death is visible and the dormant re-arm can see
-            // this head already met this fleet, but counted toward nothing:
-            // the window clearing on its own is the normal outcome.
             if self.transient_within_grace {
                 return InfraStreakOp::Hold;
             }
@@ -1520,11 +1198,6 @@ impl CheckResultCacheWrite {
     }
 }
 
-/// The infrastructure rows a triple holds under any of `scopes`, keyed by the
-/// scope each one is bound to.
-///
-/// One read for every live counter, so a decision that spans several repair
-/// domains is taken from a single snapshot rather than assembled from several.
 async fn read_infra_scope_rows(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -1550,37 +1223,22 @@ async fn read_infra_scope_rows(
     Ok(out)
 }
 
-/// One scope's stored evidence that a triple must not run.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SuppressedScope {
     pub(crate) scope: String,
-    /// The machine this scope bounds, for an environment-domain row.
     pub(crate) executor_id: Option<String>,
-    /// The platform this scope bounds, for a head-on-platform row.
     pub(crate) platform: Option<String>,
     pub(crate) entry: CheckResultCacheEntry,
 }
 
-/// Why a triple was refused, carrying the rows that prove it.
-///
-/// The rows come back from the same read that took the decision, so a caller
-/// reports the evidence it was refused ON rather than re-deriving a key and
-/// hoping a second lookup finds the row.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SuppressedCheck {
     pub(crate) domain: InfraRepairDomain,
-    /// Never empty: a suppression is always some scope's row. The environment
-    /// domain carries one entry per eligible machine, so a message can name what
-    /// each of them last did.
     pub(crate) scopes: Vec<SuppressedScope>,
-    /// For a fleet-domain suppression, the eligible machines whose blindness
-    /// is part of the identity it is bounded under: their telemetry turning
-    /// fresh is a repair that lifts it. Empty for every other domain.
     pub(crate) fleet_blind: Vec<String>,
 }
 
 impl SuppressedCheck {
-    /// The row a surface renders and re-stamps.
     pub(crate) fn evidence(&self) -> &CheckResultCacheEntry {
         &self
             .scopes
@@ -1593,7 +1251,6 @@ impl SuppressedCheck {
         self.evidence().infra_failure_streak
     }
 
-    /// The failure signature a lane-breaker suppression was tripped on.
     pub(crate) fn lane_signature(&self) -> Option<&str> {
         (self.domain == InfraRepairDomain::Lane)
             .then(|| {
@@ -1607,8 +1264,6 @@ impl SuppressedCheck {
     }
 }
 
-/// The suppression bounding a triple: a spent counter in some repair domain,
-/// else, for a review lane, a tripped lane breaker.
 async fn bounding_suppression(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -1633,12 +1288,6 @@ async fn bounding_suppression(
     .await
 }
 
-/// Which domain, if any, bounds this triple, given the rows its live scopes hold.
-///
-/// Ordered head, fleet, environment because the consequences narrow in that
-/// order: this head is refused, the whole fleet is refused, or every machine
-/// that could have taken the check is refused. A PARTIALLY bounded environment
-/// set is deliberately not suppression: it is an avoid set, read separately.
 fn bounding_domain(
     scopes: &InfraScopes,
     rows: &[(String, CheckResultCacheEntry)],
@@ -1667,9 +1316,6 @@ fn bounding_domain(
             ..single(InfraRepairDomain::Fleet, scope, entry)
         });
     }
-    // Per platform, the way environments are per machine: a partly bounded
-    // set narrows the request's platforms, and only a fully bounded one
-    // refuses it.
     if !scopes.platform_heads.is_empty() {
         let per_platform: Vec<SuppressedScope> = scopes
             .platform_heads
@@ -1713,8 +1359,6 @@ fn bounding_domain(
     })
 }
 
-/// The eligible machines whose own environment counters are spent, as executor
-/// ids. Work may still be placed — just not here.
 fn avoided_environments(
     scopes: &InfraScopes,
     rows: &[(String, CheckResultCacheEntry)],
@@ -1731,8 +1375,6 @@ fn avoided_environments(
         .collect()
 }
 
-/// The platforms whose own head counters are spent for this triple. The
-/// request may still run, just not on them.
 fn avoided_platforms(
     scopes: &InfraScopes,
     rows: &[(String, CheckResultCacheEntry)],
@@ -1749,19 +1391,6 @@ fn avoided_platforms(
         .collect()
 }
 
-/// The suppression bounding a triple right now, or `None` when it may still run.
-///
-/// This is the READ that renders a suppression, deliberately separate from
-/// [`get_check_result`]: a hit there is a reusable VERDICT, while this is the
-/// durable evidence that there is no verdict and no point looking for one.
-/// Collapsing them would make a suppressed check look cached, which is the exact
-/// lie the whole mechanism exists to avoid.
-///
-/// Whole rows come back because the caller needs two things from them: the
-/// streak and the last infrastructure diagnostic (for the agent's message and
-/// the operator's escalation), and every stored field, so a row can be
-/// re-stamped onto the current tree and a suppressed check still appears in
-/// tree-keyed listings instead of silently vanishing from the checklist.
 pub(crate) fn get_suppressed_check_result(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -1798,14 +1427,6 @@ pub(crate) fn get_suppressed_check_result(
     })
 }
 
-/// Claim the single operator escalation a suppressed scope is allowed, returning
-/// `true` for the caller that won it.
-///
-/// The conditional `UPDATE ... WHERE infra_escalated_at IS NULL` is what makes
-/// exactly-once a fact the database enforces rather than an invariant inferred
-/// from the counter: two cadences can evaluate the same triple concurrently, and
-/// only one of them writes the stamp. The scope is the one the failure was
-/// written under, so each repair domain escalates on its own terms.
 pub(crate) fn claim_infra_escalation(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -1847,45 +1468,15 @@ pub(crate) fn claim_infra_escalation(
     })
 }
 
-/// Whether a triple may execute right now — and, when it may and is already
-/// infrastructure-failing, the reservation that makes it true for exactly one
-/// caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CheckExecutionClaim {
-    /// Execute. Either the triple has no infrastructure history at all, or this
-    /// caller reserved one of its bounded retries. `avoid` names the eligible
-    /// machines whose own environment budgets are spent: the work may run, just
-    /// not there. `avoid_platforms` names the platforms whose own head budgets
-    /// are spent, which the request must drop from the platforms it counts.
     Clear {
         avoid: Vec<String>,
         avoid_platforms: Vec<String>,
     },
-    /// Do not execute: the retry budget of a whole repair domain is spent, and
-    /// the rows that prove it come back with the decision.
     Suppressed(Box<SuppressedCheck>),
 }
 
-/// Reserve one bounded retry for a triple, or report it suppressed.
-///
-/// This is the permission to execute, and the decision and the reservation share
-/// one transaction on purpose. Asking with a plain read and then counting the
-/// failure afterwards is not the same question: the write cadence and the
-/// turn-end cadence can evaluate one triple concurrently, so at
-/// `streak = BOUND - 1` both would observe "not suppressed", both would launch,
-/// and the triple would cost `BOUND + 1` executions — more with more concurrent
-/// evaluations. Deciding and reserving together makes the bound a fact the
-/// database enforces rather than one inferred from a read that is already stale.
-///
-/// The reservation applies only to a scope with an OPEN streak (`>= 1`). A
-/// healthy triple is not rationed: bounding executions at `streak = 0` would let
-/// `BOUND` concurrent evaluations of a perfectly good check suppress it.
-///
-/// The fleet scope is read here but never charged: a fleet counter counts the
-/// heads that died against it, which only the failure itself can say (see
-/// [`InfraStreakOp::ChargeArm`]). Charging it per reservation is what turned
-/// three re-arms of one dormant head inside one telemetry-blind minute into a
-/// fleet-wide suppression (cairn/5671).
 pub(crate) fn claim_check_execution(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -1927,10 +1518,6 @@ pub(crate) fn claim_check_execution(
                 }
                 let avoid = avoided_environments(&scopes, &rows);
                 let avoid_platforms = avoided_platforms(&scopes, &rows);
-                // Charge the retry to every scope that is still live for THIS
-                // attempt. A bounded environment is excluded: the attempt is not
-                // going there, so spending its budget again would charge a
-                // machine for work it never received.
                 let chargeable: Vec<String> = scopes
                     .all()
                     .into_iter()
@@ -1966,12 +1553,6 @@ pub(crate) fn claim_check_execution(
     })
 }
 
-/// Store a project-declared check result keyed by `(project_id, check_name,
-/// input_hash)`. The row retains the latest visible verdict until a pass exists;
-/// once a pass exists, later failed attempts cannot demote that reusable evidence.
-/// A pass may refresh another pass, including cache-hit tree/job re-stamping while
-/// preserving the original executor provenance. This is a latest-row store, not
-/// complete attempt history.
 pub fn store_check_result(
     db: Arc<LocalDb>,
     mut result: CheckResultCacheWrite,
@@ -1979,10 +1560,6 @@ pub fn store_check_result(
     result.target_results_json =
         crate::execution::check_parsers::stored_result_json(result.target_results_json);
     let streak_op = result.infra_streak_op().as_param();
-    // Family is a property of the PAYLOAD, never of how the counter moves. A
-    // re-stamp moves nothing (`Hold`) and is still an infrastructure row, so
-    // reading the family off the streak op inserted every presentation row as a
-    // verdict — a suppression rendering as a result about the agent's change.
     let row_family = if result.is_infrastructure_failure() {
         RowFamily::InfraSuppression
     } else {
@@ -1992,20 +1569,9 @@ pub fn store_check_result(
         db.write(|conn| {
             let result = result.clone();
             Box::pin(async move {
-                // Unix MILLISECONDS, the one unit this column speaks. The
-                // observation projection that writes every verdict row into the
-                // same table records the observation's own millisecond instant,
-                // and recency rankings compare the two families directly.
                 let ran_at = chrono::Utc::now().timestamp_millis();
-                // The head scope is shared by both families — verdicts are
-                // written under it too — so a `Hold` re-stamp could otherwise
-                // upsert onto a real red verdict and convert it into a
-                // suppression. Invariant: a re-stamp reports an existing row and
-                // never moves it between families.
-                // `?22 = 2` is a fleet charge: it advances only when the row was
-                // last charged by a different head, which the row's own
-                // `job_id` and `tree_hash` record (the upsert compares them
-                // before overwriting them with this head's).
+                // WHY: verdicts share the head scope, so a `Hold` re-stamp must never move a row
+                // between families.
                 conn.execute(
                     &format!("
                     INSERT INTO check_result_cache (
@@ -2117,9 +1683,6 @@ pub fn store_check_result(
     Ok(())
 }
 
-/// List every cached check result for a project at one sealed tree identity,
-/// ordered by check name. Powers the `/checks` projection and the PR-node
-/// `### Systematic checks` section, which render all of a tree's verdicts at once.
 #[cfg(test)]
 pub(crate) fn list_check_results(
     db: Arc<LocalDb>,
@@ -2162,32 +1725,8 @@ pub(crate) fn list_check_results(
     })
 }
 
-/// List the MOST RECENT cached result per check name for a project, across every
-/// sealed tree the project has ever run against. Where [`list_check_results`] is
-/// keyed to one tree (the node/PR views, which show a single tree's verdicts),
-/// this powers the project-settings Checks editor, which has no worktree in scope
-/// and wants "how did each configured check last do".
-///
-/// One row per `check_name` is selected by ranking each check's rows by recency
-/// (`ran_at`, tie-broken by `tree_hash`) and keeping the first. The tie-break
-/// makes the pick deterministic when two trees share a `ran_at` second. Ordered
-/// by check name for a stable render. Backed by
-/// `idx_check_result_cache_project_check_recency`, whose column order matches the
-/// partition and the ordering inside it.
-///
-/// This was an `NOT EXISTS` anti-join ("keep the row no newer row outranks"),
-/// which is quadratic: SQLite could constrain the correlated inner scan only by
-/// `project_id`, so it rescanned every project row once per project row. At the
-/// 11,472 rows one real project had accumulated that is ~131M row visits, and it
-/// measured 108.7 SECONDS against 45ms for a plain count of the same table
-/// (CAIRN-3108). Because this runs inside the synchronous write-check planning
-/// unit, that cost landed on the critical path of every source-touching commit.
-/// The window form returns the identical rows in ~80ms. Keep it non-correlated.
-///
-/// One deliberate semantic difference: the anti-join returned BOTH rows when two
-/// shared an exact (`ran_at`, `tree_hash`) — neither strictly outranks the other —
-/// while `ROW_NUMBER` keeps one. Every caller keys by check name, so one row per
-/// check is what they already assumed.
+// WHY: a correlated NOT EXISTS form is quadratic here (108.7 s at 11k rows against ~80 ms windowed),
+// and this runs on every source-touching commit's planning path.
 pub fn list_latest_check_results_for_project(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -2235,28 +1774,6 @@ pub fn list_latest_check_results_for_project(
     })
 }
 
-/// The most recent PASSING cached result per check name for one job.
-///
-/// This is the baseline selector for write-cadence check planning: "the last time
-/// this check went green on THIS branch". Two properties matter and neither is
-/// offered by [`list_latest_check_results_for_project`], which ranks rows across
-/// the whole project regardless of job:
-///
-/// - **Job scoping.** A baseline tree is only a useful narrowing anchor if it sits
-///   on the same branch lineage as the tree being planned. A row re-stamped by a
-///   concurrently running sibling branch yields a delta that is the *symmetric
-///   difference* of two unrelated trees — every file either branch touched — which
-///   is routinely wider than the plain branch diff the narrowing was meant to beat.
-/// - **Passing only.** Narrowing is anchored on a green verdict, so a failing row
-///   must not displace the older green one it superseded. Ranking all rows and then
-///   discarding a failing winner throws the branch's real baseline away and
-///   collapses selection back to the full branch diff on every red run — exactly
-///   when an agent is iterating and wants the tightest possible loop.
-///
-/// Non-correlated window form, for the reason spelled out on
-/// [`list_latest_check_results_for_project`]: this runs inside the synchronous
-/// write-check planning unit, on the critical path of every source-touching commit.
-/// `idx_check_result_cache_job` constrains the scan to one job's rows.
 pub(crate) fn list_latest_passing_check_results_for_job(
     db: Arc<LocalDb>,
     job_id: &str,
@@ -2304,9 +1821,6 @@ pub(crate) fn list_latest_passing_check_results_for_job(
     })
 }
 
-/// Return rows attributable to one executor connection generation. This is the
-/// bulk invalidation and inspection seam; cache identity itself remains independent
-/// of executor provenance.
 pub fn list_check_results_for_executor_generation(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -2348,14 +1862,11 @@ pub fn list_check_results_for_executor_generation(
     })
 }
 
-/// Cached result for one project-declared check at one sealed tree identity.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckResultCacheEntry {
     pub(crate) project_id: String,
     pub(crate) tree_hash: String,
-    /// Per-check input hash: the content identity of just this check's impact-
-    /// matched files. The cache's real key (with project + check name).
     pub(crate) input_hash: String,
     pub(crate) check_name: String,
     pub(crate) exit_code: i32,
@@ -2366,14 +1877,7 @@ pub struct CheckResultCacheEntry {
     pub(crate) target_results_json: Option<String>,
     pub(crate) job_id: Option<String>,
     pub(crate) cached: Option<bool>,
-    /// Terminal classification of a FAILING check — `"timed_out"`,
-    /// `"spawn_error"`, or `"killed"` — refining the binary `passed` verdict so
-    /// abnormal deaths render as themselves. `None` for a pass, an ordinary
-    /// non-zero exit, and legacy rows. See [`crate::execution::checks::CheckFailureKind`].
     pub(crate) failure_kind: Option<String>,
-    /// Consecutive infrastructure failures recorded at this triple. `0` for a row
-    /// whose latest evaluation produced a genuine verdict; at
-    /// [`OBSERVED_INFRA_FAILURE_BOUND`] the triple is suppressed and no longer executed.
     pub(crate) infra_failure_streak: i64,
     pub(crate) executor_id: Option<String>,
     pub(crate) executor_device_id: Option<String>,
@@ -2383,20 +1887,12 @@ pub struct CheckResultCacheEntry {
     pub(crate) executor_started_at_unix_ms: Option<i64>,
     pub(crate) executor_finished_at_unix_ms: Option<i64>,
     pub(crate) toolchain_fingerprint: Option<String>,
-    /// The commit whose `.cairn/config.yaml` declared the check this row's
-    /// verdict came from. `None` on legacy rows written before provenance was
-    /// recorded; such a row is diagnostic only and is never an exact reusable
-    /// hit, because nothing proves which definition produced it.
     pub(crate) defined_by_commit_sha: Option<String>,
     pub(crate) governing_revision: Option<ConfigRevision>,
-    /// The immutable observation a verdict row projects. `None` for an
-    /// infrastructure row and for rows written before observations existed.
     pub(crate) source_observation_id: Option<String>,
-    /// The source was unlinked by retention, not absent from legacy evidence.
     pub(crate) source_observation_evicted: bool,
 }
 
-/// A reusable hot-cache result and the immutable observation that produced it.
 #[derive(Debug, Clone)]
 pub(crate) struct ReusableCheckResult {
     pub(crate) entry: CheckResultCacheEntry,
@@ -2404,12 +1900,10 @@ pub(crate) struct ReusableCheckResult {
     pub(crate) environment_fingerprint: String,
 }
 
-/// Write payload for a check-result cache row.
 #[derive(Debug, Clone)]
 pub struct CheckResultCacheWrite {
     pub project_id: String,
     pub tree_hash: String,
-    /// Per-check input hash — see [`CheckResultCacheEntry::input_hash`].
     pub input_hash: String,
     pub check_name: String,
     pub exit_code: i32,
@@ -2419,8 +1913,6 @@ pub struct CheckResultCacheWrite {
     pub target_results_json: Option<String>,
     pub job_id: Option<String>,
     pub cached: Option<bool>,
-    /// Terminal classification of a FAILING check — see
-    /// [`CheckResultCacheEntry::failure_kind`].
     pub failure_kind: Option<String>,
     pub executor_id: Option<String>,
     pub executor_device_id: Option<String>,
@@ -2430,18 +1922,11 @@ pub struct CheckResultCacheWrite {
     pub executor_started_at_unix_ms: Option<i64>,
     pub executor_finished_at_unix_ms: Option<i64>,
     pub toolchain_fingerprint: Option<String>,
-    /// The commit whose `.cairn/config.yaml` declared this check — see
-    /// [`CheckResultCacheEntry::defined_by_commit_sha`].
     pub defined_by_commit_sha: Option<String>,
-    /// Empty for legacy verdict rows; a head-scoped namespace for infrastructure
-    /// breaker rows so overlapping jobs and commits cannot mutate each other.
     pub environment_fingerprint: String,
     pub verdict_platform: Option<String>,
     pub verdict_arch: Option<String>,
     pub verdict_environment_hash: Option<String>,
-    /// A historical measurement-blind death recorded inside its grace: the
-    /// row is recorded, so the death is visible and its head is remembered,
-    /// but no counter moves. `false` for every verdict and every other death.
     pub transient_within_grace: bool,
 }
 
@@ -2455,18 +1940,11 @@ pub struct CheckTestResultRow {
     pub skip_reason: Option<String>,
     pub declaration_source: Option<String>,
     pub flaky: bool,
-    /// When the test started, in milliseconds from the lane's timeline origin
-    /// (the one `phases.origin` names). `None` for a test that never started,
-    /// a deferral, and a runner that does not stamp starts.
     pub started_offset_ms: Option<i64>,
-    /// `duration_ms` is a plain pass's duration read back from its bucket,
-    /// within about 10% (`cairn_db::storage::check_passes`).
     pub duration_approximate: bool,
 }
 
 impl CheckTestResultRow {
-    /// Whether this outcome is a plain pass, which the store keeps as its
-    /// observation's pass set rather than as a row.
     pub(crate) fn is_plain_pass(&self) -> bool {
         cairn_db::storage::check_passes::is_plain_pass(
             &self.status,
@@ -2478,8 +1956,6 @@ impl CheckTestResultRow {
         )
     }
 
-    /// A plain pass as a reader gets it back: its id, passed, and its
-    /// approximate duration; no start, no attempt count.
     pub(crate) fn plain_pass(test_id: String, duration_ms: Option<i64>) -> Self {
         Self {
             test_id,
@@ -2495,8 +1971,6 @@ impl CheckTestResultRow {
         }
     }
 
-    /// This outcome as the store reads it back: a plain pass reduced to
-    /// [`Self::plain_pass`] with its duration bucketed, anything else whole.
     fn as_stored(&self) -> Self {
         use cairn_db::storage::check_passes::{bucket_duration_ms, duration_bucket};
         if self.is_plain_pass() {
@@ -2574,7 +2048,6 @@ impl SealedCheckCoordinate {
     }
 }
 
-/// One plan-audit row of an observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckAuditFindingRow {
     pub finding_id: String,
@@ -2597,9 +2070,7 @@ pub struct FreshCheckObservationWrite {
     pub id: String,
     pub public_handle: String,
     pub project_id: String,
-    /// The commit whose content this execution evaluated.
     pub commit_sha: String,
-    /// Immutable configuration that governed the executed check, independent of code.
     pub governing_revision: ConfigRevision,
     pub tree_hash: String,
     pub check_name: String,
@@ -2628,71 +2099,31 @@ pub struct FreshCheckObservationWrite {
     pub executor_lease_epoch: Option<i64>,
     pub executor_started_at_unix_ms: Option<i64>,
     pub executor_finished_at_unix_ms: Option<i64>,
-    /// The implementation identity of the build that recorded it: provenance.
     pub runner_build_id: Option<String>,
-    /// The check-semantics identity it was keyed under, which reuse matches.
     pub check_semantics_id: Option<String>,
     pub toolchain_fingerprint: Option<String>,
     pub output_tail: String,
     pub target_results_json: Option<String>,
-    /// The population `tests` describes, as the producer's structured result
-    /// declared it (`full`, `filtered`, `empty`, `fast`, `unknown`); `None` when
-    /// the run produced no parse.
     pub selection: Option<String>,
-    /// Tests the fast tier terminated at its per-test budget. Each one is also a
-    /// `deferred` row in `tests`, persisted to `check_deferred_tests`.
     pub deferred_count: i64,
-    /// The plan audit's state and, when it did not judge the run, why. `None`
-    /// for a lane that carries no audit.
     pub plan_audit_state: Option<String>,
     pub plan_audit_note: Option<String>,
-    /// Persisted to `check_audit_findings`.
     pub audit_findings: Vec<CheckAuditFindingRow>,
-    /// Where the lane's wall clock went, when its runner measured it.
     pub phases: Option<CheckPhases>,
-    /// The executor's `ExecutionWarmth`: what the cell held when the command
-    /// started (`ExecutionWarmth::as_str`); `None` when it made no claim.
     pub execution_warmth: Option<String>,
-    /// The executor's `CellOrigin` for the cell the command ran in.
     pub cell_origin: Option<ObservedCellOrigin>,
-    /// The build jobs the executor gave the command, and what bounded them.
     pub build_jobs: Option<cairn_common::executor_protocol::BuildJobs>,
     pub tests: Vec<CheckTestResultRow>,
-    /// The suppression scopes this verdict is evidence ABOUT, and the only ones
-    /// a genuine verdict clears. A pass on one machine says nothing about a
-    /// sibling machine's toolchain, so the producer — which knows where the run
-    /// happened and what its selector could reach — names them rather than
-    /// letting the cache infer a scope from the job id.
     pub infra_reset_scopes: Vec<String>,
-    /// How a run that ended with a failure kind failed, normalized so attempts
-    /// that failed the same way share it
-    /// ([`crate::execution::lane_breaker::failure_signature`]). `None` for a
-    /// verdict.
     pub failure_signature: Option<String>,
-    /// Structured compiler evidence extracted before the display excerpt is cut.
     pub compile_diagnostic_json: Option<String>,
-    /// Where a run that ended with a failure kind could have been placed
-    /// ([`InfraScopes::placement_facts`]). `None` for a verdict.
     pub placement_facts: Option<String>,
-    /// The substrate shape the runner concluded for a failure its own
-    /// machinery produced (`SubstrateFailureShape::stored`). `None` for a
-    /// verdict and for a failure the classifier read from the command's output.
     pub substrate_shape: Option<String>,
-    /// The nested-Seatbelt state of the lane that ran, as the executor attested
-    /// it for a macOS run
-    /// (`SandboxCapabilityEvidence::check_lane_provenance`). `None` elsewhere.
     pub nested_sandbox_lane: Option<String>,
-    /// The executor protocol the work was placed at
-    /// (`CellExecutionMeta::executor_protocol_version`). Provenance only:
-    /// never part of the reuse key. `None` when no executor accounted for
-    /// the run.
     pub executor_protocol_version: Option<i64>,
 }
 
 impl FreshCheckObservationWrite {
-    /// The rows this write stores, as the store will hold them: one row per
-    /// identity in each table, the first written (both inserts are
-    /// `ON CONFLICT DO NOTHING`).
     fn stored_rows(&self) -> Vec<&CheckTestResultRow> {
         let mut held = std::collections::HashSet::new();
         self.tests
@@ -2718,13 +2149,6 @@ impl FreshCheckObservationWrite {
         counts
     }
 
-    /// This observation as it may be recorded: complete and reusable only if
-    /// the one evidence classification every reader applies
-    /// ([`reconcile_evidence`](crate::execution::check_evidence::reconcile_evidence))
-    /// grants that authority to the rows this write will store. The reuse
-    /// predicate reads the stored `complete` and `reusable` columns, so a
-    /// claim decided anywhere else could admit evidence its own page calls
-    /// lost or incomplete. `compact` is the compact result this write stores.
     fn claiming_only_what_its_rows_carry(mut self, compact: Option<&str>) -> Self {
         use crate::execution::check_evidence::{reconcile_evidence, EvidenceInputs};
         if !(self.complete || self.reusable) {
@@ -2761,11 +2185,7 @@ impl FreshCheckObservationWrite {
 pub(crate) struct CachedCheckObservationWrite {
     pub manual_handle: Option<String>,
     pub project_id: String,
-    /// The commit the reused verdict is being aliased ONTO.
     pub commit_sha: String,
-    /// The commit whose `.cairn/config.yaml` declared the check at `commit_sha`
-    /// — the definition this reuse was admitted under. The source observation
-    /// keeps its own defining commit, untouched.
     pub governing_revision: ConfigRevision,
     pub tree_hash: String,
     pub check_name: String,
@@ -2779,14 +2199,9 @@ pub(crate) struct CachedCheckObservationWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckResultObservationProjection {
     pub disposition: String,
-    /// The defining commit recorded at the EVALUATED commit's alias.
     pub defined_by_commit_sha: Option<String>,
-    /// The defining commit recorded on the SOURCE observation, which may be a
-    /// different commit when the verdict was reused.
     pub source_defined_by_commit_sha: Option<String>,
-    /// Target configuration under which this evaluation or reuse was admitted.
     pub governing_revision: Option<ConfigRevision>,
-    /// Original immutable evidence, never restamped to the reuse target's revision.
     pub source_governing_revision: Option<ConfigRevision>,
     pub evaluated_tree_hash: String,
     pub evaluated_input_hash: String,
@@ -2823,37 +2238,20 @@ pub struct CheckResultObservationProjection {
     pub verdict_platform: Option<String>,
     pub verdict_arch: Option<String>,
     pub output_tail: String,
-    /// The tier of the source observation; `None` on rows recorded before the
-    /// column existed.
     pub selection: Option<String>,
     pub deferred_count: i64,
-    /// The source observation's phase timings; `None` on rows recorded before
-    /// they existed and on lanes whose runner does not measure them.
     pub phases: Option<CheckPhases>,
     pub execution_warmth: Option<String>,
     pub cell_origin: Option<ObservedCellOrigin>,
     pub build_jobs: Option<cairn_common::executor_protocol::BuildJobs>,
-    /// The source observation's nested-Seatbelt lane state; `None` on rows
-    /// recorded before it and on rows that are not macOS.
     pub nested_sandbox_lane: Option<String>,
-    /// The executor protocol the source observation's work was placed at;
-    /// `None` on rows recorded before it, which stay reusable as they were.
     pub executor_protocol_version: Option<i64>,
     pub tests: Vec<CheckTestResultRow>,
-    /// Global counts, independent of the requested page and filters.
     pub persisted_counts: ObservationTestCounts,
-    /// The observation's compact structured result (`verdict_result_json`):
-    /// its parser, counts, and, when the producer wrote it, the evidence
-    /// accounting the page reconciles against `persisted_counts`. Carries no
-    /// per-test rows. `None` for a run that produced no parse.
     pub verdict_result: Option<crate::execution::check_parsers::ParsedCheckResult>,
-    /// The source observation's number, so a reused verdict cites the execution
-    /// it came from at `check-observations/{number}`.
     pub number: Option<u64>,
-    /// The source observation's plan audit; `None` for a lane that carries none.
     pub plan_audit_state: Option<String>,
     pub plan_audit_note: Option<String>,
-    /// Every finding but the report-only ones, which are only counted.
     pub audit_findings: Vec<CheckAuditFindingRow>,
     pub audit_reported: usize,
     pub test_total: usize,
@@ -2866,7 +2264,6 @@ pub struct ObservationTestCounts {
     pub failed: usize,
     pub skipped: usize,
     pub deferred: usize,
-    /// Ledger-reported self-skips, which nextest normally reports as passes.
     pub self_skipped: usize,
 }
 
@@ -2876,17 +2273,11 @@ impl ObservationTestCounts {
     }
 }
 
-/// Where the cell a command ran in came from, as the executor's `CellOrigin`
-/// reported it: the seed on the cell's first occupancy (`clone`, `catalog`,
-/// `cold`) or `reused` after it, and the `CacheDistance` to the command's
-/// commit when the executor measured one: from a clone's source, or from where
-/// the command's class last completed in a reused cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedCellOrigin {
     pub kind: String,
     pub distance_files: Option<i64>,
     pub distance_crates: Option<i64>,
-    /// How long before the command its class last completed in the cell.
     pub class_age_ms: Option<i64>,
 }
 
@@ -2914,14 +2305,11 @@ impl ObservedCellOrigin {
     }
 }
 
-/// The observation columns [`observation_phases`] decodes, in its order.
 const OBSERVATION_PHASE_COLUMNS: &str = "o.phase_setup_ms,o.phase_compile_ms,o.phase_test_ms,\
      o.phase_doctest_ms,o.phase_publish_ms,o.phase_origin,o.compiled_units,\
      o.phase_passes_json,o.execution_warmth,o.cell_origin_kind,\
      o.cell_origin_distance_files,o.cell_origin_distance_crates,o.build_jobs_json";
 
-/// What [`observation_phases`] decodes: the phases when the row carries them,
-/// and the executor's warmth, cell origin, and build jobs either way.
 type ObservationMeasurements = (
     Option<CheckPhases>,
     Option<String>,
@@ -2929,8 +2317,6 @@ type ObservationMeasurements = (
     Option<cairn_common::executor_protocol::BuildJobs>,
 );
 
-/// Decode [`OBSERVATION_PHASE_COLUMNS`] starting at column `at`, and the
-/// cell's class age (`o.cell_class_age_ms`) at column `class_age_at`.
 fn observation_phases(
     row: &cairn_db::turso::Row,
     at: usize,
@@ -2979,8 +2365,6 @@ fn observation_phases(
             class_age_ms: row.opt_i64(class_age_at)?,
         })
     });
-    // A record this build cannot decode reads as unstated, never as a fault
-    // in the verdict it rides beside.
     let build_jobs = row
         .opt_text(at + 12)?
         .and_then(|json| serde_json::from_str(&json).ok());
@@ -2992,20 +2376,10 @@ fn observation_phases(
     ))
 }
 
-/// The columns of [`OBSERVATION_TEST_OUTCOMES`] every per-test reader selects,
-/// in the order [`observation_test_row`] decodes them.
 const OBSERVATION_TEST_COLUMNS: &str = "test_id,status,duration_ms,attempt_count,failure_excerpt,skip_reason,declaration_source,flaky,started_offset_ms";
 
-/// One observation's stored per-test rows, its id bound as `?1`: the result
-/// rows united with the deferred tests as `status = 'deferred'`, so a deferred
-/// test is visible as itself and no reader can count one as passed. Its plain
-/// passes are not rows; [`observation_outcomes`] adds them.
-///
-/// The id filter sits inside each arm because Turso pushes no predicate into a
-/// compound select. Filtered from outside, the union first materializes every
-/// test row of every observation: 16 s for one observation's tests against
-/// 75 ms through each table's key, on a production database of 3.3M test rows
-/// (cairn/5304). `observation_lookups_seek_their_index` pins the plan.
+// WHY: Turso pushes no predicate into a compound select, so the id filter sits in each arm; filtered
+// outside, the union materializes every test row (16 s vs 75 ms).
 const OBSERVATION_TEST_OUTCOMES: &str =
     "(SELECT test_id,status,duration_ms,attempt_count,failure_excerpt,skip_reason,
              declaration_source,flaky,started_offset_ms
@@ -3014,13 +2388,10 @@ const OBSERVATION_TEST_OUTCOMES: &str =
       SELECT test_id,'deferred',duration_ms,attempt_count,NULL,NULL,NULL,0,NULL
         FROM check_deferred_tests WHERE observation_id=?1) outcomes";
 
-/// An observation's stored per-test rows, in test order.
 fn observation_tests_sql() -> String {
     format!("SELECT {OBSERVATION_TEST_COLUMNS} FROM {OBSERVATION_TEST_OUTCOMES} ORDER BY test_id")
 }
 
-/// An observation's whole test manifest, in test order: its stored rows and its
-/// plain passes. The two never name one test.
 async fn observation_outcomes(
     conn: &cairn_core_base::storage::TrackedConnection,
     id: &str,
@@ -3043,8 +2414,6 @@ async fn observation_outcomes(
     Ok(tests)
 }
 
-/// One page of an observation's manifest after the page's filters (an exact
-/// status, a test-id substring), and how many tests passed the filters.
 async fn observation_test_page(
     conn: &cairn_core_base::storage::TrackedConnection,
     id: &str,
@@ -3067,9 +2436,6 @@ async fn observation_test_page(
     Ok((page, total))
 }
 
-/// Status counts over the whole observation, before any page/name/status filter.
-/// An observation's gating and allowlisted findings, and how many report-only
-/// ones it has.
 async fn observation_audit_findings(
     conn: &cairn_core_base::storage::TrackedConnection,
     id: &str,
@@ -3141,7 +2507,6 @@ async fn observation_test_totals(
     Ok(counts)
 }
 
-/// One per-test row selected as [`OBSERVATION_TEST_COLUMNS`].
 fn observation_test_row(row: &cairn_db::turso::Row) -> DbResult<CheckTestResultRow> {
     Ok(CheckTestResultRow {
         test_id: row.text(0)?,
@@ -3157,10 +2522,6 @@ fn observation_test_row(row: &cairn_db::turso::Row) -> DbResult<CheckTestResultR
     })
 }
 
-/// Whether a recorded result answers its lane
-/// ([`crate::execution::checks_status::LaneExistence::answers_the_lane`]),
-/// classified by the rule every lane reader applies: from its exit verdict, its
-/// stored failure kind, and its structured result when one was kept.
 fn result_answers_the_lane(
     passed: bool,
     failure_kind: Option<&str>,
@@ -3181,8 +2542,6 @@ fn result_answers_the_lane(
     .answers_the_lane()
 }
 
-/// The verdict row at one projection key `(project, check, input hash,
-/// environment, schema)`, seeking the table's primary key.
 fn projected_verdict_row_sql() -> String {
     format!(
         "SELECT source_observation_id, passed, failure_kind, target_results_json
@@ -3194,8 +2553,8 @@ fn projected_verdict_row_sql() -> String {
     )
 }
 
-/// Put the key predicates in each arm: Turso does not push outer filters
-/// through this union when it joins the observation table.
+// WHY: Turso does not push outer filters through this union when it joins the observation table, so
+// each arm carries the key predicates.
 fn check_aliases_sql(predicate: &str, workspace_suffix: &str) -> String {
     format!(
         "(SELECT project_id,commit_sha,check_name,environment_fingerprint,result_schema_version,
@@ -3212,10 +2571,6 @@ fn check_aliases_sql(predicate: &str, workspace_suffix: &str) -> String {
 const ALIAS_ENVIRONMENT_KEY: &str = "project_id = ?1 AND commit_sha = ?2 AND check_name = ?3
     AND environment_fingerprint = ?4 AND result_schema_version = ?5";
 
-/// Whether `column`'s configuration source belongs to the family `param` names
-/// (`'in_tree'` or `'workspace'`). InTree is every source that is not Workspace:
-/// legacy rows whose defining commit is unknown carry a NULL source and remain
-/// InTree coordinates, while Workspace is only ever an explicit source.
 fn config_source_family_sql(param: &str, column: &str) -> String {
     format!(
         "(({param}='in_tree' AND {column} IS NOT 'workspace') \
@@ -3223,8 +2578,6 @@ fn config_source_family_sql(param: &str, column: &str) -> String {
     )
 }
 
-/// The observation one commit alias names: its verdict, failure kind, and the
-/// input hash it judged.
 fn aliased_observation_sql() -> String {
     let aliases = check_aliases_sql(ALIAS_ENVIRONMENT_KEY, "AND config_store_sha = ?7");
     format!(
@@ -3236,7 +2589,6 @@ fn aliased_observation_sql() -> String {
     )
 }
 
-/// The verdict row at one projection key, when it exists.
 struct ProjectedVerdict {
     source_observation_id: Option<String>,
     passed: bool,
@@ -3272,7 +2624,6 @@ async fn projected_verdict(
     }))
 }
 
-/// Whether the hot projection row `observation` would replace holds an answer.
 async fn projection_holds_an_answer(
     conn: &cairn_core_base::storage::TrackedConnection,
     observation: &FreshCheckObservationWrite,
@@ -3290,10 +2641,6 @@ async fn projection_holds_an_answer(
     )
 }
 
-/// Whether the commit alias `observation` would replace names an answer. The
-/// aliased observation's structured result is read from the verdict row that
-/// still projects it; one a later observation has since displaced there is
-/// classified by its exit verdict and failure kind alone.
 async fn alias_names_an_answer(
     conn: &cairn_core_base::storage::TrackedConnection,
     observation: &FreshCheckObservationWrite,
@@ -3332,27 +2679,8 @@ async fn alias_names_an_answer(
     ))
 }
 
-/// Atomically persist an immutable fresh observation, its test manifest, commit
-/// alias, and hot projection. Reuse remains gated by the immutable observation.
-///
-/// The alias and the projection are latest-evaluation pointers, and an attempt
-/// that produced no verdict (an infrastructure death, a killed run, an empty or
-/// incomplete selection) never moves one off an answer: it says nothing about
-/// inputs another run already judged. Such an attempt is still recorded as its
-/// own immutable observation; an infrastructure death also writes its
-/// head-scoped infrastructure row, which lane readers choose between with the
-/// answer it did not displace.
-///
-/// A request handle the write names is associated in the same transaction when
-/// it can still take this observation. One that cannot (retired, or already
-/// answered otherwise) does not stop the evidence from committing: the run
-/// happened at a sealed coordinate, and the returned [`HandleAttachment`] says
-/// what became of the handle.
-///
-/// The observation's address number is drawn before the write, in its own
-/// transaction: the write holds the whole test manifest, and taking the
-/// project's one counter row inside it made concurrent lanes fail each other
-/// until a completed verdict exhausted its retries (cairn/7866).
+// WHY: the observation number is drawn in its own transaction before the write; holding the
+// project's counter row across the manifest write made concurrent lanes fail each other.
 #[allow(dead_code)]
 pub fn record_fresh_check_observation(
     db: Arc<LocalDb>,
@@ -3385,9 +2713,6 @@ pub fn record_fresh_check_observation(
     Ok(attachment)
 }
 
-/// The one transaction of [`record_fresh_check_observation`], inserting the
-/// observation under the `number` already drawn for it. A re-recording of a
-/// stored observation keeps the number it has.
 async fn write_fresh_check_observation(
     db: &LocalDb,
     observation: FreshCheckObservationWrite,
@@ -3395,8 +2720,6 @@ async fn write_fresh_check_observation(
 ) -> Result<HandleAttachment, ObservationWriteError> {
     let compact = compact_verdict_result(observation.target_results_json.as_deref());
     let observation = observation.claiming_only_what_its_rows_carry(compact.as_deref());
-    // The hot row keeps the result without its plain passes; the lane-answer
-    // classification below reads only counts, so it may read either form.
     let stored_result = crate::execution::check_parsers::stored_result_json(
         observation.target_results_json.clone(),
     );
@@ -3406,8 +2729,8 @@ async fn write_fresh_check_observation(
             let compact = compact.clone();
             let stored_result = stored_result.clone();
             Box::pin(async move {
-                // Keep immutable equality and insertion under Turso's positional
-                // bind limit by carrying the trailing provenance as one value.
+                // WHY: the trailing provenance travels as one value to stay under Turso's positional
+                // bind limit.
                 let phases = observation.phases.as_ref();
                 let trailing_provenance = serde_json::json!({
                     "definedByCommitSha": observation.governing_revision.in_tree_commit(),
@@ -3530,9 +2853,6 @@ async fn write_fresh_check_observation(
                             observation.id
                         )));
                     }
-                    // Both sides in the shape the store reads back, so an
-                    // observation recorded before plain passes left the rows
-                    // compares equal to its own re-recording.
                     let stored: Vec<CheckTestResultRow> =
                         observation_outcomes(conn, &observation.id).await?
                             .iter().map(CheckTestResultRow::as_stored).collect();
@@ -3628,10 +2948,8 @@ async fn write_fresh_check_observation(
                         trailing_provenance.as_str().into()
                     ]),
                 ).await?;
-                // A plain pass is not a row: it joins the observation's pass
-                // set, one row for the whole run (cairn/7717). The schema's
-                // one-outcome-per-test triggers cannot see the set, so the
-                // write holds the rule for it.
+                // WHY: the schema's one-outcome-per-test triggers cannot see the pass set, so this
+                // write refuses a deferred test that also has a plain pass.
                 let deferred: std::collections::HashSet<&str> = observation.tests.iter()
                     .filter(|test| test.status == "deferred")
                     .map(|test| test.test_id.as_str())
@@ -3648,8 +2966,6 @@ async fn write_fresh_check_observation(
                         plain_passes.push((test.test_id.clone(), test.duration_ms));
                         continue;
                     }
-                    // `check_test_results.status` cannot hold `deferred`, and must
-                    // not: a deferral is not a test result. It has its own table.
                     if test.status == "deferred" {
                         conn.execute(
                             "INSERT INTO check_deferred_tests (
@@ -3697,11 +3013,6 @@ async fn write_fresh_check_observation(
                     observation.failure_kind.as_deref(),
                     observation.target_results_json.as_deref(),
                 );
-                // A commit coordinate names the latest evaluation, not the
-                // immutable evidence itself. An explicit retry at the same
-                // coordinate supersedes this pointer while both source
-                // observations remain immutable and independently citable,
-                // unless the retry produced no verdict and the pointer holds one.
                 if answers || !alias_names_an_answer(conn, &observation).await? {
                 let alias_inserted = write_check_alias(conn, &CachedCheckObservationWrite {
                     manual_handle: None, project_id: observation.project_id.clone(), commit_sha: observation.commit_sha.clone(),
@@ -3816,31 +3127,17 @@ async fn write_fresh_check_observation(
     })
 }
 
-/// What a recording did with the request handle it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HandleAttachment {
-    /// The write names no handle.
     NoHandle,
-    /// The handle now cites this observation.
     Attached,
-    /// The handle already cited this exact observation and coordinate.
     AlreadyAttached,
-    /// The handle can never take this observation: it was retired, or it is
-    /// already answered otherwise. Its settled answer is left as it was.
     Unavailable { handle: String, reason: String },
 }
 
-/// Why a recording, its projection, or its claim settlement did not commit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObservationWriteError {
-    /// The store lost a race or ran out of time
-    /// ([`DbError::is_transient`](cairn_core_base::storage::DbError::is_transient)), so
-    /// the same write may still succeed.
     Transient(String),
-    /// The write was refused: it contradicts what is already stored (an
-    /// observation id naming different immutable evidence, a sealed
-    /// coordinate it does not match), or the store rejected it outright.
-    /// Repeating it can never succeed.
     Refused(String),
 }
 
@@ -3915,8 +3212,6 @@ async fn attach_manual_check_observation_conn(
     if changed == 1 {
         return Ok(HandleAttachment::Attached);
     }
-    // A replay can reach a handle whose response was already persisted.
-    // Accept only the exact association; never rewrite a settled answer.
     let mut existing = conn.query(
         "SELECT 1 FROM check_requests WHERE project_id=?1 AND id=?2 AND observation_id=?3 AND commit_sha=?4 AND tree_hash=?5 AND input_hash=?6",
         params![project_id, handle, observation_id, commit_sha, tree_hash, input_hash],
@@ -3957,9 +3252,6 @@ async fn attach_manual_check_observation_conn(
     })
 }
 
-/// Attach a coalesced request once the publisher names its canonical source.
-/// Fresh execution and cache reuse call the connection form inside their own
-/// recorder transaction, so recording cannot leave those handles unassociated.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn attach_manual_check_observation(
     db: &LocalDb,
@@ -4005,9 +3297,6 @@ pub(crate) async fn attach_manual_check_observation(
     })
 }
 
-/// Preserve only the facts the manual verdict classifier reads. Deserializing a
-/// small projection skips the per-test arrays without allocating a second
-/// manifest, and an absent or malformed parse stays absent.
 fn compact_verdict_result(json: Option<&str>) -> Option<String> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -4024,18 +3313,12 @@ fn compact_verdict_result(json: Option<&str>) -> Option<String> {
         deferred: usize,
         #[serde(default)]
         unverified: Option<String>,
-        // Bounded at ingestion (named identities are capped), so the compact
-        // column carries them whole: they are what the observation read
-        // reconciles against the stored rows.
         #[serde(default)]
         accounting: Option<serde_json::Value>,
         #[serde(default)]
         ingestion: Option<serde_json::Value>,
         #[serde(default)]
         report: Option<String>,
-        // A lint result's tree set and the base it subtracted: what judges
-        // the observation again once the cache row projecting it is
-        // replaced. Bounded by `MAX_LINT_TREE_FINDINGS`.
         #[serde(default)]
         lint_findings: Option<serde_json::Value>,
     }
@@ -4047,14 +3330,9 @@ fn compact_verdict_result(json: Option<&str>) -> Option<String> {
         "skipped": summary.skipped, "deferred": summary.deferred,
         "unverified": summary.unverified, "failures": [],
     });
-    // Only results that carry accounting or an ingestion record grow the
-    // column, so a row recorded before them keeps its exact immutable shape on
-    // re-record. The ingestion record is what tells a printed report's tally
-    // with no kept rows from rows the store lost.
     if let Some(accounting) = summary.accounting {
         compact["accounting"] = accounting;
         compact["ingestion"] = summary.ingestion.unwrap_or(serde_json::Value::Null);
-        // The first line says why a producer called itself incomplete.
         compact["report"] = summary
             .report
             .as_deref()
@@ -4066,8 +3344,6 @@ fn compact_verdict_result(json: Option<&str>) -> Option<String> {
     if let Some(findings) = summary.lint_findings.filter(|findings| !findings.is_null()) {
         compact["lintFindings"] = findings;
     }
-    // Keep transfer losses even for producers without evidence accounting.
-    // Existing compact rows retain their original shape unless they carry one.
     if let Some(report) = summary.report.as_deref() {
         if let Some(notice) = report
             .lines()
@@ -4084,7 +3360,6 @@ pub(crate) fn compact_verdict_result_for_test(json: &str) -> Option<String> {
     compact_verdict_result(Some(json))
 }
 
-/// A stored compact result, decoded; one this build cannot read is none.
 fn compact_result(
     json: Option<String>,
 ) -> Option<crate::execution::check_parsers::ParsedCheckResult> {
@@ -4139,8 +3414,6 @@ async fn write_check_alias(
         revision_source(&observation.governing_revision)]).await.map_err(Into::into)
 }
 
-/// Record reuse at another commit without mutating either the source observation
-/// or its original timestamp/provenance.
 #[allow(dead_code)]
 pub(crate) fn record_cached_check_observation(
     db: Arc<LocalDb>,
@@ -4205,8 +3478,6 @@ pub(crate) fn record_cached_check_observation(
     Ok(attachment)
 }
 
-/// One observation with a page of its tests; a `None` limit carries every
-/// test past `offset`.
 #[allow(clippy::too_many_arguments)]
 pub fn get_check_result_observation(
     db: Arc<LocalDb>,
@@ -4235,10 +3506,6 @@ pub fn get_check_result_observation(
     )
 }
 
-/// Workspace aliases include the exact target store revision. InTree keeps its
-/// original coordinate (including folded definitions and unknown legacy aliases)
-/// while excluding Workspace evidence; the defining SHA is provenance, not an
-/// extra key on the pre-existing InTree relation.
 #[allow(clippy::too_many_arguments)]
 pub fn get_check_result_observation_at_revision(
     db: Arc<LocalDb>,
@@ -4348,7 +3615,6 @@ pub fn get_check_result_observation_at_revision(
     })
 }
 
-/// The observation a permalink handle names, within one project.
 fn observation_by_handle_sql() -> String {
     observation_row_sql(&format!(
         "check_result_observations o INDEXED BY {CHECK_OBSERVATION_HANDLE_INDEX}
@@ -4356,13 +3622,10 @@ fn observation_by_handle_sql() -> String {
     ))
 }
 
-/// The observation a row id names, within one project.
 fn observation_by_id_sql() -> String {
     observation_row_sql("check_result_observations o WHERE o.project_id=?1 AND o.id=?2")
 }
 
-/// One observation row's columns, as [`load_observation_row`] reads them, from
-/// `source` (a FROM clause with its WHERE, binding project id and key).
 fn observation_row_sql(source: &str) -> String {
     format!(
         "SELECT o.id,o.project_id,o.commit_sha,o.tree_hash,o.check_name,o.input_hash,
@@ -4380,8 +3643,6 @@ fn observation_row_sql(source: &str) -> String {
     )
 }
 
-/// Load one immutable observation by the opaque public handle its permalink
-/// carries; the internal UUID never renders.
 pub fn get_check_result_observation_by_handle(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -4390,8 +3651,6 @@ pub fn get_check_result_observation_by_handle(
     load_observation_row(db, observation_by_handle_sql(), project_id, public_handle)
 }
 
-/// Load one immutable observation by its row id, for an address that carries
-/// the raw id rather than the permalink handle.
 pub fn get_check_result_observation_by_id(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -4496,8 +3755,6 @@ fn load_observation_row(
     })
 }
 
-/// The number a verdict citation names, read on a connection the caller
-/// already holds.
 pub(crate) async fn get_check_observation_number_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
@@ -4515,13 +3772,10 @@ pub(crate) async fn get_check_observation_number_conn(
     }
 }
 
-/// The machine an observation was produced on and the platform its verdict
-/// counts from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ObservationMachine {
     pub executor_id: Option<String>,
     pub verdict_platform: Option<String>,
-    /// The toolchain the run measured, which names its runtime.
     pub toolchain_fingerprint: Option<String>,
 }
 
@@ -4604,24 +3858,10 @@ fn get_reusable_check_observation_id(
     .map(|result| result.map(|result| result.source_observation_id))
 }
 
-/// Why a job cannot supply a logical head coordinate.
-///
-/// A branchless job is a structural fact, not a database failure: a thread
-/// session runs on the project's base branch and owns no branch of its own, by
-/// design (see [`crate::threads`]). A caller that can offer its reader a way
-/// forward has to tell that apart from a genuinely missing row, and one
-/// formatted string could not — which is how a thread asking for a check was
-/// told that a database row had failed to convert.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobLogicalHeadError {
-    /// The job exists and carries no branch. `thread_owned` comes from the one
-    /// canonical ownership answer ([`crate::threads::job_owner`], reading
-    /// `jobs.thread_id`), so a thread reads as a thread rather than as an
-    /// anonymous branchless row.
     Branchless { job_id: String, thread_owned: bool },
-    /// No job with this id exists in the database that owns the id.
     MissingJob { job_id: String },
-    /// The lookup itself failed, or the branch it found does not resolve.
     Failed(String),
 }
 
@@ -4651,19 +3891,12 @@ impl std::fmt::Display for JobLogicalHeadError {
     }
 }
 
-/// A job's durable coordinate: the branch it owns, and the repository that
-/// branch lives in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JobBranchCoordinate {
     pub branch: String,
     pub repository: String,
 }
 
-/// Read a job's durable coordinate, or name precisely why it has none.
-///
-/// Separate from resolving that coordinate against the repository, because this
-/// half is where the three cases part — owned, branchless, absent — and it is
-/// answerable from the database alone.
 pub(crate) async fn job_branch_coordinate(
     db: &LocalDb,
     job_id: &str,
@@ -4709,8 +3942,6 @@ pub(crate) async fn job_branch_coordinate(
     Ok(JobBranchCoordinate { branch, repository })
 }
 
-/// Resolve a job's current runner-owned logical head. The durable branch and
-/// project repository are the complete coordinate; process cwd never participates.
 pub async fn resolve_job_logical_head(
     orch: &Orchestrator,
     job_id: &str,
@@ -4756,8 +3987,6 @@ pub(crate) fn get_job_logical_head_sha(
     })
 }
 
-/// Get the checkpoint cache result for a job.
-/// Returns the cached CI/checkpoint command result if one exists.
 pub fn get_checkpoint_cache_result_impl(
     orch: &Orchestrator,
     job_id: &str,
@@ -4824,11 +4053,6 @@ pub fn get_checkpoint_cache_result_impl(
     }))
 }
 
-/// Run a cache read from synchronous code through
-/// [`cairn_core_base::storage::run_db_blocking`]. One call is one thread and one
-/// current-thread runtime, so a caller with several reads makes them all inside
-/// a single call rather than one call each; async callers await the underlying
-/// futures (such as [`resolve_job_logical_head`]) instead.
 pub(crate) fn run_checkpoint_cache_db<T>(
     future: impl std::future::Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String>
@@ -4838,14 +4062,10 @@ where
     cairn_core_base::storage::run_db_blocking(move || future)
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
 
-    /// A complete, reusable `rust` observation in `project-a`, ready for
-    /// [`record_fresh_check_observation`]. Its handle is `id` zero-padded to
-    /// 24 characters.
     pub fn observation(id: &str, commit: &str, environment: &str) -> FreshCheckObservationWrite {
         let mut observation = FreshCheckObservationWrite {
             executor_protocol_version: None,
@@ -4931,9 +4151,6 @@ pub mod testing {
         observation
     }
 
-    /// A complete nextest result of `passing` plain passes plus one failure,
-    /// one pass that needed a retry and was marked flaky, and one declared
-    /// skip, as the runner hands it over: every test listed.
     pub fn many_passes_result(
         passing: usize,
     ) -> crate::execution::check_parsers::ParsedCheckResult {
@@ -5027,10 +4244,6 @@ pub mod testing {
         }
     }
 
-    /// One head (`job-test` at `commit`) evaluated once, its command dying
-    /// against the fleet `digest`, the way the run path writes it: reserve,
-    /// then store under the fleet scope at that head's own tree. Returns
-    /// whether the reservation let it run.
     pub fn die_against_fleet(
         db: &Arc<LocalDb>,
         check_name: &str,
@@ -5060,8 +4273,6 @@ pub mod testing {
         true
     }
 
-    /// A failing write with an explicit classification, for the suppression
-    /// tests. `kind` is the persisted `failure_kind` string.
     pub fn failing_result(
         project_id: &str,
         hash: &str,
@@ -5082,10 +4293,6 @@ pub mod testing {
         }
     }
 
-    /// A passing write. The middle argument seeds both `tree_hash` and
-    /// `input_hash` to the same value so tests that don't care about the
-    /// distinction stay terse; tests that exercise the two independently set
-    /// `input_hash` explicitly on the returned struct.
     pub fn test_result(project_id: &str, hash: &str, check_name: &str) -> CheckResultCacheWrite {
         CheckResultCacheWrite {
             project_id: project_id.to_string(),
@@ -5118,9 +4325,6 @@ pub mod testing {
     }
 }
 
-/// The items of a routed batch whose cache checkpoint the runner never
-/// acknowledged while the batch ran, as the `(command, exit_code)` the
-/// checkpoint callback would have carried.
 pub fn missed_cache_checkpoints(
     items: &[cairn_common::executor_protocol::ProcessBatchItemOutcome],
 ) -> impl Iterator<Item = (&str, Option<i32>)> {
@@ -5130,10 +4334,6 @@ pub fn missed_cache_checkpoints(
         .map(|item| (item.header.as_str(), item.exit_code))
 }
 
-/// Record, from a routed batch's result, every cache checkpoint whose callback
-/// the runner did not answer in time. The executor keeps the item's result
-/// whatever the callback met, so this is the checkpoint's second chance, and a
-/// missed callback costs nothing at all.
 pub(crate) async fn record_missed_cache_checkpoints(
     orch: &Orchestrator,
     job_id: &str,
@@ -5147,26 +4347,22 @@ pub(crate) async fn record_missed_cache_checkpoints(
     }
 }
 
-/// Cache a checkpoint command result if the executed command matches the job's checkpoint command.
-/// This enables the checkpoint lookback optimization: when the programmatic checkpoint runs,
-/// it can use this cached result instead of re-running the command.
 pub async fn record_cache_checkpoint(
     orch: &Orchestrator,
     job_id: &str,
     command: &str,
     exit_code: Option<i32>,
 ) {
-    // Check if this command matches the job's checkpoint command
     let checkpoint_cmd = match get_job_checkpoint_command(&orch.db.local, job_id).await {
         Some(cmd) => cmd,
-        None => return, // No checkpoint command configured for this job
+        None => return,
     };
 
     let normalized_checkpoint = normalize_command(&checkpoint_cmd);
     let normalized_executed = normalize_command(command);
 
     if normalized_checkpoint != normalized_executed {
-        return; // Command doesn't match checkpoint command
+        return;
     }
 
     let commit_sha = match resolve_job_logical_head(orch, job_id).await {
@@ -5260,9 +4456,6 @@ async fn get_job_checkpoint_command(db: &LocalDb, job_id: &str) -> Option<String
                 serde_json::from_str(&snapshot_json)
                     .map_err(|e| cairn_core_base::storage::DbError::Row(e.to_string()))?;
 
-            // Find a standalone checkpoint node docked to this agent (parent_id)
-            // and return its command for the CI lookback cache. Embedded
-            // checkpoints no longer exist; only standalone command checkpoints.
             let checkpoint_node = snapshot.recipe.nodes.iter().find(|node| {
                 node.parent_id.as_deref() == Some(agent_node_id.as_str())
                     && node.node_type.to_string() == "checkpoint"
@@ -5281,14 +4474,6 @@ async fn get_job_checkpoint_command(db: &LocalDb, job_id: &str) -> Option<String
 pub(crate) mod tests {
     pub use super::testing::*;
     use super::*;
-    /// Every statement that addresses one `(project, check, input hash)` lane of
-    /// `check_result_cache`. Left to the planner, the two `/checks` lookups
-    /// reached the table through an index on `project_id` alone and walked the
-    /// project's whole history per check: 355 ms and 41 ms against 2 ms each
-    /// through the key, roughly ten seconds of every poll on a 27-check project
-    /// (cairn/5206). The engine's own lane reads and infrastructure-streak
-    /// writes carry the identical predicate. Turso keeps no statistics, so an
-    /// empty schema plans exactly as production does.
     #[tokio::test]
     async fn check_lookups_seek_the_primary_key() {
         let db = cairn_core_base::storage::migrated_test_db("check-lookup-plan.db").await;
@@ -5319,12 +4504,6 @@ pub(crate) mod tests {
             );
         }
     }
-    /// Every statement that reads one observation or its test manifest. The
-    /// handle lookup reached the observation through `project_id` alone,
-    /// walking every observation of the project, and each per-test read
-    /// filtered the outcomes union from outside, which Turso answers by
-    /// materializing every test row in the database first: 16 s per read on
-    /// 3.3M rows against 75 ms through each table's key (cairn/5304).
     #[tokio::test]
     async fn observation_lookups_seek_their_index() {
         let db = cairn_core_base::storage::migrated_test_db("observation-lookup-plan.db").await;
@@ -5362,8 +4541,6 @@ pub(crate) mod tests {
             }
         }
     }
-    /// The detail column of `EXPLAIN QUERY PLAN` for `sql`, with each of its
-    /// `binds` parameters bound to a placeholder.
     async fn query_plan(db: &LocalDb, sql: String, binds: usize) -> Vec<String> {
         db.read(move |conn| {
             let sql = sql.clone();
@@ -5403,10 +4580,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rows, vec!["publication-source".to_string()]);
     }
-    /// An observation's write takes its number as drawn and never writes the
-    /// project's address counter, so a transaction holding that counter, as
-    /// another lane's insert does, cannot fail it, however many tests it
-    /// carries. Each recording draws a number of its own.
     #[tokio::test]
     async fn an_observation_write_never_holds_the_address_counter() {
         let db = cache_db().await;
@@ -5442,8 +4615,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(numbers, ["obs-first:1", "obs-after:3", "obs-held:40"]);
     }
-    /// `observation` carrying `parsed` as its structured result and per-test
-    /// rows: a complete genuine red, reusable.
     fn red_observation(
         id: &str,
         environment: &str,
@@ -5457,9 +4628,6 @@ pub(crate) mod tests {
         write.tests = parsed.tests.iter().map(CheckTestResultRow::from).collect();
         write
     }
-    /// Both writers of the hot row store the counts and every entry that is
-    /// not a plain pass, and no passing entry: 2,000 passes listed one by one
-    /// are about 300 KB of result, and what the row keeps fits in 2 KiB.
     #[tokio::test]
     async fn a_stored_verdict_keeps_counts_and_non_passes_but_no_plain_pass() {
         use crate::execution::check_parsers::ParsedCheckResult;
@@ -5507,10 +4675,6 @@ pub(crate) mod tests {
             );
         }
     }
-    /// A verdict an earlier build stored with every passing test listed and
-    /// one stored slim are both served, before the existing-row rewrite and
-    /// after it: the slim shape keeps `schemaVersion` 1 and the row its
-    /// `result_schema_version`, so no cached verdict goes unserved.
     #[tokio::test]
     async fn verdicts_stored_before_and_after_the_slim_shape_are_both_served() {
         use crate::execution::cached_result_slimming::{slim_cached_results, SlimmingBudget};
@@ -5583,9 +4747,6 @@ pub(crate) mod tests {
         record_fresh_check_observation(db, write)
             .expect_err("diagnostic InTree writes must also match their seal");
     }
-    /// A lane's phases land in their own columns, so one SQL query can divide
-    /// minutes by phase; they read back on both observation paths, and a
-    /// re-record that disagrees about them is refused like any other field.
     #[tokio::test]
     async fn an_observation_keeps_where_its_minutes_went() {
         use crate::execution::check_parsers::CheckPhasePass;
@@ -5682,7 +4843,6 @@ pub(crate) mod tests {
         assert_eq!(by_commit.phases, write.phases);
         assert_eq!(by_commit.build_jobs, write.build_jobs);
 
-        // A lane whose runner measured nothing stores NULLs and reads `None`.
         let unmeasured = observation("obs-unmeasured", "commit-unmeasured", "env-phases");
         record_fresh_check_observation(db.clone(), unmeasured.clone()).unwrap();
         let read =
@@ -5695,8 +4855,6 @@ pub(crate) mod tests {
             (None, None, None)
         );
     }
-    /// A consumer that acts without a person reads the audit half from the row,
-    /// so neither its state nor its findings may exist only as rendered text.
     #[tokio::test]
     async fn an_audited_observation_keeps_its_state_and_findings_queryable() {
         let db = cache_db().await;
@@ -5728,7 +4886,6 @@ pub(crate) mod tests {
         record_fresh_check_observation(db.clone(), write.clone()).unwrap();
         record_fresh_check_observation(db.clone(), write.clone()).unwrap();
 
-        // The page reads the audit through the projection, not the raw rows.
         let projection = get_check_result_observation_by_handle(
             db.clone(),
             &write.project_id,
@@ -5750,12 +4907,6 @@ pub(crate) mod tests {
         );
         assert_eq!(projection.audit_reported, 1);
     }
-    /// A run's plain passes are its pass set, one row, and every other outcome
-    /// is a row (cairn/7717): N plain passes and M other outcomes write M rows,
-    /// and the observation reads back with every test and the same counts. The
-    /// run is red, because the split does not depend on the verdict: a pass in
-    /// a failed observation is in the set with its duration, and its failed
-    /// row reads back whole (testing's rules for cairn/8866).
     #[tokio::test]
     async fn a_recorded_run_stores_rows_only_for_what_did_not_plainly_pass() {
         let db = cache_db().await;
@@ -5837,7 +4988,6 @@ pub(crate) mod tests {
         assert_eq!(loaded.tests.len(), plain + kept.len());
         for test in &loaded.tests {
             match kept.iter().find(|kept| kept.test_id == test.test_id) {
-                // Whole, start offset and attempt count included.
                 Some(kept) => assert_eq!(test, kept),
                 None => {
                     assert_eq!(test.status, "passed");
@@ -5878,13 +5028,8 @@ pub(crate) mod tests {
             ]
         );
 
-        // Re-recording the identical run is idempotent against the stored shape.
         record_fresh_check_observation(db.clone(), write).unwrap();
     }
-    /// A fast-tier observation persists its deferrals beside, never inside,
-    /// `check_test_results`: no query over that table can count one as passed,
-    /// every reader sees it through `check_test_outcomes`, and the observation
-    /// row carries the tier and the tally.
     #[tokio::test]
     async fn a_fast_tier_observation_keeps_its_deferrals_out_of_test_results() {
         let db = cache_db().await;
@@ -5904,8 +5049,6 @@ pub(crate) mod tests {
             duration_approximate: false,
         });
         record_fresh_check_observation(db.clone(), write.clone()).unwrap();
-        // Re-recording the identical observation is idempotent: the manifest
-        // comparison reads deferrals back through the outcomes union too.
         record_fresh_check_observation(db.clone(), write.clone()).unwrap();
 
         let in_results = db
@@ -5962,8 +5105,6 @@ pub(crate) mod tests {
         assert_eq!(deferred_page.test_total, 1);
         assert_eq!(deferred_page.tests[0].test_id, "crate::slow");
 
-        // One terminal outcome per test: the schema refuses a result row for a
-        // test the observation already deferred.
         let error = db
             .execute_script(
                 "INSERT INTO check_test_results(observation_id, test_id, status, flaky)
@@ -5973,8 +5114,6 @@ pub(crate) mod tests {
             .expect_err("a deferred test cannot also pass");
         assert!(error.to_string().contains("deferred"), "{error}");
     }
-    /// One project with three jobs: an issue-owned job that owns a branch, a
-    /// thread session that owns none, and (by omission) an id no job carries.
     async fn coordinate_db() -> Arc<LocalDb> {
         let db = cairn_core_base::storage::migrated_test_db("job-branch-coordinate-test.db").await;
         db.execute_script(
@@ -5997,7 +5136,6 @@ pub(crate) mod tests {
         .unwrap();
         Arc::new(db)
     }
-    /// A job that owns a branch yields the coordinate to resolve.
     #[tokio::test]
     async fn a_branch_owning_job_yields_its_coordinate() {
         let db = coordinate_db().await;
@@ -6008,11 +5146,6 @@ pub(crate) mod tests {
         assert_eq!(coordinate.branch, "cairn/1-builder");
         assert_eq!(coordinate.repository, "/tmp/project-a");
     }
-    /// The bug this distinction exists for (CAIRN-4237): a thread session owns
-    /// no branch BY DESIGN, and the query that filtered on `branch IS NOT NULL`
-    /// could only report that structural fact as a missing row — so
-    /// `cairn check run` from a thread died with "database row conversion
-    /// failed", which reads as corruption.
     #[tokio::test]
     async fn a_thread_session_is_branchless_rather_than_missing() {
         let db = coordinate_db().await;
@@ -6028,8 +5161,6 @@ pub(crate) mod tests {
             }
         );
     }
-    /// A branchless job that is not thread-owned is still a refusal, but it may
-    /// not borrow a thread's explanation.
     #[tokio::test]
     async fn a_branchless_job_without_an_owner_is_not_called_a_thread() {
         let db = coordinate_db().await;
@@ -6052,7 +5183,6 @@ pub(crate) mod tests {
             }
         );
     }
-    /// A genuinely absent row stays an error, named as what it is.
     #[tokio::test]
     async fn an_absent_job_is_named_as_missing() {
         let db = coordinate_db().await;
@@ -6067,10 +5197,6 @@ pub(crate) mod tests {
             }
         );
     }
-    /// A lane whose runner reran two failures in the same build, from its
-    /// output through ingestion to the store: the flaky pass and the repeat
-    /// failure persist whole with both attempts, and the observation reads back
-    /// accounted for.
     #[tokio::test]
     async fn a_rerun_lane_persists_its_flaky_and_repeat_failures_with_both_attempts() {
         use crate::execution::check_evidence::{
@@ -6124,10 +5250,6 @@ pub(crate) mod tests {
         assert!(evidence.findings.is_empty());
     }
 
-    /// The observation read carries the compact result, accounting included,
-    /// and the shared classification reconciles it against the stored rows. The
-    /// second observation is the negative control: its writer was handed one
-    /// row fewer than ingestion kept, which only the store comparison can see.
     #[tokio::test]
     async fn an_observation_read_reconciles_its_accounting_against_the_stored_rows() {
         use crate::execution::check_evidence::{reconcile_evidence, EvidenceClass, EvidenceInputs};
@@ -6181,7 +5303,6 @@ pub(crate) mod tests {
         short.selection = whole.selection.clone();
         short.target_results_json = whole.target_results_json.clone();
         short.tests = vec![row("crate::passes")];
-        // Same row count as ingestion kept, one status different.
         let mut flipped = observation("obs-flipped", "commit-flipped", "env-flipped");
         flipped.selection = whole.selection.clone();
         flipped.target_results_json = whole.target_results_json.clone();
@@ -6233,10 +5354,6 @@ pub(crate) mod tests {
             .iter()
             .any(|finding| finding.contains("status by status")));
     }
-    /// Specimens arb 742c682b / b878ab1c (`cargo test`) and triome 631e1e04 /
-    /// 14accab2 (vitest), on a project other than cairn: every row a printed
-    /// report enumerates is stored under the observation and reads back, and the
-    /// observation reads accounted for rather than lost.
     #[tokio::test]
     async fn a_non_cairn_projects_printed_reports_persist_every_row() {
         use crate::execution::check_evidence::{reconcile_evidence, EvidenceInputs};
@@ -6313,12 +5430,6 @@ pub(crate) mod tests {
             assert!(projection.complete && projection.reusable, "{name}");
         }
     }
-    /// Specimens a282f65d / dbec1123 (api@aa6c0e2fd207): six cases under one
-    /// title reached the writer as six rows of one identity, the store held
-    /// one, and the observation was still recorded complete and reusable, so a
-    /// later request reused what its own page called lost evidence. The writer
-    /// records only the authority the evidence classification grants the rows
-    /// it stores, and the reuse predicate reads exactly that.
     #[tokio::test]
     async fn rows_the_store_cannot_hold_revoke_the_authority_reuse_reads() {
         let db = cache_db().await;
@@ -6379,12 +5490,8 @@ pub(crate) mod tests {
             "{reason}"
         );
 
-        // A re-record of the same write normalizes the same way, so it is the
-        // same immutable observation rather than a conflicting one.
         record_fresh_check_observation(db.clone(), collided).unwrap();
     }
-    /// The stored counter for one triple. Read through the ordinary listing so the
-    /// tests exercise the same column every surface reads.
     async fn streak_of(db: &Arc<LocalDb>, hash: &str, check_name: &str) -> i64 {
         list_check_results(db.clone(), "project-a", hash)
             .unwrap()
@@ -6404,15 +5511,6 @@ pub(crate) mod tests {
         .unwrap()
         .is_some()
     }
-    /// One full evaluation of a triple whose command infrastructure-fails:
-    /// reserve the attempt, and only then "execute" and store. Returns whether
-    /// the command would have run.
-    ///
-    /// Tests must drive the counter through this rather than through
-    /// [`store_check_result`] alone. A retry is counted when it is RESERVED, so a
-    /// test that only stores models an attempt that was never admitted — it can
-    /// never observe the bound, which is exactly the hole that let concurrent
-    /// cadences overshoot it.
     fn evaluate_infra_failure(db: &Arc<LocalDb>, check_name: &str, input_hash: &str) -> bool {
         match claim_check_execution(
             db.clone(),
@@ -6434,7 +5532,6 @@ pub(crate) mod tests {
             }
         }
     }
-    /// Spend a triple's entire retry budget, leaving it suppressed.
     fn drive_to_bound(db: &Arc<LocalDb>, check_name: &str, input_hash: &str) {
         drive_scope_to_bound(db, check_name, input_hash, "job-test", "commit-test");
     }
@@ -6463,9 +5560,6 @@ pub(crate) mod tests {
             store_check_result(db.clone(), failure).unwrap();
         }
     }
-    /// Spend a triple's retry budget with several scopes live, storing each
-    /// failure under `write_scope` — the one the classifier would have chosen for
-    /// it. This is how a domain other than the head reaches its own bound.
     fn drive_domain_to_bound(
         db: &Arc<LocalDb>,
         check_name: &str,
@@ -6492,9 +5586,6 @@ pub(crate) mod tests {
             ..InfraScopes::head_only("job-test", "commit-test")
         }
     }
-    /// A stall bounds the platform it happened on: three macOS stalls at a
-    /// commit leave a `[linux, macos]` request free to run on Linux, and only
-    /// stalls on both suppress it.
     #[tokio::test]
     async fn stalls_are_bounded_per_platform() {
         let db = cache_db().await;
@@ -6518,7 +5609,6 @@ pub(crate) mod tests {
         );
 
         let linux = scopes.scope_for(InfraRepairDomain::HeadOnPlatform, None, Some("linux"));
-        // The claim above reserved one attempt; finish it, then spend the rest.
         let mut failure = failing_result("project-a", "input-a", "rust", Some("infrastructure"));
         failure.environment_fingerprint = linux.clone();
         store_check_result(db.clone(), failure).unwrap();
@@ -6545,8 +5635,6 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(platforms, vec![Some("linux"), Some("macos")]);
     }
-    /// A stall with no platform scope to land on narrows to the head, and a
-    /// verdict clears only the platform it was produced on.
     #[test]
     fn a_platform_head_is_charged_and_cleared_only_by_its_own_platform() {
         let head_only = InfraScopes::head_only("job-test", "commit-test");
@@ -6601,13 +5689,6 @@ pub(crate) mod tests {
         .await
         .unwrap()
     }
-    /// The cairn/4604 specimen: an evidence-classified host defect — a missing
-    /// toolchain, a corrupt cache — on ONE machine.
-    ///
-    /// It must not re-arm on the next commit, because no commit repairs a
-    /// machine. It must also not refuse the check, because another machine is
-    /// healthy and a verdict from it beats a diagnostic from the broken one. So
-    /// the check keeps running, and keeps running elsewhere.
     #[tokio::test]
     async fn an_avoided_environment_stays_avoided_across_commits() {
         let db = cache_db().await;
@@ -6639,9 +5720,6 @@ pub(crate) mod tests {
             );
         }
 
-        // Repair the machine and restart its executor, so its probes measure
-        // something new — or declare the repair, which moves its epoch. Either
-        // way the identity moves, and THAT is this domain's repair.
         let repaired = machine_scopes(
             "commit-b",
             &[("machine-a", "a-repaired"), ("machine-b", "b-healthy")],
@@ -6655,9 +5733,6 @@ pub(crate) mod tests {
             "a changed repair identity hands the machine a fresh budget"
         );
     }
-    /// A pass proves what it observed and nothing else. Machine B's green says
-    /// the check works on B; it is not evidence that A's missing toolchain came
-    /// back.
     #[tokio::test]
     async fn a_healthy_machines_verdict_does_not_certify_a_broken_one() {
         let db = cache_db().await;
@@ -6699,9 +5774,6 @@ pub(crate) mod tests {
             "B passing must leave A's counter and its avoidance exactly where they were"
         );
     }
-    /// When every machine that could take the check is spent, there is nowhere
-    /// left to steer it, and the honest answer is to refuse it — naming each
-    /// machine, so the reader knows what to repair.
     #[tokio::test]
     async fn every_eligible_environment_suppressed_refuses_the_check() {
         let db = cache_db().await;
@@ -6736,16 +5808,10 @@ pub(crate) mod tests {
             "the refusal names every machine, because each one is a separate repair"
         );
     }
-    /// The cairn/4604 sequence, end to end. A defect no source commit can repair
-    /// — a suite whose selector nothing in the fleet matches — reaches the bound
-    /// at one commit, and neither the next commit nor a base-only head advance
-    /// hands it three fresh attempts. Only the capability set changing does.
     #[tokio::test]
     async fn a_fleet_defect_stays_suppressed_across_commits_and_base_advances() {
         let db = cache_db().await;
         let digest = "no-windows-machine";
-        // A fleet counter counts heads that died against it, so the bound is
-        // three separate commits meeting the same fleet.
         for commit in ["commit-1", "commit-2", "commit-3"] {
             assert!(die_against_fleet(
                 &db,
@@ -6772,8 +5838,6 @@ pub(crate) mod tests {
             assert_eq!(suppressed.domain, InfraRepairDomain::Fleet);
         }
 
-        // Enrolling a machine that matches the selector changes the capability
-        // set, which IS this domain's repair.
         assert!(
             matches!(
                 claim_check_execution(
@@ -6789,10 +5853,6 @@ pub(crate) mod tests {
             "a changed capability set must hand the check a fresh budget"
         );
     }
-    /// A transient condition must not spend a standing counter. A cell race or a
-    /// lost link is about this attempt at this head, so the fleet counter never
-    /// moves and the next commit — which is exactly this domain's repair — gets
-    /// a full budget.
     #[tokio::test]
     async fn a_transient_failure_bounds_only_its_own_head() {
         let db = cache_db().await;
@@ -6833,10 +5893,6 @@ pub(crate) mod tests {
             "a transient failure leaves the fleet counter at zero, so the next head runs"
         );
     }
-    /// cairn/5671's specimen. One head re-armed again and again against an
-    /// unchanged fleet is asking one question, so it is one failure however
-    /// many times it dies: three dormant re-arms inside one telemetry-blind
-    /// minute must not suppress a lane fleet-wide.
     #[tokio::test]
     async fn retries_of_one_commit_count_once_against_the_fleet() {
         let db = cache_db().await;
@@ -6853,9 +5909,6 @@ pub(crate) mod tests {
             "five deaths of one head are one arm cycle"
         );
     }
-    /// The other half of the rule: distinct heads dying against one fleet are
-    /// distinct evidence, and three of them still reach the bound — the
-    /// standing structural gap stays bounded.
     #[tokio::test]
     async fn three_commits_dying_against_one_fleet_suppress_it() {
         let db = cache_db().await;
@@ -6869,7 +5922,6 @@ pub(crate) mod tests {
                 digest,
                 false,
             ));
-            // A retry of the same head before the bound moves nothing.
             if index + 1 < OBSERVED_INFRA_FAILURE_BOUND as usize {
                 assert!(die_against_fleet(
                     &db,
@@ -6899,9 +5951,6 @@ pub(crate) mod tests {
         assert_eq!(suppressed.domain, InfraRepairDomain::Fleet);
         assert_eq!(suppressed.streak(), OBSERVED_INFRA_FAILURE_BOUND);
     }
-    /// A death the runner judged transient and still inside its grace is
-    /// recorded — the row exists, naming its head — and counts toward
-    /// nothing, however many heads die in the window.
     #[tokio::test]
     async fn a_transient_death_inside_its_grace_counts_toward_nothing() {
         let db = cache_db().await;
@@ -6927,11 +5976,6 @@ pub(crate) mod tests {
         .unwrap()
         .is_none());
     }
-    /// Both fallbacks in [`InfraScopes::scope_for`]. A domain this scope set
-    /// cannot address narrows to the head rather than inventing a counter: a
-    /// fleet failure with no computed capability identity, and an environment
-    /// failure whose provenance names no eligible machine, would otherwise bind
-    /// to nothing at all.
     #[test]
     fn an_unaddressable_domain_narrows_to_the_head_scope() {
         let head_only = InfraScopes::head_only("job-test", "commit-test");
@@ -6959,9 +6003,6 @@ pub(crate) mod tests {
             "a machine this scope set does not address is not a counter to charge"
         );
     }
-    /// The bound itself. Each consecutive infrastructure failure moves the counter
-    /// one step, and the triple becomes suppressed exactly AT the bound — not
-    /// before it, which would strip a transient stumble of its retries.
     #[tokio::test]
     async fn consecutive_infrastructure_failures_suppress_the_triple_at_the_bound() {
         let db = cache_db().await;
@@ -6987,18 +6028,10 @@ pub(crate) mod tests {
             "the evaluation after the bound must not execute"
         );
 
-        // Suppression is not a verdict: the reusable-result lookup still misses,
-        // so nothing downstream can mistake it for a cached green.
         assert!(get_check_result(db.clone(), "project-a", "rust", "ih-rust")
             .unwrap()
             .is_none());
     }
-    /// Reproduces CAIRN-3583: one head exhausts the infrastructure retry budget,
-    /// then a fresh head with byte-identical check inputs arrives after repair.
-    ///
-    /// True of the HEAD domain and only of it. A new commit is the repair a
-    /// transient failure is waiting for; it is not the repair for a broken
-    /// machine or an unsatisfiable selector, and those keep their own counters.
     #[tokio::test]
     async fn a_new_head_rearms_a_head_scoped_suppression() {
         let db = cache_db().await;
@@ -7038,9 +6071,6 @@ pub(crate) mod tests {
             "the admitted lane must be able to replace suppression with a real verdict"
         );
     }
-    /// A late result from an older head cannot mutate the newer head's breaker.
-    /// Each head scope spends its own retry budget and retains its own diagnostic
-    /// even when claims and completions interleave.
     #[tokio::test]
     async fn overlapping_heads_cannot_reset_or_overwrite_each_other() {
         let db = cache_db().await;
@@ -7115,14 +6145,6 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(old_head.evidence().output_tail, "old-head diagnostic");
     }
-    /// The specimen CAIRN-3823 was built from. A verdict recorded through the
-    /// production writer carries the environment identity that produced it, and
-    /// the surface that renders lanes must be able to see it. The predicate this
-    /// replaced tested for the EMPTY fingerprint, so from the moment verdicts
-    /// began carrying a real identity every lane on every node rendered
-    /// `pending` over a store full of recorded green, and settle-waits declared
-    /// those same lanes verdictless.
-    /// Read one head's lanes the way the `/checks` projection does.
     fn list_for_head(
         db: Arc<LocalDb>,
         tree_hash: &str,
@@ -7187,10 +6209,6 @@ pub(crate) mod tests {
         );
         assert!(rows[0].passed);
     }
-    /// An infrastructure row is diagnosis, not a verdict, and stays bound to the
-    /// head that hit it: an unchanged tree on a new head must not render another
-    /// head's stumble. Restoring the verdict families to this listing must not
-    /// cost that scoping.
     #[tokio::test]
     async fn head_listing_shows_only_this_heads_infrastructure_row() {
         let db = cache_db().await;
@@ -7230,9 +6248,6 @@ pub(crate) mod tests {
             vec!["mine"]
         );
     }
-    /// The listing is this head's own evidence only. A row another tree wrote for
-    /// the same input hash reaches `/checks` solely through the engine's reuse
-    /// predicate (`checks::head_verdicts`), never through this query.
     #[tokio::test]
     async fn head_listing_holds_no_row_another_tree_wrote() {
         let db = cache_db().await;
@@ -7248,10 +6263,6 @@ pub(crate) mod tests {
         )
         .is_empty());
     }
-    /// One tree can hold one check's verdict from several environments at once,
-    /// one per machine that ran it. A lane renders ONE state, so it renders the
-    /// most recent evidence rather than whichever row a name-keyed map happened
-    /// to keep last.
     #[tokio::test]
     async fn head_listing_keeps_the_newest_of_one_checks_per_environment_verdicts() {
         let db = cache_db().await;
@@ -7277,11 +6288,6 @@ pub(crate) mod tests {
             "the newer red must not hide behind an older green from another environment"
         );
     }
-    /// The bound must hold when two cadences evaluate one triple at the same
-    /// moment. This is precisely what a plain read cannot cover: at
-    /// `BOUND - 1` both would observe "not suppressed", both would launch, and
-    /// the triple would cost `BOUND + 1` executions. Reserving the attempt in
-    /// the same statement that grants it is what lets only one through.
     #[tokio::test]
     async fn two_concurrent_evaluations_at_the_bound_cannot_both_execute() {
         let db = cache_db().await;
@@ -7329,15 +6335,6 @@ pub(crate) mod tests {
             "the refused evaluation must not have advanced the counter past the bound"
         );
     }
-    /// A healthy triple is never rationed. This is not the bound being lax: at a
-    /// streak of zero the database cannot yet distinguish healthy contention from
-    /// a broken check, so a cumulative gate here would refuse a perfectly good
-    /// check its verdict and render it `suppressed after 3 infrastructure
-    /// failures` when nothing had failed — turning the kill switch into the
-    /// outage. The cost of that choice is measured by
-    /// [`concurrent_first_attempts_are_not_deduplicated_and_can_exceed_the_bound`]
-    /// below, and the right fix for it is deduplication, not rationing
-    /// (CAIRN-3271).
     #[tokio::test]
     async fn concurrent_evaluations_of_a_healthy_triple_are_all_admitted() {
         let db = cache_db().await;
@@ -7366,7 +6363,6 @@ pub(crate) mod tests {
             );
         }
     }
-    /// Every infrastructure kind counts, and only infrastructure kinds do.
     #[tokio::test]
     async fn only_infrastructure_kinds_advance_the_counter() {
         let db = cache_db().await;
@@ -7394,9 +6390,6 @@ pub(crate) mod tests {
             );
         }
     }
-    /// The reset rule. A genuine verdict at the same input hash proves the
-    /// substrate works, so it clears the counter AND the escalation stamp — a
-    /// later relapse escalates again rather than failing silently.
     #[tokio::test]
     async fn a_genuine_verdict_clears_the_streak_and_the_escalation_stamp() {
         let db = cache_db().await;
@@ -7411,7 +6404,6 @@ pub(crate) mod tests {
         )
         .unwrap());
 
-        // An ORDINARY red is a genuine verdict too: the command ran and answered.
         store_check_result(
             db.clone(),
             failing_result("project-a", "ih-rust", "rust", None),
@@ -7420,7 +6412,6 @@ pub(crate) mod tests {
         assert_eq!(streak_of(&db, "ih-rust", "rust").await, 0);
         assert!(!suppressed(&db, "rust", "ih-rust"));
 
-        // Relapse: the cleared stamp means the operator hears about it again.
         drive_to_bound(&db, "rust", "ih-rust");
         assert!(suppressed(&db, "rust", "ih-rust"));
         assert!(
@@ -7435,14 +6426,6 @@ pub(crate) mod tests {
             "a relapse after a genuine verdict is a new escalation, not a duplicate"
         );
     }
-    /// A re-stamp reports a row that already exists; it must never move that row
-    /// between families.
-    ///
-    /// The head scope is shared by both families — a verdict can legitimately be
-    /// keyed by an infra-shaped environment identity — so without the guard a
-    /// suppression re-stamp could land on a real red verdict and rewrite it into
-    /// "Cairn declined to run this", hiding a genuine failure behind an
-    /// infrastructure story.
     #[tokio::test]
     async fn a_restamp_never_converts_a_verdict_into_a_suppression() {
         let db = cache_db().await;
@@ -7486,10 +6469,6 @@ pub(crate) mod tests {
             "the agent's own red must survive a suppression re-stamp untouched"
         );
     }
-    /// A pass carries an executor environment identity, while suppression carries
-    /// the scopes the run was evidence about. The production observation writer
-    /// must bridge those identities without clearing another head's independent
-    /// breaker.
     #[tokio::test]
     async fn a_pass_clears_only_the_scopes_it_names() {
         let db = cache_db().await;
@@ -7520,9 +6499,6 @@ pub(crate) mod tests {
         .unwrap()
         .is_some());
     }
-    /// The counter lives on the input-hash-keyed row, so a change to the check's
-    /// inputs gets a full budget without any explicit un-suppression. This is why
-    /// suppression can never outlive the thing it was about.
     #[tokio::test]
     async fn a_new_input_hash_starts_fresh_at_zero() {
         let db = cache_db().await;
@@ -7539,7 +6515,6 @@ pub(crate) mod tests {
         )
         .unwrap();
     }
-    /// An unsuppressed triple has nothing to escalate, however hard it is asked.
     #[tokio::test]
     async fn an_unsuppressed_triple_never_escalates() {
         let db = cache_db().await;
@@ -7557,10 +6532,6 @@ pub(crate) mod tests {
         )
         .unwrap());
     }
-    /// A cache-hit re-stamp reports an older verdict onto a new tree. Nothing
-    /// executed, so it must move neither the counter nor the escalation stamp —
-    /// otherwise a suppressed check would un-suppress itself simply by being
-    /// re-listed at each new commit.
     #[tokio::test]
     async fn a_cache_hit_restamp_holds_the_counter_still() {
         let db = cache_db().await;
@@ -7610,8 +6581,6 @@ pub(crate) mod tests {
                 .source_observation_evicted
         );
     }
-    /// One infrastructure failure of `rust` as the runner records it: signed,
-    /// carrying the placement facts it met, at the current result schema.
     fn lane_failure(
         id: &str,
         ran_at: i64,
@@ -7645,10 +6614,6 @@ pub(crate) mod tests {
         );
         failure
     }
-    /// cairn/5357. Three identical infrastructure reds of a review lane are a
-    /// verdict about the lane: it is held in every review wave until its input,
-    /// its placement facts, or a genuine verdict moves. Only review waves are
-    /// held, and only review-cadence failures count.
     #[tokio::test]
     async fn identical_review_infrastructure_reds_trip_the_lane_until_a_fact_moves() {
         let db = cache_db().await;
@@ -7664,10 +6629,8 @@ pub(crate) mod tests {
             let failure = lane_failure(id, 100 + index as i64, "review", "in", "sig-a", &facts);
             record_fresh_check_observation(db.clone(), failure).unwrap();
         }
-        // A main-cadence red of the same shape is never counted.
         let main = lane_failure("m1", 103, "main", "in", "sig-a", &facts);
         record_fresh_check_observation(db.clone(), main).unwrap();
-        // Nor is a review red that failed some other way.
         let other = lane_failure("o1", 104, "review", "in", "sig-b", &facts);
         record_fresh_check_observation(db.clone(), other).unwrap();
         assert!(
@@ -7729,9 +6692,6 @@ pub(crate) mod tests {
             Some(3),
             "the lane projection shows the hold under the facts it last failed under"
         );
-        // A wave under other machines ran the lane and failed once: that
-        // fresh red is not held. A later wave back under the tripped facts
-        // only re-stamps the lane, and the projection reads that as held.
         let elsewhere = lane_failure("r4", 115, "review", "in", "sig-a", "facts-b");
         record_fresh_check_observation(db.clone(), elsewhere).unwrap();
         assert!(shown(db.clone(), false).await.is_none());
@@ -7763,10 +6723,6 @@ pub(crate) mod tests {
             "and the projection says so"
         );
     }
-    /// cairn/5921. The substrate shape the runner concluded is an immutable
-    /// fact of the observation: it is stored, it is part of the row's identity
-    /// (a re-record with another shape is refused), and the dormant re-arm's
-    /// read returns it as the shape rather than as prose to be matched.
     #[tokio::test]
     async fn a_failing_observation_stores_the_substrate_shape_it_concluded() {
         use crate::execution::checks::SubstrateFailureShape;
@@ -7808,8 +6764,6 @@ pub(crate) mod tests {
         );
         assert_eq!(newest.placement_facts.as_deref(), Some("facts-a"));
     }
-    /// The lane's nested-Seatbelt state is part of the immutable row: both
-    /// readers return what was written, and a row without it reads as none.
     #[tokio::test]
     async fn the_lanes_nested_seatbelt_state_survives_the_store() {
         let db = cache_db().await;
@@ -7818,8 +6772,6 @@ pub(crate) mod tests {
         recorded.nested_sandbox_lane = Some(lane.to_string());
         let handle = recorded.public_handle.clone();
         record_fresh_check_observation(db.clone(), recorded.clone()).unwrap();
-        // Recording the identical row again is idempotent: the field is part
-        // of the immutable equality, not a reason to refuse.
         record_fresh_check_observation(db.clone(), recorded).unwrap();
         let loaded = get_check_result_observation(
             db.clone(),
@@ -7917,9 +6869,6 @@ pub(crate) mod tests {
         use crate::execution::check_parsers::parse_check_output;
         let db = cache_db().await;
         let notice = "Check result transfer: 1 excerpts truncated; 102400 bytes dropped; result bound 4194304 bytes";
-        // Recording has no size-dependent branch after accepting a result.
-        // Large-population budgeting belongs to the executor's in-memory tests;
-        // this fixture protects row equality and loss reporting at persistence.
         let tests: Vec<_> = (0..300).map(|index| serde_json::json!({
             "id": format!("crate case::{index:05}"),
             "status": if index == 299 { "failed" } else { "passed" },
@@ -7958,7 +6907,6 @@ pub(crate) mod tests {
             .map(|row| (row.test_id.clone(), row.status.clone(), row.duration_ms))
             .collect();
         stored.sort();
-        // A plain pass's duration reads back at its bucket's centre.
         let mut expected: Vec<_> = parsed
             .tests
             .iter()
@@ -8199,9 +7147,6 @@ pub(crate) mod tests {
         ));
         assert!(compact_verdict_result(Some("{broken")).is_none());
     }
-    /// A handle that can take the observation is attached in the recording's
-    /// own transaction. One that cannot (another project's, or one retention
-    /// already deleted) leaves the evidence recorded and the handle untouched.
     #[tokio::test]
     async fn manual_fresh_handle_attaches_with_the_ledger_or_records_unattached() {
         let db = cache_db().await;
@@ -8492,7 +7437,6 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        // A later run at the same content must not change this request's answer.
         record_fresh_check_observation(
             db.clone(),
             observation("source-later", "commit-1", "env-a"),
@@ -8649,7 +7593,6 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(source_row.governing_revision, Some(original.clone()));
         assert!(source_row.defined_by_commit_sha.is_none());
-        // Config revisions do not enter Workspace's reuse predicate, but the source family does.
         let platforms = vec!["linux".into()];
         let lookup = |revision| {
             get_reusable_check_result(
@@ -8672,7 +7615,6 @@ pub(crate) mod tests {
         let in_tree = ConfigRevision::InTreeCommit("same-code".into());
         assert!(lookup(&another_workspace).is_some());
         assert!(lookup(&in_tree).is_none());
-        // A relaxed reuse predicate must never relax fresh-write seal equality.
         source.governing_revision = revision("store-4");
         source.id = "workspace-mismatch".into();
         source.public_handle = "workspace-mismatch000000".into();
@@ -8681,9 +7623,6 @@ pub(crate) mod tests {
         source.governing_revision = ConfigRevision::InTreeCheckout;
         assert!(record_fresh_check_observation(db, source).is_err());
     }
-    /// Three provenance values survive the round trip and stay distinguishable:
-    /// the evaluated commit, the commit whose config declared the check at that
-    /// coordinate, and the commit the reused verdict was produced at.
     #[tokio::test]
     async fn evaluated_defining_and_source_commits_round_trip_separately() {
         let db = cache_db().await;
@@ -8753,8 +7692,6 @@ pub(crate) mod tests {
             "the source observation keeps its own defining commit"
         );
 
-        // The hot row alone identifies one coherent commit: the check name, the
-        // tree it was evaluated against, and the commit that defined it.
         let row = list_check_results(db.clone(), "project-a", "tree-commit-1")
             .unwrap()
             .pop()
@@ -8763,9 +7700,6 @@ pub(crate) mod tests {
         assert_eq!(row.tree_hash, "tree-commit-1");
         assert_eq!(row.defined_by_commit_sha.as_deref(), Some("commit-1"));
 
-        // A newer Workspace answer at identical code cannot answer an InTree
-        // resource read. InTree's historical alias coordinate still admits folds
-        // and legacy unknown target provenance.
         let mut workspace = observation("obs-workspace", "commit-2", "env-a");
         workspace.governing_revision = ConfigRevision::WorkspaceCommit {
             project_id: "project-a".into(),
@@ -8950,9 +7884,6 @@ pub(crate) mod tests {
         .unwrap()
         .is_some());
     }
-    /// A row whose defining commit was never recorded cannot prove which
-    /// definition produced it, so it stays diagnostic-only on both sides of the
-    /// join: the hot index row and the immutable observation behind it.
     #[tokio::test]
     async fn a_row_without_definition_provenance_is_never_an_exact_hit() {
         let db = cache_db().await;
@@ -8973,8 +7904,6 @@ pub(crate) mod tests {
         .unwrap();
         assert!(!hit(db.clone()), "a legacy hot row is not an exact hit");
 
-        // Restore the hot row and strip the observation instead: an immutable
-        // legacy observation is equally unusable as reuse evidence.
         db.execute(
             "UPDATE check_result_cache SET defined_by_commit_sha = 'commit-1', config_source='in_tree' WHERE check_name='rust'",
             (),
@@ -9238,10 +8167,6 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn a_red_evaluations_result_stays_readable_after_a_later_green_on_its_key() {
-        // The hot row holds only the latest evaluation of a key, its
-        // `target_results_json` included. What each evaluation's structured
-        // result said is its observation and per-test rows, which a later green
-        // on the same key must leave readable.
         let db = cache_db().await;
         let mut red = observation("obs-red", "commit-1", "env-a");
         red.exit_code = 1;
@@ -9310,9 +8235,6 @@ pub(crate) mod tests {
             )
         );
     }
-    /// An attempt at `commit` in `environment` that ended without a verdict,
-    /// written the way the run path writes an infrastructure death: its
-    /// immutable observation, and its head-scoped infrastructure row.
     fn record_infrastructure_death(db: &Arc<LocalDb>, id: &str, environment: &str, ran_at: i64) {
         let mut died = observation(id, "commit-1", environment);
         died.ran_at = ran_at;
@@ -9334,8 +8256,6 @@ pub(crate) mod tests {
         )
         .unwrap();
     }
-    /// Which observation `commit-1`'s alias and the hot projection name in
-    /// `environment`.
     async fn pointers(db: &LocalDb, environment: &str) -> (String, String) {
         let alias = db
             .query_one(
@@ -9359,12 +8279,6 @@ pub(crate) mod tests {
             .unwrap();
         (alias, hot)
     }
-    /// A lane that judged its inputs and then died re-running them on the same
-    /// machine keeps its verdict. Before, the death's observation took both the
-    /// commit alias and the hot projection row, so a red became `died` to the
-    /// merge gate (spending the operator's waiver on a head known red), a green
-    /// stopped being reusable, and no reader could prefer the answer because
-    /// it no longer existed.
     async fn assert_an_infrastructure_death_keeps(verdict: &str) {
         let db = cache_db().await;
         let mut answer = observation("obs-answer", "commit-1", "env-a");
@@ -9409,8 +8323,6 @@ pub(crate) mod tests {
             Some("infrastructure"),
             "{verdict}: the death is still recorded beside the answer, for the head that hit it"
         );
-        // With both rows standing, the lane readers have something to choose
-        // between: the answer is shown and the death is noted beside it.
         let head = OwnedHeadVerdictKeys {
             base_lint: None,
             tree_hash: "tree-commit-1".to_string(),
@@ -9462,10 +8374,6 @@ pub(crate) mod tests {
     async fn an_infrastructure_death_keeps_the_red_it_did_not_judge() {
         assert_an_infrastructure_death_keeps("failed").await;
     }
-    /// The migration keeps commit aliases whose defining commit is unknown as
-    /// InTree coordinates. Such an alias naming an answer is still an answer at
-    /// its coordinate: a fresh InTree attempt without a verdict there must not
-    /// replace it.
     #[tokio::test]
     async fn an_infrastructure_death_keeps_a_legacy_alias_answer() {
         let db = cache_db().await;
@@ -9510,9 +8418,6 @@ pub(crate) mod tests {
             "the legacy alias itself is left unchanged"
         );
     }
-    /// An answer still replaces an attempt that had none, and the newest of
-    /// several attempts without one still stands for the lane until an answer
-    /// arrives.
     #[tokio::test]
     async fn attempts_without_a_verdict_advance_until_an_answer_arrives() {
         let db = cache_db().await;
@@ -9536,8 +8441,6 @@ pub(crate) mod tests {
             "an answer replaces the attempts before it"
         );
     }
-    /// Each environment keeps its own pointers: a death on one machine neither
-    /// displaces nor is displaced by another machine's answer.
     #[tokio::test]
     async fn a_death_in_another_environment_leaves_this_environments_answer_alone() {
         let db = cache_db().await;
@@ -9662,9 +8565,6 @@ pub(crate) mod tests {
             .expect("restamped result should remain cached");
         assert_eq!(row.cached, Some(true));
     }
-    /// A later commit with the SAME input hash but a new whole-tree hash re-stamps
-    /// the single input-keyed row (upsert updates `tree_hash`) rather than adding
-    /// a second row — so the tree-keyed listing follows the current tree.
     #[tokio::test]
     async fn restamp_moves_tree_pointer_for_listing() {
         let db = cache_db().await;
@@ -9720,9 +8620,6 @@ pub(crate) mod tests {
         assert_eq!(row.duration_ms, 456);
         assert_eq!(row.target_results_json.as_deref(), Some("{\"targets\":[]}"));
     }
-    /// Insert a row with an explicit `ran_at`/`tree_hash` so recency and the
-    /// tie-break are deterministic (the public `store_check_result` stamps
-    /// `ran_at` with the wall clock, which can't order two same-second writes).
     async fn insert_row(
         db: &LocalDb,
         project_id: &str,
@@ -9732,9 +8629,6 @@ pub(crate) mod tests {
         output_tail: &str,
         ran_at: i64,
     ) {
-        // `input_hash` is the cache key; here it mirrors `tree_hash` so each
-        // distinct-tree insert stays a distinct row under the
-        // `(project_id, check_name, input_hash)` primary key.
         db.execute_script(format!(
             "INSERT INTO check_result_cache
                (project_id, tree_hash, input_hash, check_name, exit_code, passed,
@@ -9750,26 +8644,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn latest_per_check_picks_newest_tree_and_isolates_projects() {
         let db = cache_db().await;
-        // `rust` ran against an old failing tree, then a newer passing tree.
         insert_row(&db, "project-a", "tree-old", "rust", false, "old fail", 100).await;
         insert_row(&db, "project-a", "tree-new", "rust", true, "new pass", 200).await;
-        // A second check, and a same-named check in another project that must not leak.
         insert_row(&db, "project-a", "tree-new", "frontend", true, "fe", 150).await;
         insert_row(&db, "project-b", "tree-new", "rust", true, "other", 999).await;
 
         let rows = list_latest_check_results_for_project(db, "project-a").unwrap();
-        // One row per check name, ordered by name: frontend, then rust.
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].check_name, "frontend");
         assert_eq!(rows[1].check_name, "rust");
-        // The `rust` verdict is the NEWER tree's pass, not the older fail.
         assert_eq!(rows[1].tree_hash, "tree-new");
     }
     #[tokio::test]
     async fn latest_per_check_breaks_ran_at_ties_deterministically() {
         let db = cache_db().await;
-        // Same check at two trees with an IDENTICAL ran_at: the tie-break on
-        // tree_hash keeps exactly one row (the lexicographically greater hash).
         insert_row(&db, "project-a", "tree-aaa", "rust", false, "a", 500).await;
         insert_row(&db, "project-a", "tree-bbb", "rust", true, "b", 500).await;
 
@@ -9797,11 +8685,6 @@ pub(crate) mod tests {
         .await
         .unwrap();
     }
-    /// The narrowing baseline for write-cadence planning must stay on the planning
-    /// job's own branch. A sibling branch running the same check concurrently is the
-    /// common case in a multi-agent workspace, and its tree is not an anchor on this
-    /// lineage: diffing against it yields the symmetric difference of two unrelated
-    /// trees, which drags every file the sibling touched into this branch's selector.
     #[tokio::test]
     async fn latest_passing_for_job_ignores_a_newer_sibling_branch() {
         let db = cache_db().await;
@@ -9815,11 +8698,6 @@ pub(crate) mod tests {
             "a sibling job's newer tree must not become this job's baseline"
         );
     }
-    /// Narrowing is anchored on a GREEN verdict, so a later red run must not displace
-    /// the green one it superseded. Ranking all rows and discarding a failing winner
-    /// throws the branch's real baseline away and collapses selection back to the full
-    /// branch diff on every red run — precisely when an agent iterating on a failure
-    /// wants the tightest loop.
     #[tokio::test]
     async fn latest_passing_for_job_survives_a_newer_failure() {
         let db = cache_db().await;
@@ -9831,8 +8709,6 @@ pub(crate) mod tests {
         assert_eq!(rows[0].tree_hash, "tree-green");
         assert!(rows[0].passed);
     }
-    /// Among several green runs on one branch, the newest wins — that is the tightest
-    /// sound anchor. Independent per check name.
     #[tokio::test]
     async fn latest_passing_for_job_picks_newest_green_per_check() {
         let db = cache_db().await;
@@ -9847,15 +8723,8 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(observed, vec![("frontend", "tree-2"), ("rust", "tree-3")]);
     }
-    /// cairn://posts/453: a pass recorded on one machine, then a re-run on
-    /// another that could not even fetch the commit. Both rows survive (their
-    /// environments differ), and the newer one ended without a verdict, so the
-    /// lane still reads as the pass, with the failed attempt noted beside it.
-    /// The order they were recorded in does not change the answer.
     #[tokio::test]
     async fn a_lane_keeps_the_verdict_over_a_newer_attempt_that_produced_none() {
-        // The head's lanes for `frontend` at `input` on `tree`, as `/checks`
-        // and the checks wake read them.
         async fn frontend_lanes(db: &LocalDb) -> Vec<crate::execution::checks_status::LaneRow> {
             db.read(|conn| {
                 Box::pin(async move {
@@ -10012,17 +8881,12 @@ pub(crate) mod tests {
         assert_eq!(reused.source_observation_id, "obs-trust");
         assert_eq!(reused.environment_fingerprint, "declared-env");
     }
-    /// Reuse by key and the exact-head gate both read the stored verdict's
-    /// check-semantics identity, never the build that recorded it.
     async fn reused_by_key_and_exactly(
         runner_build: Option<&str>,
         semantics: Option<&str>,
     ) -> (Arc<LocalDb>, Option<String>, bool) {
         let db = cache_db().await;
         let mut source = observation("obs-build", "commit-a", "declared-env");
-        // An executor's own environment fingerprint, which admission never
-        // compares: the coordinator that planned, keyed and parsed the run
-        // stamps the check-semantics identity it is admitted by.
         source.environment_fingerprint = "older-executor-fingerprint".into();
         source.runner_build_id = runner_build.map(str::to_string);
         source.check_semantics_id = semantics.map(str::to_string);
@@ -10071,9 +8935,6 @@ pub(crate) mod tests {
         assert!(!exact);
     }
 
-    /// A row recorded before the column existed never answers by key, but the
-    /// head projection still finds it under the runner build id its key was
-    /// made with.
     #[tokio::test]
     async fn a_row_without_check_semantics_is_surfaced_only_through_its_build() {
         let (db, by_key, exact) =
@@ -10086,10 +8947,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// A request narrowed to one platform, or to one machine, reuses only what
-    /// that platform or machine produced: asking for a Linux verdict must never
-    /// be answered by a cached macOS one, and naming a machine must never be
-    /// answered by its sibling.
     #[tokio::test]
     async fn reusable_lookup_honors_a_requested_platform_and_machine() {
         let db = cache_db().await;

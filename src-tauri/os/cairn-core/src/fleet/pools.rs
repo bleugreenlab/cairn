@@ -3,8 +3,6 @@ use cairn_fleet::pools::Pool;
 use std::net::{IpAddr, Ipv4Addr};
 
 impl super::Fleet {
-    /// The model pools the attached machines' latest reports derive, by each
-    /// machine's public name. Cached state only: nothing is probed.
     pub fn detected_pools(&self) -> Vec<Pool> {
         let connections = self.inference_connections();
         derive_pools(
@@ -14,12 +12,6 @@ impl super::Fleet {
         )
     }
 
-    /// How the attached machines are reached now, by public name: where each
-    /// one's connection to the runner came from, and each pooled machine's
-    /// address on the link joining its pool. The colocated executor shares the
-    /// orch's machine, so it is loopback. A remote executor whose connection
-    /// arrived on loopback came through a forwarded port, which says nothing
-    /// of where its machine is, so it has no connection address here.
     pub fn network(&self) -> cairn_inference::Network {
         let connections = self
             .inference_connections()
@@ -116,8 +108,6 @@ mod tests {
         assert_eq!(fleet.detected_pools()[0].key.as_str(), "bginf-sp1");
     }
 
-    /// The fleet derives from each attached machine's posted health, under the
-    /// name a placement request uses.
     #[test]
     fn the_fleet_derives_pools_from_its_attached_machines() {
         let fleet = super::super::Fleet::default();

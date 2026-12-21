@@ -1,12 +1,3 @@
-//! Resolving a gated artifact: who may confirm it, and the one write that does.
-//!
-//! Every door that confirms a `confirmPolicy: user` artifact — a resource
-//! `patch {confirmed:true}`, the `approve_job` invoke, and `update_job_status`
-//! to `complete` — goes through [`confirm_gated_artifact`]. The confirming
-//! principal is what the carrier authenticated, never anything in the payload.
-//! The rule itself is stated in `docs/authorization.md` ("Who may confirm a
-//! gated artifact").
-
 use cairn_attention::wakes::GateOwner;
 use cairn_common::authorization::{
     AuthorityAction, AuthorityAudience, AuthorityPlace, AuthorityPrincipal, AuthorityScope,
@@ -18,35 +9,19 @@ use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 pub use cairn_workflow::checkpoints::*;
 
-/// Who is confirming, as the carrier authenticated them.
 #[derive(Debug, Clone)]
 pub enum Confirmer {
-    /// The operator, proven by the invoke adapter's own authentication context.
     Operator(cairn_common::identity::PrincipalRef),
     RemoteOperator(Box<AppearanceSnapshot>),
-    /// An agent's live run id, taken from its authenticated request. Its job
-    /// and home are resolved from stored rows here.
     AgentRun(String),
-    /// A carrier that proved neither, named for the refusal and its journal row.
     Unproven(&'static str),
 }
 
-/// Why a confirmation did not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmError {
-    /// The confirmer may not confirm this gate. Nothing changed and the gate
-    /// is still pending.
     Refused(ConfirmRefusal),
-    /// The version a confirmation would confirm is not the one its confirmer
-    /// vouches for: the one it named, else the one it last read. Nothing
-    /// changed and the gate is still pending.
     Unread(Box<UnreadVersion>),
-    /// What the artifact shows no longer holds (a generation's profile whose
-    /// draft has moved on), so confirming it would save something else.
-    /// Nothing changed and the gate is still pending.
     Superseded(String),
-    /// The gate could not be confirmed for another reason (nothing to confirm,
-    /// an unknown job, a storage failure).
     Failed(String),
 }
 
@@ -67,12 +42,9 @@ impl From<ConfirmError> for String {
     }
 }
 
-/// A refused confirmation: whom the gate waits on, who may therefore confirm
-/// it, and why this confirmer is not one of them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmRefusal {
     pub gate_owner: GateOwner,
-    /// Display of everyone who may confirm, e.g. `cairn://p/P/design or the operator`.
     pub may_confirm: String,
     pub reason: String,
 }
@@ -87,25 +59,14 @@ impl std::fmt::Display for ConfirmRefusal {
     }
 }
 
-/// A confirmation refused because the artifact is not at the version its
-/// confirmer vouches for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadVersion {
-    /// The artifact's job.
     pub job_id: String,
-    /// The gated chain's output name, `None` for an unnamed artifact.
     pub output_name: Option<String>,
-    /// The current version: what a confirmation would confirm.
     pub current_version: i64,
-    /// The current version's stored JSON.
     pub current_data: String,
-    /// The version the confirmer vouches for, `None` when it named none and
-    /// never read the artifact.
     pub vouched_version: Option<i64>,
-    /// That version's stored JSON, `None` when the chain has no such version.
     pub vouched_data: Option<String>,
-    /// Whether the confirmer named `vouched_version` (`{confirmed:true,
-    /// version:N}`) rather than having last read it.
     pub named: bool,
 }
 
@@ -134,18 +95,6 @@ impl std::fmt::Display for UnreadVersion {
     }
 }
 
-/// Confirm `job_id`'s gated artifact as `confirmer`, then advance the DAG.
-///
-/// The gate is validated first, so "nothing to confirm" reads the same to
-/// everyone. An unauthorized confirmer is then refused before anything is
-/// written, and the refusal is journaled.
-///
-/// A confirmation applies to one version: `version` when the confirmer names
-/// it, else, for an agent, the version it last read (`artifact_reads`). When
-/// that is not the current version nothing is confirmed and the refusal
-/// carries both texts, so the caller can show what changed. The operator's app
-/// names no version today, so without one the operator confirms the current
-/// version. Deferring a gate has no such check: it vouches for nothing.
 pub async fn confirm_gated_artifact(
     orch: &Orchestrator,
     job_id: &str,
@@ -164,25 +113,13 @@ pub async fn confirm_gated_artifact(
     .await
 }
 
-/// Which artifact a confirmation means, beyond its job. A job's gated head
-/// can move to another chain between a confirmer's read and its write (a
-/// resume gate answered with feedback, then a new one parked), and chains
-/// share version numbers, so a version alone does not name it.
 #[derive(Debug, Clone, Default)]
 pub struct ConfirmTarget {
-    /// The version the confirmer names (see [`confirm_gated_artifact`]).
     pub version: Option<i64>,
-    /// The chain the confirmer addressed (`cairn:~/<name>`).
     pub chain: Option<String>,
-    /// The exact artifact the confirmer was shown.
     pub artifact_id: Option<String>,
 }
 
-/// [`confirm_gated_artifact`], holding the confirmation to `target`: the gated
-/// head must be the addressed chain and, when named, the exact artifact shown,
-/// and that head's id is then pinned through the confirming write
-/// (`confirm_latest_artifact_conn`'s `expected`), so the gate cannot move
-/// between this check and the write. Nothing is confirmed otherwise.
 pub async fn confirm_gated_artifact_as(
     orch: &Orchestrator,
     job_id: &str,
@@ -204,8 +141,6 @@ pub async fn confirm_gated_artifact_as(
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
-    // A gate already confirmed is in the state the confirmer asked for, so
-    // the call succeeds without writing or authorizing anything.
     match validate_confirmable(db.as_ref(), job_id)
         .await
         .map_err(ConfirmError::Failed)?
@@ -261,14 +196,9 @@ pub async fn confirm_gated_artifact_as(
         _ => None,
     };
 
-    // Record the resolution fact (artifact.confirmed), then let the projection
-    // derive Complete and advance the DAG. Agent jobs from the resulting
-    // AdvanceDag are started by the executor directly.
     let artifact = match confirm_artifact(orch, &db, job_id, expected.as_deref(), appearance).await
     {
         Ok(artifact) => artifact,
-        // A version written between the check and the confirmation's own
-        // write is refused like one written before the check.
         Err(error) => match (gated_head(&db, job_id).await?, vouched) {
             (Some(now), Some(vouched)) if Some(&now.id) != expected.as_ref() => {
                 return Err(unread(&db, &now, vouched).await?)
@@ -277,8 +207,6 @@ pub async fn confirm_gated_artifact_as(
         },
     };
     orch.notifier.artifact(&db, &artifact).await;
-    // A parked resume gate's resolver re-reads its row on this signal and
-    // resumes its producer; with nothing parked it is one wasted read.
     crate::execution::gates::resume_gate::gate_changed(job_id);
     crate::execution::advancement::recompute_job(orch, job_id).map_err(ConfirmError::Failed)?;
     Ok(Confirmed::Now {
@@ -286,17 +214,12 @@ pub async fn confirm_gated_artifact_as(
     })
 }
 
-/// The version a confirmation vouches for, and whether its confirmer named it.
 #[derive(Debug, Clone, Copy)]
 struct Vouched {
     version: i64,
     named: bool,
 }
 
-/// What `confirmer` vouches for: the version it named, else, for an agent,
-/// the version of the gated chain it last read (`version: 0`, which no chain
-/// has, when it never read it). `None` when nothing is vouched for, which only
-/// the operator's unversioned confirmation is.
 async fn vouched_version(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -346,8 +269,6 @@ async fn gated_head(
     .map_err(|error| ConfirmError::Failed(error.to_string()))
 }
 
-/// The refusal for confirming `head` while vouching for `vouched`, carrying
-/// both versions' texts.
 async fn unread(
     db: &LocalDb,
     head: &crate::models::Artifact,
@@ -388,14 +309,6 @@ async fn unread(
     })))
 }
 
-/// Record the confirmation of `job_id`'s authorized gate in its owning `db`.
-/// With `vouched`, the confirmation holds only if that artifact is still the
-/// gate's newest version.
-///
-/// A generation's profile is saved by its confirmation, so what it shows must
-/// still hold, and the confirmation then names exactly that version. The
-/// check, the save and the flip run in one profile turn, so no profile write
-/// lands between them.
 pub(crate) async fn confirm_artifact(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -445,15 +358,10 @@ pub(crate) async fn confirm_artifact(
                 )
                 .await?;
 
-                // A resume gate's confirmation and its producer's answer are
-                // one write: the wait is claimed here or the confirmation
-                // rolls back, so feedback that answered first wins alone.
                 let resumed = crate::execution::gates::resume_gate::claim_confirmed_conn(
                     conn, &job_id, &artifact,
                 )
                 .await?;
-                // A report-ending recipe's terminal artifact resolves its issue
-                // done once confirmed; the intent commits with the confirmation.
                 crate::execution::report_resolution::note_confirmed_conn(
                     conn,
                     &artifact.id,
@@ -478,8 +386,6 @@ pub(crate) async fn confirm_artifact(
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
     if let Some((record, result)) = resumed {
         crate::execution::gates::resume_gate::resume_confirmed(orch, record, result);
-        // Consumers of a resume gate hold only confirmed versions, so this
-        // confirmation is the revision they are owed.
         if let Some(name) = artifact.output_name.as_deref() {
             if let Err(error) = crate::execution::artifact_revisions::deliver_artifact_revision(
                 orch,
@@ -501,20 +407,13 @@ pub(crate) async fn confirm_artifact(
     Ok(artifact)
 }
 
-/// What a confirmation did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirmed {
-    /// The gate was pending and is now confirmed, at `version`.
     Now { version: i64 },
-    /// The gate was already confirmed, at `at` (unix seconds); nothing was
-    /// written.
     Already { at: i64 },
-    /// The node has no confirmation gate; nothing was written.
     Ungated,
 }
 
-/// The authorization [`confirm_gated_artifact`] applies, without confirming or
-/// journaling: what a dry run reports.
 pub async fn check_confirmation(
     orch: &Orchestrator,
     job_id: &str,
@@ -526,15 +425,12 @@ pub async fn check_confirmation(
     authorize(orch, &db, job_id, confirmer).await
 }
 
-/// What the gate's own rows say: the chain that produced the artifact and whom
-/// the gate waits on through the issue's parent edges as they stand now.
 struct GateFacts {
     producer_root: String,
     owner: GateOwner,
     owner_label: Option<String>,
 }
 
-/// The authenticated confirmer's own rows.
 struct ConfirmerFacts {
     job_id: String,
     root: String,
@@ -623,7 +519,6 @@ async fn gate_facts(db: &LocalDb, job_id: &str) -> Result<GateFacts, ConfirmErro
                 None => None,
             };
             drop(rows);
-            // An artifact that belongs to no issue has no parent to route to.
             let Some(issue_id) = issue_id else {
                 return Ok(GateFacts {
                     producer_root,
@@ -643,9 +538,6 @@ async fn gate_facts(db: &LocalDb, job_id: &str) -> Result<GateFacts, ConfirmErro
     .map_err(|error| ConfirmError::Failed(error.to_string()))
 }
 
-/// Whom issue `issue_id`'s gate waits on through its parent edges as they
-/// stand now, with the owner's address (a node's home or a thread) when it
-/// has one.
 pub(crate) async fn gate_owner_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -700,8 +592,6 @@ async fn confirmer_facts(
     .map_err(|error| error.to_string())
 }
 
-/// The recipe-root job above `job_id` (itself when it has no parent): the
-/// producing node of a chain whose delegated tasks hang beneath it.
 async fn chain_root_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<String>> {
     let mut rows = conn
         .query(
@@ -724,8 +614,6 @@ async fn thread_uri_conn(conn: &TrackedConnection, thread_id: &str) -> DbResult<
         .map(|(project, home)| cairn_uri::build_thread_uri(&project, &home)))
 }
 
-/// Journal a refused confirmation. The gate is untouched, so the journal row
-/// is the only trace of the attempt.
 async fn journal_refusal(
     orch: &Orchestrator,
     db: &LocalDb,

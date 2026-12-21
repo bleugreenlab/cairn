@@ -1,26 +1,3 @@
-//! The orchestrator's side of the cairn-models facet's `embed` verb.
-//!
-//! The facet embeds; this module decides where. It offers Cairn's own cloud
-//! gateway in the catalog whenever this device holds a Cairn token, resolves
-//! an explicitly named model to an offer through the facet's selector
-//! ([`cairn_models::interface::Catalog::embedding_offer`]), builds that
-//! provider's route from this workspace's keys and hosts, and runs the facet's
-//! blocking `embed` through the runtime's one [`Complete`].
-//!
-//! The door always takes a model. Stored vectors are keyed by `(model, width)`,
-//! so letting the catalog pick would let a catalog change switch vector spaces
-//! underneath them, and would let an unset model land on the cloud gateway
-//! without the consent its caller gates.
-//!
-//! Cairn's own consumers reach this door through [`Orchestrator::embedder`]:
-//! the one selected model ([`Orchestrator::embedding_selection`], the
-//! `embeddingModel` setting) behind the shared health gate
-//! (`crate::embeddings::embedder`). The selection is read on every call, so a
-//! settings change takes effect without respawning anything; what it means
-//! for the vectors already stored is `crate::embeddings::space`'s concern.
-//!
-//! [`Complete`]: cairn_models::interface::complete::Complete
-
 use cairn_config::library::LibraryRoots;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,17 +29,10 @@ use crate::credentials::{ApiProvider, ProviderAuth};
 use crate::embeddings::embedder::{Corpus, EmbedSource, FacetEmbedder, Once, SelectedEmbedOffer};
 use crate::embeddings::{Embed, EmbedSpace, Trigger};
 
-/// A synthetic setup request never waits for a deployment to load.
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// How long a search query's resolved route (endpoint, served name and
-/// credential) is trusted before it is resolved again, so a rotated token or a
-/// moved endpoint is picked up even when no call has failed on it.
 const QUERY_ROUTE_TTL: Duration = Duration::from_secs(300);
 
-/// One value resolved for one key (the embedding selection), resolved again
-/// when the key changes, when it ages past its TTL, or when [`Self::call`]
-/// finds the place it names gone.
 struct Resolved<R> {
     ttl: Duration,
     entry: Mutex<Option<(String, Instant, Arc<R>)>>,
@@ -95,11 +65,6 @@ impl<R> Resolved<R> {
         value
     }
 
-    /// `send` on the value for `key`. When it fails as `lost` says the place
-    /// the value named is gone (a refused connection, a withdrawn endpoint, a
-    /// rejected credential), the value is dropped, resolved once more and
-    /// sent on again; a value resolved for this very call is not resolved
-    /// twice.
     fn call<T, E>(
         &self,
         key: &str,
@@ -133,8 +98,6 @@ struct WorkspaceOffer {
     space: EmbedSpace,
 }
 
-/// Where a search query is embedded: the route, the name the engine is sent,
-/// what the offer declares, and the name its vectors are labelled with.
 pub(crate) struct QueryRoute {
     route: EmbedRoute,
     sent: String,
@@ -142,7 +105,6 @@ pub(crate) struct QueryRoute {
     capabilities: EmbeddingCapabilities,
 }
 
-/// What the embedding door keeps between calls.
 pub(crate) struct EmbedCaches {
     active: Mutex<Option<WorkspaceOffer>>,
     activation_error: Mutex<Option<(u64, String)>>,
@@ -184,10 +146,6 @@ impl Default for EmbedCaches {
     }
 }
 
-/// Whether a failed query attempt says its route is gone rather than that the
-/// provider failed on it: the connection was refused or cut, the deployment
-/// was withdrawn (stopped, or failed over to its standby), or the credential
-/// was rejected.
 fn route_lost(failure: &Once) -> bool {
     matches!(
         failure,
@@ -202,8 +160,6 @@ fn route_lost(failure: &Once) -> bool {
     )
 }
 
-/// Whether texts are what is searched or what searches, as the embed door
-/// takes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EmbedPurpose {
@@ -212,26 +168,18 @@ pub enum EmbedPurpose {
     Query,
 }
 
-/// What `run cairn://models/embed` takes. Nothing here is chosen for the
-/// caller: no workspace default, no best offer.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EmbedDoorRequest {
-    /// A catalog id or `provider/model`. Optional only so its absence is
-    /// refused by name.
     #[serde(default)]
     pub model: Option<String>,
     pub input: Vec<String>,
     #[serde(default)]
     pub purpose: EmbedPurpose,
-    /// Exactly this width; absent is the model's native one.
     #[serde(default)]
     pub width: Option<u32>,
-    /// Whether the run door saves the reply into the caller's `$TMPDIR`
-    /// (`cairn-mcp`'s `handlers/run/embed.rs`). Embedding ignores it.
     #[serde(default = "saved_by_default")]
     pub save: bool,
-    /// What the deployment that embeds must keep to (zero data retention).
     #[serde(default)]
     pub requirements: Requirements,
 }
@@ -240,15 +188,12 @@ fn saved_by_default() -> bool {
     true
 }
 
-/// Input tokens, when the provider reported them.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbedUsage {
     pub input_tokens: Option<u64>,
 }
 
-/// What the embed door returns: one vector per text in input order, and the
-/// exact `(model, dims)` the facet reports for them.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EmbedOutcome {
@@ -257,23 +202,17 @@ pub struct EmbedOutcome {
     pub dims: u32,
     pub provider: String,
     pub usage: EmbedUsage,
-    /// USD: what every provider request reported, or the catalog's list
-    /// price for the tokens reported when a request reported no cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_source: Option<CostSource>,
     pub latency_ms: u64,
-    /// How a zero-data-retention requirement was met, when one applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_data_retention: Option<ZeroDataRetention>,
 }
 
-/// How many offers a refusal names as the ones that do serve `embed`.
 const ALTERNATIVES_NAMED: usize = 3;
 
-/// The offers serving `embed` in scope, named `provider/model`: at most
-/// [`ALTERNATIVES_NAMED`], then how many more. Empty when there are none.
 fn embed_offers_named(catalog: &Catalog) -> String {
     let all: Vec<String> = catalog
         .offers_serving(VerbKind::Embed)
@@ -292,8 +231,6 @@ fn embed_offers_named(catalog: &Catalog) -> String {
     named
 }
 
-/// Sets its flag when dropped: the embedding future it lives in was
-/// abandoned (or finished, when setting it no longer matters).
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -302,7 +239,6 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// The selected model, as this workspace reaches it.
 struct WorkspaceEmbedSource {
     orch: Orchestrator,
 }
@@ -363,8 +299,6 @@ impl EmbedSource for WorkspaceEmbedSource {
     }
 }
 
-/// The resource-recall corpus as this workspace holds it: the private
-/// database and every open team replica, and the workspace's skills.
 #[async_trait::async_trait]
 impl crate::embeddings::resources::ResourceSource for Orchestrator {
     async fn corpus_dbs(&self) -> Vec<Arc<cairn_core_base::storage::LocalDb>> {
@@ -389,8 +323,6 @@ impl crate::embeddings::resources::ResourceSource for Orchestrator {
     }
 }
 
-/// The Cairn gateway as a catalog provider: one model, Cohere Embed v4, at the
-/// gateway's fixed width. Probed by nothing; present when a token resolves.
 fn cairn_gateway_provider() -> CatalogProvider {
     let model = DiscoveredModel {
         maker: None,
@@ -414,9 +346,9 @@ fn cairn_gateway_provider() -> CatalogProvider {
             input: vec![Modality::Text],
             output: vec![Modality::Embeddings],
         }),
-        // Cohere's tokenizer has no pin; the gateway counts tokens itself.
         availability: None,
         availability_by_verb: Default::default(),
+        // WHY: Cohere's tokenizer has no pin; the gateway counts tokens itself.
         tokenizer: None,
         serves: Some(vec![ServedVerb {
             verb: Verb::Embed(EmbeddingCapabilities::cairn_gateway()),
@@ -440,7 +372,6 @@ fn cairn_gateway_provider() -> CatalogProvider {
 }
 
 impl Orchestrator {
-    /// The requested workspace embedding model. An absent or blank setting is off.
     pub fn embedding_selection(&self) -> Option<String> {
         self.get_settings()
             .embedding_model
@@ -481,9 +412,6 @@ impl Orchestrator {
         let Some(selection) = self.embedding_selection() else {
             return;
         };
-        // Provider-qualified choices get only their own host's readiness
-        // events. Bare IDs may themselves contain a slash; an explicit
-        // reselection remains available for those legacy settings.
         if !selection.starts_with(&format!("{provider}/")) {
             return;
         }
@@ -560,8 +488,6 @@ impl Orchestrator {
                     .await
                     .map_err(|error| error.to_string())?;
                 let orch = self.clone();
-                // A legacy bare model ID that already has a recorded provider
-                // must not resolve to another provider if the original disappeared.
                 let requested = recorded
                     .as_ref()
                     .filter(|space| space.model == selection)
@@ -607,11 +533,6 @@ impl Orchestrator {
         }
     }
 
-    /// Complete one durable managed setup operation. The callback compares the
-    /// operation ID, exact offer, and captured intent revision in the setup
-    /// owner's record and marks it complete in the same settings transaction.
-    /// Managed setup fills an unset selection. Clear a prior manual choice
-    /// before capturing intent. False means the operation is no longer eligible.
     pub async fn activate_managed_embedding(
         &self,
         exact_offer: &str,
@@ -785,8 +706,6 @@ impl Orchestrator {
         })
     }
 
-    /// Choosing an embedding model puts history in scope. Device registration
-    /// and account sign-in are independent of this choice.
     pub fn history_consented(&self) -> bool {
         self.embedding_selection().is_some()
     }
@@ -805,8 +724,6 @@ impl Orchestrator {
         );
     }
 
-    /// Embed `issue`'s sanitized title and full description for recall, as the agent `write` path does
-    /// when it creates or patches one. `db` is the database that owns it.
     pub async fn enqueue_issue_embed(
         &self,
         db: &cairn_core_base::storage::LocalDb,
@@ -835,9 +752,6 @@ impl Orchestrator {
         }
     }
 
-    /// Where embedding is: the selection, the gate, and how far each corpus
-    /// is embedded in the active space. The one source the Settings page,
-    /// `cairn://models/embeddings` and agents read.
     pub async fn embedding_status(&self) -> crate::embeddings::status::EmbeddingStatus {
         let selection = self.embedding_selection();
         let keeper = self.space_keeper();
@@ -847,10 +761,6 @@ impl Orchestrator {
         .await
     }
 
-    /// Pause or resume the history backfill (the turn sweep's backward walk
-    /// and deferred retry, and the resource sweep) without touching the
-    /// model or its vectors, and answer with the status as it now stands.
-    /// The one control `cairn://models/embeddings` and Settings both use.
     pub async fn set_embedding_backfill_paused(
         &self,
         paused: bool,
@@ -866,7 +776,6 @@ impl Orchestrator {
         Ok(self.embedding_status().await)
     }
 
-    /// Report the last activation result, without rediscovering on status reads.
     fn embedding_unavailable_reason(&self, selection: &str) -> Option<String> {
         if let Ok(revision) = cairn_config::settings::embedding_intent_revision(&self.config_dir) {
             if let Some((_, reason)) = self
@@ -886,8 +795,6 @@ impl Orchestrator {
         None
     }
 
-    /// The door Cairn's own consumers embed through: the selected model,
-    /// behind the gate they all share.
     pub fn embedder(&self) -> Arc<dyn Embed> {
         Arc::new(FacetEmbedder::new(
             Arc::new(WorkspaceEmbedSource { orch: self.clone() }),
@@ -895,8 +802,6 @@ impl Orchestrator {
         ))
     }
 
-    /// The gateway's catalog entry, when this device holds a Cairn token.
-    /// Every install registers an anonymous one, so this is normally present.
     pub(crate) fn embed_gateway_provider(&self) -> Option<CatalogProvider> {
         self.embed_token().map(|_| cairn_gateway_provider())
     }
@@ -905,9 +810,6 @@ impl Orchestrator {
         resolve_embed_token(&self.account_manager, &self.anon_device_manager)
     }
 
-    /// Embed `request` on `model` (a model id or catalog id, never empty), one
-    /// vector per text in input order, at the width asked for or the model's
-    /// native one. Blocking: it posts to the provider.
     pub fn embed_blocking(
         &self,
         scope: &ModelScope,
@@ -918,9 +820,6 @@ impl Orchestrator {
             .map(|(embeddings, _)| embeddings)
     }
 
-    /// [`Self::embed_blocking`] held to `requirements`, which are admitted on
-    /// the offer before anything is sent, ending before its next sub-batch
-    /// once `cancel` is set.
     fn embed_cancellable(
         &self,
         scope: &ModelScope,
@@ -947,8 +846,6 @@ impl Orchestrator {
             VerbKind::Embed,
         )
         .map_err(EmbedError::Unsupported)?;
-        // An inference engine answers to its own name for the model; the
-        // vectors still carry the name the caller asked by.
         let (route, sent) = self.embed_route(scope, &offer, &admitted)?;
         let mut embeddings = embed(
             self.models_runtime.complete.as_ref(),
@@ -965,10 +862,6 @@ impl Orchestrator {
         Ok((embeddings, admitted))
     }
 
-    /// Embed a search query on `model` once, within `within`, on the route
-    /// [`EmbedCaches`] holds for it: no catalog, admission or route resolved
-    /// per call, and no wait for an inference deployment to load. One that is
-    /// not ready declines; nothing falls back to another model. Blocking.
     fn embed_query_once(
         &self,
         model: &str,
@@ -1002,7 +895,6 @@ impl Orchestrator {
         )
     }
 
-    /// Where a query on `model` goes now, admitted as any embedding is.
     fn resolve_query_route(&self, model: &str, request: &EmbedRequest) -> Result<QueryRoute, Once> {
         let scope = ModelScope::default();
         let unsupported = |why: String| Once::Failed(EmbedError::Unsupported(why));
@@ -1039,10 +931,6 @@ impl Orchestrator {
         })
     }
 
-    /// [`Self::embed_blocking`], off the async runtime. Dropping the future
-    /// releases the caller at once; the blocking worker then sends no further
-    /// sub-batch, so it ends within the one request in flight
-    /// ([`EMBED_TIMEOUT`]).
     pub async fn embed(
         &self,
         scope: ModelScope,
@@ -1054,8 +942,6 @@ impl Orchestrator {
             .map(|(embeddings, _)| embeddings)
     }
 
-    /// [`Self::embed`] held to `requirements`, with how a zero-retention
-    /// requirement was met when one applied.
     async fn embed_requiring(
         &self,
         scope: ModelScope,
@@ -1066,8 +952,6 @@ impl Orchestrator {
         let orch = self.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
-        // Someone is waiting on a direct embed, so the workspace's background
-        // embedding holds back until it settles, whichever model it names.
         let slot = self
             .embed_gate
             .admit(crate::embeddings::Lane::Interactive)
@@ -1090,12 +974,6 @@ impl Orchestrator {
         })?
     }
 
-    /// Embed `request`'s texts with the model it names, and only that model:
-    /// the door behind `run cairn://models/embed`. A model that serves no
-    /// embeddings is refused naming the offers that do; a width the offer
-    /// cannot return is refused by the facet's own selector, naming the widths
-    /// it can. Usage is returned, not recorded, as it is for every embedding
-    /// consumer.
     pub async fn embed_named(
         &self,
         project_id: Option<&str>,
@@ -1137,9 +1015,6 @@ impl Orchestrator {
             }
             Some(width) => Width::Exactly(width),
         };
-        // The serves gate first, at the native width every embedding offer
-        // admits, so a model that does not embed at all is told apart from one
-        // that cannot return the width asked for.
         let any_width = EmbedRequest {
             texts: Vec::new(),
             purpose: Purpose::Document,
@@ -1200,12 +1075,6 @@ impl Orchestrator {
         })
     }
 
-    /// Where `offer` is embedded, with this workspace's credentials for it,
-    /// and the model id it is sent there: the offer's own, except on Cairn's
-    /// inference deployments, whose engines answer to their served names.
-    ///
-    /// `admitted` is the call's admission ([`admit_route`]), which a route that
-    /// carries a retention routing preference (OpenRouter's) sends.
     pub(crate) fn embed_route(
         &self,
         scope: &ModelScope,
@@ -1263,8 +1132,6 @@ impl Orchestrator {
         ))
     }
 
-    /// The OpenAI-compatible route on the Ollama host that serves `model`:
-    /// the first of its serving hosts, else the first configured host.
     fn ollama_embed_route(&self, scope: &ModelScope, model: &str) -> Result<EmbedRoute, String> {
         let serving: Vec<String> = self
             .model_catalog
@@ -1306,8 +1173,6 @@ impl Orchestrator {
     }
 }
 
-/// The scripted hub these tests embed on, shared with the run handler's tests
-/// of the embed door and the read page's.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use std::collections::VecDeque;
@@ -1325,10 +1190,6 @@ pub mod testing {
     };
     use crate::orchestrator::Orchestrator;
 
-    /// A query route held by the embed source is resolved once and reused;
-    /// a refused connection drops it and resolves again once, so the call
-    /// reaches the endpoint the deployment moved to; and a new selection is
-    /// a new route.
     #[test]
     fn a_query_route_is_resolved_again_when_its_endpoint_is_gone() {
         use super::{route_lost, EmbedError, Once, Resolved};
@@ -1355,7 +1216,6 @@ pub mod testing {
         assert_eq!(call("m"), "sp1");
         assert_eq!(*resolved.lock().unwrap(), 1, "the route is reused");
 
-        // The deployment fails over to its standby.
         *endpoint.lock().unwrap() = "fedora".to_string();
         *live.lock().unwrap() = "fedora".to_string();
         assert_eq!(call("m"), "fedora");
@@ -1370,7 +1230,6 @@ pub mod testing {
             "a new selection resolves its own"
         );
 
-        // A route that fails just after being resolved is not resolved twice.
         *live.lock().unwrap() = "nowhere".to_string();
         let fresh: Resolved<String> = Resolved::new(std::time::Duration::from_secs(300));
         assert!(fresh.call("m", resolve, send, route_lost).is_err());
@@ -1383,7 +1242,6 @@ pub mod testing {
         std::sync::mpsc::Receiver<()>,
     );
 
-    /// An embeddings server that answers from a script and records requests.
     #[derive(Default)]
     pub struct Scripted {
         replies: Mutex<VecDeque<Value>>,
@@ -1393,7 +1251,6 @@ pub mod testing {
     }
 
     impl Scripted {
-        /// A server that answers each request with the next of `replies`.
         pub fn answering(replies: Vec<Value>) -> Self {
             Self {
                 replies: Mutex::new(replies.into()),
@@ -1414,7 +1271,6 @@ pub mod testing {
             (observed, release)
         }
 
-        /// Every request body, in order.
         pub fn bodies(&self) -> Vec<Value> {
             self.requests
                 .lock()
@@ -1424,7 +1280,6 @@ pub mod testing {
                 .collect()
         }
 
-        /// How many texts each request carried, in order.
         pub fn batch_sizes(&self) -> Vec<usize> {
             self.requests
                 .lock()
@@ -1435,8 +1290,6 @@ pub mod testing {
         }
     }
 
-    /// An OpenAI-wire reply of `count` four-wide vectors, each starting with
-    /// its in-batch index so order can be read back.
     pub fn hub_reply(count: usize) -> Value {
         let data: Vec<Value> = (0..count)
             .map(|index| json!({"index": index, "embedding": [index as f32, 0.5, 0.5, 0.5]}))
@@ -1476,13 +1329,10 @@ pub mod testing {
         }
     }
 
-    /// A workspace whose one provider is a chat hub declaring one embedding
-    /// model, answering from `replies`.
     pub async fn workspace_with_hub(replies: Vec<Value>) -> (Orchestrator, Arc<Scripted>, String) {
         workspace_with_hub_of(4, replies).await
     }
 
-    /// [`workspace_with_hub`] whose embedding model is `dims` wide.
     pub async fn workspace_with_hub_of(
         dims: u32,
         replies: Vec<Value>,
@@ -1589,14 +1439,11 @@ pub(crate) mod tests {
         assert_eq!(result.dims, 4);
         let requests = server.requests.lock().unwrap().clone();
         assert_eq!(requests[0].0, "embeddings");
-        // Qwen3's query instruction, from the family table.
         assert!(requests[0].1["input"][0]
             .as_str()
             .unwrap()
             .starts_with("Instruct: "));
 
-        // The chat model is not offered for embed, nor the embedding model
-        // for chat.
         let catalog = orch.catalog(&ModelScope::default()).unwrap();
         let embedders: Vec<_> = catalog
             .offers_serving(VerbKind::Embed)
@@ -1657,7 +1504,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The gate's proof for a route asked for directly, under no requirement.
     fn unrequired() -> crate::backends::Admitted {
         crate::backends::Admitted::for_test(None)
     }
@@ -1714,7 +1560,6 @@ pub(crate) mod tests {
                 .map(|report| report.satisfied_by),
             Some(ZdrBasis::OpenRouterZdrRouting)
         );
-        // The reply reported two tokens and no cost: priced at the list rate.
         assert_eq!(outcome.cost_source, Some(CostSource::Catalog));
         assert!((outcome.cost.unwrap() - 2.0 * 2e-8).abs() < 1e-15);
 
@@ -1733,9 +1578,6 @@ pub(crate) mod tests {
 
     const HUB_MODEL: &str = "qwen/qwen3-embedding-4b";
 
-    /// The door embeds on exactly the model named, reports the facet's
-    /// `(model, dims)`, and leaves an over-limit batch to the facet, which
-    /// splits it within the offer's declared limit and keeps input order.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_embeds_with_the_named_model_and_the_facet_splits_the_batch() {
         let (orch, server, key) = workspace_with_hub(vec![hub_reply(32), hub_reply(8)]).await;
@@ -1761,7 +1603,6 @@ pub(crate) mod tests {
         assert_eq!(outcome.usage.input_tokens, Some(40));
         assert_eq!(outcome.cost, None, "the hub reports no cost");
 
-        // The provider-qualified form names the same offer.
         let (orch, _, key) = workspace_with_hub(vec![hub_reply(1)]).await;
         let outcome = orch
             .embed_named(None, door(Some(&format!("{key}/{HUB_MODEL}")), 1, None))
@@ -1770,7 +1611,6 @@ pub(crate) mod tests {
         assert_eq!(outcome.model, HUB_MODEL);
     }
 
-    /// Every refusal comes before any request and names what would work.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_refuses_naming_the_fix_and_asks_nothing() {
         let (orch, server, key) = workspace_with_hub(vec![]).await;
@@ -1788,7 +1628,6 @@ pub(crate) mod tests {
             assert!(refusal.contains(&serving), "{refusal}");
         }
 
-        // A chat model on the same hub serves no embeddings.
         let refusal = orch
             .embed_named(None, door(Some("big"), 1, None))
             .await
@@ -1809,7 +1648,6 @@ pub(crate) mod tests {
         );
         assert!(refusal.contains(&serving), "{refusal}");
 
-        // A width the offer cannot return names the one it can.
         let refusal = orch
             .embed_named(None, door(Some(HUB_MODEL), 1, Some(2)))
             .await
@@ -1844,8 +1682,6 @@ pub(crate) mod tests {
         let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let scope = ModelScope::default();
 
-        // No device token in a bare workspace: no gateway offer, and a
-        // gateway route says why.
         let catalog = orch.catalog(&scope).unwrap();
         assert!(!catalog
             .providers
@@ -2298,7 +2134,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Migration labels existing vectors; it does not select their provider.
     #[tokio::test(flavor = "multi_thread")]
     async fn migrated_gateway_vectors_stay_inaccessible_and_intact_without_selection() {
         use crate::embeddings::space::recorded_space;

@@ -1,17 +1,3 @@
-//! What each agent step of a recipe would run if it launched now.
-//!
-//! One engine, two callers. The launch composer previews a recipe it has not
-//! started (`recipe::resolve_recipe_launch`), and an execution create previews
-//! the snapshot it just stored ([`preview_execution`]), the way each step's own
-//! launch will read it (`jobs::node_selection`). Both ask `select()` what that
-//! launch will ask it, so a row is a prediction of the launch rather than a
-//! lock: supply moves hourly, and a constrained step waits for the choice its
-//! upstream stores.
-//!
-//! Steps are previewed in two passes: each on its own, then each constrained
-//! step again against what the steps it names stored, or failing that their
-//! first-pass pick, which is the best prediction of what they will store.
-
 use std::collections::HashMap;
 
 use cairn_config::allotment::{model_ref, parse_model_ref, AllotmentEntry};
@@ -27,28 +13,19 @@ use crate::orchestrator::model_selection::LadderView;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// One agent step to preview.
 #[derive(Debug, Clone)]
 pub(crate) struct StepInput {
     pub(crate) node_id: String,
-    /// The agent the step runs, which a snapshot patch names.
     pub(crate) agent_id: Option<String>,
-    /// What the step selects within; ignored for a pin.
     pub(crate) allotment: Vec<AllotmentEntry>,
     pub(crate) pin: Option<ModelSelection>,
-    /// The choice the step stored at its own launch. A launched step reports
-    /// it, and a constraint naming the step reads it.
     pub(crate) stored: Option<SelectionRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum StepPick {
-    /// Stored at the step's launch.
     Chosen(SelectionRecord),
-    /// What the step would pick if it launched now.
     Predicted(SelectionRecord),
-    /// A pin the catalog cannot place but the session door admits: it runs
-    /// as pinned, with no record to explain it.
     PinnedUnplaced,
 }
 
@@ -56,12 +33,9 @@ pub(crate) enum StepPick {
 pub struct StepPreview {
     pub(crate) node_id: String,
     pub(crate) agent_id: Option<String>,
-    /// The step as the recipe shows it.
     pub(crate) name: String,
-    /// Empty for a pin.
     pub(crate) allotment: Vec<AllotmentEntry>,
     pub(crate) pin: Option<ModelSelection>,
-    /// The upstream steps (by name) a constrained preview read.
     pub(crate) depends_on: Vec<String>,
     pub(crate) pick: Result<StepPick, String>,
 }
@@ -74,7 +48,6 @@ impl StepPreview {
         }
     }
 
-    /// The model the step runs or would run.
     pub(crate) fn model(&self) -> Option<String> {
         self.pin
             .as_ref()
@@ -82,9 +55,6 @@ impl StepPreview {
             .or_else(|| self.record().map(|record| model_ref(&record.chosen)))
     }
 
-    /// The reply's line for this step. `now` marks a prediction, which each
-    /// step makes for itself at its own launch. It names the model and effort
-    /// only, never the account or its usage.
     pub(crate) fn line(&self) -> String {
         let name = &self.name;
         match (&self.pick, &self.pin) {
@@ -104,7 +74,6 @@ impl StepPreview {
         }
     }
 
-    /// The step as a resolution record stores it.
     pub(crate) fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "node": self.node_id,
@@ -119,10 +88,6 @@ impl StepPreview {
     }
 }
 
-/// Preview `steps`, in order, of `recipe`.
-///
-/// `select` is the selection a launch makes; `serves_session` is the session
-/// door's admission for a pin.
 pub(crate) fn preview_steps(
     recipe: &RecipeSnapshot,
     steps: &[StepInput],
@@ -137,12 +102,6 @@ pub(crate) fn preview_steps(
             .map_or_else(|| id.to_string(), |node| node.name.clone())
     };
 
-    // First pass: every step that has not launched, on its own. A pin is
-    // previewed as a one-model allotment, where its launch stores
-    // `pinned_selection`'s record: both name the same model, band and maker,
-    // but a pin the catalog cannot place has no first-pass pick here, so a
-    // step constrained against it previews without that constraint.
-    // `PinnedUnplaced` says so on the pinned step's own line.
     let first: Vec<Option<Result<SelectionRecord, String>>> = steps
         .iter()
         .map(|step| {
@@ -202,7 +161,6 @@ pub(crate) fn preview_steps(
                 (None, None) => Err(format!("{} was not previewed", preview.name)),
             };
 
-            // Second pass: a constrained step reads its upstream's pick.
             let node = recipe.nodes.iter().find(|node| node.id == step.node_id);
             let constraints = node
                 .and_then(|node| node.agent_config.as_ref())
@@ -230,8 +188,6 @@ pub(crate) fn preview_steps(
                             if !preview.depends_on.contains(&name) {
                                 preview.depends_on.push(name.clone());
                             }
-                            // The provenance names the upstream step as the
-                            // recipe shows it, not by its id.
                             *slot = picks.get(reference).cloned().map(|record| (name, record));
                         }
                     }
@@ -250,8 +206,6 @@ pub(crate) fn preview_steps(
         .collect()
 }
 
-/// Whether a selection can hold a session in `project_id`: the answer the
-/// session door gives at launch, asked of one provider record per backend.
 pub(crate) fn session_admitter<'a>(
     orch: &'a Orchestrator,
     project_id: &'a str,
@@ -274,8 +228,6 @@ pub(crate) fn session_admitter<'a>(
     }
 }
 
-/// Models the composer can pin: band members, then unplaced models, each once.
-/// Both catalog pin resolution and provider session admission must accept them.
 pub fn session_offers(
     orch: &Orchestrator,
     project_id: &str,
@@ -289,7 +241,6 @@ pub fn session_offers(
     )
 }
 
-/// Apply both checks to an already loaded ladder, reusing the provider session admitter.
 pub(crate) fn ladder_session_offers(
     orch: &Orchestrator,
     project_id: &str,
@@ -324,7 +275,6 @@ pub(crate) fn ladder_session_offers(
     }))
 }
 
-/// Parse and de-duplicate references in order, keeping only those that pass `admit`.
 fn admitted_offers<'a>(
     models: impl Iterator<Item = &'a str>,
     admit: &impl Fn(&ModelSelection) -> bool,
@@ -340,7 +290,6 @@ fn admitted_offers<'a>(
     offered
 }
 
-/// One node's live job, as the launch reads it.
 struct NodeJob {
     model: Option<String>,
     selection: Option<SelectionRecord>,
@@ -366,8 +315,6 @@ async fn load_snapshot_and_jobs(
                     None => None,
                 };
                 drop(rows);
-                // The live attempt per node, as `load_node_selection_conn`
-                // reads it: the newest job that was not cancelled.
                 let mut rows = conn
                     .query(
                         "SELECT recipe_node_id, model, selection FROM jobs
@@ -403,7 +350,6 @@ async fn load_snapshot_and_jobs(
     Ok((snapshot, by_node))
 }
 
-/// A stored execution's recipe, as its snapshot froze it.
 pub(crate) async fn execution_recipe(
     db: &LocalDb,
     execution_id: &str,
@@ -413,10 +359,6 @@ pub(crate) async fn execution_recipe(
         .map(|(snapshot, _)| snapshot.recipe)
 }
 
-/// Preview every agent step of a stored execution, held or started, the way
-/// each step's own launch will read its snapshot: its node's allotment, else
-/// its agent's, else the workspace default; its job's pin; and the choices
-/// steps that have launched already stored.
 pub async fn preview_execution(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -427,8 +369,6 @@ pub async fn preview_execution(
     preview_with_jobs(orch, &snapshot, &jobs, project_id)
 }
 
-/// Preview every agent step of a snapshot no execution holds yet: what each
-/// step's launch would select now.
 pub(crate) fn preview_snapshot(
     orch: &Orchestrator,
     snapshot: &ExecutionSnapshot,
@@ -455,7 +395,6 @@ fn preview_with_jobs(
             let agent = snapshot.agents.get(agent_id);
             let job = jobs.get(&node.id);
             let stored = job.and_then(|job| job.selection.clone());
-            // A launched job's model is its stored choice, not a pin.
             let pin = match stored {
                 Some(_) => None,
                 None => crate::execution::jobs::pinned(

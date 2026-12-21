@@ -1,15 +1,3 @@
-//! Generating a profile is an ordinary, messageable issue session (tenet 1364).
-//!
-//! The issue owns conversation and execution status. The private generation
-//! ledger owns its exact launch binding, submission count, draft revision,
-//! profile binding and cleanup. A candidate advances inventory and authority
-//! together. Its own agent verifies each revision in a trial; Cairn renders
-//! the profile from a passing trial, and only the operator's confirmation of
-//! that profile promotes the draft for ordinary loading ([`profile`]).
-//!
-//! Scope survives terminal state and session rotation. Legacy workflows are
-//! fenced and reconciled at upgrade, never converted into ordinary sessions.
-
 use std::collections::BTreeMap;
 
 use cairn_common::executor_protocol::{
@@ -34,31 +22,22 @@ use cairn_fleet::pools::Pool;
 pub mod scope;
 use cairn_core_base::storage::{LocalDb, RowExt};
 
-/// The operator's own answers a generated draft's origin records.
 mod answers;
 pub use answers::stamp_operator_answers;
 pub use answers::Answerer;
 
-/// The profile artifact a generation ends in, which the operator confirms.
 pub mod profile;
 pub use profile::{current_draft, open_draft_owner, Draft};
 
-/// Revision-bound verification and promotion of generated profiles.
 pub mod promotion;
 
-/// Regenerating a generated profile in place.
 pub(crate) mod replacement;
-/// The orchestrator's settlement of a verification.
 pub(crate) mod settlement;
-/// The plain summary of a draft as written, which its profile opens with.
 pub mod summary;
-/// The trial engine behind an unconfirmed profile card, and its playground.
 pub mod trial;
 
-/// A generation still being worked on.
 pub const RUNNING: &str = "running";
 
-/// The latest health of every attached executor, by public name.
 pub fn executor_snapshots(orch: &Orchestrator) -> BTreeMap<String, ExecutorHealthSnapshot> {
     orch.fleet
         .executor_health(cairn_fleet::unix_time_ms())
@@ -67,7 +46,6 @@ pub fn executor_snapshots(orch: &Orchestrator) -> BTreeMap<String, ExecutorHealt
         .collect()
 }
 
-/// The pool placement detects now under `key`.
 pub fn detected_pool(orch: &Orchestrator, key: &str) -> Result<Pool, String> {
     orch.fleet
         .detected_pools()
@@ -78,7 +56,6 @@ pub fn detected_pool(orch: &Orchestrator, key: &str) -> Result<Pool, String> {
         })
 }
 
-/// A pool's key from its machine names in any order (`bginf-sp2+bginf-sp1`).
 pub fn pool_key(machines: &str) -> String {
     let mut names: Vec<&str> = machines
         .split('+')
@@ -90,17 +67,12 @@ pub fn pool_key(machines: &str) -> String {
     names.join("+")
 }
 
-/// The detected pool a generation names: a pool's key, or its machines
-/// joined with `+` in any order.
 pub(crate) fn resolve_pool(orch: &Orchestrator, pool: &str) -> Result<Pool, String> {
     detected_pool(orch, &pool_key(pool))
 }
 
 const GIB: u64 = 1 << 30;
 
-/// A machine's hardware as an operator stated it on a generation recorded
-/// before every machine's hardware came from its executor's report. New
-/// generations state none; earlier ones are still read with what they stated.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StatedHardware {
@@ -108,7 +80,6 @@ pub struct StatedHardware {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu: Option<String>,
     pub memory_gib: f64,
-    /// Whether the GPU's memory is the machine's (unified) or its own VRAM.
     pub unified: bool,
     pub arch: String,
 }
@@ -134,7 +105,6 @@ impl StatedHardware {
     }
 }
 
-/// The hardware one executor reports, or why it reports too little.
 pub fn reported_hardware(
     name: &MachineName,
     snapshot: &ExecutorHealthSnapshot,
@@ -147,9 +117,6 @@ pub fn reported_hardware(
     )
 }
 
-/// A machine's hardware from its readings: the accelerator family is the
-/// vendor of the GPUs a model runs on, so a machine with no such GPU read has
-/// none, and is refused naming it rather than given one.
 fn hardware_from(
     name: &MachineName,
     arch: &str,
@@ -210,8 +177,6 @@ fn hardware_from(
             return Err(format!("{name} has not reported its GPU's memory"))
         }
     };
-    // A gap and an executor that predates the reading both leave it unknown,
-    // which the fit refuses on Apple rather than guess.
     let wired_limit = match &device.memory {
         MeasurementReading::Measured {
             value:
@@ -232,9 +197,6 @@ fn hardware_from(
     })
 }
 
-/// A detected pool's hardware: each machine's as its executor reports it, or
-/// as an earlier generation stated it, and whether every machine has a
-/// fast-link address.
 pub fn pool_hardware(
     pool: &Pool,
     snapshots: &BTreeMap<String, ExecutorHealthSnapshot>,
@@ -268,32 +230,22 @@ pub fn pool_hardware(
     })
 }
 
-/// One machine as the generating agent reads it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineFacts {
     pub name: String,
     pub family: AcceleratorFamily,
     pub gpu: String,
-    /// `unified` (the machine's memory is the GPU's) or `discrete`.
     pub memory: &'static str,
     pub memory_bytes: u64,
-    /// What [`fit::fit`] lets an engine take here, absent where it is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usable_bytes: Option<u64>,
-    /// Why `usable_bytes` is unknown, which is why every fit here is refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usable_unknown: Option<String>,
-    /// On Apple silicon, what Metal lets the GPU wire of the machine's memory
-    /// (`recommendedMaxWorkingSetSize`) as its executor reported it, which
-    /// `usable_bytes` is. Absent on every other family and where none was
-    /// reported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wired_limit_bytes: Option<u64>,
     pub arch: Arch,
     pub blackwell: bool,
-    /// Whether this machine's hardware is what an earlier generation stated,
-    /// not its executor's report.
     pub stated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
@@ -301,8 +253,6 @@ pub struct MachineFacts {
     pub link_address: Option<String>,
 }
 
-/// A pool's hardware as the generating agent reads it: exactly the
-/// [`PoolHw`] the fit arithmetic uses, and the link joining it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolFacts {
@@ -360,7 +310,6 @@ pub fn pool_facts(
     }
 }
 
-/// The pool `pool` names, with its hardware, stated where `stated` says.
 pub fn hardware_of(
     orch: &Orchestrator,
     pool: &str,
@@ -371,32 +320,25 @@ pub fn hardware_of(
     Ok((detected, hardware))
 }
 
-/// A registered model's repositories' files, sorted by what they are to it,
-/// and the derivatives that could not be read.
 pub async fn model_files(hub: &dyn Hub, model: &Model) -> Result<(RepoFiles, Vec<String>), String> {
     let (repos, skipped) = weight_sources(hub, model).await?;
     Ok((hf::classify(&repos, model.facts.dtype.as_deref()), skipped))
 }
 
-/// What [`fit::fit`] says of one weight source on a pool.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FitAnswer {
     pub source: String,
     pub quantization: String,
-    /// The weights the engine keeps resident, which the fit counts.
     pub resident_bytes: u64,
-    /// Lookup tables the engine maps from disk: on disk, not in the fit.
     #[serde(skip_serializing_if = "is_zero")]
     pub mapped_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predicted: Option<Predicted>,
-    /// Why it does not fit, when it does not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
 
-/// The fit of `source` (a source key), or of every source when `None`.
 pub fn fit_sources(
     model: &Model,
     files: &RepoFiles,
@@ -425,10 +367,6 @@ pub fn fit_sources(
         .collect())
 }
 
-/// What fits of `model` on `pool`: every weight source's fit (only
-/// `source`'s, a source key, when named) against the pool's hardware as its
-/// executors report it, stated where `stated` says. The one reading behind
-/// `cairn://inference/fit` and the page's run options.
 pub fn fit_on(
     orch: &Orchestrator,
     model: &Model,
@@ -458,8 +396,6 @@ fn unknown_source(files: &RepoFiles, key: &str) -> String {
     )
 }
 
-/// Whether a model takes image or audio input, which a llama.cpp profile can
-/// serve only with a projector.
 fn needs_projector(model: &Model) -> bool {
     model.facts.modalities.as_ref().is_some_and(|modalities| {
         modalities
@@ -469,9 +405,6 @@ fn needs_projector(model: &Model) -> bool {
     })
 }
 
-/// A shipped template made into a whole profile for `source` on the pool, as
-/// a starting point. A projector is the one named by its path, or for a model
-/// that takes images, the one beside the weights at their precision.
 pub fn starting_profile(
     template: &str,
     model: &Model,
@@ -543,11 +476,6 @@ pub fn starting_profile(
     fit::starting_profile(template, source, model, hardware, &predicted, projector)
 }
 
-// ---------------------------------------------------------------------------
-// Generations
-// ---------------------------------------------------------------------------
-
-/// One generation, as `inference_generations` keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationRow {
@@ -556,35 +484,24 @@ pub struct GenerationRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue_id: Option<String>,
     pub job_id: String,
-    /// Historical workflows are fenced at upgrade; new launches use `agent`.
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
     pub attempts: i64,
     pub draft_revision: i64,
-    /// Canonical full-profile digest, not merely the runnable surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verification_id: Option<String>,
     pub cleanup_pending: bool,
-    /// The workflow node running it: the provenance `run` of what it writes.
     pub node_uri: String,
     pub model: String,
     pub pool: String,
-    /// `running` until it ends: `verified`, `cannotRun`, `gaveUp`,
-    /// `cancelled`.
     pub state: String,
-    /// The draft it has written that is still in the inventory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_profile: Option<String>,
-    /// When the draft was last written; a verification counts only if it
-    /// started after.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_written_at: Option<i64>,
-    /// The profile artifact Cairn rendered from a passed verification of the
-    /// draft, for the operator to confirm: its id and revision, the runnable
-    /// surface and the verification it shows. Any new draft clears it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_artifact_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -593,7 +510,6 @@ pub struct GenerationRow {
     pub profile_surface_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_verification_id: Option<String>,
-    /// When the operator confirmed that profile, saving it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile_confirmed_at: Option<i64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -677,7 +593,6 @@ async fn select_generations(
     .map_err(|error| error.to_string())
 }
 
-/// Every generation, newest first.
 pub async fn list_generations(db: &LocalDb) -> Result<Vec<GenerationRow>, String> {
     select_generations(db, "ORDER BY started_at DESC, id DESC", None).await
 }
@@ -690,7 +605,6 @@ pub async fn get_generation(db: &LocalDb, id: &str) -> Result<Option<GenerationR
     )
 }
 
-/// The open generation bound to a job, if it has one.
 pub async fn open_generation_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -714,7 +628,6 @@ pub async fn insert_generation(db: &LocalDb, row: &GenerationRow) -> Result<(), 
     .map_err(|error| error.to_string())
 }
 
-/// [`insert_generation`] inside the caller's transaction.
 pub(crate) async fn insert_generation_in(
     conn: &cairn_core_base::storage::TrackedConnection,
     row: &GenerationRow,
@@ -760,14 +673,6 @@ pub(crate) async fn insert_generation_in(
     Ok(())
 }
 
-/// What a container or native profile runs on its machines: everything that
-/// decides what code executes there and what of the host it reaches. A
-/// generated draft's profile binds the surface its verification ran, and
-/// confirming it saves exactly that surface. A container's surface is
-/// unchanged by the native one's arrival, so promotions recorded against it
-/// still hold. A native surface carries `context` only when the profile sets
-/// one, so a profile that sets none keeps the surface it had before the
-/// field existed; setting one is a new surface.
 pub fn runnable_surface(profile: &InferenceProfile) -> Option<Value> {
     let container = match &profile.engine {
         Engine::Container(container) => container,
@@ -808,17 +713,11 @@ pub fn runnable_surface(profile: &InferenceProfile) -> Option<Value> {
     }))
 }
 
-/// The sha256 of a runnable surface's JSON, which names what was verified
-/// and what a confirmed profile saves.
 pub fn surface_digest(surface: &Value) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(surface.to_string().as_bytes()))
 }
 
-/// Why a generation cannot start, before anything is launched: the model is
-/// unregistered, the pool's hardware cannot be read, or Cairn cannot reach a
-/// machine, so no profile could be verified there. The pool's first machine
-/// heads a verification, as [`super::inference_verify::begin`] places it.
 pub fn preflight(
     inventory: &Inventory,
     network: &Network,
@@ -861,11 +760,9 @@ pub use lifecycle::{
     FAILED, VERIFIED,
 };
 
-/// What the bound agent appends to `cairn://inference/profiles` as `generated`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GeneratedWrite {
-    /// The profile, as Cairn's record YAML or as JSON.
     profile: Value,
     #[serde(default)]
     sources: Vec<CitedSource>,
@@ -873,21 +770,10 @@ struct GeneratedWrite {
     answers: Vec<OperatorAnswer>,
     #[serde(default)]
     starting_template: Option<String>,
-    /// The agent's one-line reason for this draft, shown in its profile as
-    /// the agent's words.
     #[serde(default)]
     rationale: Option<String>,
 }
 
-/// Write a generation's draft profile, for its bound ordinary agent
-/// node (`caller_home`, running `caller_job`). The profile's origin is
-/// stamped here, its `run` from the caller and never from the payload. Only a
-/// container profile of the generation's model is accepted, with no host
-/// devices and no source checkout (a profile that needs them is the
-/// operator's to write), it may replace only this generation's earlier
-/// draft, and the inventory validates it as a whole. Answers the summary and
-/// `{profile, generation, surface, surfaceDigest}`: what the draft would run,
-/// which its verification runs and its confirmed profile saves.
 pub async fn write_generated(
     db: &LocalDb,
     caller_home: &str,
@@ -916,10 +802,6 @@ pub async fn write_generated(
             );
         }
     }
-    // Every submission is counted, accepted or refused, but none is capped: a
-    // generation ends when its agent ends it, its profile is confirmed, or the
-    // operator cancels it. The count is the compare-and-set token that keeps
-    // two concurrent submissions from both landing as one revision.
     let id = generation.id.clone();
     let counted = db
         .write(move |conn| {
@@ -1181,9 +1063,6 @@ async fn write_generated_held(
     ))
 }
 
-/// Where `profile`, as written, mounts the Hugging Face cache with
-/// `readOnly: false`. A profile reads such a mount as read-only, so this asks
-/// what was written, to refuse it rather than quietly correct it.
 fn writable_cache_mount(profile: &Value) -> Option<String> {
     profile
         .pointer("/engine/mounts")?
@@ -1202,8 +1081,6 @@ fn writable_cache_mount(profile: &Value) -> Option<String> {
         })
 }
 
-/// The domain record and issue link. Conversation, questions and execution
-/// progress belong to the ordinary issue, not to a second Settings projection.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationView {
@@ -1216,8 +1093,6 @@ pub struct GenerationView {
     pub surface: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub surface_digest: Option<String>,
-    /// Cairn's summary of its current draft revision, snapshotted when the
-    /// draft was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft_summary: Option<summary::DraftSummary>,
 }
@@ -1250,7 +1125,6 @@ pub async fn generation_view(orch: &Orchestrator, row: GenerationRow) -> Generat
     }
 }
 
-/// A historical generation must never display a later owner's runnable surface.
 async fn owned_draft_surface(
     db: &LocalDb,
     generation: &GenerationRow,
@@ -1300,8 +1174,6 @@ mod tests {
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    /// A native profile that sets no context keeps exactly the surface it
-    /// had before the field existed; setting one changes the surface.
     #[test]
     fn a_native_surface_names_context_only_when_the_profile_sets_one() {
         let mut profile: InferenceProfile = serde_json::from_value(serde_json::json!({
@@ -1329,7 +1201,6 @@ mod tests {
         let Engine::Native(native) = &profile.engine else {
             unreachable!()
         };
-        // The surface exactly as it was written before `context` existed.
         let before = serde_json::json!({
             "schema": 2,
             "engine": "native",
@@ -1425,8 +1296,6 @@ requirements:
         })
     }
 
-    /// bginf-halo's Radeon 8060S as the amdgpu reader reports it: a unified
-    /// device, its pool the machine's memory.
     fn radeon_8060s() -> GpuDevice {
         use cairn_common::executor_protocol::{UnifiedAllocationSource, UnifiedPool};
         GpuDevice {
@@ -1476,8 +1345,6 @@ requirements:
             why.starts_with("fedora's accelerator is unknown: it reports no GPU it can read;"),
             "{why}"
         );
-        // Nothing Settings or the generating agent can send states hardware,
-        // so the refusal asks only for what the operator can do.
         assert!(!why.contains("state"), "{why}");
 
         let unattached =
@@ -1634,7 +1501,6 @@ requirements:
         write_generated(db, "cairn://p/prj/9/1/wf", "old-job", &write("a"))
             .await
             .unwrap();
-        // Seed the terminal owner's state; its saved profile is unpromoted.
         db.execute(
             "UPDATE inference_generations SET state = 'verified', finished_at = 2 WHERE id = 'old'",
             (),
@@ -1900,7 +1766,6 @@ requirements:
             serde_yaml::from_str(&profile_yaml("a", CONTAINER)).unwrap();
         profile.origin = ProfileOrigin::Authored;
         next.insert_profile(profile);
-        // Bypass preparation to prove the transactional writer is the guard.
         let refused = save_rows(&db, diff_rows(&before, &next), 2)
             .await
             .unwrap_err();
@@ -2172,7 +2037,6 @@ requirements:
             Some("a")
         );
 
-        // The next attempt's draft replaces the first.
         write_generated(&db, "cairn://p/prj/9/1/wf", "j-wf", &write("b"))
             .await
             .unwrap();

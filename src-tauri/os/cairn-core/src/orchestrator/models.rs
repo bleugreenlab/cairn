@@ -1,12 +1,3 @@
-//! The orchestrator's answer to the cairn-models facet's read side.
-//!
-//! Every method is composed from the same orchestrator functions the Settings →
-//! Providers page calls: `provider_catalog` (the page's provider tabs and
-//! Add-provider list), the discovered `model_catalog`, `list_accounts`,
-//! and `provider_usage_pool` (the provider card). So `cairn://models/*` shows
-//! what the page shows by construction,
-//! and the parity tests below pin it.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -37,47 +28,21 @@ use super::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::storage::RowExt;
 
-/// The cairn-models facet's launch side as this orchestrator uses it.
-///
-/// Every HTTP token request goes through `complete`; every image drawn over
-/// HTTP through `images`, and every utterance through `speech`; every Claude
-/// process is opened by `claude`, and every Codex app-server and thread by
-/// `codex`, on `host`. The builder installs the implementations that
-/// reach providers, with sessions on this machine; a test replaces them to
-/// observe or script every launch without touching a network or a CLI.
-///
-/// A test builds one by struct update from a real runtime, naming only the
-/// fields it replaces (`ModelRuntime { complete, ..orch.models_runtime().clone() }`),
-/// never as a full literal: a full literal stops compiling whenever a field
-/// is added. `model_runtime_literals_fill_the_rest_by_struct_update` holds
-/// the crate to this.
 #[derive(Clone)]
 pub struct ModelRuntime {
     pub complete: Arc<dyn Complete>,
-    /// The HTTP image wires. Codex's image offer draws on a pooled
-    /// app-server instead, through a transport built per call.
     pub images: Arc<dyn ImageTransport>,
     pub speech: Arc<dyn SpeechTransport>,
     pub claude: Arc<dyn SessionProvider>,
     pub codex: Arc<dyn CodexSessionProvider>,
-    /// Every Antigravity (`agy`) process.
     pub agy: Arc<dyn SessionProvider>,
-    /// Where session processes run.
     pub host: Arc<dyn SessionHost>,
-    /// The CLIs the local host launches (Codex, Claude Code and agy),
-    /// installed on the operator's choice and kept on their published pins.
     pub managed: ManagedTools,
-    /// Every outside client's request the served API relays.
     pub relay: Arc<dyn cairn_models::interface::relay::Relay>,
-    /// OpenRouter's zero-data-retention list, which admits a call that
-    /// requires zero retention on an OpenRouter model.
     pub openrouter_zdr: Arc<cairn_models::openrouter::ZdrDirectory>,
 }
 
 impl Orchestrator {
-    /// What a call on `model` at `provider` cost and where that figure came
-    /// from: the provider's own when `usage` carries it, else `usage` priced
-    /// at the catalog's list price for the offer, else nothing.
     pub(crate) fn call_cost(
         &self,
         project_id: Option<&str>,
@@ -105,8 +70,6 @@ impl Orchestrator {
 }
 
 impl ModelRuntime {
-    /// The implementations that reach providers, with sessions run as
-    /// children of this runner from the CLIs `managed` installs.
     pub(crate) fn local(
         process: Arc<dyn cairn_core_base::services::ProcessSpawner>,
         managed: ManagedTools,
@@ -133,21 +96,8 @@ impl ModelRuntime {
     }
 }
 
-/// Exit reason for an idle provider process retired because its managed CLI
-/// was replaced.
 pub(crate) const MANAGED_CLI_SWAP_EXIT_REASON: &str = "managed_cli_swap";
 
-/// The managed `cli` on the session host for the run `run_id`.
-///
-/// Never installs it. While an install the operator started is still
-/// landing, the launch waits on it, and the run's transcript is told once
-/// where the install stands; with nothing installed and no install running,
-/// the launch is refused as not installed. A launch that is
-/// stopped meanwhile (its run settled, or its admission claim lost) stops
-/// waiting at once, and one that waited is checked again before anything is
-/// spawned, so stopped work never reaches the provider. A refusal (the
-/// install's own text, naming the manual route) is written to the transcript
-/// once. Never a CLI found on the `PATH`.
 pub(crate) fn resolve_managed_cli(
     orch: &Orchestrator,
     host: &dyn SessionHost,
@@ -216,8 +166,6 @@ pub(crate) fn resolve_managed_cli(
     Ok(resolved)
 }
 
-/// The managed CLI a provider runs on, by backend key: Claude Code for
-/// `claude`, Codex for `codex`, agy for `agy`. Every other provider has none.
 pub fn managed_cli_backend(backend: &str) -> Option<ManagedCli> {
     match backend {
         "claude" => Some(ManagedCli::Claude),
@@ -227,7 +175,6 @@ pub fn managed_cli_backend(backend: &str) -> Option<ManagedCli> {
     }
 }
 
-/// One of the CLIs Cairn installs and keeps on a pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedCli {
     Claude,
@@ -238,7 +185,6 @@ pub enum ManagedCli {
 impl ManagedCli {
     pub const ALL: [ManagedCli; 3] = [ManagedCli::Claude, ManagedCli::Codex, ManagedCli::Agy];
 
-    /// The provider that runs on it.
     pub fn backend(self) -> &'static str {
         match self {
             ManagedCli::Claude => "claude",
@@ -257,17 +203,6 @@ impl ManagedCli {
 }
 
 impl Orchestrator {
-    /// Keep every managed CLI with a release on disk on its published pin:
-    /// each tool once now, then every [`UPDATE_INTERVAL`]. A release on disk
-    /// is the operator's consent, so it is kept current whether or not its
-    /// provider is still enabled; a tool with none is never installed here,
-    /// only by [`Self::install_managed_cli`]. Each tool follows on its own
-    /// task, so one tool's update waiting out a network fault never holds
-    /// another's. Running sessions finish on the release they started with.
-    ///
-    /// When `shutdown` turns true (or its sender goes away), every tool is
-    /// told to stop: an install retrying past a network fault ends at its
-    /// next wait, and launches waiting on it return.
     pub fn spawn_managed_tools_follow(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let managed = self.models_runtime().managed.clone();
         cairn_common::task::spawn(async move {
@@ -291,12 +226,6 @@ impl Orchestrator {
         }
     }
 
-    /// Install `backend`'s managed CLI now, on the operator's explicit
-    /// choice, forgetting any refusal that stands for its pin. The install
-    /// runs in the background; its status reports progress, and
-    /// [`Self::cancel_managed_install`] stops it. Refused for a provider this
-    /// workspace has not added, for one with no managed CLI, and on a host
-    /// the publisher ships no package for.
     pub fn install_managed_cli(&self, backend: &str) -> Result<(), String> {
         let cli = managed_cli_backend(backend)
             .ok_or_else(|| format!("{backend} has no CLI for Cairn to install"))?;
@@ -320,10 +249,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Whether `backend` can run on this host at all: a provider whose CLI
-    /// Cairn installs needs a package published for this platform, and its
-    /// backend's own platform check to pass (agy has no Windows build). Every
-    /// other provider can.
     pub fn provider_available_on_host(&self, backend: &str) -> bool {
         let Some(cli) = managed_cli_backend(backend) else {
             return true;
@@ -334,15 +259,12 @@ impl Orchestrator {
                 .is_ok()
     }
 
-    /// Stop `backend`'s install in progress, if there is one. Nothing is left
-    /// installed and nothing restarts it.
     pub fn cancel_managed_install(&self, backend: &str) -> Result<bool, String> {
         let cli = managed_cli_backend(backend)
             .ok_or_else(|| format!("{backend} has no CLI for Cairn to install"))?;
         Ok(cli.tool(&self.models_runtime().managed).cancel())
     }
 
-    /// Update `cli` to its pin if a release of it is on disk.
     async fn follow_installed(&self, cli: ManagedCli) {
         let tool = cli.tool(&self.models_runtime().managed).clone();
         let name = tool.spec().name;
@@ -374,7 +296,6 @@ impl Orchestrator {
                 self.on_managed_swap(cli, &resolved.version);
             }
             Ok(Some(Ok(UpdateOutcome::Current(_)))) | Ok(None) => {}
-            // The tool logs and records the refusal; its status reports it.
             Ok(Some(Err(_))) => {}
             Err(error) => log::warn!("managed {name}: the update task failed: {error}"),
         }
@@ -384,29 +305,17 @@ impl Orchestrator {
         );
     }
 
-    /// What a newly active release changes, per tool.
     fn on_managed_swap(&self, cli: ManagedCli, version: &str) {
         let cli = match cli {
             ManagedCli::Claude => Cli::Claude,
             ManagedCli::Codex => Cli::Codex,
-            // A running agy keeps the release it started on, which pruning
-            // keeps; the next launch resolves the new one.
             ManagedCli::Agy => return,
         };
         match cli {
-            // Pooled app-servers on the old release retire; the catalog is
-            // the new release's.
             Cli::Codex => {
                 self.codex_pool.retire_versions_except(version);
                 self.spawn_model_catalog_refresh();
             }
-            // Every warm Claude process predates the swap. Each one still
-            // idle is retired (provider only: its job's terminals keep
-            // running), so the next session starts on the new release; one a
-            // launch or resume holds is left alone, and a session mid-turn
-            // finishes on the release it started with, which pruning keeps.
-            // The catalog is refreshed because a first install is what makes
-            // a signed-in profile's models visible.
             Cli::Claude => {
                 let warm: Vec<String> = self
                     .process_state
@@ -451,9 +360,6 @@ impl Orchestrator {
     }
 }
 
-/// What the database knows about a live run: which session it is, when it
-/// started, and the node it belongs to. The provider, account, and backend
-/// session id come from the live handle's launch facts instead.
 #[derive(Default)]
 struct RunFacts {
     session_id: Option<String>,
@@ -502,9 +408,6 @@ async fn run_facts(dbs: &DbState, run_id: &str) -> Result<RunFacts, String> {
 }
 
 impl Orchestrator {
-    /// What provider `key` serves for any model it routes in `project_id`'s
-    /// scope. A key this build does not ship serves nothing, rather than
-    /// whatever the backend fallback would claim.
     pub(crate) fn provider_serves(&self, key: &str, project_id: Option<&str>) -> Vec<ServedVerb> {
         if !catalog::is_supported(key) {
             return Vec::new();
@@ -512,14 +415,6 @@ impl Orchestrator {
         crate::backends::backend_for_name(Some(key)).serves(self, project_id)
     }
 
-    /// Provider `key` as the catalog sees it in `project_id`'s scope: the one
-    /// record the launch doors, the pickers, and the frontend's resolved
-    /// serves all ask, so none of them can disagree about what a model
-    /// serves.
-    ///
-    /// It is built whether or not the workspace installed `key` (`installed`
-    /// says which), because a session can launch on a provider the workspace
-    /// has not installed; installation policy is enforced elsewhere.
     pub(crate) fn catalog_provider(&self, key: &str, project_id: Option<&str>) -> CatalogProvider {
         self.provider_record(
             key,
@@ -529,9 +424,6 @@ impl Orchestrator {
         )
     }
 
-    /// The providers that serve this workspace: the ones it installed, then
-    /// Cairn inference whenever its deployments serve a model, which is what
-    /// installs a built-in provider.
     pub(crate) fn installed_providers(&self) -> Vec<String> {
         let mut installed = self.enabled_providers();
         let inference = crate::backends::inference::INFERENCE_BACKEND_KEY;
@@ -545,7 +437,6 @@ impl Orchestrator {
         self.installed_providers().iter().any(|entry| entry == key)
     }
 
-    /// Whether `key`'s last discovery found any model.
     fn serves_any(&self, key: &str) -> bool {
         self.model_catalog
             .read()
@@ -554,17 +445,11 @@ impl Orchestrator {
             .unwrap_or(false)
     }
 
-    /// Rediscover `backend`'s models and answer with that provider as the
-    /// workspace's [`Models::catalog_listing`] lists it, unnarrowed.
     pub async fn refresh_catalog_listing(&self, backend: &str) -> Result<ListedProvider, String> {
         let refreshed = self.run_provider_model_catalog_refresh(backend).await?;
         Ok(self.catalog_provider(&refreshed.backend, None).listed(None))
     }
 
-    /// What discovery last found for `key`, with every model its backend
-    /// declares itself ([`crate::backends::AgentBackend::declared_models`])
-    /// added when discovery has not run, failed, or left it out. A declared
-    /// model is never mistaken for an unlisted one.
     fn provider_models(
         &self,
         key: &str,
@@ -747,8 +632,6 @@ impl Models for Orchestrator {
     }
 
     fn sessions(&self) -> Vec<SessionView> {
-        // What the process registry knows; the database facts are filled in
-        // below, after the registry lock is released.
         let mut sessions: Vec<SessionView> = match self.process_state.processes.lock() {
             Ok(processes) => processes
                 .iter()
@@ -756,9 +639,6 @@ impl Models for Orchestrator {
                     session_id: None,
                     run_id: run_id.clone(),
                     node_uri: None,
-                    // The launch's own facts. A handle without them (one no
-                    // launch registered) and without a backend is Claude's,
-                    // by the registry's own convention.
                     provider: handle
                         .facts
                         .as_ref()
@@ -831,7 +711,6 @@ impl Models for Orchestrator {
     }
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -874,18 +753,12 @@ pub mod testing {
         bare_orchestrator_with(Arc::new(cairn_models::subscription::Unsubscribed)).await
     }
 
-    /// [`bare_orchestrator`] with `subscriptions` installed.
-    ///
-    /// Pins the process's scratch root first: a response or a Codex server this
-    /// orchestrator starts provisions its working directory there, which must
-    /// not be the machine's real Cairn scratch on any entry point.
     pub async fn bare_orchestrator_with(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
     ) -> Orchestrator {
         bare_orchestrator_on(subscriptions, crate::surface_testing::surface_ports()).await
     }
 
-    /// [`bare_orchestrator_with`] answering resources through `resources`.
     pub async fn bare_orchestrator_on(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
         resources: crate::surface_ports::SurfacePorts,
@@ -905,21 +778,16 @@ pub mod testing {
             .build()
     }
 
-    /// Shipped and custom providers, a discovered catalog, and managed,
-    /// API-key, OAuth and custom-endpoint accounts, one with measured windows.
-    /// Every secret value it stores is one of the constants above.
     pub async fn seeded_orchestrator() -> Orchestrator {
         seeded_orchestrator_with(Arc::new(cairn_models::subscription::Unsubscribed)).await
     }
 
-    /// [`seeded_orchestrator`] with `subscriptions` installed.
     pub async fn seeded_orchestrator_with(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
     ) -> Orchestrator {
         seeded_orchestrator_on(subscriptions, crate::surface_testing::surface_ports()).await
     }
 
-    /// [`seeded_orchestrator_with`] answering resources through `resources`.
     pub async fn seeded_orchestrator_on(
         subscriptions: Arc<dyn cairn_models::subscription::Subscriptions>,
         resources: crate::surface_ports::SurfacePorts,
@@ -1052,8 +920,6 @@ pub(crate) mod tests {
         let scope = ModelScope::workspace();
         let catalog = orch.catalog(&scope).unwrap();
 
-        // Installed providers: the page's tabs, in its order, described by the
-        // same catalog the page fetches.
         let enabled = orch.enabled_providers();
         assert!(enabled.iter().any(|key| key.starts_with("custom:")));
         let installed: Vec<&str> = catalog
@@ -1072,12 +938,8 @@ pub(crate) mod tests {
                 .expect("every provider comes from the page's catalog");
             assert_eq!(json(&provider.descriptor), json(page));
         }
-        // Not installed: the Add-provider list is every other catalog entry.
         assert_eq!(catalog.providers.len(), page_catalog.len());
 
-        // Models: what the app's pages read (`get_catalog_listing`) is the
-        // catalog's own discovery, entry for entry, a backend's own declared
-        // models included.
         let listing = orch.catalog_listing(&scope, None).unwrap();
         assert_eq!(listing.providers.len(), catalog.providers.len());
         let ids = |found: Option<&ProviderModelCatalog>| {
@@ -1093,7 +955,6 @@ pub(crate) mod tests {
             assert_eq!(listed.descriptor.key, provider.descriptor.key);
             assert_eq!(ids(listed.catalog.as_ref()), ids(provider.models.as_ref()));
         }
-        // Codex's discovery failed here, and its image offer is still known.
         let codex = catalog
             .installed()
             .find(|provider| provider.descriptor.key == "codex")
@@ -1103,7 +964,6 @@ pub(crate) mod tests {
             cairn_models::types::catalog::VerbKind::Session
         ));
 
-        // Accounts and usage: the page's commands, unchanged.
         assert_eq!(
             json(&orch.accounts(&scope).unwrap()),
             json(&orch.list_accounts(None))
@@ -1121,8 +981,6 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_installed_key_this_build_cannot_place_keeps_its_place() {
         let orch = seeded_orchestrator().await;
-        // A custom provider whose account is gone: still a supported key, so
-        // the workspace may keep it installed, but no catalog entry names it.
         let mut enabled = orch.enabled_providers();
         enabled.push("custom:acc_gone".to_string());
         orch.update_settings(UpdateSettings {
@@ -1139,9 +997,6 @@ pub(crate) mod tests {
         assert!(gone.descriptor.setup_requirement.contains("remove it"));
         assert!(gone.models.is_none());
     }
-    /// A workspace that has added no provider runs nothing: a launch's
-    /// selection refuses, naming why, rather than falling back to Claude, and
-    /// no CLI can be installed for a provider it has not added.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_workspace_with_no_providers_refuses_launches_and_installs() {
         let orch = bare_orchestrator().await;
@@ -1178,15 +1033,11 @@ pub(crate) mod tests {
         let orch = bare_orchestrator().await;
         assert!(orch.sessions().is_empty());
     }
-    /// The frontend reads what each model serves from the catalog listing, and
-    /// `packages/ui/src/models.test.ts` holds its pickers against the same
-    /// golden, so the two languages cannot disagree about a model.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_catalog_listing_says_what_each_model_serves_as_its_golden() {
         use cairn_models::types::catalog::{ServedVerb, VerbKind, Wire};
         let orch = bare_orchestrator().await;
         orch.update_settings(UpdateSettings {
-            // Claude stays: the default tiers are bound to it.
             enabled_providers: Some(vec![
                 "claude".to_string(),
                 "codex".to_string(),
@@ -1270,8 +1121,6 @@ pub(crate) mod tests {
             serves("opencode-go", "kimi-k3"),
             [VerbKind::Complete, VerbKind::Session]
         );
-        // Every listed model agrees with the facet's own answer for its
-        // provider.
         for entry in &view {
             let provider = orch.catalog_provider(&entry.backend, None);
             for model in &entry.models {

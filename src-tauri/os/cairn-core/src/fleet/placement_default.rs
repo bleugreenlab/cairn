@@ -1,40 +1,12 @@
-//! A node's placement default: one declared executor selector that a home's
-//! own free-placement `run` batches, terminals and REPLs inherit when a call
-//! names no `executor` of its own (cairn/5920).
-//!
-//! This module is the single owner of the `placement_defaults` table. Every
-//! surface that sets, reads, applies or clears a default goes through it: the
-//! `executor` patch on a node, task or thread, the overviews and the
-//! orientation block, the run handler, terminal and REPL creates, and fleet
-//! removal.
-//!
-//! A default declares a platform (`os`, optionally `requiredToolchains`), never
-//! a machine name, and is never inferred from where earlier batches landed:
-//! work no matching machine can serve is refused naming the default and how to
-//! override or clear it. A machine is named on one call for host-specific work,
-//! or held by a terminal or REPL, never by a default that outlives the reason
-//! for it (tenet 1563). It is deliberately invisible to two things. Sub-agent tasks do not inherit it,
-//! because a task is its own job and finds its own row or none. Check lanes
-//! never see it, because the run handler keeps it out of the batch's
-//! `CAIRN_BATCH_EXECUTOR` (tenet 1233).
-
 use crate::orchestrator::Orchestrator;
 use cairn_common::executor_protocol::{ExecutorSelector, EXECUTOR_PLATFORMS};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// What the orientation block adds to the default's line, so an agent knows
-/// what inherits it, what does not, and what it is for.
 const ORIENTATION_GUIDANCE: &str = "Free-placement run batches, terminals and REPLs you create go to a machine matching it unless a call names its own executor; sub-agent tasks do not inherit it (state the platform in the task prompt). Clear with `write cairn:~ patch {executor:null}`.";
 
-/// The label a result carries beside the machine when the default placed it.
 pub(crate) const NODE_DEFAULT_LABEL: &str = "(node default)";
 
-/// Whose default a row is.
-///
-/// A thread's session is keyed by the thread, because a thread can change
-/// session jobs and its default is the thread's. Every other home (an
-/// execution node, a sub-agent task, a thread's task) is keyed by its own job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DefaultOwner {
     Job(String),
@@ -42,8 +14,6 @@ pub enum DefaultOwner {
 }
 
 impl DefaultOwner {
-    /// The owner of `job_id`'s default: its thread when the job is a thread's
-    /// session, the job itself otherwise.
     pub(crate) async fn for_job_conn(
         conn: &cairn_db::storage::TrackedConnection,
         job_id: &str,
@@ -79,22 +49,17 @@ impl DefaultOwner {
     }
 }
 
-/// Why and when the fleet cleared a default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Cleared {
     pub(crate) reason: String,
     pub(crate) at: i64,
 }
 
-/// One home's placement default as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementDefault {
     pub selector: ExecutorSelector,
-    /// The writer's canonical home URI, or `operator`.
     pub(crate) set_by: String,
-    /// Unix seconds.
     pub(crate) set_at: i64,
-    /// Set once the fleet cleared it; a cleared default places nothing.
     pub(crate) cleared: Option<Cleared>,
 }
 
@@ -120,7 +85,6 @@ impl PlacementDefault {
         self.cleared.is_none()
     }
 
-    /// What the default names: the machine, or the selector in a refusal's words.
     pub(crate) fn target(&self) -> String {
         self.selector
             .name
@@ -132,7 +96,6 @@ impl PlacementDefault {
         format!("set {} by {}", stamp(self.set_at), self.set_by)
     }
 
-    /// The one-line render shared by every overview.
     pub fn line(&self) -> String {
         match &self.cleared {
             None => format!(
@@ -149,15 +112,11 @@ impl PlacementDefault {
         }
     }
 
-    /// The orientation block's line: the overview line and what it means. A
-    /// cleared default has nothing to orient by and is omitted.
     pub(crate) fn orientation_line(&self) -> Option<String> {
         self.is_active()
             .then(|| format!("{} {ORIENTATION_GUIDANCE}", self.line()))
     }
 
-    /// Appended to every refusal of work the default placed, so the refusal
-    /// says where the pin came from and the two ways out of it.
     pub(crate) fn refusal_suffix(&self) -> String {
         format!(
             "{} is this node's placement default ({}). Override it for one call with `executor:{{...}}` on the run, or clear it with `write cairn:~ patch {{executor:null}}`.",
@@ -166,9 +125,6 @@ impl PlacementDefault {
         )
     }
 
-    /// Appended to a terminal or REPL create the default placed and the
-    /// environment refused. The create already named no `executor`, so the way
-    /// out is to name one on it, or to clear the default.
     pub(crate) fn resident_refusal_suffix(&self) -> String {
         format!(
             "{} is this node's placement default ({}), which this create inherited. Name `executor:{{...}}` on the create to place it elsewhere, or clear the default with `write cairn:~ patch {{executor:null}}`.",
@@ -196,8 +152,6 @@ fn now_seconds() -> i64 {
     i64::try_from(cairn_fleet::unix_time_ms() / 1_000).unwrap_or(i64::MAX)
 }
 
-/// Parse a patch's `executor` object: an `os` Cairn places work on and/or
-/// `requiredToolchains`, never empty, and never a machine `name`.
 pub(crate) fn parse_selector(value: &serde_json::Value) -> Result<ExecutorSelector, String> {
     if value.as_object().is_some_and(|object| object.is_empty()) {
         return Err(
@@ -222,7 +176,6 @@ pub(crate) fn parse_selector(value: &serde_json::Value) -> Result<ExecutorSelect
     Ok(selector)
 }
 
-/// Store a validated default as `owner`'s.
 pub(crate) async fn set(
     db: &LocalDb,
     owner: &DefaultOwner,
@@ -232,7 +185,6 @@ pub(crate) async fn set(
     store(db, owner, selector, set_by, now_seconds()).await
 }
 
-/// Write `owner`'s default, replacing any it had (cleared or not).
 pub(crate) async fn store(
     db: &LocalDb,
     owner: &DefaultOwner,
@@ -283,7 +235,6 @@ pub(crate) async fn store(
     })
 }
 
-/// Remove `owner`'s default, answering whether it had one.
 pub(crate) async fn clear(db: &LocalDb, owner: &DefaultOwner) -> Result<bool, String> {
     let (column, owner_id) = owner.column();
     db.execute(
@@ -297,9 +248,6 @@ pub(crate) async fn clear(db: &LocalDb, owner: &DefaultOwner) -> Result<bool, St
 
 fn default_from_row(row: &cairn_db::turso::Row) -> DbResult<PlacementDefault> {
     let selector_json = row.text(0)?;
-    // A selector this build cannot read is shown and applied as nothing it
-    // could misplace work by: the empty selector names no machine, and the
-    // overview still prints the row's text through `describe`.
     let selector = serde_json::from_str(&selector_json).unwrap_or_default();
     let cleared = match (row.opt_text(3)?, row.opt_i64(4)?) {
         (Some(reason), Some(at)) => Some(Cleared { reason, at }),
@@ -315,7 +263,6 @@ fn default_from_row(row: &cairn_db::turso::Row) -> DbResult<PlacementDefault> {
 
 const DEFAULT_COLUMNS: &str = "selector, set_by, set_at, cleared_reason, cleared_at";
 
-/// `owner`'s default as stored, cleared or not.
 pub async fn load_conn(
     conn: &cairn_db::storage::TrackedConnection,
     owner: &DefaultOwner,
@@ -340,15 +287,6 @@ pub async fn load(db: &LocalDb, owner: &DefaultOwner) -> Result<Option<Placement
         .map_err(|error| error.to_string())
 }
 
-/// The default `job_id`'s own work places by, and the note owed to its next
-/// result when the fleet cleared the one it had. The note is marked delivered
-/// here, before placement, so a batch that never settles a result (its call
-/// abandoned, its placement task lost) consumes it unseen; the overview's
-/// cleared line still says what happened.
-///
-/// A lookup failure is logged and read as "no default": a default is a
-/// convenience over naming the machine per call, and a store hiccup must not
-/// refuse work that never asked for one.
 pub async fn for_job_work(
     db: &LocalDb,
     job_id: &str,
@@ -381,9 +319,6 @@ pub async fn for_job_work(
     (default.filter(PlacementDefault::is_active), notice)
 }
 
-/// The active default of the job a node- or task-scoped resource belongs to,
-/// for a terminal or REPL that job creates without naming a machine. A job
-/// that cannot be resolved has none: the create then reports its own error.
 pub async fn for_job_resource(
     orch: &Orchestrator,
     project: &str,
@@ -401,9 +336,6 @@ pub async fn for_job_resource(
     for_job(&db, &job_id).await
 }
 
-/// The active default `job_id`'s resident processes are placed by. Unlike
-/// [`for_job_work`] this never takes the cleared-default note: that note is
-/// owed to the node's next run result.
 pub async fn for_job(db: &LocalDb, job_id: &str) -> Option<PlacementDefault> {
     let owner = DefaultOwner::for_job(db, job_id).await.ok()?;
     load(db, &owner)
@@ -415,8 +347,6 @@ pub async fn for_job(db: &LocalDb, job_id: &str) -> Option<PlacementDefault> {
         .filter(PlacementDefault::is_active)
 }
 
-/// A resident create's selector: its own, else the job's default. The second
-/// half is the default that supplied it, for the label and refusals.
 pub fn resident_selector(
     own: Option<ExecutorSelector>,
     default: impl FnOnce() -> Option<PlacementDefault>,
@@ -430,8 +360,6 @@ pub fn resident_selector(
     }
 }
 
-/// A resident create's result under the default that placed it: labelled when
-/// it started, explained when it was refused.
 pub fn resident_outcome(
     default: Option<&PlacementDefault>,
     outcome: Result<String, String>,
@@ -448,10 +376,6 @@ pub fn resident_outcome(
     })
 }
 
-/// A resident refusal's "create it without `executor`" advice, rewritten for a
-/// create that already named none: under a default that create inherits the
-/// same selector and is refused again, so the way to join the environment is
-/// to name its machine.
 fn name_the_machine_instead(refusal: &str) -> String {
     const JOIN: &str = " without `executor` to join it on **";
     if let Some(at) = refusal.find(JOIN) {
@@ -474,8 +398,6 @@ fn name_the_machine_instead(refusal: &str) -> String {
     )
 }
 
-/// The note that `owner`'s default was cleared by the fleet, the first time it
-/// is asked for; `None` every time after, and for a default never cleared.
 pub(crate) async fn take_clear_notice(
     db: &LocalDb,
     owner: &DefaultOwner,
@@ -513,9 +435,6 @@ pub(crate) async fn take_clear_notice(
     .map_err(|error| error.to_string())
 }
 
-/// Mark a create result's machine as the node default's choice: ` on **bbs**`
-/// becomes ` on **bbs** (node default)`. A result naming no machine is left
-/// as it is.
 pub(crate) fn label_landing(text: &str) -> String {
     let Some(start) = text.find(" on **") else {
         return text.to_string();
@@ -528,10 +447,6 @@ pub(crate) fn label_landing(text: &str) -> String {
     format!("{} {NODE_DEFAULT_LABEL}{}", &text[..end], &text[end..])
 }
 
-/// Who is writing a default: `operator` for the verified desktop operator, or
-/// the authenticated run's canonical home. Anything else is refused rather than
-/// recorded as the operator's: a missing run, a run-less local process, and the
-/// CLI's payload stamp prove nothing about who stands behind a request.
 async fn writer(
     orch: &Orchestrator,
     request: &cairn_common::protocol::CallbackRequest,
@@ -547,8 +462,6 @@ async fn writer(
         .map(|agent| agent.home)
 }
 
-/// Apply a patch's `executor` value to `owner`: an object sets the default,
-/// `null` clears it. Answers the line the write result echoes.
 pub async fn apply_patch(
     orch: &Orchestrator,
     request: &cairn_common::protocol::CallbackRequest,
@@ -561,8 +474,6 @@ pub async fn apply_patch(
     commit_patch(db, owner, prepared, dry_run).await
 }
 
-/// A patch's `executor` value, validated: set this, attributed to `set_by`, or
-/// clear.
 #[derive(Debug, Clone)]
 pub enum PreparedPatch {
     Set {
@@ -572,9 +483,6 @@ pub enum PreparedPatch {
     Clear,
 }
 
-/// Validate a patch's `executor` value and attribute it without writing
-/// anything, so a patch that carries it beside other keys can refuse before
-/// any of them applies.
 pub async fn prepare_patch(
     orch: &Orchestrator,
     request: &cairn_common::protocol::CallbackRequest,
@@ -595,7 +503,6 @@ pub async fn prepare_patch(
     Ok(PreparedPatch::Set { selector, set_by })
 }
 
-/// Write a prepared patch to `owner`. Answers the line the write result echoes.
 pub async fn commit_patch(
     db: &LocalDb,
     owner: &DefaultOwner,
@@ -667,7 +574,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(load(&db, &owner).await.unwrap(), Some(stored));
-            // Setting again replaces rather than duplicating.
             store(&db, &owner, &on("linux"), "operator", 200)
                 .await
                 .unwrap();
@@ -697,8 +603,6 @@ mod tests {
         assert_eq!(for_job_work(&db, "j-task").await, (None, None));
     }
 
-    /// A default the fleet cleared places nothing, and the owner's next work
-    /// is told so exactly once, pointing at a platform rather than a machine.
     #[tokio::test]
     async fn a_cleared_default_places_freely_and_is_noticed_once() {
         let db = seeded_db().await;
@@ -746,9 +650,6 @@ mod tests {
         assert!(parse_selector(&json!({"containment": {}})).is_err());
     }
 
-    /// Under a default, "create it without `executor`" is advice that gets the
-    /// same refusal again, so the refusal names the machine to ask for and how
-    /// to clear the default instead.
     #[test]
     fn a_resident_refusal_under_a_default_names_a_way_out_that_works() {
         let default = PlacementDefault {
@@ -769,9 +670,6 @@ mod tests {
         )
         .unwrap_err();
 
-        // The refusal residency actually writes, so a change to its wording
-        // that the rewrite no longer recognises fails here rather than quietly
-        // putting the advice that cannot work back.
         let crate::fleet::residency::ResidentPlacement::Refuse(real) =
             crate::fleet::residency::decide_resident_placement(
                 "terminal `dev`",

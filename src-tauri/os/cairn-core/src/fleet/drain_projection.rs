@@ -1,5 +1,3 @@
-//! Ordered projection of committed drain records and independently owned fences.
-
 use super::*;
 use cairn_common::executor_protocol::DrainBlocker;
 #[cfg(test)]
@@ -17,8 +15,6 @@ pub(super) type DrainProjection = cairn_fleet::drain_projection::DrainProjection
 use cairn_fleet::runtime::AdmissionSendError;
 
 impl Fleet {
-    /// Publish the committed durable projection while the settings mutation lock
-    /// is held. This performs no disk, network waits or acknowledgement handling.
     pub fn publish_drain_projection(&self, config: &FleetConfig) {
         crate::operator_requests::republish::signal(
             crate::operator_requests::republish::FactsInput::Drains,
@@ -29,7 +25,6 @@ impl Fleet {
         self.stamp_drain_projection(&projection);
     }
 
-    /// Publish an initialization failure without opening admission.
     pub fn set_drain_initialization_error(&self, error: String) {
         let mut projection = self.drain_projection.lock().unwrap();
         projection.initialized = false;
@@ -45,12 +40,10 @@ impl Fleet {
             .clone()
     }
 
-    /// Whether an authoritative load has published, i.e. admission may be open.
     pub fn drain_projection_initialized(&self) -> bool {
         self.drain_projection.lock().unwrap().initialized
     }
 
-    /// A fence is independent of durable records and every other fence.
     pub fn fence_admission(&self, executor_id: &str) -> AdmissionFenceToken {
         self.fence_admission_owned(
             executor_id,
@@ -131,7 +124,6 @@ impl Fleet {
             .is_empty()
     }
 
-    /// The committed owned records, read under the projection lock.
     pub(super) fn with_committed_drain_records<R>(
         &self,
         read: impl FnOnce(&HashMap<String, Vec<cairn_config::drain::DrainRecord>>) -> R,
@@ -401,7 +393,6 @@ mod tests {
         assert_eq!(last_drain(&mut inbox), Some(true));
         assert!(fleet.is_drained(COLOCATED_EXECUTOR_ID));
         fleet.set_drain_initialization_error("invalid drain document".into());
-        // Still refusing: the diagnostic restamps without a repeated frame.
         assert_eq!(last_drain(&mut inbox), None);
         assert_eq!(
             fleet.drain_blockers(COLOCATED_EXECUTOR_ID)[0].reason,
@@ -726,9 +717,6 @@ mod tests {
         }
     }
 
-    /// cairn/6382's hold never reached the executor; its owned record keeps it
-    /// that way. Only a hold refusing everything new flips the boolean, so an
-    /// overlapping operator drain or fence still closes the executor itself.
     #[test]
     fn the_executor_boolean_is_set_only_by_a_hold_refusing_all_new_admission() {
         let fleet = Fleet::default();
@@ -776,7 +764,6 @@ mod tests {
                 .effective_effect,
             Some(ExecutorDrainAdmissionEffect::RefuseAllNewAdmission)
         );
-        // A link attaching now reads the same derived boolean.
         let (sender, mut reattached) = mpsc::unbounded_channel();
         fleet.attach_executor(sender);
         assert_eq!(last_drain(&mut reattached), Some(true));
@@ -819,9 +806,6 @@ mod tests {
         assert!(!sent.iter().any(|id| id == "stale"));
     }
 
-    /// The admission gate applies the same effect placement does: a resident
-    /// job's pinned batch is sent, while unpinned work and a pinned check lane
-    /// are refused and journal the self-update blocker with its estimate.
     #[test]
     fn under_a_self_update_drain_only_resident_work_is_sent() {
         let fleet = Fleet::default();
@@ -974,9 +958,6 @@ mod owned_tests {
         assert_eq!(last, Some(true));
     }
 
-    /// A publication that leaves the executor's boolean alone sends nothing,
-    /// yet still restamps the blockers and revision diagnostics read; a change
-    /// of the boolean and a fresh attach are still told.
     #[test]
     fn only_a_changed_executor_boolean_is_broadcast() {
         use cairn_config::drain::{AdmissionEffect, RuntimeDrainContext, RuntimeDrainKind};
@@ -1012,11 +993,9 @@ mod owned_tests {
         fleet.publish_drain_projection(&config);
         assert_eq!(drain_frames(&mut inbox), vec![true]);
 
-        // The same committed state again: nothing on the wire.
         fleet.publish_drain_projection(&config);
         assert!(drain_frames(&mut inbox).is_empty());
 
-        // Owned facts change while the boolean holds: diagnostics restamp.
         let runtime_drain = config
             .drains
             .impose_runtime(
@@ -1044,12 +1023,10 @@ mod owned_tests {
             assert_eq!(entry.drain_state.records.len(), 2);
         }
 
-        // A fresh link is told its state at attach.
         let (sender, mut reattached) = mpsc::unbounded_channel();
         fleet.attach_executor(sender);
         assert_eq!(drain_frames(&mut reattached), vec![true]);
 
-        // Clearing the only hold refusing everything flips the boolean.
         config
             .drains
             .clear_thread(COLOCATED_EXECUTOR_ID, "thread")

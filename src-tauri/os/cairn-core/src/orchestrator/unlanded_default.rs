@@ -1,31 +1,3 @@
-//! The store's default branch ahead of origin by commits no landing produced.
-//!
-//! A project's default branch is supposed to move in exactly two ways: a Cairn
-//! landing, which records the commit it produced as its merge request's
-//! `merged_commit` and publishes it to origin, or an import of origin's own
-//! advance. A store copy that holds commits beyond origin's tip and ends at a
-//! commit no merge request landed came some other way. An agent committing
-//! straight onto the default branch is the case this exists for (cairn/7323).
-//! It does damage while it waits: every landing onto the default branch refuses
-//! until the store and origin agree, and work prepared onto the default branch
-//! carries the stray commits forward.
-//!
-//! The base-branch poll already learns origin's tip every minute. After each
-//! poll, [`check`] compares the store's bookmark with it. A head seen ahead on
-//! [`CONFIRMING_POLLS`] consecutive polls is raised once, as a message to
-//! [`NOTICE_THREADS`]. A landing is not mistaken for one: its head is a
-//! recorded `merged_commit`, and it reaches origin within the same publication,
-//! well inside one poll interval.
-//!
-//! It reaches the operator's notification center only while it has a
-//! consequence: a landing into the branch was refused because the store's copy
-//! was not origin's ([`landing_refused`]), and that merge request is still
-//! open, waiting on it. A dormant project whose branch sits ahead with nothing
-//! trying to land waits on no one, so it lists nothing. The entry resolves when
-//! the incident clears or the last refused landing stops waiting (merged by
-//! other means, or closed), and carries no override: the remedy is a
-//! publication or a reset, done elsewhere.
-
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
@@ -38,42 +10,27 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 const SOURCE: &str = "unlanded-default";
 
-/// Consecutive polls a head must stay ahead before it is an incident.
 const CONFIRMING_POLLS: u32 = 2;
 
-/// Threads told when an incident is raised: the store's default branch and
-/// every landing onto it are the execution thread's.
 const NOTICE_THREADS: &[&str] = &["execution"];
 
-/// One poll's comparison of the store's default branch with origin's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Comparison {
-    /// The store holds origin's tip and more, ending at a commit no landing
-    /// produced.
     Ahead { local: String, origin: String },
-    /// Equal to origin, behind it, or ahead only by a landing's own commit.
     NotAhead,
-    /// Nothing could be concluded (origin unknown, a read failed, or the two
-    /// have diverged, which the sync reports itself).
     Unknown,
 }
 
-/// A store default branch carrying commits no landing produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Incident {
     pub(crate) project_id: String,
     pub(crate) branch: String,
     pub(crate) local: String,
     pub(crate) origin: String,
-    /// Unix seconds of the first poll that saw this head ahead.
     pub(crate) first_seen: i64,
     pub(crate) raised_at: Option<i64>,
     pub(crate) cleared_at: Option<i64>,
-    /// Unix seconds since a landing into the branch, refused while this
-    /// incident stood, has been waiting on it: what makes it the operator's.
     pub(crate) waiting_since: Option<i64>,
-    /// Unix seconds when the last refused landing stopped waiting, with the
-    /// incident still standing.
     pub(crate) waiting_ended: Option<i64>,
     sightings: u32,
 }
@@ -102,8 +59,6 @@ impl Incident {
         self.waiting_since.is_some() && self.waiting_ended.is_none()
     }
 
-    /// When the operator's entry for it resolved: the incident clearing or
-    /// nothing waiting on it any more, whichever came first.
     fn released_at(&self) -> Option<i64> {
         match (self.cleared_at, self.waiting_ended) {
             (Some(cleared), Some(ended)) => Some(cleared.min(ended)),
@@ -127,7 +82,6 @@ impl Incident {
     }
 }
 
-/// What one noted comparison changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Change {
     None,
@@ -135,10 +89,6 @@ pub(crate) enum Change {
     Cleared(Incident),
 }
 
-/// Per-process sightings, keyed by project and branch. Like the rest of the
-/// base-branch registry it describes this process's knowledge, which a restart
-/// resets; a stray head still there after a restart is raised again two polls
-/// later.
 #[derive(Default)]
 pub(crate) struct Sightings {
     state: Mutex<SightingState>,
@@ -149,8 +99,6 @@ type BranchKey = (String, String);
 #[derive(Default)]
 struct SightingState {
     incidents: HashMap<BranchKey, Incident>,
-    /// Merge requests into each branch whose landing was refused because the
-    /// store's copy was not origin's, kept while they stay open.
     refused: HashMap<BranchKey, BTreeSet<String>>,
 }
 
@@ -159,7 +107,6 @@ impl Sightings {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Record one poll's comparison at `now` (Unix seconds).
     pub(crate) fn note(
         &self,
         project_id: &str,
@@ -176,8 +123,6 @@ impl Sightings {
         match comparison {
             Comparison::Unknown => Change::None,
             Comparison::NotAhead => {
-                // Landings into the branch can go through again, so nothing
-                // they were refused for still waits on it.
                 refused.remove(&key);
                 match entries.get_mut(&key) {
                     Some(entry) if entry.is_open() => {
@@ -196,8 +141,6 @@ impl Sightings {
                     Incident::sighted(project_id, branch, local.clone(), origin.clone(), now)
                 });
                 if entry.is_open() {
-                    // More commits on top of a raised incident extend it; the
-                    // owners were told once and the hold shows the new head.
                     entry.local = local;
                     entry.origin = origin;
                     return Change::None;
@@ -212,8 +155,6 @@ impl Sightings {
                     return Change::None;
                 }
                 entry.raised_at = Some(now);
-                // A landing refused before the second sighting confirmed it
-                // is already waiting on it.
                 if refused.get(&key).is_some_and(|ids| !ids.is_empty()) {
                     entry.waiting_since = Some(now);
                 }
@@ -222,9 +163,6 @@ impl Sightings {
         }
     }
 
-    /// Record that landing `merge_request` into `branch` was refused because
-    /// the store's copy was not origin's. Returns whether that made a standing
-    /// incident the operator's.
     pub(crate) fn note_refused_landing(
         &self,
         project_id: &str,
@@ -249,7 +187,6 @@ impl Sightings {
         }
     }
 
-    /// The refused merge requests into `branch` not yet seen closed.
     fn refused_landings(&self, project_id: &str, branch: &str) -> Vec<String> {
         self.lock()
             .refused
@@ -258,8 +195,6 @@ impl Sightings {
             .unwrap_or_default()
     }
 
-    /// Keep only the refused landings into `branch` that are still open.
-    /// Returns whether the last one leaving ended the operator's entry.
     fn settle_refused(
         &self,
         project_id: &str,
@@ -286,9 +221,6 @@ impl Sightings {
         }
     }
 
-    /// Raised incidents for `project_id` that a refused landing waited on,
-    /// still waiting or resolved within the notification center's recent
-    /// window.
     fn reported(&self, project_id: &str, now: i64) -> Vec<Incident> {
         self.lock()
             .incidents
@@ -305,8 +237,6 @@ impl Sightings {
     }
 }
 
-/// Compare the store's `branch` with origin's last observed tip, note it, and
-/// raise or clear the incident. Called after each base-branch poll.
 pub(crate) async fn check(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -338,8 +268,6 @@ pub(crate) async fn check(
     settle_refused_landings(orch, db, project_id, branch, now).await;
 }
 
-/// Drop refused landings that are no longer open, so an incident nothing
-/// waits on leaves the operator's list.
 async fn settle_refused_landings(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -372,9 +300,6 @@ async fn settle_refused_landings(
     }
 }
 
-/// A landing of `merge_request` into the default branch `branch` was refused
-/// because the store's copy holds commits origin's lacks. If the incident is
-/// raised, it now has a consequence, and the operator sees it.
 pub(crate) fn landing_refused(
     orch: &Orchestrator,
     project_id: &str,
@@ -434,8 +359,6 @@ async fn compare_tips(
         }
     };
     if contains(local.clone(), origin.clone()).await != Some(true) {
-        // Behind origin is the sync's ordinary work; diverged is reported by
-        // the sync and by every landing. Neither concludes anything here.
         return if contains(origin.clone(), local.clone()).await == Some(true) {
             Comparison::NotAhead
         } else {
@@ -454,9 +377,6 @@ async fn compare_tips(
     }
 }
 
-/// Base carry accepts origin's tip or an ahead tip produced by a recorded
-/// landing. Foreign, diverged, and unknown tips are refused. The caller holds
-/// the store lock when admitting a replay and again before installation.
 pub async fn refuse_base_carry(
     db: &LocalDb,
     project_id: &str,
@@ -530,7 +450,6 @@ pub async fn refuse_base_carry(
     ))
 }
 
-/// Whether a merged pull request into `branch` produced `commit`.
 pub(crate) async fn landed_by_a_merge(
     db: &LocalDb,
     project_id: &str,
@@ -605,8 +524,6 @@ fn short(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
-/// Surfaces raised incidents a refused landing waits on in the operator's
-/// notification center.
 struct Notices {
     sightings: Weak<Sightings>,
 }
@@ -626,8 +543,6 @@ impl HoldSource for Notices {
             .map(|incident| {
                 let waiting_since = incident.waiting_since.unwrap_or(incident.first_seen);
                 Hold {
-                    // Per waiting episode: a landing refused again after the
-                    // last one stopped waiting is a new occurrence.
                     id: format!(
                         "{SOURCE}:{}:{}:{waiting_since}",
                         incident.branch, incident.local
@@ -649,7 +564,6 @@ impl HoldSource for Notices {
     }
 }
 
-/// Register the incident source with the notification center.
 pub(crate) fn register(orch: &Orchestrator) {
     let sightings: &Arc<Sightings> = &orch.base_branch_sync.unlanded;
     orch.register_hold_source(Arc::new(Notices {
@@ -702,8 +616,6 @@ mod tests {
                VALUES ('r','p','j','live',1,1);",
         ).await.unwrap();
         const REPORTER: &str = "cairn://reporters/default-branch-watch";
-        // Only the exact reporter may cross this broad peer mute. A missing or
-        // different reference cannot produce the push asserted below.
         mute(&db, "j", "peer", None, None, None, None, "agent")
             .await
             .unwrap();
@@ -773,9 +685,6 @@ mod tests {
         }
     }
 
-    /// A head ahead of origin that nothing tries to land on (a dormant
-    /// project's operator commit) is an incident the owning thread hears
-    /// about, but no operator entry: it waits on no one.
     #[test]
     fn an_incident_no_landing_waits_on_is_no_operator_entry() {
         let sightings = Arc::new(Sightings::default());
@@ -791,9 +700,6 @@ mod tests {
         assert!(notices.holds("p").is_empty());
     }
 
-    /// A landing refused because of the incident makes it the operator's,
-    /// with no override button, until that landing stops waiting; a later
-    /// refusal is a new occurrence, and the incident clearing resolves it.
     #[test]
     fn a_refused_landing_lists_the_incident_until_it_stops_waiting() {
         let sightings = Arc::new(Sightings::default());
@@ -818,14 +724,12 @@ mod tests {
         assert!(first.reason.contains("cairn:@/vcs/log?to=main"));
         assert!(notices.holds("other").is_empty());
 
-        // One refused landing still open keeps it listed.
         let open = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
         assert!(!sightings.settle_refused("p", "main", &open(&["mr-2"]), now - 60));
         assert_eq!(notices.holds("p")[0].released_at, None);
         assert!(sightings.settle_refused("p", "main", &open(&[]), now - 50));
         assert_eq!(notices.holds("p")[0].released_at, Some(now - 50));
 
-        // Refused again: a new occurrence an earlier dismissal does not hide.
         assert!(sightings.note_refused_landing("p", "main", "mr-3", now - 40));
         let again = notices.holds("p");
         assert_eq!(again.len(), 1);
@@ -843,8 +747,6 @@ mod tests {
         );
     }
 
-    /// A landing refused before the second sighting confirms the incident is
-    /// already waiting on it when it is raised.
     #[test]
     fn a_landing_refused_before_the_raise_is_waiting_from_the_raise() {
         let sightings = Sightings::default();
@@ -857,10 +759,6 @@ mod tests {
         assert_eq!(sightings.reported("p", 80).len(), 1);
     }
 
-    /// cairn/7323: a stray head is raised on its second consecutive sighting,
-    /// once, shown to the operator while a landing waits on it until it
-    /// clears, and a landing in between (a head that is not ahead) never raises
-    /// anything.
     #[test]
     fn a_head_ahead_of_origin_is_raised_once_when_it_persists() {
         let sightings = Sightings::default();
@@ -874,7 +772,6 @@ mod tests {
         assert_eq!((incident.first_seen, incident.raised_at), (10, Some(70)));
         assert!(incident.describe().contains("no landing produced"));
 
-        // More stray commits on top extend it without a second raise.
         assert_eq!(
             sightings.note("p", "main", ahead("stray-2"), 130),
             Change::None
@@ -900,7 +797,6 @@ mod tests {
             "a cleared incident stays visible as resolved"
         );
 
-        // A fresh stray head after clearing is a new incident.
         assert_eq!(
             sightings.note("p", "main", ahead("again"), 300),
             Change::None
@@ -911,8 +807,6 @@ mod tests {
         ));
     }
 
-    /// A head that changes between polls (a landing moved it, then it was
-    /// published) is never confirmed.
     #[test]
     fn a_head_seen_ahead_once_is_not_an_incident() {
         let sightings = Sightings::default();
@@ -926,8 +820,6 @@ mod tests {
         assert!(sightings.reported("p", 190).is_empty());
     }
 
-    /// A local landing leaves the store ahead of origin by design; its head is
-    /// its merge request's `merged_commit`, which is what tells the two apart.
     async fn assert_a_landings_own_commit_is_not_unlanded(db: &LocalDb) {
         db.execute_script(
             "INSERT INTO merge_requests(id, job_id, project_id, title, source_branch, target_branch,

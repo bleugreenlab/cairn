@@ -1,11 +1,3 @@
-//! Recipe matching and event dispatch for event-driven triggers.
-//!
-//! When a job completes or a skill is called, this module:
-//! 1. Checks anti-recursion guards (event-triggered executions don't fire further events)
-//! 2. Finds matching recipes via `EventFilter` criteria
-//! 3. Starts new executions for each matched recipe
-//! 4. Enqueues DAG advancement on the effect queue
-
 use std::future::Future;
 
 use crate::execution::Initiator;
@@ -19,13 +11,11 @@ use cairn_common::ids;
 use super::accumulator;
 use super::recipe::{create_jobs_for_execution, start_event_triggered_execution};
 
-/// Check if a single recipe matches a JobEnded event.
 fn matches_job_ended(recipe: &Recipe, event: &JobEndedEvent) -> bool {
     if recipe.trigger != RecipeTrigger::JobEnded {
         return false;
     }
 
-    // Get event filter from trigger node
     let filter = recipe
         .nodes
         .iter()
@@ -34,13 +24,11 @@ fn matches_job_ended(recipe: &Recipe, event: &JobEndedEvent) -> bool {
         .and_then(|tc| tc.event_filter.as_ref());
 
     if let Some(filter) = filter {
-        // Check job_status filter (empty list = no filter)
         if let Some(ref statuses) = filter.job_status {
             if !statuses.is_empty() && !statuses.contains(&event.status) {
                 return false;
             }
         }
-        // Check node_filter (agent allow/exclude list)
         if let Some(ref agent_filter) = filter.node_filter {
             if !agent_filter.ids.is_empty() {
                 let agent_id = event.agent_config_id.as_deref().unwrap_or("");
@@ -64,7 +52,6 @@ fn matches_job_ended(recipe: &Recipe, event: &JobEndedEvent) -> bool {
     true
 }
 
-/// Find all recipes that match a JobEnded event.
 pub(crate) fn find_recipes_for_job_ended(
     orch: &Orchestrator,
     project_id: &str,
@@ -77,7 +64,6 @@ pub(crate) fn find_recipes_for_job_ended(
         .collect())
 }
 
-/// Check if a single recipe matches a SkillCalled event.
 fn matches_skill_called(recipe: &Recipe, event: &SkillCalledEvent) -> bool {
     if recipe.trigger != RecipeTrigger::SkillCalled {
         log::debug!(
@@ -107,7 +93,6 @@ fn matches_skill_called(recipe: &Recipe, event: &SkillCalledEvent) -> bool {
 
     if let Some(filter) = filter {
         if let Some(ref skill_ids) = filter.skill_ids {
-            // Empty list = no filter (treat same as None)
             if !skill_ids.is_empty() && !skill_ids.contains(&event.skill_id) {
                 log::info!(
                     "trigger-match: recipe '{}' filter rejects skill '{}' (allowed: {:?})",
@@ -123,7 +108,6 @@ fn matches_skill_called(recipe: &Recipe, event: &SkillCalledEvent) -> bool {
     true
 }
 
-/// Find all recipes that match a SkillCalled event.
 pub(crate) fn find_recipes_for_skill_called(
     orch: &Orchestrator,
     project_id: &str,
@@ -136,10 +120,6 @@ pub(crate) fn find_recipes_for_skill_called(
         .collect())
 }
 
-/// Check if an execution was itself event-triggered (anti-recursion guard).
-///
-/// Event-triggered executions never emit further events. Only `Manual` and
-/// `Schedule` executions are allowed to trigger event-based recipes.
 pub(crate) fn is_event_triggered(snapshot: &ExecutionSnapshot) -> bool {
     matches!(
         snapshot.trigger_context.trigger_type,
@@ -147,10 +127,6 @@ pub(crate) fn is_event_triggered(snapshot: &ExecutionSnapshot) -> bool {
     )
 }
 
-/// Dispatch matched recipes for a given event.
-///
-/// For each recipe, starts an execution, creates jobs, and enqueues
-/// `AdvanceDag` so the host effect drainer picks up newly ready jobs.
 pub(crate) fn dispatch_event_recipes(
     orch: &Orchestrator,
     recipes: Vec<Recipe>,
@@ -210,28 +186,19 @@ pub(crate) fn dispatch_event_recipes(
 
         let scope = recipe.scope();
         let issue_id = match scope {
-            TriggerScope::Issue => {
-                // Issue-scoped recipes require an issue context from the event.
-                // Skip silently when the source event has no issue — starting
-                // without one would create a project-scoped execution that
-                // downstream nodes aren't authored to handle.
-                match event_issue_id {
-                    Some(id) => Some(id),
-                    None => {
-                        log::info!(
-                            "Skipping issue-scoped recipe '{}': source event has no issue_id",
-                            recipe.name
-                        );
-                        continue;
-                    }
+            TriggerScope::Issue => match event_issue_id {
+                Some(id) => Some(id),
+                None => {
+                    log::info!(
+                        "Skipping issue-scoped recipe '{}': source event has no issue_id",
+                        recipe.name
+                    );
+                    continue;
                 }
-            }
+            },
             TriggerScope::Project => None,
         };
 
-        // The dispatcher runs on the blocking pool, so the async launch is
-        // bridged through the one sanctioned bridge, as every other database
-        // step here is.
         match cairn_core_base::storage::run_db_blocking(|| {
             start_event_triggered_execution(
                 orch,
@@ -262,7 +229,6 @@ pub(crate) fn dispatch_event_recipes(
                             jobs.len(),
                             &execution.id[..execution.id.len().min(8)]
                         );
-                        // One scoped jobs event per created job (frontend dedupes).
                         for job in &jobs {
                             let _ = orch
                                 .services
@@ -280,7 +246,6 @@ pub(crate) fn dispatch_event_recipes(
                     }
                 }
 
-                // Notify frontend so execution/job lists refresh
                 let _ = orch.services.emitter.emit(
                     "db-change",
                     crate::notify::execution_db_change_ids(
@@ -290,7 +255,6 @@ pub(crate) fn dispatch_event_recipes(
                         execution.project_id.as_deref().unwrap_or(project_id),
                     ),
                 );
-                // Per-job scoped `jobs` events are emitted in the Ok arm above.
                 let _ = orch.services.emitter.emit(
                     "db-change",
                     serde_json::json!({"table": "execution_trigger_sources", "action": "insert"}),
@@ -383,20 +347,14 @@ fn record_trigger_sources(
     })
 }
 
-/// Extract source job IDs from an event payload.
-///
-/// Handles both single-event payloads (with `sourceJobId`) and
-/// accumulated payloads (array of events, each with `sourceJobId`).
 fn extract_source_job_ids(payload: &serde_json::Value) -> Vec<String> {
     let mut ids = Vec::new();
 
-    // Single event: { "sourceJobId": "..." }
     if let Some(id) = payload.get("sourceJobId").and_then(|v| v.as_str()) {
         ids.push(id.to_string());
         return ids;
     }
 
-    // Accumulated payload: { "events": [{ "sourceJobId": "..." }, ...] }
     if let Some(events) = payload.get("events").and_then(|v| v.as_array()) {
         let mut seen = std::collections::HashSet::new();
         for event in events {
@@ -614,8 +572,6 @@ mod tests {
         }
     }
 
-    // ---- is_event_triggered ----
-
     #[test]
     fn test_is_event_triggered() {
         use crate::models::{RecipeSnapshot, TriggerContext};
@@ -657,8 +613,6 @@ mod tests {
         assert!(is_event_triggered(&make_snapshot(TriggerType::JobEnded)));
         assert!(is_event_triggered(&make_snapshot(TriggerType::SkillCalled)));
     }
-
-    // ---- matches_job_ended ----
 
     #[test]
     fn job_ended_no_filter_matches_any_event() {
@@ -736,17 +690,14 @@ mod tests {
                 time_window_secs: None,
             }),
         );
-        // Both match
         assert!(matches_job_ended(
             &recipe,
             &make_job_ended_event("complete", Some("build"))
         ));
-        // Status wrong
         assert!(!matches_job_ended(
             &recipe,
             &make_job_ended_event("failed", Some("build"))
         ));
-        // Node wrong
         assert!(!matches_job_ended(
             &recipe,
             &make_job_ended_event("complete", Some("review"))
@@ -777,8 +728,6 @@ mod tests {
             &make_job_ended_event("complete", None)
         ));
     }
-
-    // ---- matches_skill_called ----
 
     #[test]
     fn skill_called_no_filter_matches_any_skill() {

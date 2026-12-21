@@ -1,12 +1,3 @@
-//! Live engine metrics: every healthy deployment's own `/metrics`, scraped
-//! every [`SCRAPE_EVERY`] and kept in memory for [`KEPT_MS`], so the Inference
-//! page can show what each running model is doing now.
-//!
-//! Nothing is persisted. A deployment's window starts empty at each load and
-//! is dropped when it stops being healthy, so rates never span a restart.
-//! Measured speed per profile and pool is a verification benchmark's to
-//! record, not a live observation's.
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -22,15 +13,11 @@ use super::inference_control::deployment_phases;
 use super::inference_keys::{self, Keyed as _};
 use super::Orchestrator;
 
-/// How often each healthy deployment is scraped.
 pub const SCRAPE_EVERY: Duration = Duration::from_secs(10);
-/// How much history a deployment keeps.
 pub const KEPT_MS: u64 = 10 * 60_000;
-/// The span a rate is taken over.
 pub const RATE_WINDOW_MS: u64 = 60_000;
 const SCRAPE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// One deployment's scrapes, oldest first, from the endpoint they came from.
 #[derive(Debug, Default)]
 struct Window {
     url: String,
@@ -38,9 +25,6 @@ struct Window {
 }
 
 impl Window {
-    /// Add a scrape taken at `at` from `url`. A different endpoint (the
-    /// deployment moved) starts the window again; scrapes older than
-    /// [`KEPT_MS`] fall off.
     fn record(&mut self, url: &str, at: u64, sample: EngineSample) {
         if self.url != url {
             self.url = url.to_string();
@@ -68,7 +52,6 @@ fn windows() -> MutexGuard<'static, BTreeMap<DeploymentId, Window>> {
     WINDOWS.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// What each scraped deployment's engine says now, over its window.
 pub fn summaries() -> BTreeMap<DeploymentId, EngineSummary> {
     windows()
         .iter()
@@ -77,13 +60,10 @@ pub fn summaries() -> BTreeMap<DeploymentId, EngineSummary> {
         .collect()
 }
 
-/// Forget every deployment not in `healthy`.
 fn retain(healthy: &BTreeSet<DeploymentId>) {
     windows().retain(|id, _| healthy.contains(id));
 }
 
-/// One engine's metrics body, asked with its deployment's key; `None` when
-/// it did not answer successfully.
 async fn scrape(
     client: &reqwest::Client,
     url: &str,
@@ -116,8 +96,6 @@ async fn scrape_once(orch: &Orchestrator, client: &reqwest::Client) -> Result<()
         };
         let url = deployment.metrics_url(&head.address);
         let body = scrape(client, &url, inference_keys::key(id).as_ref()).await;
-        // An engine with no metrics (llama.cpp without `--metrics`) says
-        // nothing and keeps no window.
         let Some(sample) = body
             .map(|body| metrics::parse(&body))
             .filter(|s| s.dialect.is_some())

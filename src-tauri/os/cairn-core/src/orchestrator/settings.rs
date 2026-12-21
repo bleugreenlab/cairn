@@ -1,14 +1,13 @@
-//! Orchestrator settings and keybinds operations.
-
 use crate::config::keybinds::{self, KeySequence, KeybindsFile};
 use crate::config::settings;
 use crate::models::{ChannelsConfig, Settings, UpdateSettings};
 
 use super::Orchestrator;
 
-/// [`Orchestrator::sandbox_deny_read`] for a configuration directory, for
-/// callers that hold the directory rather than the orchestrator (search's
-/// file source, which applies it at ingest).
+// WHY: the operator credential is appended unconditionally because a configured
+// `sandboxDenyRead` replaces the default list wholesale, and an entry an operator can
+// remove by editing settings is one an agent could remove with one approved settings
+// write.
 pub(crate) fn sandbox_deny_read_paths(config_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut paths = settings::load_sandbox_deny_read(config_dir);
     let credential = crate::authorization::protected::operator_credential_path(config_dir);
@@ -18,8 +17,8 @@ pub(crate) fn sandbox_deny_read_paths(config_dir: &std::path::Path) -> Vec<std::
     paths
 }
 
-// Keep token resolution behind this closure: on macOS, merely reading a stored
-// token can open a keychain authorization dialog and block headless runners.
+// WHY: token resolution stays behind the closure because on macOS merely reading a
+// stored token can open a keychain authorization dialog and block headless runners.
 fn validate_telegram_channel_update(
     channels: Option<&ChannelsConfig>,
     token: impl FnOnce() -> Result<Option<crate::security::BrokeredSecret>, String>,
@@ -42,8 +41,6 @@ fn validate_telegram_channel_update(
 }
 
 impl Orchestrator {
-    /// The workspace settings in `settings.yaml`, read and parsed again only
-    /// when the file has changed since the last read.
     pub fn get_settings(&self) -> Settings {
         let path = settings::get_settings_path(&self.config_dir);
         self.settings_memo
@@ -56,29 +53,14 @@ impl Orchestrator {
             })
     }
 
-    /// The providers this workspace has installed, in catalog order.
-    ///
-    /// Every prospective surface — model discovery, the responses catalog,
-    /// picker presence — asks here rather than asking which providers Cairn
-    /// supports. Reading *persisted* data (a job's model, a session's backend)
-    /// asks `backends::catalog::is_supported` instead, so disabling a provider
-    /// changes what can be chosen next without making history unreadable.
     pub fn enabled_providers(&self) -> Vec<String> {
         self.get_settings().enabled_providers
     }
 
-    /// Whether this workspace has installed `backend`.
     pub fn provider_enabled(&self, backend: &str) -> bool {
         self.enabled_providers().iter().any(|key| key == backend)
     }
 
-    /// Record which providers this workspace has installed, if it has not
-    /// answered that question yet.
-    ///
-    /// Runs at startup, where the identity store is loaded and can say which
-    /// backends the workspace's accounts serve — evidence `settings.yaml`
-    /// cannot see on its own. Idempotent: once the answer is on disk, this
-    /// never revisits it.
     pub fn migrate_enabled_providers(&self) -> Result<Option<Vec<String>>, String> {
         let mut credentialed: Vec<String> = self
             .get_credential_store()
@@ -90,9 +72,8 @@ impl Orchestrator {
                     .collect()
             })
             .unwrap_or_default();
-        // agy holds its own sign-in, which Cairn never reads (tenet 1472).
-        // Its private home exists only once agy has run in it, which is the
-        // workspace's evidence that it uses Antigravity.
+        // WHY: agy holds its own sign-in, which Cairn never reads; its private home
+        // exists only once agy has run in it.
         if agy_home_in_use(&cairn_common::paths::agy_home()) {
             credentialed.push(crate::backends::agy::AGY_BACKEND_KEY.to_string());
         }
@@ -113,11 +94,6 @@ impl Orchestrator {
         Ok(migrated)
     }
 
-    /// Move a workspace configured against the retired compiled web-provider
-    /// catalogs onto pack providers: stored keys move to the pack credential
-    /// namespace and a selected bundled provider pack is installed, so search
-    /// and fetch keep working with no click. A no-op once done, and a no-op
-    /// before the desktop has recorded where the app's packs live.
     pub fn migrate_web_providers(&self) {
         let Some(resource_dir) = cairn_packs::source_dir(&self.config_dir) else {
             return;
@@ -142,9 +118,6 @@ impl Orchestrator {
         }
     }
 
-    /// Write down the conversion of the retired desktop-automation toggles into
-    /// machine-service selections, if it has not been written yet, and log what
-    /// did not carry over exactly. Idempotent.
     pub fn migrate_desktop_automation(&self) -> Result<(), String> {
         let Some(notes) = crate::workspace::bundle::migrate_desktop_automation(
             &cairn_core_base::services::RealGitClient,
@@ -161,14 +134,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Convert this workspace's tier grid into pools and a ladder, if it has
-    /// not been converted yet, and log what did not carry over exactly.
-    ///
-    /// Runs at startup after the installed-provider set is recorded, since
-    /// only installed providers' cells become ladder entries. Idempotent: once
-    /// `models` is on disk this never revisits it. Also rewrites numeric
-    /// ladder levels as band membership, and removes the per-model efforts
-    /// earlier versions stored on ladder entries.
     pub fn migrate_models(&self) -> Result<Option<Vec<String>>, String> {
         let enabled = self.enabled_providers();
         let migrated = settings::migrate_models(&self.config_dir, &enabled)?;
@@ -178,10 +143,6 @@ impl Orchestrator {
                 log::info!("model tier conversion: {note}");
             }
         }
-        // A project's tier overrides convert in memory whenever they are read
-        // (`effective_models`), against the workspace grid, which retiring
-        // archives rather than loses. A project's config source is never
-        // written to: these are the notes its conversion would give.
         let workspace_grid = settings::workspace_legacy_grid(&self.config_dir)?;
         for project in self.local_project_sources() {
             let project_id = &project.project_id;
@@ -229,9 +190,6 @@ impl Orchestrator {
         Ok(migrated)
     }
 
-    /// The resolved config source of every project with a checkout on this
-    /// machine. A project whose source cannot be resolved is skipped with its
-    /// reason logged, never read from its checkout by default.
     fn local_project_sources(
         &self,
     ) -> Vec<crate::config::project_source_context::ProjectSourceContext> {
@@ -263,21 +221,10 @@ impl Orchestrator {
             .collect()
     }
 
-    /// The OS-sandbox read denylist for executor cells: the configured
-    /// `sandboxDenyRead` (or the narrow built-in default of external secret
-    /// stores), plus the desktop operator credential.
-    ///
-    /// The credential is appended unconditionally rather than added to the
-    /// default list, because the default list is *replaced* wholesale when
-    /// `sandboxDenyRead` is configured. A denylist entry an operator can
-    /// remove by editing settings would be one an agent could remove by
-    /// getting one settings write approved, which is the reverse of the
-    /// dependency this credential is supposed to have.
     pub fn sandbox_deny_read(&self) -> Vec<std::path::PathBuf> {
         sandbox_deny_read_paths(&self.config_dir)
     }
 
-    /// Update settings with partial input.
     pub fn update_settings(&self, input: UpdateSettings) -> Result<Settings, String> {
         self.with_embedding_settings_fence_sync(input, |input| {
             self.update_settings_under_fence(input)
@@ -299,7 +246,6 @@ impl Orchestrator {
         apply(input)
     }
 
-    /// Acquire the embedding transition fence before the workspace settings lock.
     pub async fn with_embedding_settings_fence<T>(
         &self,
         embedding_edit: bool,
@@ -313,7 +259,6 @@ impl Orchestrator {
         apply()
     }
 
-    /// Apply preferences after entering the embedding fence if the patch edits the model.
     pub fn update_settings_under_fence(&self, input: UpdateSettings) -> Result<Settings, String> {
         validate_telegram_channel_update(input.channels.as_ref(), || {
             crate::security::broker::web_provider_key(
@@ -333,8 +278,6 @@ impl Orchestrator {
             self.db.local.provider_admission_changed();
         }
 
-        // A provider just enabled has no models yet: discover them now, not at
-        // the next periodic refresh, so it can be chosen at once.
         let added: Vec<String> = current
             .enabled_providers
             .iter()
@@ -357,8 +300,6 @@ impl Orchestrator {
             });
         }
 
-        // A changed cap seats held queue entries or unseats the lowest ones.
-        // A changed paced bound starts held paced work, or stops new starts.
         if current.max_concurrent_executions != before.max_concurrent_executions
             || current.max_paced_executions != before.max_paced_executions
         {
@@ -385,7 +326,6 @@ impl Orchestrator {
             }
         });
 
-        // Emit config-changed event
         let _ = self.services.emitter.emit(
             "config-changed",
             serde_json::json!({"entity_type": "settings"}),
@@ -394,12 +334,10 @@ impl Orchestrator {
         Ok(current)
     }
 
-    /// Get current keybinds from file.
     pub fn get_keybinds(&self) -> KeybindsFile {
         keybinds::load_keybinds(&self.config_dir)
     }
 
-    /// Set a single keybind.
     pub fn set_keybind(&self, action: &str, sequence: KeySequence) -> Result<KeybindsFile, String> {
         let mut file = keybinds::load_keybinds(&self.config_dir);
         file.set_keybind(action, sequence)?;
@@ -413,7 +351,6 @@ impl Orchestrator {
         Ok(file)
     }
 
-    /// Reset a single keybind to default.
     pub fn reset_keybind(&self, action: &str) -> Result<KeybindsFile, String> {
         let mut file = keybinds::load_keybinds(&self.config_dir);
         file.remove_keybind(action)?;
@@ -427,7 +364,6 @@ impl Orchestrator {
         Ok(file)
     }
 
-    /// Reset all keybinds to defaults.
     pub fn reset_all_keybinds(&self) -> Result<KeybindsFile, String> {
         let mut file = keybinds::load_keybinds(&self.config_dir);
         file.reset();
@@ -441,7 +377,6 @@ impl Orchestrator {
         Ok(file)
     }
 
-    /// Save a complete keybinds file.
     pub fn save_keybinds(&self, file: &KeybindsFile) -> Result<(), String> {
         keybinds::save_keybinds(&self.config_dir, file)?;
 
@@ -489,8 +424,6 @@ mod tests {
     }
 }
 
-/// Whether agy has run in Cairn's private agy `home`: the directory exists
-/// and holds anything at all.
 fn agy_home_in_use(home: &std::path::Path) -> bool {
     std::fs::read_dir(home).is_ok_and(|mut entries| entries.next().is_some())
 }

@@ -1,17 +1,3 @@
-//! The workspace defaults that stand in for a model a caller did not name.
-//!
-//! Cairn's own doors pass the facet an explicit model and never let the
-//! catalog choose (the embed door's rule, kept for every verb whose result
-//! depends on which model produced it). A door that lets its caller omit the
-//! model resolves the omission here first: the caller's model, else the
-//! workspace default, else a refusal that names the setting to fill in.
-//!
-//! A default is checked when it is written ([`ModelSetting`]): a value no
-//! installed provider serves for its verb is refused, naming the offers that
-//! would serve it. Nothing is checked or rewritten when settings load, so a
-//! default whose provider later goes away still loads; the verb's page says
-//! it no longer resolves ([`Orchestrator::model_setting_standing`]).
-
 use cairn_config::allotment::{model_ref, AllotmentEntry};
 use cairn_models::interface::{fixes, Catalog, ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
@@ -20,15 +6,10 @@ use super::Orchestrator;
 use crate::execution::model_selection::SelectionRefusal;
 use crate::models::{Settings, UpdateSettings};
 
-/// How many offers a refused default names as the ones that would serve.
 const OFFERS_NAMED: usize = 5;
 
-/// A workspace setting naming the model a verb runs on when its caller names
-/// none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelSetting {
-    /// `decisionModel`: a pool or `provider/model` decision nodes without
-    /// their own models select within.
     Decision,
     Image,
     Speech,
@@ -38,7 +19,6 @@ pub enum ModelSetting {
 impl ModelSetting {
     pub const ALL: [Self; 4] = [Self::Decision, Self::Image, Self::Speech, Self::Embedding];
 
-    /// The `cairn://settings` key.
     pub fn key(self) -> &'static str {
         match self {
             Self::Decision => "decisionModel",
@@ -48,7 +28,6 @@ impl ModelSetting {
         }
     }
 
-    /// The verb the setting's value must serve.
     pub fn verb(self) -> VerbKind {
         match self {
             Self::Decision => VerbKind::Decide,
@@ -58,7 +37,6 @@ impl ModelSetting {
         }
     }
 
-    /// The value `settings` holds, when it holds a non-blank one.
     fn stored(self, settings: &Settings) -> Option<&str> {
         let value = match self {
             Self::Decision => &settings.decision_model,
@@ -69,8 +47,6 @@ impl ModelSetting {
         non_blank(value.as_deref())
     }
 
-    /// The value `input` sets, when it sets a non-blank one. Clearing and
-    /// omitting are never checked.
     fn written(self, input: &UpdateSettings) -> Option<&str> {
         let value = match self {
             Self::Decision => &input.decision_model,
@@ -86,17 +62,12 @@ fn non_blank(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// A stored default and, when it does not resolve now, why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingStanding {
     pub value: Option<String>,
     pub refusal: Option<String>,
 }
 
-/// The offers serving `verb` now, as `provider/model`, those that look like
-/// the model `value` spells first (the same native id on another provider, as
-/// OpenRouter offers TypeSafe's `jev-1.14` as `typesafe/jev-1.14`): at most
-/// [`OFFERS_NAMED`], then how many more. Empty when nothing serves `verb`.
 fn serving_offers(catalog: &Catalog, verb: VerbKind, value: &str) -> String {
     let native = value.split_once('/').map_or(value, |(_, rest)| rest);
     let suffix = format!("/{native}");
@@ -123,7 +94,6 @@ fn serving_offers(catalog: &Catalog, verb: VerbKind, value: &str) -> String {
     text
 }
 
-/// A verb whose workspace default fills in an omitted model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultedVerb {
     Image,
@@ -131,7 +101,6 @@ pub enum DefaultedVerb {
 }
 
 impl DefaultedVerb {
-    /// The `cairn://settings` key that holds this verb's default.
     pub fn setting(self) -> &'static str {
         match self {
             Self::Image => "imageModel",
@@ -154,8 +123,6 @@ impl DefaultedVerb {
     }
 }
 
-/// The explicit model for a `verb` request: `requested` when it names one,
-/// else `workspace_default`. A blank value names nothing.
 pub fn explicit_model(
     verb: DefaultedVerb,
     requested: Option<&str>,
@@ -180,7 +147,6 @@ pub fn explicit_model(
 }
 
 impl Orchestrator {
-    /// [`explicit_model`] against this workspace's saved default for `verb`.
     pub fn explicit_model_for(
         &self,
         verb: DefaultedVerb,
@@ -194,15 +160,6 @@ impl Orchestrator {
         explicit_model(verb, requested, workspace_default.as_deref())
     }
 
-    /// Why `value` cannot serve `setting`'s verb in this workspace now, or
-    /// `None` when it can.
-    ///
-    /// Asked the way the verb resolves the setting when it runs, so there is
-    /// one answer: decide selects within it as an allotment (each candidate
-    /// admitted by its provider, `CatalogProvider::admit`) and asks the
-    /// catalog for the chosen offer; the other verbs hand it to the catalog's
-    /// selector as an exact model. Supply running out (every account out of
-    /// usage) is not a reason: it passes.
     pub(crate) fn model_setting_refusal(
         &self,
         setting: ModelSetting,
@@ -242,9 +199,6 @@ impl Orchestrator {
         }
     }
 
-    /// `setting`'s stored value and whether it resolves now: what the verb's
-    /// page shows, so a default stranded by a removed provider or key is seen
-    /// where an operator looks, not only in the logs of what it refused.
     pub fn model_setting_standing(&self, setting: ModelSetting) -> SettingStanding {
         let value = setting.stored(&self.get_settings()).map(str::to_string);
         let refusal = value
@@ -253,13 +207,6 @@ impl Orchestrator {
         SettingStanding { value, refusal }
     }
 
-    /// Refuse an update that sets a model default no installed provider
-    /// serves for its verb, naming why and the offers that would serve it.
-    ///
-    /// Only a value the update changes is asked about: one equal to what is
-    /// stored is left alone, so a default stranded since it was saved never
-    /// blocks saving anything else. A named model is never swapped for one
-    /// that would serve; the operator picks.
     pub(crate) fn refuse_unserved_model_settings(
         &self,
         input: &UpdateSettings,
@@ -267,8 +214,6 @@ impl Orchestrator {
     ) -> Result<(), String> {
         let mut problems = Vec::new();
         for setting in ModelSetting::ALL {
-            // Workspace embedding records intent first; only verified offers
-            // become active, and an unavailable request remains visible.
             if matches!(setting, ModelSetting::Embedding) {
                 continue;
             }
@@ -311,25 +256,18 @@ impl Orchestrator {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Orchestrator {
-    /// Store `input` as the settings file takes it, with no write-time check:
-    /// a default saved before its provider went away, or one a test reads
-    /// back without installing what serves it.
     pub fn store_settings_unchecked_for_test(&self, input: UpdateSettings) {
         crate::config::settings::update_settings(&self.config_dir, input, &self.provider_names())
             .unwrap();
     }
 }
 
-/// Fixtures this module's tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
 
     use crate::models::UpdateSettings;
 
-    /// The workspace the incident ran in: TypeSafe's own backend is not
-    /// installed, and OpenRouter, keyed, lists TypeSafe's decision models
-    /// (`typesafe/jev-1.14` among them).
     pub async fn decision_workspace() -> Orchestrator {
         use crate::backends::typesafe::TYPESAFE_BACKEND_KEY;
         use crate::credentials::{ApiProvider, ProviderAuth};
@@ -374,8 +312,6 @@ pub mod testing {
         }
     }
 
-    /// Removing `key` from the installed providers, as a removed key or
-    /// provider does.
     pub fn uninstall(orch: &Orchestrator, key: &str) {
         let enabled = orch
             .enabled_providers()

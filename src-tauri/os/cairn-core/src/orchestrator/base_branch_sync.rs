@@ -1,41 +1,3 @@
-//! One owner for "where does origin's copy of a base branch point, and when did
-//! we last know".
-//!
-//! A base branch is any branch work is cut from and merges back into: the
-//! project's default branch, and every integration branch an issue parent
-//! confers on its children (see [`base_advance::load_tracked_base_branches`] for
-//! exactly which). The shared jj store's copy of each is what `read ?branch=`,
-//! `run branch:`, a new child's mint point and every replay resolve against, and
-//! nothing reads origin at read time. So the store is only as current as its
-//! last import, and every producer of that import feeds this module:
-//!
-//! - the GitHub `push` webhook (via the relay) observes a new tip;
-//! - Cairn's own GitHub merge path observes the merge commit before fetching;
-//! - a polling floor asks origin about every tracked branch with one
-//!   `git ls-remote` per project every [`BASE_BRANCH_POLL_INTERVAL`], so the
-//!   bound holds without the relay;
-//! - startup catch-up and every origin fetch record what they learned.
-//!
-//! An observed tip the store does not hold schedules [`sync`], the single entry
-//! point to the store's import of that branch, which runs at most once at a time
-//! per branch. The two kinds of branch are imported differently because origin
-//! means different things to them: origin is the sole authority for the default
-//! branch ([`base_advance::reconcile_default_advance`]), while the store owns an
-//! integration branch and takes origin's copy only as a pure fast-forward
-//! ([`base_advance::reconcile_base_branch_advance`]). Every origin fetch goes
-//! through the repository's fetch lock, so Cairn's own fetchers can no longer
-//! race on a ref and lose.
-//!
-//! The state is in memory: it describes this process's knowledge of origin,
-//! which a restart legitimately resets to "not checked since launch".
-//!
-//! [`base_advance::reconcile_default_advance`]:
-//!     crate::orchestrator::base_advance::reconcile_default_advance
-//! [`base_advance::reconcile_base_branch_advance`]:
-//!     crate::orchestrator::base_advance::reconcile_base_branch_advance
-//! [`base_advance::load_tracked_base_branches`]:
-//!     crate::orchestrator::base_advance::load_tracked_base_branches
-
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -49,36 +11,23 @@ use tokio::sync::{Mutex as TokioMutex, Notify};
 
 use crate::orchestrator::Orchestrator;
 
-/// The polling floor. With the push relay healthy an advance of a tracked
-/// branch arrives within its 15 s cadence; without it, this is the bound.
 pub(crate) const BASE_BRANCH_POLL_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long one project's origin check may take before the poll records it as
-/// failed. Shorter than the poll interval, so a hung origin is reported by the
-/// next tick instead of after the subprocess's own ten-minute network timeout.
 const POLL_CHECK_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// A sync that keeps finding origin ahead after a successful pass stops here
-/// and leaves the rest to the next observation, rather than spinning.
 const MAX_PASSES_PER_SYNC: usize = 3;
 
-/// Longest error excerpt a read header carries.
 const ERROR_EXCERPT_CHARS: usize = 120;
 
-/// Who told us where origin's copy of a branch points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Startup,
     Push,
     Poll,
     Fetch,
-    /// The store's own push, verified at origin afterwards.
     Publish,
 }
 
-/// Which step a recorded failure happened in. A failed check means we do not
-/// know where origin is; a failed sync means we know and the store has not
-/// caught up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Check,
@@ -92,31 +41,16 @@ pub struct SyncError {
     pub message: String,
 }
 
-/// One look at origin, stamped in the order this registry handed stamps out.
-///
-/// Observations are ordered by when they were taken, not when they are
-/// recorded. A poll's `ls-remote` can be asked before the store's own push and
-/// answered after it; recorded last-writer-wins, that answer would replace the
-/// publication's tip with the pre-push one, and the store's own replaced
-/// publication would read as drift. So the stamp is taken before origin is
-/// asked (a poll, a fetch), on receipt (a webhook, a merge's answer), or once
-/// the push is verified (a publication), and the registry drops whatever is
-/// older than what it already holds for the branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Observation {
     order: u64,
-    /// Wall-clock time of the stamp, which is what `checked_at` and a check
-    /// error report.
     at: DateTime<Utc>,
 }
 
-/// Whether `observation` is older than the one that last filled `slot`.
 fn older(slot: Option<u64>, observation: Observation) -> bool {
     slot.is_some_and(|order| observation.order < order)
 }
 
-/// Fill `slot` with `observation` unless it is older. An equal order is the
-/// same observation recorded twice, and is taken.
 fn claim(slot: &mut Option<u64>, observation: Observation) -> bool {
     if older(*slot, observation) {
         return false;
@@ -125,21 +59,13 @@ fn claim(slot: &mut Option<u64>, observation: Observation) -> bool {
     true
 }
 
-/// What this process knows about one branch of one project on origin.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BranchSync {
-    /// When the newest successful look at origin (an `ls-remote`, a fetch, or
-    /// a verified publication) was taken.
     pub checked_at: Option<DateTime<Utc>>,
-    /// Origin's commit for the branch as last observed, by any source. `None`
-    /// after a check that found origin holding no such branch.
     pub remote_tip: Option<String>,
     pub remote_tip_source: Option<Source>,
-    /// Set while a reconcile toward `remote_tip` is running.
     pub sync_started_at: Option<DateTime<Utc>>,
     pub last_error: Option<SyncError>,
-    /// The project has no `origin` remote, so the store's branch is the
-    /// authority and there is nothing to be behind.
     pub no_origin: bool,
 }
 
@@ -147,17 +73,11 @@ pub struct BranchSync {
 struct BranchEntry {
     state: BranchSync,
     in_flight: bool,
-    /// The observation the recorded tip, or its absence, came from.
     tip_observed: Option<u64>,
-    /// The observation behind the newest check outcome, success or failure.
-    /// Separate from the tip's: a failed check says nothing about the tip, so
-    /// it must not stop an older successful check from naming one.
     check_observed: Option<u64>,
 }
 
 impl BranchEntry {
-    /// Set origin's tip (`None`: origin holds no such branch) from
-    /// `observation`, unless a newer observation already set it.
     fn take_tip(&mut self, tip: Option<(String, Source)>, observation: Observation) -> bool {
         if !claim(&mut self.tip_observed, observation) {
             return false;
@@ -169,8 +89,6 @@ impl BranchEntry {
         true
     }
 
-    /// Origin answered `observation`, unless a newer check outcome is already
-    /// recorded.
     fn take_check_success(&mut self, project_id: &str, branch: &str, observation: Observation) {
         if !claim(&mut self.check_observed, observation) {
             return;
@@ -189,8 +107,6 @@ impl BranchEntry {
     }
 }
 
-/// Record a failure, warning only when it is new: a poll that fails the same
-/// way every minute should not flood the log.
 fn set_error(
     state: &mut BranchSync,
     project_id: &str,
@@ -223,20 +139,14 @@ fn key(project_id: &str, branch: &str) -> BranchKey {
     (project_id.to_string(), branch.to_string())
 }
 
-/// Per-process registry behind [`Orchestrator::base_branch_sync`].
 #[derive(Default)]
 pub struct BaseBranchSyncRegistry {
     branches: Mutex<HashMap<BranchKey, BranchEntry>>,
-    /// The next [`Observation`]'s order.
     observations: AtomicU64,
-    /// Keyed by jj store directory: one store per repository, and every fetch
-    /// writes that repository's refs.
     fetch_locks: Mutex<HashMap<PathBuf, Arc<TokioMutex<()>>>>,
     polls_in_flight: Mutex<HashSet<String>>,
     idle: Notify,
-    /// Default branches seen ahead of origin by commits no landing produced.
     pub(crate) unlanded: Arc<crate::orchestrator::unlanded_default::Sightings>,
-    /// Default-branch tips already examined for provisional identifiers.
     pub(crate) examined: crate::orchestrator::landing::repair::Examined,
 }
 
@@ -249,8 +159,6 @@ impl BaseBranchSyncRegistry {
             .map(|entry| entry.state.clone())
     }
 
-    /// Stamp a look at origin taken now. Take it BEFORE asking origin, so a
-    /// slow answer is ordered behind anything learned while it was pending.
     pub(crate) fn observe(&self) -> Observation {
         self.observe_at(Utc::now())
     }
@@ -281,8 +189,6 @@ impl BaseBranchSyncRegistry {
         self.with_entry(project_id, branch, |entry| f(&mut entry.state))
     }
 
-    /// Record a tip learned without asking origin ourselves (webhook, merge).
-    /// `false` when a newer observation of the branch is already recorded.
     pub(crate) fn record_tip(
         &self,
         project_id: &str,
@@ -296,10 +202,6 @@ impl BaseBranchSyncRegistry {
         })
     }
 
-    /// Record a successful look at origin. `tip` is `None` when the check
-    /// succeeded but could not name the commit, which leaves the last known tip
-    /// in place. `true` when `tip` was recorded; `false` when there was none,
-    /// or a newer observation of the branch already named one.
     pub(crate) fn record_check(
         &self,
         project_id: &str,
@@ -314,9 +216,6 @@ impl BaseBranchSyncRegistry {
         })
     }
 
-    /// Record a check that found origin holding no such branch: there is
-    /// nothing to be behind. An integration branch the store has not published
-    /// yet, or one deleted once its parent merged.
     pub(crate) fn record_absent(&self, project_id: &str, branch: &str, observation: Observation) {
         self.with_entry(project_id, branch, |entry| {
             entry.take_check_success(project_id, branch, observation);
@@ -343,8 +242,6 @@ impl BaseBranchSyncRegistry {
         });
     }
 
-    /// Record a failed look at origin, unless a newer check outcome is already
-    /// recorded.
     pub(crate) fn record_check_error(
         &self,
         project_id: &str,
@@ -366,8 +263,6 @@ impl BaseBranchSyncRegistry {
         });
     }
 
-    /// Record a failed sync. Not an observation of origin, so not ordered
-    /// against them.
     fn record_sync_error(&self, project_id: &str, branch: &str, message: &str, at: DateTime<Utc>) {
         self.with_state(project_id, branch, |state| {
             set_error(state, project_id, branch, Phase::Sync, message, at)
@@ -448,8 +343,6 @@ impl BaseBranchSyncRegistry {
     }
 }
 
-/// Clears the in-flight mark however the sync ends, a panic included, so one
-/// failed pass can never leave a branch unable to sync again.
 struct InFlight<'a> {
     registry: &'a BaseBranchSyncRegistry,
     project_id: &'a str,
@@ -462,15 +355,6 @@ impl Drop for InFlight<'_> {
     }
 }
 
-/// The single-flight driver. The caller that begins runs one pass
-/// unconditionally, then another only while the pass succeeded and
-/// `still_behind` says origin moved again meanwhile. A caller that finds a sync
-/// already running waits for it instead of starting a second: the running
-/// sync's recheck covers any tip observed while it worked.
-///
-/// A pass that panics is a failed pass: it is recorded like any other sync
-/// failure, so the branch's state says why the store is behind, and the next
-/// observation retries.
 async fn drive<P, PF, B, BF>(
     registry: &BaseBranchSyncRegistry,
     project_id: &str,
@@ -523,9 +407,6 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "no message".to_string())
 }
 
-/// Bring the store's copy of `branch` to origin's tip and reconcile everything
-/// downstream of it, at most once at a time per branch. Returns once a pass
-/// that started no earlier than this call has finished.
 pub async fn sync(orch: &Orchestrator, project_id: &str, branch: &str) {
     let store = match project_repo_path(orch, project_id).await {
         Some(repo) => cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo),
@@ -557,14 +438,6 @@ pub async fn sync(orch: &Orchestrator, project_id: &str, branch: &str) {
     .await;
 }
 
-/// Record that origin's `branch` is at `tip`, and if the store does not hold
-/// it, start a [`sync`] in the background. Cheap for an unchanged tip: one
-/// in-process view lookup, no subprocess. An observation older than one
-/// already recorded for the branch is dropped and starts nothing.
-///
-/// The caller has decided `branch` is one this module tracks (the default, or
-/// a base branch with live work on it); an agent branch nothing is cut from is
-/// the store's alone, and origin's view of it is not news.
 pub(crate) async fn observe_remote_tip(
     orch: &Orchestrator,
     project_id: &str,
@@ -581,8 +454,6 @@ pub(crate) async fn observe_remote_tip(
     }
 }
 
-/// Start a [`sync`] in the background when the store does not hold origin's
-/// recorded tip of `branch`, which the caller just recorded as `tip`.
 async fn sync_if_behind(
     orch: &Orchestrator,
     project_id: &str,
@@ -604,9 +475,6 @@ async fn sync_if_behind(
     let orch = orch.clone();
     let project_id = project_id.to_string();
     let branch = branch.to_string();
-    // Cairn's own merges land through the store, so origin ahead of the store
-    // means something else moved the branch: most often a pull request merged
-    // on GitHub, which nothing else notices until its pull request is read.
     {
         let (orch, project_id, branch) = (orch.clone(), project_id.clone(), branch.clone());
         cairn_common::task::spawn(async move {
@@ -618,12 +486,6 @@ async fn sync_if_behind(
     cairn_common::task::spawn(async move { sync(&orch, &project_id, &branch).await });
 }
 
-/// Whether the store's local bookmark for `branch` (the one `?branch=`
-/// resolves) does not yet contain origin's last observed tip. Judging the local
-/// bookmark rather than `<branch>@origin` matters: a sync can import the remote
-/// ref and still fail to move the bookmark, and only the bookmark is what
-/// readers get. An unknown tip is never "behind"; an unresolvable bookmark is,
-/// so a missing store gets provisioned by the sync.
 async fn store_lags_remote(
     orch: &Orchestrator,
     project_id: &str,
@@ -644,12 +506,6 @@ async fn store_lags_remote(
     store_lacks_origin(orch, store, branch, &served, &tip).await
 }
 
-/// Whether the store's `local` copy of `branch` is missing something origin's
-/// `remote` holds. Not containing origin's tip is not enough: after the store
-/// rewrites a branch it published (a base-advance replay), origin holds the
-/// pre-rewrite copy until the next push, and that copy is the store's own
-/// replaced history rather than anything to take. See
-/// [`cairn_core_base::jj::origin_copy_is_superseded`].
 async fn store_lacks_origin(
     orch: &Orchestrator,
     store: &Path,
@@ -703,18 +559,15 @@ async fn store_lacks_origin(
     }
 }
 
-/// The store's copy of a branch, known not to contain origin's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginDrift {
     pub branch: String,
-    /// The store's bookmark, when it resolves.
     pub local: Option<String>,
     pub remote: String,
     pub state: BranchSync,
 }
 
 impl OriginDrift {
-    /// One sentence naming both commits and why the store has not caught up.
     pub fn describe(&self, now: DateTime<Utc>) -> String {
         let local = self
             .local
@@ -731,10 +584,6 @@ impl OriginDrift {
     }
 }
 
-/// Whether this process knows the store's `branch` to be behind (or diverged
-/// from) origin's copy, judged on the bookmark as it stands now. `None` when
-/// it is current, when origin holds only the store's own replaced publication
-/// of it, or when nothing is known about origin's copy.
 pub async fn known_drift(
     orch: &Orchestrator,
     project_id: &str,
@@ -757,19 +606,6 @@ pub async fn known_drift(
     })
 }
 
-/// Refuse to publish `branch` from `store` while the store's copy is known not
-/// to contain origin's, naming the drift.
-///
-/// Publishing then would push a commit that does not descend from origin's tip:
-/// an unforced push fails at origin with a message about nothing in particular,
-/// and a forced one would erase whatever origin gained. Origin holding the
-/// store's own pre-rewrite publication is not drift: the store rewrote what it
-/// published, and the publication is the lease-protected sideways move that
-/// replaces it (see [`known_drift`]). The knowledge can be a
-/// minute stale (Cairn's own rewrite of an integration branch moves origin
-/// before the next poll sees it), so a known drift is first re-checked through
-/// the ordinary [`sync`], which fetches. A pure fast-forward is taken there and
-/// the publication goes ahead; only a branch still behind afterwards is refused.
 pub(crate) async fn refuse_if_behind_origin(
     orch: &Orchestrator,
     store: &Path,
@@ -795,18 +631,6 @@ pub(crate) async fn refuse_if_behind_origin(
     Ok(())
 }
 
-/// Record that the store just published `branch` and origin now holds `tip`.
-///
-/// A publication is the one move of origin this process makes itself, and the
-/// push verified it, so it is an observation like any check. Without it the
-/// last poll's tip outlives the push: after a sideways publication of a
-/// rewritten branch, the store no longer has that tip as `<branch>@origin`, and
-/// the branch would read as drifted until the next poll. Only a branch this
-/// module already tracks is recorded; publishing does not start tracking one.
-///
-/// `observation` is stamped once the push is verified, so a poll that asked
-/// origin before then is ordered behind the publication even when its answer
-/// is recorded after it.
 pub(crate) async fn record_publication(
     orch: &Orchestrator,
     store: &Path,
@@ -831,27 +655,16 @@ pub(crate) async fn record_publication(
     }
 }
 
-/// How long job preparation waits to learn whether origin's copy of a new
-/// child's base is ahead, and to take it if so, before cutting the child
-/// anyway and saying so.
 const MINT_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const MINT_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Before a child is cut from a non-default base branch: ask origin where the
-/// base is, take its copy if it is ahead and a pure fast-forward, and answer a
-/// note for the child's opening prompt when the store's copy is STILL known to
-/// be behind. `None` means the base is current, or nothing says otherwise.
-///
-/// Synchronous because job preparation is. The work runs on the
-/// orchestrator's own runtime, never a throwaway one, so the replay the sync
-/// starts for the base's other children is not cancelled when this returns.
+// WHY: Runs on the orchestrator's own runtime, never a throwaway one, so the replay the sync starts
+// for the base's other children is not cancelled when this returns.
 pub(crate) fn bring_base_current_for_mint(
     orch: &Orchestrator,
     project_id: &str,
     base_branch: &str,
 ) -> Option<String> {
-    // A read-only upstream base is not on origin; only the upstream poll
-    // moves it.
     if cairn_common::upstream_base::UpstreamBase::parse(base_branch).is_some() {
         return None;
     }
@@ -896,7 +709,6 @@ async fn bring_base_current(
     )
     .await;
     if store_lags_remote(orch, project_id, &store, base_branch).await {
-        // The check's observation already started a sync; this waits for it.
         let _ = tokio::time::timeout(MINT_SYNC_TIMEOUT, sync(orch, project_id, base_branch)).await;
     }
     let drift = known_drift(orch, project_id, &store, base_branch).await?;
@@ -910,10 +722,9 @@ async fn bring_base_current(
     ))
 }
 
-/// [`sync`] behind a nameable `Send` future type, for the one caller inside a
-/// cycle: publication re-checks through `sync`, `sync` replays the children of
-/// the branch, and a replay publishes. The compiler cannot compute an async
-/// fn's future type through that recursion; a plain fn's signature ends it.
+// WHY: Publication re-checks through sync, sync replays the branch's children, and a replay
+// publishes; the compiler cannot compute an async fn's future type through that cycle, so a plain
+// fn ends it.
 fn sync_boxed(
     orch: Orchestrator,
     project_id: String,
@@ -922,10 +733,6 @@ fn sync_boxed(
     Box::pin(async move { sync(&orch, &project_id, &branch).await })
 }
 
-/// The sanctioned "fast-forward from origin" for one branch, run now rather
-/// than at the next poll, with the outcome in a sentence. It is the same
-/// [`sync`] the poll and the webhook start, so it takes origin's copy only as a
-/// pure fast-forward and replays the work cut from the branch afterwards.
 pub async fn fast_forward_now(
     orch: &Orchestrator,
     project_id: &str,
@@ -939,8 +746,6 @@ pub async fn fast_forward_now(
     let before = cairn_vcs::resolve_coordinate(&store, &coordinate)
         .await
         .ok();
-    // A conflicted name resolves to no coordinate; its versions say what a
-    // take that settles it settled.
     let versions = {
         let (store, branch) = (store.clone(), branch.to_string());
         tokio::task::spawn_blocking(move || cairn_vcs::local_bookmark_targets(&store, &branch))
@@ -993,8 +798,6 @@ pub async fn fast_forward_now(
     })
 }
 
-/// A content refusal is a completed judgment, not a failed invocation. Keep its
-/// named origin commit and remediation visible to the rebase action caller.
 fn fast_forward_sync_failure(branch: &str, error: &SyncError) -> Result<String, String> {
     let message = &error.message;
     if is_origin_take_refusal(error) {
@@ -1013,8 +816,6 @@ fn is_origin_take_refusal(error: &SyncError) -> bool {
             .starts_with(cairn_core_base::jj::ORIGIN_SCAFFOLDING_REFUSAL)
 }
 
-/// The projects whose shared store is `store`. Publication is addressed by
-/// store, and the sync's knowledge by project.
 async fn projects_for_store(orch: &Orchestrator, store: &Path) -> Vec<String> {
     match crate::orchestrator::base_advance::load_projects_for_default_reconcile(orch).await {
         Ok(projects) => projects
@@ -1034,32 +835,14 @@ async fn projects_for_store(orch: &Orchestrator, store: &Path) -> Vec<String> {
     }
 }
 
-/// Which project and branch a serialized fetch should record its result
-/// against. Fetches that should not be recorded pass `None`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FetchRecord<'a> {
     pub project_id: &'a str,
     pub source: Source,
 }
 
-/// Run `fetch` under the repository's fetch lock. Every FETCH Cairn runs into
-/// the repository goes through this, so two of them can no longer race on one
-/// ref and have the loser give up.
-///
-/// Fetches are not the only writers of those refs. The store's own `jj git
-/// push` updates `refs/remotes/origin/<branch>` for the branch it pushed, outside
-/// this lock. That is safe because no two writers share a ref any more: every
-/// fetch here names exactly one branch, a store-owned branch's origin copy is
-/// fetched only into a private observation ref and promoted under the store
-/// lock once it is known to be a fast-forward, and the store's import refuses to
-/// let any tracking ref walk a store-owned branch backwards (see
-/// `cairn_vcs::jj::import_git`).
-///
-/// `fetch` is a closure so the work is only created once the lock is held: a
-/// `spawn_blocking` handle passed in directly would already be running.
-///
-/// Never acquire the jj store lock while holding this one: the merge fold
-/// takes them in the opposite order.
+// WHY: Never acquire the jj store lock while holding this one: the merge fold takes them in the
+// opposite order.
 pub(crate) async fn with_fetch_lock<T, F>(
     orch: &Orchestrator,
     store: &Path,
@@ -1073,15 +856,9 @@ where
     fetch().await
 }
 
-/// The lock [`with_fetch_lock`] takes for the repository at `repo_path`, for
-/// blocking work outside this module that changes what a fetch reads.
-///
-/// A fetch's connectivity check walks every worktree's `HEAD`, and `git worktree
-/// add` writes an all-zero placeholder `HEAD` for the new worktree before it
-/// records the real commit. A fetch that runs in that window fails with `bad
-/// object worktrees/<name>/HEAD`, so adding or removing a worktree in the
-/// repository holds this lock too. Take it with `blocking_lock` from a blocking
-/// thread, and only around the worktree command itself.
+// WHY: git worktree add writes an all-zero placeholder HEAD before the real commit, and a fetch's
+// connectivity check that walks worktree HEADs in that window fails with `bad object`, so adding or
+// removing a worktree holds this lock too.
 pub(crate) fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<TokioMutex<()>> {
     orch.base_branch_sync
         .fetch_lock(&cairn_core_base::jj::project_store_dir(
@@ -1090,20 +867,8 @@ pub(crate) fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<Toki
         ))
 }
 
-/// Fetch origin's `branch`, and only that branch, under the repository's fetch
-/// lock, recording what it learned when `record` names the project. For the
-/// default branch, whose authority is origin.
-///
-/// Scoped on purpose. A whole-remote fetch also rewrote every agent branch's
-/// tracking ref from origin's advertisement, and an advertisement that lagged a
-/// push this store had already made walked two agent branches backwards, hiding
-/// their newest commits. Origin does not own an agent branch, so a fetch on the
-/// default branch's behalf has no business touching one.
-///
-/// A fetch outside Cairn (the operator's own `git fetch`) can still race this
-/// one on a ref lock. Git then reports `cannot lock ref '<ref>': is at <X> but
-/// expected <Y>`; when `<ref>` now holds `<X>`, the other fetch landed the same
-/// update and this one is treated as having succeeded.
+// WHY: Scoped to one branch: a whole-remote fetch rewrote agent branches' tracking refs from a
+// lagging advertisement and walked them backwards.
 pub(crate) async fn fetch_origin_serialized(
     orch: &Orchestrator,
     repo_path: &Path,
@@ -1116,7 +881,6 @@ pub(crate) async fn fetch_origin_serialized(
     let fetched_branch = branch.to_string();
     let registry = &orch.base_branch_sync;
     let (observation, result) = with_fetch_lock(orch, &store, || async {
-        // Stamped once the lock is held, just before origin is asked.
         let observation = registry.observe();
         let fetched = tokio::task::spawn_blocking(move || {
             git.fetch_origin_branch(&repo, &fetched_branch).or_else(|error| {
@@ -1153,13 +917,6 @@ pub(crate) async fn fetch_origin_serialized(
     result
 }
 
-/// Fetch origin's copy of a STORE-OWNED base branch into its private
-/// observation ref, under the repository's fetch lock, and record what it
-/// learned. `Ok(None)` when origin has no such branch.
-///
-/// Never into `refs/remotes/origin/<branch>`: whether origin's copy may enter
-/// the store at all is [`cairn_core_base::jj::fast_forward_branch_from_origin`]'s
-/// decision, made under the store lock.
 pub(crate) async fn fetch_origin_observation_serialized(
     orch: &Orchestrator,
     repo_path: &Path,
@@ -1171,7 +928,6 @@ pub(crate) async fn fetch_origin_observation_serialized(
     let fetched_branch = branch.to_string();
     let registry = &orch.base_branch_sync;
     let (observation, result) = with_fetch_lock(orch, &store, || async {
-        // Stamped once the lock is held, just before origin is asked.
         let observation = registry.observe();
         let fetched = tokio::task::spawn_blocking(move || {
             cairn_core_base::jj::fetch_origin_observation(&fetch_store, &fetched_branch)
@@ -1198,7 +954,6 @@ pub(crate) async fn fetch_origin_observation_serialized(
     result
 }
 
-/// `(ref, value it is at)` for every `cannot lock ref` race in git's stderr.
 pub(crate) fn parse_ref_lock_races(stderr: &str) -> Vec<(String, String)> {
     stderr
         .lines()
@@ -1219,8 +974,6 @@ fn lost_ref_race_is_settled(repo: &Path, stderr: &str) -> bool {
             .all(|(refname, at)| read_ref(repo, refname).as_deref() == Some(at.as_str()))
 }
 
-/// The commit a ref names right now, read directly so it reflects whatever
-/// any fetcher, ours or not, last wrote.
 fn read_ref(repo: &Path, refname: &str) -> Option<String> {
     let output = crate::env::git()
         .args(["rev-parse", "--verify", "--quiet", refname])
@@ -1231,9 +984,6 @@ fn read_ref(repo: &Path, refname: &str) -> Option<String> {
     (output.status.success() && !value.is_empty()).then_some(value)
 }
 
-/// Start the polling floor. Ticks on a fixed cadence regardless of how long any
-/// one origin takes to answer, and each pass runs as its own task so a panic
-/// retires one pass rather than the loop.
 pub(crate) fn spawn_base_branch_poll(orch: &Orchestrator) {
     crate::orchestrator::unlanded_default::register(orch);
     let orch = orch.clone();
@@ -1254,10 +1004,6 @@ pub(crate) fn spawn_base_branch_poll(orch: &Orchestrator) {
     });
 }
 
-/// Start one check per local project with a default branch, each in its own
-/// task: a slow or unreachable origin delays only its own project. A project
-/// whose previous check is still running is skipped this tick; that check's
-/// timeout already records it as failing.
 pub(crate) async fn poll_once(orch: &Orchestrator) {
     let projects =
         match crate::orchestrator::base_advance::load_projects_for_default_reconcile(orch).await {
@@ -1268,8 +1014,6 @@ pub(crate) async fn poll_once(orch: &Orchestrator) {
             }
         };
     for (db, project) in projects {
-        // Its own task and its own in-flight mark: a slow upstream never
-        // delays origin's check below.
         crate::orchestrator::upstream_sync::spawn_settle(orch, &db, &project);
         crate::orchestrator::upstream_sync::spawn_check(orch, &db, &project);
         if !orch.base_branch_sync.begin_poll(&project.id) {
@@ -1318,7 +1062,6 @@ pub(crate) async fn poll_once(orch: &Orchestrator) {
     }
 }
 
-/// Clears a project's poll-in-flight mark however its check ends.
 struct Polling {
     registry: Arc<BaseBranchSyncRegistry>,
     project_id: String,
@@ -1330,8 +1073,6 @@ impl Drop for Polling {
     }
 }
 
-/// Ask origin about every branch in `branches` in one `ls-remote`, and sync
-/// each one the store does not hold.
 pub(crate) async fn poll_project(
     orch: &Orchestrator,
     project_id: &str,
@@ -1352,12 +1093,9 @@ async fn poll_project_within(
     let repo = repo_path.to_path_buf();
     let asked = branches.to_vec();
     let registry = &orch.base_branch_sync;
-    // Stamped before origin is asked: if Cairn publishes one of these branches
-    // while the `ls-remote` is out, its answer is the older observation and
-    // must not replace the publication's tip.
+    // WHY: Stamped before origin is asked, so an ls-remote answered after Cairn's own publication
+    // is ordered behind it.
     let observation = registry.observe();
-    // The subprocess keeps its own, much longer network timeout; this bound is
-    // how long the poll waits before saying the check failed.
     let answer = tokio::time::timeout(
         timeout,
         tokio::task::spawn_blocking(move || {
@@ -1430,15 +1168,6 @@ async fn project_default_branch(orch: &Orchestrator, project_id: &str) -> Option
     .flatten()
 }
 
-// ---------------------------------------------------------------------------
-// The revision label read surfaces render.
-// ---------------------------------------------------------------------------
-
-/// The label naming what a branch-scoped read or run was served from:
-/// `agent/foo@1a2b3c4d committed 12m ago`, and for a branch this module tracks
-/// (the default branch, or a base branch with live work on it), how current the
-/// store's copy of origin is. Computed at read time so the rendered header is a
-/// pure function of the segment's metadata.
 pub async fn revision_label(
     orch: &Orchestrator,
     project_id: &str,
@@ -1466,14 +1195,9 @@ pub async fn revision_label(
     )
 }
 
-/// The origin half of a revision label's inputs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Freshness {
     pub state: Option<BranchSync>,
-    /// Whether the commit the read actually served contains origin's last
-    /// observed tip. Judged on the served commit, not on anything the store
-    /// learned afterwards: a sync landing between resolution and labelling
-    /// must not make the old tree read as current.
     pub served_contains_tip: Option<bool>,
 }
 
@@ -1526,15 +1250,12 @@ pub(crate) fn format_revision_label(
     format!("{coordinate}{committed}{checked}{failing}")
 }
 
-/// Why a store known to be behind origin has not caught up yet.
 fn stale_reason(state: &BranchSync, now: DateTime<Utc>) -> String {
     let since = |at: DateTime<Utc>| (now - at).num_seconds();
     if let Some(started) = state.sync_started_at {
         format!("sync in progress {}", elapsed(since(started)))
     } else if let Some(error) = &state.last_error {
         if is_origin_take_refusal(error) {
-            // Unlike infrastructure excerpts, this names what must be fixed on
-            // origin; truncating it can hide the entries and the remedy.
             return format!("fast-forward refused: {}", error.message);
         }
         let step = match error.phase {
@@ -1555,7 +1276,6 @@ fn short(commit_id: &str) -> &str {
     commit_id.get(..8).unwrap_or(commit_id)
 }
 
-/// A coarse age: `42s`, `12m`, `3h`, `2d`. Clock skew never renders negative.
 fn age(seconds: i64) -> String {
     let seconds = seconds.max(0);
     match seconds {
@@ -1566,7 +1286,6 @@ fn age(seconds: i64) -> String {
     }
 }
 
-/// A running duration, precise while it is short: `40s`, `1m40s`, then coarse.
 fn elapsed(seconds: i64) -> String {
     let seconds = seconds.max(0);
     if (60..3_600).contains(&seconds) && seconds % 60 != 0 {

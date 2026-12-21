@@ -1,5 +1,3 @@
-//! A branch's unresolved conflict is one delivery episode, independent of
-//! observation coordinates and of the owner's resolution session.
 use super::Orchestrator;
 use crate::messages::delivery::{delivery_refusal, system_direct_once_push_key};
 use crate::messages::queued::DeliveryUrgency;
@@ -131,7 +129,6 @@ async fn observe_inner(
     let owner = match owner {
         Some(owner) => owner,
         None => {
-            // The PR producer is authoritative even after it has finished.
             let producer = db
                 .query_opt(
                     "SELECT job_id FROM merge_requests WHERE project_id=?1 AND source_branch=?2
@@ -252,8 +249,6 @@ pub async fn resolved(db: &LocalDb, project_id: &str, branch: &str) -> Result<()
     .map_err(|e| e.to_string())
 }
 
-/// Only callers holding an exact-head clean proof may call this. A cached
-/// clean result for the episode's original conflicting pair cannot close it.
 #[cfg(test)]
 pub(crate) async fn clean(
     _orch: &Orchestrator,
@@ -329,7 +324,6 @@ async fn clean_inner(
     .map_err(|e| e.to_string())
 }
 
-/// Allocate before capturing coordinates, even when their probe is cached.
 pub async fn begin(db: &LocalDb, project_id: &str, branch: &str) -> Result<i64, String> {
     db.write({
         let (project, branch) = (project_id.to_string(), branch.to_string());
@@ -359,27 +353,20 @@ async fn claim(
     ).await? > 0)
 }
 
-/// How far an open episode's notice to the branch's owner has got.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NoticeDelivery {
-    /// The owner's session carried the notice.
     Delivered,
-    /// The notice is queued for the owner and its session was nudged to wake.
     Queued,
-    /// The owner cannot be resumed (cancelled, superseded, a workflow runtime).
     Undeliverable,
-    /// Not yet enqueued; a later observation retries it.
     Pending,
 }
 
-/// The open episode's owner notice, with the reason its delivery recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnerNotice {
     pub(crate) delivery: NoticeDelivery,
     pub(crate) reason: Option<String>,
 }
 
-/// The owner notice of `branch`'s open episode, or `None` when it has none.
 pub(crate) async fn owner_notice(
     db: &LocalDb,
     project_id: &str,
@@ -437,7 +424,6 @@ fn changed(orch: &Orchestrator, project_id: &str, branch: &str) {
     );
 }
 
-/// Called only after the carrying event and its receipt have committed.
 pub(crate) async fn consumed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -460,8 +446,6 @@ pub(crate) async fn consumed(
     }
 }
 
-/// The open-episode check and canonical direct insertion share one transaction:
-/// a close either retires this notice or wins before it can exist.
 pub(super) async fn enqueue_episode(
     db: &LocalDb,
     episode_id: &str,

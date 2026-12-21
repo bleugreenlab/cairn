@@ -1,11 +1,3 @@
-//! Execution read queries, as the rest of the system sees them.
-//!
-//! Everything is `cairn_workflow::queries`, re-exported, except the functions
-//! that hand execution DTOs to a surface. Those are shadowed here so the DTOs
-//! leave carrying their gate census: the predicate vocabulary that renders a
-//! gate lives in this crate, below which an execution can only say that it has
-//! gates, not what they are waiting on.
-
 pub use cairn_workflow::queries::*;
 
 use std::collections::HashMap;
@@ -63,9 +55,6 @@ pub fn get_execution_detail(
     execution_id: &str,
 ) -> Result<ExecutionDetail, String> {
     let mut detail = cairn_workflow::queries::get_execution_detail(db.clone(), execution_id)?;
-    // Read through the census query rather than from `detail.gates`: whether a
-    // gated execution can still start is a fact about its lineage and issue,
-    // which the detail does not carry.
     let mut census = load_census(db, vec![detail.execution.id.clone()])?;
     detail.execution.gate_census = census.remove(&detail.execution.id);
     Ok(detail)
@@ -107,8 +96,6 @@ fn load_census(
     })
 }
 
-/// These are called from synchronous command handlers that may already sit on
-/// a runtime worker, so they cross through the one sync-to-async bridge.
 fn block_on<T, Fut>(future: Fut) -> Result<T, String>
 where
     T: Send + 'static,

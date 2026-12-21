@@ -1,8 +1,5 @@
 pub use cairn_workflow::conditions::*;
 
-/// Execute a checkpoint as a pure verdict in a disposable executor cell. The
-/// job's durable branch coordinate is resolved from the runner store; no process
-/// residence or user checkout participates in identity or execution.
 pub(crate) async fn execute_programmatic_checkpoint(
     orch: &crate::orchestrator::Orchestrator,
     job_id: &str,

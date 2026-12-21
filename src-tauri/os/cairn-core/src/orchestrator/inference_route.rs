@@ -1,30 +1,3 @@
-//! Routing a model request to the cairn-inference deployment that serves it,
-//! loading the model on demand (tenets 1321, 1336).
-//!
-//! A caller's name is turned into the model's real name here
-//! ([`resolve_model`]: a deployment id, profile id or served name names no
-//! model), and every call is then a request to placement
-//! ([`crate::fleet::models::request`]), which sees only the real name and the
-//! verb the call serves: it chooses among the model's deployments whose
-//! profile serves that verb, a loaded one answers on the same pass, and an
-//! unloaded one loads while the caller waits on what its request waits on. A
-//! model is never served by another, nor a verb by a deployment that does not
-//! serve it. Every call counts as demand, which is what keeps a model
-//! in use from looking idle to placement.
-//!
-//! The wait belongs to the caller. A caller with a cancel signal (an agent
-//! turn's interrupt) cancels its request when it stops waiting. A caller with
-//! only a time budget (a completion, a decision) is released when the budget
-//! runs out and leaves its request queued, so the model still loads and a later
-//! call answers (tenet 1168: the caller is released at once, and nothing blocks
-//! on the request). While one of a caller's requests still waits, its next ask
-//! reuses that request instead of queueing another.
-//!
-//! Each engine is measured once per load, when a route to it is first taken or
-//! the catalog is next refreshed ([`EngineMeasure`]): its own context limit from
-//! its model listing and its KV cache from its metrics, which together clamp
-//! the context Cairn advertises for it.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -52,27 +25,18 @@ use crate::fleet::models::{self, RequestHandle};
 use cairn_core_base::storage::run_db_blocking;
 use cairn_fleet::pools::PoolKey;
 
-/// How long one engine probe may take.
 const MEASURE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Where one request for a served model goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Route {
     pub deployment: DeploymentId,
     pub pool: PoolKey,
-    /// The OpenAI-compatible API base of the deployment's head.
     pub api_base: String,
-    /// The name the engine answers to, which every request is sent under.
     pub served_name: String,
-    /// The profile's decision wire, defaulting to OpenAI chat logprobs.
     pub decide_wire: cairn_inference::profile::DecideWire,
     pub decide_measured_by: cairn_models::types::decision::MeasuredBy,
-    /// The context the engine can hold, when it was measured.
     pub context_length: Option<u64>,
-    /// The key the engine requires, which every request to it carries.
     pub api_key: Option<DeploymentApiKey>,
-    /// What cuts every call on this route off when the deployment is
-    /// stopped ([`withdraw`]). Each endpoint built from the route carries it.
     pub withdrawal: Withdrawal,
 }
 
@@ -147,18 +111,11 @@ pub(crate) async fn adapter_host(
     })
 }
 
-/// What one ask found.
 pub(crate) enum Asked {
     Ready(Route),
-    /// The request waits; `said` is what on, in words.
-    Waiting {
-        handle: RequestHandle,
-        said: String,
-    },
+    Waiting { handle: RequestHandle, said: String },
 }
 
-/// The inventory as served: the stored records, with the operator's
-/// declarations (`inference.profiles` in settings) laid over each profile.
 pub async fn served_inventory(orch: &Orchestrator) -> Result<Inventory, String> {
     let mut inventory = load_inventory(&orch.db.local).await?;
     declare(
@@ -168,8 +125,6 @@ pub async fn served_inventory(orch: &Orchestrator) -> Result<Inventory, String> 
     Ok(inventory)
 }
 
-/// Lay each declaration over the profile it names: a declared part replaces
-/// the record's own, and a declaration naming no profile here changes nothing.
 pub(crate) fn declare(
     inventory: &mut Inventory,
     declarations: &BTreeMap<String, InferenceProfileDeclaration>,
@@ -200,8 +155,6 @@ pub(crate) fn declare_profile(
     }
 }
 
-/// The deployments answering now: those the act side holds healthy. One it
-/// has never acted on is probed once, and adopted if it answers.
 async fn healthy_now(orch: &Orchestrator) -> Result<BTreeSet<DeploymentId>, String> {
     Ok(deployment_phases(&orch.db.local)
         .await?
@@ -211,12 +164,8 @@ async fn healthy_now(orch: &Orchestrator) -> Result<BTreeSet<DeploymentId>, Stri
         .collect())
 }
 
-/// Every name served now, each healthy engine measured for its current load.
 pub(crate) async fn served_now(orch: &Orchestrator) -> Result<Vec<ServedModel>, String> {
     let mut inventory = served_inventory(orch).await?;
-    // A generated draft nothing has promoted as it stands is not offered,
-    // whatever deployment its verification wrote: only verification decides
-    // what serves.
     let records = load_inventory(&orch.db.local).await?;
     let unpromoted = super::inference_generate::promotion::Gate::load(&orch.db.local)
         .await?
@@ -252,9 +201,6 @@ pub(crate) async fn served_now(orch: &Orchestrator) -> Result<Vec<ServedModel>, 
     Ok(served::served_models(&inventory, &measures()))
 }
 
-/// The real name of the model a caller's name means: the model's own name,
-/// or a served name, alias, profile or deployment id that resolves to exactly
-/// one model. Placement takes only the real name.
 pub fn resolve_model(inventory: &Inventory, name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
@@ -278,7 +224,6 @@ pub fn resolve_model(inventory: &Inventory, name: &str) -> Result<String, String
     }
 }
 
-/// Whether `deployment`'s profile serves `verb`.
 fn deployment_serves(inventory: &Inventory, deployment: &DeploymentId, verb: VerbKind) -> bool {
     inventory
         .deployments
@@ -291,10 +236,6 @@ fn deployment_serves(inventory: &Inventory, deployment: &DeploymentId, verb: Ver
         })
 }
 
-/// Ask once for `model` to serve `verb`, on behalf of `requester`: placement
-/// routes it only to a deployment whose profile serves `verb`. While one of
-/// the requester's requests for the model still waits on such a deployment,
-/// it is reused.
 pub(crate) async fn ask(
     orch: &Orchestrator,
     model: &str,
@@ -323,7 +264,6 @@ pub(crate) async fn ask(
     answer(orch, &inventory, handle).await
 }
 
-/// Where `handle`'s request stands now: routed once it is ready.
 async fn answer(
     orch: &Orchestrator,
     inventory: &Inventory,
@@ -406,12 +346,6 @@ async fn route(
     })
 }
 
-/// Each deployment's withdrawal: what every route to it carries, and what
-/// stopping it withdraws before the head is asked to stop its server
-/// ([`withdraw`]). A stopping deployment keeps its withdrawn one, so a route
-/// taken while it stops (by a request that was ready just before) is cut off
-/// before it is sent; it gets a fresh one once it is healthy again
-/// ([`renew`]).
 static WITHDRAWALS: Mutex<BTreeMap<DeploymentId, Withdrawal>> = Mutex::new(BTreeMap::new());
 
 fn withdrawals() -> MutexGuard<'static, BTreeMap<DeploymentId, Withdrawal>> {
@@ -424,16 +358,12 @@ fn withdrawal_of(deployment: &DeploymentId) -> Withdrawal {
     withdrawals().entry(deployment.clone()).or_default().clone()
 }
 
-/// Cut off every call to `deployment` and refuse each later one until it is
-/// healthy again; the withdrawal counts the calls whose connections are
-/// still closing.
 pub(crate) fn withdraw(deployment: &DeploymentId) -> Withdrawal {
     let withdrawal = withdrawal_of(deployment);
     withdrawal.withdraw();
     withdrawal
 }
 
-/// `deployment` is healthy: routes to it are no longer cut off.
 pub(crate) fn renew(deployment: &DeploymentId) {
     let mut withdrawals = withdrawals();
     if withdrawals
@@ -444,13 +374,6 @@ pub(crate) fn renew(deployment: &DeploymentId) {
     }
 }
 
-/// Wait until `model` is ready to serve `verb` for `requester`, then say
-/// where to send it.
-///
-/// `budget` bounds the wait (`None` waits until the request is answered or
-/// cancelled), `cancelled` is polled throughout, and `waiting` hears each new
-/// description of what the request waits on. Blocking: call it from a thread
-/// that may block, never from async code.
 pub(crate) fn ready_blocking(
     orch: &Orchestrator,
     model: &str,
@@ -474,10 +397,6 @@ pub(crate) fn ready_blocking(
     )
 }
 
-/// [`ready_blocking`] for profile `profile` of `model` on `pool`, with no
-/// time budget: a generation's trial engine, which placement reserves for
-/// that generation's own `requester`. Every ask is a fresh request, so a
-/// stopped engine loads again like any request.
 pub(crate) fn ready_profile_blocking(
     orch: &Orchestrator,
     model: &str,
@@ -505,8 +424,6 @@ pub(crate) fn ready_profile_blocking(
     )
 }
 
-/// Wait out `first` as `patience` allows, reading its request on the
-/// shared pace and cancelling it when the caller stops waiting.
 fn wait_on<C: Fn() -> bool, W: FnMut(&str)>(
     orch: &Orchestrator,
     first: Asked,
@@ -535,7 +452,6 @@ fn wait_on<C: Fn() -> bool, W: FnMut(&str)>(
     )
 }
 
-/// How often a waiting caller reads its request, and checks its cancel.
 struct Pace {
     poll_every: Duration,
     slice: Duration,
@@ -546,7 +462,6 @@ const PACE: Pace = Pace {
     slice: Duration::from_millis(250),
 };
 
-/// What one caller will put up with.
 struct Patience<'a, C, W> {
     budget: Option<Duration>,
     model: &'a str,
@@ -603,7 +518,6 @@ fn wait<C: Fn() -> bool, W: FnMut(&str)>(
     }
 }
 
-/// One engine's measure, and the load it was taken during.
 struct Measured {
     load: Option<Ms>,
     api_base: String,
@@ -616,7 +530,6 @@ fn measured_table() -> MutexGuard<'static, BTreeMap<DeploymentId, Measured>> {
     MEASURED.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// Every engine measure taken for a load that is still running.
 pub(crate) fn measures() -> BTreeMap<DeploymentId, EngineMeasure> {
     measured_table()
         .iter()
@@ -624,13 +537,10 @@ pub(crate) fn measures() -> BTreeMap<DeploymentId, EngineMeasure> {
         .collect()
 }
 
-/// Forget `deployment`'s measure: it is not loaded, so its next load is
-/// measured afresh.
 fn forget(deployment: &DeploymentId) {
     measured_table().remove(deployment);
 }
 
-/// `deployment`'s measure for `load`, probing the engine the first time.
 async fn measure(
     deployment: &Deployment,
     address: &str,
@@ -647,8 +557,6 @@ async fn measure(
         return known;
     }
     let (measure, answered) = probe(deployment, address, key, served_name).await;
-    // An engine that did not answer at all is measured again next time
-    // rather than recorded as having no limits.
     if answered {
         measured_table().insert(
             deployment.id.clone(),
@@ -662,8 +570,6 @@ async fn measure(
     measure
 }
 
-/// Read the engine's own model listing and metrics, and whether it answered
-/// either.
 async fn probe(
     deployment: &Deployment,
     address: &str,
@@ -763,8 +669,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Wait on `first` as an uncancelled caller does, each later read of its
-    /// request answered by `polls`, at a pace a test can wait for.
     pub(crate) fn waited_for(
         first: Asked,
         heard: &RefCell<Vec<String>>,
@@ -778,8 +682,6 @@ pub(crate) mod tests {
     #[test]
     fn a_loaded_model_answers_without_waiting() {
         let heard = RefCell::new(Vec::new());
-        // Routes compare their withdrawal by identity, so the expected route
-        // must be the very one handed in, not a second `ready()`.
         let expected = ready();
         let route = wait(
             Asked::Ready(expected.clone()),
@@ -813,7 +715,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(route.served_name, "deepseek-v4-flash-vision-exp");
-        // Each new description is heard once.
         assert_eq!(*heard.borrow(), ["builds draining", "loading"]);
     }
 

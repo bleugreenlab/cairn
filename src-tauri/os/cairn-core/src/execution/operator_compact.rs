@@ -1,25 +1,3 @@
-//! The operator's Compact action, idle or cold.
-//!
-//! Compact is always available. On a job with nothing live it is the ordinary
-//! digest reseed ([`crate::execution::jobs::resume_job_from_digest`]), unchanged.
-//! On a job that has live work — a turn that is not terminal, a run serving one,
-//! a parked durable wait, a pending permission or question — it is the
-//! operator's cold reset: everything live is torn down with a typed
-//! `operator_compact` cause, the session is closed with one boundary in the
-//! same transaction as the close, and the job continues on a fresh session
-//! seeded from its digest, carrying whatever was queued for it.
-//!
-//! "Live" is read from durable rows, not from a label. The point of this path
-//! is that a turn marked `running` may have nothing behind it, and the operator
-//! still needs a way out; so the cold path never asks whether the work is
-//! *really* live, it ends all of it.
-//!
-//! The whole cold path runs under the job's launch lock, held from the first
-//! teardown step through the successor's launch, so no racing message, wait
-//! resolver, or answer can resume the old session natively in between. Every
-//! load-bearing step returns its error; each is idempotent, so a Compact that
-//! failed part way can simply be pressed again.
-
 use crate::agent_process::process::{GoalPause, PauseIntent};
 use crate::authorization::handoff::{HandBackPolicy, Withdrawal};
 use crate::models::Run;
@@ -34,27 +12,20 @@ use cairn_db::turso::params;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
-/// How long Compact waits for a launch already holding this job's launch lock.
-///
-/// A launch that holds the lock longer than this is itself wedged, and Compact
-/// cannot preempt it: it says so rather than hanging the operator's click.
 const LAUNCH_LOCK_PATIENCE: Duration = Duration::from_secs(10);
 
-/// A non-terminal turn of the job or one of its sub-agent jobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveTurn {
     pub id: String,
     pub run_id: Option<String>,
 }
 
-/// A `starting`/`live` run serving a non-terminal turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveRun {
     pub id: String,
     pub job_id: String,
 }
 
-/// A permission request still waiting for its answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPermission {
     pub id: String,
@@ -63,13 +34,8 @@ pub struct PendingPermission {
     pub turn_id: Option<String>,
 }
 
-/// Everything live under a job and its sub-agent jobs, read from durable rows.
-///
-/// A warm-parked idle process is deliberately not live work: it serves no turn,
-/// and the idle reseed already ends it when it rotates.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LiveWork {
-    /// The job first, then its descendants. Context, not live work.
     pub jobs: Vec<String>,
     pub turns: Vec<LiveTurn>,
     pub runs: Vec<LiveRun>,
@@ -78,7 +44,6 @@ pub struct LiveWork {
     pub questions: Vec<String>,
 }
 
-/// The live work a Compact would tear down, as the confirmation reads it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveWorkCounts {
@@ -90,9 +55,6 @@ pub struct LiveWorkCounts {
 }
 
 impl LiveWork {
-    /// Read the job's live work. A database error is returned, never read as
-    /// "nothing live": misreading it would send a stuck job down the idle path,
-    /// which refuses exactly the jobs this exists for.
     pub async fn for_job(db: &LocalDb, job_id: &str) -> Result<Self, String> {
         let root = job_id.to_string();
         let descendants = db
@@ -189,9 +151,6 @@ impl LiveWork {
             .await
             .map_err(read("pending permissions"))?,
         );
-        // A non-blocking question belongs to the job, not to the session
-        // being killed: it stays open, and its answer reaches the successor
-        // session through the queue.
         self.questions.extend(
             db.query_all(
                 "SELECT p.id FROM prompts p
@@ -227,7 +186,6 @@ impl LiveWork {
     }
 }
 
-/// Read a job's live work from a synchronous caller.
 pub fn live_work_for_job(orch: &Orchestrator, job_id: &str) -> Result<LiveWork, String> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
@@ -239,7 +197,6 @@ pub fn live_work_for_job(orch: &Orchestrator, job_id: &str) -> Result<LiveWork, 
     })
 }
 
-/// What a cold Compact tore down, as written to the old session's transcript.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OperatorCompactReport {
@@ -249,9 +206,6 @@ pub struct OperatorCompactReport {
     pub permissions_withdrawn: usize,
     pub questions_withdrawn: usize,
     pub waits_abandoned: usize,
-    /// Live provider processes whose native goal could not be paused before
-    /// teardown. Not fatal: the process is killed regardless, and the turn
-    /// re-sweep after the kill settles anything that started in the gap.
     pub goal_pause_failures: usize,
 }
 
@@ -272,45 +226,25 @@ impl OperatorCompactReport {
     }
 }
 
-/// The result of an operator Compact.
 #[derive(Debug)]
 pub struct OperatorCompactOutcome {
-    /// The run serving the successor session (or the idle reseed's run).
     pub run: Run,
-    /// What the cold path tore down; `None` for an idle Compact.
     pub report: Option<OperatorCompactReport>,
-    /// A post-teardown bookkeeping step failed: the `system:operator_compact`
-    /// record could not be written, or a job's status could not be re-derived.
-    /// The reset itself completed; this is reported so the gap is visible,
-    /// never used to abort a reset whose teardown already happened.
     pub diagnostic_error: Option<String>,
 }
 
-/// Whether the operator has consented to the cold path.
-///
-/// The cold path kills a running session, so it never runs on the strength of
-/// a client-side guess about whether the job is live. A Compact without consent
-/// that finds live work does nothing and returns the work it found, for the
-/// operator to confirm against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColdCompact {
-    /// Compact only if the job is idle; otherwise ask.
     Unconfirmed,
-    /// The operator confirmed tearing down live work.
     Confirmed,
 }
 
-/// What pressing Compact did.
 #[derive(Debug)]
 pub enum CompactResult {
-    /// The job had live work and the cold path was not confirmed. Nothing was
-    /// touched; these are the counts to confirm against.
     ConfirmationRequired(LiveWorkCounts),
-    /// The job continued on a fresh session.
     Compacted(Box<OperatorCompactOutcome>),
 }
 
-/// The operator pressed Compact on `job_id`.
 pub fn compact_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -355,22 +289,15 @@ pub fn compact_job_attributed(
 
     let lock = orch.job_launch_lock(job_id);
     let guard = acquire_launch_lock(&lock, job_id)?;
-    // Re-read under the lock: whatever was live may have finished while this
-    // waited, and an idle job takes the idle path.
     let live = live_work_for_job(orch, job_id)?;
     if live.is_empty() {
         drop(guard);
         return idle(identity_override);
     }
-    // Revalidated under the lock: nothing may be torn down for a reset whose
-    // successor launch would refuse.
     crate::execution::jobs::replacement::refuse_unproven_correction_context(&db, job_id)?;
 
     refuse_claimed_turns(orch, &live)?;
 
-    // Everything the bookkeeping after the kill needs is read now. Past the
-    // kill, only the successor's own launch may fail the call: a read failing
-    // there would leave the job torn down with no successor.
     let old_session_id = db_text(
         &db,
         "SELECT current_session_id FROM jobs WHERE id = ?1",
@@ -389,8 +316,6 @@ pub fn compact_job_attributed(
     }
     let report = tear_down(orch, &db, job_id, live)?;
 
-    // From here to the launch is bookkeeping: each failure is logged and
-    // reported, never allowed to strand a torn-down job without its successor.
     let mut diagnostics = Vec::new();
     let recorded = match anchor.as_ref() {
         Some(anchor) => record_teardown(orch, anchor, old_session_id.as_deref(), &report).err(),
@@ -402,8 +327,6 @@ pub fn compact_job_attributed(
         ));
     }
 
-    // Job status is derived, never written: re-derive every job the teardown
-    // touched, sub-agents first, so none is left reading `running`.
     for job in &touched_jobs {
         if let Err(error) = crate::execution::advancement::recompute_job(orch, job) {
             diagnostics.push(format!("could not re-derive job {job}: {error}"));
@@ -429,7 +352,6 @@ pub fn compact_job_attributed(
     })))
 }
 
-/// Write the `system:operator_compact` record of what the teardown ended.
 fn record_teardown(
     orch: &Orchestrator,
     anchor: &crate::execution::jobs::OperatorBoundary,
@@ -470,16 +392,11 @@ fn db_text(db: &Arc<LocalDb>, sql: &'static str, arg: &str) -> Result<Option<Str
     })
 }
 
-/// Refuse a Compact the successor launch would refuse anyway, before anything
-/// is torn down: tearing a session down and then failing to replace it would
-/// leave the operator worse off than the stuck state they started from.
 fn refuse_before_teardown(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
     job_id: &str,
 ) -> Result<(), String> {
-    // Before the generic digest preview below, which would compose a seed this
-    // context cannot safely use.
     crate::execution::jobs::replacement::refuse_unproven_correction_context(db, job_id)?;
     if crate::threads::is_dormant_thread_session_sync(db, job_id) {
         return Err(crate::threads::dormant_thread_refusal());
@@ -493,7 +410,6 @@ fn refuse_before_teardown(
     if status.as_deref() != Some("open") {
         return Err("This job has no open agent session to compact.".to_string());
     }
-    // The digest must compose, or there is nothing to reseed from.
     crate::execution::jobs::preview_job_digest(orch, job_id).map(|_| ())
 }
 
@@ -505,8 +421,6 @@ fn acquire_launch_lock<'a>(
     loop {
         match lock.try_lock() {
             Ok(guard) => return Ok(guard),
-            // What the lock guards is durable rows the teardown re-reads, so
-            // an earlier panic is recovered from, as the launch funnel does.
             Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -524,8 +438,6 @@ fn acquire_launch_lock<'a>(
     }
 }
 
-/// End everything live under `job_id`, in the order the contract requires:
-/// nothing about the successor happens until all of this is done.
 fn tear_down(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -535,12 +447,6 @@ fn tear_down(
     refuse_claimed_turns(orch, &live)?;
     let mut report = OperatorCompactReport::default();
 
-    // The job's in-flight turn-end check wave is deliberately left running. It
-    // is a pure verdict on a sealed commit, keyed on the job rather than the
-    // session, so the rebuilt session reads its verdict when it lands.
-
-    // Every process this Compact will kill: the job's own live runs, warm or
-    // not, and each sub-agent run serving a turn.
     let mut doomed = job_runs(db, job_id)?;
     for run in &live.runs {
         if !doomed.iter().any(|known| known.id == run.id) {
@@ -548,9 +454,9 @@ fn tear_down(
         }
     }
 
-    // Fence native goal continuation first. Settling a Codex turn while its
-    // process lives would leave the app-server idle under an active goal, which
-    // admits a continuation turn in the gap before the kill.
+    // WHY: fence native goal continuation first: settling a Codex turn while its
+    // process lives leaves the app-server idle under an active goal, which admits
+    // a continuation turn in the gap before the kill.
     for run in &doomed {
         if let Err(error) = crate::backends::stdin::pause_goal_for_durable_wait(
             &orch.process_state,
@@ -570,7 +476,6 @@ fn tear_down(
     #[cfg(any(test, feature = "test-utils"))]
     test_hooks::after_settle(orch, job_id);
 
-    // Sub-agents first, so no child outlives the parent it reports to.
     doomed.sort_by_key(|run| run.job_id == job_id);
     for run in &doomed {
         kill_session_with_reason_launch_locked(
@@ -584,9 +489,6 @@ fn tear_down(
         report.runs_killed += 1;
     }
 
-    // After the kill, so a batch dispatched in the final moments is caught too.
-    // The cause ends only the session's run batches: a check lane at either
-    // cadence is a verdict on a commit, not the session's own work.
     for job in &live.jobs {
         report.batches_cancelled += orch.fleet.cancel_job_requests(
             job,
@@ -594,9 +496,6 @@ fn tear_down(
         );
     }
 
-    // Anything that went live between the first sweep and the kill — a goal
-    // turn admitted in the gap, an ask raised by a call already in flight — is
-    // ended the same way. Nothing non-terminal may reach the rotation.
     let after = live_work_for_job(orch, job_id)?;
     if !after.is_empty() {
         refuse_claimed_turns(orch, &after)?;
@@ -638,9 +537,6 @@ fn refuse_claimed_turns(orch: &Orchestrator, live: &LiveWork) -> Result<(), Stri
     Ok(())
 }
 
-/// Withdraw asks, abandon waits, then settle turns — in that order: a
-/// withdrawn permission can hand an outer run-batch wait back, which the
-/// abandonment that follows must then see.
 fn settle_asks_and_turns(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -757,7 +653,6 @@ fn settle_asks_and_turns(
     Ok(())
 }
 
-/// The job's own `starting`/`live` runs, whether or not they serve a turn.
 fn job_runs(db: &Arc<LocalDb>, job_id: &str) -> Result<Vec<LiveRun>, String> {
     let db = db.clone();
     let job_id = job_id.to_string();
@@ -777,8 +672,6 @@ fn job_runs(db: &Arc<LocalDb>, job_id: &str) -> Result<Vec<LiveRun>, String> {
     })
 }
 
-/// Where the compaction's boundary and its record go: the job's newest run,
-/// at that run's newest turn. `None` for a job that has never run.
 fn boundary_anchor(
     db: &Arc<LocalDb>,
     job_id: &str,
@@ -802,7 +695,6 @@ fn boundary_anchor(
     }))
 }
 
-/// Seams for tests that must act at an exact point inside the teardown.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_hooks {
     use crate::orchestrator::Orchestrator;
@@ -813,9 +705,6 @@ pub mod test_hooks {
     pub type FailureHook = Box<dyn Fn(&Orchestrator) -> Option<String> + Send + Sync>;
     pub static RECORD_FAILURE: Mutex<Option<FailureHook>> = Mutex::new(None);
 
-    /// Fail the teardown record with whatever `hook` returns, standing in for
-    /// a database failure after the kill. Like [`set_after_settle`], a hook
-    /// must answer `None` for an orchestrator that is not its own.
     pub fn set_record_failure(hook: Option<FailureHook>) {
         *RECORD_FAILURE.lock().unwrap_or_else(|p| p.into_inner()) = hook;
     }
@@ -828,9 +717,6 @@ pub mod test_hooks {
             .and_then(|hook| hook(orch))
     }
 
-    /// Run `hook` after the first settle and before any process is killed:
-    /// the window in which a provider could still start a turn. Tests share
-    /// one process, so a hook must check that the orchestrator is its own.
     pub fn set_after_settle(hook: Option<Hook>) {
         *AFTER_SETTLE.lock().unwrap_or_else(|p| p.into_inner()) = hook;
     }
@@ -846,8 +732,6 @@ pub mod test_hooks {
     }
 }
 
-/// Descendants before the job itself, so a parent's derivation sees its
-/// children already settled.
 fn live_jobs_bottom_up(jobs: &[String]) -> Vec<String> {
     jobs.iter().rev().cloned().collect()
 }
@@ -970,10 +854,6 @@ mod tests {
         drop(guard);
     }
 
-    /// A cold Compact of a job whose current session holds a correction's
-    /// context no model has answered refuses before touching anything: its
-    /// successor could not carry that context safely, and a teardown without a
-    /// successor strands the job.
     #[tokio::test]
     async fn compact_refuses_an_unproven_correction_context_before_touching_live_work() {
         let db = seeded(
@@ -1018,8 +898,6 @@ mod tests {
                 crate::agent_process::process::RunHandle::test_handle(Some("s1"), Some("job")),
             )
             .unwrap();
-        // Head, session, the live turn and run, the history revision, and
-        // everything a teardown or a successor would add.
         const SNAPSHOT: &str =
             "SELECT j.current_session_id || '|' || j.current_turn_id || '|' || t.state
                 || '|' || r.status || '|' || COALESCE(r.exit_reason, '-') || '|' || h.revision
@@ -1047,8 +925,6 @@ mod tests {
         );
     }
 
-    /// A warm process parked between turns serves nothing: Compact on it is
-    /// the ordinary idle reseed, not a teardown.
     #[tokio::test]
     async fn a_warm_idle_process_is_not_live_work() {
         let db = seeded(
@@ -1067,8 +943,6 @@ mod tests {
         assert_eq!(work.jobs, vec!["job".to_string()]);
     }
 
-    /// A turn yielded on a pending question is exactly the stuck state Compact
-    /// must be able to clear, so it is live work, with its run and its ask.
     #[tokio::test]
     async fn a_yielded_turn_with_a_pending_ask_is_live_work() {
         let db = seeded(
@@ -1140,7 +1014,6 @@ mod tests {
         );
     }
 
-    /// A withdrawn question is no longer waiting on anyone.
     #[tokio::test]
     async fn a_withdrawn_question_is_not_live_work() {
         let db = seeded(

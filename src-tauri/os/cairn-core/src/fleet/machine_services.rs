@@ -1,29 +1,17 @@
-//! Which pack artifacts the runner serves a machine: the third family on the
-//! executor artifact pull, beside the executor and its tools.
-
 use cairn_common::executor_protocol::MachineServiceArtifact;
 use cairn_config::fleet::MachineServiceKey;
 
 use crate::orchestrator::Orchestrator;
 use cairn_fleet::project_services::declaration::{Placement, ServicePackage};
 
-/// Start every selected machine service the runner can, at runner start. Each
-/// cell's own probe then keeps it in step with its machine's comings and goings.
 pub fn start(orch: &Orchestrator) {
     crate::project_services::supervisor::machine::spawn_apply(orch, "runner start");
 }
 
-/// Bring machine services in step after a write that changed which machine
-/// names exist (a rename moves a machine's selections, a removal drops them),
-/// so the old name's cells drain and the new name's start.
 pub fn reapply(orch: &Orchestrator, reason: &'static str) {
     crate::project_services::supervisor::machine::spawn_apply(orch, reason);
 }
 
-/// The artifacts `executor_name` is served for `target`, with each `url` the
-/// pack's upstream one: every per-machine service the fleet row selects there,
-/// and every fleet service, unless the row overrides it there. A service whose
-/// pack ships nothing for `target` is left out, and status says why.
 pub fn wanted_artifacts(
     orch: &Orchestrator,
     executor_name: &str,
@@ -43,7 +31,6 @@ pub fn wanted_artifacts(
                 return None;
             }
             let package = declared.package.ok()?;
-            // A fleet key's row entry is an override, served by the arm below.
             if package.declaration.placement == Placement::Fleet {
                 return None;
             }
@@ -62,8 +49,6 @@ pub fn wanted_artifacts(
     wanted
 }
 
-/// What a machine on `target` is served to install `key`, if its pack ships
-/// anything there.
 fn artifact_for(
     key: &MachineServiceKey,
     package: &ServicePackage,

@@ -1,22 +1,7 @@
-//! Shared terminal address and owner resolution for reads, waits, and wakes.
-//!
-//! Reads, `run {waitFor:{kind:"terminal"}}`, and `kind:"terminal"` wake
-//! subscriptions must agree on the terminal a canonical address names. The scope written in the ref is the scope searched, and nothing falls
-//! back to another: a project terminal URI names a project-owned row, a node or
-//! task terminal URI names that job's row, and only the caller-relative forms
-//! (`cairn:~/terminal/<slug>` and a bare slug) name the caller's own terminals.
-//!
-//! Slugs are unique only within one owner. A lookup by slug alone against the
-//! caller's job therefore cannot see a project terminal at all, and when the
-//! caller happens to own a same-slug terminal it binds that one instead and
-//! reports success on a different process's output.
-
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::{self as uri, CairnResource};
 
-/// The owner a terminal row is keyed by in `job_terminals`: a job, or a project
-/// (`job_id` NULL).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum TerminalOwner {
@@ -24,20 +9,14 @@ pub enum TerminalOwner {
     Project { project_id: String },
 }
 
-/// What a stop request found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopOutcome {
-    /// The process was asked to stop. Its exit arrives as the executor's own
-    /// exit event, which finalizes the row like any other end.
     Stopped,
-    /// The terminal had already ended; there was nothing to stop.
     AlreadyEnded,
 }
 
-/// The agent a ref is resolved for: what its caller-relative forms mean.
 pub struct TerminalCaller<'a> {
     pub job_id: &'a str,
-    /// The caller's canonical home: a node, task, thread, or thread-task URI.
     pub home: &'a str,
     pub project_key: &'a str,
 }
@@ -58,20 +37,15 @@ impl TerminalCaller<'_> {
     }
 }
 
-/// One terminal, as a ref named it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedTerminal {
     pub owner: TerminalOwner,
     pub slug: String,
-    /// The terminal's canonical URI. Exit and output wakes are routed by this
-    /// exact string, so it must be the URI the terminal was created under.
     pub uri: String,
 }
 
-/// The ref forms a terminal wait or wake accepts, for refusals to name.
 pub const TERMINAL_REF_FORMS: &str = "`cairn:~/terminal/<slug>` or a bare slug for this agent's own terminal, `cairn:@/terminal/<slug>` for a project terminal, or a canonical node, task, or project terminal URI";
 
-/// The project key of an agent home. Every home is `cairn://p/<key>/...`.
 pub fn project_key_of_home(home: &str) -> Result<String, String> {
     home.strip_prefix("cairn://p/")
         .and_then(|rest| rest.split('/').next())
@@ -80,8 +54,6 @@ pub fn project_key_of_home(home: &str) -> Result<String, String> {
         .ok_or_else(|| format!("agent home {home} names no project"))
 }
 
-/// Resolve a terminal ref to the owner and slug it names, without checking that
-/// the terminal exists; [`terminal_not_found`] words that refusal.
 pub async fn resolve_terminal_ref(
     db: &LocalDb,
     caller: &TerminalCaller<'_>,
@@ -102,8 +74,6 @@ pub async fn resolve_terminal_ref(
         Some(rest) => format!("{}/{rest}", uri::build_project_uri(caller.project_key)),
         None => uri::canonicalize_uri_identity(address),
     };
-    // The caller's own terminal spelled canonically. Matched before parsing
-    // because a thread home's terminals have no parsed resource form.
     if let Some(slug) = canonical.strip_prefix(&caller.own_terminal_uri("")) {
         return slug_of(reference, slug).map(|slug| caller.own(slug));
     }
@@ -139,7 +109,6 @@ fn slug_of<'a>(reference: &str, slug: &'a str) -> Result<&'a str, String> {
     Ok(slug)
 }
 
-/// Parse every terminal address recognized by reads, including thread descendants.
 pub fn terminal_resource(address: &str) -> Option<CairnResource> {
     let resource = uri::delegate_thread_descendant(uri::parse_uri(address)?).ok()?;
     match resource {
@@ -150,9 +119,6 @@ pub fn terminal_resource(address: &str) -> Option<CairnResource> {
     }
 }
 
-/// Resolve the owner identically for reads, waits, and wake subscriptions.
-/// An absent owner is distinct from a database failure, so reads can retain
-/// their scope-specific not-found diagnostics.
 pub async fn terminal_owner(
     db: &LocalDb,
     resource: &CairnResource,
@@ -165,7 +131,6 @@ pub async fn terminal_owner(
     .await
 }
 
-/// [`terminal_owner`] on the caller's connection.
 pub(crate) async fn terminal_owner_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     resource: &CairnResource,
@@ -213,10 +178,6 @@ pub(crate) async fn terminal_owner_conn(
     )
 }
 
-/// Whether the terminal at canonical `uri` is still live (running, recovering,
-/// closing), so an exit or output wake held on it can still fire. The exit
-/// reconciler's rule: a terminal whose row reads `exited`, or that has no row
-/// or owner at all, owes its subscribers nothing more.
 pub(crate) async fn terminal_is_live_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     uri: &str,
@@ -306,8 +267,6 @@ async fn project_id_for_key_conn(
     rows.next().await?.map(|row| row.text(0)).transpose()
 }
 
-/// The slugs one owner holds, for a refusal that shows what the searched scope
-/// does contain.
 pub async fn owner_slugs(db: &LocalDb, owner: &TerminalOwner) -> DbResult<Vec<String>> {
     let owner = owner.clone();
     db.read(|conn| {
@@ -342,10 +301,6 @@ pub async fn owner_slugs(db: &LocalDb, owner: &TerminalOwner) -> DbResult<Vec<St
     .await
 }
 
-/// The refusal for a ref whose terminal does not exist. It names the scope that
-/// was searched, and any same-slug terminal in the other scope the caller could
-/// have meant by that slug, because "not found" is otherwise true of the query
-/// and false of the world.
 pub async fn terminal_not_found(
     db: &LocalDb,
     caller: &TerminalCaller<'_>,
@@ -414,30 +369,18 @@ pub async fn terminal_not_found(
     message
 }
 
-/// A job-owned terminal row, loaded for terminal-exit wake subscribe validation
-/// and the already-exited immediate-fire path.
 pub struct TerminalWakeRow {
     pub status: String,
     pub exit_code: Option<i32>,
     pub created_at: i64,
     pub exited_at: Option<i64>,
     pub output_tail: Option<String>,
-    /// The live PTY session id, used to reach the session's in-memory output
-    /// buffer and phrase-watcher registry when subscribing an output wake.
     pub session_id: Option<String>,
-    /// Why the terminal ended, when its exit code cannot say: set only for a
-    /// terminal Cairn settled after proving its process gone.
     pub exit_reason: Option<String>,
-    /// When Cairn lost sight of the terminal's process, if it is or was in
-    /// recovery: where its run clock stops.
     pub lost_at: Option<i64>,
-    /// The row's id, which its retained capture record is found by.
     pub terminal_id: Option<String>,
 }
 
-/// Look up the terminal one owner holds under `slug`, for a wake subscription or
-/// a `waitFor`. The owner is the whole scope: a job row never answers for a
-/// project, nor a project row for a job.
 pub async fn lookup_terminal_for_wake(
     db: &LocalDb,
     owner: &TerminalOwner,
@@ -517,9 +460,6 @@ async fn terminal_wake_row_from_rows(
     }))
 }
 
-/// How long a terminal ran, as its exit wake and a read state it: to its exit,
-/// or, for a terminal Cairn lost and has not settled, to the moment of loss.
-/// The clock never runs on through a recovery window.
 pub fn terminal_runtime_secs(
     created_at: i64,
     exited_at: Option<i64>,
@@ -529,8 +469,6 @@ pub fn terminal_runtime_secs(
     (exited_at.or(lost_at).unwrap_or(now) - created_at).max(0)
 }
 
-/// The machine a live terminal session runs on, by the name an operator uses.
-/// `None` for a session with no executor-hosted lease or an unrouted one.
 pub fn terminal_machine_name(
     orch: &crate::orchestrator::Orchestrator,
     session_id: &str,
@@ -555,11 +493,6 @@ mod tests {
 
     const HOME: &str = "cairn://p/cairn/7/1/builder";
 
-    /// A node that owns a terminal slugged `dev`, beside a project terminal
-    /// slugged `dev`, beside another node that also owns a `dev`. This is the
-    /// state an agent reaches by following the dev-build skill in order: it
-    /// tries a node terminal, learns it is on the wrong platform, and switches
-    /// to the project terminal.
     async fn seed_same_slug_scopes(name: &str) -> LocalDb {
         let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(
@@ -655,7 +588,6 @@ mod tests {
             );
         }
 
-        // Another node's terminal is that node's, not the caller's.
         let other = resolve_terminal_ref(&db, &caller, "cairn://p/cairn/8/1/builder/terminal/dev")
             .await
             .unwrap();

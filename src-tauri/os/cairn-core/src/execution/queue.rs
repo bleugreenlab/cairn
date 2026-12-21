@@ -1,56 +1,5 @@
-//! The run queue: the one authority on whether an issue execution runs.
-//!
-//! Each runner keeps one ordered list (`run_queue`, in its private database)
-//! of every issue execution it wants to run, across all of its projects. An
-//! execution joins at the end when it becomes runnable (filed with no `after:`
-//! gate, or its last gate released) and leaves only when it stops being live:
-//! superseded, withdrawn, or its issue merged or closed. Starting to run, and
-//! finishing its recipe, do not remove it.
-//!
-//! Stored rank is durable priority, not seat order. The pure workflow decision
-//! orders eligible rows in stable bands: incumbents with machine work and
-//! authorized ready move claims, other incumbents, then the ordinary backlog.
-//! The first entries, up to the fleet cap, hold the seats. Threads use
-//! `after:` gates, not their own seat limit.
-//!
-//! Waking changes what an execution is doing, not whether it can claim an
-//! occupied seat. A seated waiter keeps its seat; an unseated waiter waits
-//! for a vacancy by durable rank. An explicit ready move inside the line
-//! can take the lowest waiting incumbent's seat, or the lowest working
-//! incumbent's if no waiter is seated. A cap reduction uses the same order.
-//!
-//! An unseated waiter has no machine work to stop. Displaced running work
-//! yields at a safe tool boundary and keeps its session warm; a batch
-//! already started runs to completion and keeps its result. An operator's
-//! addressed turn runs wherever it is and is not displaced.
-//!
-//! What a reader sees is never the stored rank: a seated entry shows its seat
-//! against the fleet cap, whatever it waits on (`running 4/25`,
-//! `waiting on review 2/25`), a wanting entry below the line
-//! its place in the one line (`queued 3`), and any other entry below the line
-//! only what it waits on ([`QueueItem::state`]).
-//!
-//! Park is the only way out short of resolution: a parked row stays stored
-//! (so nothing re-adds it) but takes no rank, and its running work is
-//! displaced like any entry without a seat. Unpark returns it to the end.
-//!
-//! Every change to the list ends in [`settle`], which reads the list, decides,
-//! and acts. The same pass runs at startup and on the gate sweep's cadence, so
-//! a restart reproduces seats from committed membership, priority, and activity.
-//!
-//! Above the seats, a paced grant ([`super::pacing`]) may let report-shaped
-//! work run on a subscription account behind pace on its weekly window. A
-//! grant is decided after the seats and never changes them: `runs`, ranks,
-//! moves and seat epochs know nothing of it. A granted entry is resumed and
-//! not displaced like a seated one, and shows as paced, not queued.
-//!
-//! A settle pass also derives demand and exact endorsement support ([`demand`]).
-//! Each entry records both facts, and movable waiting entries go by descending
-//! (demand, support) before the pass decides. Seats, parks and pins never move for it.
-
 pub mod demand;
 
-/// Derived facts are not value-placement reasons.
 pub const FACT_SCORERS: [&str; 3] = ["demand", "endorsement", "head_of_line"];
 
 use std::collections::{HashMap, HashSet};
@@ -64,44 +13,32 @@ use serde::Serialize;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
-/// Serializes every read-decide-write of the list on this runner. Held only
-/// while the list is read and rewritten, never while acting on a decision.
 static QUEUE_LOCK: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// Runs a fixture's hand-written list state under [`QUEUE_LOCK`], so a pass
-/// spawned elsewhere (a cap change settles) sees all of it or none of it
-/// rather than reading the list before the writes and the facts after.
 #[cfg(test)]
 pub(crate) async fn seeded_under_lock<T>(seed: impl std::future::Future<Output = T>) -> T {
     let _guard = QUEUE_LOCK.lock().await;
     seed.await
 }
 
-/// One stored row of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredRow {
     pub execution_id: String,
     pub issue_id: String,
     pub rank: i64,
     pub parked: bool,
-    /// Last committed seat; -1 marks a row present at the legacy migration.
     pub seat_place: i64,
     pub move_intent: bool,
     pub admitted_at: Option<i64>,
     pub external_wait: Option<String>,
     pub observed_group: Option<String>,
-    /// Distinct other threads whose held work waits on this entry's issue, as
-    /// the last settle derived it: its fact tier.
     pub demand: u32,
     pub support: super::placement::endorsement::Support,
     pub endorsed_by: Vec<String>,
-    /// Why the entry leads the line, as the last settle derived it.
     pub head_of_line: Option<super::placement::head_of_line::HeadOfLine>,
 }
 
 impl StoredRow {
-    /// The entry's fact tier: the one ordering definition the facts step,
-    /// the placement projection and reinsertion all use.
     pub fn fact_tier(&self) -> super::placement::projection::FactTier {
         super::placement::projection::FactTier {
             head: self.head_of_line.is_some(),
@@ -111,49 +48,36 @@ impl StoredRow {
     }
 }
 
-/// What the owning database says about one execution on this runner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionFact {
     pub project_id: String,
     pub issue_id: String,
     pub thread_id: Option<String>,
-    /// Runnable and not yet in the list: it joins at the end.
     pub joinable: bool,
-    /// When it became runnable, which orders a batch of joiners.
     pub since: i64,
     pub activity: Activity,
     pub external_wait: Option<&'static str>,
 }
 
-/// Where an entry is, and whether it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueItem {
     pub execution_id: String,
     pub issue_id: String,
     pub thread_id: Option<String>,
-    /// One-based index in the stored order, the key a move addresses; `None`
-    /// when parked. Not shown: it counts entries that take no room.
     pub rank: Option<usize>,
-    /// Holds a seat.
     pub runs: bool,
-    /// Runs above the seats on a paced grant ([`super::pacing`]); never
-    /// together with `runs`.
     pub paced: bool,
     pub parked: bool,
     pub activity: Activity,
     pub external_wait: Option<&'static str>,
-    /// Its seat against the fleet cap, or its place in line below the line; `None` when parked, or below the line with no work due.
     pub place: Option<QueuePlace>,
 }
 
-/// [`Place`] as the queue's readers receive it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum QueuePlace {
-    /// Seated: `place` of the fleet cap's `of` seats.
     Seat { place: usize, of: usize },
-    /// Below the line and wanting a seat: `place` in the one line.
     Line { place: usize },
 }
 
@@ -167,7 +91,6 @@ impl From<Place> for QueuePlace {
 }
 
 impl QueueItem {
-    /// Its place among those held for room, when it is held.
     pub fn in_line(&self) -> Option<usize> {
         match self.place {
             Some(QueuePlace::Line { place }) => Some(place),
@@ -175,13 +98,10 @@ impl QueueItem {
         }
     }
 
-    /// Its place in line said in words, for replies that also print its list
-    /// position: `13th in line for a seat`. `None` when it is not in line.
     pub fn in_line_phrase(&self) -> Option<String> {
         self.in_line().map(in_line_phrase)
     }
 
-    /// What a launch held for this entry says: `Queued 2`.
     pub fn queued_label(&self) -> String {
         match self.in_line() {
             Some(place) => format!("Queued {place}"),
@@ -189,10 +109,6 @@ impl QueueItem {
         }
     }
 
-    /// The one plain state every queue surface shows for this entry, given
-    /// what it waits on: `running 4/25`, `waiting on check 2/25`,
-    /// `queued 3`, `waiting on review`, `idle`, `parked`. Only an
-    /// entry that takes room carries a number.
     pub fn state(&self, waiting: Option<&str>) -> String {
         let seat = match self.place {
             Some(QueuePlace::Seat { place, of }) => format!(" {place}/{of}"),
@@ -214,7 +130,6 @@ impl QueueItem {
     }
 }
 
-/// The list as one decision saw it: unparked entries in order, then parked.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueState {
@@ -231,12 +146,6 @@ impl QueueState {
             .map(|index| index + 1)
     }
 
-    /// The shown one-based positions an owner can name in a move without
-    /// approval, earliest first: the places its own unparked entries hold. A
-    /// move to one of them permutes the owner's own slots; any other position
-    /// is the operator's to approve. The filing reply's hint and the move's own
-    /// decision both read this over the shown list, so on an unchanged queue
-    /// they agree.
     pub fn free_positions(&self, owns: impl Fn(&QueueItem) -> bool) -> Vec<usize> {
         self.items
             .iter()
@@ -247,7 +156,6 @@ impl QueueState {
             .collect()
     }
 
-    /// Whether `execution_id` holds a seat.
     pub fn runs(&self, execution_id: &str) -> bool {
         self.items
             .iter()
@@ -260,10 +168,6 @@ impl QueueState {
             .find(|item| item.execution_id == execution_id)
     }
 
-    /// What a launch of `execution_id` is told when the list gives it no
-    /// seat: `Queued 2`, its place in the one line counting itself as wanting,
-    /// which it is from the moment it asks. `None` when it is seated, paced,
-    /// or not listed.
     pub fn held_label(&self, execution_id: &str) -> Option<String> {
         let at = self
             .items
@@ -284,24 +188,14 @@ impl QueueState {
     }
 }
 
-/// The list after membership is brought up to date: rows to keep in order,
-/// rows to drop, and rows to add.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Membership {
-    /// Unparked rows in list order, then parked rows.
     pub rows: Vec<StoredRow>,
     pub dropped: Vec<String>,
-    /// New execution to the sibling whose list position it inherits.
     pub inherited: HashMap<String, String>,
     pub changed: bool,
 }
 
-/// Bring stored rows up to date with the executions' facts. A row whose
-/// execution reads as not live (`absent` from `facts` but `known` to an open
-/// database) leaves; a row no open database knows of stays, so an offline team
-/// database never costs an entry its place. A joinable execution with no row
-/// joins at the end, oldest first, or directly behind its issue's existing
-/// row so a rerun of an issue inherits the place its old execution leaves.
 pub fn plan_membership(
     stored: Vec<StoredRow>,
     facts: &HashMap<String, ExecutionFact>,
@@ -366,9 +260,6 @@ pub fn plan_membership(
     out
 }
 
-/// Decide the list: a parked row takes no position, and a row whose execution
-/// no open database knows cannot run here, so it is never seated and takes no
-/// seat from the rows below it.
 pub fn decide(
     rows: &[StoredRow],
     facts: &HashMap<String, ExecutionFact>,
@@ -451,9 +342,6 @@ pub fn decide(
     }
 }
 
-/// Mark only the legacy rows from which the positional policy would have
-/// selected incumbents. The first queue mutation persists this alongside its
-/// decision, so an interrupted bootstrap either commits all rows or none.
 fn bootstrap(rows: &mut [StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize) {
     let mut place = 0;
     for row in rows.iter_mut().filter(|row| row.seat_place < 0) {
@@ -466,14 +354,9 @@ fn bootstrap(rows: &mut [StoredRow], facts: &HashMap<String, ExecutionFact>, cap
     }
 }
 
-/// The list in the order every surface shows it: the seated entries, working
-/// ones first and each group in rank order, then everyone else in admission
-/// order. An operator's move is judged in this order, never in stored rank.
 fn shown(rows: &[StoredRow], facts: &HashMap<String, ExecutionFact>, cap: usize) -> QueueState {
     let mut state = decide(rows, facts, cap);
     let seat_count = state.items.iter().take_while(|item| item.runs).count();
-    // Reproject only the funded prefix, without running another admission
-    // decision.
     state.items[..seat_count].sort_by_key(|item| (item.activity == Activity::Dormant, item.rank));
     for (index, item) in state.items[..seat_count].iter_mut().enumerate() {
         item.place = Some(QueuePlace::Seat {
@@ -489,7 +372,6 @@ fn update_seats(
     facts: &HashMap<String, ExecutionFact>,
     cap: usize,
 ) -> QueueState {
-    // Filling a vacancy promotes the selected entry to incumbency.
     let state = shown(rows, facts, cap);
     let seat_count = state.items.iter().take_while(|item| item.runs).count();
     let places: HashMap<_, _> = state.items[..seat_count]
@@ -522,24 +404,12 @@ fn update_seats(
     state
 }
 
-/// Where an explicit move drops an entry, in the shown list.
 #[derive(Debug, Clone, Copy)]
 pub enum ShownTarget<'a> {
-    /// One-based place among the unparked entries as the list shows them.
     Position(usize),
-    /// Directly before or after another unparked entry.
     Beside { execution_id: &'a str, after: bool },
 }
 
-/// Plan an explicit, non-slice move as the list shows it. A drop among the
-/// shown seats is an in-line move: an unseated entry that is due claims a
-/// seat when `claim` allows, and a seated entry keeps its own. A drop in the
-/// shown backlog only reorders, and a seated entry dropped there gives up its
-/// seat. The entry then takes the stored rank that shows it where it was
-/// dropped, as near as the shown order allows. A waiting entry never shows
-/// above working seats, so a seated waiter dropped among them takes the rank
-/// that shows it at the drop once it works again, and shows among the
-/// waiting seats until then. Returns the shown one-based place it takes now.
 pub fn plan_shown_move(
     rows: &mut Vec<StoredRow>,
     facts: &HashMap<String, ExecutionFact>,
@@ -608,9 +478,6 @@ pub fn plan_shown_move(
         row.seat_place = 0;
         row.move_intent = false;
     }
-    // A seated waiter cannot show among the working seats. Judge its slot as
-    // if it worked, so it shows at the drop when it wakes rather than taking
-    // the first stored rank merely to head the waiting seats now.
     let woken;
     let judged = if held && waiting && to < working {
         let mut awake = facts.clone();
@@ -622,8 +489,6 @@ pub fn plan_shown_move(
     } else {
         facts
     };
-    // Try every stored slot and keep the one that shows the entry closest to
-    // its drop, preferring the slot next to the entry it was dropped before.
     let unparked = rows.iter().filter(|row| !row.parked).count();
     let anchor = others
         .get(to)
@@ -651,13 +516,10 @@ pub fn plan_shown_move(
     Ok(place_of(rows, facts) + 1)
 }
 
-/// A place in line in words: `13th in line for a seat`. Replies print it
-/// beside the list position a move names, so neither number is left bare.
 pub fn in_line_phrase(place: usize) -> String {
     format!("{} in line for a seat", ordinal(place))
 }
 
-/// `1st`, `2nd`, `13th`.
 pub fn ordinal(n: usize) -> String {
     let suffix = if (11..=13).contains(&(n % 100)) {
         "th"
@@ -672,39 +534,25 @@ pub fn ordinal(n: usize) -> String {
     format!("{n}{suffix}")
 }
 
-/// The position in `free` nearest `position`, the earlier on a tie: for a move
-/// up past every one, the earliest.
 pub fn nearest_free_position(free: &[usize], position: usize) -> Option<usize> {
     free.iter()
         .copied()
         .min_by_key(|free| (free.abs_diff(position), *free))
 }
 
-/// Where an own-slice move went: the free position it aimed at (the one asked
-/// for, or the nearest free one when retargeted) and the shown place it took.
-/// The two differ when the entry takes an own slot whose seat the permutation
-/// does not release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SlicePlan {
     target: usize,
     place: usize,
 }
 
-/// Where an own-slice move asks to go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SliceGoal {
-    /// A one-based place in the shown list.
     Position(usize),
-    /// The earliest of the owner's free positions that costs no other entry
-    /// its seat ([`SlicePositions::front`]), resolved under the queue lock.
     Front,
-    /// The seat this other own seated entry holds: the two trade stored slots
-    /// and the seat goes with the mover.
     Swap(String),
 }
 
-/// An entry a move would cost its seat, and what it is doing, so a reply can
-/// say whether work stops.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatHolder {
     pub execution_id: String,
@@ -723,7 +571,6 @@ impl SeatHolder {
         }
     }
 
-    /// `running`, `waiting on review`, or `idle`.
     pub fn doing(&self) -> String {
         match (self.activity, self.external_wait) {
             (Activity::Dormant, Some(waiting)) => format!("waiting on {waiting}"),
@@ -732,41 +579,26 @@ impl SeatHolder {
         }
     }
 
-    /// Whether losing the seat stops machine work.
     pub fn working(&self) -> bool {
         self.activity != Activity::Dormant
     }
 }
 
-/// A free position whose slice move would cost other entries their seats.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatTaking {
     pub position: usize,
     pub holders: Vec<SeatHolder>,
 }
 
-/// One entry's free positions ([`QueueState::free_positions`]) by what a move
-/// there would cost, judged by trying each move. Who pays is never simply the
-/// entry shown at the position: the owner's slice shifts, and whichever of its
-/// seated entries the shift pushes out loses its seat. The move, the filing
-/// hint and every reply read this one computation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlicePositions {
-    /// Positions a move to which leaves every other entry that runs now still
-    /// running. The entry's own position is always one.
     pub seat_free: Vec<usize>,
     pub seat_taking: Vec<SeatTaking>,
-    /// The front of the owner's line: the earliest place a seat-free move
-    /// actually shows the entry at. A move aims at a free position but takes
-    /// whichever own slot shows it nearest, so where it lands can differ from
-    /// the number it aimed at; the front is the landing, never the aim.
     pub front_at: Option<usize>,
-    /// The seat-free position whose move lands at `front_at`.
     pub front_target: Option<usize>,
 }
 
 impl SlicePositions {
-    /// The front of the owner's line ([`Self::front_at`]).
     pub fn front(&self) -> Option<usize> {
         self.front_at
     }
@@ -789,7 +621,6 @@ impl SlicePositions {
     }
 }
 
-/// `3`, `3 and 27`, `3, 5 and 27`.
 pub fn and_list<T: std::fmt::Display>(items: &[T]) -> String {
     match items {
         [] => String::new(),
@@ -804,9 +635,6 @@ pub fn and_list<T: std::fmt::Display>(items: &[T]) -> String {
     }
 }
 
-/// What the seat-taking positions would cost, one clause per set of entries
-/// that would pay: `positions 3 and 27 would each cost p/9106 its seat`.
-/// Each holder is already a label. `None` when no position takes a seat.
 pub fn seat_cost_phrase(seat_taking: &[(usize, Vec<String>)]) -> Option<String> {
     let mut groups: Vec<(&Vec<String>, Vec<usize>)> = Vec::new();
     for (position, holders) in seat_taking {
@@ -843,19 +671,14 @@ pub fn seat_cost_phrase(seat_taking: &[(usize, Vec<String>)]) -> Option<String> 
 
 const ABSENT_FROM_SLICE: &str = "Execution is absent or parked; unpark it before moving it.";
 
-/// One entry's own slice and the moves it can make, all judged against the
-/// rows as they stand.
 struct Slice<'a> {
     rows: &'a [StoredRow],
     facts: &'a HashMap<String, ExecutionFact>,
     cap: usize,
     execution_id: &'a str,
-    /// Stored indices of the owner's unparked rows.
     slots: Vec<usize>,
-    /// The mover's index in `slots`.
     from: usize,
     before: QueueState,
-    /// The mover's shown position now.
     current: usize,
     free: Vec<usize>,
 }
@@ -893,8 +716,6 @@ impl<'a> Slice<'a> {
         })
     }
 
-    /// The rows with the mover in own slot `to`, its own slice shifted to make
-    /// room, and the seats the shift released traded among its own entries.
     fn permuted(&self, to: usize) -> Vec<StoredRow> {
         let mut trial = self.rows.to_vec();
         let mut owned: Vec<StoredRow> = self
@@ -918,12 +739,6 @@ impl<'a> Slice<'a> {
             .expect("the moved entry stays listed")
     }
 
-    /// The move to free position `target`: the rows after it and the place the
-    /// entry shows at. Among slots that show it equally near, the stored slot
-    /// nearest the number wins, so a waiter that cannot show above working
-    /// seats shows at the place once it works again. A move to where it shows
-    /// now may still re-rank it in stored order, but never at the cost of a
-    /// seat: then it changes nothing, so its own position always takes none.
     fn trial(&self, target: usize) -> (Vec<StoredRow>, usize) {
         let to = (0..self.slots.len())
             .min_by_key(|to| {
@@ -941,7 +756,6 @@ impl<'a> Slice<'a> {
         (rows, place)
     }
 
-    /// Every other entry that runs now and would not run after `after`.
     fn holders(&self, after: &[StoredRow]) -> Vec<SeatHolder> {
         let after = decide(after, self.facts, self.cap);
         self.before
@@ -974,7 +788,6 @@ impl<'a> Slice<'a> {
         out
     }
 
-    /// The owner's other seated entries: the ones a swap can name.
     fn seats(&self) -> Vec<SeatHolder> {
         self.slots
             .iter()
@@ -985,8 +798,6 @@ impl<'a> Slice<'a> {
             .collect()
     }
 
-    /// The mover and `holder`, another own seated entry, trade stored slots,
-    /// and the seat goes with the mover. `None` when `holder` is not one.
     fn swap(&self, holder: &str) -> Option<Vec<StoredRow>> {
         if holder == self.execution_id || !self.before.runs(holder) {
             return None;
@@ -1009,7 +820,6 @@ impl<'a> Slice<'a> {
     }
 }
 
-/// The owner of `actor`'s slice: its project and thread.
 fn actor_owns<'a>(
     actor: &'a super::placement::protection::Actor,
     facts: &'a HashMap<String, ExecutionFact>,
@@ -1021,8 +831,6 @@ fn actor_owns<'a>(
     }
 }
 
-/// [`SlicePositions`] for `execution_id` in its own owner's slice (its
-/// project and thread). `None` when it is parked or not listed.
 pub fn slice_positions(
     rows: &[StoredRow],
     facts: &HashMap<String, ExecutionFact>,
@@ -1040,24 +848,18 @@ pub fn slice_positions(
         .map(|slice| slice.positions())
 }
 
-/// What planning an own-slice move found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SliceOutcome {
     Planned(SlicePlan),
-    /// The position is not free and the move does not retarget.
     NotFree,
-    /// The move would cost these entries their seats and does not take seats.
     WouldTakeSeat {
         position: usize,
         holders: Vec<SeatHolder>,
         positions: SlicePositions,
     },
-    /// A swap named an entry that is not one of the owner's other seated
-    /// entries; these are.
     NotOwnSeat {
         seats: Vec<SeatHolder>,
     },
-    /// A front move of an entry already at the front of its line.
     AlreadyFront {
         position: usize,
     },
@@ -1073,15 +875,6 @@ impl SliceOutcome {
     }
 }
 
-/// Permute the owner's own unparked slots without displacing another owner's
-/// entry, trading only the seats the permutation releases. A position is a
-/// one-based place in the shown list, as for every move: it is an own-slice
-/// move when it is one of the owner's free positions, and the entry takes
-/// whichever own slot shows it nearest that place. Any other place is
-/// `NotFree`, or with `retarget` aims at the nearest free position instead.
-/// Without `take_seat` no move costs another entry its seat: a free position
-/// that would is refused as `WouldTakeSeat`, and a retarget considers only
-/// positions that would not.
 #[allow(clippy::too_many_arguments)]
 fn plan_slice_move(
     rows: &mut Vec<StoredRow>,
@@ -1157,8 +950,6 @@ fn plan_slice_move(
     Ok(SliceOutcome::Planned(plan))
 }
 
-/// An owner can trade the seats its permutation released, not claim a
-/// foreign seat. Newly funded entries enter the same selection as incumbents.
 fn trade_slice_seats(
     rows: &mut [StoredRow],
     facts: &HashMap<String, ExecutionFact>,
@@ -1187,12 +978,10 @@ fn trade_slice_seats(
         }
     }
     for row in entrants.into_iter().take(freed) {
-        // The following decision assigns its actual display place.
         row.seat_place = 1;
     }
 }
 
-/// Park or unpark one row. Unparking returns it to the end of the list.
 pub fn plan_park(rows: &mut Vec<StoredRow>, execution_id: &str, parked: bool) -> bool {
     let Some(from) = rows.iter().position(|row| row.execution_id == execution_id) else {
         return false;
@@ -1214,29 +1003,13 @@ fn renumber(rows: &mut [StoredRow]) {
     }
 }
 
-/// The fleet cap as settings hold it. Zero is not a setting: it clamps to one.
 pub fn cap(orch: &Orchestrator) -> usize {
     orch.get_settings().max_concurrent_executions.max(1) as usize
 }
 
-// ---------------------------------------------------------------------------
-// Storage
-// ---------------------------------------------------------------------------
-
 const STORED_ROWS_SQL: &str =
     "SELECT execution_id, issue_id, rank, parked_at IS NOT NULL, project_id, owner_key, membership_id, demand, support, endorsed_by, seat_place, move_intent, admitted_at, external_wait, observed_group, head_of_line FROM run_queue ORDER BY rank, execution_id";
 
-/// The live executions on this runner (`?1`) in one database that `$source`
-/// names: each one's issue, its thread, and whether it is runnable now. A held
-/// execution (waiting on an authored `after:` gate) is not read at all, so it
-/// never joins the list until released, and a listed execution that is held
-/// again before it launched leaves it. What each is doing is read beside it
-/// from its jobs' stored activity. `$source` is the last conjunct, so a bound
-/// list can follow it. `CROSS JOIN` keeps the executions driving the issue
-/// lookup.
-///
-/// An execution the merge queue holds ([`merge_queue_held_sql!`]) is not
-/// read either: dropping its fact is what releases its seat.
 macro_rules! live_executions_sql {
     ($index:literal, $source:expr) => {
         concat!(
@@ -1261,11 +1034,6 @@ macro_rules! live_executions_sql {
     };
 }
 
-/// True when execution `e`'s issue is in the merge queue's hands (tenet
-/// 1547): it has an active entry (checked in, so nothing of the issue needs a
-/// seat until it lands or is escalated), or an open queue fix whose repair is
-/// another execution. The repair itself stays live. Expects an `executions`
-/// row aliased `e`.
 macro_rules! merge_queue_held_sql {
     () => {
         "EXISTS (SELECT 1 FROM merge_queue_entries held_entry
@@ -1277,43 +1045,23 @@ macro_rules! merge_queue_held_sql {
     };
 }
 
-/// Whether execution `?2` of issue `?1` is held by the merge queue, the reason
-/// a seated execution's loss is recorded as `merge_queue_checked_in`.
 const MERGE_QUEUE_HELD_SQL: &str = concat!(
     "SELECT 1 FROM executions e WHERE e.id = ?2 AND e.issue_id = ?1 AND (",
     merge_queue_held_sql!(),
     ")"
 );
 
-/// The facts read touches only executions that can matter to the list. The
-/// facts are consulted for a row the list already holds (to keep or drop it,
-/// decide it, and record its state) and for a joiner, which must be runnable.
-/// Any other live execution (complete, failed, cancelled or held, and not
-/// listed) is never looked at, so reading it would only walk history. A
-/// complete or failed execution on an unresolved issue does stay listed, since
-/// its jobs can run again in place; it is read by its row's id.
-///
-/// The runnable half scans the partial `idx_executions_live`, whose predicate
-/// the bound spells, so it costs the executions running now.
 pub const RUNNABLE_EXECUTIONS_SQL: &str = live_executions_sql!(
     "INDEXED BY idx_executions_live",
     cairn_db::runnable_execution_status_sql!()
 );
 
-/// The listed half: the list's rows, by id, closed by [`listed_ids`]. No
-/// `INDEXED BY`: the pinned Turso serves a forced index only through an
-/// equality, and turns an `IN` list under the hint into a scan of the whole
-/// index (docs/database.md). Unhinted, each id seeks the covering
-/// `idx_executions_hold_facts`.
+// WHY: no INDEXED BY: the pinned Turso serves a forced index only through an
+// equality and scans the whole index for an IN list under the hint.
 pub const LISTED_EXECUTIONS_SQL: &str = live_executions_sql!("", "e.id IN ");
 
-/// Which of the listed ids this database knows at all, live or not, closed by
-/// [`listed_ids`]. Unhinted for the same reason as [`LISTED_EXECUTIONS_SQL`].
 pub const PRESENT_EXECUTIONS_SQL: &str = "SELECT e.id FROM executions e WHERE e.id IN ";
 
-/// The bound id list that closes [`LISTED_EXECUTIONS_SQL`] or
-/// [`PRESENT_EXECUTIONS_SQL`]: `count` values numbered from `?2`, after the
-/// runner's `?1`.
 pub fn listed_ids(count: usize) -> String {
     let markers: Vec<String> = (2..count + 2).map(|n| format!("?{n}")).collect();
     format!("({})", markers.join(", "))
@@ -1384,11 +1132,7 @@ pub async fn stored_rows(db: &LocalDb) -> DbResult<Vec<StoredRow>> {
     Ok(stored_state(db).await?.0)
 }
 
-/// The decision cause of an own-slice move. A seat it costs another entry is
-/// an `own_slice_trade`, which the seat policy leaves no path to.
 const SLICE_MOVE: &str = "slice_move";
-/// The cause of an own-slice move allowed to take seats (`takeSeat`, or an
-/// operator's approval): a seat it costs is `own_seat_taken`.
 const SLICE_MOVE_TAKE_SEAT: &str = "slice_move_take_seat";
 
 #[derive(Clone)]
@@ -1396,8 +1140,6 @@ struct DecisionStamp {
     runner_id: String,
     cause: &'static str,
     state: QueueState,
-    /// The execution an explicit move named. Its own seat loss is the
-    /// mover's choice, not a displacement by someone else.
     moved: Option<String>,
 }
 
@@ -1410,7 +1152,6 @@ impl StoredMembership {
     }
 }
 
-/// Seated entries waiting on someone, per (project, thread).
 fn seated_waiters_by_thread(
     rows: &[StoredRow],
     memberships: &HashMap<String, StoredMembership>,
@@ -1481,9 +1222,6 @@ async fn record_queue_decision_conn(
             }
         }
     }
-    // `update_seats` renumbers seats by activity on every pass, so a seat
-    // number moving is no decision. Only who holds a seat, how many seated
-    // waiters each thread has, a wake, or the cap is journaled.
     let seated = |rows: &[StoredRow]| -> HashSet<String> {
         rows.iter()
             .filter(|row| row.seat_place > 0)
@@ -1524,9 +1262,6 @@ async fn record_queue_decision_conn(
             })?
             .i64(0)?;
         drop(inserted);
-        // The first decision records every known thread, zeros included;
-        // after it, a thread gets a row only when its count changes, so its
-        // latest row is always its current pressure.
         let threads: HashSet<(String, String)> = old_memberships
             .values()
             .chain(memberships.values())
@@ -1659,7 +1394,6 @@ async fn write_rows(
     .await
 }
 
-/// Persists the canonical list inside the caller's private transaction.
 pub(super) async fn write_rows_conn(
     conn: &TrackedConnection,
     rows: &[StoredRow],
@@ -1700,8 +1434,6 @@ pub(super) async fn write_rows_conn(
         if previous.get(&row.execution_id) == Some(row) {
             continue;
         }
-        // A fact change bumps the version like a move: it changes the
-        // entry's tier, so an in-flight placement must retry.
         conn.execute(
             "INSERT INTO run_queue(execution_id, issue_id, rank, parked_at, added_at, demand, support, endorsed_by, seat_place, move_intent, external_wait, observed_group, head_of_line)
                      VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?5 END, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
@@ -1764,11 +1496,8 @@ pub(super) async fn write_rows_conn(
     Ok(())
 }
 
-/// Where each live execution lives, and the queue state its row last
-/// recorded (`executions.queue_state`).
 pub(super) type Located = HashMap<String, (Arc<LocalDb>, Option<String>)>;
 
-/// One live execution's fact and the queue state its row last recorded.
 type LiveRow = (ExecutionFact, Option<String>);
 
 async fn external_wait(
@@ -1810,8 +1539,6 @@ async fn external_wait(
     Ok((!approvals.is_empty()).then_some("review"))
 }
 
-/// Read one statement's live executions into `live`. A runnable listed
-/// execution comes back from both halves; it is the same row both times.
 async fn read_live(
     conn: &TrackedConnection,
     sql: &str,
@@ -1839,9 +1566,6 @@ async fn read_live(
     Ok(())
 }
 
-/// The live executions on this runner the list can need, across every open
-/// database (see [`RUNNABLE_EXECUTIONS_SQL`]), and which of the listed
-/// executions those databases know of at all.
 pub async fn execution_facts(
     orch: &Orchestrator,
     stored: &[StoredRow],
@@ -1928,10 +1652,6 @@ pub async fn execution_facts(
     Ok((facts, known, located))
 }
 
-/// The queue state an issue's status projection reads from its execution:
-/// `queued` while it is below the line with work due or being displaced,
-/// `parked` when parked, none when it is seated, paced or has nothing due (it
-/// then reads as what it waits on).
 pub fn recorded_state(item: &QueueItem) -> Option<&'static str> {
     match (item.parked, item.runs, item.activity) {
         (true, _, _) => Some("parked"),
@@ -1940,9 +1660,6 @@ pub fn recorded_state(item: &QueueItem) -> Option<&'static str> {
     }
 }
 
-/// Record each execution's queue state where its issue's status is projected,
-/// and re-project that status, only where it changed. The queue is the one
-/// writer of `executions.queue_state`. Returns how many it wrote.
 async fn record_states(state: &QueueState, located: &Located) -> usize {
     let mut records = 0;
     for item in &state.items {
@@ -1984,24 +1701,15 @@ async fn record_states(state: &QueueState, located: &Located) -> usize {
     records
 }
 
-/// Where one settle spent its time, for the gate sweep's pass line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SettleTimings {
-    /// Waiting for [`QUEUE_LOCK`].
     pub wait_ms: u64,
-    /// Holding it: reading, deciding and storing the list.
     pub lock_ms: u64,
-    /// The part of `lock_ms` spent reading the executions' facts.
     pub facts_ms: u64,
-    /// Acting on the decision, after the lock is released.
     pub act_ms: u64,
-    /// Queue states projected during the locked pass.
     pub act_records: usize,
-    /// Seated executions whose held work the act resumed.
     pub act_resumes: usize,
-    /// The part of `act_ms` spent resuming them.
     pub act_resume_ms: u64,
-    /// Unseated executions with active work the act displaced.
     pub act_displacements: usize,
 }
 
@@ -2009,7 +1717,6 @@ fn elapsed_ms(since: std::time::Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// What one locked pass found and how long it took.
 struct Pass {
     state: QueueState,
     new_seat: bool,
@@ -2017,11 +1724,6 @@ struct Pass {
     timings: SettleTimings,
 }
 
-/// Read the list, bring its membership up to date,
-/// derive demand when `derive_demand` (settle passes only), then store the
-/// decision and settle the paced grants above it. A launch may contribute
-/// readiness, never a competitive claim. `caller` names the pass in its DEBUG
-/// timing line.
 async fn under_lock(
     orch: &Orchestrator,
     caller: &'static str,
@@ -2057,8 +1759,6 @@ async fn under_lock(
     } = plan_membership(stored, &facts, &known);
     let mut demand = super::placement::demand::Effects::default();
     if derive_demand {
-        // A failed read leaves the order and the counts as they stand; the
-        // next settle derives them again.
         match super::placement::demand::derive(
             orch,
             &incumbent_before,
@@ -2097,8 +1797,6 @@ async fn under_lock(
         || !demand.is_empty()
         || cap_changed
     {
-        // Inline under the lock: a caller under a deadline runs this whole
-        // pass on its own task instead (`cairn_common::task::to_completion`).
         write_rows(
             &local,
             rows.clone(),
@@ -2117,8 +1815,6 @@ async fn under_lock(
         .await
         .map_err(|error| format!("failed to store the run queue: {error}"))?;
     }
-    // A prepared or pending job is not evidence of admission. Only this
-    // launch gate can establish it, after the decision commits its seat.
     if let Some(id) = launching.filter(|id| state.runs(id)) {
         local
             .execute(
@@ -2139,8 +1835,6 @@ async fn under_lock(
                 false
             }
         };
-    // Readers of the reconciled list must not observe an older waiting-state
-    // projection until a later settle happens to act on this same decision.
     let records = Box::pin(record_states(&state, &located)).await;
     let lock_ms = elapsed_ms(locked);
     log::debug!(
@@ -2167,16 +1861,10 @@ async fn under_lock(
     })
 }
 
-/// The list as it stands, membership brought up to date. This is also the
-/// decision a launch asks ([`crate::orchestrator::wakes::queue_job_refusal`])
-/// and the one settle uses. Reads do not derive demand; they use the stored
-/// priority and commit seat changes under the same lock as settle.
 pub async fn read(orch: &Orchestrator) -> Result<QueueState, String> {
     Ok(under_lock(orch, "read", false, None).await?.state)
 }
 
-/// The decision a launch of `job_id` asks, which may grant or bind the
-/// execution's paced admission on the account that job would run on.
 pub(crate) fn read_for_launch<'a>(
     orch: &'a Orchestrator,
     execution_id: &'a str,
@@ -2190,8 +1878,8 @@ pub(crate) fn read_for_launch<'a>(
         let pass = under_lock(orch, "launch", false, Some(launch)).await?;
         if pass.new_seat {
             let orch = orch.clone();
-            // The caller may still own its job's launch lock. Do not await
-            // effects that can acquire that lock while returning from the gate.
+            // WHY: the caller may still hold its job's launch lock, which these
+            // effects can take, so they are not awaited on the way out of the gate.
             cairn_common::task::spawn(async move {
                 if let Err(error) = settle(&orch).await {
                     log::warn!("Queue settle after launch admission failed: {error}");
@@ -2202,9 +1890,6 @@ pub(crate) fn read_for_launch<'a>(
     })
 }
 
-/// A premise effect revalidates the seated set under the same authority as
-/// placement. Keep this guard only through recording local obligations, never
-/// through model work or an announcement.
 pub(in crate::execution) async fn placement_boundary(
     orch: &Orchestrator,
 ) -> Result<(tokio::sync::MutexGuard<'static, ()>, QueueState), String> {
@@ -2217,7 +1902,6 @@ pub(in crate::execution) async fn placement_boundary(
     Ok((guard, state))
 }
 
-/// The prepared launch is persisted on the runner that owns the queue.
 pub(crate) async fn publish_prepared_admission(
     db: &LocalDb,
     request: cairn_core_base::storage::NewAdmissionRequest,
@@ -2237,10 +1921,6 @@ pub(crate) async fn publish_prepared_admission(
     .map(|_| ())
 }
 
-/// Fence a displacement against the current queue membership and the seat
-/// epoch. Unseating again after a reseat must not authorize an old hold, and
-/// a paced grant is not unseated work: it is never displaced for want of a
-/// seat, and its queued launches promote.
 pub(crate) async fn displacement_boundary(
     orch: &Orchestrator,
     execution_id: &str,
@@ -2266,9 +1946,6 @@ pub(crate) async fn displacement_boundary(
     Ok((guard, boundary))
 }
 
-/// The paced delivery fence ([`super::pacing::fence`]) under the queue lock:
-/// whether a launch of `job_id`'s `turn_id` may run on `account_id` as far as
-/// a paced grant is concerned. `Err` carries the queue's refusal.
 pub(crate) async fn paced_delivery_fence(
     orch: &Orchestrator,
     execution_id: &str,
@@ -2280,15 +1957,8 @@ pub(crate) async fn paced_delivery_fence(
     super::pacing::fence(orch, execution_id, job_id, turn_id, account_id).await
 }
 
-/// Run `claim`, the act that hands a prepared launch its turn, while the
-/// queue's admission of it still stands: under the queue lock, the execution
-/// must hold a seat or a paced grant the delivery fence upholds
-/// ([`super::pacing::fence`], which also records the grant on `turn_id`).
-/// `Ok(None)` when it no longer does, and nothing was claimed: a park, a lost
-/// seat or a revoked grant that lands before the claim leaves the prompt
-/// unsent, and one that lands after it finds the turn already claimed and
-/// lets it drain. The caller holds the job's launch lock, taken before this
-/// one everywhere.
+// WHY: lock order: the caller holds the job's launch lock, taken before the
+// queue lock everywhere.
 pub(crate) fn claim_under_queue<T: Send>(
     orch: &Orchestrator,
     execution_id: &str,
@@ -2312,50 +1982,31 @@ pub(crate) fn claim_under_queue<T: Send>(
     })
 }
 
-/// The move result reports lost seats from its own locked snapshot, never
-/// from a second queue read after another mutation could have intervened.
 #[derive(Debug)]
 pub struct QueueChange {
     pub state: QueueState,
     pub lost_seats: Vec<QueueItem>,
-    /// Entries the change seated that held no seat before it, such as the
-    /// entry that fills a seat the moved entry gave up.
     pub gained_seats: Vec<QueueItem>,
     pub own_slice: bool,
     pub from_position: Option<usize>,
     pub ask_filed: bool,
-    /// The free position an own-slice move aimed at in place of the one asked
-    /// for, which was not free. When it is `from_position`, nothing moved.
     pub retargeted: Option<usize>,
-    /// After an own-slice move, the moved entry's free positions by what a
-    /// further move would cost, for the reply to offer.
     pub positions: Option<SlicePositions>,
 }
 
-/// What an own-slice move did.
 #[derive(Debug)]
 pub enum SliceMove {
     Applied(QueueChange),
-    /// The position is not one of the owner's free positions and the move was
-    /// exact: nothing was written.
     NeedsApproval,
-    /// The move would cost `holders` their seats and did not carry
-    /// `takeSeat`: nothing was written, pinned or asked. `positions` is the
-    /// entry's free positions as they stand.
     WouldTakeSeat {
         position: usize,
         holders: Vec<SeatHolder>,
         positions: SlicePositions,
-        /// Where the entry shows now.
         from: Option<usize>,
     },
-    /// A swap named an entry that is not one of the owner's other seated
-    /// entries; `seats` are. Nothing was written.
     NotOwnSeat {
         seats: Vec<SeatHolder>,
     },
-    /// A `"front"` move of an entry already showing at the front of its
-    /// line: nothing was written, re-ranked or pinned.
     AlreadyFront {
         position: usize,
     },
@@ -2379,9 +2030,6 @@ pub(crate) struct VerifiedQueueStop {
     waiters: i64,
 }
 
-/// Called with the queue guard from `displacement_boundary` still held. The
-/// waiter count is the losing decision's: whether the rule held is a fact of
-/// that decision, not of whatever the line looks like when the turn yields.
 pub(crate) async fn verified_stop(
     orch: &Orchestrator,
     execution_id: &str,
@@ -2471,10 +2119,6 @@ async fn prune_queue_measurements(db: &LocalDb, cutoff: i64) -> DbResult<()> {
     })).await
 }
 
-/// Extend this runner's current coverage interval to `now`, or start a new
-/// one when the last observation is older than the sweeper's own stall
-/// threshold. The gate sweep settles at least every minute, so a longer gap
-/// is a stalled, sleeping or stopped runner: an outage, not an observed zero.
 async fn observe_coverage(db: &LocalDb, runner: String, now: i64) -> DbResult<()> {
     let tolerance = super::gates::pulse::STALL_AFTER_S;
     db.write(move |conn| {
@@ -2497,9 +2141,6 @@ async fn observe_coverage(db: &LocalDb, runner: String, now: i64) -> DbResult<()
     }).await
 }
 
-/// Publish stop evidence and witness coverage. Coverage follows only this
-/// runner's liveness: an entry no open database knows can be neither seated
-/// nor stopped here, so it does not interrupt the witness.
 async fn publish_queue_stops(orch: &Orchestrator) -> DbResult<()> {
     let runner = orch.anon_device_manager.device_id();
     let now = orch.services.clock.now();
@@ -2531,7 +2172,6 @@ async fn publish_queue_stops(orch: &Orchestrator) -> DbResult<()> {
     observe_coverage(&orch.db.local, runner, now).await
 }
 
-/// Apply an authenticated explicit queue act and its protection under queue authority.
 pub async fn apply_override(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
@@ -2554,22 +2194,12 @@ pub async fn apply_override_with_delta(
     }
 }
 
-/// What an own-slice move does when the position it names is not one of the
-/// owner's free positions ([`QueueState::free_positions`]).
 pub enum SliceFallback<'a> {
-    /// Nothing: [`move_within_slice`] returns [`SliceMove::NeedsApproval`].
     Exact,
-    /// Take the nearest free position instead. Nothing is asked of anyone.
     Nearest,
-    /// Take the nearest free position and file this ask for the named one,
-    /// committing the move and the card together.
     Ask(&'a crate::authorization::authority_prompt::AuthorityPromptDetail),
 }
 
-/// Reorder only the authenticated owner's unparked slots. A position that is
-/// not one of the owner's free positions is handled as `fallback` says. Unless
-/// `take_seat`, the move never costs another entry its seat: a position that
-/// would is refused, and a substitute position is always one that would not.
 pub async fn move_within_slice(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
@@ -2590,7 +2220,6 @@ pub async fn move_within_slice(
     };
     let position = match goal {
         SliceGoal::Position(position) => position,
-        // Replaced by the place the move takes once it is planned.
         SliceGoal::Front | SliceGoal::Swap(_) => 1,
     };
     apply_override_scoped(
@@ -2683,11 +2312,6 @@ pub fn move_digest(execution_id: &str, position: usize) -> cairn_common::authori
     })
 }
 
-/// Apply an independent approval only while its target is still waiting for
-/// the move. Test and change the rank under the same queue lock.
-/// `trade_own_slice` is false for a move of another thread's entry: the asker
-/// has no slots of its own to trade, so the approval is a move in the shown
-/// order, which carries the approved act's claim on a seat.
 pub(crate) async fn move_on_approval(
     orch: &Orchestrator,
     actor: super::placement::protection::Actor,
@@ -2924,7 +2548,6 @@ async fn apply_override_scoped(
             OverrideMode::Approved {
                 trade_own_slice, ..
             } => {
-                // The operator approved this exact act, seats included.
                 let planned = if trade_own_slice {
                     plan_slice_move(
                         &mut rows,
@@ -3001,7 +2624,6 @@ async fn apply_override_scoped(
                     OwnFallback::Nearest
                         if retargeted.is_some() && from_position == Some(plan.target) =>
                     {
-                        // Already at the nearest free position: no write, no pin.
                         let positions = Slice::new(&rows, &facts, fleet_cap, &owns, execution_id)
                             .ok()
                             .map(|slice| slice.positions());
@@ -3131,8 +2753,6 @@ async fn apply_override_scoped(
                     Some(ask) => Some(ask.file_conn(conn, now).await?),
                     None => None,
                 };
-                // A reported approval outcome is a read of the rows written
-                // in this transaction, not the target carried by the card.
                 let readback = if approved {
                     let (written, _) = stored_state_conn(conn).await?;
                     Some(shown(&written, &facts, fleet_cap))
@@ -3215,13 +2835,10 @@ pub async fn set_parked(
     .await
 }
 
-/// Read and decide the list and act on it: the pass every change ends in,
-/// and the startup and periodic backstop.
 pub async fn settle(orch: &Orchestrator) -> Result<QueueState, String> {
     Ok(settle_timed(orch).await?.0)
 }
 
-/// [`settle`], with where its time went.
 pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimings), String> {
     let Pass {
         state,
@@ -3244,18 +2861,12 @@ pub async fn settle_timed(orch: &Orchestrator) -> Result<(QueueState, SettleTimi
     Ok((state, timings))
 }
 
-/// What one act did.
 struct Acts {
     resumes: usize,
     resume_ms: u64,
     displacements: usize,
 }
 
-/// Make the issues' statuses match the decision, resume the held work of
-/// every seated or paced execution, and displace the active work of every
-/// other one (below the line or parked). Idempotent: a seated execution with
-/// nothing held, an unchanged state, and an unseated job already holding its
-/// displacement are no-ops, so a repeated settle stops nothing twice.
 async fn act(orch: &Orchestrator, state: &QueueState, located: &Located) -> Acts {
     let resuming = std::time::Instant::now();
     let mut resumes = 0;
@@ -3303,7 +2914,6 @@ pub(crate) mod tests;
 #[path = "queue_bootstrap_tests.rs"]
 mod bootstrap_tests;
 
-/// Immutable inputs for a proposal; only apply_placement may commit it.
 #[derive(Debug, Clone)]
 pub struct PlacementSnapshot {
     pub owner: super::placement::projection::Owner,
@@ -3321,7 +2931,6 @@ pub async fn placement_snapshot(
     placement_snapshot_locked(orch, owner).await
 }
 
-/// A missing owner is terminal, unlike an unavailable owning database.
 pub(crate) async fn placement_job_snapshot(
     orch: &Orchestrator,
     owner: &super::placement::projection::Owner,
@@ -3356,7 +2965,6 @@ pub(crate) async fn placement_job_snapshot(
 pub(crate) const PLACEMENT_OWNER_EXISTS_SQL: &str =
     "SELECT 1 FROM run_queue WHERE owner_key=?1 LIMIT 1";
 
-/// One fleet census selects owners; direction reads never need issue prose.
 pub(crate) const PLACEMENT_CONTEXT_OWNERS_SQL: &str =
     "SELECT q.owner_key,q.execution_id FROM run_queue q INDEXED BY idx_run_queue_owner
      WHERE q.owner_key>'' AND q.parked_at IS NULL AND NOT EXISTS
@@ -3501,8 +3109,6 @@ async fn placement_snapshot_locked(
     })
 }
 
-/// Revalidate the full bracket and context before touching any rank. The lease,
-/// permutation, evidence receipt and passive summary commit in one private write.
 pub async fn apply_placement(
     orch: &Orchestrator,
     snapshot: &PlacementSnapshot,
@@ -3658,8 +3264,6 @@ async fn apply_placement_at_boundary(
                 "known_input_tokens":totals_row.i64(1)?,"known_output_tokens":totals_row.i64(2)?,
                 "detail":serde_json::from_str::<serde_json::Value>(&totals_row.text(3)?).unwrap_or_default()});
             drop(totals);
-            // Every affected membership owns its receipt, including a full
-            // rescore; private retention cannot follow a blank execution id.
             for entry in &snapshot.projection.entries {
                 if entry.owner != snapshot.owner || !entry.known { continue; }
                 if lease.kind == "insertion" && lease.execution_id.as_deref() != Some(entry.execution_id.as_str()) { continue; }
@@ -3714,8 +3318,8 @@ async fn apply_placement_at_boundary(
                     if !(moved || items.contains_key(&item.execution_id)) { continue; }
                     let Some(position) = item.in_line() else { continue; };
                     let Some(reference) = references.get(&item.execution_id) else { continue; };
-                    // Keep the exact historic sentence until its position changes:
-                    // legacy carrying receipts have no execution identity of their own.
+                    // WHY: legacy carrying receipts have no execution identity of their own,
+                    // so the exact historic sentence stays until its position changes.
                     if items.get(&item.execution_id).and_then(|value| value.as_str())
                         .and_then(|text| text.rsplit_once(": queued "))
                         .and_then(|(_, n)| n.trim_end_matches('.').parse::<usize>().ok()) == Some(position) {
@@ -3755,8 +3359,6 @@ pub struct FilingPlacement {
     pub reason: String,
 }
 
-/// The response and its evidence identity describe one locked queue decision.
-/// External model/context work happens before this boundary, never under it.
 pub async fn filing_snapshot(
     orch: &Orchestrator,
     execution_id: &str,
@@ -3768,8 +3370,6 @@ pub async fn filing_snapshot(
         .map_err(|e| e.to_string())?;
     let (facts, _, _) = execution_facts(orch, &stored).await?;
     let fleet_cap = cap(orch);
-    // The shown order, which every move names its position in, and what a
-    // move to each free position would cost: the move's own computation.
     let state = shown(&stored, &facts, fleet_cap);
     let positions = slice_positions(&stored, &facts, fleet_cap, execution_id);
     let placement = orch
@@ -3794,8 +3394,6 @@ pub async fn filing_snapshot(
     Ok((state, positions, placement))
 }
 
-/// Holds a placement's apply inside its write transaction, after `BEGIN` and
-/// its rank updates, so a test can let the job's slice run out mid-write.
 #[cfg(test)]
 pub(crate) mod mid_apply {
     use std::{future::Future, pin::Pin, sync::Mutex};
@@ -3803,7 +3401,6 @@ pub(crate) mod mid_apply {
     type Pause = Pin<Box<dyn Future<Output = ()> + Send>>;
     static PAUSES: Mutex<Vec<(String, Pause)>> = Mutex::new(Vec::new());
 
-    /// The next apply of job `job` waits on `pause` mid-transaction.
     pub(crate) fn pause(job: &str, pause: Pause) {
         PAUSES.lock().unwrap().push((job.to_owned(), pause));
     }
@@ -3822,7 +3419,6 @@ pub(crate) mod mid_apply {
     }
 }
 
-/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -3842,8 +3438,6 @@ pub mod testing {
         }
     }
 
-    /// Executions `<id>` on issues `issue-<id>`, all live, in the given threads
-    /// and doing the given things.
     pub fn facts(spec: &[(&str, Option<&str>, Activity)]) -> HashMap<String, ExecutionFact> {
         spec.iter()
             .enumerate()
@@ -3866,8 +3460,6 @@ pub mod testing {
             .collect()
     }
 
-    /// Derive queue activity from the source rows, independently of the stored
-    /// projections. Production reads activity through `cairn_db::stored_status::jobs`.
     pub const ORACLE_ACTIVITY_SQL: &str = "CASE WHEN EXISTS (
             SELECT 1 FROM jobs aj LEFT JOIN turns ht ON ht.id = aj.current_turn_id
              WHERE aj.execution_id = e.id AND aj.status IN ('running', 'pending') AND (
@@ -3912,8 +3504,6 @@ pub mod testing {
         .unwrap()
     }
 
-    /// Each stored fact of `job` beside the value its source rows give it, as
-    /// `(fact, stored, derived)`. The derivations are the oracle for the facts.
     pub const JOB_FACTS_SQL: &str = "SELECT j.head_turn,
             CASE WHEN t.state IN ('pending', 'running') THEN 'running'
                  WHEN t.state = 'complete' AND t.start_reason = 'dependency_unblock'
@@ -3934,8 +3524,6 @@ pub mod testing {
                    AND cr.state IN ('accepted', 'queued', 'granted', 'running')) AS TEXT)
        FROM jobs j LEFT JOIN turns t ON t.id = j.current_turn_id WHERE j.id = ?1";
 
-    /// Assert every stored fact of every job of `execution` equals the value its
-    /// source rows give it.
     pub async fn assert_job_facts(db: &LocalDb, execution: &str, step: &str) {
         let jobs = db
             .query_all(
@@ -3969,7 +3557,6 @@ pub mod testing {
         }
     }
 
-    /// What the queue reads for `execution`.
     pub async fn stored(db: &LocalDb, execution: &str) -> String {
         let doing = db
             .read(|conn| {
@@ -3987,8 +3574,6 @@ pub mod testing {
             .to_string()
     }
 
-    /// Admit `job`'s execution through the launch gate every launch and resume
-    /// passes, so it holds a seat and its first admission is recorded.
     pub async fn admit(orch: &crate::orchestrator::Orchestrator, job: &str) {
         let db = orch.db.local.clone();
         assert_eq!(
@@ -4000,13 +3585,6 @@ pub mod testing {
         );
     }
 
-    /// The queue decision an explicit move to the top makes on a full line, taken
-    /// now and asserted to spare `incumbent`. Its activity and seat are what the
-    /// queue itself reads at this instant (`execution_facts` over the stored
-    /// rows); around it the line holds one seated entry waiting on review, ranked
-    /// above it, and the moved claimant. Read as working, the incumbent keeps its
-    /// seat and the waiter gives up its own. Read as waiting on someone, or as
-    /// idle, it would rank below that waiter and be the one unseated.
     pub async fn assert_a_claim_spares(
         orch: &crate::orchestrator::Orchestrator,
         incumbent: &str,
@@ -4053,10 +3631,6 @@ pub mod testing {
         );
     }
 
-    /// Assert that `execution` reads as a seated issue waiting on review, as
-    /// the queue itself reads it at this instant (`execution_facts` over the
-    /// stored rows): Dormant, its external wait `review`, and holding a seat
-    /// that the queue's own decision keeps (tenet 1521).
     pub async fn assert_a_seated_review_waiter(
         orch: &crate::orchestrator::Orchestrator,
         execution: &str,
@@ -4085,8 +3659,6 @@ pub mod testing {
         );
     }
 
-    /// Give raw-seeded rows their stored facts (fixtures only; see
-    /// `cairn_db::stored_status::jobs::seed_from_sources_for_test`).
     pub async fn seed_stored_status(db: &LocalDb) {
         cairn_db::stored_status::jobs::seed_from_sources_for_test(db)
             .await
@@ -4103,7 +3675,6 @@ pub mod testing {
         .unwrap();
     }
 
-    /// Execution `id` on issue `i-{id}`, number `n`.
     pub async fn seed_execution(db: &LocalDb, n: usize, id: &str) {
         db.execute_script(format!(
             "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
@@ -4115,8 +3686,6 @@ pub mod testing {
         .unwrap();
     }
 
-    /// Job `job` of `execution` in `status`, with session `s-{job}` and live run
-    /// `r-{job}`, and no turn.
     pub async fn seed_job(db: &LocalDb, execution: &str, job: &str, status: &str) {
         db.execute_script(format!(
             "INSERT INTO jobs(id,execution_id,issue_id,project_id,status,created_at,updated_at)
@@ -4130,10 +3699,6 @@ pub mod testing {
         .unwrap();
     }
 
-    /// Assert that after `step` the queue reads `expected` for `execution`, that
-    /// the read-time rule agrees, and that every stored fact of its jobs equals
-    /// its source rows. Writer tests call this right after a production write,
-    /// with nothing of their own written in between.
     pub async fn assert_activity(db: &LocalDb, execution: &str, expected: &str, step: &str) {
         assert_eq!(oracle(db, execution).await, expected, "rule after {step}");
         assert_eq!(stored(db, execution).await, expected, "stored after {step}");

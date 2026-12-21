@@ -1,18 +1,3 @@
-//! Every provider launches through the cairn-models facet.
-//!
-//! A recording [`ModelRuntime`] replaces the facet's implementations: a
-//! [`Complete`] that records and refuses, Claude and Codex providers that
-//! record and hand back inert sessions, and a host that spawns nothing. Each
-//! provider in the shipped catalog, plus a custom one, is then launched
-//! through the ordinary `backend_for_name(key).start_session` path, and the
-//! recorder must have seen it. A provider that answers decisions only
-//! (TypeSafe) has its session launch refused and a decision asked instead.
-//! Cairn inference is launched against a deployment placement holds resident,
-//! so each request asks placement for its model by its real name and is sent
-//! to that deployment under the engine's own name for it. A provider added to
-//! the catalog without an adapter here fails, because `plan` has no answer for
-//! it.
-
 use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -55,48 +40,30 @@ const OPENROUTER_KEY: &str = "sk-or-coverage-key";
 const OPENCODE_KEY: &str = "sk-oc-coverage-key";
 const TYPESAFE_KEY: &str = "ts-coverage-key";
 const WAIT: Duration = Duration::from_secs(20);
-/// The project instructions every coverage launch carries, which each
-/// backend's recorded launch prompt must hold as its `project` segment.
 const PROJECT_DOCTRINE: &str = "Coverage project doctrine, read from the store at launch.";
 
-/// The coverage deployment's model, by the real name runs name it by.
 const INFERENCE_MODEL: &str = "coverage/Coverage-Chat";
-/// The name the coverage deployment's engine answers to.
 const INFERENCE_SERVED_NAME: &str = "coverage-engine-chat";
-/// The coverage deployment's chat endpoint, on the dead loopback port the
-/// other local providers' fixtures use: the engine probe a route takes is
-/// refused at once, and nothing leaves the machine.
 const INFERENCE_CHAT_URL: &str = "http://127.0.0.1:9/v1/chat/completions";
 
-/// One request as it reached [`Complete`].
 #[derive(Debug, Clone)]
 struct Sent {
     key: String,
     delivery: &'static str,
     wire: Wire,
-    /// The model id its body names.
     model: Option<String>,
-    /// Where an OpenAI-chat request is posted.
     chat_url: Option<String>,
 }
 
-/// Everything the fakes saw, and the gate that holds an HTTP turn open.
 #[derive(Default)]
 struct Recorder {
     calls: Mutex<Vec<String>>,
-    /// Every completion as it reached Complete, so a test can hold it against
-    /// what the catalog declares and where its route says it goes.
     sent: Mutex<Vec<Sent>>,
     released: Mutex<bool>,
     gate: Condvar,
-    /// Senders that keep each fake session's output open until the test ends.
     open_outputs: Mutex<Vec<Sender<Vec<u8>>>>,
     open_notifications: Mutex<Vec<Sender<Value>>>,
-    /// The notification stream of the last app-server started, which a
-    /// tool-free Codex turn answers on.
     server_notifications: Mutex<Option<Sender<Value>>>,
-    /// The working directory of every tool-free one-shot and every Codex
-    /// app-server started, which Cairn provisions under its scratch root.
     scratch_cwds: Mutex<Vec<String>>,
 }
 
@@ -130,7 +97,6 @@ impl Recorder {
         }
     }
 
-    /// Hold the calling HTTP turn until the test has looked at it.
     fn hold(&self) {
         let mut released = self.released.lock().unwrap();
         let deadline = Instant::now() + WAIT;
@@ -152,13 +118,10 @@ impl Recorder {
     }
 }
 
-/// What the scripted providers answer a tool-free one-shot with.
 const CLAUDE_ANSWER: &str = "claude answer";
 const CODEX_ANSWER: &str = "codex answer";
 const SCHEMA_ANSWER: &str = r#"{"answer":"yes"}"#;
 
-/// A tool-free Claude one-shot's stream-json: one terminal result, with a
-/// structured output when the spec asked for a schema.
 fn claude_one_shot_output(spec: &SessionSpec) -> Vec<u8> {
     let mut result = json!({
         "type": "result", "subtype": "success", "session_id": spec.start.session_id(),
@@ -172,10 +135,6 @@ fn claude_one_shot_output(spec: &SessionSpec) -> Vec<u8> {
     format!("{result}\n").into_bytes()
 }
 
-/// Answers a tool-free Codex turn on the shared server's notification stream,
-/// the way the app-server would: the final message, usage, completion.
-/// How many one-shot Codex threads the scripted provider has opened; each is
-/// named by its number.
 static ONE_SHOT_THREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct ScriptedCodexTurn {
@@ -304,7 +263,6 @@ impl SessionControl for RecordingControl {
     }
 }
 
-/// Output that stays open until the recorder releases it.
 struct HeldOutput {
     rx: Receiver<Vec<u8>>,
 }
@@ -354,8 +312,6 @@ impl SessionProvider for RecordingClaude {
             assert!(claude.hook_settings.is_none());
             self.0.record("claude:tool_free");
             self.0.scratch_cwds.lock().unwrap().push(spec.cwd.clone());
-            // Every launch names its home; whose home it is follows from the
-            // credential it carries.
             if spec.secrets.names().any(|name| name == "CLAUDE_CONFIG_DIR") {
                 let on_api_key = spec.secrets.names().any(|name| name == "ANTHROPIC_API_KEY");
                 self.0.record(if on_api_key {
@@ -394,17 +350,10 @@ impl SessionProvider for RecordingClaude {
     }
 }
 
-/// What the Claude CLI answers when the account's holder has not accepted
-/// updated consumer terms: a refusal only that account's holder can clear.
 const TERMS_REFUSAL: &str = "API Error: 400 We've updated our Consumer Terms and Privacy Policy. You'll need to accept them in claude.ai with the email in /status to continue.";
 
-/// [`TERMS_REFUSAL`] without the CLI's `API Error: 400` prefix: the provider's
-/// own sentence, which a hold keeps as its reason.
 const TERMS_SENTENCE: &str = "We've updated our Consumer Terms and Privacy Policy. You'll need to accept them in claude.ai with the email in /status to continue.";
 
-/// A Claude CLI that refuses one-shots with [`TERMS_REFUSAL`]: on every
-/// account, or only on the one named, answering on any other as
-/// [`RecordingClaude`] does.
 struct TermsRefusingClaude(Arc<Recorder>, Option<String>);
 
 impl SessionProvider for TermsRefusingClaude {
@@ -440,7 +389,6 @@ impl SessionProvider for TermsRefusingClaude {
     }
 }
 
-/// An Antigravity CLI that records its launch and holds its stream open.
 struct RecordingAgy(Arc<Recorder>);
 
 impl SessionProvider for RecordingAgy {
@@ -520,9 +468,6 @@ impl SessionProvider for RecordingCodex {
             );
             self.0.record("codex:tool_free");
             self.0.scratch_cwds.lock().unwrap().push(spec.cwd.clone());
-            // Codex names every thread it opens afresh, and a pooled server
-            // fences a thread id until its release is confirmed, so each
-            // one-shot thread here has its own id too.
             let thread_id = format!(
                 "codex-one-shot-{}",
                 ONE_SHOT_THREADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -589,7 +534,6 @@ impl CodexSessionProvider for RecordingCodex {
     }
 }
 
-/// A host that runs nothing.
 struct InertHost;
 
 impl SessionHost for InertHost {
@@ -608,8 +552,6 @@ impl SessionHost for InertHost {
     fn place_file(&self, dir: &str, name: &str, _contents: &[u8]) -> Result<String, String> {
         Ok(format!("{dir}/{name}"))
     }
-    /// A clean host: no model catalog exists until a signed-in refresh writes
-    /// one, which is what hardening the home needs.
     fn prepare_codex_home(&self, models: CodexModels<'_>) -> Result<String, SessionError> {
         match models {
             CodexModels::Refresh { login: Some(_) } => Ok("/coverage/codex-home".to_string()),
@@ -620,30 +562,18 @@ impl SessionHost for InertHost {
     }
 }
 
-/// The model a provider is launched with, and what its launch must show.
 struct Plan {
     model: &'static str,
-    /// Recorder calls the launch must produce.
     launch: Vec<String>,
-    /// The one-shot completion call, for providers that serve one.
     one_shot: Option<String>,
-    /// Whether the session has a warm writer to send to and interrupt.
     warm: Option<&'static str>,
-    /// For a provider that answers decisions only: the call a decision must
-    /// make. Its session launch must be refused instead.
     decide: Option<String>,
-    /// For a provider that also answers decisions over a logprobs route: the
-    /// call admitting a decision must make, probing that route.
     logprobs_decide: Option<String>,
-    /// For a provider that routes each request to the deployment serving its
-    /// model: where every request must arrive, and under which name.
     routed: Option<Routed>,
 }
 
-/// Where a routed provider's every request must arrive.
 struct Routed {
     chat_url: &'static str,
-    /// The engine's own name for the model, which an alias is sent as.
     model: &'static str,
 }
 
@@ -686,7 +616,6 @@ fn plan(key: &str) -> Plan {
             logprobs_decide: None,
             routed: None,
         },
-        // A session only: no one-shot, no decision.
         "agy" => Plan {
             model: "gemini-4-neon-high",
             launch: vec!["agy:open".into(), "agy:open_turn".into()],
@@ -709,7 +638,6 @@ fn plan(key: &str) -> Plan {
         },
         "ollama" => http("qwen3:32b", key),
         "actual" => http("coverage-model", key),
-        // Launched by alias against the deployment `seed_inference` stands up.
         "inference" => Plan {
             logprobs_decide: Some(format!("complete:chat:{key}:whole")),
             routed: Some(Routed {
@@ -779,7 +707,6 @@ async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
         orch.add_account(provider, label.into(), auth, None)
             .unwrap();
     }
-    // A decision offer is selected among installed providers only.
     let mut enabled = orch.enabled_providers();
     enabled.push("typesafe".to_string());
     orch.update_settings(crate::models::UpdateSettings {
@@ -802,7 +729,6 @@ async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
             error: None,
         },
     );
-    // What a keyed TypeSafe refresh always carries.
     orch.model_catalog.write().unwrap().insert(
         "typesafe".to_string(),
         ProviderModelCatalog {
@@ -822,18 +748,10 @@ async fn orchestrator(recorder: &Arc<Recorder>) -> (Orchestrator, String) {
     (orch, format!("{CUSTOM_KEY_PREFIX}{custom}"))
 }
 
-/// One cairn-inference deployment of [`INFERENCE_MODEL`], whose engine answers
-/// to [`INFERENCE_SERVED_NAME`], which the act side holds healthy, so placement
-/// adopts it as a resident and answers a request on the pass that makes it.
-/// Nothing probes it here: no head is attached. The built-in provider's catalog
-/// is refreshed, which installs it, so a decision can be offered on it without
-/// the workspace enabling anything.
 async fn seed_inference(orch: &Orchestrator) {
     seed_inference_declaring(orch, "").await;
 }
 
-/// [`seed_inference`] with `profile` (indented profile keys, each line
-/// beginning with a newline) added to the coverage profile.
 async fn seed_inference_declaring(orch: &Orchestrator, profile: &str) {
     use cairn_common::executor_protocol::{GpuDevice, GpuMemory, GpuVendor, HostHealth};
     use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
@@ -938,7 +856,6 @@ machines:
     .await
     .unwrap();
 
-    // Built in: nothing enables it, and what discovery finds installs it.
     assert!(!orch.provider_enabled(crate::backends::inference::INFERENCE_BACKEND_KEY));
     orch.refresh_provider_model_catalog_blocking(crate::backends::inference::INFERENCE_BACKEND_KEY);
 }
@@ -972,8 +889,6 @@ pub(crate) fn config(
         opening_author: cairn_models::interface::session::InputAuthor::Operator,
         system_prompt_content: None,
         system_prompt_dynamic_tail: None,
-        // A launch's project segment as the store read it. `working_dir` is
-        // not a checkout and holds no AGENTS.md: assembly must not look there.
         project_instructions: Some(PROJECT_DOCTRINE.to_string()),
         model: Some(Model::new(model)),
         session_start: SessionStart::New {
@@ -1032,7 +947,6 @@ async fn seed_run(orch: &Orchestrator, run_id: &str, session_id: &str) {
         .unwrap();
 }
 
-/// Every text value the launches could have written: events, runs, sessions.
 async fn stored_text(orch: &Orchestrator) -> String {
     orch.db
         .local
@@ -1081,9 +995,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
         let session_id = format!("session-{key}");
 
         if let Some(call) = &plan.decide {
-            // No session to launch: the door refuses it, and a decision
-            // reaches Complete over the wire the catalog declares (checked
-            // with the other launches below).
             let backend = backend_for_name(Some(key));
             let (launch_orch, launch_config, launch_key) = (
                 orch.clone(),
@@ -1128,8 +1039,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
         for call in &plan.launch {
             recorder.wait_for(call);
         }
-        // Every backend assembles the project segment from the launch's
-        // instructions, whatever its working directory holds.
         wait_for_events(&orch, &run_id, "system:prompt", PROJECT_DOCTRINE).await;
         wait_for_events(&orch, &run_id, "system:prompt", r#""kind":"project""#).await;
 
@@ -1194,8 +1103,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
         }
 
         if let Some(call) = &plan.logprobs_decide {
-            // Admitting the decision probes its logprobs route, which the
-            // recorder refuses like every other call.
             let before = recorder.count(call);
             let request = serde_json::from_value(json!({
                 "model": format!("{key}/{}", plan.model),
@@ -1215,8 +1122,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
         }
     }
 
-    // Every Cairn inference launch asked placement for its model by its real
-    // name, which answered each from the resident it adopted.
     let requests = crate::fleet::models::store::load_every_request(&orch.db.local)
         .await
         .unwrap();
@@ -1246,10 +1151,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
         );
     }
 
-    // Every HTTP launch spoke a wire its catalog entry declares for the verb:
-    // a session streams, a one-shot completes. The declaration is resolved as
-    // an installed provider would resolve it, since not every provider here is
-    // in the workspace's installed list.
     let catalog = orch.catalog(&ModelScope::default()).unwrap();
     let discovered = orch.model_catalog.read().unwrap().clone();
     let sent = recorder.sent.lock().unwrap().clone();
@@ -1307,8 +1208,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
         "no Cairn inference session reached Complete"
     );
 
-    // The pooled Codex call path starts its server and opens its thread
-    // through the same provider, on a shared server.
     seed_run(&orch, "run-codex-call", "session-codex-call").await;
     let (call_orch, call_config) = (
         orch.clone(),
@@ -1327,8 +1226,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
     .unwrap();
     recorder.wait_for("codex:shared");
 
-    // A run held at Cairn's gate opens Cairn-only on its own server and on the
-    // pool alike; no ordinary launch above did.
     assert!(
         !recorder.saw("codex:cairn_only:dedicated") && !recorder.saw("codex:cairn_only:shared"),
         "an ordinary Codex launch opened Cairn-only"
@@ -1356,7 +1253,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
         recorder.wait_for(opened);
     }
 
-    // Live sessions report their launch facts, not a database guess.
     assert_eq!(
         view(&orch, "run-claude").backend_session_id.as_deref(),
         Some("claude-session")
@@ -1385,7 +1281,6 @@ async fn every_catalog_provider_launches_through_the_facet() {
     recorder.release();
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // Secrets reached the providers (checked above) and nothing stored.
     let stored = stored_text(&orch).await;
     for secret in [
         CLAUDE_KEY,
@@ -1427,7 +1322,6 @@ async fn complete_on(
     .unwrap()
 }
 
-/// Rows a one-shot must never write.
 async fn session_rows(orch: &Orchestrator) -> i64 {
     let mut total = 0;
     for table in ["runs", "sessions", "events"] {
@@ -1442,9 +1336,6 @@ async fn session_rows(orch: &Orchestrator) -> i64 {
     total
 }
 
-/// Claude and Codex serve a response as one tool-free round trip through the
-/// facet, on the account Cairn routes to, with the credential only
-/// subscription support presents, and without a run, session, or event.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_and_codex_serve_responses_through_the_facet() {
     use cairn_models::subscription::testing::TempHomes;
@@ -1467,7 +1358,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     })
     .unwrap();
 
-    // With no account, both refuse, naming where to fix it, and nothing opens.
     for key in ["claude", "codex"] {
         let backend = backend_for_name(Some(key));
         let reason = backend
@@ -1478,7 +1368,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
             .await
             .is_err());
     }
-    // The default `sm` tier, the way thread era summaries ask for it.
     let era = crate::responses::parse_definition(
         "---\nname: Coverage\ndescription: a coverage response\ntimeout: 30s\n---\nSay hi",
     )
@@ -1506,7 +1395,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
         "nothing launched"
     );
 
-    // A signed-in Claude subscription, and an OpenAI API key for Codex.
     let profile = orch
         .add_account(
             ApiProvider::Anthropic,
@@ -1554,7 +1442,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
         .iter()
         .any(|selection| selection.kind == "model" && selection.runnable));
 
-    // Claude: text, and a schema's structured output as the answer.
     let plain = complete_on(&orch, "claude", one_shot_request("haiku", None))
         .await
         .unwrap();
@@ -1583,7 +1470,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
         assert!(recorder.saw(call), "never saw {call}");
     }
 
-    // Codex: a runless thread on the pool, signed in with the routed key.
     let codex = complete_on(&orch, "codex", one_shot_request("gpt-coverage", None))
         .await
         .unwrap();
@@ -1621,7 +1507,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
         "a one-shot binds no run"
     );
 
-    // A journaled response names its account, and nothing else was written.
     let journaled = crate::responses::invoke_definition(
         &orch,
         &era,
@@ -1654,9 +1539,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     );
     assert_eq!(session_rows(&orch).await, 0);
 
-    // Every working directory was provisioned in the fixture's private scratch
-    // root, and none in the machine's own response scratch, whatever
-    // `CAIRN_HOME` this process inherited.
     let pinned = cairn_common::scratch::scratch_root();
     let machine_responses = cairn_common::paths::cairn_home()
         .join("scratch")
@@ -1681,7 +1563,6 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     recorder.release();
 }
 
-/// The terms hold a refused account carries, if any.
 fn terms_hold(orch: &Orchestrator, account_id: &str) -> Option<crate::credentials::AccountHold> {
     orch.get_credential_store()?
         .accounts
@@ -1692,10 +1573,6 @@ fn terms_hold(orch: &Orchestrator, account_id: &str) -> Option<crate::credential
         .filter(|hold| hold.kind == crate::credentials::AccountHoldKind::TermsAcceptance)
 }
 
-/// A Claude one-shot the only account refuses until its owner accepts the
-/// provider's updated terms holds that account and fails naming it and what
-/// lifts the hold. A response asked of it afterwards is refused by routing
-/// with the same account and act, without launching anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_claude_one_shot_names_the_account_it_ran_on() {
     use cairn_models::subscription::testing::TempHomes;
@@ -1781,9 +1658,6 @@ async fn a_refused_claude_one_shot_names_the_account_it_ran_on() {
     );
 }
 
-/// The account routing prefers because its usage is untouched is the one
-/// whose owner has not accepted the provider's updated terms. Its refusal
-/// holds it, and the same call is answered on the next account.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_terms_refused_claude_one_shot_is_served_on_the_next_account() {
     use cairn_models::subscription::testing::TempHomes;
@@ -1860,10 +1734,6 @@ async fn a_terms_refused_claude_one_shot_is_served_on_the_next_account() {
     recorder.release();
 }
 
-/// A decision is answered only by a decision-capable offer. A subscription-only
-/// workspace refuses with the fixes and launches nothing (no CLI, no Response);
-/// a Decisions provider is asked over the Decisions wire, whole and unstreamed;
-/// and a custom chat server is offered as a logprobs route.
 #[tokio::test(flavor = "multi_thread")]
 async fn decisions_launch_only_on_a_decision_capable_offer() {
     use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling};
@@ -1985,8 +1855,6 @@ async fn decisions_launch_only_on_a_decision_capable_offer() {
         .unwrap();
     let spark_key = cairn_models::types::catalog::custom_key(&spark.id);
     orch.refresh_provider_model_catalog_blocking(&spark_key);
-    // Selection alone: admitting a logprobs offer also probes it, which this
-    // recording completer refuses. The probe is covered in `decide.rs`.
     let offer = orch
         .catalog(&ModelScope::default())
         .unwrap()
@@ -1999,7 +1867,6 @@ async fn decisions_launch_only_on_a_decision_capable_offer() {
         (offer.provider.as_str(), offer.measured_by()),
         (spark_key.as_str(), Some(MeasuredBy::Logprobs))
     );
-    // Admission probes it, and the probe rides the wire the offer declares.
     let pinned = DecisionNode {
         models: Some(vec![cairn_config::allotment::AllotmentEntry::parse(
             &format!("{spark_key}/gemma4-26b"),
@@ -2028,14 +1895,9 @@ async fn decisions_launch_only_on_a_decision_capable_offer() {
     recorder.release();
 }
 
-/// The Claude CLI as it behaved in cairn/4978, scripted by session id. The
-/// first launch under an id creates the conversation and then reports an
-/// `init` without Cairn's tools; every later fresh start under that id is
-/// refused on stderr; an id it has never seen launches cleanly.
 #[derive(Default)]
 struct ScriptedClaude {
     created: Mutex<std::collections::HashSet<String>>,
-    /// The id each launch handed the CLI as `--session-id`, in order.
     launched_ids: Mutex<Vec<String>>,
 }
 
@@ -2092,7 +1954,6 @@ impl SessionProvider for ScriptedClaude {
     }
 }
 
-/// `(status, exit_reason, error_message)` once the run leaves `starting`/`live`.
 async fn settled_run(
     orch: &Orchestrator,
     run_id: &str,
@@ -2149,10 +2010,6 @@ async fn launch_claude(orch: &Orchestrator, run_id: &str, session_id: &str) {
     .unwrap_or_else(|error| panic!("{run_id} did not launch: {error}"));
 }
 
-/// cairn/4978, the provider half. A launch rejected at `init` records why on
-/// its run; a relaunch the CLI refuses because the id is taken settles on its
-/// own run, promptly and typed, rather than waiting for the reaper; and a
-/// fresh id launches and confirms its handle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_claude_start_settles_on_its_own_run() {
     let recorder = Arc::new(Recorder::default());
@@ -2175,16 +2032,12 @@ async fn a_refused_claude_start_settles_on_its_own_run() {
         .await
         .unwrap();
 
-    // The first launch: the CLI creates the conversation, then its `init`
-    // lacks Cairn's tools and the host rejects it.
     launch_claude(&orch, "run-1", "sess-a-rejected").await;
     let (status, exit_reason, error) = settled_run(&orch, "run-1").await;
     assert_eq!(status, "crashed");
     assert_eq!(exit_reason.as_deref(), Some("session_start_rejected"));
     assert!(error.is_some_and(|error| !error.is_empty()));
 
-    // A retry under the same id: the CLI refuses on stderr and exits with no
-    // output. Before cairn/4978 this run stayed `live` until the reaper.
     launch_claude(&orch, "run-2", "sess-a-rejected").await;
     let (status, exit_reason, error) = settled_run(&orch, "run-2").await;
     assert_eq!(status, "crashed");
@@ -2196,7 +2049,6 @@ async fn a_refused_claude_start_settles_on_its_own_run() {
         "{error:?}"
     );
 
-    // A fresh id launches and confirms its handle.
     launch_claude(&orch, "run-3", "sess-b").await;
     let (status, exit_reason, _) = settled_run(&orch, "run-3").await;
     assert_eq!(status, "exited");
@@ -2216,10 +2068,8 @@ async fn a_refused_claude_start_settles_on_its_own_run() {
     );
 }
 
-/// A package download held at its start until opened, then serving `bytes`.
 struct GatedDownload {
     bytes: Vec<u8>,
-    /// `(open, downloads begun)`.
     state: Mutex<(bool, usize)>,
     changed: Condvar,
 }
@@ -2271,9 +2121,6 @@ impl cairn_models::managed::Fetch for GatedDownload {
     }
 }
 
-/// A host whose `cli` is a real managed install (the engine Cairn ships,
-/// downloading through a test [`cairn_models::managed::Fetch`]), and
-/// otherwise inert.
 struct InstallingHost {
     cli: Cli,
     tool: Arc<cairn_models::managed::ManagedTool>,
@@ -2320,8 +2167,6 @@ impl SessionHost for InstallingHost {
     }
 }
 
-/// A managed `spec` under `dir` whose pin names `pinned` and whose downloads
-/// go through `fetch`, with no published pin to follow.
 fn managed_tool(
     spec: &'static cairn_models::managed::ToolSpec,
     dir: &std::path::Path,
@@ -2345,7 +2190,6 @@ fn managed_tool(
     )
 }
 
-/// How many of `run_id`'s events of `event_type` contain `needle`.
 async fn events_like(orch: &Orchestrator, run_id: &str, event_type: &str, needle: &str) -> i64 {
     let (run, kind, like) = (
         run_id.to_string(),
@@ -2398,10 +2242,6 @@ async fn seed_claude_session(orch: &Orchestrator, session_id: &str) {
         .unwrap();
 }
 
-/// cairn/5106, section 1a. A Claude launch issued while the operator's
-/// install of the pinned CLI is still downloading waits on that install, tells its
-/// transcript so once, starts when the install lands, and completes its
-/// turn: no failed turn, no second download.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_launch_during_first_install_completes_its_turn() {
@@ -2419,7 +2259,6 @@ async fn claude_launch_during_first_install_completes_its_turn() {
     });
     seed_claude_session(&orch, "sess-install").await;
 
-    // The install the operator started, held mid-download.
     let installer = std::thread::spawn({
         let tool = tool.clone();
         move || tool.ensure()
@@ -2468,9 +2307,6 @@ async fn claude_launch_during_first_install_completes_its_turn() {
     assert_eq!(gate.begun(), 1, "one install, not two");
 }
 
-/// The Codex twin, through the same launch helper both backends resolve
-/// their CLI with: the wait is told once and the launch resolves the release
-/// the install lands.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_launch_during_first_install_waits_then_resolves() {
@@ -2536,10 +2372,6 @@ async fn codex_launch_during_first_install_waits_then_resolves() {
     );
 }
 
-/// A launch never installs: with nothing on disk it is refused as not
-/// installed and downloads nothing. After the operator's install is refused
-/// for a download that does not match the pin, every launch is refused at
-/// once with that typed refusal, without downloading again.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_launch_never_installs_and_refuses_typed_after_a_digest_mismatch() {
@@ -2596,9 +2428,6 @@ async fn claude_launch_never_installs_and_refuses_typed_after_a_digest_mismatch(
     assert_eq!(gate.begun(), 1, "no launch downloaded again");
 }
 
-/// A launch stopped while it waits on the first install never reaches the
-/// provider: it detaches from the wait at once, and when the install lands
-/// nothing is spawned and no prompt is sent. The install itself goes on.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_launch_stopped_while_its_cli_installs_never_spawns() {
@@ -2645,7 +2474,6 @@ async fn a_launch_stopped_while_its_cli_installs_never_spawns() {
     )
     .await;
 
-    // What an operator Stop leaves on a run that has no process yet.
     orch.db
         .local
         .execute(
@@ -2674,11 +2502,6 @@ async fn a_launch_stopped_while_its_cli_installs_never_spawns() {
     );
 }
 
-/// A spawned Claude CLI as the production [`ClaudeCli`] provider drives it:
-/// its stdin is recorded byte for byte, its stdout stays open until the host
-/// drops its sender, and it is alive until killed.
-///
-/// [`ClaudeCli`]: cairn_models::session::claude::ClaudeCli
 struct PipedClaude {
     stdin: Option<Box<dyn std::io::Write + Send>>,
     stdout: Option<Receiver<Vec<u8>>>,
@@ -2724,8 +2547,6 @@ impl std::io::Write for RecordedStdin {
     }
 }
 
-/// One process the host spawned: its arguments, what reached its stdin, and
-/// whether it was killed.
 struct Spawned {
     args: Vec<String>,
     stdin: Arc<Mutex<Vec<u8>>>,
@@ -2738,7 +2559,6 @@ impl Spawned {
         self.args.get(at + 1).map(String::as_str)
     }
 
-    /// The text of every stream-json line written to stdin, in order.
     fn inputs(&self) -> Vec<String> {
         let bytes = self.stdin.lock().unwrap().clone();
         String::from_utf8(bytes)
@@ -2760,7 +2580,6 @@ impl Spawned {
     }
 }
 
-/// A host on which the production Claude provider spawns [`PipedClaude`]s.
 #[derive(Default)]
 struct PipedHost {
     spawned: Mutex<Vec<Spawned>>,
@@ -2810,9 +2629,6 @@ impl SessionHost for PipedHost {
     }
 }
 
-/// An installed replacement whose continuation is a held Claude rewind for
-/// `held_run`, with `launched_run` (the run that actually starts) seeded
-/// `starting` on the successor session and turn.
 async fn installed_held_replacement(
     orch: &Orchestrator,
     tag: &str,
@@ -2865,7 +2681,6 @@ async fn installed_held_replacement(
     rewind
 }
 
-/// Start `run` through the production launch door and Claude backend.
 async fn start_claude_run(orch: &Orchestrator, run: &str, session: &str, first_input: &str) {
     let mut launch_config = config(run, session, "sonnet", false);
     launch_config.prompt = first_input.to_string();
@@ -2884,16 +2699,6 @@ async fn start_claude_run(orch: &Orchestrator, run: &str, session: &str, first_i
     .unwrap_or_else(|error| panic!("{run} did not start: {error}"));
 }
 
-/// A held Claude replacement through the production adapter and the real
-/// Claude CLI provider, with only the spawned process faked. The process
-/// opened with `--resume S --resume-session-at U` is given nothing until the
-/// successor's actual start adopts it and writes the corrected message as
-/// its one first input, with no seed and no second process. A successor whose
-/// held process is gone (a restart) opens one fresh conversation whose one
-/// first input is the recorded seed then the correction. A launch of the turn
-/// on another run (the held run never started) opens one fresh conversation
-/// with the funnel's seeded message, delivered once and never into the held
-/// rewound process.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actual_start() {
@@ -2937,8 +2742,6 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
         })
     };
 
-    // Adoption: the held rewound process takes the correction as its first
-    // and only input.
     let rewind = installed_held_replacement(
         &orch,
         "adopt",
@@ -2970,7 +2773,6 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
     );
     assert_eq!(events_like(&orch, "run-adopt", "user:seed", "").await, 0);
 
-    // Missing held process: one fresh conversation from the recorded seed.
     installed_held_replacement(&orch, "lost", "run-lost", "run-lost", "SAFE-PREFIX-LOST").await;
     start_claude_run(&orch, "run-lost", "sess-lost", "CORRECTED-LOST").await;
     assert_eq!(host.count(), 2);
@@ -2989,10 +2791,6 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
         1
     );
 
-    // The held run never started: the funnel's own selection puts the turn on
-    // another run, seeded, and retires exactly the unused hold (process and
-    // bearer) without writing to it. Another job's hold, the new run's bearer,
-    // and a later hold on the same job are untouched.
     let rewind = installed_held_replacement(
         &orch,
         "other",
@@ -3075,9 +2873,6 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
     host.get(5, |next| {
         assert!(!next.killed.load(std::sync::atomic::Ordering::SeqCst))
     });
-    // An operator Stop of the prepared run before any launch: the run ends
-    // `exited` with no process, and the process held for it is retired with
-    // its bearer. Other holds and their bearers are untouched.
     let rewind =
         installed_held_replacement(&orch, "stop", "run-stop", "run-stop", "SAFE-PREFIX-STOP").await;
     open_held("job-stop", "op-stop", "run-stop", rewind.clone())
@@ -3124,9 +2919,6 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
     recorder.release();
 }
 
-/// A System One deployment that builds segments: each segment is answered
-/// with the next id, each decision with a reply whose prompt was mostly read
-/// from the cache.
 #[derive(Default)]
 struct SystemOneServer {
     sent: Mutex<Vec<(&'static str, String, Value)>>,
@@ -3165,11 +2957,6 @@ impl Complete for SystemOneServer {
     }
 }
 
-/// The named decision door, through placement, a System One deployment whose
-/// profile declares every optional input, and zero-data-retention admission:
-/// the segment is built once and named by id on both calls, the images and
-/// both adapters reach the decision body, and the reply reports the cached
-/// share of its prompt.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     let mut orch = seeded_orchestrator().await;
@@ -3183,8 +2970,6 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
         "\n    decideWire: systemone\n    decideSupportsSegments: true\n    decideSupportsImages: true\n    decideSupportsPostContextAdapters: true\n    verbs: [complete, session, decide]\n    modalities: {input: [text, image], output: [text, decisions]}",
     )
     .await;
-    // Placement holds the deployment resident once it is asked for, which
-    // is what lists the model's decide offer.
     let warm = orch.clone();
     tokio::task::spawn_blocking(move || {
         super::inference_route::ready_blocking(

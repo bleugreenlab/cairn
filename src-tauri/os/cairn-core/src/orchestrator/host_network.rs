@@ -1,8 +1,3 @@
-//! The worker and surfaces around this machine's network authority
-//! (`services::host_network`): sampling the route, persisting confirmed
-//! episodes, promoting held launches once when the route returns, and the
-//! snapshot the desktop announces from.
-
 use super::Orchestrator;
 use cairn_core_base::services::host_network::{
     Connectivity, EpisodeTransition, RouteEvidence, LOCAL_HOST,
@@ -15,22 +10,15 @@ use cairn_core_base::storage::host_network::{
 use cairn_core_base::storage::{DbResult, HostOfflineHold};
 use serde::Serialize;
 
-/// Published with a fresh [`HostNetworkSnapshot`] on every change.
 pub const HOST_NETWORK_EVENT: &str = "host-network-changed";
 
-/// A recovery older than this is history, not news: a desktop opened later
-/// does not announce it.
 const RECOVERY_NOTICE_FRESH_S: i64 = 10 * 60;
 
-/// What the desktop shows about this machine's network: the state, the latest
-/// episode and which of its announcements are still owed.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HostNetworkSnapshot {
-    /// `online`, `offline` or `unknown`.
     pub connectivity: &'static str,
     pub episode: Option<HostNetworkEpisodeView>,
-    /// Launches queued on the open episode.
     pub waiting_launches: u64,
 }
 
@@ -40,9 +28,7 @@ pub struct HostNetworkEpisodeView {
     pub id: String,
     pub started_at_unix_ms: i64,
     pub ended_at_unix_ms: Option<i64>,
-    /// The offline sentence has not been shown and the outage still holds.
     pub offline_notice_owed: bool,
-    /// The recovery sentence has not been shown and the recovery is recent.
     pub recovery_notice_owed: bool,
 }
 
@@ -76,9 +62,6 @@ pub async fn snapshot(orch: &Orchestrator) -> DbResult<HostNetworkSnapshot> {
     })
 }
 
-/// Claim delivery of `notice` for one desktop window (`client`). Only the
-/// window holding the claim shows it; see
-/// [`cairn_core_base::storage::host_network::claim_host_network_notice`].
 pub async fn claim(
     orch: &Orchestrator,
     episode_id: &str,
@@ -95,8 +78,6 @@ pub async fn claim(
     .await
 }
 
-/// Record that a desktop showed `notice`, then publish the snapshot so every
-/// other window stops owing it too.
 pub async fn acknowledge(
     orch: &Orchestrator,
     episode_id: &str,
@@ -127,9 +108,6 @@ async fn publish(orch: &Orchestrator) -> Option<HostNetworkSnapshot> {
     }
 }
 
-/// Publish the snapshot only if it differs from `last`: during an outage the
-/// held set grows and shrinks as launches queue, start and are cancelled, and
-/// the banner's count follows it on the sampler's cadence.
 async fn publish_if_changed(orch: &Orchestrator, last: &mut Option<HostNetworkSnapshot>) {
     let Ok(current) = snapshot(orch).await else {
         return;
@@ -142,13 +120,6 @@ async fn publish_if_changed(orch: &Orchestrator, last: &mut Option<HostNetworkSn
     }
 }
 
-/// Bring the authority up to date with what a previous process left: an open
-/// episode is kept, dated where it began, unless a route is seen now; a
-/// restart is never itself evidence of recovery. A first no-route sample with
-/// no episode on record is confirmed (`confirm_after` later) before the
-/// reconciliation completes, so a machine that boots offline holds its queue
-/// from the start. Startup recovery awaits this before readiness opens any
-/// launch path (`Orchestrator::await_host_network_reconciled`).
 pub(crate) async fn reconcile_on_startup(orch: &Orchestrator, confirm_after: std::time::Duration) {
     let db = &orch.db.local;
     let now = chrono::Utc::now().timestamp();
@@ -165,9 +136,6 @@ pub(crate) async fn reconcile_on_startup(orch: &Orchestrator, confirm_after: std
             if evidence == RouteEvidence::UsableRoute {
                 apply(orch, &evidence, now).await;
             } else {
-                // Nobody watched between the previous process's last sample
-                // and now: the episode stays whole, but that stretch is
-                // recorded as unobserved rather than proven offline.
                 if let Err(error) =
                     record_host_network_gap(db, &open.id, open.started_at, now).await
                 {
@@ -200,7 +168,6 @@ pub(crate) async fn reconcile_on_startup(orch: &Orchestrator, confirm_after: std
     publish(orch).await;
 }
 
-/// Fold one observation into the authority and act on what it decided.
 pub(crate) async fn apply(orch: &Orchestrator, evidence: &RouteEvidence, now: i64) {
     let transition = orch
         .host_network
@@ -226,8 +193,6 @@ pub(crate) async fn apply(orch: &Orchestrator, evidence: &RouteEvidence, now: i6
                     });
                     publish(orch).await;
                 }
-                // The tracker forgot the confirmation, so the next two samples
-                // try again.
                 Err(error) => log::warn!("host network: outage not recorded: {error}"),
             }
         }
@@ -253,9 +218,6 @@ pub(crate) async fn apply(orch: &Orchestrator, evidence: &RouteEvidence, now: i6
     }
 }
 
-/// One promotion of every lane, so each launch the outage held is leased by
-/// the ordinary admission rules (capacity, memory, ownership) and started
-/// once.
 pub(crate) fn promote_after_recovery(orch: &Orchestrator) {
     let orch_for_pass = orch.clone();
     orch.spawn_blocking_detached(move || {
@@ -264,7 +226,6 @@ pub(crate) fn promote_after_recovery(orch: &Orchestrator) {
     });
 }
 
-/// Start sampling: reconcile once, then sample on the authority's cadence.
 pub(crate) fn spawn(orch: &Orchestrator) {
     if !orch.host_network.claim_sampler() {
         return;
@@ -312,8 +273,6 @@ mod tests {
         .build()
     }
 
-    /// Many no-route samples make one episode and one recovery; the snapshot
-    /// owes each announcement once and stops owing it when acknowledged.
     #[tokio::test]
     async fn an_outage_is_one_episode_announced_once_each_way() {
         let orch = fixture("host-network-episode").await;
@@ -356,8 +315,6 @@ mod tests {
         );
     }
 
-    /// A restart keeps an outage that still holds, dated where it began, and
-    /// closes one whose route has returned.
     #[tokio::test]
     async fn startup_keeps_a_held_outage_and_closes_a_recovered_one() {
         let orch = fixture("host-network-restart").await;
@@ -400,10 +357,6 @@ mod tests {
             .is_none());
     }
 
-    /// A machine that boots offline with nothing on record confirms its first
-    /// no-route sample before reconciliation completes, so the queue is held
-    /// from the moment readiness opens; a single no-route followed by a route
-    /// holds nothing.
     #[tokio::test]
     async fn a_fresh_offline_boot_is_confirmed_before_reconciliation_completes() {
         let orch = fixture("host-network-fresh-boot").await;
@@ -433,8 +386,6 @@ mod tests {
         assert!(blip.host_network.offline_hold().is_none());
     }
 
-    /// Startup recovery waits for a running sampler's reconciliation and
-    /// proceeds at once for a host that runs none.
     #[tokio::test]
     async fn readiness_waits_for_a_sampler_reconciliation() {
         let orch = fixture("host-network-await").await;
@@ -458,7 +409,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Two windows offered the same owed announcement: one delivers it.
     #[tokio::test]
     async fn one_window_claims_each_announcement() {
         let orch = fixture("host-network-claim").await;

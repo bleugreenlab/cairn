@@ -54,11 +54,6 @@ impl CoalescedLeaderCompletionGuard {
 
 use cairn_fleet::callback_sink::lock_through_poison;
 
-/// The error line for a coalesced leader that ended without an outcome.
-///
-/// Two populations end this way and look nothing alike to the person reading
-/// the log: a leader whose task panicked, and one whose task was dropped
-/// unfinished, which is what a runtime shutting down does to every task on it.
 pub(super) fn unfinished_leader_line(
     leader: &RequestIdentity,
     work_class: PlacementWorkClass,
@@ -92,9 +87,6 @@ impl Drop for CoalescedLeaderCompletionGuard {
         if let Some(id) = &self.runner_context_id {
             self.pool.end_runner_context(id);
         }
-        // The leader's queue entry is withdrawn by its own guard, which drops
-        // first, so the binding is usually gone by now; the machine's last
-        // snapshot still names the request until it next reports.
         let machine = self
             .pool
             .queue
@@ -110,10 +102,6 @@ impl Drop for CoalescedLeaderCompletionGuard {
                 std::thread::panicking(),
             )
         );
-        // A leader that ended without an outcome proves nothing about the
-        // machine it may have been granted to. Before a grant its question
-        // owes nothing; after one, the debt stays, unconfirmed, naming that
-        // machine.
         if lock_through_poison(&self.pool.purposes).end_unconfirmed(
             &self.leader,
             purpose::UnconfirmedReason::LeaderVanished,
@@ -146,10 +134,6 @@ impl Drop for CoalescedLeaderCompletionGuard {
     }
 }
 
-/// Scrub the free-form text an executor reports with a terminal outcome.
-///
-/// Unlike live output it arrives whole, so one exact pass covers chunk
-/// boundaries. Diagnostics can quote commands, paths, and their output too.
 pub(super) fn scrub_cell_outcome(outcome: &mut CellOutcome) {
     use crate::security::{Crossing, DetectionReport, Sanitizer};
 
@@ -196,17 +180,12 @@ impl Drop for CoalescedSubscriberDropGuard {
     }
 }
 
-/// What detaching one subscriber did to the execution it was waiting on.
 pub(super) enum Detachment {
-    /// The last subscriber let go, so the execution itself is retired.
     Retired { leader: RequestIdentity },
-    /// Interest released; the execution continues for the subscribers left.
     Released { remaining: usize },
-    /// No such subscriber.
     Unknown,
 }
 
-/// Release a racing claim when the withdrawal decision has been applied.
 struct QueuedCheckWithdrawal<'a> {
     fleet: &'a Fleet,
     entry_id: queue::EntryId,
@@ -225,18 +204,11 @@ impl Drop for QueuedCheckWithdrawal<'_> {
     }
 }
 
-/// What a retraction did, in terms a surface can state without guessing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase", tag = "outcome")]
 pub enum CancelOutcome {
-    /// Nobody else wanted this answer, so the work has been told to stop.
-    /// Ungranted work ends through the runner's cancellation tail; granted work
-    /// still needs its machine's terminal report, not just a delivered Cancel.
     Stopping,
-    /// This requester let go and the work continues for the ones that remain.
     Released { remaining: usize },
-    /// Nothing live goes by that name: it finished, or was already retired,
-    /// between the row rendering and the click landing.
     Unknown,
 }
 
@@ -286,11 +258,6 @@ impl Fleet {
         generation: u64,
         message: ExecutorMessage,
     ) -> bool {
-        // Every frame on a retired link is superseded by what the current one
-        // says, except a result: it is the only record that a command ran, and
-        // the runner may already have read it off the old socket when a redial
-        // replaced that link and carried the claim forward. The `Result` arm
-        // judges it against the claim's binding instead.
         if !matches!(message, ExecutorMessage::Result { .. })
             && self
                 .lock_connections()
@@ -324,9 +291,6 @@ impl Fleet {
                     outcome,
                 )
             }
-            // A machine takes responsibility for an entry it was offered. This
-            // is the moment work binds; the placement pass waiting on the entry
-            // sees the transition and sends the grant.
             ExecutorMessage::ResidentProcessEvent { event } => {
                 if self.resident_event_is_current(executor_id, generation, &event) {
                     self.end_relay_of_exited_process(executor_id, &event);
@@ -336,9 +300,6 @@ impl Fleet {
                 }
                 false
             }
-            // Solicited responses are composed outside the serialized snapshot
-            // publisher and can arrive after a newer account. They cannot
-            // replace posted state or establish disappearance.
             ExecutorMessage::SnapshotResponse { .. } => false,
             ExecutorMessage::HealthUpdated { health } => {
                 self.apply_executor_health(executor_id, generation, health);
@@ -371,9 +332,8 @@ impl Fleet {
                 last_update,
                 machine,
             } => {
-                // Answer every beat with who is still waiting. Pacing the report
-                // off the executor's own beat rather than a runner-side timer is
-                // what lets both sides size the reap window from one constant.
+                // WHY: the report is paced off the executor's own beat rather than a runner-side
+                // timer, so both sides size the reap window from one constant.
                 self.report_waiting_requests(executor_id, generation);
                 self.update_advertisement_and_health(
                     executor_id,
@@ -387,18 +347,14 @@ impl Fleet {
             ExecutorMessage::AdvertisementUpdated { advertisement } => {
                 self.update_advertisement(executor_id, generation, advertisement)
             }
-            // Placement reads the roots; the public fleet reading does not.
             ExecutorMessage::WarmRootsChanged { revision, change } => {
                 self.apply_warm_roots(executor_id, generation, revision, change);
                 false
             }
-            // Health only: the public fleet reading did not change shape, as
-            // the CPU snapshot this frame replaced almost never did either.
             ExecutorMessage::MachineSampled { sample } => {
                 self.record_machine_sample(executor_id, generation, sample);
                 false
             }
-            // What the dispatcher places by (cairn/7303).
             ExecutorMessage::Room { seq, room } => {
                 self.record_room(executor_id, generation, seq, room);
                 false
@@ -470,18 +426,6 @@ impl Fleet {
         self.in_flight.lock().unwrap().leader_of(identity)
     }
 
-    /// Where the execution behind one pure-verdict check subscriber stands:
-    /// preparing, placing (with each machine's latest decline), or running on
-    /// a named machine since its claim, and whose run it is when it coalesced
-    /// onto another request's.
-    ///
-    /// `subscriber` is the identity [`check_subscriber`] mints for a
-    /// check request. `None` when no execution
-    /// is known for it, or the one it had is between leaving the queue and
-    /// settling; a caller treats that as nothing new to say.
-    ///
-    /// A pure read. The in-flight registry is released before the queue and
-    /// the preparation table are read, so it never holds two of those locks.
     pub(crate) fn check_dispatch_phase(
         &self,
         subscriber: &RequestIdentity,
@@ -496,11 +440,6 @@ impl Fleet {
         })
     }
 
-    /// Where one request's own execution stands, read by the identity it was
-    /// queued under: `(request_id, attempt_id)`. A write-check batch is never
-    /// coalesced, so it is read here directly rather than through a subscriber.
-    /// `None` while it is being prepared outside the preparation table, or once
-    /// it has left the queue.
     pub(crate) fn request_dispatch_phase(
         &self,
         identity: &RequestIdentity,
@@ -509,14 +448,6 @@ impl Fleet {
             .map(|(phase, _)| phase)
     }
 
-    /// Why a request is still queued, from the queue entry that holds it
-    /// (cairn/6499): each machine's latest refusal in its own words with the
-    /// room it came under, what the latest placement pass did with each
-    /// machine it named, and the turns it waits behind. Answers for any queued
-    /// request, pinned or free to move. This is the one account of a queued
-    /// request: the check board, and through it a check request's durable
-    /// row, are written from this same phase. `None` once a machine has
-    /// claimed it or it has left the queue.
     pub fn queued_request_account(&self, request_id: &str) -> Option<CheckDispatchPhase> {
         let identity = self.queue.attempt_identity_of(request_id)?;
         match self.request_dispatch_phase(&identity)? {
@@ -549,12 +480,6 @@ impl Fleet {
             .leader_deadline_evidence(self.coalesced_leader(identity).as_ref())
     }
 
-    /// Whether this runner's registry holds a live subscriber for the request.
-    ///
-    /// A per-incarnation answer: right after a boot the registry is empty while
-    /// remote batches are still running, so a miss is evidence of death only
-    /// for a request this incarnation placed, or once its machine has
-    /// reattached without rebinding it (tenets 308, 309 and 311).
     pub fn is_request_in_flight(&self, request_id: &str) -> bool {
         self.in_flight
             .lock()
@@ -564,7 +489,6 @@ impl Fleet {
             .any(|(id, _)| id == request_id)
     }
 
-    /// Whether any attempt of `request_id` was retired (told to cancel).
     #[cfg(any(test, feature = "test-utils"))]
     pub fn was_retired_for_test(&self, request_id: &str) -> bool {
         self.cancelled_leaders
@@ -586,16 +510,11 @@ impl Fleet {
                 self.note_dispatch_room_refusals(machines)
             });
     }
-    /// Persist a supersession only after reserving the exact queued check
-    /// consumer against its physical claim, then detach it from that execution.
-    /// Look up the durable row's subscriber even before its progress is stored.
     pub(crate) async fn withdraw_queued_check_request(
         &self,
         row_id: &str,
         persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
     ) -> Result<bool, String> {
-        // A dropped Turso commit can still become durable. The fleet owns
-        // persistence and detachment once started, even if filing goes away.
         let fleet = self.clone();
         let row_id = row_id.to_string();
         let (send, receive) = oneshot::channel();
@@ -613,8 +532,6 @@ impl Fleet {
         row_id: String,
         persist: impl std::future::Future<Output = Result<bool, String>>,
     ) -> Result<bool, String> {
-        // Do not race a late subscriber's adoption registration. Claim cannot
-        // start a durable grant for this execution until the reservation ends.
         let gate = self.check_adoptions.lock().unwrap().mutation.clone();
         let _adoption = gate.lock().await;
         let (subscriber, leader, reservation) = {
@@ -654,8 +571,6 @@ impl Fleet {
                 self.reseat_leader(&leader);
                 false
             }
-            // The waiter may have gone away independently during persistence.
-            // Do not resume its pending claim if nobody still needs the work.
             Detachment::Unknown => !self
                 .in_flight
                 .lock()
@@ -665,8 +580,6 @@ impl Fleet {
                 .any(|(key, execution)| key.leader == leader && !execution.subscribers.is_empty()),
         };
         if retired {
-            // Remove the entry before releasing the claim fence. Its
-            // normal retirement tail gives back any outstanding offer.
             self.queue.withdraw(
                 &leader,
                 "withdrawn: superseded before any machine claimed it".into(),
@@ -681,14 +594,6 @@ impl Fleet {
         self.cancel_request_with_cause(request_id, CancelCause::OperatorRetracted)
     }
 
-    /// Withdraw one request's own consumer, and the work behind it only when
-    /// nobody else is waiting on that work.
-    ///
-    /// A request is found by its consumer first. A check request waits under
-    /// its check subscriber ([`check_subscriber`]) rather than under the
-    /// identity it leads with, so both names are looked up: missing it would
-    /// fall through to retiring the queue item, and with it every other
-    /// request that coalesced onto that item.
     pub(crate) fn cancel_request_with_cause(
         &self,
         request_id: &str,
@@ -699,16 +604,10 @@ impl Fleet {
             .lock()
             .unwrap()
             .subscriber_for_request(request_id);
-        // A request whose result upload this runner has seen is past its
-        // commands: nothing is left to stop, and its result settles it.
         if self.request_is_publishing(request_id) {
             return CancelOutcome::Unknown;
         }
         if let Some(identity) = subscriber {
-            // A purpose item that only joined another leader's execution ends
-            // through its own retirement, which releases its subscriptions and
-            // its cadence consumers and leaves the question owing the joined
-            // execution if this was its last subscriber.
             let joiner = self
                 .purpose_joiners
                 .lock()
@@ -725,10 +624,6 @@ impl Fleet {
             }
             return match self.detach_coalesced_subscriber(&identity, Some(cause.clone())) {
                 Detachment::Retired { leader } => {
-                    // Retiring, not retired: the key stays owed until this
-                    // leader's terminal outcome lands, so a fresh answer to the
-                    // same question waits for the death rather than starting
-                    // beside it.
                     self.purposes
                         .lock()
                         .unwrap()
@@ -742,9 +637,6 @@ impl Fleet {
         let Some(identity) = self.queue.attempt_identity_of(request_id) else {
             return CancelOutcome::Unknown;
         };
-        // The item leads an execution other requests still wait on, and this
-        // request's own consumer is already gone: retiring the item would end
-        // their answers for a cancel none of them asked for.
         let others_waiting = self
             .in_flight
             .lock()
@@ -759,27 +651,10 @@ impl Fleet {
             .lock()
             .unwrap()
             .retire(&identity, unix_time_ms());
-        // An executor built from this tree binds the request identity when it
-        // CLAIMS an offer, on its message loop and before anything is spawned,
-        // so a Cancel naming it is found whatever phase it has reached.
-        //
-        // The honest word is "stopping" whether or not the Cancel could be
-        // delivered. A delivered instruction is not a stopped process, and an
-        // undelivered one leaves the work's question owing a death this click
-        // just recorded; either way the row stays until evidence says the work
-        // ended. Reporting "unknown" over a debt the runner now holds would
-        // hide the one thing the operator needs to know.
         self.retire_item(&identity, cause);
         CancelOutcome::Stopping
     }
 
-    /// Deliver a leader's settlement to everyone waiting on the execution `key`
-    /// names. The key carries the leader, so a completion can only ever settle
-    /// the execution its own leader opened, never a later one for the same
-    /// content.
-    /// Run a coalesced leader to its terminal outcome on the runtime that hosts
-    /// this fleet, so that it ends only by settling, never because the caller
-    /// that opened it went away. See [`Fleet::host_runtime`].
     pub(super) fn spawn_leader(
         &self,
         leader: impl std::future::Future<Output = ()> + Send + 'static,
@@ -794,10 +669,8 @@ impl Fleet {
         }
     }
 
-    /// Deliver `settlement` to every subscriber of `key`.
-    ///
-    /// Reached from the leader's completion guard during an unwind, so its locks
-    /// recover from poison rather than panicking a second time.
+    // WHY: reached from the leader's completion guard during an unwind, so its locks recover from
+    // poison rather than panicking a second time.
     pub(super) fn complete_coalesced_for_leader(
         &self,
         key: &CoalescingKey,
@@ -815,8 +688,6 @@ impl Fleet {
         true
     }
 
-    /// Take `key`'s execution out of the registry, so exactly one settlement
-    /// ever answers its subscribers.
     fn take_coalesced(&self, key: &CoalescingKey) -> Option<InFlightExecution> {
         lock_through_poison(&self.in_flight).take(key)
     }
@@ -840,8 +711,6 @@ impl Fleet {
         }
     }
 
-    /// Forget `leader` as a coalesced leader once none of its keys is left to
-    /// deliver, and say whether that was so.
     fn release_drained_leader(&self, leader: &RequestIdentity) -> bool {
         let leader_still_active = lock_through_poison(&self.in_flight).holds_leader(leader);
         if !leader_still_active {
@@ -857,14 +726,6 @@ impl Fleet {
         }
     }
 
-    /// Release one subscriber's interest in a coalesced execution.
-    ///
-    /// `on_behalf` is the cause when someone other than the subscriber's own
-    /// wait is ending it — a job stop, a session closing, an operator. That
-    /// subscriber's waiter is still listening, so it is told why before its
-    /// entry goes; a removed sender with nothing sent would read as the result
-    /// channel failing. `None` is the waiter detaching itself, with nobody left
-    /// to tell.
     pub(super) fn detach_coalesced_subscriber(
         &self,
         identity: &RequestIdentity,
@@ -895,12 +756,7 @@ impl Fleet {
             self.cancelled_leaders.lock().unwrap().remove(&leader);
             return Detachment::Released { remaining };
         }
-        // A leader nobody waits on any more ends now if it was never granted,
-        // rather than whenever a machine happens to claim it.
         self.retirements.notify_waiters();
-        // The execution stays coalescible until its terminal outcome, so a
-        // follower can still join it after this. Recorded against the leader,
-        // the cause reaches that follower with the cancelled outcome.
         if let Some(cause) = on_behalf {
             self.cancel_causes
                 .lock()
@@ -924,14 +780,6 @@ impl Fleet {
         Detachment::Retired { leader }
     }
 
-    /// Cancel everything one job is waiting on that `cause` ends
-    /// ([`CancelCause::ends_job_work_at`]).
-    ///
-    /// Job-wide on purpose: every consumer in the job the cause covers is
-    /// ended, so only a caller ending the whole job (or, for a compaction, the
-    /// whole session) may call it. A caller abandoning its own requests drops
-    /// the futures awaiting them instead, and leaves the job's other consumers
-    /// their answers.
     pub(crate) fn cancel_job_requests(&self, job_id: &str, cause: CancelCause) -> usize {
         let subscribers: Vec<_> = self
             .in_flight
@@ -1107,8 +955,8 @@ impl Fleet {
                             .max()
                     })
             {
-                // Executor protocol has no queued priority update. Subscribers that arrive
-                // after this send inherit the admitted priority until that protocol grows one.
+                // WHY: the executor protocol has no queued priority update, so subscribers that
+                // arrive after this send inherit the admitted priority.
                 request.priority = priority;
             }
             let pool = self.clone();
@@ -1136,9 +984,6 @@ impl Fleet {
                     .await;
                 pool.cancelled_leaders.lock().unwrap().remove(&leader);
                 pool.coalesced_leaders.lock().unwrap().remove(&leader);
-                // This leader names no question of its own, but a purpose item
-                // that joined it may have left the question owing this
-                // execution's death.
                 pool.settle_leader_purpose(&leader, executed.abandoned_grant.clone());
                 pool.complete_coalesced_for_leader(
                     &key,
@@ -1218,9 +1063,6 @@ impl Fleet {
         }
     }
 
-    /// Ask for one check suite's verdict, coalescing onto an execution already
-    /// answering the same question when one exists. A check request is always
-    /// one suite: it is placed, priced and settled by itself.
     pub(crate) async fn submit_pure_verdict_check(
         &self,
         orch: &dyn FleetHost,
@@ -1243,20 +1085,8 @@ impl Fleet {
             )));
         }
         let leader = (request.request_id.clone(), request.attempt_id.clone());
-        // The chokepoint. An item that names a purpose holds that purpose alone:
-        // admitting it is, in the same locked transition, the retirement of
-        // whatever older item was answering the same question, and no phase of
-        // the older one is exempt from being displaced.
-        //
-        // Winning the key is only half of it. The successor then waits for the
-        // predecessor's terminal outcome before dispatching, because retirement
-        // is something the displaced work does rather than something the record
-        // says about it.
         let mut admission_guard = None;
         if let Some(key) = &purpose {
-            // Not before the debts a previous runner process left are back:
-            // admitting first could dispatch beside one this process has not
-            // read yet.
             self.await_purpose_debts_loaded().await;
             let armed_at = unix_time_ms();
             let admission =
@@ -1273,9 +1103,6 @@ impl Fleet {
                     self.retire_item(&retire, CancelCause::Superseded);
                 }
                 purpose::Admission::Superseded { holder } => {
-                    // Newest-wins is decided here rather than by which item
-                    // reaches an executor first, so a stale one never dispatches
-                    // at all and never takes an occupancy row.
                     log::info!(
                         "purpose {key} is already held by {holder:?}; {leader:?} is stale and will not dispatch"
                     );
@@ -1287,8 +1114,6 @@ impl Fleet {
                 item: leader.clone(),
                 armed: true,
             });
-            // Nothing below this line may run while a displaced answer to the
-            // same question is still alive somewhere in the fleet.
             match self.await_purpose_quiescent(key, &leader).await {
                 PurposeGate::Clear => {}
                 PurposeGate::Displaced => {
@@ -1298,13 +1123,6 @@ impl Fleet {
                     return Err(CoalescedWaitError::Cancelled(CancelCause::Superseded));
                 }
                 PurposeGate::Owed { outstanding } => {
-                    // Refusing is the whole point. Dispatching here would
-                    // knowingly create the overlap this gate exists to prevent,
-                    // and a log line is a record rather than a decision anyone
-                    // made. A refused wave is visible, is retried by the next
-                    // cadence, and leaves the operator a red they can act on;
-                    // a silent second attestation leaves them the symptom that
-                    // opened this issue.
                     let diagnostic = self.purpose_refusal_diagnostic(key, &outstanding);
                     log::warn!("{diagnostic}");
                     self.purposes.lock().unwrap().finish(&leader);
@@ -1322,8 +1140,6 @@ impl Fleet {
                 state.templates.get(&leader).cloned(),
             )
         };
-        // The durable JOIN boundary and the recorder's final acknowledgement
-        // share this gate; admitting a join cannot race ahead of its row.
         let adoption_admission = adoption_gate.lock().await;
         let wait_horizon_unix_ms = request.wait_horizon_unix_ms;
         let mut manual_publications = Vec::new();
@@ -1360,9 +1176,6 @@ impl Fleet {
                 (physical, Some(item))
             } else {
                 if let Some(board) = &check_status_board {
-                    // Answered by an execution another leader opened, whose
-                    // item reports go to that leader. Say so, rather than
-                    // leave the lane reading as queued until it returns.
                     if let Some(index) = check_index_from_stream_id(&item.process.stream_id) {
                         board.transition(index, "shared", None);
                     }
@@ -1370,10 +1183,6 @@ impl Fleet {
                 (physical, None)
             }
         };
-        // A joined execution now answers this request too, so it waits in
-        // the seat of all its requests together: a review lifts a one-off or
-        // a fresh main-cadence run out of yielding, and a main-cadence lane
-        // brings its ceiling.
         if newly_claimed.is_none() {
             self.reseat_leader(&physical);
         }
@@ -1415,8 +1224,6 @@ impl Fleet {
                 )));
             }
         }
-        // Only a newly opened execution runs in this physical grant. A joined
-        // check is recorded against its existing leader's claim instead.
         {
             let mut adoptions = self.check_adoptions.lock().unwrap();
             match &newly_claimed {
@@ -1444,9 +1251,6 @@ impl Fleet {
             }
         }
         drop(adoption_admission);
-        // Admission records the actual shared execution before this caller can
-        // wait for it. The publisher may already be committing its source; recovery
-        // joins this identity even if we never receive its direct observation ID.
         if !manual_publications.is_empty() {
             let mut subscriber_guard = CoalescedSubscriberDropGuard {
                 pool: self.clone(),
@@ -1490,16 +1294,11 @@ impl Fleet {
                 )));
             }
         }
-        // A check that joined an execution another leader opened has no
-        // leader of its own. Its subscription is its stake in the fleet, so
-        // retiring it has to end it, and that ending is its end.
         if let (true, Some(key)) = (newly_claimed.is_none(), &purpose) {
             self.purpose_joiners
                 .lock()
                 .unwrap()
                 .insert(leader.clone(), (key.clone(), vec![subscriber.clone()]));
-            // Displaced between the gate and this registration: the
-            // retirement found nothing to detach, so do it here.
             if !self.purposes.lock().unwrap().is_live_holder(key, &leader) {
                 self.detach_purpose_joiner(&leader, CancelCause::Superseded);
             }
@@ -1519,8 +1318,6 @@ impl Fleet {
             );
             let coalesced_output = output_guard::RelayedOutput::shared();
             let flushed_context = run_context.clone();
-            // Item callbacks report progress; only the enclosing result may
-            // settle checks after storage enforcement and cleanup have ended.
             let runner_context_id = {
                 let id = uuid::Uuid::new_v4().to_string();
                 self.runner_contexts.lock().unwrap().insert(
@@ -1552,8 +1349,6 @@ impl Fleet {
                 runner_context_id: runner_context_id.clone(),
                 armed: true,
             };
-            // From here the leader's own terminal path, or its completion
-            // guard, answers for this item's question.
             if let Some(guard) = admission_guard.as_mut() {
                 guard.armed = false;
             }
@@ -1597,8 +1392,6 @@ impl Fleet {
                 }
                 pool.cancelled_leaders.lock().unwrap().remove(&leader);
                 pool.settle_leader_purpose(&leader, abandoned_grant);
-                // The enclosing outcome is authoritative for every item,
-                // including a storage failure after its command exited.
                 let settle_at_end = |key: &CoalescingKey, settlement: LeaderSettlement| {
                     pool.complete_coalesced_for_leader(key, settlement);
                 };
@@ -1686,8 +1479,6 @@ impl Fleet {
         let delivery = self
             .await_coalesced(subscriber, wait_horizon_unix_ms, rx)
             .await;
-        // Still armed only for a check that led nothing: its subscription has
-        // ended, and with it its stake in the fleet.
         drop(admission_guard);
         drop(admission_subscriber);
         delivery
@@ -1736,9 +1527,6 @@ impl Fleet {
                 },
             ),
         );
-        // A page-call envelope decides the mode by itself: page-call work runs
-        // only under the page-call policy, whatever a fence would say, and the
-        // policy is the one its machine proved.
         let page_call = request
             .executor
             .as_ref()
@@ -1765,11 +1553,6 @@ impl Fleet {
             };
             batch_sandbox_mode(resolved_fence, &request.repository)
         };
-        // A project-declared check among the batch's shell items runs as the
-        // check cadences run it, judged by what the project's canonical main
-        // checkout declares (`DeclaredChecks`). Never
-        // in the project's live checkout, which stays read-only, and never in
-        // a page call, whose policy is its whole regime.
         let declared_checks = match batch.run_context.as_ref() {
             Some(run_context) if !page_call && !runs_in_live_checkout(&request.repository) => Some(
                 orch.declared_checks(&run_context.project_id, &batch.request.cwd)
@@ -1777,10 +1560,6 @@ impl Fleet {
             ),
             _ => None,
         };
-        // An ad hoc compile is narrow only by the project's own declaration
-        // of what makes its checks heavy. A batch in the live checkout
-        // compiles what is on disk there, not its commit, so it is never
-        // proved narrow.
         let narrow_declaration = declared_checks
             .as_deref()
             .and_then(DeclaredCheckPolicy::narrow_memory_class);
@@ -1809,9 +1588,6 @@ impl Fleet {
         batch.node_scratch = node_scratch;
         request.fenced_spawn = batch.spawns_fenced();
         request.required_peer_features = batch.required_peer_features();
-        // An agent's batch is the one submission whose requester reads the
-        // outcome as a statement about whether its commands ran, so it is the
-        // one that keeps the account of a grant without a result.
         let executed = match stop
             .until(self.prepare_execution(orch.residency(), &mut request))
             .await
@@ -1849,11 +1625,8 @@ impl Fleet {
         executed
     }
 
-    /// Submit one cadence-coherent check batch without result coalescing.
-    ///
-    /// Mutating write checks cannot be coalesced per item: the executor returns a
-    /// single end-of-batch delta and every item must observe earlier mutations.
-    /// Review checks continue through the pure-verdict submission path.
+    // WHY: mutating write checks cannot coalesce per item: the executor returns a single
+    // end-of-batch delta and every item must observe earlier mutations.
     pub(crate) async fn submit_write_check_batch(
         &self,
         orch: &dyn FleetHost,
@@ -2010,7 +1783,6 @@ impl Fleet {
         self.execute_prepared(orch, request, batch, prepared).await
     }
 
-    /// Why dispatch refuses a Workspace check-class cell that carries no seal.
     pub(crate) const UNSEALED_WORKSPACE_CHECK: &'static str =
         "a Workspace check reached dispatch without its sealed configuration";
 
@@ -2026,12 +1798,6 @@ impl Fleet {
             .outcome
     }
 
-    /// [`Self::execute_prepared`], also reporting a grant it delivered that
-    /// produced no result, and why Cairn cancelled the request when it did.
-    ///
-    /// The cause is joined here, at the one exit every queued request passes,
-    /// because the executor's `Cancelled` carries none: the runner recorded it
-    /// when it sent `Cancel`, and taking it here also clears the record.
     pub(super) async fn execute_prepared_accounted(
         &self,
         orch: &dyn FleetHost,
@@ -2070,15 +1836,11 @@ impl Fleet {
         if executed.account.left_running.is_none()
             && !self.deferred_acks.lock().unwrap().contains_key(&key.0)
         {
-            // A request with no deferred acknowledgement settles here; a run
-            // batch's observed upload is retired by its own acknowledgement.
             self.settle_request_publication(&key.0);
         }
-        // Each annotation counts one display of a notice. That holds because no
-        // caller re-presents a `NoMatchingExecutor` it got from here: placement
-        // classifies it structural, so the run loop returns it rather than
-        // waiting, and a check lane surfaces a placement refusal rather than
-        // retrying it. Making it capacity-shaped would make every retry count.
+        // WHY: each annotation counts one display of a notice, which holds only because no caller
+        // re-presents a `NoMatchingExecutor` it got from here: placement classifies it structural,
+        // so neither the run loop nor a check lane retries it.
         orch.annotate_placement_refusal(&mut executed.outcome).await;
         executed
     }
@@ -2099,17 +1861,6 @@ impl Fleet {
             .await
     }
 
-    /// Wait for a granted attempt's result for as long as its machine accounts
-    /// for it.
-    ///
-    /// Progress is the machine's own account: connected, reporting, and listing
-    /// the attempt as queued, held, or executing. That covers every phase a
-    /// granted attempt passes through on the machine, including the ones with
-    /// no process (cell acquisition, checkout materialization, the gap between
-    /// batch items), because the executor holds a grant from the moment it
-    /// handles it until its result is queued. A command that prints nothing for
-    /// an hour is still progress: whether it is hung is the item's own timeout
-    /// or an explicit cancel to decide, never this wait.
     #[cfg(test)]
     pub(super) async fn await_claimed_result(
         &self,
@@ -2130,9 +1881,6 @@ impl Fleet {
             .cell_standing(request_id, || self.unplaced_account(request_id))
     }
 
-    /// Tell a machine the runner holds one of its results, on whatever link it
-    /// is attached on now. A machine not attached keeps the result and sends it
-    /// again when it is, and the decision is simply made again.
     #[cfg(test)]
     pub(crate) fn set_result_ack_probe_for_test(&self, probe: ResultAckProbe) {
         *self.result_ack_probe.lock().unwrap() = Some(probe);
@@ -2148,15 +1896,11 @@ impl Fleet {
                 }
             });
     }
-    /// A result settled into its waiter in this process: acknowledge it now,
-    /// unless it belongs to a run batch whose settlement acknowledges it.
     pub(super) fn acknowledge_settled_result(&self, executor_id: &str, key: &RequestIdentity) {
         if self.owns_operator_act(key) {
             return;
         }
         {
-            // Keep the exact claim and its ACK fence atomic with cancellation's
-            // partition of request-scoped deferrals.
             let state = self.check_adoptions.lock().unwrap();
             let mut deferred = self.deferred_acks.lock().unwrap();
             if state.claims.contains_key(key) {
@@ -2173,8 +1917,6 @@ impl Fleet {
         self.send_result_ack(executor_id, &key.0, &key.1);
     }
 
-    /// Acknowledge this run batch's results only when the returned guard is
-    /// dropped, rather than when they settle into its waiter.
     pub fn defer_result_ack(&self, request_id: &str) -> DeferredResultAck {
         self.deferred_acks
             .lock()
@@ -2246,15 +1988,6 @@ impl Fleet {
         }
     }
 
-    /// Give up on everything a machine holds, because its enrollment is gone.
-    ///
-    /// Called when an operator removes an enrolled remote or revokes its
-    /// enrollment ([`management::enrollment_revoked`]), whether or not it is
-    /// attached: a detached machine's held work has no live connection to
-    /// end, and nothing else would ever answer it. Both revoke the machine's
-    /// credential, so no result it might still produce can be accepted, and
-    /// that is what makes its work gone by this runner's authority. Its
-    /// purpose debts settle with it.
     pub fn abandon_held_executions(&self, executor_id: &str, diagnostic: &str) {
         self.unreconciled_executions
             .lock()
@@ -2263,24 +1996,14 @@ impl Fleet {
         self.fail_executions_for_executor(executor_id, diagnostic);
     }
 
-    /// Resolve everything this executor owed, because none of it is coming.
     pub(super) fn fail_for_executor(&self, executor_id: &str, diagnostic: &str) {
         self.fail_executions_for_executor(executor_id, diagnostic);
         self.fail_calls_for_executor(executor_id, diagnostic);
     }
 
-    /// Resolve the cell executions this executor was running.
-    ///
-    /// Separate from the calls below because only this half has work behind it.
-    /// An execution is a command that is running on a machine right now, and
-    /// deciding it is lost is a decision about that machine's process — not one
-    /// a socket is entitled to make on its own.
     pub(super) fn fail_executions_for_executor(&self, executor_id: &str, diagnostic: &str) {
         self.queue
             .fail_claims_for(executor_id, diagnostic, unix_time_ms());
-        // The same decision settles the debts this machine holds, including
-        // those whose attempts nothing waits on any more and the ones a
-        // previous runner process left.
         self.settle_purpose_debts_for_lost_machine(executor_id, diagnostic);
     }
 }

@@ -20,10 +20,6 @@ use tokio::sync::oneshot;
 
 use cairn_fleet::drain_projection::SnapshotReceipt;
 
-/// The machine context a machine's learned memory evidence is keyed by, as
-/// placement itself derives it, so a reader outside placement asks for exactly
-/// the rows placement wrote: executor class, OS, architecture, and toolchain
-/// fingerprint, in that order.
 pub fn evidence_context(executor: &ExecutorInspection) -> [String; 4] {
     let context = cairn_fleet::reservation_plan::ReservationPlan::context_for(
         &executor.health.identity.device_id,
@@ -148,18 +144,6 @@ impl Fleet {
         true
     }
 
-    /// Apply a snapshot from the current executor generation. `false` means the
-    /// public cell snapshot did not change (or the generation is stale); health is
-    /// still refreshed for a current connection.
-    /// Ingest one snapshot a connected executor posted.
-    ///
-    /// The only way a snapshot enters the fleet from outside this crate, because
-    /// a snapshot is more than state to store. The first one from a reattached
-    /// generation is the machine's own account of what survived the gap, and
-    /// held work it omits is settled here rather than left to the claimed-attempt
-    /// silence bound. When the transport stored snapshots without this, an executor
-    /// that died and came back without a command kept its submitter waiting for
-    /// hours on a result no process would send.
     pub fn apply_executor_snapshot(
         &self,
         executor_id: &str,
@@ -167,10 +151,6 @@ impl Fleet {
         snapshot: FleetSnapshot,
         health: ExecutorSubstrateReport,
     ) -> bool {
-        // Read before storing this account. A grant witnessed on this same
-        // ordered stream proves the executor handled Granted, including taking
-        // its hold before spawning work. An earlier empty snapshot can cross a
-        // start still in flight and is not evidence of death.
         let Some((first_of_connection, witnessed)) =
             self.lock_connections()
                 .get_mut(executor_id)
@@ -200,7 +180,6 @@ impl Fleet {
         self.set_executor_snapshot(executor_id, generation, snapshot, health)
     }
 
-    /// Reconcile a repeated session account without treating telemetry as progress.
     pub fn apply_executor_health(
         &self,
         executor_id: &str,
@@ -227,10 +206,6 @@ impl Fleet {
         self.store_executor_snapshot(executor_id, generation, (*account).clone(), health, false);
     }
 
-    /// Store a snapshot as this connection's posted state, and nothing else.
-    ///
-    /// Crate-private so ingest cannot skip the accounting in
-    /// [`Fleet::apply_executor_snapshot`]; tests use it to stage state.
     pub fn set_executor_snapshot(
         &self,
         executor_id: &str,
@@ -249,10 +224,7 @@ impl Fleet {
         health: ExecutorSubstrateReport,
         advances_progress: bool,
     ) -> bool {
-        // Before the connection lock, so this path never holds two locks at
-        // once, and so a snapshot is as good a source of the final reading as a
-        // heartbeat — whichever arrives last before the end is the one that
-        // describes the end.
+        // WHY: taken before the connection lock so this path never holds two locks at once.
         self.note_generation_process_telemetry(
             executor_id,
             generation,
@@ -275,17 +247,6 @@ impl Fleet {
                 active.executor_id = executor_id.to_string();
             }
         }
-        // Commands do not appear here any more. A machine answers an offer from
-        // its own admission and either claims the work or declines it, so there
-        // is no parked command to explain and nothing to join a placement survey
-        // against after the fact. Residency acquisition also arrives already
-        // claimed; neither operation parks in an executor admission queue.
-        //
-        // The evidence this used to journal has a better home: the entry's own
-        // binding chain, which records the offer, the claim, and every decline
-        // with its reason, and is addressable at
-        // `cairn://executors?view=placement` instead of being grepped out of a
-        // warning.
         for queued in &mut snapshot.queued_requests {
             queued.executor_id = executor_id.to_string();
             if queued.substrate_hold.is_none()
@@ -356,13 +317,6 @@ impl Fleet {
                 })
             })
             .collect::<Vec<_>>();
-        // The replaced snapshot and health can run to hundreds of KB of nested
-        // allocations. Freeing them is held until after `connections` is
-        // released, because every MCP and UI read of the fleet takes it too.
-        //
-        // Progress and the snapshot it reports are written together, with
-        // nothing that can fail between them, so no reader sees this link's
-        // progress advanced past the snapshot that justified it.
         if snapshot_changed && advances_progress {
             entry.last_progress_unix_ms = unix_time_ms();
         }
@@ -373,6 +327,8 @@ impl Fleet {
             health.machine.storage_guard.as_ref(),
         );
         let health = entry.carry_sampled_readings(health);
+        // WHY: the replaced snapshot and health can run to hundreds of KB, so they are freed only
+        // after `connections` is released: every MCP and UI read of the fleet takes that lock.
         let replaced = (
             std::mem::replace(&mut entry.snapshot, Arc::new(snapshot)),
             std::mem::replace(&mut entry.health, Arc::new(health)),
@@ -447,7 +403,6 @@ impl Fleet {
         })
     }
 
-    /// How many snapshots each connected executor's current link has delivered.
     pub fn snapshot_receipts(&self) -> HashMap<String, SnapshotReceipt> {
         self.lock_connections()
             .iter()
@@ -495,28 +450,11 @@ impl Fleet {
         values
     }
 
-    /// The runner's original request, keyed by its physical attempt, not by
-    /// a display label or an executor-local process.
     pub fn inspection_request(&self, identity: &RequestIdentity) -> Option<CellRequest> {
         self.queue
             .with_entry_by_identity(identity, |entry| entry.request.clone())
     }
 
-    /// Every executor as an agent inspects it, addressed by public name.
-    ///
-    /// The whole projection is taken under ONE acquisition of the connections
-    /// lock, so an executor's link state, its telemetry, and the work resident
-    /// on it always come from the same connection generation. Reading them
-    /// through separate calls would let a reconnect land in between and describe
-    /// a machine that never existed — healthy link, previous incarnation's
-    /// occupancy.
-    ///
-    /// Cached state only. This answers from what the runner already holds and
-    /// never probes an executor or samples the fleet, so reading it costs a
-    /// clone rather than a round trip to every machine.
-    /// The live command of `request_id` on whichever attached machine reports
-    /// it, with that machine's latest usage reading joined on. One lookup
-    /// under the connection lock, for a request's ledger sampler.
     pub fn executing_command(
         &self,
         request_id: &str,
@@ -605,8 +543,6 @@ impl Fleet {
                 })
                 .collect()
         };
-        // Queue and reach evidence have their own locks and do not need a live
-        // connection guard. Group placement history once for the captured IDs.
         let ids: Vec<_> = values
             .iter()
             .map(|row| row.health.identity.executor_id.clone())
@@ -623,16 +559,6 @@ impl Fleet {
         values
     }
 
-    /// The coarse frame a live surface subscribes to instead of polling
-    /// `cairn://executors`.
-    ///
-    /// Each row goes through [`telemetry::ExecutorTelemetryRow::new`] from the
-    /// same per-connection facts [`Self::inspect_executors`] projects (public
-    /// name, link status, occupancy counts, machine readings), so the pushed
-    /// frame and the read resource still cannot come to disagree. What it skips
-    /// is the inspection's full clone of every executor's snapshot, which this
-    /// frame never reads and which would otherwise be copied under
-    /// `connections` on every fleet change.
     pub fn telemetry_frame(&self, captured_at_unix_ms: u64) -> telemetry::FleetTelemetryFrame {
         let connections = self.lock_connections();
         let mut executors: Vec<_> = connections
@@ -656,32 +582,20 @@ impl Fleet {
         }
     }
 
-    /// [`Self::telemetry_frame`] stamped with the current instant.
     pub fn telemetry_frame_now(&self) -> telemetry::FleetTelemetryFrame {
         self.telemetry_frame(unix_time_ms())
     }
 
-    /// Admit one fleet-state change and learn when its frame may go out.
-    ///
-    /// The clock stays inside the fleet rather than being passed in, so no
-    /// caller can rate-limit against a different notion of now than the frame
-    /// it ends up sending was stamped with.
     pub fn admit_telemetry(&self) -> telemetry::TelemetryEmit {
         self.telemetry_cadence.admit(unix_time_ms())
     }
 
-    /// The deferred trailing frame a [`telemetry::TelemetryEmit::After`] asked
-    /// for, with the cadence reopened before the fleet is read.
-    ///
-    /// Producing the frame and reopening the cadence are one operation because
-    /// their order is load-bearing; see [`telemetry::TelemetryCadence::capture_trailing`].
     pub fn trailing_telemetry_frame(&self) -> telemetry::FleetTelemetryFrame {
         let now = unix_time_ms();
         self.telemetry_cadence
             .capture_trailing(now, || self.telemetry_frame(now))
     }
 
-    /// The current colocated link's health, including independent machine samples.
     pub(crate) fn colocated_maintenance_health(&self) -> Option<Arc<ExecutorSubstrateReport>> {
         self.lock_connections()
             .get(COLOCATED_EXECUTOR_ID)
@@ -784,8 +698,6 @@ impl Fleet {
         }
     }
 
-    /// The role stamped on a live connection, for tests that check the cache
-    /// and the entry placement reads agree.
     #[cfg(test)]
     pub(crate) fn live_machine_role_for_test(&self, executor_id: &str) -> Option<MachineRole> {
         self.lock_connections()
@@ -793,7 +705,6 @@ impl Fleet {
             .map(|entry| entry.machine_role)
     }
 
-    /// What this runner holds a machine to be for.
     pub fn machine_role(&self, executor_id: &str) -> MachineRole {
         self.machine_roles
             .lock()
@@ -803,24 +714,14 @@ impl Fleet {
             .unwrap_or_default()
     }
 
-    /// Adopt the durable machine roles, replacing the whole cache and
-    /// restamping every live connection.
-    ///
-    /// The only writer of [`Fleet::machine_roles`]. Callers pass
-    /// [`FleetConfig::role_executor_ids`] of a config they have just loaded or
-    /// just persisted, never a value of their own, so placement cannot enforce
-    /// a role the settings file does not hold (the split cairn/4464 found in
-    /// the drain stores). Restamping live entries makes the order against
-    /// attach irrelevant, as it is for drains.
     pub fn hydrate_machine_roles(&self, roles: impl IntoIterator<Item = (String, MachineRole)>) {
         let adopted: HashMap<String, MachineRole> = roles
             .into_iter()
             .filter(|(_, role)| *role != MachineRole::General)
             .collect();
-        // Map and entries change under one hold of the table lock, the lock
-        // attach stamps under, so no attach can insert a role read from the
-        // map this replaces. Callers serialize adoptions themselves by
-        // publishing from inside `settings::mutate_fleet`.
+        // WHY: map and entries change under the table lock attach stamps under, so no attach
+        // inserts a role read from the replaced map; callers serialize adoptions by publishing from
+        // inside `settings::mutate_fleet`.
         let mut connections = self.lock_connections();
         *self.machine_roles.lock().unwrap() = adopted.clone();
         for (executor_id, entry) in connections.iter_mut() {
@@ -828,7 +729,6 @@ impl Fleet {
         }
     }
 
-    /// The publication kinds a publisher was enrolled for.
     pub fn publish_kinds(
         &self,
         executor_id: &str,
@@ -843,10 +743,6 @@ impl Fleet {
             })
     }
 
-    /// Adopt the durable publication kinds, replacing the whole cache and
-    /// restamping every live connection, as [`Self::hydrate_machine_roles`]
-    /// does for roles. Callers pass [`FleetConfig::publish_kind_executor_ids`]
-    /// of a config just loaded or just persisted.
     pub fn hydrate_publish_kinds(
         &self,
         kinds: impl IntoIterator<
@@ -986,8 +882,6 @@ impl Fleet {
         &self,
         groups: std::collections::BTreeMap<String, cairn_config::fleet::HostMemoryGroup>,
     ) {
-        // Settings validation is the write boundary; recheck authority here
-        // rather than enabling relief from a partial programmatic declaration.
         let members: std::collections::BTreeMap<String, Vec<String>> = groups
             .into_iter()
             .filter(|(_, group)| group.this_runner_is_admission_authority)

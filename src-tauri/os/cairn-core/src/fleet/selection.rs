@@ -64,8 +64,8 @@ impl std::fmt::Display for UnplaceableReason {
 
 use cairn_fleet::placement_dispatch::OFFER_ANSWER_TIMEOUT_MS;
 
-// Two failovers fit inside every short wait horizon, so a request offered
-// first to a machine that never answers still reaches a second and a third.
+// WHY: two failovers fit inside every short wait horizon, so a request offered first to a machine
+// that never answers still reaches a second and a third.
 const _: () = assert!(
     2 * OFFER_ANSWER_TIMEOUT_MS < super::service_placement::ACQUIRE_WAIT.as_millis() as u64
 );
@@ -82,38 +82,11 @@ type TestOfferProbe<'a, F> = Result<
 >;
 
 impl Fleet {
-    /// What Cairn's own running work says about when the machines a batch could
-    /// use will have room.
-    ///
-    /// Read per machine and then combined, rather than from the aggregate
-    /// snapshot, because the aggregate deliberately loses executor attribution:
-    /// "something somewhere finishes in ninety seconds" is not an answer to
-    /// "when will THIS batch's machine have room".
-    ///
-    /// Eligibility is [`candidate_rejection`], the same relation placement
-    /// itself applies — never a subset of it. A machine that matches the
-    /// selector but does not serve the project, or whose link has closed, is one
-    /// the work will never reach, and a forecast that read it would hand the
-    /// batch a shorter wait than its real blocker needs, surface a refusal while
-    /// that blocker was still finite, and print the wrong occupant's name on the
-    /// row that went red. That is the failure this policy exists to end, so it
-    /// must not be reintroduced by approximating where work can go.
-    ///
-    /// This reads placement state and takes no reservation. Which request is
-    /// admitted, and when, remains the executor's try_admit alone (CAIRN-3268);
-    /// a forecast only tells a caller how long its own patience is worth.
     pub(crate) fn occupancy_for(&self, scope: PlacementScope<'_>) -> occupancy::MachineOccupancy {
         self.occupancy_for_at(scope, unix_time_ms())
     }
 
-    /// Every machine this fleet knows of, attached or enrolled, with the
-    /// platform it advertises (or was enrolled as) and, once attached, its
-    /// toolchains. A selector names an operating system but not an
-    /// architecture, so work that needs one (a release build for a target
-    /// triple) reads this to know which machines exist for it and steers the
-    /// rest away through the request's avoid list.
     pub(crate) fn known_machine_platforms(&self) -> Vec<KnownMachinePlatform> {
-        // Read before the connection lock is taken, as `unplaceable_reason` does.
         let mut machines: Vec<KnownMachinePlatform> = self
             .unattached_enrolled_remotes()
             .into_iter()
@@ -158,10 +131,6 @@ impl Fleet {
         machines
     }
 
-    /// Whether every known candidate for a check lane is deliberately held:
-    /// drained by its operator or leased whole to one holder. Detached
-    /// candidates retain the same conservative platform matching as
-    /// `unplaceable_reason`; an undrained dark machine is not a hold.
     pub(crate) fn check_candidates_intentionally_held(
         &self,
         selector: Option<&ExecutorSelector>,
@@ -216,15 +185,9 @@ impl Fleet {
             })
     }
 
-    /// Every public name placement answers to right now, keyed by machine: the
-    /// runner's own executor, each attached machine's advertised name, and each
-    /// enrolled machine's name whether or not it is attached. This is the
-    /// placement inventory `unknown_executor_name` reads, never the management
-    /// resolver, which also accepts identities and host aliases. It answers only
-    /// what a name could mean, not whether that machine could take work.
     pub fn placement_names(&self) -> cairn_common::executor_shorthand::ExecutorNameSnapshot {
-        // The enrollment lock is released before the connection one is taken,
-        // so this read never holds both.
+        // WHY: the enrollment lock is released before the connection lock is taken, so this read
+        // never holds both.
         let mut machines: Vec<(String, String)> = self
             .enrolled_remotes
             .lock()
@@ -247,7 +210,6 @@ impl Fleet {
         cairn_common::executor_shorthand::ExecutorNameSnapshot::new(machines)
     }
 
-    /// Warn about an explicit executor.name pin in this runner's fleet, independent of availability.
     pub fn unknown_executor_name_diagnostic(&self, name: &str) -> Option<String> {
         self.unknown_executor_name(name)
             .map(|reason| reason.to_string())
@@ -286,23 +248,6 @@ impl Fleet {
         })
     }
 
-    /// Why no machine this fleet knows of could ever take work that asks for
-    /// `selector` and counts its verdict from `verdict_platforms`, or `None`
-    /// while one could.
-    ///
-    /// "Knows of" is deliberately wider than "could place right now", which is
-    /// [`candidate_rejection`]'s question. An attached machine counts when what
-    /// it advertises matches. An enrolled machine that is not attached counts
-    /// whenever its platform matches, because what it will advertise is unknown
-    /// until it attaches: a detached machine is something to wait for, never
-    /// proof of absence. The runner's own colocated executor counts on the
-    /// runner's platform until it first attaches, so the attach race after a
-    /// restart cannot read as a gap in the fleet. Everything that comes and goes
-    /// while the fleet's makeup stays the same (staleness, drains, declines,
-    /// load, preparation refusals) is placement's business, not this.
-    ///
-    /// Only work that names where it must run can be unplaceable: untargeted
-    /// work runs anywhere, home included.
     pub(crate) fn unplaceable_reason(
         &self,
         selector: Option<&ExecutorSelector>,
@@ -332,8 +277,8 @@ impl Fleet {
                 .and_then(|selector| selector.name.as_deref())
                 .is_none_or(|wanted| executor_names_match(wanted, name))
         };
-        // Read before the connection lock is taken: it takes that lock and the
-        // enrollment lock one at a time, and must not nest inside either.
+        // WHY: read before the connection lock is taken: it takes that lock and the enrollment lock
+        // one at a time, and must not nest inside either.
         let unattached = self.unattached_enrolled_remotes();
         if unattached
             .iter()
@@ -361,12 +306,6 @@ impl Fleet {
             }
             (None, platforms) => format!("work on {}", platforms.join(" or ")),
         };
-        // A containment or page-call requirement is invisible in a machine's
-        // OS and toolchains, so each machine then also says which edge or
-        // program it failed: the line an operator needs to know which machine
-        // to fix. So is the state of a required toolchain's probe: a machine
-        // whose probe could not finish lacks it in a different way from one
-        // that measured it absent.
         let measured_requirement = selector.filter(|selector| {
             selector.containment.is_some() || !selector.page_call_programs.is_empty()
         });
@@ -415,31 +354,6 @@ impl Fleet {
         )))
     }
 
-    /// A stable identity for the capability set this scope can reach right now.
-    ///
-    /// Routed through [`candidate_rejection`], the same eligibility relation
-    /// placement uses, so "which machines could take this?" here and at
-    /// placement cannot drift. Approximating it with a subset of that function's
-    /// clauses is the bug its own doc warns about.
-    ///
-    /// What this deliberately EXCLUDES is everything that moves while the
-    /// fleet's abilities stay the same: current load, connection generation,
-    /// lease epoch, last-seen instants, warm roots, queue depth. That is what
-    /// lets a standing structural gap — a Windows-only suite with no Windows
-    /// machine — keep one identity across commits. An empty eligible set gets
-    /// its own stable identity rather than none, which is what makes such a
-    /// check converge, and what makes enrolling a matching machine re-arm it
-    /// immediately.
-    ///
-    /// What it deliberately INCLUDES beyond the capabilities is whether each
-    /// eligible machine is measurement-blind ([`placement_blindness`]): a
-    /// machine whose readings placement cannot decide on is still eligible, so
-    /// without this a counter charged while it was blind would be the same
-    /// counter once its telemetry is fresh again, and a lane suppressed during
-    /// a blind window would outlive the window. With it, the machine's
-    /// recovery is itself the fleet change that re-arms the lane. Each eligible
-    /// machine's repair epoch also participates: declaring it repaired re-arms
-    /// its fleet-scoped lanes, without refreshing scopes that cannot reach it.
     pub(crate) fn capability_identity(
         &self,
         scope: PlacementScope<'_>,
@@ -482,14 +396,6 @@ impl Fleet {
         format!("{:x}", sha2::Sha256::digest(rows.join("\n").as_bytes()))
     }
 
-    /// The machines among `executor_ids` whose readings placement cannot decide
-    /// on right now, each with the reason placement gives and how long it has
-    /// been past its bound, sorted by name.
-    ///
-    /// Read through [`placement_blindness`], the judgement ranking itself
-    /// makes, so a check death called measurement-blind is one placement
-    /// refused for exactly that. A machine no longer attached is not blind: it
-    /// is gone, which is a different population with a different repair.
     pub(crate) fn measurement_blindness(
         &self,
         executor_ids: &[String],
@@ -521,13 +427,6 @@ impl Fleet {
         blind
     }
 
-    /// `(executor_id, repair identity)` for every machine eligible to run this
-    /// work right now, sorted by executor id so an avoid set derived from it is
-    /// deterministic.
-    ///
-    /// Eligibility is [`candidate_rejection`]'s, the same relation placement
-    /// uses, so a machine counted here and a machine placement would choose
-    /// cannot drift apart.
     pub(crate) fn eligible_environments(
         &self,
         scope: PlacementScope<'_>,
@@ -557,8 +456,6 @@ impl Fleet {
             .unwrap_or_default()
     }
 
-    /// Cached diagnostic from exactly the local connection the caller inspected.
-    /// This does not ask the executor for a sample, nor retire an expired watch.
     pub fn memory_diagnostic(
         &self,
         expected_generation: u64,
@@ -572,13 +469,6 @@ impl Fleet {
             .cloned()
     }
 
-    /// Offer this entry to the chosen machine and wait for its answer.
-    ///
-    /// A machine coming out of an unanswered-offer cooldown takes one movable
-    /// probe at a time. The probe is taken here, at the offer, because
-    /// `admit` is also asked speculatively and is no place to spend it; an
-    /// entry assigned there while another holds the probe goes back to wait,
-    /// and placement passes the machine over until the probe's wait ends.
     pub(super) async fn offer_once(
         &self,
         entry_id: &str,
@@ -603,11 +493,6 @@ impl Fleet {
             .await
     }
 
-    /// The probe `entry_id` holds on its machine's link while it is offered
-    /// there, when the link is coming out of a cooldown. `Err` while the
-    /// cooldown still runs or another entry holds the probe: an assignment
-    /// delivered before a strike was recorded reaches here after it, and must
-    /// not offer into the cooldown the strike started.
     #[cfg(test)]
     pub(super) fn take_offer_probe(
         &self,
@@ -645,16 +530,6 @@ impl Fleet {
             .await
     }
 
-    /// Answer, and record, a request whose horizon arrived before anything
-    /// took it.
-    ///
-    /// The one path for both ways a horizon arrives: while placement was
-    /// waiting for a usable machine, and while an offer was out. `rejected` is
-    /// the last survey's account, when there was one. Every decline recorded on
-    /// the entry joins it, superseded ones included, so a machine that declined,
-    /// posted state, and then sat on the re-offer is still named. The sentence
-    /// returned and the decision recorded are built from the same rows, so the
-    /// placement view shows exactly what the requester was told.
     pub(super) fn refuse_at_horizon(
         &self,
         request: &CellRequest,
@@ -715,8 +590,6 @@ impl Fleet {
         self.runtime.offer_answers(executor_id, generation)
     }
 
-    /// A cooldown ran out. Work `admit` turned away from the machine while it
-    /// lasted is walked again there, so it is offered once more.
     fn offer_cooldown_ended(&self, executor_id: &str, generation: u64, until_unix_ms: u64) {
         if self
             .runtime
@@ -732,9 +605,8 @@ impl Fleet {
             .offer_answered(executor_id, generation, |id| self.machine_facts_posted(id));
     }
 
-    /// The main-cadence lanes that hold precedence for a machine's freed room
-    /// now. The purpose registry's lock is released before the queue's is
-    /// taken, so the two are never held together.
+    // WHY: the purpose registry's lock is released before the queue's is taken, so the two are
+    // never held together.
     pub(super) fn cadence_precedence(&self) -> queue::CadencePrecedence {
         self.purposes.lock().unwrap().main_cadence_holders()
     }
@@ -744,18 +616,10 @@ impl Fleet {
             .room_line(executor_id, now_unix_ms, || self.cadence_precedence())
     }
 
-    /// What a request no machine has claimed is waiting on, as one phrase:
-    /// since when, then the account of it the check row and the placement
-    /// view read ([`Self::queued_request_account`]). `None` once a machine
-    /// has claimed it, and when the queue does not hold it.
     pub(crate) fn unplaced_wait(&self, request_id: &str) -> Option<String> {
         self.unplaced_account(request_id).map(|(_, phrase)| phrase)
     }
 
-    /// Every queued request no machine is moving toward placement
-    /// ([`cairn_fleet::placement_state::CheckPlacementAccount::stall`]), each with its account. Read from
-    /// this runner's dispatcher as it is now, so a request an earlier runner
-    /// process queued is never among them.
     pub(crate) fn unplaced_stalls(&self) -> Vec<PlacementStall> {
         self.queue
             .waiting_rows()
@@ -764,9 +628,6 @@ impl Fleet {
             .collect()
     }
 
-    /// [`Self::unplaced_stalls`] for one request: `None` once a machine has
-    /// it, while one is moving it toward placement, or when the queue does not
-    /// hold it.
     pub(crate) fn unplaced_stall(&self, request_id: &str) -> Option<PlacementStall> {
         let CheckDispatchPhase::Placing {
             placement: Some(placement),
@@ -785,8 +646,6 @@ impl Fleet {
         })
     }
 
-    /// [`Self::unplaced_wait`] with when the wait began, for a surface that
-    /// also states the start on its own.
     pub(crate) fn unplaced_account(&self, request_id: &str) -> Option<(u64, String)> {
         let CheckDispatchPhase::Placing {
             since_unix_ms,
@@ -814,23 +673,14 @@ impl Fleet {
     }
 }
 
-/// A queued request no machine is moving toward placement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlacementStall {
     pub(crate) request_id: String,
-    /// When the request began waiting to be placed.
     pub(crate) since_unix_ms: u64,
-    /// Nothing it may use can ever fit it while their standing residents
-    /// remain; otherwise the shortfall is sustained but could clear.
     pub(crate) structural: bool,
-    /// The request's placement account in the words every surface quotes
-    /// ([`Fleet::unplaced_wait`]).
     pub(crate) account: String,
 }
 
-/// The selected configuration's placement requirements, for eligibility before
-/// a request exists. `project_path` remains the code population root. A policy
-/// that cannot be read requires nothing here; preparation refuses the request.
 pub(super) fn declared_project_requirements_at(
     source: &crate::config::project_source::ProjectConfigSource<'_>,
     project_path: &Path,

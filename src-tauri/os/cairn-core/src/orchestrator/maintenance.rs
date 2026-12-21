@@ -1,7 +1,3 @@
-//! The orchestrator's long-running maintenance loops. Each pass's work lives
-//! with its subject (`backends::codex::retention`, `vcs_maintenance`); this
-//! file only schedules them on the orchestrator.
-
 use std::collections::HashMap;
 
 use cairn_models::session::codex::retention::{
@@ -16,9 +12,6 @@ use crate::backends::codex::retention::{
 use crate::vcs_maintenance::{run_pass, MEASURE_INTERVAL};
 
 impl Orchestrator {
-    /// Prune the Claude transcript stores now and then on a schedule: again
-    /// after its backlog interval while a pass ends on its budget, otherwise
-    /// after its steady interval (`backends::claude_transcript_retention`).
     pub fn spawn_claude_transcript_retention(&self) {
         use crate::backends::claude_transcript_retention::{BACKLOG_INTERVAL, STEADY_INTERVAL};
         let orch = self.clone();
@@ -38,10 +31,6 @@ impl Orchestrator {
         });
     }
 
-    /// One pass over both Claude transcript stores, or `None` when none could
-    /// run: there is no configuration root, or a database could not be read,
-    /// without which nothing is deleted. A dry run judges every record and
-    /// deletes nothing.
     pub(crate) async fn run_claude_transcript_retention(
         &self,
         dry_run: bool,
@@ -103,9 +92,6 @@ impl Orchestrator {
         Some(report)
     }
 
-    /// Prune Cairn's Codex home now and then on a schedule: again after
-    /// [`BACKLOG_INTERVAL`] while a pass ends on its budget, otherwise after
-    /// [`STEADY_INTERVAL`].
     pub fn spawn_codex_home_retention(&self) {
         let orch = self.clone();
         cairn_common::task::spawn(async move {
@@ -124,9 +110,6 @@ impl Orchestrator {
         });
     }
 
-    /// One pass, or `None` when none could run: Codex is not installed, or
-    /// Cairn's session record could not be read, without which nothing is
-    /// deleted.
     async fn run_codex_home_retention(&self) -> Option<RetentionReport> {
         let Some(installed) = self.models_runtime().managed.codex.installed() else {
             log::debug!("Codex home retention skipped: Codex is not installed");
@@ -162,9 +145,6 @@ impl Orchestrator {
         Some(report)
     }
 
-    /// Measure every project's ref store hourly and prune the enabled ones
-    /// daily. Each pass is its own task, so a panic in one is logged and the
-    /// next hour's pass still runs.
     pub fn spawn_ref_store_maintenance(&self) {
         let orch = self.clone();
         cairn_common::task::spawn(async move {

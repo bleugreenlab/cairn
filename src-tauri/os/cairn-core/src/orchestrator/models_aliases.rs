@@ -1,5 +1,3 @@
-//! Durable Claude CLI alias observations, cached without a second registry.
-
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -12,7 +10,7 @@ use cairn_models::interface::AliasResolution;
 use super::Orchestrator;
 
 const CACHE_KEY: &str = "workspace";
-// Replicated writes can arrive without this process's transcript callback.
+// WHY: replicated writes can arrive without this process's transcript callback.
 const OBSERVATION_CACHE_AGE: Duration = Duration::from_secs(30);
 
 async fn init_version(db: &LocalDb, run_id: &str, sequence: i64) -> DbResult<Option<String>> {
@@ -200,7 +198,6 @@ impl Orchestrator {
             .collect())
     }
 
-    /// Called only after an init report has durably committed.
     pub(crate) fn claude_alias_report_committed(&self) {
         self.claude_alias_cache
             .invalidate(CACHE_KEY, "session init reported");

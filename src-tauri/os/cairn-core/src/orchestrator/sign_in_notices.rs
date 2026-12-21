@@ -1,18 +1,3 @@
-//! The operator's heads-up that a subscription sign-in is about to lapse.
-//!
-//! A Claude sign-in carries a deadline the provider declares, and renewing its
-//! refresh token does not move it (see [`crate::credentials::sign_in`]). So the
-//! only way to keep an account in rotation past it is a reconnect before it,
-//! and the operator has to hear about that in time to act. Each account inside
-//! its warning window is an entry in the notification center, derived on every
-//! rebuild from the stored credential, so a reconnect that moves the deadline
-//! resolves it without anything else being cleared.
-//!
-//! The entry key names the stage, so the operator is told once when the
-//! account enters the three-day window, again inside the last day, and again
-//! if it lapses or the provider refuses it: dismissing one stage does not
-//! silence the next.
-
 use std::sync::Mutex;
 
 use crate::credentials::sign_in::{utc, SIGN_IN_FINAL_WARNING_SECS, SIGN_IN_WARNING_SECS};
@@ -22,14 +7,10 @@ use crate::credentials::{
 };
 use crate::notifications::{Hold, HoldSource};
 
-/// The source's name in entry keys and override routing.
 pub(crate) const SOURCE: &str = "sign_in_expiry";
 
-/// The notification-center source of sign-in deadline notices.
 pub(crate) struct SignInExpiryNotices {
     store: CredentialStoreHandle,
-    /// The notice ids last announced, to tell the sweep when the center's
-    /// answer changed with no write to announce it (a clock crossing a stage).
     announced: Mutex<Vec<String>>,
 }
 
@@ -41,8 +22,6 @@ impl SignInExpiryNotices {
         }
     }
 
-    /// Whether the notices at `now` differ from those last announced. The
-    /// caller re-announces the center when they do.
     pub(crate) fn changed(&self, now: i64) -> bool {
         let current: Vec<String> = self
             .store
@@ -84,7 +63,6 @@ fn provider_name(account: &ProviderAccount) -> &'static str {
     }
 }
 
-/// `in 2 days`, `in 5 hours`, `in under an hour`.
 pub fn time_left(now: i64, at: i64) -> String {
     let left = at - now;
     let days = left / (24 * 60 * 60);
@@ -98,8 +76,6 @@ pub fn time_left(now: i64, at: i64) -> String {
     }
 }
 
-/// Every sign-in notice `store` warrants at `now`: workspace-wide, one per
-/// account inside its warning window, lapsed, or refused by its provider.
 pub(crate) fn notices(store: &CredentialStore, now: i64) -> Vec<Hold> {
     store
         .accounts
@@ -117,7 +93,6 @@ fn notice(account: &ProviderAccount, now: i64) -> Option<Hold> {
         project_id: None,
         reason,
         expected_release: None,
-        // Nothing to override: the act that clears it is a reconnect.
         override_label: None,
         source_uri: source_uri.clone(),
         opened_at,
@@ -264,7 +239,6 @@ mod tests {
             notice.reason
         );
         assert_eq!(notice.opened_at, 50);
-        // No deadline at all, and nothing refused: nothing to say.
         assert!(super::notice(&account(None), 60).is_none());
     }
 
