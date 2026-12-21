@@ -695,3 +695,43 @@ async fn run_row_carries_a_stacked_childs_integration_target() {
 
     load_manual_run_row(&db, "run-absent").await.unwrap_err();
 }
+
+#[tokio::test]
+#[serial_test::serial(jj)]
+async fn a_stale_local_default_bookmark_does_not_widen_an_exact_revisions_change() {
+    let Some(bin) = jj_bin() else { return };
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let origin = tempfile::tempdir().unwrap();
+    let repo = project.path();
+    git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+    init_project(repo);
+    crate::config::trust_for_test(repo, "PA");
+    let stale = commit(repo, &[("base.rs", "base")], "base");
+    git(
+        repo,
+        &["remote", "add", "origin", &origin.path().to_string_lossy()],
+    );
+    commit(repo, &[("landed.rs", "landed")], "landed on origin");
+    git(repo, &["push", "-q", "origin", "main"]);
+    git(repo, &["checkout", "-q", "-b", "feature"]);
+    let head = commit(repo, &[("feature.rs", "feature")], "feature");
+    git(repo, &["update-ref", "refs/heads/main", &stale]);
+
+    let jj = cairn_core_base::jj::environment(&bin, home.path());
+    let store = cairn_core_base::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+    cairn_core_base::jj::declare_origin_authority(&store, "main").unwrap();
+    assert_eq!(
+        cairn_core_base::jj::bookmark_commit_checked(&jj, &store, "main").unwrap(),
+        Some(stale),
+        "the local bookmark lags origin"
+    );
+
+    let env = base_relative_transport(&bin, home.path(), repo, &head, "main", "rust-fmt", None)
+        .await
+        .unwrap();
+    assert_eq!(
+        changed_paths(&env),
+        BTreeSet::from(["feature.rs".to_string()])
+    );
+}

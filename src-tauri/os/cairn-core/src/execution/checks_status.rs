@@ -2547,29 +2547,8 @@ pub async fn node_check_statuses_at_head(
         .ok()?;
     let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
     let cadence = WaveCadence::of(orch, job_id);
-    let wave = orch
-        .turn_end_check_runtime_status(job_id)
-        .filter(|wave| wave.plan.head == head);
-    let planned_base = match &wave {
-        Some(wave) => Some(wave.plan.base.clone()),
-        None => judged_base_at(&db, job_id, &coords, head).await,
-    };
-    let base = match planned_base {
-        Some(base) => Some(base),
-        None => cairn_core_base::diff::job_range_at_head(
-            &db,
-            job_id,
-            &orch.jj_binary_path,
-            &orch.config_dir,
-            head,
-        )
-        .await
-        .map_err(|error| log::debug!("node {job_id}: no fork point for {head}: {error}"))
-        .ok()
-        .flatten()
-        .map(|range| range.base)
-        .filter(|base| base != head),
-    };
+    let wave = wave_at_head(orch, job_id, head);
+    let base = judging_base(orch, &db, job_id, &coords, head, wave.as_ref()).await;
     clock.lap("judged_range");
     let mut statuses = statuses_at_range(
         orch,
@@ -2586,6 +2565,84 @@ pub async fn node_check_statuses_at_head(
     cite_observations(&db, &coords, &mut statuses).await;
     clock.report(job_id, "at-head");
     Some(statuses)
+}
+
+fn wave_at_head(
+    orch: &Orchestrator,
+    job_id: &str,
+    head: &str,
+) -> Option<crate::orchestrator::TurnEndCheckRuntimeStatus> {
+    orch.turn_end_check_runtime_status(job_id)
+        .filter(|wave| wave.plan.head == head)
+}
+
+pub(crate) async fn base_judging_own_commit(
+    orch: &Orchestrator,
+    job_id: &str,
+    commit: &str,
+) -> Option<String> {
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .ok()?;
+    let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
+    let wave = wave_at_head(orch, job_id, commit);
+    if let Some(base) = recorded_base(&db, job_id, &coords, commit, wave.as_ref()).await {
+        return Some(base);
+    }
+    let store = cairn_core_base::jj::project_store_dir(
+        &orch.config_dir,
+        Path::new(&coords.repository_path),
+    );
+    let on_branch = cairn_vcs::merge_base(&store, commit, &coords.branch)
+        .await
+        .is_ok_and(|fork| fork.base == commit);
+    if !on_branch {
+        return None;
+    }
+    fork_base(orch, &db, job_id, commit).await
+}
+
+async fn judging_base(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    coords: &JobCoords,
+    head: &str,
+    wave: Option<&crate::orchestrator::TurnEndCheckRuntimeStatus>,
+) -> Option<String> {
+    match recorded_base(db, job_id, coords, head, wave).await {
+        Some(base) => Some(base),
+        None => fork_base(orch, db, job_id, head).await,
+    }
+}
+
+async fn recorded_base(
+    db: &LocalDb,
+    job_id: &str,
+    coords: &JobCoords,
+    head: &str,
+    wave: Option<&crate::orchestrator::TurnEndCheckRuntimeStatus>,
+) -> Option<String> {
+    match wave {
+        Some(wave) => Some(wave.plan.base.clone()),
+        None => judged_base_at(db, job_id, coords, head).await,
+    }
+}
+
+async fn fork_base(orch: &Orchestrator, db: &LocalDb, job_id: &str, head: &str) -> Option<String> {
+    cairn_core_base::diff::job_range_at_head(
+        db,
+        job_id,
+        &orch.jj_binary_path,
+        &orch.config_dir,
+        head,
+    )
+    .await
+    .map_err(|error| log::debug!("node {job_id}: no fork point for {head}: {error}"))
+    .ok()
+    .flatten()
+    .map(|range| range.base)
+    .filter(|base| base != head)
 }
 
 pub(crate) async fn judged_base_at(
