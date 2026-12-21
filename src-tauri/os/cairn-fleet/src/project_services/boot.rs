@@ -482,16 +482,57 @@ pub async fn stop_attached(
     cell: &Arc<Cell>,
     actor: &str,
 ) -> Result<(), CallError> {
-    host.end_service_notice_windows(cell).await;
+    stop_matching_attachment(host, cell, actor, |_| true).await
+}
+
+pub async fn stop_on_workspace_executor(host: &impl ServiceRestartHost, executor_id: &str) -> bool {
+    let cells: Vec<_> = host
+        .service_supervisor()
+        .cells
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    let stops = cells.iter().map(|cell| {
+        stop_matching_attachment(host, cell, "workspace teardown", |current| {
+            let Some(current) = current else {
+                return false;
+            };
+            match &current.callback_audience {
+                LeaseAudience::Executor { executor_id: bound } => bound == executor_id,
+                _ => {
+                    executor_id == cairn_config::fleet::COLOCATED_EXECUTOR_ID
+                        && current.executor == cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME
+                }
+            }
+        })
+    });
+    futures_util::future::join_all(stops)
+        .await
+        .into_iter()
+        .all(|result| result.is_ok())
+}
+
+async fn stop_matching_attachment(
+    host: &impl ServiceRestartHost,
+    cell: &Arc<Cell>,
+    actor: &str,
+    matches: impl FnOnce(Option<&Incarnation>) -> bool + Send,
+) -> Result<(), CallError> {
     let _ops = cell.ops.lock().await;
     let current = {
         let mut state = cell.state.lock().unwrap();
+        if !matches(state.current.as_deref()) {
+            return Ok(());
+        }
         state.sticky_stop = true;
         state.status = ServiceState::Stopped;
         state.backoff_until = None;
         state.current.take()
     };
     let generation = current.as_ref().map_or(0, |i| i.generation);
+    host.end_service_notice_windows(cell).await;
     host.log_boot(cell, generation, "stopped", actor).await;
     if let Some(current) = current {
         retire(current).await;

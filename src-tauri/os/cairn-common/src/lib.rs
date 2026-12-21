@@ -93,3 +93,5 @@ pub mod uri_refusal;
 pub mod volume;
 pub mod wire_vocabulary;
 pub mod write_contract;
+
+pub mod workspace_teardown;

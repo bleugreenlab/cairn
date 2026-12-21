@@ -849,8 +849,12 @@ fn release(
     }
 }
 
-/// One pass over every pool; see the module docs.
-pub fn plan(state: &State, input: Input<'_>) -> Plan {
+pub(super) fn plan_with_workspace_fence(
+    state: &State,
+    input: Input<'_>,
+    fenced: &BTreeSet<String>,
+) -> Plan {
+    let blocked: BTreeSet<_> = input.held.union(fenced).cloned().collect();
     let now = input.now;
     let phase = |id: &DeploymentId| input.phase(id);
     let mut residents = state.residents.clone();
@@ -911,6 +915,20 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             None => format!("{} is no longer a deployment", r.deployment),
         };
         settled.push((r.id, RequestState::Failed { at: now, reason }));
+        false
+    });
+
+    residents.retain(|_, resident| {
+        if resident.machines.is_empty() || !resident.machines.is_subset(fenced) {
+            return true;
+        }
+        departures.push(Departure::of(
+            resident,
+            Left::Stopped {
+                by: "workspace teardown".into(),
+            },
+            now,
+        ));
         false
     });
 
@@ -1076,7 +1094,7 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         else {
             continue;
         };
-        if !acquirable.machines.is_disjoint(input.held) {
+        if !acquirable.machines.is_disjoint(&blocked) {
             continue;
         }
         let Some(in_the_way) = displaced(&pass, &residents, acquirable, |other| {
@@ -1128,7 +1146,7 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
         let needs = &acquirable.machines;
         // A request for a model on a leased machine waits for the lease to
         // end; it reserves nothing meanwhile.
-        if !needs.is_disjoint(input.held) {
+        if !needs.is_disjoint(&blocked) {
             continue;
         }
         if needs.iter().any(|m| reserved.contains_key(m)) {
@@ -1213,7 +1231,7 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             else {
                 continue;
             };
-            if pool.machines().any(|machine| input.held.contains(machine)) {
+            if pool.machines().any(|machine| blocked.contains(machine)) {
                 continue;
             }
             let settings = input.settings_of(&pool.key);
@@ -1345,9 +1363,9 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
                     }
                 }
             }
-        } else if !needs.is_disjoint(input.held) {
+        } else if !needs.is_disjoint(&blocked) {
             Wait::MachineLeased {
-                machines: needs.intersection(input.held).cloned().collect(),
+                machines: needs.intersection(&blocked).cloned().collect(),
             }
         } else {
             let by = pass.holds(
@@ -1403,7 +1421,10 @@ pub fn plan(state: &State, input: Input<'_>) -> Plan {
             }
             Some(_) => false,
         };
-        if start && in_the_way_of(id, &resident.machines).is_empty() {
+        if start
+            && resident.machines.is_disjoint(fenced)
+            && in_the_way_of(id, &resident.machines).is_empty()
+        {
             starts.push(id.clone());
         }
     }

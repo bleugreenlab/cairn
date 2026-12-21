@@ -12439,6 +12439,11 @@ pub struct LearnedResourceEstimate {
 /// Readers ignore unknown telemetry fields; absent readings fall back to host use.
 /// Older executors: gated by [`PeerFeature::WorkPolicy`].
 ///
+/// Workspace teardown gates enrollment, lease admission, and dispatch on the
+/// runner. An older executor uses the same Hello and CredentialRevoked frames;
+/// teardown changes when the runner accepts or refuses the existing handshake,
+/// not how the executor interprets it.
+///
 /// Version 214 (cairn/10211)
 /// Room announces compatible idle cells and the unsettled claims already
 /// charged in its figures. Offers carry their checkout affinity so reserving

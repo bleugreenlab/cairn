@@ -1411,7 +1411,7 @@ pub fn stated_floor_rejection(
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SelectedExecutor {
     pub executor_id: String,
     pub capacity_revision: u64,

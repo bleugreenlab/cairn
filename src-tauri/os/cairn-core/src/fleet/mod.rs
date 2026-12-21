@@ -599,6 +599,98 @@ const RETIREMENT_CONFIRMATION_BUDGET: std::time::Duration = std::time::Duration:
 /// question still owes. The main cadence recognises a hold by it.
 pub(crate) const PURPOSE_OWES_DEATH: &str = "still owes a confirmed death";
 
+#[derive(Clone)]
+struct ExecutorEnrollmentAdmission {
+    sealed: Arc<std::sync::atomic::AtomicBool>,
+    gate: Arc<tokio::sync::Mutex<ExecutorEnrollmentGate>>,
+}
+
+impl Default for ExecutorEnrollmentAdmission {
+    fn default() -> Self {
+        let gate = ExecutorEnrollmentGate::default();
+        Self {
+            sealed: gate.sealed.clone(),
+            gate: Arc::new(tokio::sync::Mutex::new(gate)),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ExecutorEnrollmentGate {
+    sealed: Arc<std::sync::atomic::AtomicBool>,
+    colocated_sealed: bool,
+    enrollment_mutations_sealed: bool,
+    refusal_deadline: Option<tokio::time::Instant>,
+    revoked_for_teardown: std::collections::BTreeSet<(String, String)>,
+    refusal_delivered: std::collections::BTreeSet<(String, String)>,
+    delivery_changed: Arc<tokio::sync::Notify>,
+}
+
+impl ExecutorEnrollmentGate {
+    pub fn seal(&mut self) {
+        self.sealed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.seal_enrollment_mutations();
+    }
+
+    pub fn seal_enrollment_mutations(&mut self) {
+        self.enrollment_mutations_sealed = true;
+    }
+
+    pub fn enrollment_mutations_sealed(&self) -> bool {
+        self.enrollment_mutations_sealed
+    }
+
+    pub fn seal_colocated(&mut self) {
+        self.colocated_sealed = true;
+    }
+
+    pub fn is_colocated_sealed(&self) -> bool {
+        self.is_sealed() || self.colocated_sealed
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn open_refusal_window(&mut self, deadline: tokio::time::Instant) {
+        if self.is_sealed() {
+            self.refusal_deadline = Some(deadline);
+        }
+    }
+
+    pub fn refusal_deadline(&self) -> Option<tokio::time::Instant> {
+        self.refusal_deadline
+            .filter(|deadline| tokio::time::Instant::now() < *deadline)
+    }
+
+    pub fn record_teardown_revocation(&mut self, identity: (String, String)) {
+        self.revoked_for_teardown.insert(identity);
+    }
+
+    pub fn was_revoked_for_teardown(&self, identity: &(String, String)) -> bool {
+        self.revoked_for_teardown.contains(identity)
+    }
+
+    pub fn record_refusal_delivery(&mut self, identity: (String, String)) {
+        if self.was_revoked_for_teardown(&identity) && self.refusal_delivered.insert(identity) {
+            self.delivery_changed.notify_one();
+        }
+    }
+
+    pub fn refusal_deliveries(&self) -> &std::collections::BTreeSet<(String, String)> {
+        &self.refusal_delivered
+    }
+
+    pub fn delivery_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.delivery_changed.clone()
+    }
+
+    pub fn close_refusal_window(&mut self) {
+        self.refusal_deadline = None;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Fleet {
     pending_exact_scratch: Arc<Mutex<HashMap<String, PendingExactScratchProbe>>>,
@@ -653,7 +745,7 @@ pub struct Fleet {
     enrollment_gate_changed: Arc<tokio::sync::Notify>,
     /// Orders publishing a remote connection against revoking an enrollment;
     /// see [`Fleet::enrollment_admission`].
-    enrollment_admission: Arc<tokio::sync::Mutex<()>>,
+    enrollment_admission: ExecutorEnrollmentAdmission,
     /// Who manages this fleet and what enrollments are in flight. Held here
     /// because management is fleet state: the same projection that answers what
     /// machines exist has to answer what is currently becoming one.

@@ -261,6 +261,7 @@ pub struct Book {
     /// Written only by [`hold_machine`] and [`release_machine`], under this
     /// book's lock, and read by every pass as [`rules::Input::held`].
     held: BTreeMap<String, MachineHold>,
+    workspace_fence: BTreeSet<String>,
     passed_at: Ms,
 }
 
@@ -614,6 +615,7 @@ async fn drive(
     needs: &BTreeMap<DeploymentId, Result<DeploymentNeed, String>>,
     readings: &BTreeMap<String, MachineReading>,
     now: Ms,
+    workspace_fence: &BTreeSet<String>,
 ) {
     let heads = host.heads();
     // A machine's measured free memory still counts what a model loading
@@ -651,7 +653,10 @@ async fn drive(
     let mut reserving: Vec<&rules::Resident> = state
         .residents
         .values()
-        .filter(|r| matches!(phases.get(&r.deployment), Some(Phase::Reserving { .. })))
+        .filter(|r| {
+            r.machines.is_disjoint(workspace_fence)
+                && matches!(phases.get(&r.deployment), Some(Phase::Reserving { .. }))
+        })
         .collect();
     reserving.sort_by_key(|r| (r.chosen_at, r.deployment.clone()));
     for resident in reserving {
@@ -862,7 +867,7 @@ async fn pass_locked(
         .collect();
     let (weighed, capacity) = memory_of(&inventory, catalog.keys(), &history, &readings, &phases);
     let held: BTreeSet<String> = book.held.keys().cloned().collect();
-    let plan = rules::plan(
+    let plan = rules::plan_with_workspace_fence(
         &book.state,
         Input {
             now,
@@ -881,6 +886,7 @@ async fn pass_locked(
             },
             held: &held,
         },
+        &book.workspace_fence,
     );
     store::settle(db, &plan.settled).await?;
     for departure in &plan.departures {
@@ -933,6 +939,7 @@ async fn pass_locked(
         &needs,
         &readings,
         now,
+        &book.workspace_fence,
     )
     .await;
     let phases = deployment_phases(db).await?;
@@ -1348,10 +1355,16 @@ pub async fn release_machine(host: &dyn Host, machine: &str, lease: &str) {
     host.models().wake.notify_one();
 }
 
-/// What inference still runs or is stopping on `machine`, in words: empty
-/// once the machine is quiet. A resident, a released deployment whose stop
-/// failed (retried every [`rules::RESTOP_AFTER_MS`]), and a deployment there
-/// still reserving, starting, healthy or stopping all count.
+pub async fn fence_for_workspace_teardown(
+    orch: &Orchestrator,
+    names: BTreeSet<String>,
+) -> Result<(), String> {
+    let host = orch.fleet.as_ref();
+    let mut book = host.models().book.lock().await;
+    book.workspace_fence.extend(names);
+    pass_locked(&orch.db.local, host, &mut book, now_ms()).await
+}
+
 pub async fn machine_unquiet(
     db: &LocalDb,
     host: &dyn Host,

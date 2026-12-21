@@ -72,6 +72,14 @@ impl Fleet {
         token
     }
 
+    pub fn fence_colocated_for_workspace_teardown(&self) {
+        self.fence_admission_owned(
+            COLOCATED_EXECUTOR_ID,
+            cairn_common::workspace_teardown::WORKSPACE_TEARDOWN_FENCE_OWNER.into(),
+            "workspace teardown in progress".into(),
+        );
+    }
+
     pub fn lift_admission_fence(&self, token: &AdmissionFenceToken) -> bool {
         let mut projection = self.drain_projection.lock().unwrap();
         if !projection.remove_fence(token) {

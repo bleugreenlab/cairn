@@ -2220,6 +2220,32 @@ impl Fleet {
         );
     }
 
+    pub fn workspace_teardown_attempts_remain(&self, executor_id: &str) -> bool {
+        !self.queue.identities_bound_to(executor_id).is_empty()
+            || self
+                .lock_connections()
+                .get(executor_id)
+                .and_then(|entry| entry.posted_account.as_ref())
+                .is_some_and(|account| {
+                    account
+                        .granted_attempts
+                        .iter()
+                        .any(|attempt| !account.unacknowledged_results.contains(attempt))
+                })
+    }
+
+    pub fn cancel_workspace_teardown_attempts(&self, executor_id: &str, generation: u64) {
+        for identity in self.queue.identities_bound_to(executor_id) {
+            if self
+                .queue
+                .binding_of(&identity)
+                .is_some_and(|(id, bound)| id == executor_id && bound == generation)
+            {
+                self.retire_item(&identity, CancelCause::RunnerStopping);
+            }
+        }
+    }
+
     /// Give up on everything a machine holds, because its enrollment is gone.
     ///
     /// Called when an operator removes an enrolled remote or revokes its

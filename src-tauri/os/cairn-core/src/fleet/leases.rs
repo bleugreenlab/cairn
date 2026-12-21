@@ -311,7 +311,7 @@ async fn tell(orch: &Orchestrator, lease: &ExecutorLease, key: &str, said: &str)
 impl Fleet {
     /// The machine's current link generation and how many reports it has
     /// delivered on it, or `None` while it is not attached.
-    pub(crate) fn snapshot_receipt(&self, executor_id: &str) -> Option<SnapshotReceipt> {
+    pub fn snapshot_receipt(&self, executor_id: &str) -> Option<SnapshotReceipt> {
         self.lock_connections()
             .get(executor_id)
             .map(|entry| SnapshotReceipt {

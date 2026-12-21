@@ -2,7 +2,7 @@ use super::device_enrollment::{self, DeviceKind};
 pub use super::device_enrollment::{
     AcceptOutcome, BearerSubject, RecoverySource, UnrecognizedBearer,
 };
-use crate::storage::{DbResult, LocalDb};
+use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::executor_protocol::{
     EnrollmentRejectionReason, ExecutorEnrollmentIdentity, ExecutorIdentity,
 };
@@ -51,14 +51,16 @@ pub async fn accept(
     enrollment: &ExecutorEnrollmentIdentity,
     identity: &ExecutorIdentity,
     runner: &str,
+    allow_recovery: bool,
 ) -> Result<AcceptOutcome, EnrollmentRejectionReason> {
-    device_enrollment::accept(
+    device_enrollment::accept_with_recovery(
         db,
         DeviceKind::Executor,
         bearer,
         enrollment,
         identity,
         runner,
+        allow_recovery,
     )
     .await
 }
@@ -95,4 +97,52 @@ pub async fn revoke(
     runner: &str,
 ) -> Result<bool, String> {
     device_enrollment::revoke(db, DeviceKind::Executor, endpoint, device, runner).await
+}
+
+pub async fn is_revoked_current_credential(
+    db: &LocalDb,
+    raw: &str,
+    identity: &ExecutorIdentity,
+    runner: &str,
+) -> DbResult<bool> {
+    if identity.executor_id == cairn_config::fleet::COLOCATED_EXECUTOR_ID {
+        return Ok(false);
+    }
+    device_enrollment::is_revoked_current_credential(
+        db,
+        DeviceKind::Executor,
+        raw,
+        identity,
+        runner,
+    )
+    .await
+}
+
+pub async fn enrolled_remote_identities(
+    db: &LocalDb,
+    runner: &str,
+) -> DbResult<std::collections::BTreeSet<(String, String)>> {
+    let runner = runner.to_owned();
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT enrolled_endpoint_id, device_id FROM executor_enrollments
+                     WHERE device_kind=?1 AND runner_device_id=?2 AND revoked_at IS NULL
+                       AND enrolled_endpoint_id<>?3",
+                    cairn_db::turso::params![
+                        DeviceKind::Executor.as_str(),
+                        runner,
+                        cairn_config::fleet::COLOCATED_EXECUTOR_ID
+                    ],
+                )
+                .await?;
+            let mut identities = std::collections::BTreeSet::new();
+            while let Some(row) = rows.next().await? {
+                identities.insert((row.text(0)?, row.text(1)?));
+            }
+            Ok(identities)
+        })
+    })
+    .await
 }

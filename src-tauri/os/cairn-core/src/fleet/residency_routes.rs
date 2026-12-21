@@ -77,6 +77,65 @@ impl Fleet {
 }
 
 impl Fleet {
+    pub async fn release_workspace_residencies(
+        &self,
+        orch: &crate::orchestrator::Orchestrator,
+        executor_id: &str,
+        generation: u64,
+    ) -> bool {
+        use cairn_common::executor_protocol::ResidencyFence;
+
+        let (selected, fences) = {
+            let connections = self.lock_connections();
+            let Some(entry) = connections
+                .get(executor_id)
+                .filter(|entry| entry.generation == generation)
+            else {
+                return false;
+            };
+            let fences: Vec<_> = entry
+                .occupancy()
+                .cells
+                .iter()
+                .filter_map(|cell| {
+                    let residency = cell.residency.as_ref()?;
+                    Some(ResidencyFence {
+                        holder: residency.holder.clone(),
+                        incarnation_id: residency.incarnation_id.clone(),
+                        cell_epoch: cell.cell_epoch,
+                    })
+                })
+                .collect();
+            (selected_executor(entry), fences)
+        };
+        let releases = fences.into_iter().map(|fence| {
+            self.dispatch_prepared_residency(
+                orch.residency_ports().as_ref(),
+                PreparedResidencyDispatch {
+                    selected: selected.clone(),
+                    executor_config: ResidencyRuntimeConfig::NotRequired,
+                    operation: ResidencyOperation::Release { fence },
+                    admission_request: None,
+                    object_request: None,
+                    object_plane: None,
+                },
+            )
+        });
+        futures_util::future::join_all(releases)
+            .await
+            .into_iter()
+            .all(|result| {
+                matches!(
+                    result,
+                    ResidencyResult::Released { .. }
+                        | ResidencyResult::Failed {
+                            kind: ResidencyFailureKind::NotFound,
+                            ..
+                        }
+                )
+            })
+    }
+
     pub async fn operate_residency(
         &self,
         orch: &dyn ResidencyHost,

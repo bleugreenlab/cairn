@@ -1073,6 +1073,61 @@ mod tests {
         let renewed = orch.fleet.active_lease(&executor_id).unwrap();
         assert_eq!(renewed.id(), lease.id());
         assert!(renewed.expires_at_ms() > lease.expires_at_ms());
+
+        {
+            let _transition = leases::hold_transitions().await;
+            orch.fleet.fence_admission_owned(
+                &executor_id,
+                cairn_common::workspace_teardown::WORKSPACE_TEARDOWN_FENCE_OWNER.into(),
+                "workspace teardown in progress".into(),
+            );
+        }
+        let resize = |cores| {
+            change_item(
+                &uri,
+                ChangeMode::Patch,
+                Some(json!({"action":"resize","leaseId":lease.id(),"cores":cores})),
+            )
+        };
+        let sealed = "executor lease admission is sealed for workspace teardown";
+        assert!(mutate(&orch, &callback, 0, &renew, false)
+            .await
+            .unwrap_err()
+            .error
+            .contains(sealed));
+        assert_eq!(
+            orch.fleet
+                .active_lease(&executor_id)
+                .unwrap()
+                .expires_at_ms(),
+            renewed.expires_at_ms()
+        );
+        mutate(&orch, &callback, 0, &resize(1), false)
+            .await
+            .unwrap();
+        assert!(mutate(&orch, &callback, 0, &resize(2), false)
+            .await
+            .unwrap_err()
+            .error
+            .contains(sealed));
+        let release = change_item(
+            &uri,
+            ChangeMode::Delete,
+            Some(json!({"leaseId":lease.id()})),
+        );
+        mutate(&orch, &callback, 0, &release, false).await.unwrap();
+        assert!(mutate(&orch, &callback, 0, &acquire(2), false)
+            .await
+            .unwrap_err()
+            .error
+            .contains(sealed));
+        assert!(orch.fleet.active_lease(&executor_id).is_none());
+        assert!(
+            cairn_db::storage::executor_leases::active_for_executor(db, &executor_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

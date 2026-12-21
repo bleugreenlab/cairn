@@ -314,6 +314,27 @@ pub async fn accept(
     identity: &ExecutorIdentity,
     runner_device_id: &str,
 ) -> Result<AcceptOutcome, EnrollmentRejectionReason> {
+    accept_with_recovery(
+        db,
+        kind,
+        bearer,
+        enrollment,
+        identity,
+        runner_device_id,
+        true,
+    )
+    .await
+}
+
+pub(super) async fn accept_with_recovery(
+    db: &LocalDb,
+    kind: DeviceKind,
+    bearer: &str,
+    enrollment: &ExecutorEnrollmentIdentity,
+    identity: &ExecutorIdentity,
+    runner_device_id: &str,
+    allow_recovery: bool,
+) -> Result<AcceptOutcome, EnrollmentRejectionReason> {
     match enrollment {
         ExecutorEnrollmentIdentity::Colocated { .. } => Ok(AcceptOutcome::Reattached),
         ExecutorEnrollmentIdentity::Grant {
@@ -354,7 +375,7 @@ pub async fn accept(
                     .await
                 {
                     Ok(()) => None,
-                    Err(EnrollmentRejectionReason::Expired) => {
+                    Err(EnrollmentRejectionReason::Expired) if allow_recovery => {
                         match recover_binding_credential(
                             db,
                             kind,
@@ -530,6 +551,34 @@ enum GrantOutcome {
     Enrolled,
     GrantLost,
     NameHeldBy(String),
+}
+
+pub(super) async fn is_revoked_current_credential(
+    db: &LocalDb,
+    kind: DeviceKind,
+    raw: &str,
+    identity: &ExecutorIdentity,
+    runner: &str,
+) -> DbResult<bool> {
+    let kind = kind.as_str();
+    let digest = hash(raw);
+    let endpoint = identity.executor_id.clone();
+    let device = identity.device_id.clone();
+    let runner = runner.to_owned();
+    db.read(|conn| {
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT 1 FROM executor_enrollments
+             WHERE device_kind=?1 AND enrolled_endpoint_id=?2 AND device_id=?3
+               AND runner_device_id=?4 AND credential_hash=?5 AND revoked_at IS NOT NULL",
+                    params![kind, endpoint, device, runner, digest],
+                )
+                .await?;
+            Ok(rows.next().await?.is_some())
+        })
+    })
+    .await
 }
 
 pub async fn validate_binding_credential(
@@ -735,6 +784,13 @@ pub async fn rename(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationOutcome {
+    Revoked,
+    AlreadyRevoked,
+    Missing,
+}
+
 pub async fn revoke(
     db: &LocalDb,
     kind: DeviceKind,
@@ -742,6 +798,18 @@ pub async fn revoke(
     device_id: &str,
     runner_device_id: &str,
 ) -> Result<bool, String> {
+    revoke_with_outcome(db, kind, enrolled_endpoint_id, device_id, runner_device_id)
+        .await
+        .map(|outcome| outcome == RevocationOutcome::Revoked)
+}
+
+pub async fn revoke_with_outcome(
+    db: &LocalDb,
+    kind: DeviceKind,
+    enrolled_endpoint_id: &str,
+    device_id: &str,
+    runner_device_id: &str,
+) -> Result<RevocationOutcome, String> {
     let kind = kind.as_str();
     let now = chrono::Utc::now().timestamp();
     let endpoint = enrolled_endpoint_id.to_string();
@@ -755,9 +823,22 @@ pub async fn revoke(
             let changed = conn.execute("UPDATE executor_enrollments SET revoked_at=?1,updated_at=?1 WHERE device_kind=?5 AND enrolled_endpoint_id=?2 AND device_id=?3 AND runner_device_id=?4 AND revoked_at IS NULL", params![now,endpoint.clone(),device.clone(),runner.clone(),kind]).await?;
             conn.execute(
                 "DELETE FROM executor_enrollment_grants WHERE device_kind=?4 AND runner_device_id=?1 AND expected_enrolled_endpoint_id=?2 AND expected_device_id=?3 AND consumed_at IS NULL",
-                params![runner, endpoint, device, kind],
+                params![runner.clone(), endpoint.clone(), device.clone(), kind],
             ).await?;
-            Ok(changed == 1)
+            if changed == 1 {
+                return Ok(RevocationOutcome::Revoked);
+            }
+            let mut rows = conn.query(
+                "SELECT 1 FROM executor_enrollments
+                 WHERE device_kind=?1 AND enrolled_endpoint_id=?2 AND device_id=?3
+                   AND runner_device_id=?4 AND revoked_at IS NOT NULL",
+                params![kind, endpoint, device, runner],
+            ).await?;
+            if rows.next().await?.is_some() {
+                Ok(RevocationOutcome::AlreadyRevoked)
+            } else {
+                Ok(RevocationOutcome::Missing)
+            }
         })
     }).await.map_err(|error| error.to_string())
 }

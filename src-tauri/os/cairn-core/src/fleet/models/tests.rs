@@ -1,7 +1,7 @@
 use super::requests::{choose_deployment, HoldCause, Request, RequestId, RequestState, Wait};
 use super::rules::{
-    plan, Acquirable, Activity, Input, Left, Memory, Pin, Plan, Preference, State, Why,
-    RESTOP_AFTER_MS,
+    plan_with_workspace_fence, Acquirable, Activity, Input, Left, Memory, Pin, Plan, Preference,
+    State, Why, RESTOP_AFTER_MS,
 };
 use super::settings::{EffectiveSettings, MeasuredLoad, Ms, Setting, SettingOrigin};
 pub use super::testing::*;
@@ -60,6 +60,7 @@ struct Harness {
     capacity: BTreeMap<String, u64>,
     /// Machines a whole-machine lease holds.
     held: BTreeSet<String>,
+    workspace_fence: BTreeSet<String>,
     last: Option<Plan>,
 }
 impl Harness {
@@ -78,6 +79,7 @@ impl Harness {
             needs: BTreeMap::new(),
             capacity: BTreeMap::new(),
             held: BTreeSet::new(),
+            workspace_fence: BTreeSet::new(),
             last: None,
         }
     }
@@ -98,7 +100,7 @@ impl Harness {
             .cloned()
             .collect();
         let demand = last_answered(&self.requests);
-        let plan = plan(
+        let plan = plan_with_workspace_fence(
             &self.state,
             Input {
                 now,
@@ -117,6 +119,7 @@ impl Harness {
                 },
                 held: &self.held,
             },
+            &self.workspace_fence,
         );
         self.state = plan.state.clone();
         for (id, state) in &plan.settled {
@@ -155,6 +158,20 @@ impl Harness {
             .collect()
     }
 }
+#[test]
+fn workspace_teardown_stops_only_deployments_entirely_on_fenced_hosts() {
+    let mut h = Harness::with_loaded("dsv4f-tp2");
+    h.workspace_fence = machines(&["sp1"]);
+    assert!(h.tick(1_000).stops.is_empty());
+    assert_eq!(h.residents(), ["dsv4f-tp2"]);
+    h.workspace_fence = machines(&["sp1", "sp2"]);
+    assert_eq!(h.tick(2_000).stops, [d("dsv4f-tp2")]);
+    h.phases.remove(&d("dsv4f-tp2"));
+    h.requests.push(request(1, "dsv4f-tp2", 3_000));
+    assert!(h.tick(4_000).starts.is_empty());
+    assert!(h.residents().is_empty());
+}
+
 /// A leased machine is emptied at once, whatever the idle and residency
 /// windows say, and placement puts nothing there until the hold ends.
 #[test]

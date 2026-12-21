@@ -685,6 +685,26 @@ async fn release_locked(
     Ok(released)
 }
 
+pub async fn release_for_workspace_teardown(
+    host: &impl LeaseMaintenance,
+    executor_id: &str,
+) -> Result<(), String> {
+    if let Some(lease) = store::active_for_executor(host.db(), executor_id)
+        .await
+        .map_err(|error| format!("read active executor lease: {error}"))?
+    {
+        release(
+            host,
+            &lease.id,
+            ReleaseCause::OperatorRevoke,
+            None,
+            Some("workspace teardown"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Everything a release owes after its row changed, under [`TRANSITIONS`].
 async fn finish_release(
     host: &impl LeaseMaintenance,
@@ -752,13 +772,14 @@ pub async fn acquire(
             request.executor_name
         ));
     }
+    let blockers = host.drain_blockers(&request.executor_id);
+    require_workspace_lease_admission(&blockers)?;
     if let Some(view) = host.active_lease(&request.executor_id) {
         if view.family.contains(&request.holder_job_id) {
             return Ok(Acquired::Already(view));
         }
         return Err(held_by_another(&view));
     }
-    let blockers = host.drain_blockers(&request.executor_id);
     if !blockers.is_empty() {
         return Err(format!(
             "{} is drained, and a drain refuses a lease's holder too: {}",
@@ -844,6 +865,15 @@ pub async fn acquire(
     Ok(Acquired::New(view))
 }
 
+fn require_workspace_lease_admission(blockers: &[DrainBlocker]) -> Result<(), String> {
+    if blockers.iter().any(|blocker| {
+        blocker.owner == cairn_common::workspace_teardown::WORKSPACE_TEARDOWN_FENCE_OWNER
+    }) {
+        return Err("executor lease admission is sealed for workspace teardown".into());
+    }
+    Ok(())
+}
+
 pub enum CapacityReleaseActor<'a> {
     Owner(&'a str),
     Operator,
@@ -901,6 +931,7 @@ pub async fn publish_capacity_acquire(
     if !host.is_enrolled(&lease.executor_id) {
         return Err(format!("{} is no longer enrolled", lease.executor_name));
     }
+    require_workspace_lease_admission(&host.drain_blockers(&lease.executor_id))?;
     if let Some(view) = host.active_lease(&lease.executor_id) {
         return Err(held_by_another(&view));
     }
@@ -953,6 +984,15 @@ pub async fn publish_capacity_update(
     };
     if owner_principal != owner {
         return Err("only the capacity lease owner may update it".into());
+    }
+    let shrinks = ttl_minutes.is_none()
+        && resize.is_some_and(|next| {
+            next != *reservation
+                && next.cores <= reservation.cores
+                && next.memory_bytes <= reservation.memory_bytes
+        });
+    if !shrinks {
+        require_workspace_lease_admission(&host.drain_blockers(&view.lease.executor_id))?;
     }
     if let Some(grant) = grant {
         use cairn_common::authorization::LeaseOperation;

@@ -1334,8 +1334,16 @@ impl Fleet {
     /// revoked, or the late revoker finds the link to drop. Without it a link
     /// could attach after its machine's settings and role were gone, and be
     /// placed as a general machine.
-    pub async fn enrollment_admission(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.enrollment_admission.clone().lock_owned().await
+    pub async fn enrollment_admission(
+        &self,
+    ) -> tokio::sync::OwnedMutexGuard<super::ExecutorEnrollmentGate> {
+        self.enrollment_admission.gate.clone().lock_owned().await
+    }
+
+    pub fn executor_admission_sealed(&self) -> bool {
+        self.enrollment_admission
+            .sealed
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn take_disconnect_origin(

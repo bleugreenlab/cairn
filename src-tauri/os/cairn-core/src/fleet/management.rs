@@ -104,9 +104,17 @@ pub struct LeftOnHost {
     /// the host, so this is what the host may hold, not what it was seen to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_registration: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_steps: Vec<String>,
 }
 
 impl LeftOnHost {
+    pub fn left_enrolled(config: &RemoteExecutorConfig) -> Self {
+        let mut details = Self::after_removal(config);
+        details.summary = "The executor remains enrolled and was not stopped. It may continue reconnecting; uninstall it on the host.".into();
+        details
+    }
+
     /// What the host of `config` holds once the runner has forgotten it.
     pub fn after_removal(config: &RemoteExecutorConfig) -> Self {
         let service = match config.platform {
@@ -141,7 +149,7 @@ impl LeftOnHost {
             None => service,
         };
         let registration = match (config.platform, &daemon_removal) {
-            (RemotePlatform::WindowsX86_64, _) => " The scheduled task stays registered, running nothing once the binary is gone, until an administrator removes it with the Windows setup script.".to_string(),
+            (RemotePlatform::WindowsX86_64, _) => " The scheduled task stays registered, running nothing once the binary is gone, until an administrator removes it.".to_string(),
             (_, Some(command)) => format!(" A LaunchDaemon stays registered, running nothing once the executor has withdrawn its marker, until an administrator removes it from a Cairn checkout: {command}."),
             _ => String::new(),
         };
@@ -156,7 +164,19 @@ impl LeftOnHost {
             cairn_home: config.cairn_home.clone(),
             service,
             summary,
-            retained_registration: daemon_removal,
+            retained_registration: daemon_removal.or_else(|| {
+                (config.platform == RemotePlatform::WindowsX86_64).then(|| {
+                    format!(
+                        "In an elevated PowerShell, remove the Scheduled Task: Unregister-ScheduledTask -TaskPath '\\' -TaskName '{}'.",
+                        cairn_common::service::executor_task_name(&config.ssh_user)
+                    )
+                })
+            }),
+            manual_steps: vec![
+                "On the executor host, as the executor account, run cairn-exec service uninstall --config <executor-config> using the installed binary and its configuration.".into(),
+                "If an administrator registered the service, remove the retained registration before removing the executor files.".into(),
+                "Verify the executor is stopped, then remove its binary and Cairn home, including its stored credential.".into(),
+            ],
         }
     }
 }
@@ -3631,6 +3651,18 @@ mod tests {
             left.service
         );
 
+        let windows = LeftOnHost::left_enrolled(&RemoteExecutorConfig {
+            platform: RemotePlatform::WindowsX86_64,
+            ..mac.clone()
+        });
+        assert!(windows
+            .retained_registration
+            .as_deref()
+            .unwrap()
+            .contains("Scheduled Task"));
+        assert!(windows.summary.contains("remains enrolled"));
+        assert!(!windows.summary.contains("revoked"));
+        assert!(!windows.manual_steps.is_empty());
         let linux = LeftOnHost::after_removal(&RemoteExecutorConfig {
             platform: RemotePlatform::LinuxX86_64,
             ..mac
