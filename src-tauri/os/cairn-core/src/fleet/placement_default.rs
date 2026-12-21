@@ -8,10 +8,12 @@
 //! orientation block, the run handler, terminal and REPL creates, and fleet
 //! removal.
 //!
-//! A default is a declaration, never inferred from where earlier batches
-//! landed, and a pin rather than a preference: when the machine cannot serve,
-//! the work is refused naming the default and how to override or clear it. It
-//! is deliberately invisible to two things. Sub-agent tasks do not inherit it,
+//! A default declares a platform (`os`, optionally `requiredToolchains`), never
+//! a machine name, and is never inferred from where earlier batches landed:
+//! work no matching machine can serve is refused naming the default and how to
+//! override or clear it. A machine is named on one call for host-specific work,
+//! or held by a terminal or REPL, never by a default that outlives the reason
+//! for it (tenet 1563). It is deliberately invisible to two things. Sub-agent tasks do not inherit it,
 //! because a task is its own job and finds its own row or none. Check lanes
 //! never see it, because the run handler keeps it out of the batch's
 //! `CAIRN_BATCH_EXECUTOR` (tenet 1233).
@@ -23,7 +25,7 @@ use cairn_db::turso::params;
 
 /// What the orientation block adds to the default's line, so an agent knows
 /// what inherits it, what does not, and what it is for.
-const ORIENTATION_GUIDANCE: &str = "Free-placement run batches, terminals and REPLs you create go there unless a call names its own executor; sub-agent tasks do not inherit it (name the machine in the task prompt). It is for machine-specific claims and live-process continuity, not cache warmth. Clear with `write cairn:~ patch {executor:null}`.";
+const ORIENTATION_GUIDANCE: &str = "Free-placement run batches, terminals and REPLs you create go to a machine matching it unless a call names its own executor; sub-agent tasks do not inherit it (state the platform in the task prompt). Clear with `write cairn:~ patch {executor:null}`.";
 
 /// The label a result carries beside the machine when the default placed it.
 pub(crate) const NODE_DEFAULT_LABEL: &str = "(node default)";
@@ -88,8 +90,6 @@ pub(crate) struct Cleared {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacementDefault {
     pub selector: ExecutorSelector,
-    /// The machine a `{name}` selector resolved to when it was set.
-    pub(crate) executor_id: Option<String>,
     /// The writer's canonical home URI, or `operator`.
     pub(crate) set_by: String,
     /// Unix seconds.
@@ -107,10 +107,9 @@ pub fn with_default_suffix(default: Option<&PlacementDefault>, detail: String) -
 
 impl PlacementDefault {
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn active_for_test(selector: ExecutorSelector, executor_id: Option<String>) -> Self {
+    pub fn active_for_test(selector: ExecutorSelector) -> Self {
         Self {
             selector,
-            executor_id,
             set_by: "operator".into(),
             set_at: 100,
             cleared: None,
@@ -181,7 +180,7 @@ impl PlacementDefault {
     fn clear_notice(&self) -> Option<String> {
         let cleared = self.cleared.as_ref()?;
         Some(format!(
-            "Note: this node's placement default ({}) was cleared {}: {}. This node's batches now place freely unless a call names a machine; set a new default with `write cairn:~ patch {{executor:{{name:\"...\"}}}}` if the work still needs one.",
+            "Note: this node's placement default ({}) was cleared {}: {}. This node's batches now place freely; set a platform default with `write cairn:~ patch {{executor:{{os:\"...\"}}}}` only if the work genuinely needs one, and keep state that must stay on one host in a terminal or REPL.",
             self.target(),
             stamp(cleared.at),
             cleared.reason
@@ -197,34 +196,21 @@ fn now_seconds() -> i64 {
     i64::try_from(cairn_fleet::unix_time_ms() / 1_000).unwrap_or(i64::MAX)
 }
 
-/// What setting a default produced: the stored default, and anything the
-/// writer should know about the machine it names right now.
-#[derive(Debug, Clone)]
-pub(crate) struct SetOutcome {
-    pub(crate) default: PlacementDefault,
-    pub(crate) warning: Option<String>,
-}
-
-impl SetOutcome {
-    pub(crate) fn summary(&self) -> String {
-        match &self.warning {
-            Some(warning) => format!("{} {warning}", self.default.line()),
-            None => self.default.line(),
-        }
-    }
-}
-
-/// Parse a patch's `executor` object with the rules a per-call selector
-/// follows: `name` or `os` (never both), optionally `requiredToolchains`,
-/// never empty, and an `os` Cairn places work on.
+/// Parse a patch's `executor` object: an `os` Cairn places work on and/or
+/// `requiredToolchains`, never empty, and never a machine `name`.
 pub(crate) fn parse_selector(value: &serde_json::Value) -> Result<ExecutorSelector, String> {
     if value.as_object().is_some_and(|object| object.is_empty()) {
         return Err(
-            "payload.executor must name a machine or platform; use `executor:null` to clear the default"
+            "payload.executor must name a platform or toolchains; use `executor:null` to clear the default"
                 .to_string(),
         );
     }
     let selector = crate::fleet::residency::parse_resident_selector(value)?;
+    if let Some(name) = &selector.name {
+        return Err(format!(
+            "payload.executor: a placement default never names a machine ({{name:\"{name}\"}}), because every later batch would queue behind that one host. Omit the default and let Cairn place each batch, or set {{os:\"...\"}} (optionally with requiredToolchains) when the work genuinely needs a platform. Keep state that must stay on one host in a `cairn:~/terminal/<slug>` or `cairn:~/repl/<slug>`, and name a machine on a single run call (`executor:{{name:\"{name}\"}}`) for host-specific debugging."
+        ));
+    }
     if let Some(os) = &selector.os {
         if !EXECUTOR_PLATFORMS.contains(&os.as_str()) {
             return Err(format!(
@@ -236,78 +222,14 @@ pub(crate) fn parse_selector(value: &serde_json::Value) -> Result<ExecutorSelect
     Ok(selector)
 }
 
-/// A patch's `executor` object, validated and resolved, not yet stored.
-#[derive(Debug, Clone)]
-pub struct ResolvedDefault {
-    pub(crate) selector: ExecutorSelector,
-    pub(crate) executor_id: Option<String>,
-    warning: Option<String>,
-}
-
-/// Validate and resolve a patch's `executor` object without writing anything.
-///
-/// A `{name}` is resolved to the machine it addresses now and stored under its
-/// public name and identity; a name that addresses nothing is refused with the
-/// ones that do. So is a name that reaches a machine only as one of its other
-/// handles (its host, its identity, the label its own executor.json carries):
-/// the refusal names both, because a default is a name placement matches, and
-/// rewriting it quietly would hide the disagreement. A machine that exists but cannot take work right now is
-/// accepted, and the outcome says so: the default is a declaration about where
-/// the work belongs, and its refusals will say the same thing every time.
-pub(crate) fn resolve(
-    orch: &Orchestrator,
-    value: &serde_json::Value,
-) -> Result<ResolvedDefault, String> {
-    let mut selector = parse_selector(value)?;
-    let mut executor_id = None;
-    let mut warning = None;
-    if let Some(name) = selector.name.clone() {
-        let id = crate::fleet::management::resolve_executor_reference(orch, &name)?;
-        let public = crate::fleet::management::public_name(orch, &id);
-        if !cairn_common::executor_protocol::executor_names_match(&name, &public) {
-            return Err(format!(
-                "{name} is not a name placement reaches: that machine is enrolled as {public}, and the fleet addresses it as {public}. Use `executor:{{name:\"{public}\"}}`, or rename the machine with `cairn executor rename {public} {name}`."
-            ));
-        }
-        if orch.fleet.is_drained(&id) {
-            warning = Some(format!(
-                "{public} is drained now; batches will be refused until an operator clears the drain or this default changes."
-            ));
-        } else if orch.fleet.executor_public_name(&id).is_none() {
-            warning = Some(format!(
-                "{public} is not connected now; batches will be refused until it reconnects or this default changes."
-            ));
-        }
-        selector.name = Some(public);
-        executor_id = Some(id);
-    }
-    Ok(ResolvedDefault {
-        selector,
-        executor_id,
-        warning,
-    })
-}
-
-/// Store a resolved default as `owner`'s.
+/// Store a validated default as `owner`'s.
 pub(crate) async fn set(
     db: &LocalDb,
     owner: &DefaultOwner,
-    resolved: ResolvedDefault,
+    selector: &ExecutorSelector,
     set_by: &str,
-) -> Result<SetOutcome, String> {
-    let default = store(
-        db,
-        owner,
-        &resolved.selector,
-        resolved.executor_id.as_deref(),
-        set_by,
-        now_seconds(),
-    )
-    .await?;
-    Ok(SetOutcome {
-        default,
-        warning: resolved.warning,
-    })
+) -> Result<PlacementDefault, String> {
+    store(db, owner, selector, set_by, now_seconds()).await
 }
 
 /// Write `owner`'s default, replacing any it had (cleared or not).
@@ -315,22 +237,16 @@ pub(crate) async fn store(
     db: &LocalDb,
     owner: &DefaultOwner,
     selector: &ExecutorSelector,
-    executor_id: Option<&str>,
     set_by: &str,
     now: i64,
 ) -> Result<PlacementDefault, String> {
     let selector_json = serde_json::to_string(selector).map_err(|error| error.to_string())?;
     let (column, owner_id) = owner.column();
-    let (owner_id, executor, set_by_owned) = (
-        owner_id.to_string(),
-        executor_id.map(str::to_string),
-        set_by.to_string(),
-    );
+    let (owner_id, set_by_owned) = (owner_id.to_string(), set_by.to_string());
     db.write(move |conn| {
-        let (owner_id, selector_json, executor, set_by) = (
+        let (owner_id, selector_json, set_by) = (
             owner_id.clone(),
             selector_json.clone(),
-            executor.clone(),
             set_by_owned.clone(),
         );
         Box::pin(async move {
@@ -342,14 +258,13 @@ pub(crate) async fn store(
             conn.execute(
                 &format!(
                     "INSERT INTO placement_defaults
-                        (id, {column}, selector, executor_id, set_by, set_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+                        (id, {column}, selector, set_by, set_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)"
                 ),
                 params![
                     uuid::Uuid::new_v4().to_string(),
                     owner_id.as_str(),
                     selector_json.as_str(),
-                    executor.as_deref(),
                     set_by.as_str(),
                     now
                 ],
@@ -362,7 +277,6 @@ pub(crate) async fn store(
     .map_err(|error| format!("could not store the placement default: {error}"))?;
     Ok(PlacementDefault {
         selector: selector.clone(),
-        executor_id: executor_id.map(str::to_string),
         set_by: set_by.to_string(),
         set_at: now,
         cleared: None,
@@ -387,21 +301,19 @@ fn default_from_row(row: &cairn_db::turso::Row) -> DbResult<PlacementDefault> {
     // could misplace work by: the empty selector names no machine, and the
     // overview still prints the row's text through `describe`.
     let selector = serde_json::from_str(&selector_json).unwrap_or_default();
-    let cleared = match (row.opt_text(5)?, row.opt_i64(6)?) {
+    let cleared = match (row.opt_text(3)?, row.opt_i64(4)?) {
         (Some(reason), Some(at)) => Some(Cleared { reason, at }),
         _ => None,
     };
     Ok(PlacementDefault {
         selector,
-        executor_id: row.opt_text(1)?,
-        set_by: row.text(2)?,
-        set_at: row.i64(3)?,
+        set_by: row.text(1)?,
+        set_at: row.i64(2)?,
         cleared,
     })
 }
 
-const DEFAULT_COLUMNS: &str =
-    "selector, executor_id, set_by, set_at, clear_noticed, cleared_reason, cleared_at";
+const DEFAULT_COLUMNS: &str = "selector, set_by, set_at, cleared_reason, cleared_at";
 
 /// `owner`'s default as stored, cleared or not.
 pub async fn load_conn(
@@ -601,107 +513,6 @@ pub(crate) async fn take_clear_notice(
     .map_err(|error| error.to_string())
 }
 
-/// Clear every default that named `executor_id` by name, because the machine
-/// left the fleet. A default naming a platform names no machine and stays.
-/// Answers how many it cleared.
-pub(crate) async fn clear_for_removed_executor(
-    db: &LocalDb,
-    executor_id: &str,
-    name: &str,
-    now: i64,
-) -> Result<u64, String> {
-    db.execute(
-        "UPDATE placement_defaults
-            SET cleared_reason = ?2, cleared_at = ?3, clear_noticed = 0
-          WHERE executor_id = ?1 AND cleared_at IS NULL",
-        params![
-            executor_id,
-            format!("executor {name} was removed from the fleet"),
-            now
-        ],
-    )
-    .await
-    .map_err(|error| error.to_string())
-}
-
-/// Clear the defaults naming a removed machine in every database this runner
-/// holds. A failure in one is logged and the rest still clear.
-pub(crate) async fn clear_everywhere_for_removed_executor(
-    orch: &Orchestrator,
-    executor_id: &str,
-    name: &str,
-) {
-    let now = now_seconds();
-    for db in orch.db.all_dbs().await {
-        if let Err(error) = clear_for_removed_executor(&db, executor_id, name, now).await {
-            log::warn!(
-                "could not clear placement defaults naming removed executor {name}: {error}"
-            );
-        }
-    }
-}
-
-/// Carry every active default that resolved to `executor_id` onto the name the
-/// machine now answers to, because an operator renamed it. A default is a
-/// declaration about a machine, and the name is only how placement reaches it.
-/// Answers how many it moved.
-pub(crate) async fn follow_rename(
-    db: &LocalDb,
-    executor_id: &str,
-    name: &str,
-) -> Result<u64, String> {
-    let (executor_id, name) = (executor_id.to_string(), name.to_string());
-    db.write(move |conn| {
-        let (executor_id, name) = (executor_id.clone(), name.clone());
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT id, selector FROM placement_defaults
-                      WHERE executor_id = ?1 AND cleared_at IS NULL",
-                    params![executor_id.as_str()],
-                )
-                .await?;
-            let mut renamed = Vec::new();
-            while let Some(row) = rows.next().await? {
-                let Ok(mut selector) = serde_json::from_str::<ExecutorSelector>(&row.text(1)?)
-                else {
-                    continue;
-                };
-                if selector.name.is_none() || selector.name.as_deref() == Some(name.as_str()) {
-                    continue;
-                }
-                selector.name = Some(name.clone());
-                if let Ok(json) = serde_json::to_string(&selector) {
-                    renamed.push((row.text(0)?, json));
-                }
-            }
-            drop(rows);
-            let mut moved = 0;
-            for (id, selector) in renamed {
-                moved += conn
-                    .execute(
-                        "UPDATE placement_defaults SET selector = ?2 WHERE id = ?1",
-                        params![id.as_str(), selector.as_str()],
-                    )
-                    .await?;
-            }
-            Ok(moved)
-        })
-    })
-    .await
-    .map_err(|error| error.to_string())
-}
-
-/// Carry the defaults naming a renamed machine in every database this runner
-/// holds. A failure in one is logged and the rest still move.
-pub(crate) async fn follow_rename_everywhere(orch: &Orchestrator, executor_id: &str, name: &str) {
-    for db in orch.db.all_dbs().await {
-        if let Err(error) = follow_rename(&db, executor_id, name).await {
-            log::warn!("could not carry placement defaults onto renamed executor {name}: {error}");
-        }
-    }
-}
-
 /// Mark a create result's machine as the node default's choice: ` on **bbs**`
 /// becomes ` on **bbs** (node default)`. A result naming no machine is left
 /// as it is.
@@ -755,7 +566,7 @@ pub async fn apply_patch(
 #[derive(Debug, Clone)]
 pub enum PreparedPatch {
     Set {
-        resolved: Box<ResolvedDefault>,
+        selector: ExecutorSelector,
         set_by: String,
     },
     Clear,
@@ -775,16 +586,13 @@ pub async fn prepare_patch(
     }
     if !value.is_object() {
         return Err(
-            "payload.executor must be an object ({name} or {os}, optionally requiredToolchains) or null to clear"
+            "payload.executor must be an object ({os}, optionally requiredToolchains) or null to clear"
                 .to_string(),
         );
     }
-    let resolved = resolve(orch, value)?;
+    let selector = parse_selector(value)?;
     let set_by = writer(orch, request).await?;
-    Ok(PreparedPatch::Set {
-        resolved: Box::new(resolved),
-        set_by,
-    })
+    Ok(PreparedPatch::Set { selector, set_by })
 }
 
 /// Write a prepared patch to `owner`. Answers the line the write result echoes.
@@ -800,12 +608,12 @@ pub async fn commit_patch(
             true => "Placement default: none (cleared).".to_string(),
             false => "Placement default: none (there was none to clear).".to_string(),
         }),
-        PreparedPatch::Set { resolved, .. } if dry_run => Ok(format!(
+        PreparedPatch::Set { selector, .. } if dry_run => Ok(format!(
             "Would set the placement default to {}",
-            resolved.selector.describe()
+            selector.describe()
         )),
-        PreparedPatch::Set { resolved, set_by } => {
-            Ok(set(db, owner, *resolved, &set_by).await?.summary())
+        PreparedPatch::Set { selector, set_by } => {
+            Ok(set(db, owner, &selector, &set_by).await?.line())
         }
     }
 }
@@ -841,6 +649,13 @@ mod tests {
         }
     }
 
+    fn on(os: &str) -> ExecutorSelector {
+        ExecutorSelector {
+            os: Some(os.to_string()),
+            ..ExecutorSelector::default()
+        }
+    }
+
     #[tokio::test]
     async fn a_default_round_trips_for_each_owner_kind_and_clears() {
         let db = seeded_db().await;
@@ -848,27 +663,16 @@ mod tests {
             DefaultOwner::Job("j-node".into()),
             DefaultOwner::Thread("t-exec".into()),
         ] {
-            let stored = store(
-                &db,
-                &owner,
-                &named("bbs"),
-                Some("exec-bbs"),
-                "operator",
-                100,
-            )
-            .await
-            .unwrap();
+            let stored = store(&db, &owner, &on("macos"), "operator", 100)
+                .await
+                .unwrap();
             assert_eq!(load(&db, &owner).await.unwrap(), Some(stored));
             // Setting again replaces rather than duplicating.
-            let os = ExecutorSelector {
-                os: Some("linux".into()),
-                ..ExecutorSelector::default()
-            };
-            store(&db, &owner, &os, None, "operator", 200)
+            store(&db, &owner, &on("linux"), "operator", 200)
                 .await
                 .unwrap();
             let loaded = load(&db, &owner).await.unwrap().unwrap();
-            assert_eq!(loaded.selector, os);
+            assert_eq!(loaded.selector, on("linux"));
             assert_eq!(loaded.set_at, 200);
             assert!(clear(&db, &owner).await.unwrap());
             assert_eq!(load(&db, &owner).await.unwrap(), None);
@@ -882,119 +686,60 @@ mod tests {
         store(
             &db,
             &DefaultOwner::Thread("t-exec".into()),
-            &named("bbs"),
-            Some("exec-bbs"),
+            &on("linux"),
             "operator",
             100,
         )
         .await
         .unwrap();
         let (session, _) = for_job_work(&db, "j-session").await;
-        assert_eq!(session.map(|default| default.target()), Some("bbs".into()));
+        assert_eq!(session.map(|default| default.selector), Some(on("linux")));
         assert_eq!(for_job_work(&db, "j-task").await, (None, None));
     }
 
+    /// A default the fleet cleared places nothing, and the owner's next work
+    /// is told so exactly once, pointing at a platform rather than a machine.
     #[tokio::test]
-    async fn removal_clears_name_defaults_for_that_machine_once_and_leaves_platforms() {
+    async fn a_cleared_default_places_freely_and_is_noticed_once() {
         let db = seeded_db().await;
         let node = DefaultOwner::Job("j-node".into());
-        let thread = DefaultOwner::Thread("t-exec".into());
-        let task = DefaultOwner::Job("j-task".into());
-        store(&db, &node, &named("bbs"), Some("exec-bbs"), "operator", 100)
+        store(&db, &node, &on("linux"), "operator", 100)
             .await
             .unwrap();
-        store(
-            &db,
-            &task,
-            &named("fedora"),
-            Some("exec-fedora"),
-            "operator",
-            100,
+        db.execute(
+            "UPDATE placement_defaults SET cleared_reason = 'gone', cleared_at = 300 WHERE job_id = 'j-node'",
+            (),
         )
         .await
         .unwrap();
-        let os = ExecutorSelector {
-            os: Some("linux".into()),
-            ..ExecutorSelector::default()
-        };
-        store(&db, &thread, &os, None, "operator", 100)
+        assert!(load(&db, &node)
             .await
-            .unwrap();
-
-        assert_eq!(
-            clear_for_removed_executor(&db, "exec-bbs", "bbs", 300)
-                .await
-                .unwrap(),
-            1
-        );
-        let cleared = load(&db, &node).await.unwrap().unwrap();
-        assert!(cleared.orientation_line().is_none());
-        assert!(load(&db, &task).await.unwrap().unwrap().is_active());
-        assert!(load(&db, &thread).await.unwrap().unwrap().is_active());
-
-        // The node's next work places freely and is told so exactly once.
+            .unwrap()
+            .unwrap()
+            .orientation_line()
+            .is_none());
         let (default, notice) = for_job_work(&db, "j-node").await;
         assert_eq!(default, None);
-        notice.expect("the first result after removal carries the note");
+        let notice = notice.expect("the first result after clearing carries the note");
+        assert!(notice.contains("{executor:{os:"), "{notice}");
+        assert!(!notice.contains("name:"), "{notice}");
         assert_eq!(for_job_work(&db, "j-node").await, (None, None));
         assert_eq!(take_clear_notice(&db, &node).await.unwrap(), None);
-        // A second removal does not re-arm a default already cleared.
-        assert_eq!(
-            clear_for_removed_executor(&db, "exec-bbs", "bbs", 400)
-                .await
-                .unwrap(),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn a_rename_carries_the_defaults_that_resolved_to_the_machine() {
-        let db = seeded_db().await;
-        let node = DefaultOwner::Job("j-node".into());
-        let task = DefaultOwner::Job("j-task".into());
-        let thread = DefaultOwner::Thread("t-exec".into());
-        store(
-            &db,
-            &node,
-            &named("bginf-halo"),
-            Some("fedora"),
-            "operator",
-            100,
-        )
-        .await
-        .unwrap();
-        store(&db, &task, &named("bbs"), Some("exec-bbs"), "operator", 100)
-            .await
-            .unwrap();
-        let os = ExecutorSelector {
-            os: Some("linux".into()),
-            ..ExecutorSelector::default()
-        };
-        store(&db, &thread, &os, None, "operator", 100)
-            .await
-            .unwrap();
-
-        assert_eq!(follow_rename(&db, "fedora", "fedora").await.unwrap(), 1);
-        let moved = load(&db, &node).await.unwrap().unwrap();
-        assert_eq!(moved.selector, named("fedora"));
-        assert_eq!(moved.executor_id.as_deref(), Some("fedora"));
-        assert_eq!(moved.set_at, 100, "a rename is not a new declaration");
-        assert_eq!(
-            load(&db, &task).await.unwrap().unwrap().selector,
-            named("bbs")
-        );
-        assert_eq!(load(&db, &thread).await.unwrap().unwrap().selector, os);
-        // Already on the new name: nothing to move.
-        assert_eq!(follow_rename(&db, "fedora", "fedora").await.unwrap(), 0);
     }
 
     #[test]
-    fn a_patch_selector_follows_the_per_call_rules() {
-        assert_eq!(
-            parse_selector(&json!({"name": "bbs"})).unwrap(),
-            named("bbs")
-        );
+    fn a_default_states_a_platform_and_never_names_a_machine() {
         assert!(parse_selector(&json!({"os": "linux", "requiredToolchains": ["rust"]})).is_ok());
+        assert!(parse_selector(&json!({"requiredToolchains": ["rust"]})).is_ok());
+        let refused = parse_selector(&json!({"name": "bbs"})).unwrap_err();
+        for guidance in [
+            "{os:",
+            "cairn:~/terminal/",
+            "cairn:~/repl/",
+            "executor:{name:\"bbs\"}",
+        ] {
+            assert!(refused.contains(guidance), "{guidance}: {refused}");
+        }
         parse_selector(&json!({"name": "bbs", "os": "linux"})).unwrap_err();
         parse_selector(&json!({})).unwrap_err();
         parse_selector(&json!({"os": "plan9"})).unwrap_err();
@@ -1007,8 +752,7 @@ mod tests {
     #[test]
     fn a_resident_refusal_under_a_default_names_a_way_out_that_works() {
         let default = PlacementDefault {
-            selector: named("bbs"),
-            executor_id: Some("exec-bbs".into()),
+            selector: on("linux"),
             set_by: "operator".into(),
             set_at: 100,
             cleared: None,

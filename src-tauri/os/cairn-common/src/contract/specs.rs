@@ -143,7 +143,7 @@ pub(crate) const RESIDENT_EXECUTOR: KeySpec = KeySpec::new(
 pub(crate) const PLACEMENT_DEFAULT_EXECUTOR: KeySpec = KeySpec::new(
     "executor",
     KeyType::Object,
-    "this home's placement default: {name} for one machine as cairn://executors lists it, or {os} for any machine on that platform, optionally with requiredToolchains (the selector run takes), or a string naming exactly one platform or machine (\"linux\"); null clears it. Its own run batches, terminals and REPLs created without an `executor` go there, the result says `(node default)`, and a machine that cannot serve refuses the work by name. A call-level `executor` overrides it; sub-agent tasks and check lanes never inherit it",
+    "this home's placement default: {os} for any machine on that platform, optionally with requiredToolchains, or a string naming one platform (\"linux\"); never a machine name, which is refused (name a machine on one run call for host-specific work, and keep single-host state in a terminal or REPL); null clears it. Its own run batches, terminals and REPLs created without an `executor` go to a matching machine, the result says `node default`, and work no matching machine can serve is refused. A call-level `executor` overrides it; sub-agent tasks and check lanes never inherit it",
 );
 pub(crate) const TERMINAL_RESTART: KeySpec = KeySpec::new(
     "restart",

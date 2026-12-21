@@ -344,7 +344,38 @@ pub fn ran_on_line(
     detached_from: Option<&str>,
     node_default: bool,
 ) -> Option<String> {
-    let (name, os) = match claimed {
+    let (name, os) = claimed_machine(orch, claimed, outcome)?;
+    Some(ran_on_text(
+        &name,
+        os.as_deref(),
+        detached_from,
+        node_default,
+    ))
+}
+
+pub fn ran_on_platform(
+    orch: &Orchestrator,
+    claimed: Option<&cairn_fleet::execution_lifetime::CellPlacement>,
+    outcome: &CellOutcome,
+    node_default: bool,
+) -> Option<String> {
+    let (_, os) = claimed_machine(orch, claimed, outcome)?;
+    Some(platform_text(&os?, node_default))
+}
+
+fn platform_text(os: &str, node_default: bool) -> String {
+    match node_default {
+        true => format!("{os} \u{b7} node default."),
+        false => format!("{os}."),
+    }
+}
+
+fn claimed_machine(
+    orch: &Orchestrator,
+    claimed: Option<&cairn_fleet::execution_lifetime::CellPlacement>,
+    outcome: &CellOutcome,
+) -> Option<(String, Option<String>)> {
+    Some(match claimed {
         Some(placement) => (
             match placement.name.is_empty() {
                 true => orch.fleet.executor_name_for_text(&placement.executor_id),
@@ -369,13 +400,7 @@ pub fn ran_on_line(
                     .map(|platform| platform.os),
             )
         }
-    };
-    Some(ran_on_text(
-        &name,
-        os.as_deref(),
-        detached_from,
-        node_default,
-    ))
+    })
 }
 
 fn ran_on_text(

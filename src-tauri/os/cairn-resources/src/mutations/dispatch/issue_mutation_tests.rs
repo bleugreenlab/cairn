@@ -1272,8 +1272,8 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
         };
         let mut summaries = Vec::new();
         for executor in [
-            serde_json::json!("exec-a"),
-            serde_json::json!({ "name": "exec-a" }),
+            serde_json::json!("linux"),
+            serde_json::json!({ "os": "linux" }),
         ] {
             summaries.push(
                 dispatch_resource_change(&orch, &request, 0, &preview(executor), true)
@@ -1288,9 +1288,25 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
         assert!(!object.contains("Adjusted:"), "{target}: {object}");
         assert_eq!(string.matches("Adjusted:").count(), 1, "{target}: {string}");
         assert!(
-            string.contains("\"exec-a\" \u{2192} {\"name\":\"exec-a\"}"),
+            string.contains("\"linux\" \u{2192} {\"os\":\"linux\"}"),
             "{target}: {string}"
         );
+        if mode == ChangeMode::Patch {
+            for executor in [
+                serde_json::json!("exec-a"),
+                serde_json::json!({ "name": "exec-a" }),
+            ] {
+                let refused =
+                    dispatch_resource_change(&orch, &request, 0, &preview(executor), true)
+                        .await
+                        .unwrap_err();
+                assert!(
+                    refused.error.contains("never names a machine"),
+                    "{target}: {}",
+                    refused.error
+                );
+            }
+        }
         assert_eq!(string.lines().next(), object.lines().next(), "{target}");
         let refused = dispatch_resource_change(
             &orch,
@@ -1315,8 +1331,8 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
     ] {
         let mut stored = Vec::new();
         for executor in [
-            serde_json::json!("exec-a"),
-            serde_json::json!({ "name": "exec-a" }),
+            serde_json::json!("linux"),
+            serde_json::json!({ "os": "linux" }),
         ] {
             let applied = dispatch_resource_change(
                 &orch,
@@ -1357,7 +1373,7 @@ async fn repl_and_placement_default_writes_read_a_named_string_as_its_object() {
             .unwrap();
         }
         assert_eq!(stored[0], stored[1], "{target}");
-        assert_eq!(stored[0].name.as_deref(), Some("exec-a"), "{target}");
+        assert_eq!(stored[0].os.as_deref(), Some("linux"), "{target}");
     }
 
     let mut refusals = Vec::new();

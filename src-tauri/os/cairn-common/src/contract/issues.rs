@@ -379,7 +379,7 @@ pub(crate) const THREAD_CONTRACT: ResourceContract = ResourceContract {
             ],
             authority: Authority::Anyone,
             label: "patch, move or stop thread",
-            example: "write({changes:[{target:\"cairn://p/PROJECT/NAME\",mode:\"patch\",payload:{action:\"stop\"}}]}) | set the placement default: write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{name:\"bbs\"}}}]})",
+            example: "write({changes:[{target:\"cairn://p/PROJECT/NAME\",mode:\"patch\",payload:{action:\"stop\"}}]}) | set the placement default: write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{os:\"linux\"}}}]})",
         },
         MutationSpec {
             authority: Authority::Anyone,

@@ -2457,7 +2457,7 @@ pub(crate) fn build_orientation_block(
     // batch with an `executor` selector can land on yet another one. Any single
     // platform named here would go stale, so the line points at the answer.
     out.push_str(
-        "- Platform: not fixed \u{2014} each batch runs on whichever executor serves it, so check `uname -sm` in a batch (or `cairn://executors`) before relying on OS-specific commands\n",
+        "- Platform: not fixed \u{2014} each batch runs on whichever executor serves it, so check `uname -sm` in a batch before relying on OS-specific commands\n",
     );
     if let Some(model) = model {
         out.push_str(&format!("- Model: `{}`\n", model));
@@ -4810,10 +4810,9 @@ mod tests {
     fn placement_default_line() -> String {
         crate::fleet::placement_default::PlacementDefault {
             selector: cairn_common::executor_protocol::ExecutorSelector {
-                name: Some("bbs".into()),
+                os: Some("linux".into()),
                 ..Default::default()
             },
-            executor_id: Some("exec-bbs".into()),
             set_by: "cairn://p/cairn/execution".into(),
             set_at: 1_762_125_840,
             cleared: None,
@@ -4839,11 +4838,15 @@ mod tests {
         );
         let base = block.find("- Base branch:").expect("base branch line");
         let default = block
-            .find("- Placement default: bbs (set ")
+            .find("- Placement default: os linux (set ")
             .expect("placement default line");
         assert!(base < default, "{block}");
         assert!(block.contains("sub-agent tasks do not inherit it"));
         assert!(block.contains("Clear with `write cairn:~ patch {executor:null}`."));
+        assert!(
+            !block.contains("cairn://executors") && !block.contains("name the machine"),
+            "orientation must not send agents to pick machines by name: {block}"
+        );
     }
 
     #[tokio::test]

@@ -376,6 +376,7 @@ pub struct PlacementNotes {
     /// "Ran on **X** (os).", the machine that claimed the batch. True only of
     /// an outcome that executed there, which is the only kind that carries it.
     pub ran_on: Option<String>,
+    pub ran_on_platform: Option<String>,
     /// Why a batch detached because its home cannot hold it, or because its
     /// home's executor is too old for it, ran where it did. True only of an
     /// outcome that executed there.
@@ -748,6 +749,11 @@ pub async fn settle_routed_run_batch(
                     line.push(' ');
                     line.push_str(&took);
                 }
+                if let Some(line) = notes.ran_on_platform.as_mut() {
+                    line.truncate(line.trim_end_matches('.').len());
+                    line.push_str(" \u{b7} ");
+                    line.push_str(took.strip_prefix("Took ").unwrap_or(&took));
+                }
                 (outcomes, mutation_delta, tracked_modifications, attribution)
             }
             Err(error) => {
@@ -868,6 +874,14 @@ pub(super) async fn adopted_compile_footer(
         &items,
     )
     .await
+}
+
+fn headline(notes: &PlacementNotes, all_succeeded: bool) -> Option<&str> {
+    let ran_on = notes.ran_on.as_deref()?;
+    match notes.ran_on_platform.as_deref() {
+        Some(platform) if all_succeeded => Some(platform),
+        _ => Some(ran_on),
+    }
 }
 
 /// The line an adopted batch's result opens with.
@@ -1089,10 +1103,9 @@ mod refusal_under_default_tests {
     fn a_drained_default_refuses_with_the_drain_and_the_way_out() {
         let default = crate::fleet::placement_default::PlacementDefault {
             selector: ExecutorSelector {
-                name: Some("bbs".into()),
+                os: Some("linux".into()),
                 ..ExecutorSelector::default()
             },
-            executor_id: Some("exec-bbs".into()),
             set_by: "cairn://p/cairn/execution".into(),
             set_at: 100,
             cleared: None,
@@ -1405,10 +1418,8 @@ pub async fn settle_run_batch(
             result.prepend(&format!("{}\n\n", attribution.line()));
         }
     }
-    // Every batch a machine ran opens by naming it, selector or not, so a
-    // batch is never somewhere its caller cannot see. Host items (MCP tools,
-    // decide, REPL sends) run on the host and carry no line.
-    if let Some(line) = notes.and_then(|notes| notes.ran_on.as_deref()) {
+    let all_succeeded = outcomes.iter().all(|outcome| outcome.succeeded);
+    if let Some(line) = notes.and_then(|notes| headline(notes, all_succeeded)) {
         if result.is_empty() {
             result.push_str("(no output)");
         }
@@ -2608,12 +2619,38 @@ mod failure_contract_tests {
         assert!(!unavailable.contains("Ran on"), "{unavailable}");
     }
 
+    /// A successful batch whose caller named no machine opens by platform
+    /// alone; a failure, or a caller that named the machine, sees its name.
+    #[test]
+    fn only_a_failure_or_a_named_machine_puts_the_host_in_the_headline() {
+        let calm = PlacementNotes {
+            ran_on: Some("Ran on **bgsrv-ub** (linux). Took 12s.".into()),
+            ran_on_platform: Some("linux \u{b7} 12s.".into()),
+            ..PlacementNotes::default()
+        };
+        assert_eq!(headline(&calm, true), Some("linux \u{b7} 12s."));
+        assert_eq!(
+            headline(&calm, false),
+            Some("Ran on **bgsrv-ub** (linux). Took 12s.")
+        );
+        let named = PlacementNotes {
+            ran_on_platform: None,
+            ..calm.clone()
+        };
+        assert_eq!(
+            headline(&named, true),
+            Some("Ran on **bgsrv-ub** (linux). Took 12s.")
+        );
+        assert_eq!(headline(&PlacementNotes::default(), true), None);
+    }
+
     /// A batch that executed and then failed still says where; one that never
     /// ran says nothing ran and names no machine as though it had.
     #[test]
     fn only_an_executed_outcome_names_the_machine_it_ran_on() {
         let notes = PlacementNotes {
             ran_on: Some("Ran on **bgsrv-ub** (linux).".into()),
+            ran_on_platform: Some("linux.".into()),
             ..PlacementNotes::default()
         };
         let failed = settled_failure_text(

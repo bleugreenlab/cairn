@@ -187,8 +187,8 @@ async fn scoped_tool_defaults_reach_batch_admission_without_widening_authority()
     let granted = "cairn://p/rhg/roadmap/tools/granted";
     for (target, defaults) in [
         (heavy, json!({"admission": {"memory": "8GiB"}})),
-        (placed, json!({"executor": {"name": "absent-default"}})),
-        (other, json!({"executor": {"name": "absent-other"}})),
+        (placed, json!({"executor": {"os": "linux"}})),
+        (other, json!({"executor": {"os": "macos"}})),
         (granted, json!({"grants": ["parent-only"]})),
     ] {
         change(
@@ -212,7 +212,7 @@ async fn scoped_tool_defaults_reach_batch_admission_without_widening_authority()
         }
     };
 
-    let assert_placement = |payload, machine: &'static str, expected_floor: Option<i64>| {
+    let assert_placement = |payload, selector: Value, expected_floor: Option<i64>| {
         let answer = call(child, payload);
         let db = &db;
         async move {
@@ -220,7 +220,6 @@ async fn scoped_tool_defaults_reach_batch_admission_without_widening_authority()
             assert!(!answer.invalid_input, "{answer:?}");
             let answer = answer.presented().0;
             assert!(!answer.contains("parent-only"), "{answer}");
-            let selector = json!({"name": machine});
             // WHY: descriptions are written asynchronously by the batch ledger.
             let floor = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -234,7 +233,12 @@ async fn scoped_tool_defaults_reach_batch_admission_without_widening_authority()
                         .await
                         .unwrap();
                     if let Some((_, floor)) = rows.into_iter().find(|(recorded, _)| {
-                        serde_json::from_str::<Value>(recorded).unwrap()["name"] == selector["name"]
+                        let recorded = serde_json::from_str::<Value>(recorded).unwrap();
+                        selector
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .all(|(key, value)| recorded[key] == *value)
                     }) {
                         break floor;
                     }
@@ -242,20 +246,20 @@ async fn scoped_tool_defaults_reach_batch_admission_without_widening_authority()
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("missing ledger description for {machine}: {answer}"));
+            .unwrap_or_else(|_| panic!("missing ledger description for {selector}: {answer}"));
             assert_eq!(floor, expected_floor, "{answer}");
         }
     };
 
     assert_placement(
         json!({"commands": [{"target": placed}]}),
-        "absent-default",
+        json!({"os": "linux"}),
         None,
     )
     .await;
     assert_placement(
         json!({"executor": {"name": "absent-override"}, "commands": [{"target": placed}]}),
-        "absent-override",
+        json!({"name": "absent-override"}),
         None,
     )
     .await;
@@ -291,7 +295,7 @@ async fn scoped_tool_defaults_reach_batch_admission_without_widening_authority()
                 "commands": commands,
                 "admission": {"memory": call_floor}
             }),
-            machine,
+            json!({"name": machine}),
             Some(expected * GIB),
         )
         .await;
@@ -341,7 +345,7 @@ async fn scoped_tool_defaults_reach_batch_admission_without_widening_authority()
             "executor": {"name": "absent-cleared-grant"},
             "commands": [{"target": granted}]
         }),
-        "absent-cleared-grant",
+        json!({"name": "absent-cleared-grant"}),
         None,
     )
     .await;

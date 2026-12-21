@@ -1106,7 +1106,7 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
 }
 
 #[tokio::test]
-async fn a_thread_placement_default_takes_a_string_naming_one_platform_or_machine() {
+async fn a_thread_placement_default_takes_a_string_naming_one_platform_and_refuses_a_machine() {
     let orch = seeded_orch().await;
     seed_thread(&orch).await;
     let operator = operator_request();
@@ -1138,9 +1138,20 @@ async fn a_thread_placement_default_takes_a_string_naming_one_platform_or_machin
         .unwrap_err();
     assert!(
         refused.error.contains("`payload.executor` \"nowhere\"")
-            && refused.error.contains("cairn://executors"),
+            && refused.error.contains("{os:")
+            && !refused.error.contains("cairn://executors"),
         "{}",
         refused.error
+    );
+    assert_eq!(thread_overview(&orch).await, overview);
+
+    let machine = apply_as_operator(&orch, &patch(serde_json::json!({ "executor": "local" })))
+        .await
+        .unwrap_err();
+    assert!(
+        machine.error.contains("never names a machine"),
+        "{}",
+        machine.error
     );
     assert_eq!(thread_overview(&orch).await, overview);
 

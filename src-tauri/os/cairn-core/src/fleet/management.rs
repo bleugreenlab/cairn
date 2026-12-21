@@ -1276,8 +1276,6 @@ async fn rename_enrolled(
         .rename(&executor_id, new_name)
         .await?;
     let canonical_name = public_name(orch, &executor_id);
-    crate::fleet::placement_default::follow_rename_everywhere(orch, &executor_id, &canonical_name)
-        .await;
     let _ = orch.services.emitter.emit_empty(ENROLLMENT_CHANGED_EVENT);
     Ok((result, old_name, canonical_name))
 }
@@ -1437,12 +1435,6 @@ pub async fn remove(
             .operations
             .forget_identity(&executor_id);
         orch.fleet.forget_enrolled_remote(&executor_id);
-        crate::fleet::placement_default::clear_everywhere_for_removed_executor(
-            orch,
-            &executor_id,
-            &operation.name,
-        )
-        .await;
         let _ = orch.services.emitter.emit_empty(ENROLLMENT_CHANGED_EVENT);
         return Ok(RemovalOutcome { result: RemoteExecutorMutationResult {
             config: None,
@@ -1479,15 +1471,6 @@ pub async fn remove(
         .management()
         .operations
         .forget_identity(&executor_id);
-    // A default naming a machine that no longer exists is cleared, with a note
-    // for each node's next result, rather than carried forward for a later
-    // machine to inherit by name.
-    crate::fleet::placement_default::clear_everywhere_for_removed_executor(
-        orch,
-        &executor_id,
-        &name,
-    )
-    .await;
     let _ = orch.services.emitter.emit_empty(ENROLLMENT_CHANGED_EVENT);
     let receipt = mutate_fleet(orch, |config| {
         config
@@ -3699,11 +3682,10 @@ mod tests {
 
     /// cairn/6637's specimen: settings enroll machine `fedora` as `bginf-halo`,
     /// while its own executor.json, written before that rename, still says
-    /// `fedora`. A default set by the name the fleet addresses it by stores that
-    /// name, and placement matches it; one set by its other name is refused
-    /// naming both, never stored as a dead name or quietly rewritten.
+    /// `fedora`. Placement addresses it by the enrolled name only, never by the
+    /// stale label, until a rename back re-declares it.
     #[tokio::test]
-    async fn a_default_set_by_any_name_of_a_renamed_machine_places_on_it() {
+    async fn a_renamed_machine_answers_only_to_its_enrolled_name() {
         use cairn_common::executor_protocol::{
             ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity,
         };
@@ -3769,24 +3751,11 @@ mod tests {
             )
             .unwrap();
 
-        let stored_for = |typed: &str| {
-            let resolved = crate::fleet::placement_default::resolve(
-                &orch,
-                &serde_json::json!({ "name": typed }),
-            )
-            .unwrap();
-            assert_eq!(resolved.executor_id.as_deref(), Some("fedora"));
-            resolved.selector.name.unwrap()
-        };
-        let stored = stored_for("bginf-halo");
-        assert_eq!(stored, "bginf-halo");
         assert_eq!(
             orch.fleet.executor_public_name("fedora"),
-            Some(stored.clone())
+            Some("bginf-halo".to_string())
         );
-        assert_eq!(orch.fleet.executor_ids_named(&stored), ["fedora"]);
-        crate::fleet::placement_default::resolve(&orch, &serde_json::json!({ "name": "fedora" }))
-            .expect_err("the machine's other name is refused, not rewritten");
+        assert_eq!(orch.fleet.executor_ids_named("bginf-halo"), ["fedora"]);
         assert!(
             orch.fleet.executor_ids_named("fedora").is_empty(),
             "the machine's own label is not a second address"
@@ -3796,7 +3765,6 @@ mod tests {
         // re-declares it, and the live connection follows without a redial.
         orch.fleet
             .declare_enrolled_remote("fedora", "fedora", "linux", "x86_64");
-        assert_eq!(stored_for("fedora"), "fedora");
         assert_eq!(orch.fleet.executor_ids_named("fedora"), ["fedora"]);
         assert!(orch.fleet.executor_ids_named("bginf-halo").is_empty());
     }

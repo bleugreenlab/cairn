@@ -25,8 +25,8 @@ use cairn_core::internal::runs::batches::records::{BatchResidence, RunBatchSettl
 #[cfg(test)]
 use cairn_core::internal::runs::batches::records::{RUN_CANCELLED, RUN_NOT_EXECUTED};
 use cairn_core::internal::runs::batches::residence::{
-    home_facts, outdated_home_note, pin_basis, ran_on_line, unavailable_home_note, update_gap,
-    CannotPlace, HomeConstraints, OutdatedHome, UpdateGap,
+    home_facts, outdated_home_note, pin_basis, ran_on_line, ran_on_platform, unavailable_home_note,
+    update_gap, CannotPlace, HomeConstraints, OutdatedHome, UpdateGap,
 };
 #[cfg(test)]
 use cairn_core::internal::runs::batches::residence::{outdated_home_wait, HomeFacts};
@@ -2126,7 +2126,9 @@ async fn handle_normalized_run(
         Err(refusal) => return run_input_refusal(refusal),
     };
     adjustments.extend(expansion);
-    if let Err(error) = tools::expand(orch, request, &mut payload, rerun.is_some()).await {
+    if let Err(error) =
+        tools::expand(orch, request, &mut payload, rerun.is_some(), adjustments).await
+    {
         return run_input_refusal(error);
     }
     if payload
@@ -4626,6 +4628,15 @@ async fn place_and_run_attempts(
                     detached_from,
                     placement.node_default,
                 ),
+                ran_on_platform: match (
+                    detached_from,
+                    placement.template.explicit_executor_name.as_ref(),
+                ) {
+                    (None, None) => {
+                        ran_on_platform(orch, claimed.as_ref(), &outcome, placement.node_default)
+                    }
+                    _ => None,
+                },
                 ran_elsewhere: detached_by_release
                     .map(|release| {
                         release.ran_elsewhere_note(home_name.as_deref().unwrap_or("its home"))

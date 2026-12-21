@@ -91,26 +91,33 @@ mod tests {
         }
     }
 
-    fn default_on(name: &str) -> PlacementDefault {
-        PlacementDefault::active_for_test(named(name), Some(format!("exec-{name}")))
+    fn on(os: &str) -> ExecutorSelector {
+        ExecutorSelector {
+            os: Some(os.to_string()),
+            ..ExecutorSelector::default()
+        }
+    }
+
+    fn default_on(os: &str) -> PlacementDefault {
+        PlacementDefault::active_for_test(on(os))
     }
 
     #[test]
     fn a_call_beats_a_default_and_a_default_beats_nothing() {
         let call =
-            EffectiveSelector::declared(Some(&named("mac")), Some(default_on("bbs"))).unwrap();
+            EffectiveSelector::declared(Some(&named("mac")), Some(default_on("linux"))).unwrap();
         assert_eq!(call.source, SelectorSource::Call);
         assert_eq!(call.selector, named("mac"));
         assert_eq!(call.node_default(), None);
 
-        let defaulted = EffectiveSelector::declared(None, Some(default_on("bbs"))).unwrap();
+        let defaulted = EffectiveSelector::declared(None, Some(default_on("linux"))).unwrap();
         assert_eq!(defaulted.source, SelectorSource::NodeDefault);
-        assert_eq!(defaulted.selector, named("bbs"));
-        assert_eq!(defaulted.node_default(), Some(&default_on("bbs")));
+        assert_eq!(defaulted.selector, on("linux"));
+        assert_eq!(defaulted.node_default(), Some(&default_on("linux")));
 
         let empty = EffectiveSelector::declared(
             Some(&ExecutorSelector::default()),
-            Some(default_on("bbs")),
+            Some(default_on("linux")),
         )
         .unwrap();
         assert_eq!(empty.source, SelectorSource::NodeDefault);
@@ -120,18 +127,18 @@ mod tests {
 
     #[test]
     fn a_default_places_the_batch_but_is_never_the_shells_pin() {
-        let defaulted = EffectiveSelector::declared(None, Some(default_on("bbs")));
+        let defaulted = EffectiveSelector::declared(None, Some(default_on("linux")));
         let selectors = BatchSelectors::of(defaulted.as_ref());
-        assert_eq!(selectors.explicit_executor_name(), Some("bbs"));
+        assert_eq!(selectors.explicit_executor_name(), None);
         assert_eq!(
             selectors,
             BatchSelectors {
-                placement: Some(named("bbs")),
+                placement: Some(on("linux")),
                 shell_pin: None,
-                declared: Some(named("bbs")),
+                declared: Some(on("linux")),
             }
         );
-        let call = EffectiveSelector::declared(Some(&named("mac")), Some(default_on("bbs")));
+        let call = EffectiveSelector::declared(Some(&named("mac")), Some(default_on("linux")));
         assert_eq!(
             BatchSelectors::of(call.as_ref()),
             BatchSelectors {

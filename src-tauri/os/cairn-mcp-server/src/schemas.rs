@@ -281,13 +281,13 @@ fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
 fn validate_executor_selector(selector: &RunExecutorSelectorInput) -> Result<(), String> {
     if selector.name.is_some() && selector.os.is_some() {
         return Err(
-            "`executor` states `name` or `os`, never both: naming a machine already settles its platform. Read cairn://executors for the names available"
+            "`executor` states `name` or `os`, never both: naming a machine already settles its platform. Usually omit `executor` and let Cairn place the batch"
                 .to_string(),
         );
     }
     if selector.name.is_none() && selector.os.is_none() && selector.required_toolchains.is_empty() {
         return Err(
-            "`executor` must state at least one of `name`, `os`, or `requiredToolchains`. Read cairn://executors for the names available"
+            "`executor` must state at least one of `os`, `requiredToolchains`, or `name`; omit `executor` entirely to let Cairn place the batch"
                 .to_string(),
         );
     }
@@ -368,18 +368,25 @@ pub struct RunInput {
     /// rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Which machine runs this batch: `{name}` for one executor by its public
-    /// name, or `{os}` for any machine on that platform, optionally refined by
-    /// `requiredToolchains`. The batch runs on a machine that satisfies it or is
-    /// refused naming what prevents it, never quietly elsewhere. It sits beside
-    /// `commands` (one batch runs on one machine). An item-level selector moves
-    /// here when every item supplies the same value; conflicting selectors
-    /// require separate calls. Every result names the machine the batch ran on.
-    /// Read cairn://executors for the names, platforms, and toolchains
-    /// available. Omit unless the batch must land somewhere specific. When the
-    /// node declared a default (`write cairn:~ patch {executor:{...}}`), an
-    /// omitted selector inherits it and the first line says `(node default)`;
-    /// this field overrides it for one call. On a batch of machine-service MCP
+    /// Where this batch runs. Omit it by default: Cairn places the batch on the
+    /// best available machine that fits, and every machine works in the node's
+    /// checkout with its synced `$TMPDIR`. State `{os}` for any machine on a
+    /// platform, optionally refined by `requiredToolchains`, only when the work
+    /// genuinely needs that platform or toolchain. `{name}` pins one executor
+    /// by its public name and is for exceptions: debugging behaviour specific
+    /// to that host, or choosing which machine serves machine-service MCP
+    /// calls; a standing grant (`grants`) already brings its own machine. Work
+    /// that keeps state on one host (a running server, a persistent venv,
+    /// multi-step local scratch) belongs in a `cairn:~/terminal/<slug>` or
+    /// `cairn:~/repl/<slug>`, not in a run of pinned batches. The batch runs on
+    /// a machine that satisfies the selector or is refused naming what
+    /// prevents it, never quietly elsewhere. It sits beside `commands` (one
+    /// batch runs on one machine). An item-level selector moves here when every
+    /// item supplies the same value; conflicting selectors require separate
+    /// calls. When the node declared a default
+    /// (`write cairn:~ patch {executor:{os:"..."}}`), an omitted selector
+    /// inherits it and the result says `node default`; this field overrides it
+    /// for one call. On a batch of machine-service MCP
     /// calls (such as `cairn://mcp/axon/<tool>`) `{name}` or `{os}` chooses
     /// which machine serves them: required when several machines serve the
     /// server, optional when one does, and never taken from the node default.
@@ -434,13 +441,14 @@ pub struct RunPatchInput {
     pub item: Option<usize>,
 }
 
-/// Which machine a batch is asking for: `name` for one executor, or `os` for
-/// any machine on a platform (never both), optionally refined by
-/// `requiredToolchains`. Unknown keys are refused rather than ignored.
+/// Which machine a batch is asking for: `os` for any machine on a platform,
+/// optionally refined by `requiredToolchains`, or `name` for one executor
+/// (never both `os` and `name`). Unknown keys are refused rather than ignored.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunExecutorSelectorInput {
-    /// The executor's public name, exactly as `cairn://executors` lists it.
+    /// One executor's public name, for host-specific debugging or choosing a
+    /// machine-service MCP host; omit it for ordinary work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// The operating system the batch needs (`linux`, `macos`, `windows`).

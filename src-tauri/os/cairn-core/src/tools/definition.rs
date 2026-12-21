@@ -93,9 +93,12 @@ impl ToolDefinition {
                 || !executor.page_call_programs.is_empty()
                 || executor.requires_macos_nested_sandbox_write
             {
-                return Err(
-                    "tool executor defaults accept name, os and requiredToolchains only".into(),
-                );
+                return Err("tool executor defaults accept os and requiredToolchains only".into());
+            }
+            if let Some(name) = &executor.name {
+                return Err(format!(
+                    "defaults.executor never names a machine ({{name:\"{name}\"}}): every run of the tool would queue behind that one host. Omit it and let Cairn place each run, set {{os:\"...\"}} or requiredToolchains when the tool genuinely needs a platform, bind defaults.grants when it needs a granted host, or pass executor:{{name:\"{name}\"}} on a single call for host-specific debugging"
+                ));
             }
             executor.validate()?;
         }
@@ -172,6 +175,27 @@ mod tests {
         assert!(revised
             .patched(fields(json!({"description":"Updated"})))
             .is_ok());
+    }
+
+    #[test]
+    fn an_executor_default_states_a_platform_and_never_a_machine() {
+        let tool = |executor: Value| {
+            ToolDefinition::parse(fields(json!({
+                "description": "Tool",
+                "command": "true",
+                "defaults": {"executor": executor}
+            })))
+        };
+        assert!(tool(json!({"os": "linux", "requiredToolchains": ["rust"]})).is_ok());
+        let refused = tool(json!({"name": "bbs"})).unwrap_err();
+        assert!(
+            refused.contains("never names a machine") && refused.contains("{os:"),
+            "{refused}"
+        );
+        let platform = tool(json!({"os": "macos"})).unwrap();
+        assert!(platform
+            .patched(fields(json!({"defaults": {"executor": {"name": "bbs"}}})))
+            .is_err());
     }
 
     #[test]

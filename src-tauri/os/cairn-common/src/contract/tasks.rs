@@ -131,7 +131,7 @@ pub(crate) const TASK_CONTRACT: ResourceContract = ResourceContract {
             optional: &[],
             authority: Authority::Anyone,
             label: "set or clear the task's placement default",
-            example: "write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{name:\"bbs\"}}}]})",
+            example: "write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{os:\"linux\"}}}]})",
         },
     ],
 };

@@ -4175,16 +4175,16 @@ mod tests {
                 "description": "Summarize\nthe input",
                 "command": "hidden-command-body",
                 "params": {"text": {"type": "string", "default": "hidden-param-default"}},
-                "defaults": {"executor": {"name": "local-dev"}}
+                "defaults": {"executor": {"os": "linux"}}
             }),
         )
         .await
         .unwrap();
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
         assert!(seed.content.contains("## Scoped tools"));
-        assert!(seed.content.contains(
-            "- summarize(text): Summarize the input; executor: {\"name\":\"local-dev\"}"
-        ));
+        assert!(seed
+            .content
+            .contains("- summarize(text): Summarize the input; executor: {\"os\":\"linux\"}"));
         assert!(!seed.content.contains("hidden-command-body"));
         assert!(!seed.content.contains("hidden-param-default"));
     }

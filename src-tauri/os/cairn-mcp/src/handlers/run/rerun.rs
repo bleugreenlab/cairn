@@ -2,7 +2,7 @@ use cairn_common::adjustment::Adjustment;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::ledger::{self, StoredPayload};
-use cairn_core::internal::runs::batches::types::{RunPatch, RunPayload};
+use cairn_core::internal::runs::batches::types::{RunItem, RunPatch, RunPayload};
 use cairn_core::internal::runs::owned_wait::{resolve_batch_handle, BatchHandleUse};
 use cairn_core_base::text_edits::text_replacement::TextReplacement;
 
@@ -145,6 +145,28 @@ pub(super) fn rebuild(
             ));
         }
     }
+    let executor = match (call.executor.clone(), stored.executor) {
+        (Some(named), _) => Some(named),
+        (None, Some(inherited)) if inherited.name.is_some() && !reaches_machine_service(&items) => {
+            let mut placed = inherited.clone();
+            placed.name = None;
+            let placed = (!placed.is_empty()).then_some(placed);
+            adjustments.push(Adjustment::new(
+                "executor",
+                format!(
+                    "{} (inherited from {from})",
+                    serde_json::to_string(&inherited).unwrap_or_default()
+                ),
+                placed.as_ref().map_or_else(
+                    || "none".to_string(),
+                    |selector| serde_json::to_string(selector).unwrap_or_default(),
+                ),
+                "a re-run is placed across the fleet rather than pinned to the source batch's machine; pass executor:{name:\"...\"} on this call to reproduce on that host",
+            ));
+            placed
+        }
+        (None, inherited) => inherited,
+    };
     let payload = RunPayload {
         commands: items,
         from: None,
@@ -154,7 +176,7 @@ pub(super) fn rebuild(
         stop_on_error: call.stop_on_error.or(stored.stop_on_error),
         commit_msg: call.commit_msg.clone(),
         branch,
-        executor: call.executor.clone().or(stored.executor),
+        executor,
         grants: if grants_given {
             call.grants.clone()
         } else {
@@ -165,6 +187,14 @@ pub(super) fn rebuild(
     };
     let payload = judge_admission_over_items(payload, &mut adjustments)?;
     Ok((payload, adjustments))
+}
+
+fn reaches_machine_service(items: &[RunItem]) -> bool {
+    items.iter().any(|item| {
+        item.target
+            .as_deref()
+            .is_some_and(|target| target.starts_with("cairn://mcp/"))
+    })
 }
 
 fn judge_admission_over_items(
@@ -502,6 +532,74 @@ mod tests {
 
         let (cleared, _) = rerun(json!({"grants": []})).unwrap();
         assert!(cleared.grants.is_empty(), "{:?}", cleared.grants);
+    }
+
+    #[test]
+    fn a_shell_rerun_drops_an_inherited_machine_name_and_keeps_the_rest() {
+        let rebuilt = |stored: serde_json::Value, call: serde_json::Value| {
+            let mut call = call;
+            call["from"] = json!("cairn:~/batches/5");
+            let grants_given = call.get("grants").is_some();
+            let (run, adjustments) = rebuild(
+                payload(stored),
+                &payload(call),
+                grants_given,
+                "cairn:~/batches/5",
+            )
+            .unwrap();
+            let lines: Vec<String> = adjustments.iter().map(ToString::to_string).collect();
+            (
+                serde_json::to_value(&run.executor).unwrap(),
+                run.grants,
+                lines,
+            )
+        };
+        let shell = |executor: serde_json::Value| {
+            json!({
+                "commands": [{"command": "cargo test"}, {"code": "1", "interpreter": "python"}],
+                "executor": executor,
+                "grants": ["rig"]
+            })
+        };
+
+        let (executor, grants, lines) = rebuilt(shell(json!({"name": "bbs"})), json!({}));
+        assert_eq!(executor, serde_json::Value::Null);
+        assert_eq!(grants, ["rig"]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("Adjusted: `executor` {\"name\":\"bbs\"} (inherited from cairn:~/batches/5) \u{2192} none (")
+                && lines[0].contains("placed across the fleet")
+                && lines[0].contains("executor:{name:\"...\"}"),
+            "{lines:?}"
+        );
+
+        let (executor, _, lines) = rebuilt(
+            shell(json!({"name": "bbs", "requiredToolchains": ["rust"]})),
+            json!({}),
+        );
+        assert_eq!(executor, json!({"requiredToolchains": ["rust"]}));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+
+        let (executor, _, lines) = rebuilt(shell(json!({"os": "linux"})), json!({}));
+        assert_eq!(executor, json!({"os": "linux"}));
+        assert!(lines.is_empty(), "{lines:?}");
+
+        let (executor, _, lines) = rebuilt(
+            shell(json!({"name": "bbs"})),
+            json!({"executor": {"name": "bbs"}}),
+        );
+        assert_eq!(executor, json!({"name": "bbs"}));
+        assert!(lines.is_empty(), "{lines:?}");
+
+        let (executor, _, lines) = rebuilt(
+            json!({
+                "commands": [{"target": "cairn://mcp/axon/look", "payload": {"args_json": {}}}],
+                "executor": {"name": "bbs"}
+            }),
+            json!({}),
+        );
+        assert_eq!(executor, json!({"name": "bbs"}));
+        assert!(lines.is_empty(), "{lines:?}");
     }
 
     #[test]

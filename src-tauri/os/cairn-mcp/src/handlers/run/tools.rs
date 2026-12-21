@@ -1,3 +1,5 @@
+use cairn_common::adjustment::Adjustment;
+use cairn_common::executor_protocol::ExecutorSelector;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::home::resolve_home_relative_resource_uri;
@@ -54,6 +56,7 @@ pub(super) async fn expand(
     request: &McpCallbackRequest,
     payload: &mut RunPayload,
     replay: bool,
+    adjustments: &mut Vec<Adjustment>,
 ) -> Result<(), String> {
     let explicit_executor = payload.executor.is_some();
     let explicit_grants = request.payload.get("grants").is_some();
@@ -118,7 +121,10 @@ pub(super) async fn expand(
             );
         }
         if !explicit_executor && executor[index].1.is_none() {
-            executor[index].1 = tool.defaults.executor;
+            executor[index].1 = tool
+                .defaults
+                .executor
+                .and_then(|selector| placed_default(&uri, selector, adjustments));
         }
         if !explicit_grants && grants[index].1.is_none() {
             grants[index].1 = tool.defaults.grants;
@@ -180,6 +186,29 @@ pub(super) async fn expand(
     Ok(())
 }
 
+fn placed_default(
+    uri: &str,
+    selector: ExecutorSelector,
+    adjustments: &mut Vec<Adjustment>,
+) -> Option<ExecutorSelector> {
+    if selector.name.is_none() {
+        return Some(selector);
+    }
+    let mut placed = selector.clone();
+    placed.name = None;
+    let placed = (!placed.is_empty()).then_some(placed);
+    adjustments.push(Adjustment::new(
+        format!("{uri} defaults.executor"),
+        serde_json::to_string(&selector).unwrap_or_default(),
+        placed.as_ref().map_or_else(
+            || "none".to_string(),
+            |selector| serde_json::to_string(selector).unwrap_or_default(),
+        ),
+        "a scoped tool's default never pins a machine, so the run is placed across the fleet; patch the tool's defaults.executor to {os:\"...\"}, or pass executor:{name:\"...\"} on a call for host-specific work",
+    ));
+    placed
+}
+
 fn item_options<T: serde::de::DeserializeOwned>(
     payload: &serde_json::Value,
     count: usize,
@@ -231,7 +260,48 @@ fn lift<T: PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use super::lift;
+    use super::{lift, placed_default};
+    use cairn_common::executor_protocol::ExecutorSelector;
+
+    #[test]
+    fn a_legacy_machine_default_is_dropped_with_an_adjustment() {
+        let selector = |value: serde_json::Value| -> ExecutorSelector {
+            serde_json::from_value(value).unwrap()
+        };
+        let mut adjustments = Vec::new();
+        let platform = selector(serde_json::json!({"os": "linux"}));
+        assert_eq!(
+            placed_default("t", platform.clone(), &mut adjustments),
+            Some(platform)
+        );
+        assert!(adjustments.is_empty());
+
+        assert_eq!(
+            placed_default(
+                "t",
+                selector(serde_json::json!({"name": "bbs"})),
+                &mut adjustments
+            ),
+            None
+        );
+        assert_eq!(
+            placed_default(
+                "t",
+                selector(serde_json::json!({"name": "bbs", "requiredToolchains": ["rust"]})),
+                &mut adjustments
+            ),
+            Some(selector(
+                serde_json::json!({"requiredToolchains": ["rust"]})
+            ))
+        );
+        assert_eq!(adjustments.len(), 2);
+        let line = adjustments[0].to_string();
+        assert!(
+            line.starts_with("Adjusted: `t defaults.executor` {\"name\":\"bbs\"} \u{2192} none (")
+                && line.contains("placed across the fleet"),
+            "{line}"
+        );
+    }
 
     #[test]
     fn scoped_tool_defaults_never_widen_an_item_without_matching_defaults() {

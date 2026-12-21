@@ -118,7 +118,7 @@ pub fn normalize_executor_shorthand(
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!(
-            "`{location}` is a blank string: name one platform ({platforms}) or one machine as cairn://executors lists it, or write the object {{name:\"...\"}} or {{os:\"...\"}}"
+            "`{location}` is a blank string: omit it to let Cairn place the batch, or name one platform ({platforms}) or write {{os:\"...\"}}; {{name:\"...\"}} pins one machine for host-specific work"
         ));
     }
     let platform = EXECUTOR_PLATFORMS
@@ -126,7 +126,7 @@ pub fn normalize_executor_shorthand(
         .find(|platform| platform.eq_ignore_ascii_case(trimmed));
     let Some(name) = cairn_uri::normalize_executor_name(trimmed) else {
         return Err(format!(
-            "`{location}` {raw:?} names neither a platform ({platforms}) nor a machine: {EXECUTOR_NAME_RULE}. Read cairn://executors for the names available"
+            "`{location}` {raw:?} names neither a platform ({platforms}) nor a machine: {EXECUTOR_NAME_RULE}. Omit `{location}` to let Cairn place the batch, or state {{os:\"...\"}} when the work needs a platform"
         ));
     };
     let canonical = match (scope, platform) {
@@ -150,7 +150,7 @@ pub fn normalize_executor_shorthand(
                 (None, [_]) => serde_json::json!({ "name": name }),
                 (None, []) => {
                     return Err(format!(
-                        "`{location}` {raw:?} is neither a platform ({platforms}) nor a machine this fleet knows (known: {}). Read cairn://executors for the names available",
+                        "`{location}` {raw:?} is neither a platform ({platforms}) nor a machine this fleet knows (known: {}). Omit `{location}` to let Cairn place the batch, or state {{os:\"...\"}} when the work needs a platform",
                         fleet.names().join(", ")
                     ))
                 }

@@ -35,7 +35,7 @@ pub(crate) const NODE_CONTRACT: ResourceContract =
                 optional: &[],
                 authority: Authority::Anyone,
                 label: "set or clear the node's placement default",
-                example: "write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{name:\"bbs\"}}}]})",
+                example: "write({changes:[{target:\"cairn:~\",mode:\"patch\",payload:{executor:{os:\"linux\"}}}]})",
             },
         ],
     };
