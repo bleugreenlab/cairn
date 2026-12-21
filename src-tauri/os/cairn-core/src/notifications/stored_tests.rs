@@ -1594,6 +1594,120 @@ async fn an_unreachable_issue_parent_hands_the_original_launch_error_to_the_oper
     );
 }
 
+async fn refuse_launch(db: &LocalDb, reason: &'static str, at: i64) {
+    let _ = db
+        .write(|conn| Box::pin(async move { stored::launch_refused(conn, "j", reason, at).await }))
+        .await
+        .unwrap();
+}
+
+async fn new_turn(db: &LocalDb, id: &'static str, sequence: i64, started_at: Option<i64>, at: i64) {
+    db.execute(
+        "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
+                            started_at, created_at, updated_at)
+           VALUES (?1, 's', 'r', 'j', ?2, 'pending', 'follow_up', ?3, ?4, ?4)",
+        (id, sequence, started_at, at),
+    )
+    .await
+    .unwrap();
+    let _ = db
+        .write(move |conn| Box::pin(async move { stored::turn_started(conn, "j", id, at).await }))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_that_keeps_failing_to_launch_tells_its_parent_once_per_streak() {
+    let (db, orch) = seeded("stored-launch-streak").await;
+    db.execute(
+        "UPDATE issues SET parent_thread_id='t-design' WHERE id='i'",
+        (),
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().timestamp();
+    let missing = "Missing Codex credentials";
+    let expired = "Codex sign-in expired";
+
+    refuse_launch(&db, missing, now).await;
+    super::parent_wakes::deliver_due_in(&orch, &db, now + 1).await;
+    new_turn(&db, "t2", 2, None, now + 2).await;
+    refuse_launch(&db, missing, now + 3).await;
+    super::parent_wakes::deliver_due_in(&orch, &db, now + 4).await;
+    assert_eq!(
+        told(&db, missing).await,
+        1,
+        "a retry that fails the same way is not news"
+    );
+
+    refuse_launch(&db, expired, now + 5).await;
+    super::parent_wakes::deliver_due_in(&orch, &db, now + 6).await;
+    assert_eq!(told(&db, expired).await, 1, "a new reason is told");
+
+    new_turn(&db, "t3", 3, Some(now + 7), now + 7).await;
+    refuse_launch(&db, expired, now + 8).await;
+    super::parent_wakes::deliver_due_in(&orch, &db, now + 9).await;
+    assert_eq!(
+        told(&db, expired).await,
+        2,
+        "a launch that started ends the streak"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_muted_issue_or_node_quiets_its_launch_failure() {
+    use crate::messages::queued::DeliveryUrgency;
+    let (db, _orch) = seeded("stored-launch-muted").await;
+    let top = {
+        db.execute(
+            "UPDATE issues SET parent_thread_id='t-design' WHERE id='i'",
+            (),
+        )
+        .await
+        .unwrap();
+        crate::threads::ensure_thread_session(&db, "t-design")
+            .await
+            .unwrap()
+    };
+    let now = chrono::Utc::now().timestamp();
+    refuse_launch(&db, "Missing Codex credentials", now).await;
+    let due = db
+        .write(move |conn| {
+            Box::pin(async move {
+                cairn_db::stored_status::parent_wakes::claim_due(conn, now + 1).await
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1, "{due:#?}");
+    let node = crate::messages::delivery::node_uri_for_job(&db, "j")
+        .await
+        .unwrap();
+    let urgency = || super::parent_wakes::launch_failure_urgency(&db, &due[0], &node);
+    assert_eq!(urgency().await, DeliveryUrgency::Steer, "unmuted, it wakes");
+
+    let mute = |id: &'static str, kind: &'static str, source: String| {
+        let (db, top) = (db.clone(), top.clone());
+        async move {
+            db.execute(
+                "INSERT INTO wake_subscriptions
+                   (id, job_id, source_kind, source_ref, state, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'muted', 1, 1)",
+                (id, top, kind, cairn_uri::canonicalize_uri_identity(&source)),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    mute("issue", "issue", cairn_uri::build_issue_uri("prj", 7)).await;
+    assert_eq!(urgency().await, DeliveryUrgency::Passive, "a muted issue");
+    db.execute("DELETE FROM wake_subscriptions WHERE id = 'issue'", ())
+        .await
+        .unwrap();
+    mute("peer", "peer", node.clone()).await;
+    assert_eq!(urgency().await, DeliveryUrgency::Passive, "a muted node");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_liveness_report_opens_with_its_cause() {
     let (db, orch) = seeded("stored-owed-unknown").await;

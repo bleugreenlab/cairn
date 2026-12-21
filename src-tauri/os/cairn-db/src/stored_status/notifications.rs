@@ -1187,6 +1187,9 @@ async fn record_launch_failure(
     };
     if let Some(issue_id) = cause.issue_id {
         if let Some(parent) = crate::lineage::issue_reporting_line_conn(conn, issue_id).await? {
+            if super::parent_wakes::launch_failure_streak_told(conn, job_id, reason).await? {
+                return Ok(StatusWritten::UNCHANGED);
+            }
             let thread = parent.thread_id.as_deref();
             return super::parent_wakes::owe(
                 conn,

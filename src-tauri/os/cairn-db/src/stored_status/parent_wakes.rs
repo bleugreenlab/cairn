@@ -312,6 +312,31 @@ pub(super) async fn owe(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<S
     Ok(written)
 }
 
+pub(super) async fn launch_failure_streak_told(
+    conn: &TrackedConnection,
+    job_id: &str,
+    reason: &str,
+) -> DbResult<bool> {
+    let mut rows = conn
+        .query(
+            "SELECT json_extract(w.detail_json, '$.reason') IS ?2
+                    AND NOT EXISTS (SELECT 1 FROM turns t
+                                     WHERE t.job_id = ?1 AND t.started_at IS NOT NULL
+                                       AND t.started_at >= w.at)
+               FROM parent_wakes w
+              WHERE w.job_id = ?1 AND w.kind = 'agent_failed'
+                AND json_extract(w.detail_json, '$.ending') = 'launch_refused'
+              ORDER BY w.at DESC, w.rowid DESC
+              LIMIT 1",
+            params![job_id, reason],
+        )
+        .await?;
+    match rows.next().await? {
+        Some(row) => Ok(row.i64(0)? != 0),
+        None => Ok(false),
+    }
+}
+
 pub(super) async fn handed_to(conn: &TrackedConnection, owed: &Owed<'_>) -> DbResult<()> {
     conn.execute(
         "INSERT INTO parent_wakes(

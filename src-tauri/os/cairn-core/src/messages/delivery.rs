@@ -1321,6 +1321,20 @@ fn collect_pending_for_flush(db: &LocalDb, run_id: &str) -> Result<PendingFlush,
         }
     }
 
+    let backoff = {
+        let job_id = job_id.clone();
+        let now = chrono::Utc::now().timestamp();
+        run_db_blocking(move || async move { launch_retry_waits(db, &job_id, now).await })
+    };
+    match backoff {
+        Ok(false) => {}
+        Ok(true) => return Err(declined(FlushDecline::LaunchFailing)),
+        Err(error) => log::warn!(
+            "flush-on-idle: could not read job {}'s launch failures, so it is not held back: {error}",
+            &job_id[..job_id.len().min(8)]
+        ),
+    }
+
     let queued_count =
         crate::messages::queued::peek_waking_pending_count_for_job(db, &job_id).unwrap_or(0);
     let self_suspended = head_turn_sync(db, &job_id).is_self_suspended();
@@ -1416,6 +1430,66 @@ enum FlushDecline {
     SelfSuspended,
     NothingPending,
     AwaitsContinue,
+    LaunchFailing,
+}
+
+const LAUNCH_RETRY_FIRST_SECS: i64 = 60;
+const LAUNCH_RETRY_CAP_SECS: i64 = 1800;
+
+fn launch_retry_due(
+    failures: u32,
+    last_failure_at: i64,
+    newest_input_at: Option<i64>,
+    now: i64,
+) -> bool {
+    if failures == 0 || newest_input_at.is_some_and(|at| at > last_failure_at) {
+        return true;
+    }
+    let doublings = (failures - 1).min(16);
+    let wait = (LAUNCH_RETRY_FIRST_SECS << doublings).min(LAUNCH_RETRY_CAP_SECS);
+    now >= last_failure_at + wait
+}
+
+// WHY: a launch failure returns its pushes to pending with their original
+// created_at, so only input that arrived after the failure reads as new.
+async fn launch_retry_waits(db: &LocalDb, job_id: &str, now: i64) -> Result<bool, String> {
+    let heads = db
+        .query_all(
+            "SELECT state = 'failed' AND started_at IS NULL AND failure_reason IS NOT NULL,
+                    COALESCE(ended_at, updated_at)
+               FROM turns WHERE job_id = ?1
+              ORDER BY created_at DESC, rowid DESC
+              LIMIT 17",
+            (job_id.to_string(),),
+            |row| Ok((row.i64(0)? != 0, row.i64(1)?)),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let failures = heads.iter().take_while(|(failed, _)| *failed).count() as u32;
+    let Some(&(_, last_failure_at)) = heads.first().filter(|_| failures > 0) else {
+        return Ok(false);
+    };
+    let newest_input_at = db
+        .query_opt(
+            "SELECT MAX(at) FROM (
+                SELECT MAX(created_at) AS at FROM attention_pushes
+                 WHERE recipient = ?1 AND wake IN ('wake', 'interrupt')
+                   AND delivered_event_id IS NULL AND retired_at IS NULL
+                UNION ALL
+                SELECT MAX(created_at) FROM queued_messages
+                 WHERE job_id = ?1 AND delivered_at IS NULL)",
+            (job_id.to_string(),),
+            |row| row.opt_i64(0),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .flatten();
+    Ok(!launch_retry_due(
+        failures,
+        last_failure_at,
+        newest_input_at,
+        now,
+    ))
 }
 
 impl FlushDecline {
@@ -1431,6 +1505,7 @@ impl FlushDecline {
             Self::SelfSuspended => "self_suspended",
             Self::NothingPending => "nothing_pending",
             Self::AwaitsContinue => "awaits_explicit_continue",
+            Self::LaunchFailing => "launch_failing_backoff",
         }
     }
 }
@@ -2002,6 +2077,10 @@ fn nudge_unobserved(
         FlushOutcome::Declined(FlushDecline::NoJob) => {
             NudgeOutcome::Declined("its run does not resolve to a job".into())
         }
+        FlushOutcome::Declined(FlushDecline::LaunchFailing) => NudgeOutcome::Declined(
+            "its recent launches failed, so it waits out a backoff before the next attempt; a new message starts one now"
+                .into(),
+        ),
     })
 }
 
@@ -2347,6 +2426,19 @@ fn waiting_steered_message_sync(db: &LocalDb, job_id: &str) -> Option<MessageRef
 mod tests {
     use super::*;
     use crate::agent_process::process::RunHandle;
+
+    #[test]
+    fn a_failing_launch_waits_longer_each_time_unless_new_input_arrives() {
+        let at = 1_000;
+        assert!(!launch_retry_due(1, at, Some(at - 5), at + 59));
+        assert!(launch_retry_due(1, at, Some(at - 5), at + 60));
+        assert!(!launch_retry_due(3, at, None, at + 239));
+        assert!(launch_retry_due(3, at, None, at + 240));
+        assert!(!launch_retry_due(12, at, None, at + 1799));
+        assert!(launch_retry_due(12, at, None, at + 1800));
+        assert!(launch_retry_due(12, at, Some(at + 1), at + 2));
+        assert!(launch_retry_due(0, at, None, at));
+    }
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
     use cairn_core_base::storage::SearchIndex;

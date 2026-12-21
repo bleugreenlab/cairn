@@ -185,11 +185,8 @@ async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unknown reason");
         let content = format!("Node {home} could not launch: {reason}");
-        return Ok(Some(Message::reported(
-            content,
-            home,
-            crate::messages::reporters::CHILD_THREADS.urgency,
-        )));
+        let urgency = launch_failure_urgency(db, wake, &home).await;
+        return Ok(Some(Message::reported(content, home, urgency)));
     };
     let (project, home, parent_now) = db
         .read(move |conn| {
@@ -255,6 +252,111 @@ async fn message(db: &LocalDb, wake: &DueWake) -> Result<Option<Message>, String
             urgency,
         ))),
     }
+}
+
+pub(super) async fn launch_failure_urgency(
+    db: &LocalDb,
+    wake: &DueWake,
+    node_uri: &str,
+) -> DeliveryUrgency {
+    match launch_failure_muted(db, wake, node_uri).await {
+        Ok(true) => DeliveryUrgency::Passive,
+        Ok(false) => crate::messages::reporters::CHILD_THREADS.urgency,
+        Err(error) => {
+            log::warn!(
+                "could not read the parent's mutes for {node_uri}'s launch failure, so it wakes: {error}"
+            );
+            crate::messages::reporters::CHILD_THREADS.urgency
+        }
+    }
+}
+
+async fn launch_failure_muted(
+    db: &LocalDb,
+    wake: &DueWake,
+    node_uri: &str,
+) -> Result<bool, String> {
+    use cairn_attention::push::Wake;
+    use cairn_attention::wakes::{
+        mute_downgrade_conn, FACT_KIND_CHILD_UNLAUNCHED, SOURCE_KIND_ISSUE, SOURCE_KIND_PEER,
+    };
+    let job = wake.job_id.clone();
+    let thread = wake.parent_thread_id.clone();
+    let parent_job = wake.parent_job_id.clone();
+    let parent_issue = wake.parent_issue_id.clone();
+    let node = cairn_uri::canonicalize_uri_identity(node_uri);
+    db.read(move |conn| {
+        let (job, thread, parent_job, parent_issue, node) = (
+            job.clone(),
+            thread.clone(),
+            parent_job.clone(),
+            parent_issue.clone(),
+            node.clone(),
+        );
+        Box::pin(async move {
+            let mut rows = conn
+                .query(
+                    "SELECT p.key, i.number FROM jobs j
+                       JOIN issues i ON i.id = j.issue_id
+                       JOIN projects p ON p.id = i.project_id
+                      WHERE j.id = ?1",
+                    params![job.as_str()],
+                )
+                .await?;
+            let issue = match rows.next().await? {
+                Some(row) => Some(cairn_uri::canonicalize_uri_identity(
+                    &cairn_uri::build_issue_uri(&row.text(0)?, row.i64(1)? as i32),
+                )),
+                None => None,
+            };
+            drop(rows);
+            let mut rows = conn
+                .query(
+                    &format!(
+                        "SELECT j.id FROM jobs j
+                          WHERE (j.thread_id = ?1 AND {})
+                             OR j.id = ?2
+                             OR (j.issue_id = ?3 AND j.parent_job_id IS NULL)",
+                        cairn_db::lineage::SESSION_JOB_SHAPE
+                    ),
+                    params![
+                        thread.as_deref(),
+                        parent_job.as_deref(),
+                        parent_issue.as_deref()
+                    ],
+                )
+                .await?;
+            let mut holders = Vec::new();
+            while let Some(row) = rows.next().await? {
+                holders.push(row.text(0)?);
+            }
+            drop(rows);
+            let sources = [
+                (SOURCE_KIND_PEER, Some(node.as_str())),
+                (SOURCE_KIND_ISSUE, issue.as_deref()),
+            ];
+            for holder in &holders {
+                for (kind, source) in sources {
+                    let Some(source) = source else { continue };
+                    let wake = mute_downgrade_conn(
+                        conn,
+                        holder,
+                        kind,
+                        Some(source),
+                        FACT_KIND_CHILD_UNLAUNCHED,
+                        Wake::Wake,
+                    )
+                    .await?;
+                    if wake != Wake::Wake {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 // WHY: Thread chat turn addresses resolve against the first session; the event identifies the transcript across session rotations.

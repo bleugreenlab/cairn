@@ -28,6 +28,7 @@ pub const FACT_KIND_CHILD_UNRESUMED: &str = "child_unresumed";
 pub const FACT_KIND_CHILD_UNOWNED: &str = "child_unowned";
 pub const FACT_KIND_CHILD_UNHANDED: &str = "child_unhanded";
 pub const FACT_KIND_CHILD_UNPLACED: &str = "child_unplaced";
+pub const FACT_KIND_CHILD_UNLAUNCHED: &str = "child_unlaunched";
 
 pub fn job_is_terminal(status: &str) -> bool {
     matches!(status, "failed" | "cancelled" | "complete")
@@ -44,6 +45,7 @@ pub const DEFAULT_CHILD_FACT_KINDS: &[&str] = &[
     FACT_KIND_CHILD_UNOWNED,
     FACT_KIND_CHILD_UNHANDED,
     FACT_KIND_CHILD_UNPLACED,
+    FACT_KIND_CHILD_UNLAUNCHED,
 ];
 pub const REVIEW_LEGACY_FACT_KINDS: &[&str] = &["agent_idle_with_work", "pr_state_change"];
 
