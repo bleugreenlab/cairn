@@ -464,11 +464,14 @@ async fn freeze_execution_conn(
     .await?;
     let mut rows = conn
         .query(
-            "UPDATE turns
-                SET state = 'cancelled', end_reason = ?1, ended_at = ?2, updated_at = ?2
-              WHERE job_id IN (SELECT id FROM jobs WHERE execution_id = ?3)
-                AND state IN ('pending', 'running', 'yielded')
-             RETURNING id",
+            concat!(
+                "UPDATE turns
+                    SET state = 'cancelled', end_reason = ?1, ended_at = ?2, updated_at = ?2
+                  WHERE job_id IN (SELECT id FROM jobs WHERE execution_id = ?3)
+                    AND ",
+                cairn_db::live_turn_sql!("turns"),
+                " RETURNING id"
+            ),
             params![TURN_END_REASON_SUPERSEDED, now, execution_id],
         )
         .await?;

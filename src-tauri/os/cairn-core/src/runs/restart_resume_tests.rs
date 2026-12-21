@@ -2852,6 +2852,16 @@ async fn shutdown_cut_resumes_while_detached_batch_keeps_job_running() {
 
     let (orch, db, prompts, _backend) = host("shutdown-cut-detached-batch").await;
     seed_shutdown_cut(&db, "j", 1, false).await;
+    db.execute_script(
+        "UPDATE turns SET sequence = 2 WHERE id = 'turn-j';
+         INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,yield_reason,created_at,ended_at,updated_at)
+           VALUES ('yield-j','s-j','r-j','j',1,'yielded','initial','dependency_wait',0,0,0);
+         UPDATE turns SET predecessor_id = 'yield-j' WHERE id = 'turn-j';
+         INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,kind,state,resolved_at,created_at)
+           VALUES ('resolved-j','j','r-j','s-j','yield-j','toolu-resolved','{}','run_batch','resolved',1,0);",
+    )
+    .await
+    .unwrap();
     db.execute(
         "INSERT INTO run_batch_detached (request_id, job_id, run_id, state, reason, created_ms)
          VALUES ('batch', 'j', 'r-j', 'running', 'test', 1)",
@@ -2873,9 +2883,13 @@ async fn shutdown_cut_resumes_while_detached_batch_keeps_job_running() {
     assert_eq!(batch_state().await.unwrap().as_deref(), Some("running"));
     let active = db
         .query_opt(
-            "SELECT EXISTS (SELECT 1 FROM runs WHERE job_id = 'j' AND status IN ('starting', 'live')),
-                    EXISTS (SELECT 1 FROM turns WHERE job_id = 'j' AND state IN ('pending', 'running', 'yielded')),
-                    EXISTS (SELECT 1 FROM agent_waits WHERE job_id = 'j' AND state IN ('pending', 'resolving'))",
+            concat!(
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE job_id = 'j' AND status IN ('starting', 'live')),
+                    EXISTS (SELECT 1 FROM turns WHERE job_id = 'j' AND ",
+                cairn_db::live_turn_sql!("turns"),
+                "),
+                    EXISTS (SELECT 1 FROM agent_waits WHERE job_id = 'j' AND state IN ('pending', 'resolving'))"
+            ),
             (),
             |row| Ok((row.i64(0)?, row.i64(1)?, row.i64(2)?)),
         )

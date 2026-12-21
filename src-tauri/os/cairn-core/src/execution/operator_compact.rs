@@ -117,9 +117,13 @@ impl LiveWork {
         let read = |what: &'static str| move |error| format!("failed to read {what}: {error}");
         self.turns.extend(
             db.query_all(
-                "SELECT id, run_id FROM turns
-                  WHERE job_id = ?1 AND state IN ('pending', 'running', 'yielded')
-                  ORDER BY created_at, sequence",
+                concat!(
+                    "SELECT id, run_id FROM turns
+                  WHERE job_id = ?1 AND ",
+                    cairn_db::live_turn_sql!("turns"),
+                    "
+                  ORDER BY created_at, sequence"
+                ),
                 params![job.clone()],
                 |row| {
                     Ok(LiveTurn {
@@ -133,12 +137,16 @@ impl LiveWork {
         );
         self.runs.extend(
             db.query_all(
-                "SELECT r.id, r.job_id FROM runs r
+                concat!(
+                    "SELECT r.id, r.job_id FROM runs r
                   WHERE r.job_id = ?1 AND r.status IN ('starting', 'live')
                     AND EXISTS (SELECT 1 FROM turns t
                                  WHERE t.run_id = r.id
-                                   AND t.state IN ('pending', 'running', 'yielded'))
-                  ORDER BY r.created_at",
+                                   AND ",
+                    cairn_db::live_turn_sql!("t"),
+                    ")
+                  ORDER BY r.created_at"
+                ),
                 params![job.clone()],
                 |row| {
                     Ok(LiveRun {
@@ -1029,7 +1037,10 @@ mod tests {
             "INSERT INTO runs(id, job_id, session_id, status, created_at, updated_at)
                VALUES ('r1', 'job', 's1', 'live', 1, 1);
              INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
-               VALUES ('t1', 's1', 'r1', 'job', 1, 'complete', 'initial', 1, 1);",
+               VALUES ('t1', 's1', 'r1', 'job', 1, 'yielded', 'initial', 1, 1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, predecessor_id, created_at, updated_at)
+               VALUES ('t2', 's1', 'r1', 'job', 2, 'complete', 'follow_up', 't1', 2, 2);
+             UPDATE jobs SET current_turn_id = 't2' WHERE id = 'job';",
         )
         .await;
         let work = LiveWork::for_job(&db, "job").await.expect("read live work");

@@ -1270,10 +1270,14 @@ pub(crate) async fn revoke_for_resolution(
 
                 let mut rows = conn
                     .query(
-                        "UPDATE turns SET state = 'cancelled', end_reason = ?2, ended_at = ?3, updated_at = ?3
+                        concat!(
+                            "UPDATE turns SET state = 'cancelled', end_reason = ?2, ended_at = ?3, updated_at = ?3
                           WHERE job_id IN (SELECT value FROM json_each(?1))
-                            AND state IN ('pending', 'running', 'yielded')
-                         RETURNING id",
+                            AND ",
+                            cairn_db::live_turn_sql!("turns"),
+                            "
+                         RETURNING id"
+                        ),
                         (jobs, reason, now),
                     )
                     .await?;
@@ -1762,11 +1766,15 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
                     }
                     let mut rows = conn
                         .query(
-                            "UPDATE turns
+                            concat!(
+                                "UPDATE turns
                          SET state = 'cancelled', ended_at = ?1, updated_at = ?1
-                         WHERE job_id = ?2 AND state IN ('pending', 'running', 'yielded')
+                         WHERE job_id = ?2 AND ",
+                                cairn_db::live_turn_sql!("turns"),
+                                "
                            AND id NOT IN (SELECT value FROM json_each(?3))
-                         RETURNING id",
+                         RETURNING id"
+                            ),
                             (now, job_id.as_str(), claimed_turns.as_str()),
                         )
                         .await?;
@@ -2501,6 +2509,40 @@ pub async fn stop_agents_for_host_shutdown(
 #[cfg(test)]
 mod replacement_stop_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stopping_a_job_cancels_the_open_yield_but_keeps_its_predecessor() {
+        let db = cairn_core_base::storage::migrated_test_db("stop-open-yield").await;
+        cairn_core_base::storage::history_pack::testing::seed_fixture_execution(
+            &db,
+            "stop-open-yield",
+        )
+        .await;
+        db.execute_script(
+            "UPDATE turns SET state = 'yielded' WHERE id IN ('turn-1', 'turn-2');
+             UPDATE turns SET predecessor_id = 'turn-1' WHERE id = 'turn-2';
+             UPDATE jobs SET current_turn_id = 'turn-2' WHERE id = 'job-1';",
+        )
+        .await
+        .unwrap();
+        let orch = super::super::warm_completion_tests::test_orchestrator(db);
+        let db = orch.db.local.clone();
+        tokio::task::spawn_blocking(move || {
+            cancel_open_input_and_live_turns_for_job(&orch, "job-1")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        for (turn, state) in [("turn-1", "yielded"), ("turn-2", "cancelled")] {
+            assert_eq!(
+                db.query_opt_text("SELECT state FROM turns WHERE id = ?1", (turn,))
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(state)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn changed_head_rejects_before_stopping_descendants() {

@@ -1926,7 +1926,7 @@ async fn stop_job_idles_runless_suspended_job_and_stops_children() {
     .await
     .expect("a late answer is refused, not an error");
     late.withdrawn.expect("the refusal names the withdrawal");
-    assert_eq!(turn_state(&orch, "sj-anchor").await, "cancelled");
+    assert_eq!(turn_state(&orch, "sj-anchor").await, "yielded");
     assert_eq!(turn_state(&orch, "sj-succ").await, "cancelled");
     assert_eq!(
         scalar_text(

@@ -8,6 +8,17 @@ use cairn_core::internal::execution::canonical::{self, Fence};
 async fn starting_a_successor_freezes_the_whole_prior_execution_in_one_transaction() {
     let (_temp, db, _orch) = fixture().await;
 
+    db.execute_script(
+        "UPDATE turns SET sequence = 2, state = 'yielded', yield_reason = 'permission'
+           WHERE id = 'turn-b1';
+         INSERT INTO turns(id, session_id, job_id, sequence, state, start_reason, yield_reason,
+                           created_at, ended_at, updated_at)
+           VALUES ('prior-yield', 'session-b1', 'builder-1', 1, 'yielded', 'initial', 'user_input', 1, 2, 2);
+         UPDATE turns SET predecessor_id = 'prior-yield' WHERE id = 'turn-b1';",
+    )
+    .await
+    .unwrap();
+
     let superseded = start_successor(&db).await;
 
     assert_eq!(
@@ -60,12 +71,21 @@ async fn starting_a_successor_freezes_the_whole_prior_execution_in_one_transacti
     assert_eq!(
         count(
             &db,
-            "SELECT COUNT(*) FROM turns WHERE job_id = 'builder-1' \
-             AND state IN ('pending','running','yielded')"
+            "SELECT COUNT(*) FROM turns WHERE id = 'turn-b1' AND state = 'cancelled'"
         )
         .await,
-        0,
-        "the live turn is terminalized rather than left running"
+        1,
+        "the open yielded head is cancelled"
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM turns WHERE id = 'prior-yield' AND state = 'yielded'
+               AND end_reason IS NULL AND ended_at = 2 AND updated_at = 2"
+        )
+        .await,
+        1,
+        "supersession preserves the historical yield and its timestamps"
     );
     assert_eq!(
         common::scalar_text_by_id(&db, "SELECT end_reason FROM turns WHERE id = ?1", "turn-b1")

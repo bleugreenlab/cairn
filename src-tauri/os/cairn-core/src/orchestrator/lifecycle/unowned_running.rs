@@ -185,7 +185,9 @@ pub(crate) const CANDIDATE_SQL: &str = concat!(
         AND COALESCE(j.agent_config_id, '') != 'workflow'
         AND NOT EXISTS (
           SELECT 1 FROM turns live
-           WHERE live.job_id = j.id AND live.state IN ('pending', 'running', 'yielded')
+           WHERE live.job_id = j.id AND ",
+    cairn_db::live_turn_sql!("live"),
+    "
         )
         AND NOT EXISTS (
           SELECT 1 FROM agent_waits w

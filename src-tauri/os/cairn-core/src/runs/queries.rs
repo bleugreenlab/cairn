@@ -403,14 +403,19 @@ const ACTIVE_AGENT_RUN_SQL: &str = "EXISTS (SELECT 1 FROM runs r
 
 static OWED_RESTING_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "(
+        concat!(
+            "(
        (j.status IN ('pending', 'idle') AND NOT {ACTIVE_AGENT_RUN_SQL})
     OR (j.status = 'running'
         AND NOT EXISTS (SELECT 1 FROM turns live
                          WHERE live.job_id = j.id
-                           AND live.state IN ('pending', 'running', 'yielded'))
+                           AND ",
+            cairn_db::live_turn_sql!("live"),
+            ")
         AND NOT EXISTS (SELECT 1 FROM agent_waits w
                          WHERE w.job_id = j.id AND w.state IN ('pending', 'resolving'))))"
+        ),
+        ACTIVE_AGENT_RUN_SQL = ACTIVE_AGENT_RUN_SQL
     )
 });
 
@@ -1571,7 +1576,8 @@ fn restart_head_still_matches(
 pub(crate) static RUNNING_WITH_NOTHING_BEHIND_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         format!(
-            "SELECT j.id, j.execution_id FROM jobs j
+            concat!(
+                "SELECT j.id, j.execution_id FROM jobs j
                JOIN turns ht ON ht.id = j.current_turn_id
               WHERE j.status = 'running'
                 AND ht.ended_at IS NOT NULL AND ht.ended_at <= ?1
@@ -1579,11 +1585,14 @@ pub(crate) static RUNNING_WITH_NOTHING_BEHIND_SQL: std::sync::LazyLock<String> =
                                  WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))
                 AND NOT EXISTS (SELECT 1 FROM turns live
                                  WHERE live.job_id = j.id
-                                   AND live.state IN ('pending', 'running', 'yielded'))
+                                   AND ",
+                cairn_db::live_turn_sql!("live"),
+                ")
                 AND NOT EXISTS (SELECT 1 FROM agent_waits aw
                                  WHERE aw.job_id = j.id AND aw.state IN ('pending', 'resolving'))
                 AND NOT {}
-              ORDER BY j.created_at, j.id",
+              ORDER BY j.created_at, j.id"
+            ),
             WATCHDOG_STRANDED_JOB_SQL.as_str()
         )
     });

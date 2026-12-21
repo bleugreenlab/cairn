@@ -1236,9 +1236,13 @@ async fn jobs_left_on_closed_sessions(db: &LocalDb, issue_id: &str) -> Result<Ve
     let job_ids = crate::execution::teardown::issue_resource_jobs(db, issue_id).await?;
     crate::execution::teardown::rows_for_jobs(
         db,
-        "SELECT DISTINCT t.job_id FROM turns t JOIN sessions s ON s.id = t.session_id
+        concat!(
+            "SELECT DISTINCT t.job_id FROM turns t JOIN sessions s ON s.id = t.session_id
           WHERE t.job_id IN ({jobs}) AND s.status = 'closed'
-            AND t.state IN ('pending', 'running', 'yielded')",
+            AND ",
+            cairn_db::live_turn_sql!("t"),
+            ""
+        ),
         &job_ids,
         |row| row.text(0),
     )
@@ -1776,11 +1780,15 @@ async fn jobs_with_live_turns(db: &LocalDb, session_ids: &[String]) -> Result<Ve
                 Box::pin(async move {
                     let mut rows = conn
                         .query(
-                            "SELECT DISTINCT job_id
+                            concat!(
+                                "SELECT DISTINCT job_id
                              FROM turns
                              WHERE session_id = ?1
                                AND job_id IS NOT NULL
-                               AND state IN ('pending', 'running', 'yielded')",
+                               AND ",
+                                cairn_db::live_turn_sql!("turns"),
+                                ""
+                            ),
                             params![session_id.as_str()],
                         )
                         .await?;
@@ -2308,6 +2316,49 @@ mod tests {
                VALUES('t-post','s-post','job-queued','r-post',1,'running','initial',1,1);"
         ).await.unwrap();
         orch
+    }
+
+    #[tokio::test]
+    async fn closed_session_censuses_ignore_yields_superseded_in_another_session() {
+        let orch = postcondition_fixture().await;
+        let db = &orch.db.local;
+        db.execute_script(
+            "UPDATE turns SET state = 'yielded' WHERE id = 't-post';
+             INSERT INTO sessions(id,job_id,backend,status,created_at,updated_at)
+               VALUES('s-new','job-queued','claude','open',2,2);
+             INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,predecessor_id,created_at,updated_at)
+               VALUES('t-new','s-new','job-queued',2,'pending','follow_up','t-post',2,2);",
+        )
+        .await
+        .unwrap();
+        let sessions = ["s-post".to_string()];
+        for head_update in [
+            "UPDATE jobs SET current_turn_id = 't-post' WHERE id = 'job-queued';",
+            "UPDATE jobs SET current_turn_id = 't-new' WHERE id = 'job-queued';
+             UPDATE turns SET predecessor_id = NULL WHERE id = 't-new';",
+        ] {
+            db.execute_script(head_update).await.unwrap();
+            assert!(jobs_left_on_closed_sessions(db, "issue-1")
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(jobs_with_live_turns(db, &sessions)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        db.execute_script("UPDATE jobs SET current_turn_id = 't-post' WHERE id = 'job-queued';")
+            .await
+            .unwrap();
+        assert_eq!(
+            jobs_left_on_closed_sessions(db, "issue-1").await.unwrap(),
+            ["job-queued"]
+        );
+        assert_eq!(
+            jobs_with_live_turns(db, &sessions).await.unwrap(),
+            ["job-queued"]
+        );
     }
 
     #[tokio::test]

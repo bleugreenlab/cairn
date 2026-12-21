@@ -160,6 +160,27 @@ macro_rules! permission_owns_successor_sql {
 }
 
 #[macro_export]
+macro_rules! live_turn_sql {
+    ($turn:literal) => {
+        concat!(
+            "(",
+            $turn,
+            ".state IN ('pending', 'running', 'yielded') AND (",
+            $turn,
+            ".state != 'yielded' OR NOT EXISTS (
+                SELECT 1 FROM turns successor WHERE successor.predecessor_id = ",
+            $turn,
+            ".id) AND NOT EXISTS (
+                SELECT 1 FROM jobs turn_owner WHERE turn_owner.id = ",
+            $turn,
+            ".job_id AND turn_owner.current_turn_id <> ",
+            $turn,
+            ".id)))"
+        )
+    };
+}
+
+#[macro_export]
 macro_rules! pending_artifact_gate_sql {
     () => {
         "w.kind = 'artifact_gate' AND w.state = 'pending'"

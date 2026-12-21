@@ -261,6 +261,13 @@ async fn every_owner_of_the_next_transition_suppresses_recovery() {
     seed(&db).await;
     failed_turn(&db).await;
     let processes = AgentProcessState::default();
+    db.execute_script(
+        "INSERT INTO turns(id,session_id,job_id,sequence,state,start_reason,yield_reason,created_at,ended_at,updated_at)
+           VALUES('prior-yield','child-session','child-job',0,'yielded','initial','permission',0,0,0);
+         UPDATE turns SET predecessor_id='prior-yield' WHERE id='t1';",
+    )
+    .await
+    .unwrap();
     assert_eq!(decisions(&db, &processes).await.len(), 1, "the specimen");
     let claimed = HashSet::from(["child-job".to_string()]);
     assert!(unowned_jobs(&processes, &db, &claimed, NOW)
