@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cairn_domain::merge_queue::MergeQueueSelection;
+
 use super::*;
 use crate::execution::inputs::fixtures::TreeFixture;
 

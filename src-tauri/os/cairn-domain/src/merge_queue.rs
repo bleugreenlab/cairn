@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -298,5 +300,216 @@ mod tests {
         refuses::<BatchSizing>("ceiling: 6", "cieling: 6");
         refuses::<BreakerPolicy>("window: 30m", "windw: 30m");
         refuses::<PlatformWaitPolicy>("renotify: 30m", "renotfy: 30m");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntryWait {
+    PolicyBlocked,
+    AwaitingPlatform,
+    AwaitingPlacement,
+    IdentifierRules,
+    Coalescing,
+    Infrastructure,
+    BaseRed,
+}
+
+impl EntryWait {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PolicyBlocked => "policy_blocked",
+            Self::AwaitingPlatform => "awaiting_platform",
+            Self::AwaitingPlacement => "awaiting_placement",
+            Self::IdentifierRules => "identifier_rules",
+            Self::Coalescing => "coalescing",
+            Self::Infrastructure => "infrastructure",
+            Self::BaseRed => "base_red",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BatchPurpose {
+    Ordinary,
+    RecoveryProbe,
+    Survivor,
+    MainRedFix,
+}
+
+impl BatchPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::RecoveryProbe => "recovery_probe",
+            Self::Survivor => "survivor",
+            Self::MainRedFix => "main_red_fix",
+        }
+    }
+}
+
+impl BatchPurpose {
+    pub fn derives_from_parent(self) -> bool {
+        matches!(self, Self::RecoveryProbe | Self::Survivor)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonTrainingReason {
+    MergeConflict,
+    Infra,
+    Unattributed,
+    Flaky,
+}
+
+impl NonTrainingReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MergeConflict => "merge_conflict",
+            Self::Infra => "infra",
+            Self::Unattributed => "unattributed",
+            Self::Flaky => "flaky",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EjectionKind {
+    CodeFailure,
+    MergeConflict,
+    BaseMoved,
+}
+
+impl EjectionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeFailure => "code_failure",
+            Self::MergeConflict => "merge_conflict",
+            Self::BaseMoved => "base_moved",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureIdentity {
+    pub suite: String,
+    pub platform: String,
+    pub kind: FailureKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum FailureKind {
+    Test {
+        id: String,
+    },
+    Compile {
+        #[serde(rename = "crate")]
+        krate: String,
+        code: Option<String>,
+        primary_span: Option<String>,
+    },
+    Lint {
+        id: String,
+    },
+    Audit {
+        id: String,
+    },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaneVerdict {
+    StrictGreen,
+    FlakyGreen { retried_tests: BTreeSet<String> },
+    Red { failures: BTreeSet<FailureIdentity> },
+    Infrastructure { reason: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExactBaseEvidence {
+    Strict {
+        observation_id: String,
+        failures: BTreeSet<FailureIdentity>,
+    },
+    Absent,
+    Unusable {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntryPriority {
+    P0Unblock,
+    QueueFix,
+    Ordinary,
+}
+
+impl EntryPriority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::P0Unblock => "p0_unblock",
+            Self::QueueFix => "queue_fix",
+            Self::Ordinary => "ordinary",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RiskTier {
+    Ordinary,
+    High,
+}
+
+impl RiskTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ordinary => "ordinary",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pool {
+    M,
+    H,
+}
+
+impl Pool {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::M => "m",
+            Self::H => "h",
+        }
+    }
+}
+
+impl EntryPriority {
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::P0Unblock => 0,
+            Self::QueueFix => 1,
+            Self::Ordinary => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedLane {
+    pub suite: String,
+    pub role: MergeQueueLaneRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<MergeQueueSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+}
+
+impl ScopedLane {
+    pub fn lane_key(&self) -> String {
+        match &self.platform {
+            Some(platform) => format!("{}@{platform}", self.suite),
+            None => self.suite.clone(),
+        }
     }
 }

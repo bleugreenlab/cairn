@@ -153,7 +153,6 @@ fn an_absent_base_is_asked_for_and_held_only_when_it_would_decide() {
             RecoveryAction::Hold
         ]
     );
-    // An unusable base cannot clear the red, so attribution proceeds.
     v.exact_base.insert(
         lane(),
         ExactBaseEvidence::Unusable {
@@ -254,8 +253,6 @@ fn an_unattributed_red_bisects_in_check_in_order() {
     let actions = step(&v, &policy());
     assert_eq!(started(&actions), vec!["probe a+b", "probe c+d"]);
     assert!(holds(&actions));
-
-    // The second half reproduces; its halves are solos.
     v.children = vec![
         probe(&["a", "b"], ChildVerdict::Green),
         probe(&["c", "d"], ChildVerdict::Red(signature.clone())),
@@ -263,7 +260,6 @@ fn an_unattributed_red_bisects_in_check_in_order() {
     assert_eq!(started(&step(&v, &policy())), vec!["probe c", "probe d"]);
     v.children.push(probe(&["c"], ChildVerdict::Green));
     v.children.push(probe(&["d"], ChildVerdict::Red(signature)));
-    // A culprit isolated to one member settles as a single suspect.
     assert_eq!(started(&step(&v, &policy())), vec!["survivor a+b+c"]);
 }
 
@@ -348,8 +344,6 @@ fn the_breaker_counts_fix_rounds_in_its_window_and_escalates_at_the_bound() {
     assert!(actions
         .iter()
         .any(|a| matches!(a, RecoveryAction::Escalate { breaker: true, .. })));
-
-    // A round outside the window starts the count again.
     v.incident.window_started_ms = Some(10_000 - 1_800_001);
     assert_eq!(ejected(&step(&v, &policy())), vec![("a", false)]);
 }

@@ -29,7 +29,7 @@ use super::planner::EntryScope;
 use crate::config::project_settings::{
     checks_contract_from, landing_from, parse_project_settings, CheckCommand, ChecksContract,
     IdentifierRule, LandingRegenerateRule, MergeQueueLaneRole, MergeQueuePlatformTrigger,
-    MergeQueueSelection, MergeQueueSettings, ProjectSettingsFile,
+    MergeQueueSettings, ProjectSettingsFile,
 };
 use crate::execution::inputs::{BlobReader, InputSelector, ResolvedInputs, TreeSnapshot};
 use crate::orchestrator::landing::bind::rules_touched;
@@ -38,28 +38,7 @@ use cairn_core_base::jj::GraphFileChange;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// One lane a candidate needs.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScopedLane {
-    pub suite: String,
-    pub role: MergeQueueLaneRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selection: Option<MergeQueueSelection>,
-    /// The OS of a platform lane.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub platform: Option<String>,
-}
-
-impl ScopedLane {
-    /// The lane's key in a batch: the suite, or `suite@platform`.
-    pub fn lane_key(&self) -> String {
-        match &self.platform {
-            Some(platform) => format!("{}@{platform}", self.suite),
-            None => self.suite.clone(),
-        }
-    }
-}
+pub use cairn_domain::merge_queue::ScopedLane;
 
 /// How far the declared inputs answered for a candidate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,7 +109,7 @@ mod pool_text {
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Pool>, D::Error> {
         let text: Option<String> = serde::Deserialize::deserialize(d)?;
         text.map(|text| {
-            Pool::parse(&text)
+            cairn_db::storage::merge_queue::parse_pool(&text)
                 .map_err(|_| serde::de::Error::custom(format!("unknown pool `{text}`")))
         })
         .transpose()

@@ -64,35 +64,17 @@ impl CheckInEvalStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NonTrainingReason {
-    MergeConflict,
-    Infra,
-    Unattributed,
-    Flaky,
-}
+pub use cairn_domain::merge_queue::NonTrainingReason;
 
-impl NonTrainingReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::MergeConflict => "merge_conflict",
-            Self::Infra => "infra",
-            Self::Unattributed => "unattributed",
-            Self::Flaky => "flaky",
-        }
-    }
-
-    pub fn parse(s: &str) -> DbResult<Self> {
-        match s {
-            "merge_conflict" => Ok(Self::MergeConflict),
-            "infra" => Ok(Self::Infra),
-            "unattributed" => Ok(Self::Unattributed),
-            "flaky" => Ok(Self::Flaky),
-            other => Err(DbError::Row(format!(
-                "unknown non_training_reason: {other}"
-            ))),
-        }
+fn parse_non_training_reason(s: &str) -> DbResult<NonTrainingReason> {
+    match s {
+        "merge_conflict" => Ok(NonTrainingReason::MergeConflict),
+        "infra" => Ok(NonTrainingReason::Infra),
+        "unattributed" => Ok(NonTrainingReason::Unattributed),
+        "flaky" => Ok(NonTrainingReason::Flaky),
+        other => Err(DbError::Row(format!(
+            "unknown non_training_reason: {other}"
+        ))),
     }
 }
 
@@ -297,7 +279,7 @@ const OUTCOME_COLUMNS: &str = "id, project_id, risk_record_id, witness_kind, wit
 
 fn row_to_outcome(row: &crate::turso::Row) -> DbResult<CheckInRiskOutcomeRow> {
     let reason = match row.opt_text(12)? {
-        Some(r) => Some(NonTrainingReason::parse(&r)?),
+        Some(r) => Some(parse_non_training_reason(&r)?),
         None => None,
     };
     Ok(CheckInRiskOutcomeRow {

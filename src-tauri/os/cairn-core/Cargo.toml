@@ -11,6 +11,7 @@ keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
 cairn-domain = { path = "../cairn-domain" }
+cairn-merge-queue-core = { path = "../cairn-merge-queue-core" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-fleet = { path = "../cairn-fleet" }
 num-bigint = "0.4"

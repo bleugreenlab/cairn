@@ -1,46 +1,13 @@
-//! Recovery: what a red batch's evidence says to do next.
-//!
-//! [`step`] is a pure function of what is persisted: the red batch, its
-//! members and their diffs, the failure identities it observed, its incident,
-//! the recovery children it already started, and the exact base's own
-//! evidence. It holds nothing between calls, so the driver calls it on every
-//! tick from rows and a restart resumes wherever the rows stand. Each call
-//! answers the next actions: start a child, ask for exact-base evidence,
-//! hold, or settle the red batch.
-//!
-//! The order of judgment (docs/checks.md, "Recovery"):
-//!
-//! 1. A failure the exact base already shows is inherited, never blamed: when
-//!    every failure is, the members wait for the base to move.
-//! 2. A batch of one is its own witness.
-//! 3. Failures matched to exactly one member's diff make it the suspect: a
-//!    survivor batch of the others and a probe of the suspect alone run
-//!    together, and the suspect is ejected only when the survivor landed and
-//!    the probe reproduced the red.
-//! 4. Otherwise the members are bisected in check-in order, then bounded
-//!    cross-half pairs are tried; a pair whose members are each clean alone
-//!    convicts the later check-in as an interaction.
-//! 5. Failures attributed to several suspects, each to one, are judged per
-//!    suspect on its own solo probe.
-//! 6. Before any ejection the incident's breaker counts a fix re-entry's
-//!    round, and escalates instead once the bound is reached.
-//! 7. A P0 unblock is judged against the exact base alone.
-
 use std::collections::{BTreeMap, BTreeSet};
 
-use cairn_db::storage::check_in_risk::NonTrainingReason;
-use cairn_db::storage::merge_queue::{BatchPurpose, EntryWait};
+use cairn_domain::merge_queue::{
+    BatchPurpose, EjectionKind, EntryWait, ExactBaseEvidence, FailureIdentity, FailureKind,
+    NonTrainingReason,
+};
 use serde::{Deserialize, Serialize};
 
-use super::evidence::{ExactBaseEvidence, FailureIdentity, FailureKind};
-use super::ports::EjectionKind;
-
 pub type Identities = BTreeSet<FailureIdentity>;
-
-/// How many cross-half pairs bisection tries before it escalates.
 pub const PAIR_BOUND: usize = 9;
-
-/// A lane as a failure names it: its suite and the platform it ran on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaneRef {
@@ -65,24 +32,17 @@ fn lanes_of<'a>(identities: impl IntoIterator<Item = &'a FailureIdentity>) -> Ve
         .into_iter()
         .collect()
 }
-
-/// Lines `start..=end` of `path` on the member's side of its diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hunk {
     pub path: String,
     pub start: u32,
     pub end: u32,
 }
-
-/// What a member changed against its fork point.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MemberDiff {
-    /// Every path it touched, old and new names.
     pub paths: BTreeSet<String>,
     pub hunks: Vec<Hunk>,
 }
-
-/// A member of the red batch, in check-in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryMember {
     pub entry_id: String,
@@ -90,18 +50,12 @@ pub struct RecoveryMember {
     pub incident_ref: Option<String>,
     pub diff: MemberDiff,
 }
-
-/// Where a recovery child stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildVerdict {
-    /// Still running, or not yet settled.
     Pending,
-    /// Every lane green; a survivor is now publishing.
     Green,
-    /// A survivor that landed.
     Landed,
     Red(Identities),
-    /// A lane did not run to an answer about the code.
     Infrastructure,
 }
 
@@ -119,19 +73,14 @@ pub struct RecoveryIncident {
     pub rounds: i64,
     pub window_started_ms: Option<i64>,
 }
-
-/// Everything recovery reads, from persisted rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryView {
     pub purpose: BatchPurpose,
     pub base_sha: String,
     pub members: Vec<RecoveryMember>,
-    /// What the red batch's lanes failed.
     pub red: Identities,
     pub incident: RecoveryIncident,
     pub children: Vec<RecoveryChild>,
-    /// The exact base's evidence for each red lane; for a P0 unblock, for
-    /// every lane the batch ran.
     pub exact_base: BTreeMap<LaneRef, ExactBaseEvidence>,
 }
 
@@ -141,24 +90,18 @@ pub struct RecoveryPolicy {
     pub breaker_window_ms: i64,
     pub now_ms: i64,
 }
-
-/// What an outcome tells judgment's risk ledger.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RiskVerdict {
-    /// The head was judged on its own suite run.
     SoloSuite {
         passed: bool,
         exact_base_verified: bool,
         failures: Identities,
     },
-    /// The head collides with `partner`: each is clean alone, together red.
     PairwiseCollision {
         partner: String,
     },
     NonTraining(NonTrainingReason),
 }
-
-/// A member the red was matched to, and the failures that matched it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Suspect {
@@ -170,20 +113,14 @@ pub struct Suspect {
 pub struct Ejection {
     pub entry_id: String,
     pub kind: EjectionKind,
-    /// The breaker tripped: the entry leaves with an escalation, not a
-    /// confirmed ejection that opens another fix.
     pub escalated: bool,
     pub failures: Identities,
 }
-
-/// How the red batch ends: these entries ejected, every other entry it still
-/// holds requeued into `wait`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settlement {
     pub unresolved_interaction: bool,
     pub ejected: Vec<Ejection>,
     pub wait: Option<EntryWait>,
-    /// The base a `base_red` wait holds the requeued entries off.
     pub wait_base: Option<String>,
     pub reason: String,
 }
@@ -191,11 +128,9 @@ pub struct Settlement {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryAction {
     SetSuspects(Vec<Suspect>),
-    /// Verify `members` fresh on the parent's base, under its full manifest.
     RunSurvivor {
         members: Vec<String>,
     },
-    /// Run `members` alone on the parent's base, on `lanes` only.
     RunProbe {
         members: Vec<String>,
         lanes: Vec<LaneRef>,
@@ -203,28 +138,22 @@ pub enum RecoveryAction {
     RequestExactBase {
         lane: LaneRef,
     },
-    /// Count one breaker round for this fix re-entry's ejection.
     CountRound {
         entry_id: String,
     },
     Settle(Settlement),
-    /// A P0 unblock lands with its inherited reds; those lanes are never
-    /// promoted as main's verdict.
     Publish {
         tolerated: Vec<LaneRef>,
     },
-    /// Ask a person, with what was tried.
     Escalate {
         reason: String,
         history: Vec<String>,
-        /// The breaker tripped: the incident settles escalated.
         breaker: bool,
     },
     Risk {
         entry_id: String,
         verdict: RiskVerdict,
     },
-    /// Nothing to do until evidence arrives.
     Hold,
 }
 
@@ -239,7 +168,6 @@ struct Judge<'a> {
 }
 
 impl<'a> Judge<'a> {
-    /// The newest child of `purpose` over exactly `members`.
     fn child(&self, purpose: BatchPurpose, members: &[String]) -> Option<&'a RecoveryChild> {
         let mut wanted = members.to_vec();
         wanted.sort();
@@ -249,9 +177,6 @@ impl<'a> Judge<'a> {
             child.purpose == purpose && held == wanted
         })
     }
-
-    /// The probe of `members` on `lanes`: its verdict, or `None` after
-    /// asking for it.
     fn probe(&mut self, members: &[String], lanes: &[LaneRef]) -> Option<&'a ChildVerdict> {
         match self.child(BatchPurpose::RecoveryProbe, members) {
             Some(child) => Some(&child.verdict),
@@ -288,8 +213,6 @@ impl<'a> Judge<'a> {
             verdict,
         });
     }
-
-    /// Requeue every entry the red batch holds, blaming none.
     fn release(
         mut self,
         entries: &[String],
@@ -317,8 +240,6 @@ impl<'a> Judge<'a> {
             .map(|m| m.entry_id.clone())
             .collect()
     }
-
-    /// Rounds spent in the incident's current window.
     fn rounds_in_window(&self) -> i64 {
         let incident = &self.view.incident;
         match incident.window_started_ms {
@@ -328,8 +249,6 @@ impl<'a> Judge<'a> {
             _ => 0,
         }
     }
-
-    /// Eject `convicted`, each with its risk verdict, through the breaker.
     fn convict(
         mut self,
         convicted: Vec<(String, Identities, RiskVerdict)>,
@@ -387,8 +306,6 @@ impl<'a> Judge<'a> {
             )
         })
     }
-
-    /// Convict `convicted` once a survivor of everyone else landed.
     fn convict_retaining(
         self,
         convicted: Vec<(String, Identities, RiskVerdict)>,
@@ -425,8 +342,6 @@ impl<'a> Judge<'a> {
             }
         }
     }
-
-    /// Rule 3: one suspect, its probe and a survivor of everyone else.
     fn suspect(mut self, suspect: &str, signature: &Identities) -> Vec<RecoveryAction> {
         let lanes = lanes_of(signature);
         let others: Vec<String> = self
@@ -486,8 +401,6 @@ impl<'a> Judge<'a> {
             _ => self.hold(),
         }
     }
-
-    /// Rule 4: bisect by check-in order, then bounded cross-half pairs.
     fn bisect(mut self, signature: &Identities) -> Vec<RecoveryAction> {
         let lanes = lanes_of(signature);
         let mut range = self.all_ids();
@@ -588,9 +501,6 @@ impl<'a> Judge<'a> {
         }));
         self.out
     }
-
-    /// A red pair: each member alone decides whether one is the culprit or
-    /// the later check-in is an interaction.
     fn pair(
         mut self,
         earlier: &str,
@@ -630,8 +540,6 @@ impl<'a> Judge<'a> {
             history,
         )
     }
-
-    /// Rule 5: several suspects, each judged on its own solo probe.
     fn suspects(mut self, suspects: &[Suspect]) -> Vec<RecoveryAction> {
         let mut pending = false;
         let mut convicted = Vec::new();
@@ -678,8 +586,6 @@ impl<'a> Judge<'a> {
         }
         self.convict_retaining(convicted, history)
     }
-
-    /// Rule 7: a P0 unblock, judged against the exact base alone.
     fn p0(mut self) -> Vec<RecoveryAction> {
         let Some(member) = self.view.members.first() else {
             return self.hold();
@@ -724,8 +630,6 @@ impl<'a> Judge<'a> {
             }
             return self.hold();
         }
-        // Every red is inherited. It lands only when it fixes something the
-        // base fails.
         let fixes = self.view.exact_base.iter().any(|(lane, evidence)| {
             let ExactBaseEvidence::Strict { failures: base, .. } = evidence else {
                 return false;
@@ -755,8 +659,6 @@ fn verdict_word(verdict: &ChildVerdict, signature: &Identities) -> &'static str 
         _ => "green",
     }
 }
-
-/// Which members' diffs a failure points into.
 fn points_into(identity: &FailureIdentity, member: &RecoveryMember) -> bool {
     let diff = &member.diff;
     match &identity.kind {
@@ -782,10 +684,6 @@ fn points_into(identity: &FailureIdentity, member: &RecoveryMember) -> bool {
         }
     }
 }
-
-/// Whether test `id` names `path`: it contains the path, or one of its
-/// segments is the file's stem (the parent directory's name for a module
-/// root such as `mod.rs` or `tests.rs`).
 fn test_names(id: &str, path: &str) -> bool {
     if id.contains(path) {
         return true;
@@ -805,8 +703,6 @@ fn test_names(id: &str, path: &str) -> bool {
             .split([':', '/', '.', ' '])
             .any(|segment| segment == stem)
 }
-
-/// The members each failure points into.
 pub fn attribute(members: &[RecoveryMember], failures: &Identities) -> Vec<Suspect> {
     members
         .iter()
@@ -823,14 +719,10 @@ pub fn attribute(members: &[RecoveryMember], failures: &Identities) -> Vec<Suspe
         })
         .collect()
 }
-
-/// The incident signature of a failure set: its canonical JSON, sorted.
 pub fn signature(failures: &Identities) -> String {
     serde_json::to_string(&failures.iter().collect::<Vec<_>>())
         .expect("failure identities serialize")
 }
-
-/// The next recovery actions for a red batch.
 pub fn step(view: &RecoveryView, policy: &RecoveryPolicy) -> Vec<RecoveryAction> {
     let judge = Judge {
         view,
@@ -840,7 +732,6 @@ pub fn step(view: &RecoveryView, policy: &RecoveryPolicy) -> Vec<RecoveryAction>
     if view.purpose == BatchPurpose::MainRedFix {
         return judge.p0();
     }
-    // Rule 1: failures the exact base already shows are inherited.
     let mut fresh = Identities::new();
     let mut owed = BTreeSet::new();
     for identity in &view.red {
@@ -885,7 +776,6 @@ pub fn step(view: &RecoveryView, policy: &RecoveryPolicy) -> Vec<RecoveryAction>
         }));
         return judge.out;
     }
-    // Rule 2: a batch of one is its own witness.
     if let [only] = view.members.as_slice() {
         let lanes = lanes_of(&fresh);
         let verdict = RiskVerdict::SoloSuite {
@@ -895,7 +785,6 @@ pub fn step(view: &RecoveryView, policy: &RecoveryPolicy) -> Vec<RecoveryAction>
         };
         return judge.convict(vec![(only.entry_id.clone(), fresh, verdict)], Vec::new());
     }
-    // Rules 3 to 5: attribution.
     let suspects = attribute(&view.members, &fresh);
     judge
         .out

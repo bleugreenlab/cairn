@@ -39,24 +39,14 @@ macro_rules! text_enum {
     };
 }
 
-text_enum!(
-    /// Admission order class. The planner takes P0 unblocks first, then queue
-    /// fixes, then ordinary heads, each oldest first.
-    EntryPriority {
-        P0Unblock => "p0_unblock",
-        QueueFix => "queue_fix",
-        Ordinary => "ordinary",
-    }
-);
+pub use cairn_domain::merge_queue::EntryPriority;
 
-impl EntryPriority {
-    /// Lower is admitted first.
-    pub fn rank(self) -> u8 {
-        match self {
-            Self::P0Unblock => 0,
-            Self::QueueFix => 1,
-            Self::Ordinary => 2,
-        }
+fn parse_entry_priority(text: &str) -> DbResult<EntryPriority> {
+    match text {
+        "p0_unblock" => Ok(EntryPriority::P0Unblock),
+        "queue_fix" => Ok(EntryPriority::QueueFix),
+        "ordinary" => Ok(EntryPriority::Ordinary),
+        other => Err(DbError::Row(format!("unreadable EntryPriority {other:?}"))),
     }
 }
 
@@ -72,12 +62,15 @@ pub struct VerifiedPrecondition {
     pub base_sha: String,
 }
 
-text_enum!(
-    RiskTier {
-        Ordinary => "ordinary",
-        High => "high",
+pub use cairn_domain::merge_queue::RiskTier;
+
+fn parse_risk_tier(text: &str) -> DbResult<RiskTier> {
+    match text {
+        "ordinary" => Ok(RiskTier::Ordinary),
+        "high" => Ok(RiskTier::High),
+        other => Err(DbError::Row(format!("unreadable RiskTier {other:?}"))),
     }
-);
+}
 
 text_enum!(
     /// Where a checked-in head stands. `Queued` and `Batched` are active; at
@@ -111,27 +104,20 @@ text_enum!(
     }
 );
 
-text_enum!(
-    /// The operational wait a queued entry stands in. A wait is never a
-    /// verdict, and never withdraws the entry or its authorization.
-    EntryWait {
-        /// The base-merge policy does not let the queue land.
-        PolicyBlocked => "policy_blocked",
-        /// A platform lane it needs cannot be placed.
-        AwaitingPlatform => "awaiting_platform",
-        /// Its batch's lanes cannot all be placed at once.
-        AwaitingPlacement => "awaiting_placement",
-        /// A live batch holds an identifier rule it touches.
-        IdentifierRules => "identifier_rules",
-        /// Held for the coalescing window to gather a fuller batch.
-        Coalescing => "coalescing",
-        /// Backing off after its batch lost lanes to infrastructure.
-        Infrastructure => "infrastructure",
-        /// Its batch's red is already on the base (`wait_base_sha`); it waits
-        /// for the base to move.
-        BaseRed => "base_red",
+pub use cairn_domain::merge_queue::EntryWait;
+
+fn parse_entry_wait(text: &str) -> DbResult<EntryWait> {
+    match text {
+        "policy_blocked" => Ok(EntryWait::PolicyBlocked),
+        "awaiting_platform" => Ok(EntryWait::AwaitingPlatform),
+        "awaiting_placement" => Ok(EntryWait::AwaitingPlacement),
+        "identifier_rules" => Ok(EntryWait::IdentifierRules),
+        "coalescing" => Ok(EntryWait::Coalescing),
+        "infrastructure" => Ok(EntryWait::Infrastructure),
+        "base_red" => Ok(EntryWait::BaseRed),
+        other => Err(DbError::Row(format!("unreadable EntryWait {other:?}"))),
     }
-);
+}
 
 text_enum!(
     /// Where a recovery incident stands.
@@ -143,35 +129,25 @@ text_enum!(
     }
 );
 
-text_enum!(
-    /// The admission pool a batch runs in. Pool M runs declared fast lanes and
-    /// never waits on Pool H.
-    Pool {
-        M => "m",
-        H => "h",
-    }
-);
+pub use cairn_domain::merge_queue::Pool;
 
-text_enum!(
-    /// What a batch is for.
-    BatchPurpose {
-        /// Checked-in heads assembled on the current tip.
-        Ordinary => "ordinary",
-        /// A subset run to locate a culprit; never a landing verdict.
-        RecoveryProbe => "recovery_probe",
-        /// The members of a red batch left after a suspect is set aside,
-        /// verified fresh before any of them land.
-        Survivor => "survivor",
-        /// A solo fix for a failure already on the base.
-        MainRedFix => "main_red_fix",
+pub fn parse_pool(text: &str) -> DbResult<Pool> {
+    match text {
+        "m" => Ok(Pool::M),
+        "h" => Ok(Pool::H),
+        other => Err(DbError::Row(format!("unreadable Pool {other:?}"))),
     }
-);
+}
 
-impl BatchPurpose {
-    /// Whether the batch is built from members of a parent batch rather than
-    /// from queued entries.
-    pub fn derives_from_parent(self) -> bool {
-        matches!(self, Self::RecoveryProbe | Self::Survivor)
+pub use cairn_domain::merge_queue::BatchPurpose;
+
+fn parse_batch_purpose(text: &str) -> DbResult<BatchPurpose> {
+    match text {
+        "ordinary" => Ok(BatchPurpose::Ordinary),
+        "recovery_probe" => Ok(BatchPurpose::RecoveryProbe),
+        "survivor" => Ok(BatchPurpose::Survivor),
+        "main_red_fix" => Ok(BatchPurpose::MainRedFix),
+        other => Err(DbError::Row(format!("unreadable BatchPurpose {other:?}"))),
     }
 }
 
@@ -338,8 +314,8 @@ fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
         branch: row.text(3)?,
         head_sha: row.text(4)?,
         authorization_ref: row.text(5)?,
-        priority: EntryPriority::parse(&row.text(6)?)?,
-        risk_tier: RiskTier::parse(&row.text(7)?)?,
+        priority: parse_entry_priority(&row.text(6)?)?,
+        risk_tier: parse_risk_tier(&row.text(7)?)?,
         risk_reason: row.opt_text(8)?,
         scope_json: row.opt_text(9)?,
         evaluated_base_sha: row.opt_text(10)?,
@@ -358,7 +334,7 @@ fn map_entry(row: &turso::Row) -> DbResult<QueueEntry> {
         submission_id: row.opt_text(23)?,
         wait: row
             .opt_text(24)?
-            .map(|wait| EntryWait::parse(&wait))
+            .map(|wait| parse_entry_wait(&wait))
             .transpose()?,
         wait_since_ms: row.opt_i64(25)?,
         wait_notified_ms: row.opt_i64(26)?,
@@ -440,8 +416,8 @@ fn map_batch(row: &turso::Row) -> DbResult<QueueBatch> {
     Ok(QueueBatch {
         id: row.text(0)?,
         project_id: row.text(1)?,
-        pool: Pool::parse(&row.text(2)?)?,
-        purpose: BatchPurpose::parse(&row.text(3)?)?,
+        pool: parse_pool(&row.text(2)?)?,
+        purpose: parse_batch_purpose(&row.text(3)?)?,
         parent_batch_id: row.opt_text(4)?,
         incident_ref: row.opt_text(5)?,
         base_sha: row.text(6)?,
@@ -823,7 +799,7 @@ async fn ejection_unwitnessed(
     while let Some(row) = rows.next().await? {
         children.push((
             row.text(0)?,
-            BatchPurpose::parse(&row.text(1)?)?,
+            parse_batch_purpose(&row.text(1)?)?,
             BatchState::parse(&row.text(2)?)?,
         ));
     }

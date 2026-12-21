@@ -565,6 +565,7 @@ const OPEN_LANE_STATES: [&str; 4] = ["accepted", "queued", "granted", "running"]
 
 /// What a batch's lanes came to, once every lane settled.
 struct Settled {
+    observed_candidates: BTreeMap<String, String>,
     verdicts: BTreeMap<String, (Option<String>, LaneVerdict)>,
 }
 
@@ -1203,15 +1204,38 @@ impl<'a> Driver<'a> {
 
     /// The batch's verdicts once every lane settled, else `None`.
     async fn settled(&self, batch: &QueueBatch) -> Result<Option<Settled>, String> {
+        let mut observed_candidates = BTreeMap::new();
         let mut verdicts = BTreeMap::new();
         for (lane, state) in self.lane_states(batch).await? {
             let LaneState::Settled(observation) = state else {
                 return Ok(None);
             };
-            let verdict = lane_verdict(&self.db, observation.as_deref()).await?;
+            let read = match observation.as_deref() {
+                Some(id) => read_observation(&self.db, id).await?,
+                None => None,
+            };
+            let verdict = match read {
+                Some(read) => {
+                    let matches_lane = lane == read.suite
+                        || lane == format!("{}@{}", read.suite, read.row.platform);
+                    if matches_lane {
+                        observed_candidates.insert(lane.clone(), read.row.commit.clone());
+                    }
+                    read.lane_verdict()
+                }
+                None => LaneVerdict::Infrastructure {
+                    reason: match &observation {
+                        Some(id) => format!("observation {id} does not exist"),
+                        None => "the lane recorded no observation".into(),
+                    },
+                },
+            };
             verdicts.insert(lane, (observation, verdict));
         }
-        Ok(Some(Settled { verdicts }))
+        Ok(Some(Settled {
+            observed_candidates,
+            verdicts,
+        }))
     }
 
     async fn can_finish_on_old_base(
@@ -1368,6 +1392,44 @@ impl<'a> Driver<'a> {
                     Some(EntryWait::Infrastructure),
                 )
                 .await?;
+                continue;
+            }
+            if batch.purpose == BatchPurpose::Survivor && settled.red().is_empty() {
+                use cairn_merge_queue_core::settlement::{
+                    survivor_publication, ObservedLane, Publication,
+                };
+                let sealed = batch
+                    .sealed_json
+                    .as_deref()
+                    .and_then(|json| serde_json::from_str::<SealedCandidate>(json).ok());
+                let missing = LaneVerdict::Infrastructure {
+                    reason: "a sealed survivor lane has no observation".into(),
+                };
+                let lanes = sealed
+                    .iter()
+                    .flat_map(|candidate| ports::sealed_lanes(&candidate.scope))
+                    .map(|lane| ObservedLane {
+                        candidate: settled
+                            .observed_candidates
+                            .get(&lane.lane_key)
+                            .map(String::as_str),
+                        verdict: settled
+                            .verdicts
+                            .get(&lane.lane_key)
+                            .map_or(&missing, |(_, verdict)| verdict),
+                    });
+                let candidate = sealed.as_ref().map(|seal| seal.candidate_sha.as_str());
+                match survivor_publication(candidate, lanes) {
+                    Publication::Publish => self.publish(&batch).await?,
+                    Publication::Refuse => {
+                        self.abort_requeue(
+                            &batch,
+                            "refused:survivor lacks candidate-bound green lane evidence",
+                            None,
+                        )
+                        .await?;
+                    }
+                }
                 continue;
             }
             if settled.red().is_empty() {
@@ -1704,9 +1766,14 @@ impl<'a> Driver<'a> {
                 ready.insert(key, is_ready);
             }
         }
-        let candidates: Vec<Candidate<'_>> = in_pool
+        let projected: Vec<_> = in_pool
             .iter()
-            .map(|(entry, scope)| Candidate {
+            .map(|(entry, _)| planner::project(entry))
+            .collect();
+        let candidates: Vec<Candidate<'_>> = projected
+            .iter()
+            .zip(in_pool.iter())
+            .map(|(entry, (_, scope))| Candidate {
                 entry,
                 scope: scope.clone(),
             })
@@ -1785,7 +1852,8 @@ impl<'a> Driver<'a> {
             .as_ref()
             .and_then(|window| window.seconds().ok())
             .map(std::time::Duration::from_secs);
-        let refs: Vec<&QueueEntry> = members.iter().collect();
+        let projected: Vec<_> = members.iter().map(planner::project).collect();
+        let refs: Vec<_> = projected.iter().collect();
         if let Dispatch::HoldUntil(until) =
             planner::dispatch(&admission, &refs, cap, self.now_ms, window)
         {
@@ -2857,119 +2925,89 @@ impl<'a> Driver<'a> {
             })
             .and_then(|child| child.candidate_sha.clone())
             .unwrap_or_else(|| batch.base_sha.clone());
-        let unresolved =
-            settlement.unresolved_interaction && batch.purpose == BatchPurpose::Ordinary;
-        let mut cap = None;
-        let mut floor_reason = None;
-        if unresolved {
-            let persisted = store::batch_cap(&self.db, self.project_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let sizing = self.settings.sizing;
-            let failed = u32::try_from(view.members.len()).unwrap_or(u32::MAX);
-            let next = sizing.next(
-                sizing.current(persisted).min(failed),
-                SizingSignal::DeterministicRed,
-            );
-            if next < failed {
-                cap = Some(i64::from(next));
+        let persisted_cap =
+            if settlement.unresolved_interaction && batch.purpose == BatchPurpose::Ordinary {
+                store::batch_cap(&self.db, self.project_id)
+                    .await
+                    .map_err(|error| error.to_string())?
             } else {
-                floor_reason = Some(format!(
-                    "recovery could not attribute the red interaction in a batch of {failed}; the configured batch floor ({}) prevents a smaller retry",
-                    sizing.floor
-                ));
-            }
-        }
-        let reason = floor_reason.as_ref().unwrap_or(&settlement.reason);
-        let mut ejected: BTreeSet<&str> = settlement
-            .ejected
-            .iter()
-            .map(|ejection| ejection.entry_id.as_str())
-            .collect();
-        let mut outbox = Vec::new();
-        for ejection in &settlement.ejected {
-            let Some(entry) = held.iter().find(|entry| entry.id == ejection.entry_id) else {
-                continue;
+                None
             };
-            let diagnostics = ejection
-                .failures
-                .iter()
-                .map(|failure| {
-                    format!(
-                        "{} on {}: {:?}",
-                        failure.suite, failure.platform, failure.kind
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            if ejection.escalated {
-                let (reason, history) = escalations
-                    .iter()
-                    .find(|(_, _, breaker)| *breaker)
-                    .map(|(reason, history, _)| (reason.clone(), history.clone()))
-                    .unwrap_or_else(|| ("the breaker tripped".into(), Vec::new()));
-                outbox.push(outbox_item(
-                    OutboxKind::Escalation,
-                    keys::escalated(&entry.id, &incident.id),
-                    &entry.id,
-                    &EscalationPayload {
-                        terminal: false,
-                        entry_id: entry.id.clone(),
-                        incident_ref: Some(incident.id.clone()),
-                        reason,
-                        history,
-                    },
-                ));
-            } else {
-                outbox.push(outbox_item(
-                    OutboxKind::ConfirmedEjection,
-                    keys::ejected(&entry.id, &batch.id),
-                    &entry.id,
-                    &EjectionPayload {
-                        entry_id: entry.id.clone(),
-                        ejection: ejection.kind,
-                        landed_sha: witness.clone(),
-                        original_head: entry.head_sha.clone(),
-                        incident_ref: Some(incident.id.clone()),
-                        diagnostics,
-                    },
-                ));
-            }
-        }
-        if floor_reason.is_some() {
-            ejected.extend(held.iter().map(|entry| entry.id.as_str()));
-        }
-        for (reason, history, breaker) in escalations {
-            if *breaker {
-                continue;
-            }
-            let terminal = floor_reason.is_some();
-            for entry in &held {
-                let key = keys::escalated(&entry.id, &incident.id);
-                let key = if terminal {
-                    format!("{key}:terminal")
-                } else {
-                    key
-                };
-                outbox.push(outbox_item(
-                    OutboxKind::Escalation,
-                    key,
-                    &entry.id,
-                    &EscalationPayload {
-                        terminal,
-                        entry_id: entry.id.clone(),
-                        incident_ref: Some(incident.id.clone()),
-                        reason: floor_reason.as_ref().unwrap_or(reason).clone(),
-                        history: history.clone(),
-                    },
-                ));
+        use cairn_merge_queue_core::settlement::{step_settlement, Disposition, SettlementNotice};
+        let step = step_settlement(
+            held.iter().map(|entry| entry.id.as_str()),
+            &settlement,
+            batch.purpose,
+            view.members.len(),
+            persisted_cap,
+            self.settings.sizing,
+            (breaker.escalate, escalations),
+        );
+        let mut outbox = Vec::new();
+        for notice in &step.notices {
+            match notice {
+                SettlementNotice::Confirmed(ejection) => {
+                    let entry = held
+                        .iter()
+                        .find(|entry| entry.id == ejection.entry_id)
+                        .expect("a confirmed ejection names a held entry");
+                    let diagnostics = ejection
+                        .failures
+                        .iter()
+                        .map(|failure| {
+                            format!(
+                                "{} on {}: {:?}",
+                                failure.suite, failure.platform, failure.kind
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    outbox.push(outbox_item(
+                        OutboxKind::ConfirmedEjection,
+                        keys::ejected(&entry.id, &batch.id),
+                        &entry.id,
+                        &EjectionPayload {
+                            entry_id: entry.id.clone(),
+                            ejection: ejection.kind,
+                            landed_sha: witness.clone(),
+                            original_head: entry.head_sha.clone(),
+                            incident_ref: Some(incident.id.clone()),
+                            diagnostics,
+                        },
+                    ));
+                }
+                SettlementNotice::Escalate {
+                    entry_id,
+                    terminal,
+                    reason,
+                    history,
+                } => {
+                    let key = keys::escalated(entry_id, &incident.id);
+                    let key = if *terminal {
+                        format!("{key}:terminal")
+                    } else {
+                        key
+                    };
+                    outbox.push(outbox_item(
+                        OutboxKind::Escalation,
+                        key,
+                        entry_id,
+                        &EscalationPayload {
+                            terminal: *terminal,
+                            entry_id: entry_id.to_string(),
+                            incident_ref: Some(incident.id.clone()),
+                            reason: reason.clone(),
+                            history: history.to_vec(),
+                        },
+                    ));
+                }
             }
         }
         for (entry_id, verdict) in risks {
             outbox.push(self.risk_item(entry_id, &batch.id, verdict, &view.red));
         }
         outbox.extend(breaker.notices);
-        let ejected_ids: Vec<String> = ejected.iter().map(|id| id.to_string()).collect();
+        let ejected_ids: Vec<String> = step.attached.iter().map(|id| id.to_string()).collect();
         // The breaker's count, escalation and the ejected entries' incident
         // commit with the decision, so a lost or replayed decision charges
         // nothing twice.
@@ -2977,13 +3015,13 @@ impl<'a> Driver<'a> {
             incident_id: incident.id.clone(),
             rounds: breaker.rounds,
             window_ms: self.breaker_window_ms(),
-            escalate: breaker.escalate || floor_reason.is_some(),
+            escalate: step.incident_escalated,
             attach: ejected_ids.clone(),
         };
-        let to = if ejected.is_empty() || floor_reason.is_some() {
-            BatchState::Aborted
-        } else {
+        let to = if step.batch_ejected {
             BatchState::Ejected
+        } else {
+            BatchState::Aborted
         };
         let applied = self
             .transition_with_cap(
@@ -2992,25 +3030,24 @@ impl<'a> Driver<'a> {
                     expected_generation: batch.claim_generation,
                     to,
                     wait: None,
-                    reason: Some(reason.clone()),
-                    entries: held
+                    reason: Some(step.reason.clone()),
+                    entries: step
+                        .entries
                         .iter()
-                        .map(|entry| {
-                            let disposition = if floor_reason.is_some() {
-                                EntryDisposition::Escalated
-                            } else if ejected.contains(entry.id.as_str()) {
-                                EntryDisposition::Ejected
-                            } else {
-                                EntryDisposition::Requeued
+                        .map(|(id, disposition)| {
+                            let disposition = match disposition {
+                                Disposition::Park => EntryDisposition::Escalated,
+                                Disposition::Eject => EntryDisposition::Ejected,
+                                Disposition::Requeue => EntryDisposition::Requeued,
                             };
-                            (entry.id.clone(), disposition)
+                            (id.to_string(), disposition)
                         })
                         .collect(),
                     outbox,
                     incident: Some(incident_update),
                     now_ms: self.now_ms,
                 },
-                cap,
+                step.cap,
             )
             .await?;
         if !applied {
@@ -3020,21 +3057,15 @@ impl<'a> Driver<'a> {
             for entry_id in &ejected_ids {
                 self.effect(Effect::Ejected {
                     entry_id: entry_id.clone(),
-                    reason: reason.clone(),
+                    reason: step.reason.clone(),
                 });
             }
-            if batch.purpose == BatchPurpose::Ordinary && !unresolved {
+            if step.shrink_after_fence {
                 self.size(SizingSignal::DeterministicRed).await?;
             }
         }
-        if settlement.wait.is_some() {
-            for entry in held
-                .iter()
-                .filter(|entry| !ejected.contains(entry.id.as_str()))
-            {
-                self.set_wait(&entry.id, settlement.wait, settlement.wait_base.as_deref())
-                    .await?;
-            }
+        for (entry_id, wait, base) in step.waits {
+            self.set_wait(entry_id, Some(wait), base).await?;
         }
         // A probe still running proves nothing once its parent settled.
         for child in children {

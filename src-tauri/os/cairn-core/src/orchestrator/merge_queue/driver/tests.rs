@@ -144,7 +144,7 @@ async fn legacy_scope_is_reclassified_persisted_and_planned_solo() {
     let (current, scope) = planning_entry(before, scope);
     assert_eq!(current.risk_tier, RiskTier::High);
     assert_eq!(
-        planner::solo_reason(&current, &scope),
+        planner::solo_reason(&planner::project(&current), &scope),
         Some(planner::SoloReason::HighRisk)
     );
 }

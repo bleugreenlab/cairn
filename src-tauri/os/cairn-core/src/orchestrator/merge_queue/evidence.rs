@@ -8,77 +8,13 @@
 
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
-
 use crate::execution::check_parsers::is_test_runner_parser;
 use crate::execution::checks::StoredCompileEvidence;
 use crate::execution::checks_main::{self, CadenceRow, CadenceVerdict, TestOutcome};
 use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::RowExt;
 
-/// One failure a lane observed.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FailureIdentity {
-    pub suite: String,
-    pub platform: String,
-    pub kind: FailureKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum FailureKind {
-    /// A test, by its stable id.
-    Test {
-        id: String,
-    },
-    /// A compile error: the crate, its error code, and the primary span
-    /// (`path:line`; rustc's structured record keeps no column).
-    Compile {
-        #[serde(rename = "crate")]
-        krate: String,
-        code: Option<String>,
-        primary_span: Option<String>,
-    },
-    Lint {
-        id: String,
-    },
-    Audit {
-        id: String,
-    },
-}
-
-/// A lane's settled verdict, as the queue acts on it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LaneVerdict {
-    /// Complete, and nothing failed or needed a retry.
-    StrictGreen,
-    /// Complete and green, with tests that passed only on a retry or are
-    /// marked flaky. Still a landing verdict; never a sizing signal.
-    FlakyGreen { retried_tests: BTreeSet<String> },
-    /// The candidate failed these.
-    Red { failures: BTreeSet<FailureIdentity> },
-    /// The lane did not run to an answer about the code: no observation, an
-    /// infrastructure failure, an incomplete run. Never red.
-    Infrastructure { reason: String },
-}
-
-/// What the exact base's own observations say of one lane, for a P0
-/// unblock. Only a strict whole-suite row at exactly the base answers; nothing
-/// else is reused as the base's verdict.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExactBaseEvidence {
-    /// A complete, full-selection row at the base under the same contract and
-    /// environment, with the failures it observed (empty when it was green).
-    Strict {
-        observation_id: String,
-        failures: BTreeSet<FailureIdentity>,
-    },
-    /// Nothing ran at the base for this lane: an exact-base run is owed.
-    Absent,
-    /// Something ran, but cannot stand as the base's strict verdict.
-    Unusable { reason: String },
-}
+pub use cairn_domain::merge_queue::{ExactBaseEvidence, FailureIdentity, FailureKind, LaneVerdict};
 
 /// One stored observation as the queue reads it: main's own row
 /// ([`checks_main::load_row`]) with the columns that row leaves out.

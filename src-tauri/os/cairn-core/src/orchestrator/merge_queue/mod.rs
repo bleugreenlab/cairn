@@ -23,7 +23,7 @@ pub mod ingress;
 pub mod planner;
 pub mod policy;
 pub mod ports;
-pub mod recovery;
+pub use cairn_merge_queue_core::recovery;
 pub mod regenerator;
 pub mod repair;
 pub mod scope;

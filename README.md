@@ -27,6 +27,7 @@ the dependency versions Cairn ships.
 | `cairn-attention` | Durable agent attention, wake subscriptions, and delivery policy |
 | `cairn-db` | Database records, domain conversions, and Turso + Tantivy storage |
 | `cairn-domain` | Domain values, serialization, and pure transformations |
+| `cairn-merge-queue-core` | Pure merge queue decisions |
 | `cairn-config` | Configuration files, defaults, validation, and preset resolution |
 | `cairn-packs` | Pack schemas, ownership, and filesystem installation |
 | `cairn-channels` | Channel message contracts and Telegram/Discord transport adapters |

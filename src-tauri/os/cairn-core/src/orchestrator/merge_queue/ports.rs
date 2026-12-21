@@ -199,23 +199,7 @@ impl QueueOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EjectionKind {
-    CodeFailure,
-    MergeConflict,
-    BaseMoved,
-}
-
-impl EjectionKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::CodeFailure => "code_failure",
-            Self::MergeConflict => "merge_conflict",
-            Self::BaseMoved => "base_moved",
-        }
-    }
-}
+pub use cairn_domain::merge_queue::EjectionKind;
 
 /// The harness's receiver of queue outcomes. Delivery must be idempotent per
 /// `(entry_id, outcome.key())`.

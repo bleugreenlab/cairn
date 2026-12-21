@@ -1101,6 +1101,33 @@ async fn a_survivor_that_lands_first_lets_its_parent_finish_on_the_old_base() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
+async fn a_survivor_cannot_land_on_another_candidates_green_observation() {
+    let Some(bin) = jj_bin() else { return };
+    let (fx, scripted) = fixture(&bin).await;
+    let (_a, _b, _parent, survivor, _probe) = red_pair(&fx, &scripted).await;
+    let base = origin_main(&fx);
+    let lanes: Vec<String> =
+        scripted.with(|script| script.lanes[&survivor.id].keys().cloned().collect());
+    assert!(!lanes.is_empty());
+    for lane in lanes {
+        let observation = format!("wrong-candidate-{lane}");
+        testing::record_observation(db(&fx), PROJECT, &observation, &base, &lane, &[]).await;
+        scripted.settle(&survivor.id, &lane, "succeeded", Some(&observation));
+    }
+    tick(&fx, 3_000).await;
+    assert_eq!(origin_main(&fx), base);
+    assert_eq!(
+        queue::get_batch(db(&fx), &survivor.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        queue::BatchState::Aborted
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
 async fn a_probe_that_reproduces_first_waits_for_the_survivor_to_land() {
     let Some(bin) = jj_bin() else { return };
     let (fx, scripted) = fixture(&bin).await;

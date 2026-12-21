@@ -26,6 +26,7 @@ members = [
   "os/cairn-llm-wire",
   "os/cairn-mcp",
   "os/cairn-mcp-server",
+  "os/cairn-merge-queue-core",
   "os/cairn-models",
   "os/cairn-models-types",
   "os/cairn-object-serve",

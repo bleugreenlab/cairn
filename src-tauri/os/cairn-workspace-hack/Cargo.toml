@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: fc65f3c3d856241c85c8c1114d05577012df2b3ab5ff89a031c7dd0cb4d78b38
+# inputs-fingerprint: 0dc8d5f9d658d2e96a7392f0d73768408a7c4476a7343b7a04c41753d19fe820
 
 [package]
 name = "cairn-workspace-hack"
@@ -75,6 +75,7 @@ cairn-vcs = { path = "../cairn-vcs", optional = true, default-features = false }
 cairn-workflow = { path = "../cairn-workflow", optional = true, default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+ahash = { version = "=0.8.12", default-features = true, features = ["getrandom", "runtime-rng", "serde", "std"] }
 aho-corasick = { version = "=1.1.4", default-features = true, features = ["perf-literal", "std"] }
 arrayvec = { version = "=0.7.7", default-features = true, features = ["serde", "std"] }
 axum = { version = "=0.8.8", default-features = true, features = ["form", "http1", "json", "matched-path", "original-uri", "query", "tokio", "tower-log", "tracing", "ws"] }
@@ -139,11 +140,8 @@ parking_lot = { version = "=0.12.5", default-features = true, features = ["arc_l
 percent-encoding = { version = "=2.3.2", default-features = true, features = ["alloc", "std"] }
 phf_shared = { version = "=0.13.1", default-features = true, features = ["std"] }
 potential_utf = { version = "=0.1.5", default-features = false, features = ["alloc", "writeable", "zerovec"] }
-ppv-lite86 = { version = "=0.2.21", default-features = false, features = ["simd", "std"] }
 process-wrap = { version = "=10.0.1", default-features = true, features = ["creation-flags", "job-object", "kill-on-drop", "process-group", "process-session", "tokio1", "tracing"] }
 quick-xml = { version = "=0.38.4", default-features = true, features = ["serde", "serialize"] }
-rand = { version = "=0.9.2", default-features = true, features = ["alloc", "os_rng", "small_rng", "std", "std_rng", "thread_rng"] }
-rand_chacha = { version = "=0.9.0", default-features = false, features = ["std"] }
 rand_core = { version = "=0.6.4", default-features = false, features = ["alloc", "getrandom", "std"] }
 regex-automata = { version = "=0.4.16", default-features = true, features = ["alloc", "dfa", "dfa-build", "dfa-onepass", "dfa-search", "hybrid", "meta", "nfa", "nfa-backtrack", "nfa-pikevm", "nfa-thompson", "perf", "perf-inline", "perf-literal", "perf-literal-multisubstring", "perf-literal-substring", "std", "syntax", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment", "unicode-word-boundary"] }
 regex-syntax = { version = "=0.8.11", default-features = true, features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
