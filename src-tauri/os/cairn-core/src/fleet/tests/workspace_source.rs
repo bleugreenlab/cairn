@@ -388,8 +388,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         )
         .unwrap();
 
-    // Real dispatch preparation carries the store's setup, not the tree's, with
-    // the checkout still the population root.
+    // Real dispatch preparation carries the store's setup, not the tree's.
     let pool = Fleet::default();
     let mut request = colocated_request("ws", &checkout, &commit);
     let prepared = pool
@@ -413,10 +412,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         spawned <= 2,
         "warm dispatch preparation spawned {spawned} store git processes"
     );
-    assert_eq!(
-        config.population_source_root.as_deref(),
-        Some(checkout.to_str().unwrap())
-    );
+    assert_eq!(config.population_source_root, None);
 
     assert_store_check_contract(&orch, "ws", &checkout, &commit).await;
     let (recipes, workflows, services) = listed_ids(&orch, "ws").await;
@@ -529,10 +525,7 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
         prepared.executor_config.setup_commands,
         policy.setup_commands
     );
-    assert_eq!(
-        prepared.executor_config.population_source_root.as_deref(),
-        checkout.to_str()
-    );
+    assert_eq!(prepared.executor_config.population_source_root, None);
     assert!(request
         .project_requirements
         .capabilities

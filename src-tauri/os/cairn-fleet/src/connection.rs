@@ -1659,6 +1659,14 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     pub fn colocated_supervision(&self) -> cairn_common::executor_protocol::ColocatedSupervision {
         self.colocated_supervision.lock().unwrap().clone()
     }
+    pub fn require_colocated_managed_custody(&self) {
+        self.colocated_managed_custody
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn colocated_requires_managed_custody(&self) -> bool {
+        self.colocated_managed_custody
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     pub fn expect_colocated_supervision(&self, nonce: String) {
         *self.expected_colocated_nonce.lock().unwrap() = Some(nonce);
     }

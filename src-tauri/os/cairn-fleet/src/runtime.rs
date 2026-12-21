@@ -139,6 +139,7 @@ pub struct FleetRuntime<const START_OPEN: bool, H = ()> {
     pub link_absence_since: Arc<Mutex<HashMap<String, u64>>>,
     /// Whether the colocated executor has attached in this runner's life.
     pub colocated_attached_once: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) colocated_managed_custody: Arc<std::sync::atomic::AtomicBool>,
     /// When the runner last bounced a link for publishing frozen facts.
     ///
     /// Facts freezing on several machines within one window is the specimen
@@ -296,6 +297,7 @@ impl<const START_OPEN: bool, H> Default for FleetRuntime<START_OPEN, H> {
             colocated_population_projects: Default::default(),
             link_absence_since: Default::default(),
             colocated_attached_once: Default::default(),
+            colocated_managed_custody: Default::default(),
             last_telemetry_bounce_unix_ms: Default::default(),
             resident_relays: Default::default(),
             runner_contexts: Default::default(),

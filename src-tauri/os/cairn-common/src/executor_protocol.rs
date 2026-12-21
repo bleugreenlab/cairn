@@ -12645,6 +12645,11 @@ pub struct LearnedResourceEstimate {
 /// process results; ordinary executors and older peers use the same messages
 /// and need no new interpretation of them.
 ///
+/// A colocated residency acquisition names the repository it was submitted
+/// with; the runner sends managed objects to the colocated executor only when
+/// its supervisor declared it contained. Both locators already cross the wire
+/// to every peer, so an older executor receives only messages it already reads.
+///
 /// No protocol bump: placement simulation counts the existing retired features
 /// and replays test captures at the supported floor. The Linux membership
 /// parser returns the same value, so an older peer sees the same messages and behavior.
