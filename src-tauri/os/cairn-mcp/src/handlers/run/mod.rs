@@ -10171,6 +10171,7 @@ pub(crate) mod host_batch_tests {
         assert!(orch.fleet.snapshot().queued_requests.is_empty());
     }
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(job_home_occupancy)]
     async fn real_placement_cancel_during_residency_acquisition_retracts_the_home() {
         use cairn_common::executor_protocol::{ExecutorMessage, ResidencyHolder};
         let orch = env().await;
@@ -10226,6 +10227,7 @@ pub(crate) mod host_batch_tests {
         assert!(orch.fleet.claimed_executor_of(&home_request).is_none());
     }
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(job_home_occupancy)]
     async fn real_placement_cancel_during_capacity_hold_does_not_retry() {
         use cairn_common::executor_protocol::{
             AdmissionRejectionReason, CellUnavailableReason, ExecutorMessage, ResidencyFailureKind,
@@ -10301,6 +10303,7 @@ pub(crate) mod host_batch_tests {
         assert!(orch.fleet.snapshot().queued_requests.is_empty());
     }
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(job_home_occupancy)]
     async fn a_batch_whose_home_machine_is_gone_runs_on_a_machine_with_room_without_rejoining() {
         use cairn_common::executor_protocol::{CellUnavailableReason, ExecutorMessage};
         let orch = env().await;
@@ -10415,6 +10418,7 @@ pub(crate) mod host_batch_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(job_home_occupancy)]
     async fn a_batch_waiting_on_a_gone_home_moves_to_a_machine_that_attaches() {
         use cairn_common::executor_protocol::{CellUnavailableReason, ExecutorMessage};
         let orch = env().await;
@@ -10502,6 +10506,7 @@ pub(crate) mod host_batch_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(job_home_occupancy)]
     async fn a_batch_waiting_away_from_a_gone_home_rejoins_it_when_it_returns_first() {
         use cairn_common::executor_protocol::{
             CellUnavailableReason, ExecutorMessage, ResidencyOperation, ResidencyResult,
@@ -10681,6 +10686,7 @@ pub(crate) mod host_batch_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(job_home_occupancy)]
     async fn a_batch_refused_on_a_superseded_residency_runs_under_the_current_one() {
         use cairn_common::executor_protocol::{
             CellUnavailableReason, ExecutorMessage, ResidencyOperation, ResidencyResult,
