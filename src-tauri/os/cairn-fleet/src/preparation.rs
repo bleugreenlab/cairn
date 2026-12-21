@@ -620,8 +620,9 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 project_key,
                 default_timeout_seconds: config.default_timeout_seconds,
                 setup_commands: project_policy.setup_commands,
+                population_source_root: (!project_policy.populate.is_empty())
+                    .then(|| project_path.to_string()),
                 populate: project_policy.populate,
-                population_source_root: Some(project_path.to_string()),
             },
             object_plane: host.object_plane(),
             db: host.local_database(),

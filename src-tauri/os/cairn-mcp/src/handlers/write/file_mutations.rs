@@ -899,6 +899,15 @@ fn resolve_mutation_target(
     normalized_target: &str,
     allow_escape: bool,
 ) -> Result<(std::path::PathBuf, bool), String> {
+    use crate::benchmark_containment as policy;
+    if policy::configured() == policy::Mode::Project
+        && !worktree
+            .to_str()
+            .and_then(policy::configured_root)
+            .is_some_and(|root| policy::file_allowed(&root, normalized_target, true))
+    {
+        return Err(policy::REFUSAL.to_string());
+    }
     if !normalized_target
         .strip_prefix("file:")
         .is_some_and(|path| std::path::Path::new(path).is_absolute())

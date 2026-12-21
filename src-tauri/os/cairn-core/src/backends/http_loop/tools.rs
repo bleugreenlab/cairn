@@ -158,7 +158,7 @@ pub(super) fn model_callback_request(
         tool,
         payload,
         tool_use_id: Some(tool_call.id.clone()),
-        origin: None,
+        origin: Some(cairn_common::protocol::DispatchOrigin::InProcessModel),
     }
 }
 

@@ -167,6 +167,15 @@ fn every_verb_the_loop_dispatches_is_stamped_model_facing() {
         assert_eq!(request.tool, tool, "{verb}");
         assert_eq!(request.run_id.as_deref(), Some("run-1"));
         assert_eq!(request.cwd, "/work");
+        assert_eq!(
+            request.origin,
+            Some(cairn_common::protocol::DispatchOrigin::InProcessModel)
+        );
+        let wire = serde_json::to_value(&request).unwrap();
+        let decoded: cairn_common::protocol::CallbackRequest =
+            serde_json::from_value(wire).unwrap();
+        assert!(decoded.is_model_facing());
+        assert!(decoded.origin.is_none());
         assert_eq!(request.tool_use_id.as_deref(), Some("call-1"));
     }
 }

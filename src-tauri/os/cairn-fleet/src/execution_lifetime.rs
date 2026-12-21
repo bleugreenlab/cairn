@@ -12,7 +12,9 @@ use cairn_common::executor_protocol::{
     MaterializationReadFailureKind, MaterializationReadResult, ResidencyFailureKind,
     ResidencyResult,
 };
-use cairn_common::executor_protocol::{ResidencyHolder, RESIDENCY_ACQUIRE_ATTEMPT_ID};
+use cairn_common::executor_protocol::{
+    RepositoryLocator, ResidencyHolder, RESIDENCY_ACQUIRE_ATTEMPT_ID,
+};
 use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 use std::collections::HashSet;
 use std::{
@@ -4304,7 +4306,7 @@ pub fn authorize_command_objects(
     request: &cairn_common::executor_protocol::CellRequest,
     batch: Option<&cairn_common::executor_protocol::ProcessBatch>,
 ) -> Option<String> {
-    if !selected.colocated {
+    if matches!(request.repository, RepositoryLocator::ManagedObjects { .. }) {
         object_plane.authorize_request(request, &selected.executor_id, selected.generation);
     }
     if let Some(grant) = batch.and_then(|batch| batch.node_scratch.as_ref()) {
@@ -4329,9 +4331,7 @@ pub fn revoke_command_objects(
     key: &RequestIdentity,
     generation: u64,
 ) {
-    if !selected.colocated {
-        object_plane.revoke_request(&key.0, &key.1, &selected.executor_id, generation);
-    }
+    object_plane.revoke_request(&key.0, &key.1, &selected.executor_id, generation);
 }
 
 use crate::placement_dispatch::{
@@ -4347,6 +4347,54 @@ pub struct ClaimedCommand<'a, const START_OPEN: bool, H> {
     pub profile_context: crate::resource_profiles::ProfileContext,
     pub claimed_above_ceiling: Option<AboveMemoryCeiling>,
     pub shared_grant: PendingSharedGrant<'a, START_OPEN, H>,
+}
+
+fn command_offer_repository(
+    repository: RepositoryLocator,
+    resident: Option<&RepositoryLocator>,
+    colocated: bool,
+) -> RepositoryLocator {
+    if colocated {
+        return match resident {
+            Some(resident @ RepositoryLocator::ManagedObjects { .. })
+                if resident.identity() == repository.identity() =>
+            {
+                resident.clone()
+            }
+            _ => repository,
+        };
+    }
+    let identity = repository.identity();
+    RepositoryLocator::ManagedObjects {
+        project_id: identity.project_id,
+        repository_id: identity.repository_id,
+        object_format: identity.object_format,
+    }
+}
+
+#[test]
+fn command_offer_preserves_managed_custody_for_colocated_residency() {
+    let local = RepositoryLocator::ColocatedPath {
+        project_id: "project".into(),
+        repository_id: "repository".into(),
+        absolute_path: "/workspace".into(),
+    };
+    let managed = command_offer_repository(local.clone(), None, false);
+    assert!(matches!(managed, RepositoryLocator::ManagedObjects { .. }));
+    assert_eq!(
+        command_offer_repository(local.clone(), Some(&managed), true),
+        managed
+    );
+    let unrelated = RepositoryLocator::ManagedObjects {
+        project_id: "unrelated".into(),
+        repository_id: "repository".into(),
+        object_format: managed.identity().object_format,
+    };
+    assert_eq!(
+        command_offer_repository(local.clone(), Some(&unrelated), true),
+        local
+    );
+    assert_eq!(command_offer_repository(local.clone(), None, true), local);
 }
 
 struct CommandAttempt<'a, J> {
@@ -4373,9 +4421,7 @@ impl<'a, const START_OPEN: bool, H> EntryDropGuard<'a, START_OPEN, H> {
             join_host,
         } = attempt;
         use crate::host::GRANT_BINDING_BUDGET;
-        use cairn_common::executor_protocol::{
-            ObjectTransferCoordinate, PlacementOutcome, RepositoryLocator,
-        };
+        use cairn_common::executor_protocol::{ObjectTransferCoordinate, PlacementOutcome};
         let runtime = self.runtime;
         let entry_id = self.entry_id.clone();
         let mut deliveries = None;
@@ -4459,13 +4505,28 @@ impl<'a, const START_OPEN: bool, H> EntryDropGuard<'a, START_OPEN, H> {
                 attempt_request.learned_estimate = resolved.learned_estimate;
             }
             attempt_request.resource_reservation.admission = admission;
-            if !selected.colocated {
-                let identity = attempt_request.repository.identity();
-                attempt_request.repository = RepositoryLocator::ManagedObjects {
-                    project_id: identity.project_id,
-                    repository_id: identity.repository_id,
-                    object_format: identity.object_format,
-                };
+            let resident = attempt_batch
+                .as_ref()
+                .and_then(|batch| batch.execution_residency.as_ref())
+                .and_then(|fence| {
+                    runtime
+                        .routed_cell(&selected.executor_id, &fence.holder)
+                        .filter(|cell| {
+                            cell.selected.generation == selected.generation
+                                && cell.cell_epoch == fence.cell_epoch
+                                && cell.residency.incarnation_id == fence.incarnation_id
+                        })
+                        .map(|cell| cell.residency.repository)
+                });
+            attempt_request.repository = command_offer_repository(
+                attempt_request.repository,
+                resident.as_ref(),
+                selected.colocated,
+            );
+            if matches!(
+                attempt_request.repository,
+                RepositoryLocator::ManagedObjects { .. }
+            ) {
                 if let PlacementOutcome::Selected(selection) = &mut decision.outcome {
                     selection.object_transfer = Some(ObjectTransferCoordinate {
                         repository: attempt_request.repository.identity(),

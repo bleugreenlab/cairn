@@ -823,7 +823,7 @@ fn build_candidate_pack(
 ) -> Result<(tempfile::TempDir, PathBuf), BoundedPackError> {
     let dir = scratch_tempdir(scratch, ".candidate-")
         .map_err(|e| BoundedPackError::Failed(format!("creating pack scratch under {e}")))?;
-    let base = dir.path().join("candidate");
+    let pack = dir.path().join("candidate.pack");
     let mut input = String::with_capacity(batch.len() * (SHA1_HEX_LEN + 2));
     for object in batch {
         input.push_str(&object.oid);
@@ -834,19 +834,17 @@ fn build_candidate_pack(
         input.push('\n');
     }
     let mut command = cairn_common::spawn::command("git");
-    command
-        .current_dir(repository)
-        .args([
-            "pack-objects",
-            "--quiet",
-            TRANSPORT_DELTA_WINDOW,
-            TRANSPORT_DELTA_DEPTH,
-        ])
-        .arg(&base);
-    let checksum = run_child(
+    command.current_dir(repository).args([
+        "pack-objects",
+        "--quiet",
+        TRANSPORT_DELTA_WINDOW,
+        TRANSPORT_DELTA_DEPTH,
+        "--stdout",
+    ]);
+    run_child(
         command,
         ChildInput::Bytes(input.as_bytes()),
-        ChildOutput::Captured,
+        ChildOutput::File(&pack),
         "git pack-objects",
         Some(cancel),
     )
@@ -854,10 +852,6 @@ fn build_candidate_pack(
         ChildError::Cancelled => cancelled(),
         ChildError::Failed(e) => BoundedPackError::Failed(format!("building a pack: {e}")),
     })?;
-    let checksum = String::from_utf8_lossy(&checksum);
-    let checksum = checksum.trim();
-    validate_oid(checksum).map_err(BoundedPackError::Failed)?;
-    let pack = dir.path().join(format!("candidate-{checksum}.pack"));
     Ok((dir, pack))
 }
 

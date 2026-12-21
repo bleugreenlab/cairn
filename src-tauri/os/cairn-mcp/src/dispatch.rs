@@ -253,10 +253,88 @@ async fn admit_resolved_invocation<'a>(
     Ok(checked)
 }
 
+fn benchmark_model_origin(origin: Option<&cairn_common::protocol::DispatchOrigin>) -> bool {
+    use cairn_common::protocol::DispatchOrigin;
+    matches!(
+        origin,
+        Some(DispatchOrigin::InProcessModel | DispatchOrigin::VerifiedRunLineage)
+    )
+}
+
+fn benchmark_model_request(
+    request: &cairn_core::internal::callback::types::McpCallbackRequest,
+) -> bool {
+    benchmark_model_origin(request.origin.as_ref()) && request.is_model_facing()
+}
+
+async fn benchmark_projection(
+    orch: &cairn_core::internal::orchestrator::Orchestrator,
+    request: &cairn_core::internal::callback::types::McpCallbackRequest,
+) -> Result<Option<String>, ()> {
+    use crate::benchmark_containment::{self as policy, Mode};
+    use cairn_core::internal::authorization::fence::{resolve_run_fence, RunFenceResolution};
+    use cairn_core_base::run_context::{lookup_run_routed, project_path};
+    match policy::configured() {
+        Mode::Default => return Ok(None),
+        Mode::Closed => return Err(()),
+        Mode::Project => {}
+    }
+    if !benchmark_model_request(request) {
+        return Err(());
+    }
+    let (run, db) = lookup_run_routed(&orch.db, request).await.map_err(|_| ())?;
+    if !policy::matches_job_scratch(
+        &request.cwd,
+        &cairn_core::scratch::job_scratch_dir(&run.job_id),
+    ) {
+        return Err(());
+    }
+    let project = project_path(&db, &run.project_id)
+        .await
+        .map_err(|_| ())?
+        .ok_or(())?;
+    let root = policy::configured_root(&project).ok_or(())?;
+    if root.as_os_str() != std::ffi::OsStr::new(&project)
+        || !policy::store_allowed(&orch.config_dir, &root)
+        || !policy::allows(&root, &request.tool, &request.payload)
+        || (request.tool == "run" && policy::executor_id().is_none())
+        || !matches!(
+            resolve_run_fence(orch, request).await,
+            RunFenceResolution::Resolved(id, cairn_core::models::Fence::Deny) if id == run.run_id
+        )
+    {
+        return Err(());
+    }
+    // WHY: shell placement owns its checkout; only direct file tools use the logical projection.
+    Ok((request.tool != "run").then_some(project))
+}
+
 async fn serve_tool(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
 ) -> ObservedSafe<DispatchOutput> {
+    let project = match benchmark_projection(orch, request).await {
+        Ok(project) => project,
+        Err(()) => {
+            return ObservedSafe::observe(
+                DispatchOutput::refused(
+                    crate::benchmark_containment::REFUSAL.to_string(),
+                    cairn_common::protocol::RefusalClass::OutOfScope,
+                ),
+                Crossing::FinalResponse,
+            );
+        }
+    };
+    let projected = benchmark_model_origin(request.origin.as_ref()).then(|| {
+        let mut projected = request.clone();
+        if let Some(cwd) = project {
+            projected.cwd = cwd;
+        }
+        // WHY: Verified model provenance is for containment admission, not downstream authority.
+        projected.origin = None;
+        projected
+    });
+    let request = projected.as_ref().unwrap_or(request);
     if let Some(refusal) =
         cairn_core::internal::callback::api_client::refuse_call(orch, request).await
     {
@@ -975,6 +1053,26 @@ mod tests {
     use cairn_core::internal::callback::reminders::testing::{
         orch_with_tracked_turn, terminal_read_request,
     };
+
+    #[test]
+    fn benchmark_dispatch_requires_verified_model_provenance() {
+        use cairn_common::protocol::{
+            CallbackRequest, DispatchOrigin, CALLBACK_ORIGIN_KEY, MODEL_FACING_ORIGIN,
+        };
+        let mut request = terminal_read_request("run-1", serde_json::json!(["file:README.md"]));
+        request.payload[CALLBACK_ORIGIN_KEY] = serde_json::json!(MODEL_FACING_ORIGIN);
+        request.origin = None;
+        assert!(!benchmark_model_request(&request));
+        request.origin = Some(DispatchOrigin::UnverifiedLocal);
+        assert!(!benchmark_model_request(&request));
+        request.origin = Some(DispatchOrigin::VerifiedRunLineage);
+        assert!(benchmark_model_request(&request));
+        let rebound: CallbackRequest =
+            serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+        assert!(!benchmark_model_request(&rebound));
+        request.payload = serde_json::json!({});
+        assert!(!benchmark_model_request(&request));
+    }
 
     #[test]
     fn cell_delivery_elides_text_without_losing_images_or_failure_status() {

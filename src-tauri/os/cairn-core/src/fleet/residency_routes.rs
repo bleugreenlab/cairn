@@ -493,24 +493,16 @@ impl Fleet {
                 }
             };
             let mut shared_grant = self.hold_shared_grant(shared_charge_id);
-            // Each attempt starts from the submitted coordinate. A remote
-            // decline must not erase a colocated path for the next candidate.
             let mut acquisition = original.clone();
             let mut attempt_request = placement.clone();
+            acquisition.repository =
+                residency_offer_repository(&placement.repository, selected.colocated);
             attempt_request.repository = acquisition.repository.clone();
-            let needs_objects = !selected.colocated
-                && !matches!(
-                    acquisition.repository,
-                    RepositoryLocator::ScratchOnly { .. }
-                );
+            let needs_objects = matches!(
+                acquisition.repository,
+                RepositoryLocator::ManagedObjects { .. }
+            );
             if needs_objects {
-                let repository = acquisition.repository.identity();
-                acquisition.repository = RepositoryLocator::ManagedObjects {
-                    project_id: repository.project_id,
-                    repository_id: repository.repository_id,
-                    object_format: repository.object_format,
-                };
-                attempt_request.repository = acquisition.repository.clone();
                 if let PlacementOutcome::Selected(selection) = &mut decision.outcome {
                     selection.object_transfer = Some(ObjectTransferCoordinate {
                         repository: attempt_request.repository.identity(),
@@ -768,7 +760,12 @@ impl Fleet {
                 } else {
                     ResidencyRuntimeConfig::NotRequired
                 };
-                if !selected.colocated {
+                if !selected.colocated
+                    || matches!(
+                        residency.repository,
+                        RepositoryLocator::ManagedObjects { .. }
+                    )
+                {
                     if let ResidencyOperation::RefreshCheckout {
                         fence, base_commit, ..
                     } = &operation
@@ -1237,3 +1234,32 @@ use cairn_fleet::execution_lifetime::residency_core_failure;
 use cairn_fleet::residency_store::{
     residency_operation_holder, residency_placement_request, residency_refresh_request,
 };
+
+fn residency_offer_repository(
+    repository: &RepositoryLocator,
+    colocated: bool,
+) -> RepositoryLocator {
+    if colocated || matches!(repository, RepositoryLocator::ScratchOnly { .. }) {
+        return repository.clone();
+    }
+    let identity = repository.identity();
+    RepositoryLocator::ManagedObjects {
+        project_id: identity.project_id,
+        repository_id: identity.repository_id,
+        object_format: identity.object_format,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn residency_offer_preserves_managed_custody_on_colocated_executor() {
+    let local = RepositoryLocator::ColocatedPath {
+        project_id: "project".into(),
+        repository_id: "repository".into(),
+        absolute_path: "/workspace".into(),
+    };
+    let managed = residency_offer_repository(&local, false);
+    assert!(matches!(managed, RepositoryLocator::ManagedObjects { .. }));
+    assert_eq!(residency_offer_repository(&managed, true), managed);
+    assert_eq!(residency_offer_repository(&local, true), local);
+}

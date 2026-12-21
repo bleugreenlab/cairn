@@ -10,6 +10,7 @@ use futures_util::future::BoxFuture;
 
 #[cfg(test)]
 mod archival_tests;
+mod benchmark_containment;
 pub mod bug_report;
 pub mod channels;
 pub mod dispatch;

@@ -48,6 +48,33 @@ fn executable_name(target: &str) -> &'static str {
     }
 }
 
+pub(super) fn contained_mode() -> bool {
+    std::env::var_os("CAIRN_BENCH_CONTAINMENT").as_deref()
+        == Some(std::ffi::OsStr::new("project-v1"))
+}
+
+pub(super) fn contained_release() -> Option<super::Resolved> {
+    static RELEASE: OnceLock<Option<super::Resolved>> = OnceLock::new();
+    RELEASE
+        .get_or_init(|| {
+            let pin = CLAUDE.embedded();
+            let package = pin.package("linux-x64")?;
+            let path = Path::new("/opt/cairn/runtime/claude");
+            let metadata = path.symlink_metadata().ok()?;
+            if !metadata.is_file()
+                || metadata.len() != package.size
+                || super::sha256_file(path).ok()? != package.sha256
+            {
+                return None;
+            }
+            Some(super::Resolved {
+                path: path.into(),
+                version: pin.version,
+            })
+        })
+        .clone()
+}
+
 pub fn package_url(pin: &ToolPin, target: &str) -> String {
     format!(
         "{CLAUDE_RELEASES}/{}/{target}/{}",

@@ -90,6 +90,52 @@ pub fn credential_push_generation(request_id: &str) -> Option<u64> {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeCli;
 
+fn contained_proxy_url() -> Result<String, SessionError> {
+    let unavailable = || SessionError::Setup("Contained Claude proxy is unavailable".to_string());
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read as _;
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open("/run/cairn-provider/https-proxy")
+            .map_err(|_| unavailable())?;
+        let metadata = file.metadata().map_err(|_| unavailable())?;
+        if !metadata.is_file()
+            || metadata.uid() != 1000
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.len() >= 160
+        {
+            return Err(unavailable());
+        }
+        let mut contents = String::new();
+        file.take(160)
+            .read_to_string(&mut contents)
+            .map_err(|_| unavailable())?;
+        parse_contained_proxy_url(&contents)
+            .map(str::to_owned)
+            .ok_or_else(unavailable)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(unavailable())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_contained_proxy_url(contents: &str) -> Option<&str> {
+    let url = contents.strip_suffix('\n').unwrap_or(contents);
+    let (token, port) = url
+        .strip_prefix("http://cairn:")?
+        .split_once("@127.0.0.1:")?;
+    (token.len() == 64
+        && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port != 0))
+    .then_some(url)
+}
+
 impl ClaudeCli {
     pub fn spawn_config(
         cli_path: &str,
@@ -155,6 +201,24 @@ impl ClaudeCli {
             config = config.env(name, value);
         }
         let mut secrets = spec.secrets.clone();
+        if std::env::var_os("CAIRN_BENCH_CONTAINMENT").as_deref()
+            == Some(std::ffi::OsStr::new("project-v1"))
+        {
+            let proxy = contained_proxy_url()?;
+            for name in [
+                "HTTP_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "no_proxy",
+            ] {
+                secrets.remove(name);
+                config = config.env_remove(name);
+            }
+            secrets.insert("HTTPS_PROXY", proxy);
+            secrets.insert("NO_PROXY", "127.0.0.1,localhost");
+        }
         let (mut config, descriptor_env) = credential_by_descriptor(&mut secrets, config);
         for name in CLAUDE_AUTH_ENV {
             let set = secrets.names().any(|secret| secret == name) || descriptor_env == Some(name);
@@ -449,6 +513,23 @@ impl SessionControl for ClaudeControl {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn contained_proxy_uses_only_authenticated_ipv4_loopback() {
+        let token = "a".repeat(64);
+        let url = format!("http://cairn:{token}@127.0.0.1:42101");
+        assert_eq!(parse_contained_proxy_url(&url), Some(url.as_str()));
+        for denied in [
+            format!("http://cairn:{token}@example.test:42101"),
+            format!("http://cairn:{token}@[::1]:42101"),
+            format!("http://cairn:{token}@127.0.0.1:0"),
+            format!("{url}/path"),
+            format!("{url}\n\n"),
+            "http://127.0.0.1:42101".to_string(),
+        ] {
+            assert!(parse_contained_proxy_url(&denied).is_none());
+        }
+    }
 
     #[derive(Clone, Default)]
     struct Shared(Arc<Mutex<Vec<u8>>>);

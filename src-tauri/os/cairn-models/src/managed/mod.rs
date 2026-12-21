@@ -520,6 +520,18 @@ impl ManagedTool {
     }
 
     pub fn for_host(spec: &'static ToolSpec) -> Self {
+        if spec.name == claude::CLAUDE.name && claude::contained_mode() {
+            return Self::new(
+                spec,
+                cairn_common::paths::cairn_home()
+                    .join("tools")
+                    .join(spec.name),
+                cairn_common::toolchain_path::cairn_bin_dir(),
+                Arc::new(RefusingSource),
+                Arc::new(RefusingSource),
+            )
+            .prefer_embedded(true);
+        }
         #[cfg(any(test, feature = "test-utils"))]
         {
             let scratch = std::env::temp_dir().join(format!(
@@ -596,6 +608,11 @@ impl ManagedTool {
 
     pub fn installed(&self) -> Option<Resolved> {
         let target = self.target?;
+        if self.spec.name == claude::CLAUDE.name && claude::contained_mode() {
+            return (target == "linux-x64")
+                .then(claude::contained_release)
+                .flatten();
+        }
         let current = self.read_current()?;
         if current.target != target || current.integration != self.spec.integration {
             return None;

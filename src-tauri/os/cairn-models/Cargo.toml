@@ -36,6 +36,9 @@ uuid = { version = "1", features = ["v4"] }
 # before it waits on a blocking download.
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 # session/codex/home.rs replaces the Codex config atomically with MoveFileExW.
 windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem"] }

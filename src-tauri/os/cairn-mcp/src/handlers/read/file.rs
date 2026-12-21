@@ -1318,6 +1318,13 @@ pub(crate) async fn produce_file_segment_with(
     fence_ask: super::FenceAsk,
 ) -> Produced {
     let uri = payload.path.clone();
+    use crate::benchmark_containment as policy;
+    if policy::configured() == policy::Mode::Project
+        && !policy::configured_root(&request.cwd)
+            .is_some_and(|root| policy::read_allowed(&root, &uri))
+    {
+        return Produced::Segment(error_segment(uri, policy::REFUSAL.to_string()));
+    }
     let split = match split_target_query(&payload.path) {
         Ok(split) => split,
         Err(error) => {
@@ -1436,6 +1443,9 @@ pub(crate) async fn produce_file_segment_with(
         && cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
             .await
             .is_ok();
+    if policy::configured() == policy::Mode::Project && !logical_project_target {
+        return Produced::Segment(error_segment(uri, policy::REFUSAL.to_string()));
+    }
     let resolved_target = match if branch.is_some() || logical_project_target {
         logical_target
     } else {
@@ -1461,6 +1471,11 @@ pub(crate) async fn produce_file_segment_with(
             Ok(resolution) => resolution,
             Err(error) => return Produced::Segment(error_segment(uri, error.to_string())),
         };
+        if policy::configured() == policy::Mode::Project
+            && !policy::branch_roots_allowed(&orch.config_dir, &request.cwd, &resolution)
+        {
+            return Produced::Segment(error_segment(uri, policy::REFUSAL.to_string()));
+        }
         if branch.is_some() {
             revision_label = Some(
                 cairn_core::internal::orchestrator::base_branch_sync::revision_label(

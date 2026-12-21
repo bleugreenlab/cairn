@@ -1976,7 +1976,21 @@ async fn handle_write_attempt(
         let mut logical_resolution = if has_file_targets {
             match cairn_core::internal::runs::branch::resolve_current_for_read(orch, request).await
             {
-                Ok(resolution) => Some(resolution),
+                Ok(resolution) => {
+                    use crate::benchmark_containment as policy;
+                    if policy::configured() == policy::Mode::Project
+                        && (!policy::branch_roots_allowed(
+                            &orch.config_dir,
+                            &request.cwd,
+                            &resolution,
+                        ) || prepared_write.as_ref().is_some_and(|prepared| {
+                            prepared.coordinate.store != resolution.repository_path
+                        }))
+                    {
+                        return deny_change(&payload.changes, 0, policy::REFUSAL.to_string());
+                    }
+                    Some(resolution)
+                }
                 Err(error) => {
                     return serde_json::to_string(&empty_change_report(
                         Vec::new(),

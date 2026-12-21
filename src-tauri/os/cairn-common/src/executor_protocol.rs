@@ -12639,6 +12639,11 @@ pub struct LearnedResourceEstimate {
 /// inventory and treats a non-resident offer as requiring a project ticket.
 /// Older executors: gated by [`PeerFeature::WarmCellRoom`].
 ///
+/// Contained command identity is a local Linux launch policy selected by the
+/// trusted executor bootstrap. It uses the existing managed registration and
+/// process results; ordinary executors and older peers use the same messages
+/// and need no new interpretation of them.
+///
 /// No protocol bump: placement simulation counts the existing retired features
 /// and replays test captures at the supported floor. The Linux membership
 /// parser returns the same value, so an older peer sees the same messages and behavior.

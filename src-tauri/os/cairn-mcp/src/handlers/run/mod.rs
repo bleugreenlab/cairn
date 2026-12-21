@@ -2726,11 +2726,27 @@ async fn prepare_and_run_batch(
         None
     };
 
+    use crate::benchmark_containment as policy;
+    let contained = policy::configured() == policy::Mode::Project;
+    if contained
+        && !logical_resolution.as_ref().is_some_and(|resolution| {
+            resolution
+                .object_repository_path
+                .to_str()
+                .is_some_and(|root| {
+                    policy::branch_roots_allowed(&orch.config_dir, root, resolution)
+                })
+        })
+    {
+        return run_envelope(policy::REFUSAL.to_string(), Vec::new());
+    }
+
     // WHY: `buildSlots.defaultTimeoutSeconds` bounds executor infrastructure and setup, never an
     // agent's item, so it is not read here.
     apply_run_item_timeouts(&mut resolved);
 
-    let machine_notes: Vec<(usize, String)> = if page_call
+    let machine_notes: Vec<(usize, String)> = if contained
+        || page_call
         || payload
             .commands
             .iter()
@@ -4473,6 +4489,17 @@ async fn place_and_run_attempts(
                 .then(|| home.as_ref().map(|home| home.executor_id.clone()))
                 .flatten()
         });
+        use crate::benchmark_containment as policy;
+        if policy::configured() == policy::Mode::Project
+            && (!request.fenced_spawn
+                || residence != BatchResidence::Home
+                || !policy::executor_id().is_some_and(|id| {
+                    request.pinned_executor_id.as_deref() == Some(id.as_str())
+                        && request.resident_executor_id.as_deref() == Some(id.as_str())
+                }))
+        {
+            return PlacedBatch::Refused(policy::REFUSAL.to_string());
+        }
         if let Some(executor_id) = bound {
             control.set_placed_on(PlacedOn {
                 name: orch.fleet.executor_name_for_text(&executor_id),

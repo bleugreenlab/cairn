@@ -183,6 +183,7 @@ fn install_pre_exec_given(
     if let Some(reason) = unenforceable(policy) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
     }
+    require_read_allowlist_abi(&policy.reach.reads, kernel_abi())?;
     let runtime_mask = match user_runtime::host() {
         user_runtime::RuntimeMask::Masked(mask) => Some(mask.clone()),
         _ => None,
@@ -212,6 +213,19 @@ fn install_pre_exec_given(
             restrict(&writable, &resolvable, readable.as_deref(), relay)?;
             seccomp::install(kernel_floor)
         });
+    }
+    Ok(())
+}
+
+fn require_read_allowlist_abi(reads: &ReadScope, version: Option<i32>) -> io::Result<()> {
+    if matches!(reads, ReadScope::Allowlist { .. }) && version.unwrap_or(0) < RESOLVE_UNIX_ABI {
+        let found = version.map_or_else(|| "none".to_owned(), |abi| abi.to_string());
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "Linux filesystem read allowlists require Landlock ABI {RESOLVE_UNIX_ABI} (found {found})"
+            ),
+        ));
     }
     Ok(())
 }
@@ -330,6 +344,18 @@ mod tests {
                     .any(|(key, value)| key == OsStr::new(name) && value.is_none()));
             }
         }
+    }
+
+    #[test]
+    fn read_allowlists_require_unix_path_resolution_without_raising_the_ordinary_floor() {
+        let reads = ReadScope::Allowlist { roots: Vec::new() };
+        for version in [None, Some(4), Some(8)] {
+            let error = require_read_allowlist_abi(&reads, version).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("require Landlock ABI 9"));
+        }
+        require_read_allowlist_abi(&reads, Some(9)).unwrap();
+        require_read_allowlist_abi(&ReadScope::Broad, Some(4)).unwrap();
     }
 
     #[test]

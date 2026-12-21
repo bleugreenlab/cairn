@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 
 use crate::runtime::BUILD_SLOTS_DIR;
 
+pub const CONTAINED_CHECKOUT_ROOT: &str = "/work/managed-checkouts";
+
 /// The directory, inside an inventory or a project's cell root, that holds cell
 /// authorities.
 pub const AUTHORITY_DIR: &str = ".authority";

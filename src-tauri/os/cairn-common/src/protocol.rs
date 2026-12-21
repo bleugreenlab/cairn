@@ -54,8 +54,8 @@ pub struct CallbackRequest {
     /// longer than that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_bound_ms: Option<u64>,
-    /// Who dispatched this request when it is not an agent run. Only Rust sets
-    /// it, and only from a verified credential.
+    /// Who dispatched this request. Only Rust sets it, from a verified
+    /// credential or a trusted in-process callback.
     ///
     /// Never serialized and never deserialized: a request rebuilt from JSON (an
     /// agent's HTTP body, a suspended call re-driven from storage) always has
@@ -71,9 +71,11 @@ pub fn mint_callback_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// A non-run dispatcher of a [`CallbackRequest`].
+/// The verified dispatcher of a [`CallbackRequest`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchOrigin {
+    InProcessModel,
+    VerifiedRunLineage,
     /// The verified operator writing rows of one thread's database through an
     /// instrument. Boxed: the appearance snapshot is large, and every request
     /// carries this field.
@@ -244,7 +246,9 @@ impl CallbackRequest {
         match &self.origin {
             Some(DispatchOrigin::RowWrite(origin)) => Some(&**origin),
             Some(
-                DispatchOrigin::UnverifiedLocal
+                DispatchOrigin::InProcessModel
+                | DispatchOrigin::VerifiedRunLineage
+                | DispatchOrigin::UnverifiedLocal
                 | DispatchOrigin::RelayedRunLessProcess(_)
                 | DispatchOrigin::RelayedJobProcess(_)
                 | DispatchOrigin::DesktopOperator
