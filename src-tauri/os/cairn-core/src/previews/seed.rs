@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use cairn_core_base::storage::reclaim::{copy_selected, CopyProgress, ReclaimLimits};
 use cairn_core_base::storage::retention::{is_thread_namespace, table_names};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{FileContentStore, LocalDb, RowExt, Supplied};
 
 pub const SEED_DB: &str = "cairn.db";
 pub const SEED_MANIFEST: &str = "seed.json";
+pub const SEED_ARCHIVE: &str = "archive";
 
 const MEMORY_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -468,6 +469,12 @@ pub struct SeedManifest {
     pub load_start: Option<[f64; 3]>,
     #[serde(default)]
     pub load_end: Option<[f64; 3]>,
+    #[serde(default)]
+    pub history_packs: u64,
+    #[serde(default)]
+    pub history_pack_bytes: u64,
+    #[serde(default)]
+    pub history_packs_copied: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -517,9 +524,12 @@ pub enum SeedError {
 }
 
 // WHY: The copier folds the source log, so the source must be an exclusive clone.
+// `archive` is the live archive the source's evicted history was packed into; the
+// boot check refuses a preview whose clone lacks any of those packs.
 pub async fn build_seed(
     source: &Path,
     out: &Path,
+    archive: &Path,
     provenance: &SeedProvenance,
 ) -> Result<SeedManifest, SeedError> {
     if out.exists() {
@@ -528,17 +538,22 @@ pub async fn build_seed(
             out.display()
         )));
     }
-    let registered = classify_source(source).await?;
+    let (registered, packs) = classify_source(source).await?;
     let staging = staging_dir(out)?;
     std::fs::create_dir_all(&staging)
         .map_err(|error| SeedError::Refused(format!("creating {}: {error}", staging.display())))?;
-    let built = copy_into_staging(
-        source,
-        &staging,
-        &progress_path(out),
-        provenance,
-        &registered,
-    )
+    let built = async {
+        let supply = supply_history_packs(&staging, archive, packs).await?;
+        copy_into_staging(
+            source,
+            &staging,
+            &progress_path(out),
+            provenance,
+            &registered,
+            supply,
+        )
+        .await
+    }
     .await;
     let published = built.and_then(|manifest| {
         std::fs::rename(&staging, out).map_err(|error| {
@@ -552,7 +567,7 @@ pub async fn build_seed(
     published
 }
 
-async fn classify_source(source: &Path) -> Result<BTreeSet<String>, SeedError> {
+async fn classify_source(source: &Path) -> Result<(BTreeSet<String>, Vec<String>), SeedError> {
     let db = LocalDb::open(source)
         .await
         .map_err(|error| SeedError::Refused(format!("opening {}: {error}", source.display())))?;
@@ -574,12 +589,65 @@ async fn classify_source(source: &Path) -> Result<BTreeSet<String>, SeedError> {
             .into_iter()
             .collect();
     }
+    let has_history = tables.iter().any(|table| table == "history_tier");
     tables.retain(|table| preview_seed_class(table, &registered).is_none());
     if !tables.is_empty() {
         tables.sort();
         return Err(SeedError::Unclassified(tables));
     }
-    Ok(registered)
+    let packs = if has_history {
+        db.evicted_history_packs().await.map_err(|error| {
+            SeedError::Refused(format!("listing evicted history packs: {error}"))
+        })?
+    } else {
+        Vec::new()
+    };
+    Ok((registered, packs))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PackSupply {
+    packs: u64,
+    bytes: u64,
+    copied: u64,
+}
+
+async fn supply_history_packs(
+    staging: &Path,
+    archive: &Path,
+    packs: Vec<String>,
+) -> Result<PackSupply, SeedError> {
+    if packs.is_empty() {
+        return Ok(PackSupply::default());
+    }
+    let (target_root, source_root) = (staging.join(SEED_ARCHIVE), archive.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let source = FileContentStore::open_read_only(&source_root);
+        source.status().map_err(|error| {
+            SeedError::Refused(format!(
+                "the seed's history packs come from {}: {error}",
+                source_root.display()
+            ))
+        })?;
+        let target = FileContentStore::open(&target_root);
+        target.status().map_err(|error| {
+            SeedError::Refused(format!("creating {}: {error}", target_root.display()))
+        })?;
+        let mut supply = PackSupply::default();
+        for hash in packs {
+            let (how, bytes) = target.supply_from(&source, &hash).map_err(|error| {
+                SeedError::Refused(format!("supplying history pack {hash}: {error}"))
+            })?;
+            supply.packs += 1;
+            supply.bytes += bytes;
+            if how == Supplied::Copied {
+                supply.copied += 1;
+            }
+        }
+        Ok(supply)
+    })
+    .await
+    .map_err(|error| SeedError::Copy(format!("supplying history packs: {error}")))?
 }
 
 fn preview_seed_class(table: &str, registered: &BTreeSet<String>) -> Option<SeedClass> {
@@ -646,6 +714,7 @@ async fn copy_into_staging(
     progress: &Path,
     provenance: &SeedProvenance,
     registered: &BTreeSet<String>,
+    supply: PackSupply,
 ) -> Result<SeedManifest, SeedError> {
     let carries = |table: &str| preview_seed_class(table, registered) == Some(SeedClass::Copy);
     let load_start = crate::pressure::platform::host_load_average();
@@ -684,6 +753,9 @@ async fn copy_into_staging(
         source_commit: provenance.source_commit.clone(),
         load_start,
         load_end,
+        history_packs: supply.packs,
+        history_pack_bytes: supply.bytes,
+        history_packs_copied: supply.copied,
     };
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|error| SeedError::Refused(format!("encoding the manifest: {error}")))?;
@@ -801,7 +873,9 @@ mod tests {
             build_id: Some("build-a".into()),
             source_commit: Some("c0ffee".into()),
         };
-        let manifest = build_seed(&source, &out, &provenance).await.unwrap();
+        let manifest = build_seed(&source, &out, &dir.path().join("archive"), &provenance)
+            .await
+            .unwrap();
         let read = SeedManifest::read(&out).unwrap();
         assert_eq!(read.rows, manifest.rows);
         assert_eq!(read.build_id.as_deref(), Some("build-a"));
@@ -879,9 +953,14 @@ mod tests {
         .unwrap();
         drop(db);
         let out = dir.path().join("seed");
-        let error = build_seed(&source, &out, &SeedProvenance::default())
-            .await
-            .unwrap_err();
+        let error = build_seed(
+            &source,
+            &out,
+            &dir.path().join("archive"),
+            &SeedProvenance::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&error, SeedError::Unclassified(tables) if tables == &["operator_tokens", "thread_obj_99"]),
             "{error}"
@@ -893,5 +972,77 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().starts_with(".staging-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_seed_with_evicted_history_supplies_its_packs_to_a_preview_clone() {
+        use cairn_common::cow::{copy_tree_until, CloneOptions};
+        use cairn_core_base::storage::content_store::content_hash;
+        use cairn_core_base::storage::ContentStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = migrated_source(dir.path()).await;
+        let live_archive = dir.path().join("live-archive");
+        let pack = b"an evicted execution's history pack".to_vec();
+        let evicted = content_hash(&pack);
+        FileContentStore::open(&live_archive)
+            .put(&evicted, &pack)
+            .await
+            .unwrap();
+        let db = LocalDb::open(&source).await.unwrap();
+        db.execute(
+            "INSERT INTO history_tier (scope_id, kind, owner_id, content_hash, format, bytes,
+                                       hot_bytes_estimate, row_counts, resolved_at, packed_at, evicted_at)
+             VALUES ('exec-old', 'execution', 'exec-old', ?1, 1, ?2, 0, '{}', 1, 2, 3),
+                    ('exec-hot', 'execution', 'exec-hot', ?3, 1, 1, 0, '{}', 1, 2, NULL)",
+            (
+                evicted.clone(),
+                pack.len() as i64,
+                content_hash(b"packed but still hot"),
+            ),
+        )
+        .await
+        .unwrap();
+        drop(db);
+
+        let out = dir.path().join("seed");
+        let manifest = build_seed(&source, &out, &live_archive, &SeedProvenance::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            (manifest.history_packs, manifest.history_pack_bytes),
+            (1, pack.len() as u64)
+        );
+
+        let home = dir.path().join("home");
+        let options = CloneOptions {
+            exclude: vec![PathBuf::from(SEED_MANIFEST)],
+            deadline: None,
+        };
+        copy_tree_until(&out, &home, &options, &|| false).unwrap();
+        let clone = std::sync::Arc::new(LocalDb::open(home.join(SEED_DB)).await.unwrap());
+        assert!(
+            clone.check_local_packed_history().await.is_err(),
+            "the clone references evicted history, so the check must need an archive"
+        );
+        let storage = crate::config::storage::load_storage_settings(&home);
+        crate::startup::install_private_archive(&clone, &home, &storage).await;
+        clone.check_local_packed_history().await.unwrap();
+        let store = clone.content_store().unwrap();
+        assert_eq!(store.get(&evicted).await.unwrap(), Some(pack.clone()));
+
+        std::fs::remove_dir_all(live_archive.join("objects")).unwrap();
+        let refused = dir.path().join("refused");
+        let error = build_seed(&source, &refused, &live_archive, &SeedProvenance::default())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(&evicted), "{error}");
+        assert!(!refused.exists());
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".staging-"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }

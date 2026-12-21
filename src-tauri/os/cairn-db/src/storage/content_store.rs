@@ -22,7 +22,9 @@ pub fn content_hash(bytes: &[u8]) -> String {
 }
 
 mod file;
-pub use file::{CacheContentStore, CacheEntry, FileContentStore, ARCHIVE_MARKER, CACHE_MARKER};
+pub use file::{
+    CacheContentStore, CacheEntry, FileContentStore, Supplied, ARCHIVE_MARKER, CACHE_MARKER,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContentStoreError {
@@ -49,14 +51,7 @@ impl LocalDb {
         if !self.has_history_catalog() {
             return Ok(());
         }
-        let hashes = self
-            .query_all(
-                "SELECT DISTINCT content_hash FROM history_tier WHERE evicted_at IS NOT NULL",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+        let hashes = self.evicted_history_packs().await?;
         let Some(first) = hashes.first() else {
             return Ok(());
         };
@@ -79,6 +74,16 @@ impl LocalDb {
             }
         }
         Ok(())
+    }
+
+    pub async fn evicted_history_packs(&self) -> Result<Vec<String>, String> {
+        self.query_all(
+            "SELECT DISTINCT content_hash FROM history_tier WHERE evicted_at IS NOT NULL",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .map_err(|error| error.to_string())
     }
 
     pub async fn put_content(&self, hash: &str, bytes: &[u8]) -> Result<(), String> {

@@ -14,6 +14,13 @@ const MARKER_CONTENT: &str = "cairn content archive\nformat 1\n";
 const OBJECTS_DIR: &str = "objects";
 const TMP_DIR: &str = "tmp";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Supplied {
+    Present,
+    Cloned,
+    Copied,
+}
+
 pub struct FileContentStore {
     root: PathBuf,
     read_only: bool,
@@ -64,6 +71,59 @@ impl FileContentStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(io("checking archive object", &path, error)),
         }
+    }
+
+    pub fn supply_from(
+        &self,
+        source: &FileContentStore,
+        hash: &str,
+    ) -> Result<(Supplied, u64), ContentStoreError> {
+        if self.read_only {
+            return Err(ContentStoreError::Io(format!(
+                "archive {} is open read-only",
+                self.root.display()
+            )));
+        }
+        online(&source.root)?;
+        online(&self.root)?;
+        let from = object_path(&source.root, hash)?;
+        let to = object_path(&self.root, hash)?;
+        let bytes = match std::fs::metadata(&from) {
+            Ok(metadata) if metadata.is_file() => metadata.len(),
+            Ok(_) => return Err(missing(hash, &source.root)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(missing(hash, &source.root))
+            }
+            Err(error) => return Err(io("checking archive object", &from, error)),
+        };
+        if verified_at(&to, hash) {
+            return Ok((Supplied::Present, bytes));
+        }
+        let fanout = to.parent().expect("an object path has a fan-out directory");
+        std::fs::create_dir_all(fanout).map_err(|e| io("creating", fanout, e))?;
+        let tmp_dir = self.root.join(TMP_DIR);
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| io("creating", &tmp_dir, e))?;
+        let tmp = tmp_dir.join(uuid::Uuid::new_v4().simple().to_string());
+        let supplied = if cairn_common::cow::clone_file(&from, &tmp).is_ok() {
+            Supplied::Cloned
+        } else if let Err(error) = std::fs::copy(&from, &tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io("copying archive object into", &tmp, error));
+        } else {
+            Supplied::Copied
+        };
+        match std::fs::rename(&tmp, &to) {
+            Ok(()) => {}
+            Err(_) if verified_at(&to, hash) => {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(io("renaming into", &to, error));
+            }
+        }
+        sync_dir(fanout);
+        Ok((supplied, bytes))
     }
 
     fn warn_once(&self, hash: &str) {
@@ -129,6 +189,13 @@ enum Read {
 
 fn io(what: &str, path: &Path, error: std::io::Error) -> ContentStoreError {
     ContentStoreError::Io(format!("{what} {}: {error}", path.display()))
+}
+
+fn missing(hash: &str, root: &Path) -> ContentStoreError {
+    ContentStoreError::Io(format!(
+        "archive object {hash} is missing from {}",
+        root.display()
+    ))
 }
 
 fn create_if_absent(root: &Path) -> std::io::Result<()> {
@@ -285,6 +352,47 @@ mod tests {
 
     fn store_in(dir: &tempfile::TempDir) -> FileContentStore {
         FileContentStore::open(dir.path().join("archive"))
+    }
+
+    #[tokio::test]
+    async fn supply_from_installs_an_object_once_and_never_rewrites_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = store_in(&dir);
+        let bytes = b"a history pack".to_vec();
+        let hash = content_hash(&bytes);
+        source.put(&hash, &bytes).await.unwrap();
+        let target = FileContentStore::open(dir.path().join("seed-archive"));
+
+        let (first, size) = target.supply_from(&source, &hash).unwrap();
+        assert!(matches!(first, Supplied::Cloned | Supplied::Copied));
+        assert_eq!(size, bytes.len() as u64);
+        assert_eq!(target.get(&hash).await.unwrap(), Some(bytes.clone()));
+        let staged = std::fs::read_dir(target.root().join(TMP_DIR)).unwrap().count();
+        assert_eq!(staged, 0, "nothing is left in tmp");
+
+        assert_eq!(
+            target.supply_from(&source, &hash).unwrap().0,
+            Supplied::Present
+        );
+        assert_eq!(
+            source.supply_from(&source, &hash).unwrap().0,
+            Supplied::Present
+        );
+        assert_eq!(source.get(&hash).await.unwrap(), Some(bytes));
+    }
+
+    #[tokio::test]
+    async fn supply_from_refuses_a_missing_object_and_a_read_only_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = store_in(&dir);
+        let hash = content_hash(b"never archived");
+        let target = FileContentStore::open(dir.path().join("seed-archive"));
+        let missing = target.supply_from(&source, &hash).unwrap_err();
+        assert!(missing.to_string().contains(&hash), "{missing}");
+        assert!(!object_path(target.root(), &hash).unwrap().exists());
+
+        let read_only = FileContentStore::open_read_only(target.root());
+        assert!(read_only.supply_from(&source, &hash).is_err());
     }
 
     #[tokio::test]

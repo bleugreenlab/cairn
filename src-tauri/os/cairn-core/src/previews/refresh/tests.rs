@@ -31,6 +31,9 @@ fn manifest(build_id: Option<&str>, built_at: u64, bytes: u64) -> SeedManifest {
         source_commit: None,
         load_start: Some([1.0, 1.0, 1.0]),
         load_end: Some([2.0, 2.0, 2.0]),
+        history_packs: 0,
+        history_pack_bytes: 0,
+        history_packs_copied: 0,
     }
 }
 

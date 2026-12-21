@@ -171,7 +171,7 @@ pub use search_index::{
 
 #[cfg(any(test, feature = "test-utils"))]
 pub use content_store::InMemoryContentStore;
-pub use content_store::{ContentStore, ContentStoreError, FileContentStore};
+pub use content_store::{ContentStore, ContentStoreError, FileContentStore, Supplied};
 #[cfg(any(test, feature = "test-utils"))]
 pub use events::event_fixture;
 pub use events::{
