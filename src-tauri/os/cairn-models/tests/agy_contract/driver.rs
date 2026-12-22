@@ -570,6 +570,10 @@ impl Residence {
         self.dir.path().join("agy")
     }
 
+    pub fn replace_instructions(&mut self, instructions: &str) {
+        self.instructions = instructions.to_string();
+    }
+
     pub fn parent(&self) -> &Path {
         self.dir.path()
     }

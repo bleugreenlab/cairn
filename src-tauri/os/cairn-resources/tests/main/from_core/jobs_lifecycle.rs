@@ -1038,6 +1038,215 @@ async fn a_cold_thread_with_nothing_foldable_keeps_its_conversation() {
     );
 }
 
+struct PromptFixture {
+    orch: Orchestrator,
+    db: Arc<cairn_core_base::storage::LocalDb>,
+    backend: &'static str,
+}
+
+impl PromptFixture {
+    async fn small_thread(name: &str, backend: &'static str) -> Self {
+        let (orch, db) = node_with_a_provider_request(name).await;
+        db.execute_script(
+            "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+               VALUES('t','p','general','active','none',1,1);
+             UPDATE jobs SET thread_id = 't' WHERE id = 'j';",
+        )
+        .await
+        .unwrap();
+        Self::on(orch, db, backend).await
+    }
+
+    async fn on(
+        orch: Orchestrator,
+        db: Arc<cairn_core_base::storage::LocalDb>,
+        backend: &'static str,
+    ) -> Self {
+        db.execute("UPDATE sessions SET backend = ?1", (backend,))
+            .await
+            .unwrap();
+        db.execute("UPDATE runs SET project_id = 'p'", ())
+            .await
+            .unwrap();
+        Self { orch, db, backend }
+    }
+
+    async fn job_and_session(&self) -> (cairn_db::db_records::DbJob, cairn_core::models::Session) {
+        let job = cairn_core::internal::execution::jobs::persistence::load_job(
+            self.db.clone(),
+            "j".to_string(),
+            "prompt fixture",
+        )
+        .await
+        .unwrap();
+        let session = cairn_core::sessions::queries::get(&self.db, "s1")
+            .await
+            .unwrap();
+        (job, session)
+    }
+
+    async fn record_prompt(&self, tail: &str) {
+        let (job, session) = self.job_and_session().await;
+        record_prompt(&self.orch, &self.db, &job, &session, tail);
+    }
+
+    async fn change_the_instructions(&self) {
+        let (job, session) = self.job_and_session().await;
+        let changed = || stable_prompt_changed(&self.orch, &self.db, &job, &session).unwrap();
+        assert!(
+            !changed(),
+            "the recorded prompt is the one a launch would send"
+        );
+        self.db
+            .execute(
+                "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+                   VALUES('t2','p','added-later','active','none',2,2)",
+                (),
+            )
+            .await
+            .unwrap();
+        assert!(changed(), "a new thread joins the prompt's thread list");
+    }
+
+    async fn resume_after(&self, idle_secs: i64) -> (PrefixCacheState, ReseedDecision) {
+        let (job, session) = self.job_and_session().await;
+        let state = prefix_cache_state(ResumeBackend::from_key(self.backend), Some(0), idle_secs);
+        let decision = cairn_core::internal::execution::jobs::lifecycle::attempt_session_reseed(
+            &self.orch,
+            &self.db,
+            &job,
+            &session,
+            idle_secs,
+            Some(self.backend),
+            state.into(),
+        );
+        (state, decision)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_agy_thread_rebuilds_when_its_instructions_changed() {
+    let fixture = PromptFixture::small_thread("agy-prompt-changed", "agy").await;
+    fixture.record_prompt("\n\nopening tail").await;
+    fixture.change_the_instructions().await;
+    fixture.record_prompt("\n\nlater tail").await;
+
+    let (state, decision) = fixture.resume_after(3 * 60 * 60).await;
+    assert_eq!(state, PrefixCacheState::Cold);
+    let ReseedDecision::PromptRefreshed(outcome) = decision else {
+        panic!("a cold agy thread on instructions older than its launch would send must rebuild");
+    };
+    assert!(outcome.seed_content.starts_with(THREAD_SEED_HEADER));
+    assert!(
+        outcome
+            .seed_content
+            .contains("Why this rebuild: your instructions changed"),
+        "{}",
+        outcome.seed_content
+    );
+    assert_ne!(outcome.new_session_id, "s1");
+    let replaced = cairn_core::sessions::queries::get(&fixture.db, "s1")
+        .await
+        .unwrap();
+    assert_eq!(replaced.terminal_reason.as_deref(), Some("rotated_reseed"));
+    let successor = cairn_core::sessions::queries::get(&fixture.db, &outcome.new_session_id)
+        .await
+        .unwrap();
+    assert_eq!(successor.backend, "agy");
+    assert_eq!(successor.backend_id, None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_warm_agy_thread_resumes_natively_though_its_instructions_changed() {
+    let fixture = PromptFixture::small_thread("agy-prompt-warm", "agy").await;
+    fixture.record_prompt("\n\ntail").await;
+    fixture.change_the_instructions().await;
+
+    let (state, decision) = fixture.resume_after(60 * 60).await;
+    assert_eq!(state, PrefixCacheState::Warm);
+    assert!(matches!(decision, ReseedDecision::NativeResume(None)));
+    assert_eq!(session_count(&fixture.db).await, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cold_agy_thread_on_current_instructions_is_priced_like_any_other() {
+    let small = PromptFixture::small_thread("agy-prompt-same-small", "agy").await;
+    small.record_prompt("\n\na tail no launch renders").await;
+    let (_, decision) = small.resume_after(3 * 60 * 60).await;
+    let ReseedDecision::NativeResume(Some(kept)) = decision else {
+        panic!("a changed tail alone must not rebuild a small thread");
+    };
+    assert_eq!(kept.reseed_skipped, Some("nothing_to_fold"));
+
+    let (orch, db) = thread_with_foldable_history("agy-prompt-same-large").await;
+    let large = PromptFixture::on(orch, db, "agy").await;
+    large.record_prompt("\n\ntail").await;
+    let (_, decision) = large.resume_after(3 * 60 * 60).await;
+    let ReseedDecision::Rebuilt(outcome, Some(priced)) = decision else {
+        panic!("a large cold agy thread is still rebuilt when it halves the request");
+    };
+    assert_eq!(priced.decision, "digest_reseed");
+    assert!(outcome
+        .seed_content
+        .contains("past the provider's 2h prompt-cache horizon"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_agy_thread_with_no_opening_prompt_on_record_is_not_refreshed() {
+    let fixture = PromptFixture::small_thread("agy-prompt-unrecorded", "agy").await;
+    let (_, decision) = fixture.resume_after(3 * 60 * 60).await;
+    assert!(matches!(decision, ReseedDecision::NativeResume(Some(_))));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn changed_instructions_refresh_only_agy_threads() {
+    for backend in ["claude", "codex"] {
+        let fixture =
+            PromptFixture::small_thread(&format!("prompt-changed-{backend}"), backend).await;
+        fixture.record_prompt("\n\ntail").await;
+        fixture.change_the_instructions().await;
+        let (state, decision) = fixture.resume_after(3 * 60 * 60).await;
+        assert_eq!(state, PrefixCacheState::Cold);
+        let ReseedDecision::NativeResume(Some(kept)) = decision else {
+            panic!("{backend} re-reads its instructions on resume, so nothing needs a rebuild");
+        };
+        assert_eq!(kept.reseed_skipped, Some("nothing_to_fold"), "{backend}");
+    }
+
+    let (orch, db) = node_with_a_provider_request("agy-prompt-node").await;
+    db.execute_script(
+        "INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at)
+           VALUES('i','p',1,'I','active',1,1);
+         UPDATE jobs SET issue_id = 'i' WHERE id = 'j';",
+    )
+    .await
+    .unwrap();
+    let node = PromptFixture::on(orch, db, "agy").await;
+    node.record_prompt("\n\ntail").await;
+    node.change_the_instructions().await;
+    let (_, decision) = node.resume_after(3 * 60 * 60).await;
+    assert!(matches!(decision, ReseedDecision::NativeResume(Some(_))));
+
+    let task = PromptFixture::small_thread("agy-prompt-thread-task", "agy").await;
+    task.record_prompt("\n\ntail").await;
+    task.db
+        .execute_script(
+            "INSERT INTO jobs(id, project_id, thread_id, status, node_name, uri_segment,
+                              created_at, updated_at)
+               VALUES('host','p','t','idle','Thread','thread',1,1);
+             UPDATE jobs SET parent_job_id = 'host', uri_segment = 'survey' WHERE id = 'j';",
+        )
+        .await
+        .unwrap();
+    let (job, session) = task.job_and_session().await;
+    assert!(
+        stable_prompt_changed(&task.orch, &task.db, &job, &session).unwrap(),
+        "a delegated task's prompt lists no threads"
+    );
+    let (_, decision) = task.resume_after(3 * 60 * 60).await;
+    assert!(matches!(decision, ReseedDecision::NativeResume(Some(_))));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn next_delivery_after_the_lifetime_sweep_takes_the_cold_reseed_path() {
     let (orch, db) = node_with_a_rebuildable_prefix("cold-after-lifetime-sweep").await;

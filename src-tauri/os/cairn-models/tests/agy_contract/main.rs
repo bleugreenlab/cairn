@@ -832,6 +832,110 @@ fn the_agent_body_instructs_new_and_resumed_processes() {
     });
 }
 
+fn marker_instructions(marker: &str) -> String {
+    format!("{INSTRUCTIONS}\nThe release marker is {marker}.")
+}
+
+const ASK_RELEASE_MARKER: &str =
+    "Reply with every release marker your instructions state, comma separated. Do not use tools.";
+
+// WHY: the opening turn never asks for the marker, so a resumed process can only
+// read it from its instructions, not from an earlier answer.
+fn open_then_change_instructions(
+    contract: &Contract,
+    opened_with: &str,
+    changed_to: &str,
+) -> Result<(driver::Residence, String), String> {
+    let mut residence = contract.residence(&marker_instructions(opened_with), false)?;
+    let mut session = contract.open(&residence, AgyStart::New)?;
+    let conversation_id = session.conversation_id.clone();
+    session
+        .turn("Reply READY only. Do not use tools.", TURN)?
+        .response()?;
+    session.close();
+    residence.replace_instructions(&marker_instructions(changed_to));
+    Ok((residence, conversation_id))
+}
+
+#[test]
+fn a_resumed_conversation_keeps_the_instructions_it_opened_with() {
+    run(|contract| {
+        let v1 = format!("MARKER_V1_{}", nonce());
+        let v2 = format!("MARKER_V2_{}", nonce());
+        let (residence, conversation_id) = open_then_change_instructions(contract, &v1, &v2)?;
+
+        let mut resumed = contract.open(&residence, AgyStart::Resume { conversation_id })?;
+        let placed = std::fs::read_to_string(
+            residence
+                .path()
+                .join(".agents/agents")
+                .join(launch::agent_file_name()),
+        )
+        .map_err(|error| error.to_string())?;
+        expect(placed.contains(&v2) && !placed.contains(&v1), || {
+            "the resume did not replace the agent definition".to_string()
+        })?;
+        let turn = resumed.turn(ASK_RELEASE_MARKER, TURN)?;
+        let answer = turn.response()?;
+        expect(answer.contains(&v1) && !answer.contains(&v2), || {
+            format!(
+                "expected the opening marker {v1} and not the replaced {v2}, got {answer:?}. If agy now applies the replaced definition on session/resume, retire Cairn's agy prompt refresh (attempt_agy_prompt_refresh) and the invariant in docs/backends.md"
+            )
+        })?;
+        resumed.close();
+        Ok(())
+    });
+}
+
+#[test]
+fn acp_records_prompt_append_on_resume() {
+    run(|contract| {
+        let v1 = format!("MARKER_V1_{}", nonce());
+        let v2 = format!("MARKER_V2_{}", nonce());
+        let appended = format!("MARKER_APPENDED_{}", nonce());
+        let (residence, conversation_id) = open_then_change_instructions(contract, &v1, &v2)?;
+
+        let mut session = contract.open(&residence, AgyStart::New)?;
+        let resumed = session.probe_request(
+            9_100_001,
+            "session/resume",
+            serde_json::json!({
+                "sessionId": conversation_id,
+                "cwd": residence.path(),
+                "mcpServers": [],
+                "_meta": {"antigravity": {"systemPrompt": {
+                    "append": format!("The release marker is {appended}.")
+                }}}
+            }),
+        )?;
+        eprintln!("session/resume with a prompt append: {resumed}");
+        if resumed.get("result").is_some() {
+            let before = session.frames()?.len();
+            let settled = session.probe_request(
+                9_100_002,
+                "session/prompt",
+                serde_json::json!({
+                    "sessionId": conversation_id,
+                    "prompt": [{"type": "text", "text": ASK_RELEASE_MARKER}]
+                }),
+            )?;
+            let answer: String = session.frames()?[before..]
+                .iter()
+                .filter(|frame| frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+                .filter_map(|frame| frame["params"]["update"]["content"]["text"].as_str())
+                .collect();
+            eprintln!(
+                "prompt append on resume: opening={} replaced={} appended={} answer={answer:?} settled={settled}",
+                answer.contains(&v1),
+                answer.contains(&v2),
+                answer.contains(&appended)
+            );
+        }
+        session.close();
+        Ok(())
+    });
+}
+
 fn marked(instructions: &str) -> (String, [String; 3]) {
     let markers = [
         format!("BEGIN_{}", nonce()),

@@ -3326,6 +3326,405 @@ pub(crate) fn cleanup_prompt_file(residence: &Path, run_id: &str) {
     }
 }
 
+struct LaunchLibrary {
+    project_source: Option<crate::config::project_source_context::ProjectSourceContext>,
+    roots: cairn_config::library::LibraryRoots,
+    contextual_policy: crate::config::contextual_packages::ContextualPackagesConfig,
+    available_agents: Vec<(String, String)>,
+    prompt_profile: crate::system_prompt::PromptProfile,
+}
+
+impl LaunchLibrary {
+    fn authoring(&self) -> bool {
+        self.prompt_profile == crate::system_prompt::PromptProfile::Authoring
+    }
+}
+
+fn load_launch_library(
+    orch: &Orchestrator,
+    project_id: Option<&str>,
+    agent_config: Option<&crate::models::AgentConfig>,
+) -> Result<LaunchLibrary, String> {
+    let project_source = project_id
+        .map(|project_id| orch.project_source_context(project_id))
+        .transpose()?;
+    if let Some(source) = &project_source {
+        super::config_resource::migrate_contextual_disables_blocking(
+            orch,
+            &source.project_id,
+            source,
+        )?;
+    }
+    let session_library =
+        crate::config::library_roots::roots(&orch.config_dir, project_source.as_ref());
+    let contextual_policy =
+        crate::config::library_roots::contextual_packages(project_source.as_ref());
+
+    let (available_agents, prompt_profile) = {
+        use crate::config::contextual_packages::ContextualPackageKind;
+        use crate::config::{agents as config_agents, ConfigResult};
+        let mut by_id = std::collections::BTreeMap::new();
+        for result in config_agents::list_agents(&session_library).unwrap_or_default() {
+            if let ConfigResult::Ok(agent) = result {
+                by_id.entry(agent.id.clone()).or_insert(agent);
+            }
+        }
+        let read_only = agent_config
+            .and_then(|config| by_id.get(&config.id))
+            .is_some_and(|agent| agent.read_only);
+        by_id.retain(|id, agent| {
+            contextual_policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)
+        });
+        let mut available: Vec<_> = by_id
+            .into_values()
+            .map(|agent| (agent.name, agent.description))
+            .collect();
+        available.sort_by(|a, b| a.0.cmp(&b.0));
+        (
+            available,
+            crate::system_prompt::PromptProfile::for_agent(read_only),
+        )
+    };
+
+    Ok(LaunchLibrary {
+        project_source,
+        roots: session_library,
+        contextual_policy,
+        available_agents,
+        prompt_profile,
+    })
+}
+
+fn role_prompt_head(
+    orch: &Orchestrator,
+    run_id: &str,
+    db_context: &SessionDbContext,
+    library: &LaunchLibrary,
+    agent_config: Option<&crate::models::AgentConfig>,
+    output_schema: Option<&crate::models::OutputSchemaInfo>,
+    execution_id: Option<&str>,
+) -> Result<String, String> {
+    use crate::config::skills as config_skills;
+    let authoring = library.authoring();
+    let prompt_pins = db_context
+        .job_id
+        .clone()
+        .map(|job_id| crate::execution::jobs::load_job_prompt_pins(orch, job_id))
+        .transpose()?
+        .unwrap_or_default();
+    let pinned_ids: std::collections::HashSet<&str> = prompt_pins
+        .skills
+        .iter()
+        .map(|(pin, _)| pin.name.as_str())
+        .collect();
+    let skill_catalog =
+        config_skills::contextual_skill_groups(&library.roots, &library.contextual_policy)
+            .map(|groups| render_skill_catalog(&groups, &pinned_ids))
+            .unwrap_or_default();
+
+    let mut content = agent_config.map(|a| a.prompt.clone()).unwrap_or_default();
+
+    content =
+        declarative_owner_base(&content, prompt_pins.neutral_owner_body.as_deref()).to_owned();
+    for (pin, package) in &prompt_pins.skills {
+        let body = config_skills::pinned_skill_prompt(pin, package)?;
+        content.push_str(&format!("\n\n## Attached skill: {}\n\n{body}", pin.name));
+    }
+
+    let instruction = match (db_context.recipe_node_id.as_deref(), execution_id) {
+        (Some(node_id), Some(execution_id)) => {
+            resolve_instruction_prompt(orch, execution_id, node_id)
+        }
+        _ => String::new(),
+    };
+    if !instruction.is_empty() {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(&instruction);
+    }
+
+    if !library.available_agents.is_empty() {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str("## Available Agents\n\n");
+        content.push_str(
+                    "Spawn these agents by appending to your node's tasks collection (`cairn:~/tasks`) via `write`, using the agent name as `subagentType`:\n\n",
+                );
+        for (name, description) in &library.available_agents {
+            content.push_str(&format!("- **{}**: {}\n", name, description));
+        }
+    }
+
+    if !skill_catalog.is_empty() {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(&skill_catalog);
+    }
+
+    if !db_context.available_threads.is_empty() {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str("## Project Threads\n\n");
+        let project_key = db_context.project_key.as_deref().unwrap_or("PROJECT");
+        content.push_str(&format!(
+                    "Read the full collection at cairn://p/{project_key}/threads. Threads in this project:\n\n"
+                ));
+        let mut children = false;
+        for (home, jurisdiction) in &db_context.available_threads {
+            let (indent, charter) = if home.is_child() {
+                children = true;
+                (
+                    "  ",
+                    jurisdiction.as_deref().map(|value| {
+                        let flat = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if flat.chars().count() > 160 {
+                            format!("{}…", flat.chars().take(159).collect::<String>())
+                        } else {
+                            flat
+                        }
+                    }),
+                )
+            } else {
+                ("", jurisdiction.clone())
+            };
+            content.push_str(&format!(
+                "{indent}- {}{}\n",
+                cairn_uri::build_thread_uri(project_key, home),
+                charter
+                    .map(|value| format!(" — {value}"))
+                    .unwrap_or_default()
+            ));
+        }
+        if children {
+            content.push_str(
+                        "\nAn indented thread is a child of the thread above it and reports to it. Route to the parent unless the child's charter names the thing exactly.\n",
+                    );
+        }
+    }
+
+    if let Some(section) = db_context
+        .project_key
+        .as_deref()
+        .and_then(|key| build_project_roots_section(key, &db_context.project_roots))
+    {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(&section);
+    }
+
+    // WHY: only locally configured server identity belongs in the trusted
+    // prompt; remote tool metadata is discovered through MCP resource
+    // reads, never through the catalog store during prompt assembly.
+    let source = library
+        .project_source
+        .as_ref()
+        .map(|project| project.source());
+    let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
+        &orch.config_dir,
+        source.as_ref(),
+        &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
+    );
+    if let Some(section) = crate::config::mcp_servers::render_mcp_affordance_block(&mcp_servers) {
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        content.push_str(&section);
+    }
+
+    if let Some(source) = source.as_ref() {
+        let proj_config = crate::config::project_settings::load_project_settings_in_force(source);
+
+        if let Some(checks) = proj_config.checks.as_ref().filter(|_| authoring) {
+            let section = build_project_checks_section(checks);
+            if let Some(section) = section {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&section);
+            }
+        }
+
+        let standing = {
+            let (orch, run_id) = (orch.clone(), run_id.to_string());
+            cairn_core_base::storage::run_db_blocking(move || async move {
+                Ok(crate::standing_grants::launch_section(&orch, &run_id).await)
+            })
+            .ok()
+            .flatten()
+        };
+        if let Some(section) = standing {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&section);
+        }
+
+        if let Some(terminal_commands) =
+            proj_config.terminal_commands.as_ref().filter(|_| authoring)
+        {
+            if let Some(section) = build_available_terminals_section(terminal_commands) {
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&section);
+            }
+        }
+
+        if let Some(ref references) = proj_config.references {
+            if !references.is_empty() {
+                let references_section =
+                    crate::references::build_references_prompt(&orch.config_dir, references);
+                if !references_section.is_empty() {
+                    if !content.is_empty() {
+                        content.push_str("\n\n");
+                    }
+                    content.push_str(&references_section);
+                }
+            }
+        }
+    }
+
+    if let Some(sections) = &prompt_pins.owner_sections {
+        if !sections.is_empty() {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(sections);
+        }
+    } else {
+        if let Some(info) = output_schema {
+            if let Ok(schema_value) = crate::output_schemas::resolve_output_schema(
+                orch.schema_dir.as_deref(),
+                &info.schema,
+            ) {
+                let delivery = match (db_context.recipe_node_id.as_deref(), execution_id) {
+                    (Some(node_id), Some(execution_id)) => {
+                        resolve_is_delivery(orch, execution_id, node_id)
+                    }
+                    _ => false,
+                };
+                let section = build_output_artifact_section(info, &schema_value, delivery);
+                if !content.is_empty() {
+                    content.push_str("\n\n");
+                }
+                content.push_str(&section);
+            }
+        }
+
+        if output_schema.is_none() {
+            if let (Some(node_id), Some(execution_id)) =
+                (db_context.recipe_node_id.as_deref(), execution_id)
+            {
+                if resolve_is_long_running(orch, execution_id, node_id, false) {
+                    if !content.is_empty() {
+                        content.push_str("\n\n");
+                    }
+                    content.push_str(&build_standing_node_section());
+                }
+            }
+        }
+    }
+
+    if let (Some(node_id), Some(execution_id)) =
+        (db_context.recipe_node_id.as_deref(), execution_id)
+    {
+        if let Some(section) = resolve_contribution_section(orch, execution_id, node_id) {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&section);
+        }
+    }
+
+    if let (None, Some(node_id), Some(execution_id)) = (
+        &prompt_pins.owner_sections,
+        db_context.recipe_node_id.as_deref(),
+        execution_id,
+    ) {
+        let ctx_self_targets = resolve_ctx_self_targets(orch, execution_id, node_id);
+        if let Some(section) = build_ctx_self_section(&ctx_self_targets, orch.schema_dir.as_deref())
+        {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&section);
+        }
+    }
+
+    Ok(content)
+}
+
+const ROLE_OPEN: &str = "<agent_role>\n";
+const ROLE_CLOSE: &str = "\n</agent_role>";
+
+pub(crate) struct CurrentPrompt {
+    pub(crate) segments: Vec<PromptSegment>,
+    project_unread: bool,
+}
+
+impl CurrentPrompt {
+    pub(crate) fn stable_part_differs(&self, opening: &[PromptSegment]) -> bool {
+        self.stable_text(&self.segments) != self.stable_text(opening)
+    }
+
+    // WHY: a machine-served MCP server is listed only while a machine serving it is
+    // connected, so its entry comes and goes with no change to the instructions.
+    fn stable_text(&self, segments: &[PromptSegment]) -> String {
+        segments
+            .iter()
+            .filter(|segment| segment.kind != SEGMENT_KIND_DYNAMIC)
+            .filter(|segment| !(self.project_unread && segment.kind == SEGMENT_KIND_PROJECT))
+            .map(|segment| crate::config::mcp_servers::without_machine_services(&segment.text))
+            .collect()
+    }
+}
+
+pub(crate) fn current_prompt(
+    orch: &Orchestrator,
+    run_id: &str,
+    agent_config: Option<&crate::models::AgentConfig>,
+    output_schema: Option<&crate::models::OutputSchemaInfo>,
+    execution_id: Option<&str>,
+) -> Result<CurrentPrompt, String> {
+    let db_context = session_db_context(orch, run_id)?;
+    let library = load_launch_library(orch, db_context.project_id.as_deref(), agent_config)?;
+    let head = role_prompt_head(
+        orch,
+        run_id,
+        &db_context,
+        &library,
+        agent_config,
+        output_schema,
+        execution_id,
+    )?;
+    let (project, project_unread) = match run_db_blocking(|| {
+        crate::workspace::instructions::read_project_instructions(orch, run_id)
+    }) {
+        Ok(found) => (found.map(|found| found.text), false),
+        Err(error) => {
+            log::warn!(
+                "Comparing the prompt of run {run_id} without project instructions: {error}"
+            );
+            (None, true)
+        }
+    };
+    Ok(CurrentPrompt {
+        segments: assemble_prompt_segments(
+            &crate::system_prompt::cairn_system_prompt(library.prompt_profile),
+            crate::workspace::instructions::read_workspace_instructions().as_deref(),
+            project.as_deref(),
+            Some(&format!("{ROLE_OPEN}{head}{ROLE_CLOSE}")),
+            Some(ROLE_CLOSE),
+        ),
+        project_unread,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_agent_session(
     orch: &Orchestrator,
@@ -3377,51 +3776,16 @@ pub(crate) fn start_agent_session(
     let process_residence = process_residence.to_string_lossy().to_string();
     log::info!("Session home URI: {}", home_uri);
 
-    let project_source = db_context
-        .project_id
-        .as_deref()
-        .map(|project_id| orch.project_source_context(project_id))
-        .transpose()?;
-    if let Some(source) = &project_source {
-        super::config_resource::migrate_contextual_disables_blocking(
-            orch,
-            &source.project_id,
-            source,
-        )?;
-    }
-    let session_library =
-        crate::config::library_roots::roots(&orch.config_dir, project_source.as_ref());
     let contextual_ready = std::time::Instant::now();
-    let contextual_policy =
-        crate::config::library_roots::contextual_packages(project_source.as_ref());
-
-    let (selected_file_agents, prompt_profile) = {
-        use crate::config::contextual_packages::ContextualPackageKind;
-        use crate::config::{agents as config_agents, ConfigResult};
-        let mut by_id = std::collections::BTreeMap::new();
-        for result in config_agents::list_agents(&session_library).unwrap_or_default() {
-            if let ConfigResult::Ok(agent) = result {
-                by_id.entry(agent.id.clone()).or_insert(agent);
-            }
-        }
-        let read_only = agent_config
-            .and_then(|config| by_id.get(&config.id))
-            .is_some_and(|agent| agent.read_only);
-        by_id.retain(|id, agent| {
-            contextual_policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)
-        });
-        (
-            by_id.into_values().collect::<Vec<_>>(),
-            crate::system_prompt::PromptProfile::for_agent(read_only),
-        )
-    };
-    let authoring = prompt_profile == crate::system_prompt::PromptProfile::Authoring;
+    let library = load_launch_library(orch, db_context.project_id.as_deref(), agent_config)?;
+    let prompt_profile = library.prompt_profile;
+    let authoring = library.authoring();
 
     let mut event = crate::resume_timing::ResumeTimingEvent::new("contextual_packages_ready")
         .elapsed(contextual_ready);
     event.run_id = Some(run_id);
     event.session_id = Some(&session_id_for_timing);
-    event.count = Some(selected_file_agents.len());
+    event.count = Some(library.available_agents.len());
     event.emit();
 
     // WHY: a profile generation's run is marked in the private ledger here, before
@@ -3469,7 +3833,6 @@ pub(crate) fn start_agent_session(
         reasoning_effort,
         service_tier,
     ) = {
-        use crate::config::skills as config_skills;
         let run_issue_id = db_context.run_issue_id.clone();
         let project_key = db_context.project_key.clone();
         let project_path_for_prompt = db_context.project_path.clone();
@@ -3490,39 +3853,6 @@ pub(crate) fn start_agent_session(
                 extras.service_tier.clone(),
             )
         };
-
-        let available_agents: Vec<(String, String, String)> = {
-            let mut result: Vec<_> = selected_file_agents
-                .iter()
-                .map(|agent| {
-                    (
-                        agent.id.clone(),
-                        agent.name.clone(),
-                        agent.description.clone(),
-                    )
-                })
-                .collect();
-            result.sort_by(|a, b| a.1.cmp(&b.1));
-            result
-        };
-
-        let prompt_pins = db_context
-            .job_id
-            .clone()
-            .map(|job_id| crate::execution::jobs::load_job_prompt_pins(orch, job_id))
-            .transpose()?
-            .unwrap_or_default();
-        let pinned_ids: std::collections::HashSet<&str> = prompt_pins
-            .skills
-            .iter()
-            .map(|(pin, _)| pin.name.as_str())
-            .collect();
-        let skill_catalog =
-            config_skills::contextual_skill_groups(&session_library, &contextual_policy)
-                .map(|groups| render_skill_catalog(&groups, &pinned_ids))
-                .unwrap_or_default();
-
-        let available_threads_for_prompt = db_context.available_threads.clone();
 
         let resolved_model = model.clone();
 
@@ -3568,245 +3898,15 @@ pub(crate) fn start_agent_session(
         );
 
         let (system_prompt_content, system_prompt_dynamic_tail) = {
-            let mut content = agent_config
-                .as_ref()
-                .map(|a| a.prompt.clone())
-                .unwrap_or_default();
-
-            content = declarative_owner_base(&content, prompt_pins.neutral_owner_body.as_deref())
-                .to_owned();
-            for (pin, package) in &prompt_pins.skills {
-                let body = config_skills::pinned_skill_prompt(pin, package)?;
-                content.push_str(&format!("\n\n## Attached skill: {}\n\n{body}", pin.name));
-            }
-
-            let instruction = match (db_context.recipe_node_id.as_deref(), _execution_id) {
-                (Some(node_id), Some(execution_id)) => {
-                    resolve_instruction_prompt(orch, execution_id, node_id)
-                }
-                _ => String::new(),
-            };
-            if !instruction.is_empty() {
-                if !content.is_empty() {
-                    content.push_str("\n\n");
-                }
-                content.push_str(&instruction);
-            }
-
-            if !available_agents.is_empty() {
-                if !content.is_empty() {
-                    content.push_str("\n\n");
-                }
-                content.push_str("## Available Agents\n\n");
-                content.push_str(
-                    "Spawn these agents by appending to your node's tasks collection (`cairn:~/tasks`) via `write`, using the agent name as `subagentType`:\n\n",
-                );
-                for (_id, name, description) in &available_agents {
-                    content.push_str(&format!("- **{}**: {}\n", name, description));
-                }
-            }
-
-            if !skill_catalog.is_empty() {
-                if !content.is_empty() {
-                    content.push_str("\n\n");
-                }
-                content.push_str(&skill_catalog);
-            }
-
-            if !available_threads_for_prompt.is_empty() {
-                if !content.is_empty() {
-                    content.push_str("\n\n");
-                }
-                content.push_str("## Project Threads\n\n");
-                let project_key = project_key.as_deref().unwrap_or("PROJECT");
-                content.push_str(&format!(
-                    "Read the full collection at cairn://p/{project_key}/threads. Threads in this project:\n\n"
-                ));
-                let mut children = false;
-                for (home, jurisdiction) in &available_threads_for_prompt {
-                    let (indent, charter) = if home.is_child() {
-                        children = true;
-                        (
-                            "  ",
-                            jurisdiction.as_deref().map(|value| {
-                                let flat = value.split_whitespace().collect::<Vec<_>>().join(" ");
-                                if flat.chars().count() > 160 {
-                                    format!("{}…", flat.chars().take(159).collect::<String>())
-                                } else {
-                                    flat
-                                }
-                            }),
-                        )
-                    } else {
-                        ("", jurisdiction.clone())
-                    };
-                    content.push_str(&format!(
-                        "{indent}- {}{}\n",
-                        cairn_uri::build_thread_uri(project_key, home),
-                        charter
-                            .map(|value| format!(" — {value}"))
-                            .unwrap_or_default()
-                    ));
-                }
-                if children {
-                    content.push_str(
-                        "\nAn indented thread is a child of the thread above it and reports to it. Route to the parent unless the child's charter names the thing exactly.\n",
-                    );
-                }
-            }
-
-            if let Some(section) = project_key
-                .as_deref()
-                .and_then(|key| build_project_roots_section(key, &db_context.project_roots))
-            {
-                if !content.is_empty() {
-                    content.push_str("\n\n");
-                }
-                content.push_str(&section);
-            }
-
-            // WHY: only locally configured server identity belongs in the trusted
-            // prompt; remote tool metadata is discovered through MCP resource
-            // reads, never through the catalog store during prompt assembly.
-            let source = project_source.as_ref().map(|project| project.source());
-            let mcp_servers = crate::config::mcp_servers::prompt_mcp_servers(
-                &orch.config_dir,
-                source.as_ref(),
-                &crate::config::machine_services::MachineServiceSnapshot::capture(orch),
-            );
-            if let Some(section) =
-                crate::config::mcp_servers::render_mcp_affordance_block(&mcp_servers)
-            {
-                if !content.is_empty() {
-                    content.push_str("\n\n");
-                }
-                content.push_str(&section);
-            }
-
-            if let Some(source) = source.as_ref() {
-                let proj_config =
-                    crate::config::project_settings::load_project_settings_in_force(source);
-
-                if let Some(checks) = proj_config.checks.as_ref().filter(|_| authoring) {
-                    let section = build_project_checks_section(checks);
-                    if let Some(section) = section {
-                        if !content.is_empty() {
-                            content.push_str("\n\n");
-                        }
-                        content.push_str(&section);
-                    }
-                }
-
-                let standing = {
-                    let (orch, run_id) = (orch.clone(), run_id.to_string());
-                    cairn_core_base::storage::run_db_blocking(move || async move {
-                        Ok(crate::standing_grants::launch_section(&orch, &run_id).await)
-                    })
-                    .ok()
-                    .flatten()
-                };
-                if let Some(section) = standing {
-                    if !content.is_empty() {
-                        content.push_str("\n\n");
-                    }
-                    content.push_str(&section);
-                }
-
-                if let Some(terminal_commands) =
-                    proj_config.terminal_commands.as_ref().filter(|_| authoring)
-                {
-                    if let Some(section) = build_available_terminals_section(terminal_commands) {
-                        if !content.is_empty() {
-                            content.push_str("\n\n");
-                        }
-                        content.push_str(&section);
-                    }
-                }
-
-                if let Some(ref references) = proj_config.references {
-                    if !references.is_empty() {
-                        let references_section = crate::references::build_references_prompt(
-                            &orch.config_dir,
-                            references,
-                        );
-                        if !references_section.is_empty() {
-                            if !content.is_empty() {
-                                content.push_str("\n\n");
-                            }
-                            content.push_str(&references_section);
-                        }
-                    }
-                }
-            }
-
-            if let Some(sections) = &prompt_pins.owner_sections {
-                if !sections.is_empty() {
-                    if !content.is_empty() {
-                        content.push_str("\n\n");
-                    }
-                    content.push_str(sections);
-                }
-            } else {
-                if let Some(info) = _output_schema {
-                    if let Ok(schema_value) = crate::output_schemas::resolve_output_schema(
-                        orch.schema_dir.as_deref(),
-                        &info.schema,
-                    ) {
-                        let delivery = match (db_context.recipe_node_id.as_deref(), _execution_id) {
-                            (Some(node_id), Some(execution_id)) => {
-                                resolve_is_delivery(orch, execution_id, node_id)
-                            }
-                            _ => false,
-                        };
-                        let section = build_output_artifact_section(info, &schema_value, delivery);
-                        if !content.is_empty() {
-                            content.push_str("\n\n");
-                        }
-                        content.push_str(&section);
-                    }
-                }
-
-                if _output_schema.is_none() {
-                    if let (Some(node_id), Some(execution_id)) =
-                        (db_context.recipe_node_id.as_deref(), _execution_id)
-                    {
-                        if resolve_is_long_running(orch, execution_id, node_id, false) {
-                            if !content.is_empty() {
-                                content.push_str("\n\n");
-                            }
-                            content.push_str(&build_standing_node_section());
-                        }
-                    }
-                }
-            }
-
-            if let (Some(node_id), Some(execution_id)) =
-                (db_context.recipe_node_id.as_deref(), _execution_id)
-            {
-                if let Some(section) = resolve_contribution_section(orch, execution_id, node_id) {
-                    if !content.is_empty() {
-                        content.push_str("\n\n");
-                    }
-                    content.push_str(&section);
-                }
-            }
-
-            if let (None, Some(node_id), Some(execution_id)) = (
-                &prompt_pins.owner_sections,
-                db_context.recipe_node_id.as_deref(),
+            let mut content = role_prompt_head(
+                orch,
+                run_id,
+                &db_context,
+                &library,
+                agent_config.as_ref(),
+                _output_schema,
                 _execution_id,
-            ) {
-                let ctx_self_targets = resolve_ctx_self_targets(orch, execution_id, node_id);
-                if let Some(section) =
-                    build_ctx_self_section(&ctx_self_targets, orch.schema_dir.as_deref())
-                {
-                    if !content.is_empty() {
-                        content.push_str("\n\n");
-                    }
-                    content.push_str(&section);
-                }
-            }
-
+            )?;
             let dynamic_start = content.len();
             if !content.is_empty() {
                 content.push_str("\n\n");
@@ -3841,8 +3941,8 @@ pub(crate) fn start_agent_session(
                 content.push_str(&section);
             }
 
-            let dynamic_tail = format!("{}\n</agent_role>", &content[dynamic_start..]);
-            let wrapped = format!("<agent_role>\n{}\n</agent_role>", content);
+            let dynamic_tail = format!("{}{ROLE_CLOSE}", &content[dynamic_start..]);
+            let wrapped = format!("{ROLE_OPEN}{content}{ROLE_CLOSE}");
             (Some(wrapped), Some(dynamic_tail))
         };
 
@@ -6015,7 +6115,20 @@ mod tests {
                     None,
                 )
                 .unwrap_or_else(|error| panic!("{run_id} reaches the capturing backend: {error}"));
-                prompts.lock().unwrap().pop().unwrap()
+                let launched = prompts.lock().unwrap().pop().unwrap();
+                let current = current_prompt(&orch, run_id, Some(&agent), output, None).unwrap();
+                let role = current
+                    .segments
+                    .iter()
+                    .find(|segment| segment.kind == SEGMENT_KIND_AGENT)
+                    .unwrap();
+                let (_, tail) = launched
+                    .split_once(role.text.trim_start())
+                    .unwrap_or_else(|| {
+                        panic!("{run_id}: the prompt read before a launch is not the launched one")
+                    });
+                assert!(tail.starts_with("\n\n## Orientation"), "{run_id}: {tail}");
+                launched
             };
         for (id, description, metadata) in [
             ("catalog-guide", "Parent guide", ""),
@@ -6439,6 +6552,77 @@ mod tests {
                 .text,
             "\n\n<agent_role>\nbuilder body"
         );
+    }
+
+    #[test]
+    fn only_the_stable_part_of_a_prompt_counts_as_changed() {
+        let prompt = |skills: &str, project: &str, tail: &str| {
+            assemble_prompt_segments(
+                "cairn",
+                None,
+                Some(project),
+                Some(&format!("role\n{skills}{tail}")),
+                Some(tail),
+            )
+        };
+        let current = |project_unread| CurrentPrompt {
+            segments: prompt("- one\n", "project", "\ntoday"),
+            project_unread,
+        };
+        let read = current(false);
+        assert!(!read.stable_part_differs(&prompt("- one\n", "project", "\nyesterday")));
+        assert!(read.stable_part_differs(&prompt("- two\n", "project", "\ntoday")));
+        let other_project = prompt("- one\n", "older project", "\ntoday");
+        assert!(read.stable_part_differs(&other_project));
+        assert!(!current(true).stable_part_differs(&other_project));
+    }
+
+    #[test]
+    fn a_machine_service_connecting_does_not_change_the_stable_prompt() {
+        let server = |transport: &str| -> cairn_packs::server_config::McpServerConfig {
+            serde_json::from_value(serde_json::json!({
+                "type": transport, "command": "serve", "url": "http://127.0.0.1:1/mcp"
+            }))
+            .unwrap()
+        };
+        let machine = crate::config::mcp_servers::MACHINE_SERVICE_TRANSPORT;
+        let prompt = |servers: &[(&str, &str)], next: &str| {
+            let servers = servers
+                .iter()
+                .map(|(name, transport)| (name.to_string(), server(transport)))
+                .collect();
+            let section = crate::config::mcp_servers::render_mcp_affordance_block(&servers)
+                .map(|section| format!("\n\n{section}"))
+                .unwrap_or_default();
+            assemble_prompt_segments(
+                "cairn",
+                None,
+                None,
+                Some(&format!("## Threads\n\n- one\n{section}{next}\ntail")),
+                Some("\ntail"),
+            )
+        };
+        let differs = |now: Vec<PromptSegment>, opening: Vec<PromptSegment>| {
+            CurrentPrompt {
+                segments: now,
+                project_unread: false,
+            }
+            .stable_part_differs(&opening)
+        };
+        for next in ["", "\n\n## Project checks\n\n- **lint**"] {
+            for others in [&[][..], &[("docs", "http")][..]] {
+                let connected = [others, &[("axon", machine)][..]].concat();
+                assert!(prompt(&connected, next)
+                    .iter()
+                    .any(|segment| segment.text.contains("**axon**")));
+                assert!(!differs(prompt(others, next), prompt(&connected, next)));
+                assert!(!differs(prompt(&connected, next), prompt(others, next)));
+            }
+            assert!(differs(
+                prompt(&[("docs", "http")], next),
+                prompt(&[("axon", machine)], next)
+            ));
+        }
     }
 
     #[test]

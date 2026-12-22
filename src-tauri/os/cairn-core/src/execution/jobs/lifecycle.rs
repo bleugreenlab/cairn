@@ -157,6 +157,8 @@ const PROVIDER_REFUSAL_BOUNDARY_REASON: &str = "provider_refusal";
 
 const CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON: &str = "transcript_missing";
 
+pub const SYSTEM_PROMPT_CHANGED_BOUNDARY_REASON: &str = "system_prompt_changed";
+
 impl SessionBoundary {
     fn provider_change(from: String, to: String, model: Option<&str>, seed_bytes: usize) -> Self {
         Self {
@@ -4371,6 +4373,22 @@ fn continue_job_launch_locked_inner(
                                         );
                                     (new_id, session_start, run_start_mode)
                                 }
+                                ReseedDecision::PromptRefreshed(outcome) => {
+                                    let session_start = crate::backends::SessionStart::New {
+                                        session_id: outcome.new_session_id.clone(),
+                                    };
+                                    let run_start_mode = run_start_mode(&session_start).to_string();
+                                    session_boundary = Some(
+                                        SessionBoundary::digest_reseed(
+                                            session.backend.clone(),
+                                            outcome.seed_content.len(),
+                                        )
+                                        .with_reason(SYSTEM_PROMPT_CHANGED_BOUNDARY_REASON),
+                                    );
+                                    let new_id = outcome.new_session_id.clone();
+                                    reseed_outcome = Some(outcome);
+                                    (new_id, session_start, run_start_mode)
+                                }
                                 ReseedDecision::NativeResume(decision) => {
                                     cache_decision = decision.map(|decision| {
                                         decision.with_cold_cause(prefix_reading.cold_cause)
@@ -5683,6 +5701,7 @@ enum RebuildCause {
         window: i64,
         threshold: f64,
     },
+    PromptChanged,
 }
 
 fn kib(bytes: i64) -> String {
@@ -5745,6 +5764,12 @@ fn rebuild_cause_line(cause: RebuildCause, seed: &str, verbatim: &VerbatimTurns)
             approx_tokens(used),
             approx_tokens(crate::resource_support::values::seed_tokens(seed) as i64),
         ),
+        RebuildCause::PromptChanged => {
+            "your instructions changed after this conversation opened, and Antigravity keeps the \
+             instructions a conversation opened with, so resuming would have run on the old ones; \
+             your system prompt is now current"
+                .to_string()
+        }
     };
     let kept = if verbatim.total > 0 && verbatim.kept.len() == verbatim.total {
         format!("all {} turns", verbatim.total)
@@ -5783,6 +5808,25 @@ mod rebuild_cause_tests {
              prompt-cache horizon, so resuming would have re-sent the whole 412 KiB \
              conversation uncached; this seed is 38 KiB. Verbatim below: turns 40–42 of 42; \
              earlier turns are summarized with addresses that read them in full."
+        );
+    }
+
+    #[test]
+    fn a_prompt_rebuild_names_the_instructions_and_the_verbatim_turns() {
+        let line = rebuild_cause_line(
+            RebuildCause::PromptChanged,
+            "seed",
+            &VerbatimTurns {
+                kept: vec![0, 1],
+                total: 2,
+            },
+        );
+        assert_eq!(
+            line,
+            "Why this rebuild: your instructions changed after this conversation opened, and \
+             Antigravity keeps the instructions a conversation opened with, so resuming would \
+             have run on the old ones; your system prompt is now current. Verbatim below: all 2 \
+             turns."
         );
     }
 
@@ -5887,6 +5931,7 @@ struct ContinuationReadings {
 
 pub enum ReseedDecision {
     Rebuilt(ReseedOutcome, Option<CacheDecision>),
+    PromptRefreshed(ReseedOutcome),
     NativeResume(Option<CacheDecision>),
 }
 
@@ -5958,6 +6003,11 @@ pub fn attempt_session_reseed(
     };
 
     if thread_compaction_capability(owning_db, &job.id).is_enabled() {
+        if let Some(outcome) =
+            attempt_agy_prompt_refresh(orch, owning_db, job, session, readings, target_backend)
+        {
+            return ReseedDecision::PromptRefreshed(outcome);
+        }
         return attempt_thread_compaction(orch, owning_db, job, session, readings, target_backend);
     }
 
@@ -6097,6 +6147,124 @@ pub fn attempt_session_reseed(
             ReseedDecision::NativeResume(None)
         }
     }
+}
+
+fn attempt_agy_prompt_refresh(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    session: &Session,
+    readings: ContinuationReadings,
+    target_backend: Option<&str>,
+) -> Option<ReseedOutcome> {
+    if job.parent_job_id.is_some()
+        || ResumeBackend::from_key(&session.backend) != ResumeBackend::Agy
+        || readings.prefix_cache != PrefixCacheState::Cold
+        || window_pressure_reached(
+            readings.occupancy,
+            orch.get_settings().thread_compact_threshold,
+        )
+    {
+        return None;
+    }
+    let short = &job.id[..job.id.len().min(8)];
+    match stable_prompt_changed(orch, owning_db, job, session) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            log::warn!(
+                "Could not compare the system prompt of thread {short} with its opening one; \
+                 continuing without a prompt refresh: {error}"
+            );
+            return None;
+        }
+    }
+    let rebuilt = compose_forced_reseed(orch, owning_db, job, session)
+        .map_err(String::from)
+        .and_then(|composed| {
+            apply_composed_reseed(
+                orch,
+                owning_db,
+                job,
+                session,
+                composed.with_cause(RebuildCause::PromptChanged),
+                Rotation {
+                    reason: RotationReason::Reseed,
+                    target_backend,
+                    boundary: None,
+                },
+            )
+        });
+    match rebuilt {
+        Ok(outcome) => {
+            log::info!(
+                "System prompt changed for cold agy thread {short}: rotated session {} -> {}",
+                &session.id[..session.id.len().min(8)],
+                &outcome.new_session_id[..outcome.new_session_id.len().min(8)],
+            );
+            Some(outcome)
+        }
+        Err(error) => {
+            log::warn!("Prompt refresh failed for agy thread {short}: {error}");
+            None
+        }
+    }
+}
+
+fn stable_prompt_changed(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    session: &Session,
+) -> Result<bool, String> {
+    let Some(recorded) = opening_prompt_event(owning_db, &session.id)? else {
+        return Ok(false);
+    };
+    let opening = crate::orchestrator::session::recorded_prompt_segments(&recorded)
+        .ok_or("the opening prompt is not recorded exactly")?;
+    Ok(current_thread_prompt(orch, owning_db, job, session)?.stable_part_differs(&opening))
+}
+
+fn current_thread_prompt(
+    orch: &Orchestrator,
+    owning_db: &Arc<LocalDb>,
+    job: &DbJob,
+    session: &Session,
+) -> Result<crate::orchestrator::session::CurrentPrompt, String> {
+    let run_id =
+        latest_run_for_session(owning_db, &session.id).ok_or("the session has no recorded run")?;
+    let mut job = job.clone();
+    let agent_config = super::config_loading::load_launch_agent_config(orch, &mut job)?;
+    let output_schema = run_db(find_job_downstream_artifact_schema(
+        owning_db.clone(),
+        job.clone(),
+    ))?;
+    crate::orchestrator::session::current_prompt(
+        orch,
+        &run_id,
+        agent_config.as_ref(),
+        output_schema.as_ref(),
+        job.execution_id.as_deref(),
+    )
+}
+
+// WHY: `sequence` restarts with every run, so only creation order finds the first prompt.
+fn opening_prompt_event(
+    owning_db: &Arc<LocalDb>,
+    session_id: &str,
+) -> Result<Option<String>, String> {
+    let db = owning_db.clone();
+    let session_id = session_id.to_string();
+    run_db(async move {
+        db.query_opt_text(
+            "SELECT data FROM events
+              WHERE session_id = ?1 AND event_type = 'system:prompt'
+              ORDER BY created_at, rowid LIMIT 1",
+            (session_id,),
+        )
+        .await
+        .map_err(|error| error.to_string())
+    })
 }
 
 fn refuse_window_rotation(
@@ -7673,6 +7841,35 @@ pub mod testing {
             .unwrap();
         }
         (orch, db)
+    }
+
+    pub fn stable_prompt_changed(
+        orch: &Orchestrator,
+        db: &Arc<cairn_core_base::storage::LocalDb>,
+        job: &super::DbJob,
+        session: &super::Session,
+    ) -> Result<bool, String> {
+        super::stable_prompt_changed(orch, db, job, session)
+    }
+
+    pub fn record_prompt(
+        orch: &Orchestrator,
+        db: &Arc<cairn_core_base::storage::LocalDb>,
+        job: &super::DbJob,
+        session: &super::Session,
+        tail: &str,
+    ) {
+        let mut segments = super::current_thread_prompt(orch, db, job, session)
+            .unwrap()
+            .segments;
+        segments.last_mut().unwrap().text = tail.to_string();
+        crate::orchestrator::session::persist_system_prompt_event(
+            orch,
+            "r1",
+            Some(&session.id),
+            &session.backend,
+            &segments,
+        );
     }
 
     pub async fn cache_state_at(

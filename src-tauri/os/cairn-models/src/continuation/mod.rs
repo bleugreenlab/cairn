@@ -12,12 +12,13 @@ pub use digest::{
 };
 pub use transcript::{Entry, Marker, ToolCall, ToolOutcome, Transcript, TranscriptBuilder, Turn};
 
-use crate::types::catalog::{CLAUDE_FAMILY_BACKEND, CODEX_BACKEND};
+use crate::types::catalog::{AGY_BACKEND_KEY, CLAUDE_FAMILY_BACKEND, CODEX_BACKEND};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeBackend {
     Claude,
     Codex,
+    Agy,
     Other,
 }
 
@@ -27,6 +28,8 @@ impl ResumeBackend {
             ResumeBackend::Claude
         } else if persisted.eq_ignore_ascii_case(CODEX_BACKEND) {
             ResumeBackend::Codex
+        } else if persisted.eq_ignore_ascii_case(AGY_BACKEND_KEY) {
+            ResumeBackend::Agy
         } else {
             ResumeBackend::Other
         }
@@ -37,6 +40,9 @@ pub fn prompt_cache_horizon_secs(backend: ResumeBackend) -> Option<i64> {
     match backend {
         ResumeBackend::Claude => Some(60 * 60),
         ResumeBackend::Codex => Some(30 * 60),
+        // WHY: Google publishes no lifetime. In Cairn's recorded turns most agy resumes
+        // re-send their prefix uncached after two idle hours.
+        ResumeBackend::Agy => Some(2 * 60 * 60),
         ResumeBackend::Other => None,
     }
 }
@@ -338,6 +344,9 @@ mod tests {
 
         assert_eq!(at("codex", 1_799), PrefixCacheState::Warm);
         assert_eq!(at("codex", 1_800), PrefixCacheState::Cold);
+
+        assert_eq!(at("agy", 7_199), PrefixCacheState::Warm);
+        assert_eq!(at("agy", 7_200), PrefixCacheState::Cold);
 
         assert_eq!(
             at("openrouter", 10 * 24 * 60 * 60),

@@ -478,5 +478,15 @@ mod tests {
             lifetime_verdict(&idle, 3600, now),
             Some(RetireCause::IdlePastHorizon)
         );
+        let agy = LifetimeFacts {
+            backend: "agy".into(),
+            last_provider_request_at: Some(now - 7_199),
+            ..idle
+        };
+        assert_eq!(lifetime_verdict(&agy, 7_199, now), None);
+        assert_eq!(
+            lifetime_verdict(&agy, 7_200, now + 1),
+            Some(RetireCause::IdlePastHorizon)
+        );
     }
 }

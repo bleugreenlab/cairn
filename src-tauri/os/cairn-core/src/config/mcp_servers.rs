@@ -602,6 +602,27 @@ fn delete_in_tree_mcp_server(
 
 const PROJECT_HEADER: &str = "# Cairn Project Configuration";
 
+const MACHINE_SERVICE_LABEL: &str = "(machine service)";
+
+const MCP_SECTION_INTRO: &str = "## MCP Servers\n\n\
+         External MCP servers reachable through the `cairn://mcp` gateway. Invoke a tool with \
+         run {target:\"cairn://mcp/<server>/<tool>\", payload:{args_json:{...}}}; read \
+         `cairn://mcp/<server>` for tools and argument schemas. Readiness is not checked \
+         here; that read connects and reports it.\n\n";
+
+pub(crate) fn without_machine_services(prompt: &str) -> String {
+    let kept: String = prompt
+        .split_inclusive('\n')
+        .filter(|line| !(line.starts_with("- **") && line.contains(MACHINE_SERVICE_LABEL)))
+        .collect();
+    match kept.split_once(MCP_SECTION_INTRO) {
+        Some((before, after)) if !after.starts_with("- **") => {
+            format!("{}{after}", before.strip_suffix("\n\n").unwrap_or(before))
+        }
+        _ => kept,
+    }
+}
+
 pub(crate) fn render_mcp_affordance_block(
     servers: &HashMap<String, McpServerConfig>,
 ) -> Option<String> {
@@ -611,18 +632,12 @@ pub(crate) fn render_mcp_affordance_block(
     let mut names: Vec<&String> = servers.keys().collect();
     names.sort();
 
-    let mut out = String::from(
-        "## MCP Servers\n\n\
-         External MCP servers reachable through the `cairn://mcp` gateway. Invoke a tool with \
-         run {target:\"cairn://mcp/<server>/<tool>\", payload:{args_json:{...}}}; read \
-         `cairn://mcp/<server>` for tools and argument schemas. Readiness is not checked \
-         here; that read connects and reports it.\n\n",
-    );
+    let mut out = String::from(MCP_SECTION_INTRO);
     for name in names {
         let transport = &servers[name].transport;
         if transport == crate::config::mcp_servers::MACHINE_SERVICE_TRANSPORT {
             out.push_str(&format!(
-                "- **{name}** (machine service) — read `cairn://mcp/{name}` for the machines that \
+                "- **{name}** {MACHINE_SERVICE_LABEL} — read `cairn://mcp/{name}` for the machines that \
                  serve it and their tools; choose one with run's executor selector\n"
             ));
             continue;
