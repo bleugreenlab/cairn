@@ -10,7 +10,7 @@ use super::{
 use crate::interface::complete::{Complete, CompletionCall, CompletionError};
 use crate::wire::replay::SKIPPED_TOOL_RESULT;
 use crate::wire::stream::StreamSink;
-use crate::wire::{Generation, GenerationConfig, TurnToolCall, TurnUsage};
+use crate::wire::{Generation, GenerationConfig, MessageContent, TurnToolCall, TurnUsage};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolDispatch {
@@ -56,6 +56,8 @@ pub trait TurnEffects {
 pub type Reroute<F> = Box<dyn FnMut(&CompletionError, usize) -> Result<(F, String), String>>;
 
 const MAX_REROUTES: usize = 3;
+
+const MALFORMED_TOOL_CALL_NOTE: &str = "Your last tool call was malformed, so it was ignored and nothing ran. Continue with a valid tool call, or answer if you are done.";
 
 fn awaits_capacity(error: &CompletionError) -> bool {
     match error {
@@ -141,8 +143,15 @@ impl<F: ProtocolFamily, E: TurnEffects> HttpTurnHost for FamilyTurn<'_, F, E> {
             generation_id,
             response_model,
             streamed_text,
+            malformed_tool_call,
         } = self.family.read(reply, &self.config.tools)?;
         self.conversation.push(assistant_message);
+        if malformed_tool_call.is_some() && tool_calls.is_empty() {
+            self.conversation.extend(self.family.start_conversation(
+                "",
+                &MessageContent::text(MALFORMED_TOOL_CALL_NOTE.to_string()),
+            ));
+        }
         Ok(Generation {
             assistant_message: (),
             assistant_text,
@@ -153,6 +162,7 @@ impl<F: ProtocolFamily, E: TurnEffects> HttpTurnHost for FamilyTurn<'_, F, E> {
             generation_id,
             response_model,
             streamed_text,
+            malformed_tool_call,
         })
     }
 
@@ -216,7 +226,9 @@ impl<F: ProtocolFamily, E: TurnEffects> HttpTurnHost for FamilyTurn<'_, F, E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::complete::HttpComplete;
     use crate::interface::complete::CompletionReply;
+    use crate::turn::MAX_MALFORMED_TOOL_CALL_RECOVERIES;
     use crate::turn::{ChatFamily, MessagesFamily, ResponsesFamily};
     use crate::wire::anthropic_messages::http::MessagesEndpoint;
     use crate::wire::anthropic_messages::wire::{ContentBlock, MessagesResponse};
@@ -225,9 +237,11 @@ mod tests {
     use crate::wire::openai_responses::http::ResponsesEndpoint;
     use crate::wire::openai_responses::wire::{ResponseEnvelope, ResponsesItem, ResponsesResponse};
     use crate::wire::stream::StreamSummary;
-    use crate::wire::{MessageContent, ToolDefinition};
+    use crate::wire::ToolDefinition;
     use serde_json::{json, Map};
     use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -274,6 +288,7 @@ mod tests {
     struct Effects {
         suspend_on: Option<&'static str>,
         skipped: Vec<String>,
+        ran: Vec<String>,
     }
 
     impl TurnEffects for Effects {
@@ -281,6 +296,7 @@ mod tests {
             Box::new(Quiet)
         }
         fn execute_tool(&mut self, call: &TurnToolCall, _: bool) -> Result<ToolDispatch, String> {
+            self.ran.push(call.id.clone());
             Ok(if self.suspend_on == Some(call.id.as_str()) {
                 ToolDispatch::Suspend(SuspendKind::Prompt)
             } else {
@@ -306,7 +322,7 @@ mod tests {
 
     fn turn<'a, F: ProtocolFamily>(
         family: F,
-        complete: &'a Scripted,
+        complete: &'a dyn Complete,
         effects: Effects,
     ) -> FamilyTurn<'a, F, Effects> {
         let conversation =
@@ -532,5 +548,159 @@ mod tests {
         for exit in [failing(chat()), failing(messages()), failing(responses())] {
             assert_eq!(exit, Err("explained: HTTP 503".to_string()));
         }
+    }
+
+    const MALFORMED: &str = "Model output contains an unrecoverable tool call. Previously delivered tool calls must not be executed again on retry.";
+
+    struct Streamed {
+        exit: Result<TurnExit, String>,
+        ran: Vec<String>,
+        requests: Vec<Vec<Value>>,
+    }
+
+    fn stream_turn(replies: Vec<Vec<Value>>) -> Streamed {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push(body["messages"].as_array().unwrap().clone());
+                let stream: String = reply
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .chain(["data: [DONE]\n\n".to_string()])
+                    .collect();
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{stream}",
+                    stream.len()
+                );
+            }
+        });
+        let mut family = chat();
+        family.endpoint.chat_url = url;
+        let mut turn = turn(family, &HttpComplete, Effects::default());
+        let exit = turn.run();
+        let requests = requests.lock().unwrap().clone();
+        Streamed {
+            exit,
+            ran: turn.effects.ran,
+            requests,
+        }
+    }
+
+    fn delta(delta: Value) -> Value {
+        json!({"choices": [{"delta": delta}]})
+    }
+
+    fn call(index: usize, id: &str, arguments: &str) -> Value {
+        delta(json!({"tool_calls": [{
+            "index": index, "id": id, "type": "function",
+            "function": {"name": "read", "arguments": arguments}
+        }]}))
+    }
+
+    fn malformed() -> Value {
+        json!({"error": {"message": MALFORMED, "type": "server_error", "code": "incomplete_tool_call"}})
+    }
+
+    fn answer() -> Vec<Value> {
+        vec![delta(json!({"content": "done"}))]
+    }
+
+    #[test]
+    fn a_generation_lost_to_a_malformed_call_is_followed_by_another() {
+        for (partial, content) in [
+            (json!({"content": "Let me read it."}), "Let me read it."),
+            (
+                json!({"reasoning": "I should read it."}),
+                "[malformed tool call omitted]",
+            ),
+        ] {
+            let turn = stream_turn(vec![
+                vec![delta(partial.clone()), malformed()],
+                vec![call(0, "a", "{}")],
+                answer(),
+            ]);
+            assert_eq!(turn.exit, Ok(TurnExit::Completed));
+            assert_eq!(turn.ran, ["a"]);
+            let sent = &turn.requests[1];
+            let roles: Vec<_> = sent.iter().map(|message| &message["role"]).collect();
+            assert_eq!(roles, ["system", "user", "assistant", "user"]);
+            assert_eq!(sent[2]["content"], content);
+            assert_eq!(sent[2].get("reasoning"), partial.get("reasoning"));
+            assert!(sent[2].get("tool_calls").is_none());
+            assert_eq!(sent[3]["content"], MALFORMED_TOOL_CALL_NOTE);
+        }
+    }
+
+    #[test]
+    fn complete_calls_before_a_malformed_one_run_once() {
+        let turn = stream_turn(vec![
+            vec![
+                call(0, "a", r#"{"paths":[]}"#),
+                call(1, "b", r#"{"paths":["#),
+                malformed(),
+            ],
+            answer(),
+        ]);
+        assert_eq!(turn.exit, Ok(TurnExit::Completed));
+        assert_eq!(turn.ran, ["a"]);
+        let sent = &turn.requests[1];
+        assert_eq!(sent.len(), 4, "system, user, assistant, one result");
+        assert_eq!(sent[2]["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(sent[2]["tool_calls"][0]["id"], "a");
+        assert_eq!(sent[3]["tool_call_id"], "a");
+    }
+
+    #[test]
+    fn malformed_calls_in_a_row_fail_the_turn_past_the_cap() {
+        let turn = stream_turn(vec![
+            vec![call(0, "a", "{}"), malformed()];
+            MAX_MALFORMED_TOOL_CALL_RECOVERIES + 1
+        ]);
+        let error = turn.exit.unwrap_err();
+        assert!(error.contains("malformed tool calls"), "{error}");
+        assert!(error.contains(MALFORMED), "{error}");
+        assert_eq!(turn.ran.len(), MAX_MALFORMED_TOOL_CALL_RECOVERIES);
+    }
+
+    #[test]
+    fn a_clean_generation_resets_the_malformed_count() {
+        let mut replies = vec![vec![malformed()]; MAX_MALFORMED_TOOL_CALL_RECOVERIES];
+        replies.push(vec![call(0, "a", "{}")]);
+        replies.extend(vec![vec![malformed()]; MAX_MALFORMED_TOOL_CALL_RECOVERIES]);
+        replies.push(answer());
+        assert_eq!(stream_turn(replies).exit, Ok(TurnExit::Completed));
+    }
+
+    #[test]
+    fn any_other_stream_error_still_fails_the_turn() {
+        let turn = stream_turn(vec![vec![
+            call(0, "a", "{}"),
+            json!({"error": {"message": "upstream failed", "code": 500}}),
+        ]]);
+        assert_eq!(turn.exit, Err("explained: upstream failed".to_string()));
+        assert!(turn.ran.is_empty());
+        assert_eq!(turn.requests.len(), 1);
     }
 }

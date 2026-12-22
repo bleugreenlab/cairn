@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_TOOL_ITERATIONS: usize = 200;
 
+pub const MAX_MALFORMED_TOOL_CALL_RECOVERIES: usize = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuspendKind {
     Prompt,
@@ -65,6 +67,7 @@ pub fn run_turn(
     cancel: &AtomicBool,
 ) -> Result<TurnExit, String> {
     let mut exact_cost = None;
+    let mut malformed_in_a_row = 0;
     for _ in 0..MAX_TOOL_ITERATIONS {
         if cancel.load(Ordering::SeqCst) {
             return Ok(TurnExit::Cancelled);
@@ -87,6 +90,7 @@ pub fn run_turn(
             generation_id,
             response_model,
             streamed_text,
+            malformed_tool_call,
         } = generation;
         let truncated = finish_reason.as_deref() == Some("length");
         if let Some(cost) = usage.as_ref().and_then(|usage| usage.cost) {
@@ -112,9 +116,29 @@ pub fn run_turn(
             model: response_model.as_deref(),
             total_cost: exact_cost,
         };
+        if let Some(error) = &malformed_tool_call {
+            malformed_in_a_row += 1;
+            if malformed_in_a_row > MAX_MALFORMED_TOOL_CALL_RECOVERIES {
+                return Err(format!(
+                    "{} produced malformed tool calls in {malformed_in_a_row} generations in a row, so the turn stopped. Last error: {error}",
+                    config.model
+                ));
+            }
+            log::warn!(
+                "{} ignored a malformed tool call and continues the turn ({malformed_in_a_row} in a row, {} complete calls kept) model={}: {error}",
+                config.backend_name,
+                tool_calls.len(),
+                config.model
+            );
+        } else {
+            malformed_in_a_row = 0;
+        }
         if tool_calls.is_empty() {
             if !assistant_text.is_empty() && !streamed_text {
                 host.assistant_message(&assistant_text, meta)?;
+            }
+            if malformed_tool_call.is_some() {
+                continue;
             }
             host.success_result(meta)?;
             if config.has_output_schema && !assistant_text.is_empty() {
@@ -258,6 +282,7 @@ mod tests {
             generation_id: None,
             response_model: None,
             streamed_text: false,
+            malformed_tool_call: None,
         }
     }
     fn drive(host: &mut Host, cancelled: bool) -> Result<TurnExit, String> {

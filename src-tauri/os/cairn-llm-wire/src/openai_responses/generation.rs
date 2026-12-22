@@ -70,6 +70,7 @@ pub fn into_generation(
         .collect();
 
     Ok(Generation {
+        malformed_tool_call: None,
         assistant_text,
         finish_reason: Some(finish_reason(
             status.as_deref(),

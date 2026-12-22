@@ -304,6 +304,7 @@ fn read_stream(
     let mut aggregate = StreamingAggregate::default();
     let mut streamed_text = false;
     let mut saw_done_sentinel = false;
+    let mut ended_at_malformed_tool_call = false;
     let mut stalled = false;
     let mut exceeded_absolute_deadline = false;
     let mut last_progress = Instant::now();
@@ -350,6 +351,11 @@ fn read_stream(
                 endpoint.provider_name
             )
         })?;
+        if let Some(error) = chunk.malformed_tool_call() {
+            aggregate.end_at_malformed_tool_call(error);
+            ended_at_malformed_tool_call = true;
+            break;
+        }
         if let Some(message) = chunk.error_message() {
             if streamed_text {
                 sink.finalize(StreamSummary {
@@ -414,7 +420,7 @@ fn read_stream(
     require_terminal_event(
         &endpoint.provider_name,
         TERMINAL_EVENTS,
-        saw_done_sentinel || aggregate.finish_reason().is_some(),
+        saw_done_sentinel || ended_at_malformed_tool_call || aggregate.finish_reason().is_some(),
         cancel.load(Ordering::SeqCst),
     )?;
 

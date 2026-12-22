@@ -274,3 +274,87 @@ fn a_tool_only_generation_does_not_open_a_live_transcript_row() {
         assert!(sink.summary.is_none());
     }
 }
+
+const MALFORMED: &str = "Model output contains an unrecoverable tool call. Previously delivered tool calls must not be executed again on retry.";
+
+fn post_chat(
+    events: Vec<Value>,
+    sink: &mut RecordingSink,
+) -> Result<openai_compat::wire::ChatResponse, String> {
+    let body = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect::<String>();
+    let (url, server) = serve(body);
+    let cancel = sink.cancel.clone();
+    let response = openai_compat::http::post_chat_completion_streaming(
+        &openai_compat::http::Endpoint {
+            provider_name: "test".into(),
+            backend_key: "test".into(),
+            chat_url: url,
+            headers: vec![],
+            withdrawal: None,
+        },
+        json!({}),
+        &cancel,
+        sink,
+    )
+    .map_err(cairn_llm_wire::CompletionError::into_stream_text);
+    server.join().unwrap();
+    response
+}
+
+fn call_delta(index: usize, name: &str, arguments: &str) -> Value {
+    json!({"choices":[{"delta":{"tool_calls":[{
+        "index": index, "id": format!("call{index}"), "type": "function",
+        "function": {"name": name, "arguments": arguments}
+    }]}}]})
+}
+
+#[test]
+fn a_malformed_tool_call_ends_the_generation_with_its_complete_calls() {
+    let mut sink = RecordingSink::default();
+    let response = post_chat(
+        vec![
+            json!({"choices":[{"delta":{"content":"answer"}}]}),
+            call_delta(0, "read", r#"{"paths":[]}"#),
+            call_delta(1, "run", r#"{"commands":["#),
+            call_delta(2, "run", r#""text""#),
+            call_delta(3, "run", ""),
+            call_delta(4, "", "{}"),
+            json!({"error":{"message": MALFORMED}}),
+        ],
+        &mut sink,
+    )
+    .unwrap();
+    assert_eq!(response.malformed_tool_call.as_deref(), Some(MALFORMED));
+    let calls = response.choices[0].message.tool_calls.as_ref().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call0");
+    assert_eq!(sink.calls, ["text:answer", "finalize"]);
+}
+
+#[test]
+fn only_a_tool_call_error_is_recoverable() {
+    for error in [
+        json!({"message": MALFORMED.to_uppercase()}),
+        json!({"message": "reworded", "code": "incomplete_tool_call"}),
+        json!({"message": "reworded", "code": "invalid_tool_call"}),
+    ] {
+        let events = vec![json!({"error": error})];
+        let response = post_chat(events, &mut RecordingSink::default()).unwrap();
+        assert!(response.malformed_tool_call.is_some(), "{error}");
+        assert!(response.choices[0].message.tool_calls.is_none());
+    }
+    for error in [
+        json!({"message": "internal error", "code": 500}),
+        json!({"message": "context length exceeded", "code": "context_length_exceeded"}),
+    ] {
+        let message = error["message"].as_str().unwrap().to_string();
+        let events = vec![json!({"error": error})];
+        assert_eq!(
+            post_chat(events, &mut RecordingSink::default()).unwrap_err(),
+            message
+        );
+    }
+}

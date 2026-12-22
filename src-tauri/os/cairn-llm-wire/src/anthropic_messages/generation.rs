@@ -69,6 +69,7 @@ pub fn into_generation(
         .collect();
 
     Ok(Generation {
+        malformed_tool_call: None,
         assistant_text,
         tool_calls,
         reasoning_details: (!reasoning.is_empty()).then_some(Value::Array(reasoning)),

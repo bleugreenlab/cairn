@@ -188,6 +188,7 @@ pub struct Generation<M> {
     pub generation_id: Option<String>,
     pub response_model: Option<String>,
     pub streamed_text: bool,
+    pub malformed_tool_call: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

@@ -156,6 +156,8 @@ pub struct ChatResponse {
     pub streamed_text: bool,
     #[serde(default)]
     pub finish_reason: Option<String>,
+    #[serde(skip)]
+    pub malformed_tool_call: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -233,12 +235,26 @@ impl ChatStreamChunk {
         }
         None
     }
+
+    // WHY: oMLX streams each complete call whole, then ends the stream with
+    // this error for a call it could not parse, which it never streams.
+    pub fn malformed_tool_call(&self) -> Option<&str> {
+        let error = self.error.as_ref()?;
+        let coded = matches!(
+            error.code.as_ref().and_then(Value::as_str),
+            Some("incomplete_tool_call" | "invalid_tool_call")
+        );
+        let worded = error
+            .message
+            .to_ascii_lowercase()
+            .contains("unrecoverable tool call");
+        (coded || worded).then_some(error.message.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StreamError {
     #[serde(default)]
-    #[allow(dead_code)]
     pub code: Option<Value>,
     message: String,
 }
@@ -305,6 +321,7 @@ pub struct StreamingAggregate {
     tool_calls: Vec<StreamingToolCallBuilder>,
     pub usage: Option<TurnUsage>,
     finish_reason: Option<String>,
+    malformed_tool_call: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -313,6 +330,13 @@ pub struct StreamingToolCallBuilder {
     r#type: Option<String>,
     name: String,
     arguments: String,
+}
+
+impl StreamingToolCallBuilder {
+    fn is_complete(&self) -> bool {
+        !self.name.is_empty()
+            && serde_json::from_str::<serde_json::Map<String, Value>>(&self.arguments).is_ok()
+    }
 }
 
 // WHY: OpenRouter streams one `reasoning_details` block as keyed deltas, and
@@ -432,6 +456,12 @@ impl StreamingAggregate {
         }
     }
 
+    pub fn end_at_malformed_tool_call(&mut self, error: &str) {
+        self.tool_calls
+            .retain(StreamingToolCallBuilder::is_complete);
+        self.malformed_tool_call = Some(error.to_string());
+    }
+
     fn tool_calls(&self) -> Vec<ToolCall> {
         self.tool_calls
             .iter()
@@ -508,6 +538,7 @@ impl StreamingAggregate {
             usage: self.usage,
             streamed_text,
             finish_reason: self.finish_reason,
+            malformed_tool_call: self.malformed_tool_call,
         }
     }
 }

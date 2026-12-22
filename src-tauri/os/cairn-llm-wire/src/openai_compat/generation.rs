@@ -1,6 +1,8 @@
 use crate::openai_compat::wire::{ChatContent, ChatMessage, ChatResponse};
 use crate::{repair, Generation, ToolDefinition, TurnToolCall};
 
+const MALFORMED_TOOL_CALL_CONTENT: &str = "[malformed tool call omitted]";
+
 pub fn into_generation(
     response: ChatResponse,
     provider_name: &str,
@@ -13,6 +15,7 @@ pub fn into_generation(
         usage,
         streamed_text,
         finish_reason,
+        malformed_tool_call,
     } = response;
     let Some(choice) = choices.into_iter().next() else {
         return Err(format!("{provider_name} response did not include choices"));
@@ -36,7 +39,7 @@ pub fn into_generation(
         .and_then(ChatContent::as_text)
         .unwrap_or_default()
         .to_string();
-    let tool_calls = assistant_message
+    let tool_calls: Vec<TurnToolCall> = assistant_message
         .tool_calls
         .as_ref()
         .map(|calls| {
@@ -50,6 +53,12 @@ pub fn into_generation(
                 .collect()
         })
         .unwrap_or_default();
+    // WHY: chat servers reject an assistant message with neither content nor
+    // calls, and strict templates require one between two user messages.
+    if malformed_tool_call.is_some() && tool_calls.is_empty() && assistant_text.trim().is_empty() {
+        assistant_message.content =
+            Some(ChatContent::Text(MALFORMED_TOOL_CALL_CONTENT.to_string()));
+    }
     let reasoning_details = assistant_message.reasoning_details.clone();
     Ok(Generation {
         assistant_message,
@@ -61,6 +70,7 @@ pub fn into_generation(
         generation_id: id,
         response_model: model,
         streamed_text,
+        malformed_tool_call,
     })
 }
 
