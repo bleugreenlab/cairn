@@ -14,6 +14,7 @@ use cairn_fleet::placement;
 use cairn_fleet::preparation;
 use cairn_fleet::{eligibility::PROJECT_CONFIG_REFUSAL, resource_profiles::narrow_identity};
 
+mod resolved_batches;
 mod workspace_source;
 use cairn_common::executor_protocol::{
     AllocatorState, LivenessRefreshBlocked, LivenessRefreshPhase, RemoteConnectionPhase,

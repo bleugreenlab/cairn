@@ -204,13 +204,24 @@ pub fn live_control(request_id: &str) -> Option<std::sync::Arc<super::BatchContr
         .cloned()
 }
 
-pub(crate) fn live_mutating_owners() -> Vec<(String, BatchOwner)> {
+pub(crate) struct OwnedLiveBatch {
+    pub(crate) request_id: String,
+    pub(crate) job_id: String,
+    pub(crate) commits: bool,
+}
+
+pub(crate) fn live_owned_batches() -> Vec<OwnedLiveBatch> {
     LIVE_BATCHES
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .iter()
-        .filter(|(_, control)| control.commits)
-        .filter_map(|(id, control)| control.owner().map(|owner| (id.clone(), owner)))
+        .filter_map(|(id, control)| {
+            control.owner().map(|owner| OwnedLiveBatch {
+                request_id: id.clone(),
+                job_id: owner.job_id,
+                commits: control.commits,
+            })
+        })
         .collect()
 }
 

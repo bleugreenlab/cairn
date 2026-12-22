@@ -348,6 +348,24 @@ fn cancelled_verdict(verdict: &str) -> bool {
     verdict.starts_with("it was cancelled") || verdict.starts_with("it was never placed")
 }
 
+struct OwnedBatch {
+    job_id: String,
+    commits: bool,
+    never_granted: bool,
+}
+
+fn pending_diagnostic(report: &CancelReport, commits: bool, segment: &str) -> String {
+    match report {
+        CancelReport::Unread { error } if !commits => format!(
+            "Run batch `{segment}` is not confirmed stopped: {error}. It commits nothing and holds no branch."
+        ),
+        _ if !commits => format!(
+            "Cancellation of run batch `{segment}` was requested and its result has not settled yet. It commits nothing and holds no branch."
+        ),
+        _ => report.sentence(segment),
+    }
+}
+
 pub(crate) async fn settle_owned_batches(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -357,17 +375,31 @@ pub(crate) async fn settle_owned_batches(
 ) -> Vec<crate::issues::status::SettlementResource> {
     use crate::issues::status::{SettlementOutcome, SettlementResource};
     let mut requests = std::collections::BTreeMap::new();
-    for (id, owner) in detached::live_mutating_owners() {
-        if job_ids.contains(&owner.job_id) {
-            requests.insert(id, owner.job_id);
+    for live in detached::live_owned_batches() {
+        if job_ids.contains(&live.job_id) {
+            requests.insert(
+                live.request_id,
+                OwnedBatch {
+                    job_id: live.job_id,
+                    commits: live.commits,
+                    never_granted: false,
+                },
+            );
         }
     }
     let mut reports = Vec::new();
     match detached::all_running_unhomed(db).await {
         Ok(rows) => {
             for row in rows {
-                if row.commits && job_ids.contains(&row.job_id) {
-                    requests.insert(row.request_id, row.job_id);
+                if job_ids.contains(&row.job_id) {
+                    requests.insert(
+                        row.request_id,
+                        OwnedBatch {
+                            job_id: row.job_id,
+                            commits: row.commits,
+                            never_granted: row.state == detached::DetachedState::Parked,
+                        },
+                    );
                 }
             }
         }
@@ -399,11 +431,15 @@ pub(crate) async fn settle_owned_batches(
                 for (job, json) in rows {
                     if let Ok(crate::runs::durable_suspend::Condition::RunBatch {
                         request_id,
-                        commits: true,
+                        commits,
                         ..
                     }) = serde_json::from_str(&json)
                     {
-                        requests.insert(request_id, job);
+                        requests.entry(request_id).or_insert(OwnedBatch {
+                            job_id: job,
+                            commits,
+                            never_granted: false,
+                        });
                     }
                 }
             }
@@ -414,8 +450,8 @@ pub(crate) async fn settle_owned_batches(
             }),
         }
     }
-    for (id, job) in requests {
-        let home = cairn_core_base::jobs::queries::home_uri_for_job(db, &job)
+    for (id, owned) in requests {
+        let home = cairn_core_base::jobs::queries::home_uri_for_job(db, &owned.job_id)
             .await
             .ok()
             .flatten();
@@ -443,6 +479,13 @@ pub(crate) async fn settle_owned_batches(
                 cairn_fleet::execution_lifetime::RequestReport::Held { .. } => {
                     orch.fleet.cancel_reported_attempts(&id);
                     CancelReport::Retracted
+                }
+                // WHY: A commitless row still parked was never granted a machine, so no absent
+                // executor's report could show it running.
+                cairn_fleet::execution_lifetime::RequestReport::Unknown { .. }
+                    if owned.never_granted && !owned.commits =>
+                {
+                    cancel_batch(orch, db, &id, by, std::time::Duration::ZERO).await
                 }
                 cairn_fleet::execution_lifetime::RequestReport::Unknown { .. } => {
                     CancelReport::Unread {
@@ -480,8 +523,8 @@ pub(crate) async fn settle_owned_batches(
             .flatten(),
             &id,
         );
-        let diagnostic =
-            (outcome == SettlementOutcome::CleanupPending).then(|| report.sentence(&segment));
+        let diagnostic = (outcome == SettlementOutcome::CleanupPending)
+            .then(|| pending_diagnostic(&report, owned.commits, &segment));
         reports.push(SettlementResource {
             uri: home
                 .map(|home| format!("{home}/batches/{segment}"))

@@ -1057,16 +1057,17 @@ mod tests {
             .diagnostic
             .as_deref()
             .is_some_and(|d| d.contains("retention unavailable"))));
-        for suffix in ["/terminal/watch", "/batches/mutating"] {
+        for suffix in [
+            "/terminal/watch",
+            "/batches/mutating",
+            "/batches/verdict-only",
+        ] {
             let resource = first
                 .iter()
                 .find(|r| r.uri.ends_with(suffix))
                 .expect(suffix);
             assert_eq!(resource.outcome, SettlementOutcome::CleanupPending);
         }
-        assert!(!first
-            .iter()
-            .any(|r| r.uri.ends_with("/batches/verdict-only")));
         let terminal = orch
             .db
             .local
@@ -1085,19 +1086,21 @@ mod tests {
                 "issue resolved: merged".into()
             )
         );
-        assert_eq!(
-            orch.db
-                .local
-                .query_opt_text(
-                    "SELECT state FROM run_batch_detached WHERE request_id='mutating'",
-                    (),
-                )
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("running"),
-            "an absent executor is not death evidence"
-        );
+        for request in ["mutating", "verdict-only"] {
+            assert_eq!(
+                orch.db
+                    .local
+                    .query_opt_text(
+                        "SELECT state FROM run_batch_detached WHERE request_id=?1",
+                        (request.to_string(),),
+                    )
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("running"),
+                "an absent executor is not death evidence for {request}"
+            );
+        }
         orch.db
             .local
             .execute_script("DROP TRIGGER retention_unavailable;")
