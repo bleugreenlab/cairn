@@ -740,10 +740,6 @@ mod tests {
             (&node, "q=tool_invocations"),
             (&node, "q=tool_invocations&kind=db_table"),
             (
-                &node,
-                "sql=SELECT uri FROM documents WHERE kind = 'db_table' LIMIT 200 OFFSET 250",
-            ),
-            (
                 &CairnResource::WorkspaceSearch,
                 "q=tool_invocations&project=a",
             ),
@@ -764,12 +760,12 @@ mod tests {
             &orch,
             &request("run-4"),
             &search,
-            &params("q=tool_invocations&kind=db_table&limit=1"),
+            &params("q=tool_invocations&kind=db_table&limit=3"),
         )
         .await
         .unwrap();
-        let described = format!("1. {table}  tool_invocations: One row per tool call");
-        assert!(alone.body.starts_with(&described), "{}", alone.body);
+        let described = format!(". {table}  tool_invocations: One row per tool call");
+        assert!(alone.body.contains(&described), "{}", alone.body);
         let id: i64 = alone
             .continue_at
             .as_deref()

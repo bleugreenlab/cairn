@@ -1461,7 +1461,7 @@ async fn table_ranking_report() {
         let mut record_slots = 0;
         let mut record_tables = 0;
         let mut slots = [0usize; 2];
-        let mut table_hits = vec![[0usize; 2]; 5];
+        let mut table_hits = [[0usize; 2]; 5];
         let mut worst = [0usize; 5];
         for query in &set {
             let ids = project_ids(&names, &query.scope);
