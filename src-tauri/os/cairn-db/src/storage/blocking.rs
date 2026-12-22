@@ -1,14 +1,21 @@
 use std::any::Any;
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::pin::Pin;
-use std::sync::OnceLock;
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Wake, Waker};
+use std::thread::Thread;
+use std::time::{Duration, Instant};
 
 use cairn_platform::runtime_regions::hand_off_and_block;
 use cairn_platform::stack::off_frame_local;
+use futures_util::FutureExt;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 static BRIDGE_RUNTIME: OnceLock<Handle> = OnceLock::new();
+
+const CLOSED_RUNTIME_CHECK: Duration = Duration::from_millis(250);
 
 pub fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&'static str>() {
@@ -74,9 +81,70 @@ fn drive(installed: Option<&Handle>, make_future: Factory<'_>) -> Result<(), Str
     }
 }
 
+fn refuses_blocking_work(runtime: &Handle) -> bool {
+    matches!(
+        runtime.spawn_blocking(|| ()).now_or_never(),
+        Some(Err(error)) if error.is_cancelled()
+    )
+}
+
 fn on_this_thread(runtime: &Handle, make_future: Factory<'_>) -> Result<(), String> {
-    catch_unwind(AssertUnwindSafe(|| runtime.block_on(make_future())))
-        .map_err(|payload| database_task_panicked(&*payload))
+    catch_unwind(AssertUnwindSafe(|| {
+        let future = make_future();
+        runtime.block_on(async { wait_on_this_thread(runtime, future) })
+    }))
+    .map_err(|payload| database_task_panicked(&*payload))?
+}
+
+struct ThreadWaker {
+    thread: Thread,
+    woken: AtomicBool,
+}
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+// WHY: a runtime that closes its blocking pool before the worker replacing this one has
+// started strands this worker's core. Tokio then never shuts its timer driver down, so
+// Tokio's own park would sleep forever and hold `Runtime::drop` with it. Only a park this
+// thread bounds itself can notice.
+fn wait_on_this_thread(
+    runtime: &Handle,
+    future: Pin<Box<dyn Future<Output = ()> + '_>>,
+) -> Result<(), String> {
+    // WHY: every poll below happens inside one Tokio poll, whose budget is never refilled.
+    let mut future = pin!(tokio::task::unconstrained(future));
+    let signal = Arc::new(ThreadWaker {
+        thread: std::thread::current(),
+        woken: AtomicBool::new(false),
+    });
+    let waker = Waker::from(signal.clone());
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if future.as_mut().poll(&mut cx).is_ready() {
+            return Ok(());
+        }
+        let mut parked_at = Instant::now();
+        // WHY: a nested bridge can consume this thread's unpark token, so the flag decides.
+        while !signal.woken.swap(false, Ordering::Acquire) {
+            let waited = parked_at.elapsed();
+            if waited < CLOSED_RUNTIME_CHECK {
+                std::thread::park_timeout(CLOSED_RUNTIME_CHECK - waited);
+            } else if refuses_blocking_work(runtime) {
+                return Err("Database runtime is shutting down".to_string());
+            } else {
+                parked_at = Instant::now();
+            }
+        }
+    }
 }
 
 fn on_a_scoped_thread(make_future: Factory<'_>) -> Result<(), String> {
@@ -317,6 +385,67 @@ mod tests {
             ticked_during_call > 0,
             "the runtime's other tasks must keep running while a worker waits on the bridge"
         );
+    }
+
+    #[test]
+    fn a_bridge_entered_after_the_runtime_began_dropping_does_not_hold_the_drop() {
+        let runtime = runner_runtime();
+        let (entered, has_entered) = std::sync::mpsc::channel();
+        let (answer, answered) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            let current = Handle::current();
+            entered.send(()).unwrap();
+            while !refuses_blocking_work(&current) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let out = run_db_blocking(|| async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok::<_, String>(())
+            });
+            answer.send(out).unwrap();
+        });
+        has_entered.recv().unwrap();
+        let (dropped, has_dropped) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            drop(runtime);
+            dropped.send(()).unwrap();
+        });
+        has_dropped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the bridge held the runtime's drop");
+        assert_eq!(
+            answered.recv().unwrap(),
+            Err("Database runtime is shutting down".to_string())
+        );
+    }
+
+    #[test]
+    fn a_bridge_racing_the_runtimes_drop_does_not_hold_it() {
+        const ROUNDS: u64 = 200;
+        for round in 0..ROUNDS {
+            let runtime = runner_runtime();
+            runtime
+                .block_on(runtime.spawn_blocking(|| ()))
+                .expect("an idle blocking thread is warm");
+            let (entered, has_entered) = std::sync::mpsc::channel();
+            runtime.spawn(async move {
+                entered.send(()).unwrap();
+                let _ = run_db_blocking(|| async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Ok::<_, String>(())
+                });
+            });
+            has_entered.recv().unwrap();
+            thread::sleep(Duration::from_micros(round % 10 * 5));
+            let (dropped, has_dropped) = std::sync::mpsc::channel();
+            thread::spawn(move || {
+                drop(runtime);
+                dropped.send(()).unwrap();
+            });
+            has_dropped
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| panic!("the bridge held the runtime's drop in round {round}"));
+        }
     }
 
     #[tokio::test]
