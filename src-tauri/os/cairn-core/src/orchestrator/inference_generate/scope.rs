@@ -20,6 +20,7 @@ const READ_TOOLS: &[&str] = &[
     "read_web",
     "read_resource",
     "read_issue_resource",
+    "search",
     "watch",
 ];
 

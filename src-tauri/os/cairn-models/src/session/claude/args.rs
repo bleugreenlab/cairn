@@ -213,7 +213,7 @@ mod tests {
         let with_mcp = build_claude_args(&base_config());
         assert_eq!(
             flag_value(&with_mcp, "--allowedTools"),
-            Some("mcp__cairn__read,mcp__cairn__write,mcp__cairn__run")
+            Some("mcp__cairn__read,mcp__cairn__search,mcp__cairn__write,mcp__cairn__run")
         );
         assert!(!with_mcp.contains(&"--disallowedTools".to_string()));
         let tool_free = build_claude_args(&ClaudeArgsConfig {

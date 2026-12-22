@@ -1045,8 +1045,7 @@ fn served_outcome(
         if !body.is_empty() {
             body.push_str("\n");
         }
-        body.push_str("↳ read ");
-        body.push_str(&view::segment_label(meta));
+        body.push_str(&served_label(meta));
         if !segment_body.is_empty() {
             body.push_str("\n");
             body.push_str(segment_body);
@@ -1082,6 +1081,21 @@ fn served_outcome(
         tracked_modifications: None,
         data: None,
         whole: true,
+    }
+}
+
+fn served_label(meta: &SegmentMeta) -> String {
+    let label = view::segment_label(meta);
+    let looked_across =
+        matches!(meta.kind, SegmentKind::Grep | SegmentKind::Glob) && meta.file_count.is_some();
+    let search = looked_across
+        .then(|| crate::handlers::search_verb::file_discovery(&meta.uri))
+        .flatten();
+    match (search, label.strip_prefix(&meta.uri)) {
+        (Some((item, _)), Some(counts)) => {
+            format!("↳ search {{\"items\":[{}]}}{counts}", item.to_json())
+        }
+        _ => format!("↳ read {label}"),
     }
 }
 

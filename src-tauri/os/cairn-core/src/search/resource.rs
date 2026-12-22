@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use cairn_common::contract::AuthoredSearch;
 use cairn_common::query::QueryParam;
+use cairn_common::search_call::Tree;
 use cairn_db::storage::{
     DocumentAddress, QueryTerms, SearchDocumentMeta, SearchIndex, SearchIndexHit,
 };
@@ -175,7 +176,9 @@ pub async fn page(
         CairnResource::JobSearch { .. } => super::SearchPlace::Here(resource),
         _ => return Err("Not a search resource".into()),
     };
-    super::run(orch, request, place, params).await
+    super::run(orch, request, place, params)
+        .await
+        .map(|answer| answer.page)
 }
 
 pub(super) async fn local_page(
@@ -183,7 +186,8 @@ pub(super) async fn local_page(
     request: &McpCallbackRequest,
     resource: &CairnResource,
     params: &[QueryParam],
-) -> Result<RecordPage, String> {
+    files: Option<(&Tree, &str)>,
+) -> Result<super::Answer, String> {
     let started = Instant::now();
     let grant = grant::for_caller(request)
         .with_file_scope(orch, request)
@@ -199,9 +203,8 @@ pub(super) async fn local_page(
         }
         (None, None) => {
             return Err(format!(
-                "{address} needs q=QUERY for ranked full-text search, or sql=SELECT ... for a \
-                 read-only statement over documents, thread_rows and hits(); the affordance block \
-                 describes both"
+                "{address} needs sql=SELECT ... (read-only, over documents, thread_rows and \
+                 hits()); to find something by words, call search with `query`"
             ))
         }
         (Some(_), None) => RANKED_KEYS,
@@ -235,16 +238,16 @@ pub(super) async fn local_page(
     let scope = resolve_scope(orch, resource, params).await?;
     let limits = ReadLimits::for_request(request);
     match (query, sql) {
-        (_, Some(sql)) => {
-            super::sql::run(orch, request, &scope, &grant, sql, params, started).await
-        }
+        (_, Some(sql)) => super::sql::run(orch, request, &scope, &grant, sql, params, started)
+            .await
+            .map(|page| super::Answer { page, kept: None }),
         (Some(query), None) => {
             let scope_uri = match param(params, "project") {
                 Some(key) if workspace => format!("{address}?project={}", key.trim()),
                 _ => address.clone(),
             };
             ranked(
-                orch, request, &scope, &scope_uri, &grant, query, params, limits, started,
+                orch, request, &scope, &scope_uri, &grant, query, params, limits, started, files,
             )
             .await
         }
@@ -1322,6 +1325,47 @@ fn stored_result(place: &Place) -> StoredResult {
     }
 }
 
+const SELECTED_FILE_DEPTH: usize = 2_000;
+
+struct FileSelection {
+    root: String,
+    glob: Option<globset::GlobSet>,
+}
+
+impl FileSelection {
+    fn new(tree: &Tree) -> Result<Self, String> {
+        Ok(Self {
+            root: tree.path.trim_matches('/').to_string(),
+            glob: tree
+                .glob
+                .as_deref()
+                .map(cairn_symbols::search_util::build_glob_matcher)
+                .transpose()?,
+        })
+    }
+
+    fn holds(&self, path: &str) -> bool {
+        let inside = if self.root.is_empty() || path == self.root {
+            path
+        } else {
+            match path
+                .strip_prefix(self.root.as_str())
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                Some(inside) => inside,
+                None => return false,
+            }
+        };
+        self.glob.as_ref().is_none_or(|glob| {
+            glob.is_match(inside)
+                || inside
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| glob.is_match(name))
+        })
+    }
+}
+
 fn file_hit_path(uri: &str) -> Option<&str> {
     let path = uri.strip_prefix("file:")?;
     Some(path.split_once('?').map_or(path, |(path, _)| path))
@@ -1482,7 +1526,11 @@ async fn ranked(
     params: &[QueryParam],
     limits: ReadLimits,
     started: Instant,
-) -> Result<RecordPage, String> {
+    files: Option<(&Tree, &str)>,
+) -> Result<super::Answer, String> {
+    let selected = files
+        .map(|(tree, _)| FileSelection::new(tree))
+        .transpose()?;
     let query = query.trim();
     if query.is_empty() {
         return Err("q= is empty; give the words to search for".to_string());
@@ -1534,7 +1582,11 @@ async fn ranked(
         && grant.excludes(grant::FILE_KIND);
 
     let mut timing = SearchTiming::starting_at(started);
-    filters.limit = candidate_limit(&filters, wanted, limits);
+    timing.web.redirect = super::run::take_redirect();
+    filters.limit = match &selected {
+        Some(_) => Some(SELECTED_FILE_DEPTH),
+        None => candidate_limit(&filters, wanted, limits),
+    };
     let pending = match (semantic, semantic_applies(&filters)) {
         (true, true) => Some(
             SemanticLane {
@@ -1596,6 +1648,9 @@ async fn ranked(
     owners_first(&mut places, &owners);
     let lexical_only = timing.decline.filter(|_| semantic);
     let meaning_ranked = semantic && lexical_only.is_none();
+    if let Some(selected) = &selected {
+        places.retain(|place| file_hit_path(&place.uri).is_some_and(|path| selected.holds(path)));
+    }
     check_file_places(orch, grant, &mut places).await;
     let total = (complete && !meaning_ranked).then_some(places.len());
     let section = match (offset, section_types) {
@@ -1633,7 +1688,7 @@ async fn ranked(
              authored=operator and use kind=chat_turn; those hits do not establish authorship.",
         ),
         (false, None) => {
-            Some("Matching is lexical. Add &semantic to also match by meaning (about 1 s slower).")
+            Some("Matching is lexical. Set `semantic` to also match by meaning (about 1 s slower).")
         }
         (true, None) => None,
     };
@@ -1653,15 +1708,14 @@ async fn ranked(
                         if let Some(provider) = reply.provider {
                             let mut web_timing = SearchTiming::starting_at(started);
                             web_timing.web = timing.web.clone();
+                            web_timing.web.redirect = None;
                             web_timing.web.call = timing.web.call.take();
                             super::run::record_web(orch, request, web_timing, reply.results);
-                            body.push_str(&format!("\n\nNothing much here ({}). This query was sent to {provider}.\n{}\nAdd &local to keep a search local, or read cairn://search/web?q=… for more.", reason.description(), reply.page.body));
+                            body.push_str(&format!("\n\nNothing much here ({}). This query was sent to {provider}.\n{}\nSet `local` to keep a search local, or search the web scope for more.", reason.description(), reply.page.body));
                         }
                     }
                     Err(error) => {
-                        body.push_str(&format!(
-                            "\n\n{error}. Read cairn://search/web?q=… to try again."
-                        ));
+                        body.push_str(&format!("\n\n{error}. Search the web scope to try again."));
                     }
                 }
             }
@@ -1672,7 +1726,7 @@ async fn ranked(
                 timing.web.status = Some("refused");
                 timing.web.refusal = Some(refusal.name());
                 if let Some(hint) = refusal.hint() {
-                    body.push_str(&format!("\n\nWeb results were not fetched ({hint}). Read cairn://search/web?q=… to search the web explicitly."));
+                    body.push_str(&format!("\n\nWeb results were not fetched ({hint}). Search the web scope to send it anyway."));
                 }
             }
         }
@@ -1712,26 +1766,33 @@ async fn ranked(
                 project_id: scope.project.as_ref().map(|(id, _)| id.clone()),
                 scope_uri: scope_uri.to_string(),
                 query: query.to_string(),
-                filters: canonical_filters(params, semantic),
+                filters: match files {
+                    Some((_, replay)) => replay.to_string(),
+                    None => canonical_filters(params, semantic),
+                },
                 results,
                 section: section_results,
+                tree: None,
                 timing,
             },
         );
     } else {
         reads::record_call(orch.db.local.clone(), timing.web.call);
     }
-    Ok(RecordPage {
-        body,
-        noun: "hits",
-        offset,
-        limit,
-        shown: page.len(),
-        total,
-        more,
-        prelude_lines: None,
-        unit_ends: Some(unit_ends),
-        continue_at,
+    Ok(super::Answer {
+        page: RecordPage {
+            body,
+            noun: "hits",
+            offset,
+            limit,
+            shown: page.len(),
+            total,
+            more,
+            prelude_lines: None,
+            unit_ends: Some(unit_ends),
+            continue_at,
+        },
+        kept: id,
     })
 }
 

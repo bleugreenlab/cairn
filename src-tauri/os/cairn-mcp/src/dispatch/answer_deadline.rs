@@ -30,7 +30,7 @@ pub fn answer_deadline(
 }
 
 fn raced_bound(request: &McpCallbackRequest) -> Option<Duration> {
-    let raced = matches!(request.tool.as_str(), "read" | "read_batch")
+    let raced = matches!(request.tool.as_str(), "read" | "read_batch" | "search")
         || is_change_tool_name(&request.tool);
     match (raced, effective_answer_bound(request)) {
         (true, HostAnswerBound::Bounded(bound)) => Some(bound),

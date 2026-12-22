@@ -370,7 +370,7 @@ fn missing_core_verbs_are_exact_and_ordered() {
         (serde_json::json!([]), init::CORE_VERBS.to_vec()),
         (
             serde_json::json!(["mcp__cairn__write"]),
-            vec!["mcp__cairn__read", "mcp__cairn__run"],
+            vec!["mcp__cairn__read", "mcp__cairn__search", "mcp__cairn__run"],
         ),
     ] {
         let init = init_with(tools.clone(), serde_json::json!([]));
@@ -410,14 +410,18 @@ fn only_bare_names_are_builtins() {
 }
 
 #[test]
-fn the_recorded_agent_launch_declares_only_cairn_tools() {
+fn a_launch_recorded_with_three_cairn_tools_declares_no_builtins_and_lacks_only_search() {
     let init = Init::from_data(
         &serde_json::from_str(include_str!(
             "../../../cairn-models/tests/fixtures/claude_init_tools_none-2.1.311.json"
         ))
         .unwrap(),
     );
-    assert!(init::missing_core_verbs(&init).is_empty(), "{init:?}");
+    assert_eq!(
+        init::missing_core_verbs(&init),
+        vec!["mcp__cairn__search"],
+        "{init:?}"
+    );
     assert!(init::builtin_tools(&init).is_empty(), "{init:?}");
 }
 

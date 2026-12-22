@@ -519,6 +519,7 @@ fn tracked_callback_tool(call: &RecordedCall) -> Option<&'static str> {
     }
     match call.tool.name.as_str() {
         "mcp__cairn__read" => Some("read"),
+        "mcp__cairn__search" => Some("search"),
         "mcp__cairn__write" => Some("write"),
         "mcp__cairn__run" => Some("run"),
         _ => None,

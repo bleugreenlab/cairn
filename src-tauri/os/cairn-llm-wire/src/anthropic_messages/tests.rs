@@ -119,7 +119,8 @@ fn tools_are_advertised_in_this_protocols_own_wrapper() {
         true,
     );
     let tools = body["tools"].as_array().expect("tools is an array");
-    assert_eq!(tools[1]["input_schema"]["required"][0], json!("changes"));
+    assert_eq!(tools[1]["input_schema"]["required"][0], json!("items"));
+    assert_eq!(tools[2]["input_schema"]["required"][0], json!("changes"));
     for tool in tools {
         let schema = &tool["input_schema"];
         assert_eq!(schema["type"], json!("object"));

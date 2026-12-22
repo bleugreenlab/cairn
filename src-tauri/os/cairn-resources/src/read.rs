@@ -3044,8 +3044,8 @@ async fn render_resource_body(
         CairnResource::Project { project } => off_frame(|| async move {
             if find_query_value(&params, "search").is_some() {
                 Err(format!(
-                    "search is not a key of cairn://p/{project}; ranked search lives at \
-                     cairn://p/{project}/search?q=..."
+                    "search is not a key of cairn://p/{project}; use \
+                     search({{items:[{{query:\"...\", scope:\"cairn://p/{project}\"}}]}})"
                 ))
             } else if let Some(error) = reject_query_params("project", &params) {
                 Err(error)
@@ -6254,7 +6254,8 @@ mod tests {
         assert!(full_kept.body.contains(secondary_uri), "{}", full_kept.body);
         assert!(!full_kept.body.contains("(gone:"), "{}", full_kept.body);
         assert!(
-            kept.body.contains("q=quill&authored=operator"),
+            kept.body
+                .contains(r#"{"authored":"operator","query":"quill","scope":"cairn://p/p"}"#),
             "{}",
             kept.body
         );

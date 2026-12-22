@@ -450,8 +450,8 @@ mod golden {
         assert_golden(
             &bodies,
             &[
-                r#"{"max_tokens":32000,"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"}],"model":"minimax-m3","stream":true,"system":[{"text":"SYSTEM","type":"text"}],"tool_choice":{"type":"auto"},"tools":["read","write","run"]}"#,
-                r#"{"max_tokens":32000,"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"},{"content":[{"id":"call-1","input":{},"name":"frobnicate","type":"tool_use"},{"id":"call-2","input":{},"name":"frobnicate","type":"tool_use"}],"role":"assistant"},{"content":[{"content":"Unsupported OpenRouter tool: \"frobnicate\". Valid tools are: read, write, run.","tool_use_id":"call-1","type":"tool_result"},{"content":"Unsupported OpenRouter tool: \"frobnicate\". Valid tools are: read, write, run.","tool_use_id":"call-2","type":"tool_result"}],"role":"user"}],"model":"minimax-m3","stream":true,"system":[{"text":"SYSTEM","type":"text"}],"tool_choice":{"type":"auto"},"tools":["read","write","run"]}"#,
+                r#"{"max_tokens":32000,"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"}],"model":"minimax-m3","stream":true,"system":[{"text":"SYSTEM","type":"text"}],"tool_choice":{"type":"auto"},"tools":["read","search","write","run"]}"#,
+                r#"{"max_tokens":32000,"messages":[{"content":[{"text":"hi","type":"text"}],"role":"user"},{"content":[{"id":"call-1","input":{},"name":"frobnicate","type":"tool_use"},{"id":"call-2","input":{},"name":"frobnicate","type":"tool_use"}],"role":"assistant"},{"content":[{"content":"Unsupported OpenRouter tool: \"frobnicate\". Valid tools are: read, search, write, run.","tool_use_id":"call-1","type":"tool_result"},{"content":"Unsupported OpenRouter tool: \"frobnicate\". Valid tools are: read, search, write, run.","tool_use_id":"call-2","type":"tool_result"}],"role":"user"}],"model":"minimax-m3","stream":true,"system":[{"text":"SYSTEM","type":"text"}],"tool_choice":{"type":"auto"},"tools":["read","search","write","run"]}"#,
             ],
         );
     }

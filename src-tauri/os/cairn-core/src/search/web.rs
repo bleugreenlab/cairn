@@ -395,7 +395,7 @@ fn render(label: &str, results: &[SearchHit], offset: usize) -> (String, Vec<usi
 const WEB_TITLE_CHARS: usize = 130;
 const WEB_EXCERPT_CHARS: usize = 300;
 
-const READ_HINT: &str = "then read `cairn://search/web?q=<your query>`";
+const READ_HINT: &str = "then search the web scope again";
 
 fn no_provider_message(offered: &[String]) -> String {
     let offered = if offered.is_empty() {

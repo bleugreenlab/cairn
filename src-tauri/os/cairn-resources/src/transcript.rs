@@ -1434,6 +1434,7 @@ pub(super) fn grep_transcript_content(
         found.body.trim_start_matches('\n').to_string()
     };
     Ok(GrepWindow {
+        hits: Vec::new(),
         body,
         match_count: Some(found.matches),
         file_count: 0,

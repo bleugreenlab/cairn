@@ -1,3 +1,4 @@
+pub mod address;
 pub mod opened;
 
 pub mod catalog;
@@ -12,12 +13,15 @@ pub mod sources;
 mod thin;
 mod web;
 
-pub use run::{run, with_redirect, SearchPlace};
+pub use run::{
+    keep_tree_search, redirecting, run, with_call, with_redirect, Answer, SearchPlace, TreeEngine,
+    TreeSearch,
+};
 mod run;
 mod sql;
 pub mod stored;
 
-pub use reads::SearchRecords;
+pub use reads::{Carrier, SearchCall, SearchRecords};
 
 pub(crate) fn validate_sql(sql: &str) -> Result<(), String> {
     sql::validate(sql)

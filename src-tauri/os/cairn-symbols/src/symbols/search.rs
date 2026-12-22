@@ -87,7 +87,7 @@ fn collect_hits(
 
 fn empty_ast_result() -> Rendered {
     Rendered {
-        body: "no matches. `?ast=` takes an ast-grep pattern — real code with \
+        body: "no matches. `ast` takes an ast-grep pattern — real code with \
                metavariables (`$VAR` matches one node, `$$$` a run of nodes), \
                e.g. `fn $NAME($$$) { $$$ }` (Rust) or `console.log($$$)` (TS). \
                It is not a tree-sitter node-kind name like `function_declaration`."
@@ -95,6 +95,7 @@ fn empty_ast_result() -> Rendered {
         suffix: Some("0 matches".to_string()),
         matches: 0,
         files: 0,
+        lines: Vec::new(),
     }
 }
 

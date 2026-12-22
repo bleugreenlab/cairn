@@ -206,8 +206,31 @@ fn change_allowed(root: &Path, change: &Value) -> bool {
     }
 }
 
+fn search_allowed(root: &Path, item: &Value) -> bool {
+    use cairn_common::search_call::{parse_search_item, Place, Sought};
+    let Ok(item) = parse_search_item(item) else {
+        return false;
+    };
+    match (&item.sought, &item.place) {
+        (Sought::Words { .. }, _) => false,
+        (_, Place::Files(tree)) => {
+            tree.revision.is_none()
+                && file_allowed(root, &format!("file:{}", tree.path), false)
+                && tree.glob.as_deref().is_none_or(|glob| {
+                    let glob = glob.to_ascii_lowercase();
+                    !glob.contains(".git") && !glob.contains(".jj")
+                })
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn allows(root: &Path, tool: &str, payload: &Value) -> bool {
     match tool {
+        "search" => {
+            call_keys(payload, &["items"])
+                && every(&payload["items"], |item| search_allowed(root, item))
+        }
         "read" => {
             call_keys(payload, &["path", "offset", "limit"])
                 && payload["path"]
@@ -270,6 +293,26 @@ mod tests {
             "read_batch",
             &json!({"paths":["file:", "file:src/main.rs?limit=2"]})
         ));
+        assert!(allows(
+            root,
+            "search",
+            &json!({"items":[{"pattern":"fn main","path":"src"}, {"glob":"**/*.rs"}]})
+        ));
+        for denied in [
+            json!({"pattern":"x","path":"/tmp/fake"}),
+            json!({"pattern":"x","path":"../fake"}),
+            json!({"pattern":"x","path":".git"}),
+            json!({"glob":".git/**"}),
+            json!({"pattern":"x","revision":"other"}),
+            json!({"query":"x"}),
+            json!({"query":"x","scope":"web"}),
+        ] {
+            assert!(!allows(
+                root,
+                "search",
+                &json!({"items":[{"glob":"*.rs"}, denied]})
+            ));
+        }
         assert!(allows(
             root,
             "write",

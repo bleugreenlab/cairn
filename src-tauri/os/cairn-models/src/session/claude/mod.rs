@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(value("--tools").as_deref(), Some(""));
         assert_eq!(
             value("--allowedTools").as_deref(),
-            Some("mcp__cairn__read,mcp__cairn__write,mcp__cairn__run")
+            Some("mcp__cairn__read,mcp__cairn__search,mcp__cairn__write,mcp__cairn__run")
         );
         assert_eq!(value("--disallowedTools"), None);
         assert!(!config

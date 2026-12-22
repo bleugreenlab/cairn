@@ -74,6 +74,7 @@ pub mod run_contract;
 pub mod run_grammar;
 pub mod runtime;
 pub mod scratch;
+pub mod search_call;
 pub mod secret_slot;
 pub mod security;
 pub mod security_key;

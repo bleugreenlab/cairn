@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-const VERBS: [&str; 3] = ["read", "write", "run"];
+const VERBS: [&str; 4] = ["read", "search", "write", "run"];
 
 const FUZZY_CUTOFF: f64 = 0.7;
 
@@ -36,6 +36,7 @@ pub fn normalize_tool_name(raw: &str) -> Option<&'static str> {
             Some("run")
         }
         "cat" | "view" | "open" | "readfile" | "fetch" | "get" | "ls" | "list" => Some("read"),
+        name if search_field(name).is_some() => Some("search"),
         _ => None,
     };
     if let Some(verb) = aliased {
@@ -54,6 +55,44 @@ pub fn normalize_tool_name(raw: &str) -> Option<&'static str> {
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(verb, _)| verb)
+}
+
+fn search_field(name: &str) -> Option<&'static str> {
+    match name {
+        "grep" | "rg" | "ripgrep" | "grepsearch" => Some("pattern"),
+        "glob" | "find" | "findfiles" | "globsearch" => Some("glob"),
+        "astgrep" => Some("ast"),
+        "websearch" => Some("query"),
+        _ => None,
+    }
+}
+
+pub fn shape_search_arguments(raw_name: &str, mut arguments: Value) -> Value {
+    let name = clean_name(raw_name);
+    let Some(meant) = search_field(&name) else {
+        return arguments;
+    };
+    let shape = |item: &mut Value| {
+        let Some(item) = item.as_object_mut() else {
+            return;
+        };
+        if !item.contains_key(meant) {
+            if let Some(value) = ["pattern", "query", "q"]
+                .into_iter()
+                .find_map(|key| item.remove(key))
+            {
+                item.insert(meant.to_string(), value);
+            }
+        }
+        if name == "websearch" {
+            item.entry("scope").or_insert_with(|| "web".into());
+        }
+    };
+    match arguments.get_mut("items").and_then(Value::as_array_mut) {
+        Some(items) => items.iter_mut().for_each(shape),
+        None => shape(&mut arguments),
+    }
+    arguments
 }
 
 fn clean_name(raw: &str) -> String {
@@ -260,6 +299,26 @@ mod tests {
         assert_eq!(normalize_tool_name("shell"), Some("run"));
         assert_eq!(normalize_tool_name("cat"), Some("read"));
         assert_eq!(normalize_tool_name("read_tool"), Some("read"));
+    }
+
+    #[test]
+    fn a_search_familys_name_says_which_search_it_means() {
+        for (name, sent, meant) in [
+            ("Grep", json!({"pattern": "a"}), json!({"pattern": "a"})),
+            ("rg", json!({"query": "a"}), json!({"pattern": "a"})),
+            ("Glob", json!({"pattern": "*.rs"}), json!({"glob": "*.rs"})),
+            (
+                "WebSearch",
+                json!({"query": "a"}),
+                json!({"query": "a", "scope": "web"}),
+            ),
+            ("search", json!({"query": "a"}), json!({"query": "a"})),
+        ] {
+            assert_eq!(normalize_tool_name(name), Some("search"), "{name}");
+            assert_eq!(shape_search_arguments(name, sent), meant, "{name}");
+        }
+        assert_eq!(normalize_tool_name("open"), Some("read"));
+        assert_eq!(normalize_tool_name("list"), Some("read"));
     }
 
     #[test]

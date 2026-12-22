@@ -1358,18 +1358,18 @@ mod callback_surface {
         for (command, label, content) in [
             (
                 "rg initial .",
-                "↳ read file:?grep=initial&output_mode=content [1 matches in 1 files]",
+                r#"↳ search {"items":[{"output_mode":"content","pattern":"initial"}]} [1 matches in 1 files]"#,
                 "1:initial",
             ),
             (
                 "grep -rn initial .",
-                "↳ read file:?grep=initial&output_mode=content [1 matches in 1 files]",
+                r#"↳ search {"items":[{"output_mode":"content","pattern":"initial"}]} [1 matches in 1 files]"#,
                 "1:initial",
             ),
             ("cat README.md", "↳ read file:README.md", "initial"),
             (
                 "find . -name '*.md'",
-                "↳ read file:?glob=**/*.md [1 files]",
+                r#"↳ search {"items":[{"glob":"**/*.md"}]} [1 files]"#,
                 "README.md",
             ),
         ] {
@@ -1393,13 +1393,12 @@ mod callback_surface {
             let text = run(one_command(command)).await;
             match status {
                 Some(code) => assert!(
-                    text.starts_with(&format!(
-                        "1 of 1 item failed: item 1 exited {code}.\n\n↳ read "
-                    )) && text.ends_with(&format!("Exit code: {code}")),
+                    text.starts_with(&format!("1 of 1 item failed: item 1 exited {code}.\n\n↳ "))
+                        && text.ends_with(&format!("Exit code: {code}")),
                     "{command} should be served and exit {code}: {text}"
                 ),
                 None => assert!(
-                    text.starts_with("↳ read ") && !text.contains("Exit code"),
+                    text.starts_with("↳ ") && !text.contains("Exit code"),
                     "{command} is served and exits 0: {text}"
                 ),
             }
@@ -1411,7 +1410,7 @@ mod callback_surface {
     ] }))
         .await;
         assert!(
-            text.starts_with("=== rg initial . ===\n↳ read file:?grep=initial")
+            text.starts_with("=== rg initial . ===\n↳ search ")
                 && text.contains("\n=== cat README.md ===\n↳ read file:README.md"),
             "each item renders under its header: {text}"
         );

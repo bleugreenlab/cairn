@@ -2,7 +2,7 @@
 name = "cairn-mcp-server"
 version.workspace = true
 edition = "2021"
-description = "Cairn's MCP server: the read/write/run tool surface, served over stdio by cairn-cmd and over streamable HTTP by the orchestrator"
+description = "Cairn's MCP server: the read/search/write/run tool surface, served over stdio by cairn-cmd and over streamable HTTP by the orchestrator"
 license = "BUSL-1.1"
 repository = "https://github.com/bleugreenlab/cairn"
 homepage = "https://cairn.computer"

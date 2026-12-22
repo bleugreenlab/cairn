@@ -1761,7 +1761,7 @@ mod tests {
                 "turnsBackwardsCursor": null, "itemsBackwardsCursor": null
             }}),
             "mcpServerStatus/list" => json!({"result": {"data": [
-                {"name": "cairn", "tools": {"read": {}, "run": {}, "write": {}}}
+                {"name": "cairn", "tools": {"read": {}, "run": {}, "search": {}, "write": {}}}
             ]}}),
             "turn/start" => {
                 let n = turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;

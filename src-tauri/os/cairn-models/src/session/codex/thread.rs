@@ -676,6 +676,7 @@ mod tests {
                     "name": "cairn",
                     "tools": {
                         "read": {"name": "read"},
+                        "search": {"name": "search"},
                         "write": {"name": "write"},
                         "run": {"name": "run"}
                     }
@@ -1138,7 +1139,7 @@ mod tests {
 
         let error = ensure_mcp_attached(&client, "thread-broken", "resume", &cairn()).unwrap_err();
 
-        assert!(error.contains("required exactly [read, run, write]"));
+        assert!(error.contains("required exactly [read, run, search, write]"));
         assert_eq!(
             request_methods(&requests),
             vec![

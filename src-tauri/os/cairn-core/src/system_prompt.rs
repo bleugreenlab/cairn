@@ -100,9 +100,9 @@ fn resource_run_reference() -> String {
 
 const HELP_GRAMMAR: &str = r#"# Cairn Resource Reference
 
-Cairn resources are addressed by `cairn://` URIs and reached through three verbs:
-`read` (fetch a resource or file), `write` (mutate files and resources), and
-`run` (execute shell commands).
+Cairn resources are addressed by `cairn://` URIs and reached through four verbs:
+`read` (open a resource or file), `search` (find one whose address you do not
+hold), `write` (mutate files and resources), and `run` (execute shell commands).
 
 ## URI grammar
 

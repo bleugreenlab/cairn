@@ -318,7 +318,7 @@ runtime_admission_requests request_id:0o workspace_key:0o resource_lane:0o launc
 search_backfills name:0o source_table:0o cursor_rowid:0o upper_rowid:0o enqueued:0o started_at:0o completed_at:0o
 search_id_watermark id:0o high:0o
 search_outbox id:0o source_table:0o source_id:0o content_type:0o op:0o status:0o created_at:0o
-search_reads id:0o created_at:0o scope_kind:0o mode:0o lexical_ms:0o embed_wait_ms:0o embed_ms:0o vector_load_ms:0o scan_ms:0o resolve_ms:0o fuse_ms:0o total_ms:0o cold:0o background_in_flight:0o decline:0o hits:0o caller:0o run_id:0o job_id:0o project_id:0o scope_uri:0o query:0o query_key:0o filters:0o stored:0o rereads:0o last_reread_at:0o query_vector:0o vector_model:0o vector_dims:0o web:0o web_refusal:0o web_hits:0o web_ms:0o redirected_from:0o
+search_reads id:0o created_at:0o scope_kind:0o mode:0o lexical_ms:0o embed_wait_ms:0o embed_ms:0o vector_load_ms:0o scan_ms:0o resolve_ms:0o fuse_ms:0o total_ms:0o cold:0o background_in_flight:0o decline:0o hits:0o caller:0o run_id:0o job_id:0o project_id:0o scope_uri:0o query:0o query_key:0o filters:0o stored:0o rereads:0o last_reread_at:0o query_vector:0o vector_model:0o vector_dims:0o web:0o web_refusal:0o web_hits:0o web_ms:0o redirected_from:0o carrier:0o batch_size:0o revision:0o matched_files:0o
 search_results search_id:0o rank:0o uri:0o kind:0o opened_at:0o
 search_source_cursors source:0o project_id:0o stamp:0o updated_at:0o
 secret_slots slot_ref:0o workspace_id:0o scope:0o name:0o description:0o fields_json:0o grant_id:0o requester_run_id:0o source:0o source_path:0o request_id:0o created_at:0o

@@ -36,7 +36,7 @@ pub(super) fn prepare_tool_call(
     let Some(verb) = repair::normalize_tool_name(raw_name) else {
         return PreparedCall::Reject(DispatchOutput {
             content: format!(
-                "Unsupported OpenRouter tool: {raw_name:?}. Valid tools are: read, write, run."
+                "Unsupported OpenRouter tool: {raw_name:?}. Valid tools are: read, search, write, run."
             ),
             reminders: Vec::new(),
             refusal: None,
@@ -74,6 +74,11 @@ pub(super) fn prepare_tool_call(
         }
     };
 
+    let payload = if verb == "search" {
+        repair::shape_search_arguments(raw_name, payload)
+    } else {
+        payload
+    };
     PreparedCall::Dispatch {
         verb,
         payload,
@@ -110,7 +115,7 @@ pub(super) fn execute_tool_call(
         tool_name,
         payload,
     );
-    let collapse_envelope = request.tool == "read_batch" || request.tool == "run";
+    let collapse_envelope = matches!(request.tool.as_str(), "read_batch" | "search" | "run");
     let is_cell = collapse_envelope && request.payload.get("js").is_some();
     let observed =
         run_db_blocking(

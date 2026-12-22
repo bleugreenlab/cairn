@@ -394,10 +394,56 @@ pub(crate) fn glob_no_matches_body(pattern: &str, location: impl std::fmt::Displ
     format!("No files matched pattern '{pattern}' in {location}")
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PathLabel {
+    pub root: String,
+    pub suffix: String,
+}
+
+impl PathLabel {
+    pub(crate) fn whole(&self) -> String {
+        format!("file:{}{}", self.root, self.suffix)
+    }
+
+    pub(crate) fn join(&self, path: &str) -> String {
+        let root = self.root.trim_end_matches('/');
+        if self.root.is_empty() || Path::new(path).is_absolute() {
+            format!("file:{path}{}", self.suffix)
+        } else {
+            format!("file:{root}/{path}{}", self.suffix)
+        }
+    }
+}
+
+pub(crate) fn window_matches(
+    lines: Vec<GrepLine>,
+    no_matches: String,
+    offset: usize,
+    head_limit: Option<u32>,
+) -> Result<GrepWindow, String> {
+    let shape = LineShape {
+        matcher: grep_regex::RegexMatcher::new(r"[^\s\S]").map_err(|error| error.to_string())?,
+        only_matching: false,
+        lines_addressable: true,
+        whole_lines: false,
+    };
+    Ok(window_grep_lines(
+        lines,
+        no_matches,
+        "content",
+        true,
+        offset,
+        head_limit,
+        (0, 0),
+        &shape,
+    ))
+}
+
 pub(crate) async fn handle_grep(
     orch: &Orchestrator,
     cwd: &str,
     payload: GrepPayload,
+    label: Option<&PathLabel>,
 ) -> Result<GrepWindow, String> {
     let search_path = resolve_search_dir(cwd, payload.path.as_deref());
     log::info!(
@@ -438,7 +484,14 @@ pub(crate) async fn handle_grep(
     .await;
 
     match result {
-        Ok(Ok(Ok(tree))) => Ok(finish_tree_grep(tree, &payload, &output_mode, &shape)),
+        Ok(Ok(Ok(mut tree))) => {
+            if let Some(label) = label {
+                for line in &mut tree.lines {
+                    line.path = label.join(&line.path);
+                }
+            }
+            Ok(finish_tree_grep(tree, &payload, &output_mode, &shape))
+        }
         Ok(Ok(Err(e))) => Err(e),
         Ok(Err(e)) => Err(format!("grep task failed: {}", e)),
         Err(_) => Err(format!("grep timed out after {:?}", GREP_TIMEOUT)),
@@ -853,6 +906,11 @@ fn window_grep_lines(
     let file_count = matched_paths.len();
     let total_units = if content { match_count } else { file_count };
     let match_count = (output_mode != "files_with_matches").then_some(match_count);
+    let hits = lines
+        .iter()
+        .filter(|line| line.is_match)
+        .map(|line| (line.path.clone(), line.line_number))
+        .collect();
 
     let kept = select_grep_window(lines, content, offset, head_limit, before, after);
     let shown = if content {
@@ -898,6 +956,7 @@ fn window_grep_lines(
         unit_noun,
         total_units,
         unit_ends,
+        hits,
     }
 }
 

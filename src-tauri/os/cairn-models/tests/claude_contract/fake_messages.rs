@@ -670,7 +670,7 @@ fn mcp_reply(method: &str, request: &Value) -> (&'static str, String) {
             "serverInfo": {"name": "cairn-contract-stub", "version": "0"},
         }),
         "tools/list" => {
-            let tools = ["read", "write", "run"].map(|name| {
+            let tools = cairn_models::session::mcp::CAIRN_TOOLS.map(|name| {
                 json!({
                     "name": name,
                     "description": format!("The stub's {name} verb."),

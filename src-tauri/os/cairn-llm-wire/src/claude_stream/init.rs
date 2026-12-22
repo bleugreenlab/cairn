@@ -2,7 +2,12 @@ use serde_json::Value;
 
 use super::event::ClaudeEvent;
 
-pub const CORE_VERBS: [&str; 3] = ["mcp__cairn__read", "mcp__cairn__write", "mcp__cairn__run"];
+pub const CORE_VERBS: [&str; 4] = [
+    "mcp__cairn__read",
+    "mcp__cairn__search",
+    "mcp__cairn__write",
+    "mcp__cairn__run",
+];
 
 pub const STRUCTURED_OUTPUT: &str = "StructuredOutput";
 

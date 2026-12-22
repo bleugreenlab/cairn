@@ -379,7 +379,10 @@ fn record_footer(
 fn grep_footer(meta: &SegmentMeta, cut: &BodyCut<'_>) -> Option<Footer> {
     let noun = meta.unit_noun.as_deref().unwrap_or("matches");
     let total = meta.total_units?;
-    let skipped = target_query_usize(&meta.uri, "head_offset").unwrap_or(0);
+    let skipped = match meta.continue_at {
+        Some(_) => meta.offset,
+        None => target_query_usize(&meta.uri, "head_offset").unwrap_or(0),
+    };
     let produced = meta.grep_shown.unwrap_or(total);
     let (shown, reason) = if cut.budget_truncated {
         let kept = meta
@@ -412,7 +415,10 @@ fn grep_footer(meta: &SegmentMeta, cut: &BodyCut<'_>) -> Option<Footer> {
     Some(if next < total {
         Footer::continuing(
             format!("{range} — {reason}"),
-            target_with_query_param(&meta.uri, "head_offset", next),
+            match &meta.continue_at {
+                Some(kept) => target_with_query_param(kept, "offset", next),
+                None => target_with_query_param(&meta.uri, "head_offset", next),
+            },
         )
     } else {
         Footer {
@@ -543,7 +549,9 @@ impl ImageTrailer {
 fn header(meta: &SegmentMeta, shown: usize, truncated: bool) -> String {
     let mut fence = header_with_suffix(
         meta,
-        segment_suffix(meta, shown).or_else(|| truncated.then(|| "truncated".into())),
+        segment_suffix(meta, shown)
+            .or_else(|| truncated.then(|| "truncated".into()))
+            .or_else(|| timed_count(meta, shown)),
     );
     for line in meta.adjustments.iter().chain(&meta.notes) {
         fence.push('\n');
@@ -564,8 +572,17 @@ pub fn segment_label(meta: &SegmentMeta) -> String {
     label_with_suffix(
         meta,
         segment_suffix(meta, meta.shown_units)
-            .or_else(|| meta.truncated.then(|| "truncated".into())),
+            .or_else(|| meta.truncated.then(|| "truncated".into()))
+            .or_else(|| timed_count(meta, meta.shown_units)),
     )
+}
+
+fn timed_count(meta: &SegmentMeta, shown: usize) -> Option<String> {
+    meta.elapsed_ms?;
+    if meta.natural_unit != NaturalUnit::Record {
+        return None;
+    }
+    Some(format!("{shown} {}", meta.unit_noun.as_deref()?))
 }
 
 fn header_with_suffix(meta: &SegmentMeta, suffix: Option<String>) -> String {
@@ -2135,6 +2152,17 @@ mod tests {
             Some("file:src?grep=needle&head_limit=8&head_offset=8")
         );
         assert_eq!(windowed.meta.continuation, continuation(&windowed.text));
+        let mut kept = grep_meta("search \"needle\" in file:src");
+        kept.grep_shown = Some(8);
+        kept.offset = 4;
+        kept.continue_at = Some("cairn://searches/7".to_string());
+        assert_eq!(
+            render_segment(ReadSegment::text("src/a.rs:1:needle", kept), 10_000)
+                .meta
+                .continuation
+                .as_deref(),
+            Some("cairn://searches/7?offset=12")
+        );
 
         let matches: Vec<String> = (1..=200)
             .map(|n| format!("src/a.rs:{n}:needle {}", "x".repeat(40)))

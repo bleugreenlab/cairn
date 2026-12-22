@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use cairn_common::search_call::{parse_search_call, Place, Sought};
 use cairn_db::models::Event;
 
 use crate::tool_failure::ToolFailure;
@@ -168,11 +169,41 @@ fn verb_for(base: &str) -> &'static str {
         "read" | "grep" | "glob" | "webfetch" | "websearch" | "notebookread" => "read",
         "write" | "edit" | "multiedit" | "notebookedit" | "create" => "write",
         "run" | "bash" | "execute" | "killshell" | "kill_shell" => "run",
+        "search" => "search",
         _ => "other",
     }
 }
 
+fn classify_search(input: &Value) -> (String, String, Option<String>) {
+    let first = parse_search_call(input)
+        .ok()
+        .and_then(|items| items.into_iter().next()?.ok());
+    let (place, engine) = match &first {
+        None => ("none", "none"),
+        Some(item) => (
+            match item.place {
+                Place::Here => "here",
+                Place::Project => "project",
+                Place::Workspace => "workspace",
+                Place::Web => "web",
+                Place::Address(_) => "address",
+                Place::Files(_) => "files",
+            },
+            match item.sought {
+                Sought::Words { .. } => "ranked",
+                Sought::Pattern { .. } => "pattern",
+                Sought::Structure { .. } => "structure",
+                Sought::Names { .. } => "names",
+            },
+        ),
+    };
+    (place.to_string(), engine.to_string(), None)
+}
+
 fn classify(base: &str, input: &Value) -> (String, String, Option<String>) {
+    if base == "search" {
+        return classify_search(input);
+    }
     match extract_target(base, input) {
         Some((raw, true)) => classify_shell(&raw),
         Some((raw, false)) => classify_uri(&raw),
@@ -473,6 +504,26 @@ mod tests {
         let w = &extract_run_invocations(&[web])[0];
         assert_eq!(w.target_scheme, "http");
         assert_eq!(w.target_kind, "example.com");
+    }
+
+    #[test]
+    fn a_search_is_its_own_verb_by_place_and_engine() {
+        let shape = |input: Value| {
+            let call = assistant_with_tool("t7", "mcp__cairn__search", input);
+            let row = extract_run_invocations(&[call]).remove(0);
+            assert_eq!((row.verb.as_str(), row.target_path), ("search", None));
+            (row.target_scheme, row.target_kind)
+        };
+        let pair = |place: &str, engine: &str| (place.to_string(), engine.to_string());
+        assert_eq!(
+            shape(json!({"items": [{"query": "merge queue"}, {"glob": "*.rs"}]})),
+            pair("project", "ranked")
+        );
+        assert_eq!(
+            shape(json!({"items": [{"pattern": "fn main", "path": "src"}]})),
+            pair("files", "pattern")
+        );
+        assert_eq!(shape(json!({"items": []})), pair("none", "none"));
     }
 
     #[test]

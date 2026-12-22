@@ -938,14 +938,18 @@ async fn a_legacy_web_search_teaches_the_new_address_and_keeps_its_redirect() {
         Some("run-rb"),
     )
     .await;
-    for segment in &legacy.segments {
-        let first = segment.adjustments.first().unwrap();
-        assert!(first.starts_with("Adjusted:"));
-        assert!(first.contains("cairn://search/web?q="));
-    }
+    let taught = |index: usize| legacy.segments[index].adjustments.first().unwrap();
+    assert!(
+        taught(0).contains(r#"search {"items":[{"query":"rust","scope":"web"}]}"#),
+        "{}",
+        taught(0)
+    );
+    assert!(taught(1).contains(r#""scope":"web""#), "{}", taught(1));
     assert_eq!(legacy.segments.len(), 2);
     assert!(legacy.text.contains("No web-search provider is configured"));
-    assert!(legacy.text.contains("Web search needs q=QUERY"));
+    assert!(legacy
+        .text
+        .contains("Web search needs the words to search for"));
 
     let mut redirected = Vec::new();
     for _ in 0..100 {
@@ -970,4 +974,232 @@ async fn a_legacy_web_search_teaches_the_new_address_and_keeps_its_redirect() {
             ("unconfigured".to_string(), String::new())
         ]
     );
+}
+
+async fn searched(
+    orch: &Orchestrator,
+    items: serde_json::Value,
+) -> cairn_common::read::ReadBatchEnvelope {
+    let content =
+        cairn_mcp::handlers::search_verb::handle_search(orch, &agent_call("search", items)).await;
+    serde_json::from_str(&content).unwrap_or_else(|error| panic!("{error}: {content}"))
+}
+
+fn agent_call(
+    tool: &str,
+    mut payload: serde_json::Value,
+) -> cairn_core::internal::callback::types::McpCallbackRequest {
+    use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
+    stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
+    cairn_core::internal::callback::types::McpCallbackRequest {
+        tool: tool.to_string(),
+        run_id: Some("run-rb".to_string()),
+        cwd: std::env::temp_dir().display().to_string(),
+        payload,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_file_search_is_kept_and_paged_and_an_old_read_is_carried_out_as_one() {
+    use cairn_core_base::storage::RowExt;
+    use serde_json::json;
+
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("a.txt"), "needle one\nplain\nneedle two\n").unwrap();
+    std::fs::write(tree.path().join("b.txt"), "needle three\n").unwrap();
+    let root = tree.path().display().to_string();
+    let call = json!({"items": [{
+        "pattern": "needle", "path": root, "output_mode": "content", "limit": 2
+    }]});
+
+    let mut found = searched(&orch, call.clone()).await;
+    for _ in 0..100 {
+        if found.text.contains("Kept at cairn://searches/") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        found = searched(&orch, call.clone()).await;
+    }
+    let text = &found.text;
+    assert!(
+        text.contains("3 matches in 2 files; 2 of 3 matches shown"),
+        "{text}"
+    );
+    assert!(text.contains("Every match. Kept at"), "{text}");
+    assert!(text.contains(&format!("file:{root}/a.txt")), "{text}");
+    assert!(text.contains("3:needle two"), "{text}");
+    assert!(!text.contains("needle three"), "{text}");
+    let next = found.segments[0].continuation.clone().unwrap();
+    assert!(next.ends_with("?offset=2"), "{next}");
+
+    let page = cairn_mcp::handlers::read::handle_read_batch(
+        &orch,
+        &agent_call("read_batch", json!({"paths": [next]})),
+    )
+    .await;
+    let page: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&page).unwrap();
+    assert!(
+        page.text
+            .contains(&format!("3. file:{root}/b.txt?offset=0&limit=20")),
+        "{}",
+        page.text
+    );
+    assert!(!page.text.contains("\n1. "), "{}", page.text);
+    assert!(page.text.contains("run afresh"), "{}", page.text);
+
+    let read = |uri: String, run: Option<&str>| {
+        let mut request = agent_call("read_batch", json!({"paths": [uri]}));
+        request.run_id = run.map(str::to_string);
+        let orch = &orch;
+        async move {
+            let page = cairn_mcp::handlers::read::handle_read_batch(orch, &request).await;
+            serde_json::from_str::<cairn_common::read::ReadBatchEnvelope>(&page).unwrap()
+        }
+    };
+    for mode in ["files_with_matches", "count"] {
+        let files = searched(
+            &orch,
+            json!({"items": [{"pattern": "needle", "path": root, "output_mode": mode, "limit": 1}]}),
+        )
+        .await;
+        let next = files.segments[0].continuation.clone().unwrap();
+        assert!(next.ends_with("?offset=1"), "{next}");
+        for reader in [Some("run-rb"), None] {
+            let page = read(next.clone(), reader).await.text;
+            assert!(page.contains("2 of 2 kept"), "{mode}: {page}");
+            assert!(page.contains(&format!("2. file:{root}/b.txt")), "{page}");
+            assert!(!page.contains("a.txt"), "{page}");
+        }
+    }
+
+    std::fs::write(tree.path().join("long.log"), "straw\n".repeat(10_050)).unwrap();
+    let deep = searched(
+        &orch,
+        json!({"items": [{
+            "pattern": "straw", "path": root, "output_mode": "content", "limit": 20, "offset": 10_000
+        }]}),
+    )
+    .await;
+    let next = deep.segments[0].continuation.clone().unwrap();
+    assert!(next.ends_with("?offset=10020"), "{next}");
+    let page = read(next, Some("run-rb")).await.text;
+    assert!(page.contains("\n10021. file:"), "{page}");
+    assert!(page.contains("10001 to 10050 of 10050"), "{page}");
+
+    let mixed = searched(
+        &orch,
+        json!({"items": [
+            {"glob": "*.txt", "path": root}, {"scope": "web"}, {"pattern": "absent", "path": root}
+        ]}),
+    )
+    .await;
+    let kinds: Vec<_> = mixed.segments.iter().map(|segment| segment.kind).collect();
+    assert_eq!(
+        kinds,
+        [SegmentKind::Resource, SegmentKind::Error, SegmentKind::Grep],
+        "{}",
+        mixed.text
+    );
+    assert!(mixed.text.contains("2 of 2 files") || mixed.text.contains("2 files"));
+
+    std::fs::write(tree.path().join("c.ts"), "thread(one);\n").unwrap();
+    let edges = searched(
+        &orch,
+        json!({"items": [
+            {"ast": "thread($A)", "path": root},
+            {"ast": "let a = 1; let b = 2;", "path": root},
+            {"query": "zyzzyva"},
+            {"query": "zyzzyva", "scope": "web"}
+        ]}),
+    )
+    .await;
+    let kinds: Vec<_> = edges.segments.iter().map(|segment| segment.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            SegmentKind::Grep,
+            SegmentKind::Error,
+            SegmentKind::Resource,
+            SegmentKind::Error
+        ],
+        "{}",
+        edges.text
+    );
+    assert!(
+        edges.text.contains(&format!("file:{root}/c.ts")),
+        "{}",
+        edges.text
+    );
+    assert!(edges.text.contains("0 of 0 hits"), "{}", edges.text);
+    assert!(
+        edges.segments[2]
+            .notes
+            .iter()
+            .any(|note| note.contains("Kept at cairn://searches/")),
+        "{}",
+        edges.text
+    );
+    assert!(
+        edges.text.contains("Try scope \"workspace\""),
+        "{}",
+        edges.text
+    );
+
+    let old = cairn_mcp::handlers::read::handle_read_batch(
+        &orch,
+        &agent_call(
+            "read_batch",
+            json!({"paths": [format!("file:{root}?grep=needle&output_mode=content&head_limit=2")]}),
+        ),
+    )
+    .await;
+    let old: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&old).unwrap();
+    let taught = &old.segments[0].adjustments[0];
+    assert!(
+        taught.contains("Next time call search {\"items\":[{")
+            && taught.contains("\"pattern\":\"needle\""),
+        "{taught}"
+    );
+    assert_eq!(old.segments[0].match_count, Some(3));
+    assert_eq!(old.segments[0].grep_shown, Some(2));
+    assert!(old.text.contains("3:needle two"), "{}", old.text);
+
+    let mut rows = Vec::new();
+    for _ in 0..100 {
+        rows = orch
+            .db
+            .local
+            .query_all(
+                "SELECT DISTINCT carrier, mode, hits, stored, matched_files, \
+                 COALESCE(redirected_from, '') FROM search_reads \
+                 WHERE scope_kind = 'files' AND query = 'needle' AND hits = 3 ORDER BY carrier",
+                (),
+                |row| {
+                    Ok((
+                        row.text(0)?,
+                        row.text(1)?,
+                        (row.i64(2)?, row.i64(3)?, row.i64(4)?),
+                        row.text(5)?,
+                    ))
+                },
+            )
+            .await
+            .unwrap();
+        if rows.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let row = |carrier: &str, from: &str| {
+        (
+            carrier.to_string(),
+            "pattern".to_string(),
+            (3, 3, 2),
+            from.to_string(),
+        )
+    };
+    assert_eq!(rows, [row("read", "directory_grep"), row("search", "")]);
 }

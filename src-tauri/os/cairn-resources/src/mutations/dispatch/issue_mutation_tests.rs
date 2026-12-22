@@ -4041,7 +4041,7 @@ async fn post_reads_are_complete_ordered_and_limited_without_mutating_query() {
     )
     .await
     .unwrap_err();
-    assert!(searched.contains("/search?q="), "{searched}");
+    assert!(searched.contains("search({items:"), "{searched}");
 
     for content in ["first comment", "second comment"] {
         let comment = change_item(
@@ -4186,8 +4186,8 @@ async fn the_unaddressed_corpus_renders_only_the_caller_s_own_window() {
 
     let searched = read_as(&orch, Some(&run_id), "cairn://posts?search=unrelated").await;
     assert!(
-        searched.contains("cairn://search?q=") && !searched.contains("Theirs"),
-        "posts refuse search= naming /search: {searched}"
+        searched.contains("search({items:") && !searched.contains("Theirs"),
+        "posts refuse search= naming the search call: {searched}"
     );
 
     assert!(

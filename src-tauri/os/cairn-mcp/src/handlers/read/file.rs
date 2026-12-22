@@ -329,6 +329,58 @@ fn load_overlay_entries(
 struct GlobProjection {
     body: String,
     files: usize,
+    paths: Vec<String>,
+    timed_out: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TreeFound {
+    pub commit: Option<String>,
+    pub project_id: Option<String>,
+    pub files: usize,
+    pub hits: Vec<(String, Option<u64>)>,
+    pub stopped: bool,
+}
+
+impl TreeFound {
+    fn at(
+        context: Option<&BranchReadContext>,
+        files: usize,
+        hits: Vec<(String, Option<u64>)>,
+    ) -> Self {
+        Self {
+            commit: context.map(|context| context.service.commit_id().to_string()),
+            project_id: context.map(|context| context.project_id.clone()),
+            files,
+            hits,
+            stopped: false,
+        }
+    }
+}
+
+fn at_lines(hits: &[(String, u64)]) -> Vec<(String, Option<u64>)> {
+    hits.iter()
+        .map(|(path, line)| (path.clone(), Some(*line)))
+        .collect()
+}
+
+pub(crate) struct FileQuery {
+    pub uri: String,
+    pub identity: String,
+    pub projection: ReadProjection,
+    pub issue_history: Option<IssueHistoryMode>,
+    pub offset: Option<i64>,
+    pub limit: Option<usize>,
+    pub branch: Option<String>,
+    pub char_offset: Option<usize>,
+    pub search: Option<SearchShape>,
+    pub stop_at_tree: bool,
+}
+
+pub(crate) struct SearchShape {
+    pub label: crate::handlers::search::PathLabel,
+    pub offset: usize,
+    pub limit: Option<u32>,
 }
 
 fn invalid_glob_output_mode(mode: &str) -> String {
@@ -363,8 +415,11 @@ fn run_overlay_glob_projection(
         return Ok(GlobProjection {
             body: crate::handlers::search::glob_no_matches_body(pattern, prefix),
             files: 0,
+            paths: Vec::new(),
+            timed_out: false,
         });
     }
+    let paths = files.iter().map(|entry| entry.path.clone()).collect();
 
     let start = resolve_offset(offset, files.len());
     let files: Vec<_> = files
@@ -397,6 +452,8 @@ fn run_overlay_glob_projection(
     Ok(GlobProjection {
         body,
         files: matched,
+        paths,
+        timed_out: false,
     })
 }
 
@@ -562,7 +619,7 @@ fn run_object_glob_projection(
 }
 
 #[derive(Debug, Clone)]
-enum ReadProjection {
+pub(crate) enum ReadProjection {
     None,
     Glob {
         pattern: String,
@@ -1059,7 +1116,7 @@ fn parse_file_projection(
 
     if find_query_value(params, "search").is_some() {
         return Err(
-            "'search' is not a file read key; filter files with grep=, and search Cairn's corpus at cairn:@/search?q=..."
+            "'search' is not a file read key; filter this file with grep=, or call search to look across files and Cairn's records"
                 .to_string(),
         );
     }
@@ -1172,7 +1229,12 @@ async fn run_glob_projection(
         if matches.timed_out {
             body.push_str(&glob_timeout_warning());
         }
-        return Ok(GlobProjection { body, files: 0 });
+        return Ok(GlobProjection {
+            body,
+            files: 0,
+            paths: Vec::new(),
+            timed_out: matches.timed_out,
+        });
     }
 
     let start = resolve_offset(offset, matches.paths.len());
@@ -1211,6 +1273,12 @@ async fn run_glob_projection(
     Ok(GlobProjection {
         body,
         files: window.len(),
+        timed_out: matches.timed_out,
+        paths: matches
+            .paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
     })
 }
 
@@ -1317,6 +1385,16 @@ pub(crate) async fn produce_file_segment_with(
     payload: &ReadFilePayload,
     fence_ask: super::FenceAsk,
 ) -> Produced {
+    produce_file_segment_unless_tree(orch, request, payload, fence_ask, None).await
+}
+
+pub(crate) async fn produce_file_segment_unless_tree(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    payload: &ReadFilePayload,
+    fence_ask: super::FenceAsk,
+    tree: Option<&mut bool>,
+) -> Produced {
     let uri = payload.path.clone();
     use crate::benchmark_containment as policy;
     if policy::configured() == policy::Mode::Project
@@ -1357,10 +1435,54 @@ pub(crate) async fn produce_file_segment_with(
         Err(error) => return Produced::Segment(error_segment(uri, error.to_string())),
     };
 
+    let query = FileQuery {
+        uri,
+        identity: split.identity,
+        projection,
+        issue_history,
+        offset,
+        limit,
+        branch,
+        char_offset,
+        search: None,
+        stop_at_tree: tree.is_some(),
+    };
+    let mut found = None;
+    let produced = cairn_platform::stack::off_frame(|| {
+        produce_file_query(orch, request, query, fence_ask, &mut found)
+    })
+    .await;
+    if let Some(tree) = tree {
+        *tree = found.is_some_and(|found| found.stopped);
+    }
+    produced
+}
+
+pub(crate) async fn produce_file_query(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    query: FileQuery,
+    fence_ask: super::FenceAsk,
+    found: &mut Option<TreeFound>,
+) -> Produced {
+    let FileQuery {
+        uri,
+        identity,
+        projection,
+        issue_history,
+        offset,
+        limit,
+        branch,
+        char_offset,
+        search,
+        stop_at_tree,
+    } = query;
+    let label = search.as_ref().map(|search| &search.label);
+    use crate::benchmark_containment as policy;
     let worktree = std::path::Path::new(&request.cwd);
 
     if let Ok(full) =
-        cairn_core_base::git::file_targets::resolve_file_path_lenient(worktree, &split.identity)
+        cairn_core_base::git::file_targets::resolve_file_path_lenient(worktree, &identity)
     {
         // WHY: the operator credential is refused, never prompted, independently
         // of the read denylist: a denied read raises a crossing an agent may
@@ -1371,7 +1493,7 @@ pub(crate) async fn produce_file_segment_with(
         {
             return Produced::Segment(error_segment(uri, refusal.to_string()));
         }
-        if cairn_core_base::git::file_targets::target_crosses_logical_root(&split.identity)
+        if cairn_core_base::git::file_targets::target_crosses_logical_root(&identity)
             .unwrap_or(true)
             && cairn_core_base::git::file_targets::path_within_any(&full, &orch.sandbox_deny_read())
         {
@@ -1437,8 +1559,7 @@ pub(crate) async fn produce_file_segment_with(
         }
     }
 
-    let logical_target =
-        cairn_core_base::git::file_targets::resolve_logical_file_target(&split.identity);
+    let logical_target = cairn_core_base::git::file_targets::resolve_logical_file_target(&identity);
     let logical_project_target = logical_target.is_ok()
         && cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
             .await
@@ -1449,7 +1570,7 @@ pub(crate) async fn produce_file_segment_with(
     let resolved_target = match if branch.is_some() || logical_project_target {
         logical_target
     } else {
-        validate_read_path(worktree, &split.identity)
+        validate_read_path(worktree, &identity)
     } {
         Ok(target) => target,
         Err(error) => {
@@ -1516,6 +1637,30 @@ pub(crate) async fn produce_file_segment_with(
         meta
     };
 
+    if stop_at_tree
+        && matches!(
+            projection,
+            ReadProjection::Grep(_) | ReadProjection::Ast { .. } | ReadProjection::Glob { .. }
+        )
+    {
+        let is_tree = match branch_context.as_ref() {
+            Some(context) => {
+                matches!(
+                    classify_branch_grep_target(context),
+                    Ok(BranchGrepTarget::Tree)
+                )
+            }
+            None => resolved_target.full_path.is_dir(),
+        };
+        if is_tree {
+            *found = Some(TreeFound {
+                stopped: true,
+                ..TreeFound::default()
+            });
+            return Produced::Segment(error_segment(uri, "this looks across files"));
+        }
+    }
+
     match projection {
         ReadProjection::Glob {
             pattern,
@@ -1560,6 +1705,26 @@ pub(crate) async fn produce_file_segment_with(
                 Ok(projection) => projection,
                 Err(error) => return Produced::Segment(error_segment(uri, error)),
             };
+            if search.is_some() && projection.timed_out {
+                return Produced::Segment(error_segment(
+                    uri,
+                    "The search timed out before it had seen every file, so it cannot say what is there. Narrow `path` or `glob`.",
+                ));
+            }
+            *found = Some(TreeFound::at(
+                branch_context.as_ref(),
+                projection.paths.len(),
+                projection
+                    .paths
+                    .into_iter()
+                    .map(|path| {
+                        (
+                            label.map_or_else(|| path.clone(), |label| label.join(&path)),
+                            None,
+                        )
+                    })
+                    .collect(),
+            ));
             let mut meta = segment_meta(
                 uri,
                 SegmentKind::Glob,
@@ -1618,10 +1783,12 @@ pub(crate) async fn produce_file_segment_with(
                     });
                     match text {
                         Ok(bytes) => {
-                            let label = full_path
-                                .file_name()
-                                .map(|name| name.to_string_lossy().into_owned())
-                                .unwrap_or_default();
+                            let label = label.map(|label| label.whole()).unwrap_or_else(|| {
+                                full_path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default()
+                            });
                             crate::handlers::search::render_single_file_grep(
                                 &bytes,
                                 &label,
@@ -1638,7 +1805,15 @@ pub(crate) async fn produce_file_segment_with(
                             entries,
                             |entry| entry.path.as_str(),
                             &grep_payload,
-                            |entries| load_overlay_entries(orch, context, entries),
+                            |entries| {
+                                let mut files = load_overlay_entries(orch, context, entries)?;
+                                if let Some(label) = label {
+                                    for (path, _) in &mut files {
+                                        *path = label.join(path);
+                                    }
+                                }
+                                Ok(files)
+                            },
                         )
                     })
                 }
@@ -1651,10 +1826,12 @@ pub(crate) async fn produce_file_segment_with(
                     });
                 match text {
                     Ok(bytes) => {
-                        let label = full_path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
+                        let label = label.map(|label| label.whole()).unwrap_or_else(|| {
+                            full_path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        });
                         crate::handlers::search::render_single_file_grep(
                             &bytes,
                             &label,
@@ -1665,12 +1842,17 @@ pub(crate) async fn produce_file_segment_with(
                 }
             } else {
                 grep_payload.path = Some(full_path.display().to_string());
-                crate::handlers::search::handle_grep(orch, &request.cwd, grep_payload).await
+                crate::handlers::search::handle_grep(orch, &request.cwd, grep_payload, label).await
             };
             let window = match rendered {
                 Ok(window) => window,
                 Err(error) => return Produced::Segment(error_segment(uri, error)),
             };
+            *found = Some(TreeFound::at(
+                branch_context.as_ref(),
+                window.file_count,
+                at_lines(&window.hits),
+            ));
             let mut meta =
                 window.segment_meta(uri, !single_file || effective_mode == "files_with_matches");
             meta.revision = revision_label.clone();
@@ -1707,16 +1889,46 @@ pub(crate) async fn produce_file_segment_with(
                 }
             } else {
                 let target = &resolved_target.full_path;
+                let root = if search.is_some() && target.is_dir() {
+                    target.as_path()
+                } else {
+                    worktree
+                };
                 (
-                    cairn_core::symbols::search::search(
-                        worktree,
-                        target,
-                        &pattern,
-                        glob.as_deref(),
-                    ),
+                    cairn_core::symbols::search::search(root, target, &pattern, glob.as_deref()),
                     target.is_dir(),
                 )
             };
+            if let Some(search) = &search {
+                if rendered.did_not_run() {
+                    return Produced::Segment(error_segment(uri, rendered.body));
+                }
+                let mut lines = rendered.lines;
+                for line in &mut lines {
+                    line.path = if is_directory {
+                        search.label.join(&line.path)
+                    } else {
+                        search.label.whole()
+                    };
+                }
+                let window = match crate::handlers::search::window_matches(
+                    lines,
+                    rendered.body,
+                    search.offset,
+                    search.limit,
+                ) {
+                    Ok(window) => window,
+                    Err(error) => return Produced::Segment(error_segment(uri, error)),
+                };
+                *found = Some(TreeFound::at(
+                    branch_context.as_ref(),
+                    window.file_count,
+                    at_lines(&window.hits),
+                ));
+                let mut meta = window.segment_meta(uri, true);
+                meta.revision = revision_label.clone();
+                return Produced::Segment(ReadSegment::text(window.body, meta));
+            }
             let mut meta = segment_meta(
                 uri,
                 SegmentKind::Grep,

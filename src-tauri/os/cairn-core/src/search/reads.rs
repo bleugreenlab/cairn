@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -29,6 +29,44 @@ pub(crate) struct SearchTiming {
     pub decline: Option<Decline>,
     pub query_vector: Option<QueryVector>,
     pub(super) web: WebAudit,
+    pub(super) call: SearchCall,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Carrier {
+    Search,
+    Read,
+}
+
+impl Carrier {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Search => "search",
+            Self::Read => "read",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchCall {
+    pub carrier: Carrier,
+    pub batch_size: usize,
+}
+
+impl Default for SearchCall {
+    fn default() -> Self {
+        Self {
+            carrier: Carrier::Read,
+            batch_size: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TreeSearched {
+    pub revision: Option<String>,
+    pub files: usize,
+    pub first: usize,
 }
 
 impl SearchTiming {
@@ -47,6 +85,7 @@ impl SearchTiming {
             decline: None,
             query_vector: None,
             web: WebAudit::default(),
+            call: super::run::current_call(),
         }
     }
 
@@ -78,6 +117,9 @@ pub(crate) enum Mode {
     Blended,
     Lexical,
     Web,
+    Pattern,
+    Structure,
+    Names,
 }
 
 impl Mode {
@@ -86,6 +128,9 @@ impl Mode {
             Self::Blended => "blended",
             Self::Lexical => "lexical",
             Self::Web => "web",
+            Self::Pattern => "pattern",
+            Self::Structure => "structure",
+            Self::Names => "names",
         }
     }
 }
@@ -135,6 +180,7 @@ pub(crate) struct SearchRecord {
     pub filters: String,
     pub results: Vec<StoredResult>,
     pub section: Vec<StoredResult>,
+    pub tree: Option<TreeSearched>,
 }
 
 fn section_rank(position: usize) -> i64 {
@@ -223,9 +269,48 @@ pub struct SearchRecords {
     minter: Arc<Mutex<Minter>>,
     minted: AtomicI64,
     recent: Mutex<RecentSearches>,
+    writing: Mutex<HashSet<i64>>,
+    written: tokio::sync::Notify,
 }
 
+const WRITE_WAIT: Duration = Duration::from_secs(10);
+
 impl SearchRecords {
+    fn begin_write(&self, id: i64) {
+        self.writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id);
+    }
+
+    fn end_write(&self, id: i64) {
+        self.writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        self.written.notify_waiters();
+    }
+
+    pub(crate) async fn settled(&self, id: i64) {
+        let settle = async {
+            loop {
+                let written = self.written.notified();
+                tokio::pin!(written);
+                written.as_mut().enable();
+                if !self
+                    .writing
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&id)
+                {
+                    return;
+                }
+                written.await;
+            }
+        };
+        let _ = tokio::time::timeout(WRITE_WAIT, settle).await;
+    }
+
     pub(crate) fn mint(&self, db: &Arc<LocalDb>) -> Option<i64> {
         let mut minter = self.minter.lock().unwrap_or_else(PoisonError::into_inner);
         let id = minter
@@ -280,11 +365,28 @@ impl SearchRecords {
     }
 
     pub(crate) fn remember(&self, run_id: &str, id: i64, results: &[StoredResult]) {
-        let ranks = results
-            .iter()
-            .enumerate()
-            .map(|(rank, result)| (normalise_for_match(&result.uri), rank as i64 + 1))
-            .collect();
+        self.remember_from(run_id, id, 0, results);
+    }
+
+    pub(crate) fn remember_from(
+        &self,
+        run_id: &str,
+        id: i64,
+        first: usize,
+        results: &[StoredResult],
+    ) {
+        let mut ranks = HashMap::new();
+        for (position, result) in results.iter().enumerate() {
+            let rank = (first + position) as i64 + 1;
+            let address = normalise_for_match(&result.uri);
+            if let Some((path, _)) = address
+                .split_once("?branch=")
+                .filter(|_| result.kind == super::grant::FILE_KIND)
+            {
+                ranks.entry(path.to_string()).or_insert(rank);
+            }
+            ranks.entry(address).or_insert(rank);
+        }
         let now = Instant::now();
         let Ok(mut recent) = self.recent.lock() else {
             return;
@@ -390,6 +492,7 @@ impl SearchRecords {
 }
 
 pub(crate) fn record(db: Arc<LocalDb>, records: Arc<SearchRecords>, search: SearchRecord) {
+    records.begin_write(search.id);
     cairn_common::task::spawn(async move {
         let (id, run_id) = (search.id, search.run_id.clone());
         let call = search.timing.web.call.clone();
@@ -400,6 +503,7 @@ pub(crate) fn record(db: Arc<LocalDb>, records: Arc<SearchRecords>, search: Sear
                 None
             }
         };
+        records.end_write(id);
         if let Some(run_id) = run_id {
             if saved.is_some() {
                 for (rank, at) in records.committed(&run_id, id) {
@@ -548,6 +652,8 @@ pub(crate) fn count_reread(db: Arc<LocalDb>, search_id: i64) {
     });
 }
 
+const RESULTS_PER_INSERT: usize = 100;
+
 async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
     let job_id = match search.run_id.as_deref() {
         Some(run_id) => cairn_core_base::run_context::lookup_run_by_id(db, run_id)
@@ -615,13 +721,21 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
         ms(timing.web.hits.and_then(|hits| u64::try_from(hits).ok())),
         ms(timing.web.ms),
         text(timing.web.redirect.map(|legacy| legacy.name().to_string())),
+        Value::Text(timing.call.carrier.as_str().to_string()),
+        Value::Integer(i64::try_from(timing.call.batch_size).unwrap_or(i64::MAX)),
+        text(search.tree.as_ref().and_then(|tree| tree.revision.clone())),
+        ms(search
+            .tree
+            .as_ref()
+            .and_then(|tree| u64::try_from(tree.files).ok())),
     ];
     let id = search.id;
+    let first = search.tree.as_ref().map_or(0, |tree| tree.first);
     let ranked: Vec<(i64, StoredResult)> = search
         .results
         .into_iter()
         .enumerate()
-        .map(|(position, result)| (position as i64 + 1, result))
+        .map(|(position, result)| ((first + position) as i64 + 1, result))
         .chain(
             search
                 .section
@@ -639,22 +753,32 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
                  embed_wait_ms, embed_ms, vector_load_ms, scan_ms, resolve_ms, fuse_ms, total_ms, \
                  cold, background_in_flight, decline, hits, caller, run_id, job_id, project_id, \
                  scope_uri, query_key, query, filters, stored, query_vector, vector_model, \
-                 vector_dims, web, web_refusal, web_hits, web_ms, redirected_from) \
+                 vector_dims, web, web_refusal, web_hits, web_ms, redirected_from, carrier, \
+                 batch_size, revision, matched_files) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+                 ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, \
+                 ?34, ?35, ?36, ?37)",
                 params,
             )
             .await?;
-            for (rank, result) in ranked {
+            for page in ranked.chunks(RESULTS_PER_INSERT) {
+                let rows = vec!["(?, ?, ?, ?)"; page.len()].join(", ");
+                let values: Vec<Value> = page
+                    .iter()
+                    .flat_map(|(rank, result)| {
+                        [
+                            Value::Integer(id),
+                            Value::Integer(*rank),
+                            Value::Text(result.uri.clone()),
+                            Value::Text(result.kind.clone()),
+                        ]
+                    })
+                    .collect();
                 conn.execute(
-                    "INSERT INTO search_results (search_id, rank, uri, kind) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    vec![
-                        Value::Integer(id),
-                        Value::Integer(rank),
-                        Value::Text(result.uri),
-                        Value::Text(result.kind),
-                    ],
+                    &format!(
+                        "INSERT INTO search_results (search_id, rank, uri, kind) VALUES {rows}"
+                    ),
+                    values,
                 )
                 .await?;
             }

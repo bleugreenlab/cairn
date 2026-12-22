@@ -4,7 +4,7 @@ use cairn_core::web_providers::*;
 use tempfile::TempDir;
 
 #[tokio::test]
-async fn a_web_search_read_windows_its_body_and_a_refusal_stays_failed_under_grep() {
+async fn a_web_search_that_cannot_run_is_a_failed_read_even_under_grep() {
     mock_keychain::install();
     let temp = TempDir::new().unwrap();
     let config = temp.path().join("home");
@@ -14,9 +14,11 @@ async fn a_web_search_read_windows_its_body_and_a_refusal_stays_failed_under_gre
     let read =
         |uri: &'static str| cairn_resources::testing::produce_cairn_resource(&orch, &request, uri);
 
-    let windowed = read("cairn://search/web?q=rust&offset=10&limit=5").await;
-    assert!(!windowed.failed, "{}", windowed.content);
-    assert_eq!((windowed.offset, windowed.limit), (Some(10), Some(5)));
+    let unconfigured = read("cairn://search/web?q=rust").await;
+    assert!(unconfigured.failed, "{}", unconfigured.content);
+    assert!(unconfigured
+        .content
+        .contains("No web-search provider is configured"));
 
     let resources = temp.path().join("res");
     fixture_pack(&resources, "wp-read", "WP_READ_KEY");

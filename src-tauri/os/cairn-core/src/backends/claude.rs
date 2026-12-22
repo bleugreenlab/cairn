@@ -2231,7 +2231,7 @@ mod launch_contract_tests {
                 "/home/.cairn/hook-settings.json",
                 "--dangerously-skip-permissions",
                 "--allowedTools",
-                "mcp__cairn__read,mcp__cairn__write,mcp__cairn__run",
+                "mcp__cairn__read,mcp__cairn__search,mcp__cairn__write,mcp__cairn__run",
                 "--session-id",
                 "session-1",
                 "--print",
@@ -2301,7 +2301,7 @@ mod launch_contract_tests {
     #[test]
     fn init_with_cairn_tools_succeeds() {
         let init = serde_json::json!({
-            "tools": ["mcp__cairn__read", "mcp__cairn__write", "mcp__cairn__run"],
+            "tools": cairn_session::agent_process::toolkits::CORE_VERBS,
             "mcp_servers": [{"name": "cairn", "status": "connected"}]
         });
         assert!(validate_claude_init(&init, &[]).is_ok());
@@ -2658,7 +2658,7 @@ mod flush_pending_tests {
     // exercise that interleaving with the stream's sequence slot still reserved.
     fn streamed_tool_turn_fixture() -> String {
         [
-            r#"{"type":"system","subtype":"init","session_id":"session-1","cwd":"/tmp","model":"claude-opus-4","tools":["mcp__cairn__read","mcp__cairn__write","mcp__cairn__run"],"mcp_servers":[{"name":"cairn","status":"connected"}]}"#,
+            r#"{"type":"system","subtype":"init","session_id":"session-1","cwd":"/tmp","model":"claude-opus-4","tools":["mcp__cairn__read","mcp__cairn__search","mcp__cairn__write","mcp__cairn__run"],"mcp_servers":[{"name":"cairn","status":"connected"}]}"#,
             r#"{"type":"stream_event","session_id":"session-1","event":{"type":"message_start","message":{"id":"msg_01","role":"assistant","model":"claude-opus-4"}}}"#,
             r#"{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}"#,
             r#"{"type":"stream_event","session_id":"session-1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Reading the file."}}}"#,

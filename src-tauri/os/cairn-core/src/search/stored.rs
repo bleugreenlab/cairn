@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use cairn_common::query::QueryParam;
+use cairn_common::query::{parse_query_params, QueryParam};
+use cairn_common::search_call::parse_search_item;
 use cairn_db::storage::{DocumentAddress, SearchDocumentMeta};
 use cairn_db::turso::Value;
 use cairn_uri::{build_stored_search_uri, CairnResource};
@@ -138,17 +139,56 @@ fn kept_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Ke
 }
 
 impl Kept {
-    fn afresh(&self) -> Option<String> {
-        let scope = self.scope_uri.as_deref()?;
-        let query = self.query.as_deref()?;
-        let separator = if scope.contains('?') { '&' } else { '?' };
-        let mut uri = format!("{scope}{separator}q={query}");
-        if let Some(filters) = self.filters.as_deref().filter(|f| !f.is_empty()) {
-            uri.push('&');
-            uri.push_str(filters);
-        }
-        Some(uri)
+    fn call(&self) -> Option<&str> {
+        self.filters
+            .as_deref()
+            .filter(|filters| filters.starts_with('{'))
     }
+
+    fn afresh(&self, offset: usize) -> Option<String> {
+        let mut item = match self.call() {
+            Some(call) => parse_search_item(&serde_json::from_str(call).ok()?).ok()?,
+            None => {
+                let scope = self.scope_uri.as_deref()?;
+                let (address, narrowed) = scope.split_once('?').unwrap_or((scope, ""));
+                let mut params = vec![QueryParam {
+                    key: "q".to_string(),
+                    value: self.query.clone()?,
+                }];
+                for query in [narrowed, self.filters.as_deref().unwrap_or_default()] {
+                    params.extend(parse_query_params(query).ok()?);
+                }
+                super::address::item_for(&cairn_uri::parse_uri(address)?, &params)?
+            }
+        };
+        item.offset = u32::try_from(offset).ok()?;
+        Some(format!("search {{\"items\":[{}]}}", item.to_json()))
+    }
+}
+
+fn is_operator(request: &McpCallbackRequest) -> bool {
+    use cairn_common::protocol::DispatchOrigin as Origin;
+    request.run_id.is_none()
+        && matches!(
+            request.origin,
+            None | Some(Origin::DesktopOperator | Origin::EnrolledRemoteClient { .. })
+        )
+}
+
+async fn first_kept(db: &LocalDb, id: i64) -> Result<usize, String> {
+    let rows = db
+        .query_all(
+            "SELECT COALESCE(MIN(rank), 1) - 1 FROM search_results \
+             WHERE search_id = ?1 AND rank > 0",
+            vec![Value::Integer(id)],
+            |row| row.i64(0),
+        )
+        .await
+        .map_err(|error| format!("Failed to read search #{id}'s results: {error}"))?;
+    Ok(rows
+        .first()
+        .and_then(|first| usize::try_from(*first).ok())
+        .unwrap_or(0))
 }
 
 async fn searcher(db: &LocalDb, run_id: Option<&str>) -> String {
@@ -181,6 +221,7 @@ async fn stored(
     let address = build_stored_search_uri(id);
     let limit = parse_limit(params, limits, DEFAULT_RESULTS, MAX_RESULTS)?;
     let offset = parse_offset(params, None, "")?;
+    orch.search_records().settled(id).await;
     let kept = db
         .query_all(
             format!("SELECT {KEPT_COLUMNS} FROM search_reads WHERE id = ?1"),
@@ -224,6 +265,13 @@ async fn stored(
     }
     reads::count_reread(db.clone(), id);
 
+    let in_tree = kept.scope_kind == "files";
+    let first = if in_tree {
+        first_kept(db, id).await?
+    } else {
+        0
+    };
+    let offset = offset.max(first);
     let wanted = limit.map_or(i64::MAX, |limit| limit as i64);
     let rows = db
         .query_all(
@@ -246,8 +294,36 @@ async fn stored(
         .await
         .map_err(|error| format!("Failed to read {address}'s results: {error}"))?;
     let stored = kept.stored.unwrap_or(0).max(0) as usize;
-    let documents = current_documents(orch, &rows).await?;
-    let grant = grant::for_caller(request);
+    let mut grant = grant::for_caller(request);
+    if rows.iter().any(|row| row.kind == grant::FILE_KIND) {
+        grant = match kept.project_id.as_deref().filter(|_| is_operator(request)) {
+            Some(project) => {
+                grant
+                    .with_project_files(orch, project, Default::default())
+                    .await
+            }
+            None => grant.with_file_scope(orch, request).await,
+        };
+    }
+    if in_tree {
+        let readable = match kept.project_id.as_deref() {
+            Some(project) => grant.run_project.as_deref() == Some(project),
+            None => {
+                is_operator(request) || (request.run_id.is_some() && request.run_id == kept.run_id)
+            }
+        };
+        if !readable && !rows.is_empty() {
+            return Err(format!(
+                "search #{id} searched files, and only a run of the same project may read what it found"
+            ));
+        }
+    }
+    let documents = if in_tree {
+        HashMap::new()
+    } else {
+        current_documents(orch, &rows).await?
+    };
+    let mut texts = TreeTexts::open(orch, request, in_tree, &grant).await;
 
     let who = searcher(db, kept.run_id.as_deref()).await;
     let mut out = format!(
@@ -258,10 +334,34 @@ async fn stored(
         age(kept.created_at),
         kept.hits,
     );
-    if let Some(filters) = kept.filters.as_deref().filter(|f| !f.is_empty()) {
+    if let Some(filters) = kept
+        .filters
+        .as_deref()
+        .filter(|f| !f.is_empty() && kept.call().is_none())
+    {
         out.push_str(&format!(" · {filters}"));
     }
-    out.push_str(if kept.scope_kind == "web" {
+    if in_tree && (stored as i64) < kept.hits {
+        out.push_str(&format!(
+            "\nThese are {} to {} of {}; run it afresh with another `offset` for the rest.",
+            first + 1,
+            first + stored,
+            kept.hits
+        ));
+    }
+    if kept
+        .call()
+        .is_some_and(|call| call.contains(r#""output_mode":"count""#))
+    {
+        out.push_str(
+            "\nThis lists the files that matched; their counts are in the search's own reply.",
+        );
+    }
+    out.push_str(if in_tree && (stored as i64) < kept.hits {
+        "\nEach is as it was in the commit searched, and its address opens that commit."
+    } else if in_tree {
+        "\nEvery match, as it was in the commit searched; each address opens that commit."
+    } else if kept.scope_kind == "web" {
         "\nThe ranking is the engine's, as it was then; each result is kept as its URL alone."
     } else {
         "\nThe ranking is as it was then; titles and dates are as they are now."
@@ -269,18 +369,21 @@ async fn stored(
     let mut unit_ends = Vec::with_capacity(rows.len());
     for row in &rows {
         out.push('\n');
-        out.push_str(&render_row(row, documents.get(&row.uri), &grant));
+        out.push_str(&match &mut texts {
+            Some(texts) => texts.render(row, &grant),
+            None => render_row(row, documents.get(&row.uri), &grant),
+        });
         unit_ends.push(record_end(&out));
     }
-    if rows.is_empty() && stored > 0 && offset >= stored {
+    if rows.is_empty() && stored > 0 && offset >= first + stored {
         out.push_str(&format!(
             "\nOnly {stored} results were kept; offset {offset} is past them."
         ));
-        if let Some(afresh) = kept.afresh() {
-            out.push_str(&format!(" Run afresh from there: {afresh}&offset={offset}"));
+        if let Some(afresh) = kept.afresh(offset) {
+            out.push_str(&format!(" Run afresh from there: {afresh}"));
         }
     }
-    if let Some(afresh) = kept.afresh() {
+    if let Some(afresh) = kept.afresh(0) {
         out.push_str(&format!("\n\nrun afresh (a new search): {afresh}"));
     }
     if let Ok(home) = cairn_core_base::run_context::lookup_home_uri_by_run_id(
@@ -298,7 +401,7 @@ async fn stored(
         offset,
         limit,
         shown: rows.len(),
-        total: Some(stored),
+        total: Some(first + stored),
         more: false,
         prelude_lines: None,
         unit_ends: Some(unit_ends),
@@ -326,6 +429,92 @@ struct Row {
     uri: String,
     kind: String,
     opened: bool,
+}
+
+const MAX_LINE_CHARS: usize = 300;
+
+struct TreeTexts {
+    repository: Option<std::path::PathBuf>,
+    files: HashMap<(String, String), Option<String>>,
+    scrubber: super::resource::Scrubber,
+}
+
+impl TreeTexts {
+    async fn open(
+        orch: &Orchestrator,
+        request: &McpCallbackRequest,
+        in_tree: bool,
+        grant: &SearchGrant,
+    ) -> Option<Self> {
+        if !in_tree {
+            return None;
+        }
+        let own = crate::runs::branch::resolve_current_for_read(orch, request)
+            .await
+            .ok()
+            .map(|coordinate| coordinate.object_repository_path);
+        Some(Self {
+            repository: own.or_else(|| grant.files.as_ref().map(|files| files.checkout.clone())),
+            files: HashMap::new(),
+            scrubber: super::resource::Scrubber::new(),
+        })
+    }
+
+    fn render(&mut self, row: &Row, grant: &SearchGrant) -> String {
+        let rank = row.rank;
+        let opened = if row.opened { " · opened" } else { "" };
+        let address = row.uri.strip_prefix("file:").unwrap_or(&row.uri);
+        let (path, query) = address.split_once('?').unwrap_or((address, ""));
+        if grant
+            .files
+            .as_ref()
+            .is_some_and(|files| files.refuses(path))
+        {
+            return format!("{rank}. (hidden: this path is not readable)");
+        }
+        let key = |name: &str| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        };
+        let line = key("offset").and_then(|offset| offset.parse::<usize>().ok());
+        let text = match (key("branch"), line) {
+            (Some(commit), Some(line)) => self
+                .file(commit, path)
+                .and_then(|text| text.lines().nth(line).map(str::to_string)),
+            _ => None,
+        };
+        match (line, text) {
+            (Some(line), Some(text)) => {
+                let shown: String = text.trim().chars().take(MAX_LINE_CHARS).collect();
+                format!(
+                    "{rank}. {}{opened}\n   {}: {}",
+                    row.uri,
+                    line + 1,
+                    self.scrubber.scrub(&shown)
+                )
+            }
+            _ => format!("{rank}. {}{opened}", row.uri),
+        }
+    }
+
+    fn file(&mut self, commit: &str, path: &str) -> Option<&str> {
+        let repository = self.repository.clone()?;
+        self.files
+            .entry((commit.to_string(), path.to_string()))
+            .or_insert_with(|| {
+                let bytes = cairn_core_base::git::object_read::ObjectReadService::new(
+                    repository,
+                    commit.to_string(),
+                    path.to_string(),
+                )
+                .ok()?
+                .bytes()
+                .ok()?;
+                String::from_utf8(bytes).ok()
+            })
+            .as_deref()
+    }
 }
 
 fn render_row(row: &Row, document: Option<&SearchDocumentMeta>, grant: &SearchGrant) -> String {
@@ -569,7 +758,7 @@ async fn listing(
     let offset = parse_offset(params, None, "")?;
     let mut clauses = vec!["scope_uri IS NOT NULL".to_string()];
     if request.api_client().is_some() {
-        clauses.push("scope_kind <> 'web'".to_string());
+        clauses.push("scope_kind NOT IN ('web', 'files')".to_string());
     }
     let mut values = Vec::new();
     if let Some(job_id) = filter.job_id {
@@ -1042,7 +1231,12 @@ mod tests {
                     .body
             }
         };
-        let first = ranks(&read("").await);
+        let whole = read("").await;
+        assert!(
+            whole.contains(r#"search {"items":[{"query":"quill","scope":"cairn://p/a"}]}"#),
+            "{whole}"
+        );
+        let first = ranks(&whole);
         assert_eq!(first.len(), 3, "{first:?}");
         for (line, (rank, uri)) in first.iter().zip(&kept) {
             assert!(

@@ -181,29 +181,7 @@ pub async fn compose_read(
         .as_deref()
         .map(|run_id| cairn_core::token_meters::meter_for_process(&orch.process_state, run_id))
         .unwrap_or(&cairn_core::token_meters::CLAUDE_TOKEN_METER);
-    let context = match options.budget {
-        view::ReadBudget::Context { byte_ceiling } => Some((byte_ceiling, 0)),
-        view::ReadBudget::FramedContext {
-            byte_ceiling,
-            frame_bytes,
-        } => Some((byte_ceiling, frame_bytes)),
-        view::ReadBudget::Whole => None,
-    };
-    let budget = match context {
-        None => options.budget,
-        Some((byte_ceiling, frame_bytes)) => {
-            let structure = view::context_structure_bytes(&segments, meter);
-            let framing = cairn_core::internal::callback::reminders::claim_final_reminders(
-                orch,
-                structure + frame_bytes,
-            )
-            .await;
-            view::ReadBudget::FramedContext {
-                byte_ceiling,
-                frame_bytes: frame_bytes + framing,
-            }
-        }
-    };
+    let budget = framed_budget(orch, &segments, options.budget, meter).await;
     let shed = shed_affordances_before_content(&mut segments, budget, meter);
     if let Some(run_id) = model_run {
         let unshown: Vec<u64> = shed
@@ -247,6 +225,32 @@ pub async fn compose_read(
         envelope = compose(segments.clone());
     }
     Composed::Envelope(envelope)
+}
+
+pub(crate) async fn framed_budget(
+    orch: &Orchestrator,
+    segments: &[ReadSegment],
+    budget: view::ReadBudget,
+    meter: &dyn cairn_common::token_meter::TokenMeter,
+) -> view::ReadBudget {
+    let (byte_ceiling, frame_bytes) = match budget {
+        view::ReadBudget::Context { byte_ceiling } => (byte_ceiling, 0),
+        view::ReadBudget::FramedContext {
+            byte_ceiling,
+            frame_bytes,
+        } => (byte_ceiling, frame_bytes),
+        view::ReadBudget::Whole => return budget,
+    };
+    let structure = view::context_structure_bytes(segments, meter);
+    let framing = cairn_core::internal::callback::reminders::claim_final_reminders(
+        orch,
+        structure + frame_bytes,
+    )
+    .await;
+    view::ReadBudget::FramedContext {
+        byte_ceiling,
+        frame_bytes: frame_bytes + framing,
+    }
 }
 
 pub(super) enum Next {
@@ -371,10 +375,12 @@ async fn produce_segment(
         )
         .await;
         if let Produced::Segment(segment) = &mut reply {
-            segment
-                .meta
-                .adjustments
-                .insert(0, redirect.from.notice().into());
+            if !crate::handlers::search_verb::carried_out(segment) {
+                segment
+                    .meta
+                    .adjustments
+                    .insert(0, redirect.from.notice().into());
+            }
         }
         return reply;
     }
@@ -384,7 +390,13 @@ async fn produce_segment(
     .await
 }
 
-async fn read_admission_refusal(
+// WHY: only an agent's own read is carried out as the search it means; a program, a
+// person or a translated shell command keeps the reply shape it asked for.
+fn looks_out(request: &McpCallbackRequest, fence_ask: FenceAsk) -> bool {
+    fence_ask == FenceAsk::Ask && request.is_model_facing()
+}
+
+pub(crate) async fn read_admission_refusal(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     target: &str,
@@ -456,6 +468,22 @@ async fn produce_translated_segment(
     }
     let target = normalized.as_str();
     if is_cairn_resource_target(target) {
+        let search = classify_resource(target)
+            .filter(|_| looks_out(request, fence_ask))
+            .and_then(|(resource, params)| {
+                crate::handlers::search_verb::address_discovery(
+                    requested_target,
+                    &resource,
+                    &params,
+                )
+            });
+        if let Some((item, from)) = search {
+            let found = cairn_platform::stack::off_frame(|| {
+                crate::handlers::search_verb::redirected(orch, request, item, from)
+            })
+            .await;
+            return with_adjustments(found, &adjustments);
+        }
         let (target, full_affordance) = match take_affordance_form(target) {
             Ok(taken) => taken,
             Err(error) => return Produced::Segment(error_segment(target, error)),
@@ -543,8 +571,31 @@ async fn produce_file_target(
         limit: None,
         issue_history: None,
     };
+    let search = looks_out(request, fence_ask)
+        .then(|| crate::handlers::search_verb::file_discovery(target))
+        .flatten();
+    let Some((item, from)) = search else {
+        return cairn_platform::stack::off_frame(|| {
+            super::produce_file_segment_with(orch, request, &file_payload, fence_ask)
+        })
+        .await;
+    };
+    let mut tree = false;
+    let produced = cairn_platform::stack::off_frame(|| {
+        super::file::produce_file_segment_unless_tree(
+            orch,
+            request,
+            &file_payload,
+            fence_ask,
+            Some(&mut tree),
+        )
+    })
+    .await;
+    if !tree {
+        return produced;
+    }
     cairn_platform::stack::off_frame(|| {
-        super::produce_file_segment_with(orch, request, &file_payload, fence_ask)
+        crate::handlers::search_verb::redirected(orch, request, item, from)
     })
     .await
 }

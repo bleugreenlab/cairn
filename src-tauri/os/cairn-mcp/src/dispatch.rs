@@ -18,7 +18,7 @@ fn result_text(tool: &str, content: &str) -> (String, Vec<cairn_common::read::Im
         }
     }
     match tool {
-        "read_batch" => {
+        "read_batch" | "search" => {
             if let Ok(envelope) =
                 serde_json::from_str::<cairn_common::read::ReadBatchEnvelope>(content)
             {
@@ -69,7 +69,9 @@ async fn hold_to_limit(
     let room = limit.saturating_sub(framing).saturating_sub(images.len());
     inner.content = if cairn_core::internal::callback::types::is_change_tool_name(&request.tool) {
         crate::handlers::write::fit_report_to_delivery(orch, request, inner.content, room).await
-    } else if request.tool == "read_batch" && request.payload.get("js").is_none() {
+    } else if matches!(request.tool.as_str(), "read_batch" | "search")
+        && request.payload.get("js").is_none()
+    {
         // WHY: a cut would drop a read's frames and `continue:` footers, and the final
         // scrub never lengthens text, so a read over the limit is logged, never cut.
         log::error!(
@@ -141,6 +143,7 @@ pub fn observe_callback_arrival(
     }
     let tool = match request.tool.as_str() {
         "read" | "read_batch" => "read",
+        "search" => "search",
         "write" => "write",
         "run" => "run",
         _ => return,
@@ -905,6 +908,8 @@ async fn execute_tool(
         }
         "read" => off_frame(|| crate::handlers::read::handle_read_file(orch, request)).await,
         "read_batch" => off_frame(|| crate::handlers::read::handle_read_batch(orch, request)).await,
+
+        "search" => off_frame(|| crate::handlers::search_verb::handle_search(orch, request)).await,
 
         "process_info" => orch
             .attached_ui_pid()

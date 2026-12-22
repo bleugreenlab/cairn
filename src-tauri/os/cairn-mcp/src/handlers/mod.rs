@@ -10,6 +10,7 @@ pub mod resources;
 pub mod run;
 pub mod search;
 pub(crate) mod search_translate;
+pub mod search_verb;
 pub mod skills_resources;
 pub mod watch;
 pub mod web;

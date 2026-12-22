@@ -141,7 +141,7 @@ const PROJECT_ISSUES_RETIRED_PARAMS: &[(&str, &str)] = &[
     ),
     (
         "search",
-        "Unsupported query parameter 'search' for project issues: ranked search over issues lives at cairn://p/PROJECT/search?q=...&kind=issue.",
+        "Unsupported query parameter 'search' for project issues: find issues with search({items:[{query:\"...\", kind:\"issue\", scope:\"cairn://p/PROJECT\"}]}).",
     ),
 ];
 

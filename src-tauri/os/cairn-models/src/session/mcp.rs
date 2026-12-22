@@ -4,7 +4,7 @@ use cairn_common::callback_contract::AGENT_MCP_TOOL_TIMEOUT;
 
 pub const CAIRN_SERVER_NAME: &str = "cairn";
 
-pub const CAIRN_TOOLS: [&str; 3] = ["read", "run", "write"];
+pub const CAIRN_TOOLS: [&str; 4] = ["read", "run", "search", "write"];
 
 #[cfg(unix)]
 const CAIRN_STDIO_INHERITED_ENV: [&str; 1] = ["CAIRN_RUN_ID"];
@@ -454,6 +454,7 @@ mod tests {
             serde_json::json!({
                 "read": {"eager": true},
                 "run": {"eager": true},
+                "search": {"eager": true},
                 "write": {"eager": true},
             })
         );

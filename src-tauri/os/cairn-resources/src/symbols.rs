@@ -274,8 +274,7 @@ fn usage() -> String {
      semantics as `?grep=`: the cap counts location rows, context does not \
      count against it, and a capped list ends with a line naming the true \
      total. This resource navigates a name you already have \
-     — to discover one, read a file or directory with `?ast=<pattern>` or \
-     `?grep=<regex>` first."
+     — to discover one, use `search` with `query`, `pattern` or `ast` first."
         .to_string()
 }
 

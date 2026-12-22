@@ -9,6 +9,7 @@ pub struct Rendered {
     pub(crate) suffix: Option<String>,
     pub matches: usize,
     pub files: usize,
+    pub lines: Vec<GrepLine>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +26,12 @@ impl Rendered {
             suffix: None,
             matches: 0,
             files: 0,
+            lines: Vec::new(),
         }
+    }
+
+    pub fn did_not_run(&self) -> bool {
+        self.matches == 0 && self.suffix.is_none()
     }
 
     pub(crate) fn counted(body: impl Into<String>, matches: usize, files: usize) -> Self {
@@ -34,6 +40,7 @@ impl Rendered {
             suffix: None,
             matches,
             files,
+            lines: Vec::new(),
         }
     }
 }
@@ -60,6 +67,7 @@ fn render_grep(mut lines: Vec<GrepLine>, context_requested: bool) -> Rendered {
             suffix: Some("0 matches".to_string()),
             matches: 0,
             files: 0,
+            lines: Vec::new(),
         };
     }
     let files = lines
@@ -74,10 +82,11 @@ fn render_grep(mut lines: Vec<GrepLine>, context_requested: bool) -> Rendered {
         format!("{matches} matches")
     };
     Rendered {
-        body: render_grep_lines(lines, "content", true, false, context_requested),
+        body: render_grep_lines(lines.clone(), "content", true, false, context_requested),
         suffix: Some(suffix),
         matches,
         files,
+        lines,
     }
 }
 

@@ -18,33 +18,31 @@ The subsystem has these homes:
 | Document metadata | `src-tauri/os/cairn-db/src/storage/search_index/documents.rs` | One `search_documents` row per indexed document, in `cairn.search.db` |
 | Semantic corpus + retrieval | `src-tauri/os/cairn-core/src/embeddings/turns.rs` | Per-turn vectors, the sweep that builds them, cosine ranking |
 | Enrichment, spans, fusion | `src-tauri/os/cairn-core/src/search/mod.rs` | Resolve coordinates, merge hits into hotspots, fuse the lanes, build URIs |
-| The search resource | `src-tauri/os/cairn-core/src/search/resource.rs` | Scopes, filters, the ranked `q=` rendering |
+| The `search` verb | `src-tauri/os/cairn-common/src/search_call.rs`, `src-tauri/os/cairn-mcp/src/handlers/search_verb.rs` | An item's fields and defaults, the batch, and which engine answers |
+| Ranked search | `src-tauri/os/cairn-core/src/search/resource.rs` | Scopes, filters, the ranked rendering |
 | Search SQL | `src-tauri/os/cairn-core/src/search/sql.rs` | The `sql=` planner, views, `hits()`, lazy hydration |
 | Grant | `src-tauri/os/cairn-core/src/search/grant.rs` | Which kinds a caller's reads may see |
 | Coverage catalog | `src-tauri/os/cairn-core/src/search/catalog.rs` | Every table described in a sentence and classified as indexed, within another kind or never indexed, held to the schema, the triggers and this document |
 | Backfills | `src-tauri/os/cairn-db/src/storage/search_index/backfill.rs` | Resumable re-queueing of rows indexed before a document's shape changed |
 
 The app navigation overlay consumes `search_content` for conversation matches;
-agents and every other reader use the search resource below. App destinations
+agents use the `search` verb below. App destinations
 are a separate metadata lookup: a matching issue title or Settings page must not
 compete with an incidental mention inside a transcript.
 
 ## Web scope
 
-`cairn://search/web?q=QUERY` sends an explicit query to the workspace's
-configured web provider. Web search takes `q`, `limit` (default 10), and
+A `search` item with `scope:"web"` sends its query to the workspace's
+configured web provider. It takes `query`, `limit` (default 10), and
 `offset`. The engine asks for enough hits to cover the requested page, up to
 the provider's declared maximum, and slices the reply. A provider with no
 result-count role returns its configured results as one page. The explicit
 provider deadline is 15 seconds.
 
-The read boundary translates legacy web-search addresses to this scope and
-returns an adjustment notice. The URI parser recognizes the canonical scope only.
-
 A project or workspace ranked search is thin when its lexical lane finds no
 places, a query word is absent from the index, or no candidate place holds all
 of two or more distinctive words. Thinness does not depend on the displayed
-page or the semantic results. Eligible thin reads ask the same provider for
+page or the semantic results. Eligible thin searches ask the same provider for
 five results, with a three-second deadline. The local result remains intact
 and web hits follow it, numbered separately. They are attributed to the
 provider as untrusted external claims and never enter local ranking, indexing
@@ -52,12 +50,12 @@ or the search outbox.
 
 Only an authenticated agent run can trigger this request. The workspace and
 the caller's project must both permit it, and the provider must be selected
-and keyed. A thread or issue scope, a local-only filter, or `&local` keeps
+and keyed. A thread or issue scope, a local-only filter, or `local:true` keeps
 the query on the machine. Before sending, the orchestrator checks its current
 secret registry and rejects queries with unsafe shapes such as paths,
 addresses, identifiers and hashes. This is a filter, not a guarantee: private terms that look like
 ordinary language, such as customer names or unreleased feature names, can
-still leave. Use `&local` for queries that must not leave the machine.
+still leave. Use `local:true` for queries that must not leave the machine.
 
 The engine records the search outcome in `search_reads` and each provider
 attempt in `outbound_calls`, including the acting run, provider, credential
@@ -139,7 +137,8 @@ Three things are deliberately not table documents:
   `cairn:~/db`, and their rows are indexed as `thread_row`. The `thread_obj_`
   runtime family in the application database is left out for the same reason.
 - **The search views** (`documents`, `thread_rows`) are the vocabulary of
-  `sql=`, not stored tables, and are described where they are used.
+  `sql=`, not stored tables, and are described at
+  `cairn://help?kind=workspace-search`, itself an indexed help page.
 - **Indexes and views** answer no question about where something is recorded.
   A table's indexes are listed at `cairn://db?table=NAME`.
 
@@ -252,13 +251,13 @@ exact. When the caller's branch changed that path, the hit says so and names
 `file:PATH`, the caller's own text. A file that exists only on the caller's
 branch is not found. Branch trees are many, short-lived and mostly copies of
 the default branch; a branch's own changes are its agent's own, listed by
-`cairn:@/vcs/diff` and grepped exactly by `read file:?grep=`. The default
+`cairn:@/vcs/diff` and searched exactly by a `pattern`. The default
 branch is the shared picture an agent lacks.
 
 A `file:` address cannot name another project, so a caller finds only its
 own run's project's files: the index holds other projects' files behind a
 must-not clause, and the `documents` view filters them out. A caller with no
-run project, and an enrolled API client, finds no files; a `kind=file` read
+run project, and an enrolled API client, finds no files; a search for kind `file`
 says so in a note below its results. At query time each file hit is re-checked against the
 read refusals and the current deny list; a refused path is dropped and an
 idempotent delete of its document is queued.
@@ -322,15 +321,55 @@ Not indexed, outside the database:
 | Bug-sink reports | the bug API | Never locally: not held by this install. |
 | Archived history | its chat address | Indexed: packs are reconstructed into `chat_turn` documents. |
 
-## The search resource
+## The search verb
 
-Search is one resource at three scopes, all served by one reader:
+Read is to look at, search is to look out: `search` finds addresses and `read`
+opens them. A call carries `items`, which run together and answer in order. One
+item looks for one thing in one place and keeps one record, so a failed item
+leaves its neighbours whole.
+
+| Field | Looks for | Answers with |
+|---|---|---|
+| `query` | Words, ranked | The best matches |
+| `pattern` | A regex over file contents | Every match |
+| `ast` | An ast-grep pattern over code | Every match |
+| `glob` alone | Files by name | Every match |
+
+The reply says which of the two contracts it carries. Ranked and exhaustive
+results never share a list: one is an estimate of relevance and the other is a
+set a rename can rely on.
+
+`scope` says where a `query` looks:
+
+| `scope` | Where |
+|---|---|
+| `project` (default) | One project's corpus, plus workspace posts; the workspace for a caller with no project |
+| `here` | A home: from a thread, the thread's own chat, its database rows and every document of the issues beneath it; from an issue node or task, that issue's history. Database tables are found from any home |
+| `workspace` | Every project |
+| `web` | The configured web provider (see "Web scope") |
+| `files` | Project files alone; `path` and `glob` narrow a query to files too |
+| A project, issue or thread address | That project, issue or thread |
+
+`pattern`, `ast` and `glob` search the caller's branch at its current commit, or
+`revision`, and the reply names the commit. A `query` sees files as indexed from
+the default branch (see "Files and your branch").
+
+```
+search({items:[
+  {query:"merge queue ejection"},
+  {query:"retry logic", kind:"chat_turn", role:"assistant", scope:"workspace"},
+  {pattern:"fn eject", path:"src-tauri", glob:"*.rs", output_mode:"content"}
+]})
+```
+
+SQL over the same corpus is a `read`, since a statement names views the caller
+already holds. It is served at one address per scope:
 
 | Address | Scope |
 |---|---|
-| `cairn://p/PROJECT/search` (`cairn:@/search`) | One project's corpus, plus workspace posts |
-| `cairn://p/PROJECT/N/E/NODE/search` (`cairn:~/search`) | A home: from a thread, the thread's own chat, its database rows and every document of the issues beneath it; from an issue node or task, that issue's history. Database tables are found from any home |
-| `cairn://search` | Every project; `project=KEY` narrows to one, with the same corpus as that project's own search |
+| `cairn://p/PROJECT/search?sql=` (`cairn:@/search?sql=`) | One project |
+| `cairn://p/PROJECT/N/E/NODE/search?sql=` (`cairn:~/search?sql=`) | A home |
+| `cairn://search?sql=` | Every project; `project=KEY` narrows to one |
 
 The corpus is issues, comments, artifacts, messages, chat turns (one document
 per indexed transcript event), posts, tenets, thread-database rows, help
@@ -348,9 +387,9 @@ message's party threads and issues as extra values of its multi-valued
 the metadata file records them in `search_document_parties`, which the `sql=`
 views' scope predicate unions in.
 
-### Two questions, two keys
+### Two questions
 
-`?q=` answers *where should I look*: a ranked list of places, with adjacent
+A `query` answers *where should I look*: a ranked list of places, with adjacent
 turns of one conversation merged into one place. It is lexical by default.
 
 The body starts with the first place. Each place is two lines: the address,
@@ -376,24 +415,25 @@ already centred on the match, and the app's palette highlights the ranges.
 
 The reply's header states the total (`[6 of 41 hits]`) when the text lane
 ranked every matching document; a ranking that stopped at its depth, and every
-`&semantic` read, whose meaning lane has no total, say `6 hits; more follow`.
+`semantic` search, whose meaning lane has no total, say `6 hits; more follow`.
 What the addresses do not carry follows the places as notes: the matching rule,
-why a `kind=file` read found no files, and why a blended read answered from
-text alone. A page with no places says `No hits.`, then its notes. The bare
-`&semantic` flag fuses in the meaning lane, which costs about a second for the
+why a search for kind `file` found no files, and why a blended search answered from
+text alone. A page with no places says `No hits.`, then its notes. `semantic:true`
+fuses in the meaning lane, which costs about a second for the
 query embedding, so it is opt-in rather than the default an agent pays on every
-lookup. Filters (`kind`, `since`, `until`, `issue`, `thread`, `role`, `in=title`)
+lookup. Filters (`kind`, `since`, `until`, `issue`, `thread`, `role`, `authored`, `title_only`)
 push down into the index as zero-score clauses, so filtering never perturbs
 ranking. Times take epoch seconds, a `YYYY-MM-DD` date (the whole day for
 `until`) or RFC 3339.
 
-`?sql=` answers *how much, where, and when*: counting, grouping and joining
+A `read` with `sql=` answers *how much, where, and when*: counting, grouping and joining
 that a ranked list cannot. It runs one read-only `SELECT` or `WITH` over:
 
 - `documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, created_at)`;
 - `thread_rows(key, uri, thread, table_name, row_key, row, created_at)`;
 - `hits('query'[, 'filters'])(key, rank, snippet)`, the ranked index as a table
-  to join on `key`, whose filter string takes `q=`'s grammar.
+  to join on `key`, whose filter string joins `kind`, `since`, `until`, `issue`,
+  `thread`, `role`, `in=title` and `authored=operator` with `&`.
 
 The statement runs against `cairn.search.db`, the metadata file beside the
 Tantivy index, never the application database, so a heavy statement cannot
@@ -420,10 +460,10 @@ therefore fills a placeholder only for a key the scope and grant admit
 (`eligible_keys` in `search/sql.rs`), and leaves any other NULL.
 
 Both modes page in records. `offset` and `limit` choose the page (hits for
-`q=`, rows for `sql=`), the reply reports whether more follow, and a reply the
+a `query`, rows for `sql=`), the reply reports whether more follow, and a reply the
 read budget cuts continues at the first hit or row it did not show, never a
-line count further on. A live ranked page re-ranks from the top, so model-facing
-`q=` pages at most 900 hits deep; but a search's own next page continues its
+line count further on. A live ranked page re-ranks from the top, so a model-facing
+search pages at most 900 hits deep; but a search's own next page continues its
 kept ranking (see "Kept searches") rather than searching again. A `sql=` page
 re-runs the statement and skips `offset` rows before hydrating only the page.
 
@@ -453,29 +493,38 @@ A kept search (`cairn://searches/<id>`) adds no access rule. Whoever could run
 the search in its scope can read its record, and nobody else gains anything:
 the reader's grant applies to every kept row, so a kind it excludes keeps its
 rank as `(hidden: not readable by this client)`; an outside client is refused
-a record whose scope it could not search (a web search, for one); and a record
+a record whose scope it could not search (a web search, for one); a file search
+is read only by the operator or a run of the project it searched; and a record
 whose project has been deleted reads as gone.
 
 ### Kept searches
 
-Every ranked read (`q=`) is kept as a dated, addressed record,
-`cairn://searches/<id>`, and the reply's continuation names it. A search ranks at least 100 places deep whatever page it
-shows, and keeps those top 100 as an ordered list of addresses with their kind,
-so the record answers "what did that search return" after the session that ran
+Every search is kept as a dated, addressed record,
+`cairn://searches/<id>`, and the reply names it. A ranked search ranks at least 100 places deep whatever page it
+shows, and keeps those top 100 as an ordered list of addresses with their kind.
+A `pattern`, `ast` or `glob` search keeps every match up to 10,000
+(`MAX_KEPT_MATCHES`), each address naming the commit that was searched, so a
+kept line number points at the text it matched. The reply counts every match
+whatever was kept, and a record that stopped at the bound says so. A search that
+listed or counted files keeps one entry per file, so its pages continue in the
+unit its reply showed. A search asked to start past the bound keeps the 10,000
+matches from there.
+The record answers "what did that search return" after the session that ran
 it is rebuilt, and can be handed to a sub-agent as is. The reply's next page
 continues at the record (`cairn://searches/12?limit=20&offset=20`) instead of
 ranking again, so page 2 is ranks 21 to 40 of the same ranking even if the
 corpus changed in between. Any page that starts inside the kept ranks
 continues at the record, however the read budget cut it; past the kept ranks
-the record says so and offers a fresh search with that offset. Reading the
-scope again with the same `q=` is a new search with a new id.
+the record says so and offers a fresh search with that offset. Running the
+same search again is a new search with a new id.
 
 The places of the section after the records are kept too, at negative ranks (-1
 is the section's first), so an open of a file, help page or table found there
 is recorded. They are not part of the kept list: a kept search reads and
 counts the positive ranks only.
 
-No result text is kept. A result's address is its only identity: reading a
+No result text is kept: a file match's line is read from the commit its
+address names. A ranked result's address is its only identity: reading a
 kept search renders each address with its title and date as they are now,
 found from the address alone with keyed lookups: a post or post comment by the
 index key its id determines, anything else by its project key, at most two
@@ -496,17 +545,13 @@ run-less read), and how many of its ranked places were kept; `offset` and
 A web-scope search keeps result URLs, not the query or provider text. A
 search that sends its query to the web automatically omits the query from
 the local record and names a separate kept record for the web results. The
-local ranking stays intact. Kept web results render as URLs marked external. `sql=` statements are not
-ranked lists and are not kept, nor is
-the desktop palette's search-as-you-type. Directory grep is not kept: it runs
-about twenty times as often as ranked search, has no result cap during the
-walk, and a plain `file:dir?grep=` pins no commit, so a kept line number would
-point at text that moves.
+local ranking stays intact. Kept web results render as URLs marked external. `sql=` statements are
+not kept, nor is the desktop palette's search-as-you-type.
 
 `cairn:~/searches` (canonically `cairn://p/P/N/E/NODE/searches`, or a
 thread's `cairn://p/P/THREAD/searches`) lists a home's searches newest first;
 `cairn://searches` lists every one, narrowed by `project=KEY`, `node=URI`, or
-`contains=` (a substring of the query; `q=` is reserved for ranking).
+`contains=` (a substring of the query).
 
 The orchestrator remembers each run's last eight kept searches for two hours,
 as their results' addresses. When the same run then reads one of those
@@ -1336,18 +1381,18 @@ the search covers (its project, or the workspace's empty scope).
 
 ## Verified operator words
 
-Read `cairn:@/search?q=example words&authored=operator`, then open the chat link
-on the hit to see its exchange. This lexical filter matches and excerpts the
+Read `cairn:@/search?sql=SELECT d.uri, h.snippet FROM hits('example words', 'authored=operator') h JOIN documents d USING (key) ORDER BY h.rank LIMIT 20`,
+then open a row's chat link to see its exchange. This lexical filter matches and excerpts the
 operator's independently stored prose and composer-attested annotation comments
 at a verified delivery. It excludes quoted selections, attachment framing,
 other items in an attention wake, and machine notices. A historical delivery
 can verify separately stored prose, but flattened annotations do not verify
 comments or quotes.
 
-If nothing matches, try `cairn:@/search?q=example words&kind=chat_turn` for
+If nothing matches, try `search` with `{"query":"example words","kind":"chat_turn"}` for
 transcript context. `role=user` describes the transcript role, not who authored
 those bytes. Authored search stays local and cannot be combined with
-`semantic` or `in=title`. SQL `hits()` accepts the same filter and returns authored excerpts;
+`in=title`. The snippet is the authored excerpt;
 `documents.body` remains the ordinary transcript body.
 
 ## Navigation metadata and live agents

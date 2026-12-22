@@ -209,7 +209,7 @@ fn prepare_tool_call_rejects_unknown_name_without_crashing() {
     match prepare_tool_call(&call, false) {
         PreparedCall::Reject(output) => {
             assert!(output.content.contains("Unsupported OpenRouter tool"));
-            assert!(output.content.contains("read, write, run"));
+            assert!(output.content.contains("read, search, write, run"));
         }
         PreparedCall::Dispatch { .. } => panic!("unknown tool should reject"),
     }

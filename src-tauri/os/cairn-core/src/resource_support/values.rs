@@ -19,6 +19,7 @@ pub struct GrepWindow {
     pub unit_noun: &'static str,
     pub total_units: usize,
     pub unit_ends: Vec<usize>,
+    pub hits: Vec<(String, u64)>,
 }
 
 impl GrepWindow {

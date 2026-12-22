@@ -54,13 +54,13 @@ fn skip_summary(skip: FeedSkip) -> String {
     match skip.skipped {
         0 => "Nothing to skip; the feed is already at now.".to_string(),
         1 => format!(
-            "Skipped 1 post, through post {}. It stays in cairn://posts and in search \
-             (cairn:@/search?q=...&kind=post).",
+            "Skipped 1 post, through post {}. It stays in cairn://posts and `search` \
+             finds it with kind `post`.",
             skip.to
         ),
         skipped => format!(
-            "Skipped {skipped} posts, through post {}. They stay in cairn://posts and in search \
-             (cairn:@/search?q=...&kind=post).",
+            "Skipped {skipped} posts, through post {}. They stay in cairn://posts and `search` \
+             finds them with kind `post`.",
             skip.to
         ),
     }
@@ -314,8 +314,8 @@ mod tests {
                 to: 1231,
                 skipped: 835
             }),
-            "Skipped 835 posts, through post 1231. They stay in cairn://posts and in search \
-             (cairn:@/search?q=...&kind=post)."
+            "Skipped 835 posts, through post 1231. They stay in cairn://posts and `search` \
+             finds them with kind `post`."
         );
         assert_eq!(
             skip_summary(FeedSkip {

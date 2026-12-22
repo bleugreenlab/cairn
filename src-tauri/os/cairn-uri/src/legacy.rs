@@ -5,6 +5,10 @@ const OLD_ADDRESS: &str = "cairn://websearch";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Legacy {
     WebSearch,
+    SearchAddress,
+    DirectoryGrep,
+    DirectoryGlob,
+    DirectoryAst,
 }
 
 pub struct Translated {
@@ -14,12 +18,22 @@ pub struct Translated {
 
 impl Legacy {
     pub fn name(self) -> &'static str {
-        &OLD_ADDRESS["cairn://".len()..]
+        match self {
+            Self::WebSearch => &OLD_ADDRESS["cairn://".len()..],
+            Self::SearchAddress => "search_address",
+            Self::DirectoryGrep => "directory_grep",
+            Self::DirectoryGlob => "directory_glob",
+            Self::DirectoryAst => "directory_ast",
+        }
     }
 
     pub fn notice(self) -> &'static str {
         match self {
-            Self::WebSearch => "Adjusted: cairn://websearch is the web scope of search now; next time read cairn://search/web?q=<the query>.",
+            Self::WebSearch => "Adjusted: cairn://websearch is the web scope of search now; next time call search {\"items\":[{\"query\":\"<the query>\",\"scope\":\"web\"}]}.",
+            Self::SearchAddress
+            | Self::DirectoryGrep
+            | Self::DirectoryGlob
+            | Self::DirectoryAst => "Adjusted: carried out as the search it means.",
         }
     }
 }

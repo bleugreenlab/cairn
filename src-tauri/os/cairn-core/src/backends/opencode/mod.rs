@@ -77,7 +77,7 @@ fn session_blocker(entry: &DiscoveredModel, model: &str) -> Option<String> {
     }
     Some(format!(
         "{model} does not support tool calling, and a Cairn agent drives its whole run through the \
-         read/write/run tools. Assign a tool-calling model to this tier."
+         read/search/write/run tools. Assign a tool-calling model to this tier."
     ))
 }
 

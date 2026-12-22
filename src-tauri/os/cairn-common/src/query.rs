@@ -106,8 +106,11 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     "pattern",
 ];
 
+const RANKED_SEARCH_KEYS: &[&str] = &["q", "issue", "role", "authored", "semantic", "local"];
+
 fn is_query_key(token: &str) -> bool {
     STATIC_QUERY_KEYS.contains(&token)
+        || RANKED_SEARCH_KEYS.contains(&token)
         || RESOURCE_CONTRACTS
             .iter()
             .flat_map(|contract| contract.read_projections)
@@ -117,6 +120,7 @@ fn is_query_key(token: &str) -> bool {
 pub fn query_keys() -> Vec<&'static str> {
     STATIC_QUERY_KEYS
         .iter()
+        .chain(RANKED_SEARCH_KEYS)
         .copied()
         .chain(
             RESOURCE_CONTRACTS
@@ -1086,7 +1090,7 @@ mod tests {
 
     #[test]
     fn static_keys_are_a_true_remainder() {
-        for key in STATIC_QUERY_KEYS {
+        for key in STATIC_QUERY_KEYS.iter().chain(RANKED_SEARCH_KEYS) {
             let owner = RESOURCE_CONTRACTS.iter().find(|contract| {
                 contract
                     .read_projections
@@ -1095,7 +1099,7 @@ mod tests {
             });
             assert!(
                 owner.is_none(),
-                "`{key}` is declared by the {:?} contract; drop it from STATIC_QUERY_KEYS",
+                "`{key}` is declared by the {:?} contract; drop it from the static list",
                 owner.map(|contract| contract.kind)
             );
         }

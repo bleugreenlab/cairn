@@ -51,7 +51,7 @@ impl schemars::JsonSchema for ChangeInput {
                             },
                             "payload": {
                                 "type": "object",
-                                "description": "Structured payload carrying this item's keys for file and resource targets alike. File targets: create/replace/append take {content}; patch takes {diff} OR {old_string, new_string} (optional {replace_all}); unified_patch takes {patch} containing a native *** Begin Patch envelope; delete needs no payload; rename takes {new_name, and exactly one of old_name | symbol_at}; revert takes exactly {commit}, where commit is the full immutable commit object ID. Revert requires bare file:, must be the sole change, always creates a new child commit, and does not support preview or atomic:false. Resource targets carry keys like {title} or {content}; read the target URI for its exact payload keys.",
+                                "description": "This item's keys, for file and resource targets alike. The tool description lists each file mode's keys. revert takes exactly {commit}, the full immutable commit object ID; it requires bare file:, must be the sole change, always creates a new child commit, and does not support preview or atomic:false. For a resource, read the target URI for its exact keys.",
                                 "additionalProperties": true
                             }
                         }
@@ -82,7 +82,7 @@ impl schemars::JsonSchema for ChangeInput {
 /// Input for the always-array read tool.
 ///
 /// `paths` is a non-empty list of self-contained target URIs. All per-target
-/// scoping (`offset`, `limit`, `glob`, `grep`, `issue_history`, `branch`) rides in each
+/// scoping (`offset`, `limit`, `grep`, `issue_history`, `branch`) rides in each
 /// URI's query string (e.g. `file:x.rs?offset=10&limit=20`,
 /// `cairn:~/diff?view=patch&file=src/lib.rs`). There is no top-level offset/limit:
 /// they are meaningless across N targets, and query-string scoping is the one
@@ -125,6 +125,80 @@ impl ReadFileInput {
             js: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(transparent)]
+pub struct RawSearchInput(pub serde_json::Value);
+
+impl schemars::JsonSchema for RawSearchInput {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RawSearchInput".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        SearchInput::json_schema(generator)
+    }
+}
+
+#[derive(schemars::JsonSchema)]
+#[allow(dead_code)]
+struct SearchInput {
+    /// What to look for, each item one search. They run together and answer in order.
+    items: Vec<SearchItemInput>,
+}
+
+#[derive(schemars::JsonSchema)]
+#[allow(dead_code)]
+struct SearchItemInput {
+    /// Words, ranked: the best matches.
+    query: Option<String>,
+    /// A regex over file contents: every match.
+    pattern: Option<String>,
+    /// An ast-grep pattern over code: every match.
+    ast: Option<String>,
+    /// `project` (default), `here`, `workspace`, `web`, `files`, or a project, issue or thread address.
+    scope: Option<String>,
+    /// A directory or file to search, relative to the project root.
+    path: Option<String>,
+    /// Selects files by name. Alone, lists every file it matches.
+    glob: Option<String>,
+    /// The branch, commit or node to search instead of your own commit.
+    revision: Option<String>,
+    /// With `pattern`: a file type such as `rust` or `ts`.
+    file_type: Option<String>,
+    ignore_case: Option<bool>,
+    /// Lines of context after each match.
+    after: Option<u32>,
+    before: Option<u32>,
+    /// Lines of context on both sides.
+    context: Option<u32>,
+    /// `files_with_matches` (default), `content` or `count`.
+    output_mode: Option<String>,
+    /// The most results to show. Counts always cover every match.
+    limit: Option<u32>,
+    offset: Option<u32>,
+    /// Show only the matched text.
+    only_matching: Option<bool>,
+    multiline: Option<bool>,
+    /// A regex for lines to drop from the matches.
+    exclude: Option<String>,
+    /// With `query`: result kinds, comma-separated, such as `issue,post,file`.
+    kind: Option<String>,
+    /// With `query`: from this local day or RFC 3339 time.
+    since: Option<String>,
+    until: Option<String>,
+    issue: Option<String>,
+    thread: Option<String>,
+    role: Option<String>,
+    /// With `query`: `operator` for words the operator wrote.
+    authored: Option<String>,
+    /// With `query`: match titles only.
+    title_only: Option<bool>,
+    /// With `query`: also match by meaning.
+    semantic: Option<bool>,
+    /// With `query`: never offer web results.
+    local: Option<bool>,
 }
 
 pub fn validate_raw_run_input(raw: &serde_json::Value) -> Result<(), String> {
@@ -316,27 +390,17 @@ pub struct RunInput {
     /// Apply command or replay options to a nested cairn.run call, not here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js: Option<String>,
-    /// Ordered list of invocations. Each item is exactly one of three shapes: a
-    /// shell `command`, inline `code` (with an `interpreter`), or a `target`
-    /// skill-script/MCP URI. Must contain at least one item. A batch may not mix
-    /// tree-bound items (shell, inline code, skill scripts) with MCP gateway or
-    /// REPL items; split different placement classes into separate run calls.
-    /// Omit it when `from` names a recorded batch to re-run.
+    /// Ordered invocations, each exactly one of a shell `command`, inline `code` with an
+    /// `interpreter`, or a `target`. Omit it when `from` names a recorded batch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<RunItemInput>,
-    /// Re-run a recorded batch instead of naming `commands`: its handle, such
-    /// as `cairn:~/batches/5`, another node's or task's `.../batches/<n>`. The
-    /// new batch runs the recorded items (edited by `patch`) and inherits the
-    /// recorded `executor`, `branch`, `sequential`, `stop_on_error`, `grants`
-    /// and `admission` unless this call names them; `commit_msg` and
-    /// `conflict_markers_reason` apply only when this call passes them. The
-    /// source batch is untouched and keeps running if it still is.
+    /// Re-run a recorded batch by its handle, such as `cairn:~/batches/5` or another node's
+    /// `.../batches/<n>`, instead of naming `commands`. `commit_msg` and
+    /// `conflict_markers_reason` apply only when this call passes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
-    /// Only with `from`: edits applied in order to the recorded items'
-    /// `command`/`code` text. Each edit must match in exactly one item, or
-    /// name it with `item` (0-based). A failed edit refuses the whole call
-    /// and nothing runs.
+    /// Only with `from`: edits applied in order to the recorded items' `command`/`code`
+    /// text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patch: Vec<RunPatchInput>,
     /// Only with `from`: the timeout (ms) every re-run item gets.
@@ -348,50 +412,24 @@ pub struct RunInput {
     /// In sequential mode, abort remaining items after a failure (default: true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_on_error: Option<bool>,
-    /// Commit message for a worktree-bound batch that leaves tracked changes.
-    /// Commits them once when the batch settles, whatever its items' exit
-    /// codes: a failed item does not prevent the commit, and the result then
-    /// leads with the failure and names the commit that landed. Run checks
-    /// without commit_msg when a verdict must come first. Use "^" to commit
-    /// with the previous commit's description instead of a new one; on an agent
-    /// branch this always creates a new commit, and the previous commit is
-    /// never rewritten in place. Without a commit_msg, a managed batch's changes are
-    /// discarded rather than published. Cannot be combined with branch.
+    /// Commits the tracked changes a batch leaves, once, when it settles:
+    /// a failed item does not prevent the commit. "^" commits with the previous
+    /// commit's description; on an agent branch this always creates a new commit
+    /// and never rewrites the previous one. Without it a managed batch's changes
+    /// are discarded. Cannot be combined with `branch`.
     #[serde(
         rename = "commit_msg",
         default,
         skip_serializing_if = "Option::is_none"
     )]
     pub commit_msg: Option<String>,
-    /// Run the batch against another revision — a branch name, a commit, or a
-    /// node URI — to tell a regression from a failure already on the base.
-    /// Verdict-only: tracked writes persist across its items and are discarded
-    /// once when the batch ends, and commit_msg, MCP, and REPL items are
-    /// rejected.
+    /// Run the batch against another revision (a branch name, a commit, or a node URI).
+    /// Verdict-only: its tracked writes are discarded, and commit_msg, MCP, and REPL items
+    /// are rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Where this batch runs. Omit it by default: Cairn places the batch on the
-    /// best available machine that fits, and every machine works in the node's
-    /// checkout with its synced `$TMPDIR`. State `{os}` for any machine on a
-    /// platform, optionally refined by `requiredToolchains`, only when the work
-    /// genuinely needs that platform or toolchain. `{name}` pins one executor
-    /// by its public name and is for exceptions: debugging behaviour specific
-    /// to that host, or choosing which machine serves machine-service MCP
-    /// calls; a standing grant (`grants`) already brings its own machine. Work
-    /// that keeps state on one host (a running server, a persistent venv,
-    /// multi-step local scratch) belongs in a `cairn:~/terminal/<slug>` or
-    /// `cairn:~/repl/<slug>`, not in a run of pinned batches. The batch runs on
-    /// a machine that satisfies the selector or is refused naming what
-    /// prevents it, never quietly elsewhere. It sits beside `commands` (one
-    /// batch runs on one machine). An item-level selector moves here when every
-    /// item supplies the same value; conflicting selectors require separate
-    /// calls. When the node declared a default
-    /// (`write cairn:~ patch {executor:{os:"..."}}`), an omitted selector
-    /// inherits it and the result says `node default`; this field overrides it
-    /// for one call. On a batch of machine-service MCP
-    /// calls (such as `cairn://mcp/axon/<tool>`) `{name}` or `{os}` chooses
-    /// which machine serves them: required when several machines serve the
-    /// server, optional when one does, and never taken from the node default.
+    /// Where this batch runs. Omit it by default; state it for a platform, toolchain or
+    /// host the work genuinely needs. It overrides the node default for this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<RunExecutorSelectorInput>,
     /// Standing grants this batch cites by label (`["sgpd-rig"]`): a host
@@ -401,13 +439,8 @@ pub struct RunInput {
     /// or an `executor` naming another machine is refused, naming why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<String>,
-    /// What Cairn cannot see inside inline code or a script, stated once for
-    /// the whole batch: `memory` is a floor (`"19GiB"` or bytes) over what
-    /// Cairn has learned, `class` names the hidden work and only raises what
-    /// the commands classify as, and `exclusive` holds the machine alone and
-    /// delays other agents' compile work, so never state it for work Cairn
-    /// already sees, such as a visible `cargo` command. Applies only when the
-    /// batch has a `command`, inline `code` or skill-script item.
+    /// What Cairn cannot see inside inline code or a script, stated once for the whole
+    /// batch. Applies only when it has a `command`, inline `code` or skill-script item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<RunAdmissionInput>,
     /// A short written reason for committing files that contain literal Git
@@ -476,29 +509,16 @@ pub struct RunItemInput {
     /// Short description of what this command does (5-10 words).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
-    /// Kill bound in milliseconds for this item, never a bound on the call.
-    /// Setting it terminates this item at the bound, its result block reporting
-    /// the timeout with whatever output it produced. For a shell, code, or
-    /// skill-script item the bound counts from when a machine is granted the
-    /// batch, not from the command's start, so preparing its cell (checkout,
-    /// project setup) is charged to it; waiting in the queue for a machine is
-    /// not. A batch's timeouts are one schedule from that grant: an item may
-    /// use the longest timeout of each group of items that ran before it (every
-    /// earlier item of a sequential batch) plus its own, never runs longer than
-    /// its own timeout once started, and is reported timed out without starting
-    /// if its share is spent before it can start. Omitting it lets a shell,
-    /// code, or skill-script item run to completion, bounded only by the 6-hour
-    /// ceiling on a single batch (a larger value is clamped to it). A response
-    /// item runs to this bound, or to its definition's own timeout when it is
-    /// omitted, up to the same ceiling, because its batch suspends. An MCP-tool
-    /// item runs to this bound up to the same ceiling and suspends the same way;
-    /// omitting it sets no kill bound below the ceiling: the item runs inline
-    /// through the 120-second window and then goes to the background (see
-    /// `background`). A response or MCP-tool item called from @cairn/sdk inside a
-    /// shell or script item cannot suspend: with this set it ends at 120
-    /// seconds, and one that goes to the background answers with its handle
-    /// there. A REPL or decide item executes on the host and is capped at the
-    /// 120-second synchronous window.
+    /// Kill bound in milliseconds for this item, never a bound on the call: it ends there
+    /// and reports what it produced. For a shell, code, or skill-script item the bound
+    /// counts from when a machine is granted the batch, so preparing its cell (checkout,
+    /// project setup) is charged to it and waiting in the queue is not. A batch's timeouts
+    /// are one schedule from that grant: an item may use the longest timeout of each group
+    /// of items that ran before it (every earlier item of a sequential batch) plus its own,
+    /// never runs longer than its own once started, and is reported timed out without
+    /// starting if its share is spent first. Omit it to let the item run to completion
+    /// under the 6-hour ceiling, which also clamps a larger value. A REPL or decide item is
+    /// capped at the 120-second window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
     /// A `cairn://skills/<id>/scripts/<name>` target. Mutually exclusive with `command` and `code`.
@@ -507,9 +527,7 @@ pub struct RunItemInput {
     /// Structured args for a `target` skill script.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     payload: Option<RunItemPayloadInput>,
-    /// Inline source to execute — the default way to run code that isn't a CLI
-    /// invocation (the interpreter execs it directly; no shell, no quoting).
-    /// Mutually exclusive with `command`/`target`; requires `interpreter`.
+    /// Inline source to execute. Requires `interpreter`; excludes `command` and `target`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     /// Language for an inline `code` item: `typescript`/`ts` or `javascript`/`js`
@@ -524,40 +542,22 @@ pub struct RunItemInput {
     /// first with a `write` to `cairn:~/repl/<slug>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repl: Option<String>,
-    /// Whether the call waits for this item. Honoured by workflow
-    /// (`cairn://workflows/...`), MCP-tool (`cairn://mcp/...`) and response
-    /// (`cairn://responses/...`) targets; shell, code and skill-script items
-    /// ignore it. `true` answers at once: a workflow with its URI, waking the
-    /// caller when it completes; an MCP-tool or response item with its batch's
-    /// `cairn:~/batches/<id>` handle, the result arriving as a notice (one such
-    /// item takes its whole batch). `false` waits, suspending past the
-    /// 120-second window up to `timeout` or the 6-hour ceiling. An MCP-tool item
-    /// that sets neither this nor `timeout` waits through the window, then goes
-    /// to the background.
+    /// Whether the call waits for this workflow, MCP-tool or response item; other items
+    /// ignore it. `true` answers at once, with a workflow's URI (it wakes you when it
+    /// completes) or the batch's handle (its result arrives as a notice). `false` waits as
+    /// a declared `timeout` does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
-    /// Suspend this turn without polling until a run batch settles, check
-    /// lanes or check requests settle, a terminal exits or prints a phrase, or
-    /// a duration elapses. Must be the sole item in the batch. Examples, in the
-    /// order to reach for them:
-    /// `{waitFor:{kind:"batch",ref:"cairn:~/batches/3"}}` (any batch handle),
-    /// `{waitFor:{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}}`
-    /// (any node's lanes, your own while a wave is in flight, or a check
-    /// request),
-    /// `{waitFor:{kind:"terminal",ref:"cairn:~/terminal/dev",on:"output",phrase:"ready"}}`,
-    /// and `{waitFor:{duration:"3m"}}` for a state that is only about time,
-    /// which ends early (`superseded_by_notice`) when anything Cairn owes you
-    /// arrives: a batch, check or task result, a review, a terminal match. A
-    /// checks wait whose work no machine has taken for 20 minutes resumes with
-    /// `outcome:"not_placed"` and the reasons, leaving the work queued.
+    /// Suspend this turn until a run batch or checks settle, a terminal exits or prints a
+    /// phrase, or a duration elapses. The only item in its batch. A checks wait whose work
+    /// no machine has taken for 20 minutes resumes with `outcome:"not_placed"` and the
+    /// reasons, leaving the work queued.
     #[serde(default, rename = "waitFor", skip_serializing_if = "Option::is_none")]
     pub wait_for: Option<WaitForInput>,
-    /// The call-level `admission` scoped to this item, taking effect only on
-    /// `command`, inline `code` and skill-script items. It combines with the
-    /// call's and the other items' into one statement for the batch: the
-    /// heaviest class, item floors summed in a parallel batch (the largest in
-    /// a sequential one) and raised to the call's floor, and exclusive if any
-    /// says so. Prefer the call-level key beside `commands`.
+    /// The call-level `admission` for this item alone (`command`, inline `code` and skill
+    /// scripts). Items combine: the heaviest class, floors summed in a parallel batch (the
+    /// largest in a sequential one), and exclusive if any says so. Prefer the call-level
+    /// key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission: Option<RunAdmissionInput>,
     /// Keys an item does not define, captured to be refused by name (see

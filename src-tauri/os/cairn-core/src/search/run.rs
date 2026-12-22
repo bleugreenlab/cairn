@@ -1,9 +1,21 @@
-use super::reads::{self, Mode, SearchRecord, SearchTiming, StoredResult};
+use super::reads::{
+    self, Mode, SearchCall, SearchRecord, SearchTiming, StoredResult, TreeSearched,
+};
 use cairn_common::query::QueryParam;
+use cairn_common::search_call::Tree;
 use std::{cell::Cell, future::Future, time::Instant};
 
 tokio::task_local! {
     static REDIRECT: Cell<Option<cairn_uri::legacy::Legacy>>;
+    static CALL: SearchCall;
+}
+
+pub async fn with_call<T>(call: SearchCall, search: impl Future<Output = T>) -> T {
+    CALL.scope(call, search).await
+}
+
+pub(super) fn current_call() -> SearchCall {
+    CALL.try_with(|call| *call).unwrap_or_default()
 }
 
 // WHY: Keep translation provenance out of caller-controlled query parameters.
@@ -19,16 +31,66 @@ pub async fn with_redirect<T>(
             if let Some(redirect) = take_redirect() {
                 let mut timing = SearchTiming::starting_at(Instant::now());
                 timing.web.redirect = Some(redirect);
-                timing.web.status = Some("failed");
-                record_web(orch, request, timing, Vec::new());
+                if redirect == cairn_uri::legacy::Legacy::WebSearch {
+                    timing.web.status = Some("failed");
+                    record_web(orch, request, timing, Vec::new());
+                } else {
+                    record_failed(orch, request, timing, redirect);
+                }
             }
             result
         })
         .await
 }
 
-fn take_redirect() -> Option<cairn_uri::legacy::Legacy> {
+pub(super) fn take_redirect() -> Option<cairn_uri::legacy::Legacy> {
     REDIRECT.try_with(Cell::take).ok().flatten()
+}
+
+pub fn redirecting() -> bool {
+    REDIRECT
+        .try_with(|from| from.get().is_some())
+        .unwrap_or(false)
+}
+
+fn record_failed(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    timing: SearchTiming,
+    from: cairn_uri::legacy::Legacy,
+) {
+    use cairn_uri::legacy::Legacy;
+    let records = orch.search_records();
+    let Some(id) = records.mint(&orch.db.local) else {
+        return;
+    };
+    let (scope_kind, mode) = match from {
+        Legacy::DirectoryGrep => ("files", Mode::Pattern),
+        Legacy::DirectoryGlob => ("files", Mode::Names),
+        Legacy::DirectoryAst => ("files", Mode::Structure),
+        Legacy::SearchAddress | Legacy::WebSearch => ("project", Mode::Lexical),
+    };
+    reads::record(
+        orch.db.local.clone(),
+        records.clone(),
+        SearchRecord {
+            id,
+            created_at: reads::now_ms(),
+            scope_kind,
+            mode,
+            total_ms: timing.total_ms(),
+            hits: 0,
+            run_id: request.run_id.clone(),
+            project_id: None,
+            scope_uri: String::new(),
+            query: String::new(),
+            filters: String::new(),
+            results: Vec::new(),
+            section: Vec::new(),
+            tree: None,
+            timing,
+        },
+    );
 }
 
 pub(super) fn record_web(
@@ -62,6 +124,89 @@ pub(super) fn record_web(
             filters: String::new(),
             results,
             section: Vec::new(),
+            tree: None,
+            timing,
+        },
+    );
+    Some(id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeEngine {
+    Pattern,
+    Structure,
+    Names,
+}
+
+pub struct TreeSearch {
+    pub engine: TreeEngine,
+    pub sought: String,
+    pub scope_uri: String,
+    pub filters: String,
+    pub project_id: Option<String>,
+    pub revision: Option<String>,
+    pub offset: usize,
+    pub files: usize,
+    pub uris: Vec<String>,
+    pub started: Instant,
+}
+
+pub(super) const MAX_KEPT_MATCHES: usize = 10_000;
+
+pub fn keep_tree_search(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    found: TreeSearch,
+) -> Option<i64> {
+    let records = orch.search_records();
+    let id = records.mint(&orch.db.local)?;
+    let hits = found.uris.len();
+    let first = if found.offset >= MAX_KEPT_MATCHES {
+        found.offset.min(hits)
+    } else {
+        0
+    };
+    let results: Vec<StoredResult> = found
+        .uris
+        .into_iter()
+        .skip(first)
+        .take(MAX_KEPT_MATCHES)
+        .map(|uri| StoredResult {
+            uri,
+            kind: super::grant::FILE_KIND.to_string(),
+        })
+        .collect();
+    if let Some(run_id) = request.run_id.as_deref() {
+        records.remember_from(run_id, id, first, &results);
+    }
+    let mut timing = SearchTiming::starting_at(found.started);
+    timing.web.redirect = take_redirect();
+    reads::record(
+        orch.db.local.clone(),
+        records.clone(),
+        SearchRecord {
+            id,
+            created_at: reads::now_ms(),
+            scope_kind: "files",
+            mode: match found.engine {
+                TreeEngine::Pattern => Mode::Pattern,
+                TreeEngine::Structure => Mode::Structure,
+                TreeEngine::Names => Mode::Names,
+            },
+            total_ms: timing.total_ms(),
+            hits,
+            run_id: request.run_id.clone(),
+            project_id: found.project_id,
+            scope_uri: found.scope_uri,
+            query: found.sought,
+            filters: found.filters,
+            results,
+            section: Vec::new(),
+            tree: Some(TreeSearched {
+                revision: found.revision,
+                files: found.files,
+                first,
+            }),
             timing,
         },
     );
@@ -77,8 +222,14 @@ use crate::resource_support::paging::{ReadLimits, RecordPage};
 pub enum SearchPlace<'a> {
     Here(&'a CairnResource),
     Project(&'a CairnResource),
+    Files(&'a CairnResource, &'a Tree, &'a str),
     Workspace,
     Web,
+}
+
+pub struct Answer {
+    pub page: RecordPage,
+    pub kept: Option<i64>,
 }
 
 pub async fn run(
@@ -86,9 +237,15 @@ pub async fn run(
     request: &McpCallbackRequest,
     place: SearchPlace<'_>,
     params: &[QueryParam],
-) -> Result<RecordPage, String> {
+) -> Result<Answer, String> {
+    let files = match &place {
+        SearchPlace::Files(_, tree, replay) => Some((*tree, *replay)),
+        _ => None,
+    };
     let resource = match place {
-        SearchPlace::Here(resource) | SearchPlace::Project(resource) => resource,
+        SearchPlace::Here(resource)
+        | SearchPlace::Project(resource)
+        | SearchPlace::Files(resource, _, _) => resource,
         SearchPlace::Workspace => &CairnResource::WorkspaceSearch,
         SearchPlace::Web => {
             if let Some(param) = params
@@ -105,7 +262,7 @@ pub async fn run(
                 .find(|param| param.key == "q")
                 .map(|param| param.value.trim())
                 .filter(|value| !value.is_empty())
-                .ok_or("Web search needs q=QUERY")?;
+                .ok_or("Web search needs the words to search for")?;
             let offset = super::resource::parse_offset(params, None, "")?;
             let limit = super::resource::parse_limit(params, ReadLimits::Paged, 10, usize::MAX)?
                 .unwrap_or(10);
@@ -123,8 +280,12 @@ pub async fn run(
             .await
             {
                 Ok(mut reply) => {
+                    let unavailable = timing.web.status == Some("unconfigured");
                     let available = reply.results.len();
                     let id = record_web(orch, request, timing, reply.results);
+                    if unavailable {
+                        return Err(reply.page.body);
+                    }
                     if let Some(id) = id.filter(|_| reply.provider.is_some()) {
                         if offset.saturating_add(reply.page.shown) < available {
                             reply.page.continue_at = Some(format!(
@@ -133,7 +294,10 @@ pub async fn run(
                             ));
                         }
                     }
-                    Ok(reply.page)
+                    Ok(Answer {
+                        page: reply.page,
+                        kept: id,
+                    })
                 }
                 Err(error) => {
                     record_web(orch, request, timing, Vec::new());
@@ -142,5 +306,5 @@ pub async fn run(
             };
         }
     };
-    super::resource::local_page(orch, request, resource, params).await
+    super::resource::local_page(orch, request, resource, params, files).await
 }

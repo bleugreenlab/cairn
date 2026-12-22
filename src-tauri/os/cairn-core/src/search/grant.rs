@@ -22,7 +22,6 @@ pub(crate) struct FileScope {
 }
 
 impl FileScope {
-    #[cfg(test)]
     pub(crate) fn refuses(&self, path: &str) -> bool {
         self.refused_prefixes.iter().any(|prefix| {
             prefix.is_empty() || path == prefix || path.starts_with(&format!("{prefix}/"))
@@ -227,7 +226,7 @@ impl SearchGrant {
     }
 
     pub(crate) async fn with_file_scope(
-        mut self,
+        self,
         orch: &crate::orchestrator::Orchestrator,
         request: &McpCallbackRequest,
     ) -> Self {
@@ -236,21 +235,6 @@ impl SearchGrant {
         }
         let Ok(coordinate) = crate::runs::branch::resolve_current_for_read(orch, request).await
         else {
-            return self;
-        };
-        self.run_project = Some(coordinate.project_id.clone());
-        let checkout = orch
-            .db
-            .local
-            .query_opt(
-                "SELECT repo_path FROM projects WHERE id = ?1",
-                (coordinate.project_id.clone(),),
-                |row| cairn_core_base::storage::RowExt::text(row, 0),
-            )
-            .await
-            .ok()
-            .flatten();
-        let Some(checkout) = checkout else {
             return self;
         };
         let changed = orch
@@ -263,6 +247,31 @@ impl SearchGrant {
                 &cairn_core_base::git::object_read::serve_limits(),
             )
             .unwrap_or_default();
+        self.with_project_files(orch, &coordinate.project_id, changed)
+            .await
+    }
+
+    pub(crate) async fn with_project_files(
+        mut self,
+        orch: &crate::orchestrator::Orchestrator,
+        project_id: &str,
+        changed: std::collections::BTreeSet<String>,
+    ) -> Self {
+        self.run_project = Some(project_id.to_string());
+        let checkout = orch
+            .db
+            .local
+            .query_opt(
+                "SELECT repo_path FROM projects WHERE id = ?1",
+                (project_id.to_string(),),
+                |row| cairn_core_base::storage::RowExt::text(row, 0),
+            )
+            .await
+            .ok()
+            .flatten();
+        let Some(checkout) = checkout else {
+            return self;
+        };
         let checkout: std::path::PathBuf = checkout.into();
         let refused = refused_host_paths(
             &orch.config_dir,
@@ -271,7 +280,7 @@ impl SearchGrant {
         );
         let refused_prefixes = refused_prefixes(&checkout, &refused);
         self.files = Some(FileScope {
-            project_id: coordinate.project_id,
+            project_id: project_id.to_string(),
             checkout,
             changed,
             refused_prefixes,

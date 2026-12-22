@@ -10,6 +10,7 @@ use crate::orchestrator::Orchestrator;
 
 pub const CLIENT_TOOLS: &[&str] = &[
     "read_batch",
+    "search",
     "read_resource",
     "read_issue_resource",
     "watch",
@@ -299,7 +300,7 @@ pub async fn refuse_call(orch: &Orchestrator, request: &McpCallbackRequest) -> O
         journal_refusal(orch, origin, &read, &summary(&request.tool), true).await;
         return Some(grant_missing(origin, &read, NOTHING_RAN));
     }
-    if request.tool != "read_batch" {
+    if !matches!(request.tool.as_str(), "read_batch" | "search") {
         if let Some(refusal) =
             single_target(request).and_then(|target| read_target_refusal(request, target))
         {
@@ -335,6 +336,7 @@ mod tests {
             CLIENT_TOOLS,
             [
                 "read_batch",
+                "search",
                 "read_resource",
                 "read_issue_resource",
                 "watch",
@@ -363,6 +365,7 @@ mod tests {
             cairn_core_base::callback_binding::RUN_LESS_TOOLS,
             [
                 "read_batch",
+                "search",
                 "read_resource",
                 "read_issue_resource",
                 "watch",

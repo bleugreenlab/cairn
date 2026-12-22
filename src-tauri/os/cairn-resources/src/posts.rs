@@ -27,12 +27,10 @@ struct PostsQuery {
 fn options(params: &[QueryParam]) -> Result<PostsQuery, String> {
     for param in params {
         if param.key == "search" {
-            return Err(
-                "search is not a key of the posts resources; ranked search lives at \
-                 cairn://p/PROJECT/search?q=...&kind=post, or cairn://search?q=...&kind=post \
-                 across the workspace"
-                    .into(),
-            );
+            return Err("search is not a key of the posts resources; use \
+                 search({items:[{query:\"...\", kind:\"post\"}]}), with scope:\"workspace\" \
+                 to reach every project"
+                .into());
         }
         if !matches!(param.key.as_str(), "offset" | "limit" | "format") {
             return Err(format!("Unsupported posts query parameter: {}", param.key));

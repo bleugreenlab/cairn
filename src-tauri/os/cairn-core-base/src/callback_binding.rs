@@ -20,6 +20,7 @@ pub fn bind_request_to_run(request: &mut CallbackRequest, run_id: &str) -> Resul
 
 pub const RUN_LESS_TOOLS: &[&str] = &[
     "read_batch",
+    "search",
     "read_resource",
     "read_issue_resource",
     "watch",

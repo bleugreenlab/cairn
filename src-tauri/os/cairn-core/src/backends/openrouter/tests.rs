@@ -127,7 +127,7 @@ mod golden {
         assert_golden(
             &bodies,
             &[
-                r#"{"messages":[{"content":"SYSTEM","role":"system"},{"content":"hi","role":"user"}],"model":"openai/gpt-5","provider":{"require_parameters":true},"stream":true,"tool_choice":"auto","tools":["read","write","run"]}"#,
+                r#"{"messages":[{"content":"SYSTEM","role":"system"},{"content":"hi","role":"user"}],"model":"openai/gpt-5","provider":{"require_parameters":true},"stream":true,"tool_choice":"auto","tools":["read","search","write","run"]}"#,
             ],
         );
     }

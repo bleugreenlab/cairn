@@ -155,8 +155,8 @@ async fn http_and_stdio_serve_identical_tools_results_and_callbacks() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names.len(), 3);
-    for verb in ["read", "write", "run"] {
+    assert_eq!(names.len(), 4);
+    for verb in ["read", "search", "write", "run"] {
         assert!(names.contains(&verb), "{names:?}");
     }
 
@@ -281,7 +281,7 @@ async fn http_initializes_at_the_protocol_versions_the_clis_use() {
     for version in [ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2025_11_25] {
         let client = http_client(&url, version.clone()).await;
         assert_eq!(client.peer_info().unwrap().protocol_version, version);
-        assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 3);
+        assert_eq!(client.list_tools(None).await.unwrap().tools.len(), 4);
         client.cancel().await.unwrap();
     }
 
@@ -301,7 +301,7 @@ async fn http_initializes_at_the_protocol_versions_the_clis_use() {
         auto.peer_info().unwrap().protocol_version,
         ProtocolVersion::V_2025_11_25
     );
-    assert_eq!(auto.list_tools(None).await.unwrap().tools.len(), 3);
+    assert_eq!(auto.list_tools(None).await.unwrap().tools.len(), 4);
     assert!(auto
         .list_resources(None)
         .await
@@ -440,7 +440,7 @@ async fn stdio_wire_lifecycle(discover: bool, version: &str) {
                     .map(|tool| tool["name"].as_str().unwrap())
                     .collect();
                 names.sort();
-                assert_eq!(names, ["read", "run", "write"]);
+                assert_eq!(names, ["read", "run", "search", "write"]);
             }
             4 => assert_eq!(
                 response["result"]["resources"],
