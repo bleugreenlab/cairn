@@ -11704,6 +11704,31 @@ fn a_publisher_takes_only_the_publication_kinds_it_was_enrolled_for() {
 }
 
 #[test]
+fn a_drained_publisher_refuses_an_interactive_release_leg() {
+    let mut connections = busy_home_and_idle_remote(MachineRole::PublishOnly);
+    let entry = connections.get_mut("sp1").unwrap();
+    entry.publish_kinds = vec![PublicationKind::DesktopRelease];
+    Arc::make_mut(&mut entry.advertisement)
+        .capabilities
+        .publish_isolation = Some(isolation(PublishIsolationVerdict::Pass, 0));
+    let mut leg = publication_leg(true);
+    leg.priority = CellPriority::AgentInteractive;
+    leg.publication = Some(PublicationCustody {
+        publisher_required: true,
+        kind: PublicationKind::DesktopRelease,
+    });
+    assert_eq!(
+        candidate_rejection(&connections["sp1"], PlacementScope::of(&leg), NOW),
+        None
+    );
+    connections.get_mut("sp1").unwrap().drained = true;
+    assert_eq!(
+        candidate_rejection(&connections["sp1"], PlacementScope::of(&leg), NOW),
+        Some(PlacementRejectionReason::Drained)
+    );
+}
+
+#[test]
 fn a_publisher_enrolled_under_another_role_is_refused_all_work() {
     let mut connections = busy_home_and_idle_remote(MachineRole::General);
     Arc::make_mut(&mut connections.get_mut("sp1").unwrap().advertisement)

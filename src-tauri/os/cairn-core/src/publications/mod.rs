@@ -953,6 +953,7 @@ struct LegSpec {
     target: String,
     leg: &'static str,
     command: String,
+    priority: CellPriority,
     env: Vec<(String, String)>,
     os: &'static str,
     required_toolchains: Vec<String>,
@@ -1080,6 +1081,7 @@ async fn run_tool_pin(
             target: tool.clone(),
             leg: "verify",
             command: plan::tool_verify_command(&tool),
+            priority: CellPriority::ReviewCheck,
             env: Vec::new(),
             os: "linux",
             required_toolchains: Vec::new(),
@@ -1126,6 +1128,7 @@ async fn run_executor(
             target: ALL_TARGETS.into(),
             leg: "plan",
             command: plan::plan_command(&publication.id, &eligible, &publication.force_targets),
+            priority: CellPriority::ReviewCheck,
             env: Vec::new(),
             os: "linux",
             required_toolchains: Vec::new(),
@@ -1281,6 +1284,7 @@ async fn run_target(
         } else {
             plan::build_command(&publication.id, triple, commit)
         },
+        priority: CellPriority::ReviewCheck,
         env: vec![(plan::PLAN_ENV.into(), plan_text.into())],
         os: spec.os,
         required_toolchains: vec!["rust".into()],
@@ -1295,6 +1299,7 @@ async fn run_target(
         target: triple.into(),
         leg: "verify",
         command: plan::verify_command(&publication.id, triple, commit, live),
+        priority: CellPriority::ReviewCheck,
         env: vec![(plan::PLAN_ENV.into(), plan_text.into())],
         os: "linux",
         required_toolchains: Vec::new(),
@@ -1398,6 +1403,7 @@ async fn run_combine(
                 target: ALL_TARGETS.into(),
                 leg: "combine",
                 command: plan::combine_command(&publication.id, commit),
+                priority: CellPriority::ReviewCheck,
                 env: Vec::new(),
                 os: COMBINE_MACHINE.os,
                 required_toolchains: Vec::new(),
@@ -1429,6 +1435,7 @@ async fn run_combine(
                 target: ALL_TARGETS.into(),
                 leg: "verify",
                 command: plan::combined_verify_command(&publication.id, commit, &sha256),
+                priority: CellPriority::ReviewCheck,
                 env: Vec::new(),
                 os: "linux",
                 required_toolchains: Vec::new(),
@@ -1650,7 +1657,7 @@ async fn place_leg(
                 execution_seq: None,
                 node_kind: Some(name.clone()),
             },
-            priority: CellPriority::ReviewCheck,
+            priority: spec.priority,
             env: Vec::new(),
             item: PlannedCheckBatchItem {
                 explicit_executor_name: None,
@@ -2099,6 +2106,7 @@ mod tests {
         struct FakePlacer {
             script: Script,
             placed: Mutex<Vec<Placed>>,
+            requests: Mutex<Vec<PlannedCheckRequest>>,
             stopped: Mutex<Vec<String>>,
         }
 
@@ -2108,6 +2116,7 @@ mod tests {
                 request: PlannedCheckRequest,
             ) -> futures_util::future::BoxFuture<'_, Result<PlannedCheckBatchOutcome, String>>
             {
+                self.requests.lock().unwrap().push(request.clone());
                 let item = &request.item;
                 let CheckResourceIdentityInput::Checkpoint { name, .. } = &item.resource_identity
                 else {
@@ -2332,6 +2341,7 @@ mod tests {
             let placer = Arc::new(FakePlacer {
                 script,
                 placed: Mutex::new(Vec::new()),
+                requests: Mutex::new(Vec::new()),
                 stopped: Mutex::new(Vec::new()),
             });
             let settle = FakeSettle {
@@ -2432,6 +2442,21 @@ mod tests {
 
             fn placed(&self) -> Vec<Placed> {
                 self.placer.placed.lock().unwrap().clone()
+            }
+
+            fn requests(&self) -> Vec<PlannedCheckRequest> {
+                self.placer.requests.lock().unwrap().clone()
+            }
+
+            fn interactive_legs(&self) -> Vec<String> {
+                self.requests()
+                    .into_iter()
+                    .filter(|request| request.priority != CellPriority::ReviewCheck)
+                    .map(|request| {
+                        assert_eq!(request.priority, CellPriority::AgentInteractive);
+                        request.item.name
+                    })
+                    .collect()
             }
         }
 
@@ -2716,6 +2741,7 @@ mod tests {
                 CellCommandClass::ReleaseBuild
             );
             assert!(live_build.command.contains("publish-leg.ts publish"));
+            assert!(h.interactive_legs().is_empty());
             assert_eq!(
                 live_build.checkpoint_name,
                 "publish executor x86_64-unknown-linux-gnu build"
@@ -2764,6 +2790,7 @@ mod tests {
             let placed = h.placed();
             assert_eq!(placed.len(), 1);
             assert_eq!(placed[0].checkpoint_name, "publish toolPin codex verify");
+            assert!(h.interactive_legs().is_empty());
         }
 
         #[tokio::test]
@@ -3341,6 +3368,16 @@ mod tests {
             }
 
             async fn claim(h: &Harness, id: &str, mode: &str) -> Publication {
+                claim_on(h, id, mode, "stable", "1.2.3").await
+            }
+
+            async fn claim_on(
+                h: &Harness,
+                id: &str,
+                mode: &str,
+                channel: &str,
+                version: &str,
+            ) -> Publication {
                 ledger::start(
                     &h.db,
                     NewPublication {
@@ -3356,9 +3393,9 @@ mod tests {
                         live_targets: Vec::new(),
                         created_at: now_ms(),
                         act_id: Some("act-1".into()),
-                        version: Some("1.2.3".into()),
+                        version: Some(version.into()),
                         start_key: Some(format!("chain:{id}:1")),
-                        channel: "stable".into(),
+                        channel: channel.into(),
                     },
                     "",
                 )
@@ -4029,6 +4066,189 @@ mod tests {
                     .all(|placed| placed.command.ends_with(" --shadow")));
                 assert_eq!(effects.tags.load(Ordering::SeqCst), 0);
                 assert!(effects.notes().is_empty());
+                assert!(h.interactive_legs().is_empty());
+            }
+
+            #[tokio::test]
+            async fn a_live_release_places_every_leg_but_its_fleet_builds_as_interactive() {
+                for (channel, version, expected) in [
+                    (
+                        "stable",
+                        "1.2.3",
+                        vec![
+                            "publish all plan",
+                            "publish x86_64-pc-windows-msvc build",
+                            "publish x86_64-pc-windows-msvc build",
+                            "publish all mirror",
+                            "publish all combine",
+                            "publish all verify",
+                        ],
+                    ),
+                    (
+                        "dev",
+                        "1.2.4-dev.5",
+                        vec![
+                            "publish all plan",
+                            "publish all combine",
+                            "publish all verify",
+                        ],
+                    ),
+                ] {
+                    let h =
+                        harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
+                    let publication = claim_on(&h, "rel-1", "live", channel, version).await;
+                    let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                    let (summary, _) =
+                        release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                    assert!(summary.contains("succeeded"), "{summary}");
+                    assert_eq!(h.interactive_legs(), expected, "{channel}");
+                    let build = h
+                        .requests()
+                        .into_iter()
+                        .find(|request| request.item.name == "publish aarch64-apple-darwin build")
+                        .unwrap();
+                    assert_eq!(build.priority, CellPriority::ReviewCheck);
+                    assert_eq!(
+                        CellCommandClass::classify(&build.item.command),
+                        CellCommandClass::Other,
+                        "a classified build is fitted on memory even when interactive"
+                    );
+                }
+            }
+
+            mod admission {
+                use super::*;
+                use cairn_common::executor_protocol::{
+                    fits, Allowance, AnnouncedRoom, CompileSlots, DeclineReason, DiskRoom,
+                    HostPressureCondition, MemoryRoom, Need, RoomClosure, RoomScope, RoomShort,
+                };
+
+                const GIB: u64 = 1 << 30;
+
+                fn cpu_braked_room() -> AnnouncedRoom {
+                    AnnouncedRoom {
+                        slots: CompileSlots::of(32),
+                        compiling: 0,
+                        test_cores: 0,
+                        standing: Default::default(),
+                        cores: Allowance {
+                            limit: 32,
+                            committed: 0,
+                        },
+                        memory: Some(MemoryRoom {
+                            available_bytes: 80 * GIB,
+                            owed_bytes: 0,
+                            total_bytes: 125 * GIB,
+                        }),
+                        memory_budget: None,
+                        disk: Some(DiskRoom {
+                            free_bytes: 500 * GIB,
+                            watermark_bytes: 2 * GIB,
+                            reserved_bytes: 0,
+                            inodes: None,
+                        }),
+                        disk_budget: None,
+                        reclaimable_memory_bytes: 0,
+                        alone: None,
+                        cell_room: None,
+                        provisioning: Vec::new(),
+                        holds: Vec::new(),
+                        closures: vec![RoomClosure {
+                            scope: RoomScope::NonInteractive,
+                            reason: DeclineReason::Pressure,
+                            detail: None,
+                            disk: None,
+                            conditions: vec![HostPressureCondition::CpuUtilization {
+                                utilization: 0.83,
+                                entry_utilization: 0.90,
+                                clear_utilization: 0.75,
+                                state_since_unix_ms: 1_000,
+                                measured_at_unix_ms: 2_000,
+                                attribution: None,
+                            }],
+                        }],
+                        transient_work: None,
+                    }
+                }
+
+                fn need_of(planned: PlannedCheckRequest, room: &AnnouncedRoom) -> Need {
+                    let batch = planned.into_batch(crate::fleet::MutationPolicy::PureVerdict);
+                    let request = crate::execution::wire::build_check_batch_wire(
+                        &batch,
+                        "request".into(),
+                        "attempt".into(),
+                        batch.items[0].executor.clone(),
+                        batch.items[0].verdict_platforms.clone(),
+                        Vec::new(),
+                    )
+                    .request;
+                    Need::of(
+                        &request.resource_reservation,
+                        request.command_class,
+                        cairn_fleet::eligibility::admission_kind(&request),
+                        request.priority == CellPriority::AgentInteractive,
+                        cairn_fleet::eligibility::pipe_floor_work(&request),
+                        true,
+                        None,
+                        room.slots,
+                    )
+                }
+
+                async fn placed_by(mode: &str, leg: &str) -> PlannedCheckRequest {
+                    let h =
+                        harness(release_fleet(), releasing(Arc::new(AtomicUsize::new(0)))).await;
+                    let publication = claim(&h, "rel-1", mode).await;
+                    let effects = FakeEffects::tagging(Ok(ReleaseTag::Pushed));
+                    release(&h, &publication, &effects, Duration::from_secs(60)).await;
+                    h.requests()
+                        .into_iter()
+                        .find(|request| request.item.name == leg)
+                        .unwrap()
+                }
+
+                #[tokio::test]
+                async fn a_cpu_braked_publisher_admits_the_light_legs_and_holds_the_rest() {
+                    let room = cpu_braked_room();
+                    for leg in [
+                        "publish all plan",
+                        "publish x86_64-pc-windows-msvc build",
+                        "publish all combine",
+                    ] {
+                        let need = need_of(placed_by("live", leg).await, &room);
+                        assert_eq!(fits(&room, &need), Ok(()), "{leg}");
+                    }
+                    for (mode, leg) in [
+                        ("shadow", "publish all plan"),
+                        ("live", "publish x86_64-unknown-linux-gnu build"),
+                    ] {
+                        let need = need_of(placed_by(mode, leg).await, &room);
+                        assert!(
+                            matches!(fits(&room, &need), Err(RoomShort::Pressure(_))),
+                            "{mode} {leg}"
+                        );
+                    }
+                }
+
+                #[tokio::test]
+                async fn a_light_leg_is_still_held_by_a_full_disk_and_a_closed_machine() {
+                    let mut full = cpu_braked_room();
+                    let need = need_of(
+                        placed_by("live", "publish x86_64-pc-windows-msvc build").await,
+                        &full,
+                    );
+                    full.disk.as_mut().unwrap().free_bytes = GIB;
+                    assert!(matches!(fits(&full, &need), Err(RoomShort::Disk(_))));
+
+                    let mut closed = cpu_braked_room();
+                    closed.closures.push(RoomClosure {
+                        scope: RoomScope::Everything,
+                        reason: DeclineReason::Disk,
+                        detail: Some("standing storage stop".into()),
+                        disk: None,
+                        conditions: Vec::new(),
+                    });
+                    assert!(matches!(fits(&closed, &need), Err(RoomShort::Closed(_))));
+                }
             }
         }
     }

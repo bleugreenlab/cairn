@@ -71,6 +71,19 @@ static FLEET_TARGETS: [FleetTarget; 2] = [
     },
 ];
 
+// WHY: A fleet build hides its cargo work from the command classifier, so as interactive work it
+// would be admitted without a live-memory check, on a host other executors compile on.
+fn leg_priority(trigger: &str, mode: &str, target: &str) -> CellPriority {
+    let fleet_build = FLEET_TARGETS
+        .iter()
+        .any(|fleet| fleet.spec.triple == target);
+    if trigger == "accepted" && mode == "live" && !fleet_build {
+        CellPriority::AgentInteractive
+    } else {
+        CellPriority::ReviewCheck
+    }
+}
+
 pub(super) fn validate_settings_for(
     desktop: Option<&DesktopPublishSettings>,
     channel: &str,
@@ -740,6 +753,7 @@ impl Release<'_> {
                 target: target.into(),
                 leg,
                 command,
+                priority: leg_priority(&self.publication.trigger, &self.publication.mode, target),
                 env,
                 os: machine.os,
                 required_toolchains: vec!["rust".into()],
@@ -1205,6 +1219,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(delivered, Some(1));
+    }
+
+    #[test]
+    fn only_the_light_legs_of_a_live_accepted_release_are_interactive() {
+        for target in [ALL_TARGETS, WINDOWS] {
+            assert_eq!(
+                leg_priority("accepted", "live", target),
+                CellPriority::AgentInteractive,
+                "{target}"
+            );
+        }
+        for (trigger, mode, target) in [
+            ("accepted", "live", "aarch64-apple-darwin"),
+            ("accepted", "live", "x86_64-unknown-linux-gnu"),
+            ("accepted", "shadow", ALL_TARGETS),
+            ("accepted", "shadow", "aarch64-apple-darwin"),
+            ("merge", "live", ALL_TARGETS),
+            ("manual", "live", ALL_TARGETS),
+            ("heartbeat", "live", WINDOWS),
+        ] {
+            assert_eq!(
+                leg_priority(trigger, mode, target),
+                CellPriority::ReviewCheck,
+                "{trigger} {mode} {target}"
+            );
+        }
     }
 
     fn settings(targets: &[(&str, DesktopBuilder)]) -> DesktopPublishSettings {
