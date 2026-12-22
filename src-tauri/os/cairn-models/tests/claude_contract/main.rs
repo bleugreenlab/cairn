@@ -52,6 +52,7 @@ contract!(
     setting_sources_user_loads_no_project_or_operator_config,
     normal_turn_streams_and_completes,
     result_is_error_is_authoritative,
+    a_flagged_turn_ends_refused_without_switching_models,
     api_error_429_is_rolling_window,
     api_retry_401_then_pushed_token_rescues_turn,
     rate_limit_event_shape_parses,
@@ -94,6 +95,7 @@ negative! {
     negative_session_in_use_text: session_id_in_use_is_classified under SessionInUseText;
     negative_unsolicited_control_request: no_unhandled_cli_control_requests under UnsolicitedControlRequest;
     negative_egress: no_egress under Egress;
+    negative_flagged_turn_switches_models: a_flagged_turn_ends_refused_without_switching_models under SettingsDropped;
 }
 
 #[test]
@@ -102,6 +104,13 @@ fn negative_updater_enabled() {
         "update_is_refused_under_launch_env",
         cases::update_is_refused_under_launch_env(&env().updater_enabled()),
     );
+}
+
+#[test]
+fn a_model_switch_reads_as_a_recovered_turn() {
+    pass(cases::a_model_switch_reads_as_a_recovered_turn(
+        &env().broken(Surface::SettingsDropped),
+    ));
 }
 
 #[test]

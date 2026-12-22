@@ -3,6 +3,11 @@ import { connect } from "node:net";
 import { startRelay } from "../support/stdio_relay.ts";
 
 const [surface, claude, ...args] = process.argv.slice(2);
+if (surface === "settings-dropped") {
+  const at = args.indexOf("--settings");
+  if (at === -1) throw new Error("the launch passed no --settings to drop");
+  args.splice(at, 2);
+}
 const io = startRelay([claude, ...args], { stderr: true, passFds: [3] });
 
 let injected = false;

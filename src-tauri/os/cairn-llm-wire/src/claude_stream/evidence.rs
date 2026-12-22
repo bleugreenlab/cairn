@@ -1,6 +1,7 @@
 use serde_json::Value;
 
-use super::event::{ClaudeEvent, StreamEventInner};
+use super::event::ClaudeEvent;
+use super::refusal::BARE_REFUSAL;
 use crate::refusal::{ProviderRefusal, ProviderRefusalKind};
 
 impl ClaudeEvent {
@@ -58,48 +59,6 @@ impl ClaudeEvent {
             Some(ProviderDepletion::Credits)
         } else {
             Some(ProviderDepletion::RollingWindow { resets_at: None })
-        }
-    }
-    pub fn provider_refusal(&self) -> Option<ProviderRefusal> {
-        match self {
-            ClaudeEvent::Assistant {
-                message,
-                parent_tool_use_id: None,
-                is_api_error_message,
-                api_error_status,
-                ..
-            } => {
-                if message.stop_reason.as_deref() == Some("refusal") {
-                    let text = message.text();
-                    let trimmed = text.trim();
-                    return Some(ProviderRefusal::new(
-                        ProviderRefusalKind::ClaudeStopReasonRefusal,
-                        if trimmed.is_empty() {
-                            "Claude ended the turn with stop_reason: refusal"
-                        } else {
-                            trimmed
-                        },
-                    ));
-                }
-                if *is_api_error_message && *api_error_status != Some(429) {
-                    return classify_claude_policy_refusal_text(&message.text());
-                }
-                None
-            }
-            ClaudeEvent::StreamEvent {
-                parent_tool_use_id: None,
-                inner:
-                    StreamEventInner::MessageDelta {
-                        delta: Some(delta), ..
-                    },
-                ..
-            } if delta.get("stop_reason").and_then(Value::as_str) == Some("refusal") => {
-                Some(ProviderRefusal::new(
-                    ProviderRefusalKind::ClaudeStopReasonRefusal,
-                    "Claude ended the turn with stop_reason: refusal",
-                ))
-            }
-            _ => None,
         }
     }
 }
@@ -170,13 +129,16 @@ pub fn terminal_claude_refusal(
         let message = pending
             .filter(|refusal| refusal.kind == ProviderRefusalKind::ClaudeStopReasonRefusal)
             .map(|refusal| refusal.message)
-            .filter(|msg| msg != "Claude ended the turn with stop_reason: refusal")
+            .filter(|msg| msg != BARE_REFUSAL)
             .or_else(|| text.map(str::to_string))
-            .unwrap_or_else(|| "Claude ended the turn with stop_reason: refusal".to_string());
+            .unwrap_or_else(|| BARE_REFUSAL.to_string());
         return Some(ProviderRefusal::new(
             ProviderRefusalKind::ClaudeStopReasonRefusal,
             message,
         ));
+    }
+    if !is_error && data.get("stop_reason").and_then(Value::as_str).is_some() {
+        return None;
     }
     if let Some(refusal) = pending {
         if refusal.kind == ProviderRefusalKind::ClaudeStopReasonRefusal || is_error {
