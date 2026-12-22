@@ -129,15 +129,8 @@ pub(crate) async fn evaluate(
             .await,
         );
     }
-    let db = match cairn_core_base::threads::store::open_existing(thread_id).await {
-        Ok(Some(db)) => db,
-        Ok(None) => {
-            let why = format!(
-                "{db_root} does not exist yet, so `{}` has no rows to count",
-                badge.table
-            );
-            return Some(fail(orch, subject, actor, state, Some(&table_uri), why).await);
-        }
+    let db = match crate::threads::db_store::ThreadStore::open(&orch.db.local, thread_id).await {
+        Ok(db) => db,
         Err(error) => {
             return Some(fail(orch, subject, actor, state, Some(&table_uri), error).await)
         }

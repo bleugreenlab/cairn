@@ -5,7 +5,8 @@ use cairn_uri::{reserved_table_segment_refusal, RESERVED_TABLE_SEGMENT};
 
 use super::sql_values::{enter_query_only, render_sql_value};
 use crate::resource_support::paging::ReadLimits;
-use cairn_core_base::storage::{DbResult, LocalDb};
+use crate::threads::namespace::{SqlScope, SqlSource};
+use cairn_core_base::storage::DbResult;
 use cairn_core_base::threads::db_schema::quote_identifier;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,9 +192,11 @@ pub struct TableShape {
 impl TableShape {
     pub async fn load(
         conn: &cairn_db::storage::TrackedConnection,
+        scope: &SqlScope,
         table: &str,
     ) -> DbResult<Option<Self>> {
-        let mut names = conn.query(
+        let mut names = scope.query(
+            conn,
             "SELECT name FROM sqlite_schema WHERE type IN ('table', 'view') AND name = ?1 COLLATE NOCASE",
             [table],
         ).await?;
@@ -204,9 +207,10 @@ impl TableShape {
             .transpose()?;
         drop(names);
         let table = declared.as_deref().unwrap_or(table);
-        let mut rows = conn
+        let mut rows = scope
             .query(
-                &format!("PRAGMA table_info({})", quote_identifier(table)),
+                conn,
+                format!("PRAGMA table_info({})", quote_identifier(table)),
                 (),
             )
             .await?;
@@ -223,8 +227,9 @@ impl TableShape {
         }
         drop(rows);
         if !columns.is_empty() {
-            let mut rows = conn
+            let mut rows = scope
                 .query(
+                    conn,
                     "SELECT sql FROM sqlite_schema
                      WHERE lower(tbl_name) = lower(?1) AND type IN ('table', 'index', 'trigger')
                        AND sql IS NOT NULL",
@@ -298,15 +303,17 @@ impl TableShape {
     }
 }
 
-pub async fn load_shape(db: &LocalDb, table: &str) -> DbResult<Option<TableShape>> {
+pub async fn load_shape(db: &dyn SqlSource, table: &str) -> DbResult<Option<TableShape>> {
     let table = table.to_string();
-    db.read(move |conn| {
-        Box::pin(async move {
-            enter_query_only(conn).await;
-            TableShape::load(conn, &table).await
+    let scope = db.scope();
+    db.local()
+        .read(move |conn| {
+            Box::pin(async move {
+                enter_query_only(conn).await;
+                TableShape::load(conn, &scope, &table).await
+            })
         })
-    })
-    .await
+        .await
 }
 
 pub fn coerce_for_column(decl_type: &str, text: &str) -> Value {
@@ -530,10 +537,11 @@ pub fn count_sql(shape: &TableShape, filters: &[Filter]) -> (String, Vec<Value>)
 
 pub async fn run_count(
     conn: &cairn_db::storage::TrackedConnection,
+    scope: &SqlScope,
     sql: &str,
     values: Vec<Value>,
 ) -> DbResult<usize> {
-    let mut count = conn.query(sql, values).await?;
+    let mut count = scope.query(conn, sql, values).await?;
     Ok(match count.next().await? {
         Some(row) => row.get::<i64>(0)?.max(0) as usize,
         None => 0,
@@ -541,7 +549,7 @@ pub async fn run_count(
 }
 
 pub async fn count_matching_rows(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     table: &str,
     terms: &[String],
 ) -> Result<Option<usize>, String> {
@@ -559,15 +567,17 @@ pub async fn count_matching_rows(
         .map(|term| Filter::parse(term, &shape))
         .collect::<Result<Vec<_>, _>>()?;
     let (sql, values) = count_sql(&shape, &filters);
-    db.read(move |conn| {
-        Box::pin(async move {
-            enter_query_only(conn).await;
-            run_count(conn, &sql, values).await
+    let scope = db.scope();
+    db.local()
+        .read(move |conn| {
+            Box::pin(async move {
+                enter_query_only(conn).await;
+                run_count(conn, &scope, &sql, values).await
+            })
         })
-    })
-    .await
-    .map(Some)
-    .map_err(|error| format!("Counting `{table}` failed: {error}"))
+        .await
+        .map(Some)
+        .map_err(|error| format!("Counting `{table}` failed: {error}"))
 }
 
 pub fn describe_filters(filters: &[Filter]) -> String {

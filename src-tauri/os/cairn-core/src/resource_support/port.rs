@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use cairn_common::adjustment::Adjustment;
 use cairn_common::query::QueryParam;
 use cairn_common::references::ReferenceEntry;
@@ -19,6 +17,8 @@ use crate::config::pack;
 use crate::db_records::DbJob;
 use crate::execution::jobs::liveness::WorkObserver;
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
+use crate::threads::db_store::ThreadStore;
+use crate::threads::namespace::SqlSource;
 use cairn_core_base::storage::{AdHocRead, DbResult, LocalDb};
 
 pub type NormalizedPayloads = (Vec<(usize, Adjustment)>, Vec<ResourceMutationFailure>);
@@ -116,7 +116,7 @@ pub trait ResourcePort: Send + Sync {
 
     fn run_condition_sql<'a>(
         &'a self,
-        db: &'a LocalDb,
+        db: &'a dyn SqlSource,
         sql: &'a str,
     ) -> BoxFuture<'a, DbResult<(String, usize, Option<usize>)>>;
     fn agent_sql_read<'a>(
@@ -130,7 +130,7 @@ pub trait ResourcePort: Send + Sync {
         orch: &'a Orchestrator,
         project: &'a str,
         home: &'a cairn_uri::ThreadHome,
-    ) -> BoxFuture<'a, Result<Option<Arc<LocalDb>>, String>>;
+    ) -> BoxFuture<'a, Result<ThreadStore, String>>;
     fn read_typed_sql<'a>(
         &'a self,
         orch: &'a Orchestrator,

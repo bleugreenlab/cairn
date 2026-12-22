@@ -1,28 +1,36 @@
-use cairn_db::storage::{ThreadRowDoc, ThreadRowSource, THREAD_ROWS_OUTBOX_TABLE};
+use std::sync::Arc;
+
+use cairn_db::storage::{
+    ThreadRowDoc, ThreadRowSource, TrackedConnection, THREAD_ROWS_OUTBOX_TABLE,
+};
 use cairn_db::turso::Value;
 
 use crate::resource_support::sql_rows::coerce_for_column;
 use crate::resource_support::sql_rows::load_shape;
 use crate::resource_support::sql_rows::pk_segment;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::threads::db_store::ThreadStore;
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_core_base::threads::db_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
 
 const KEY_CHUNK: usize = 500;
 
-pub struct ThreadStoreRows;
+pub struct ThreadStoreRows {
+    pub db: Arc<LocalDb>,
+}
 
-async fn store(thread_id: &str) -> DbResult<Option<std::sync::Arc<LocalDb>>> {
-    cairn_core_base::threads::store::open_existing(thread_id)
-        .await
-        .map_err(DbError::Search)
+impl ThreadStoreRows {
+    fn store(&self, thread_id: &str) -> ThreadStore {
+        ThreadStore {
+            thread_id: thread_id.to_string(),
+            db: self.db.clone(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl ThreadRowSource for ThreadStoreRows {
     async fn tables(&self, thread_id: &str) -> DbResult<Vec<String>> {
-        let Some(db) = store(thread_id).await? else {
-            return Ok(Vec::new());
-        };
+        let db = self.store(thread_id);
         let names = db
             .query_all(
                 format!(
@@ -52,9 +60,7 @@ impl ThreadRowSource for ThreadStoreRows {
         table: &str,
         pks: Option<&[String]>,
     ) -> DbResult<Vec<ThreadRowDoc>> {
-        let Some(db) = store(thread_id).await? else {
-            return Ok(Vec::new());
-        };
+        let db = self.store(thread_id);
         let Some(shape) = load_shape(&db, table).await? else {
             return Ok(Vec::new());
         };
@@ -188,29 +194,15 @@ impl RowIndexing {
         self.entries.push((source_id, op));
     }
 
-    pub(super) async fn enqueue(self, outbox: &LocalDb) {
-        if self.entries.is_empty() {
-            return;
+    pub(super) async fn enqueue_conn(self, conn: &TrackedConnection) -> DbResult<()> {
+        for (source_id, op) in self.entries {
+            conn.execute(
+                "INSERT INTO search_outbox(id, source_table, source_id, content_type, op, status, created_at)
+                 VALUES (lower(hex(randomblob(16))), ?1, ?2, 'thread_row', ?3, 'pending', unixepoch())",
+                cairn_db::turso::params![THREAD_ROWS_OUTBOX_TABLE, source_id, op],
+            )
+            .await?;
         }
-        let entries = self.entries;
-        let queued = outbox
-            .write(move |conn| {
-                let entries = entries.clone();
-                Box::pin(async move {
-                    for (source_id, op) in entries {
-                        conn.execute(
-                            "INSERT INTO search_outbox(id, source_table, source_id, content_type, op, status, created_at)
-                             VALUES (lower(hex(randomblob(16))), ?1, ?2, 'thread_row', ?3, 'pending', unixepoch())",
-                            cairn_db::turso::params![THREAD_ROWS_OUTBOX_TABLE, source_id, op],
-                        )
-                        .await?;
-                    }
-                    Ok(())
-                })
-            })
-            .await;
-        if let Err(error) = queued {
-            tracing::warn!(%error, "search: thread rows were not queued for indexing");
-        }
+        Ok(())
     }
 }

@@ -2,6 +2,7 @@ use base64::Engine;
 use cairn_db::turso::Value;
 
 use crate::resource_support::paging::ReadLimits;
+use crate::threads::namespace::SqlSource;
 
 pub const DB_SQL_DEFAULT_LIMIT: usize = 100;
 
@@ -21,7 +22,7 @@ pub struct TypedRows {
 }
 
 pub async fn read_typed_rows(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &dyn SqlSource,
     read: cairn_core_base::storage::AdHocRead,
     sql: &str,
     max_rows: usize,
@@ -78,53 +79,55 @@ pub fn sql_value_bytes(value: &Value) -> usize {
 }
 
 pub async fn read_sql_rows_window(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &dyn SqlSource,
     read: cairn_core_base::storage::AdHocRead,
     sql: &str,
     window: SqlRowsWindow,
 ) -> cairn_core_base::storage::DbResult<cairn_core_base::storage::AdHoc<SqlRowsPage>> {
     let sql = sql.trim().trim_end_matches(';').trim().to_string();
-    db.read_ad_hoc(read, move |conn| {
-        let sql = sql.clone();
-        Box::pin(async move {
-            enter_query_only(conn).await;
-            let mut rows = conn.query(&sql, ()).await?;
-            let columns = rows.column_names();
-            let mut kept = Vec::new();
-            let mut skipped = 0usize;
-            let mut bytes = 0usize;
-            let mut cut = None;
-            while let Some(row) = rows.next().await? {
-                if skipped < window.offset {
-                    skipped += 1;
-                    continue;
+    let scope = db.scope();
+    db.local()
+        .read_ad_hoc(read, move |conn| {
+            let (sql, scope) = (sql.clone(), scope.clone());
+            Box::pin(async move {
+                enter_query_only(conn).await;
+                let mut rows = scope.query(conn, &sql, ()).await?;
+                let columns = rows.column_names();
+                let mut kept = Vec::new();
+                let mut skipped = 0usize;
+                let mut bytes = 0usize;
+                let mut cut = None;
+                while let Some(row) = rows.next().await? {
+                    if skipped < window.offset {
+                        skipped += 1;
+                        continue;
+                    }
+                    if kept.len() == window.limit {
+                        cut = Some(SqlRowsCut::RowLimit);
+                        break;
+                    }
+                    let mut values = Vec::with_capacity(row.column_count());
+                    let mut row_bytes = 0usize;
+                    for index in 0..row.column_count() {
+                        let value = row.get_value(index)?;
+                        row_bytes = row_bytes.saturating_add(sql_value_bytes(&value));
+                        values.push(value);
+                    }
+                    if bytes.saturating_add(row_bytes) > window.max_bytes {
+                        cut = Some(SqlRowsCut::ByteBudget);
+                        break;
+                    }
+                    bytes += row_bytes;
+                    kept.push(values);
                 }
-                if kept.len() == window.limit {
-                    cut = Some(SqlRowsCut::RowLimit);
-                    break;
-                }
-                let mut values = Vec::with_capacity(row.column_count());
-                let mut row_bytes = 0usize;
-                for index in 0..row.column_count() {
-                    let value = row.get_value(index)?;
-                    row_bytes = row_bytes.saturating_add(sql_value_bytes(&value));
-                    values.push(value);
-                }
-                if bytes.saturating_add(row_bytes) > window.max_bytes {
-                    cut = Some(SqlRowsCut::ByteBudget);
-                    break;
-                }
-                bytes += row_bytes;
-                kept.push(values);
-            }
-            Ok(SqlRowsPage {
-                columns,
-                rows: kept,
-                cut,
+                Ok(SqlRowsPage {
+                    columns,
+                    rows: kept,
+                    cut,
+                })
             })
         })
-    })
-    .await
+        .await
 }
 
 pub const TYPED_SQL_MAX_BYTES: usize = 4 * 1024 * 1024;

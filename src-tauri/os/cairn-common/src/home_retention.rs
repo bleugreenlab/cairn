@@ -475,11 +475,11 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
     ),
     dir(
         "state",
-        "thread databases (paths::thread_db_dir)",
+        "files thread records were copied out of, kept as `.db.imported`, and any still waiting to be copied (paths::thread_db_dir)",
         "harness",
         Lifecycle {
             keyed_on: "the thread",
-            enforcer: "threads::cairn_core_base::threads::store::remove",
+            enforcer: "cairn_core_base::threads::store::remove, when the thread is deleted",
         },
     ),
     dir(

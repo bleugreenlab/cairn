@@ -1,3 +1,4 @@
+use super::testing::ThreadSql;
 use super::*;
 use cairn_core_base::storage::{migrated_test_db, RowExt};
 
@@ -8,7 +9,7 @@ struct PageCall<'a> {
 
 impl PageCall<'_> {
     async fn read(&self, sql: &str) -> Result<StatementResult, String> {
-        self.sql.reader(self.owner).execute(sql, vec![]).await
+        self.sql.read(self.owner, sql, vec![]).await
     }
 
     async fn write(&self, sql: &str) -> Result<Vec<StatementResult>, String> {
@@ -33,8 +34,8 @@ async fn thread_sql_and_page_calls_are_confined_but_app_joins_cross_threads() {
     let sql = ThreadSql::new(&db);
     for (owner, note) in [("a", "A"), ("b", "B")] {
         let results = sql
-            .write(
-                owner,
+            .writer(owner)
+            .execute(
                 "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);
              INSERT INTO notes VALUES (1, ?);
              INSERT INTO journal(kind,note) SELECT 'watch', body FROM notes RETURNING id;",
@@ -342,8 +343,7 @@ async fn assert_registry_lifecycle(db: &LocalDb, sql: &ThreadSql<'_>) {
         .await
         .unwrap();
     assert_eq!(
-        sql.reader("a")
-            .execute("SELECT note FROM renamed", vec![])
+        sql.read("a", "SELECT note FROM renamed", vec![])
             .await
             .unwrap()
             .rows,

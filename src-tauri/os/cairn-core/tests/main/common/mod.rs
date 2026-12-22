@@ -1442,6 +1442,12 @@ pub async fn seed_authenticated_thread_run(
     .await
     .unwrap();
     db.execute(
+        "INSERT INTO thread_intent(thread_id, id) VALUES (?1, 1)",
+        params![thread_id.as_str()],
+    )
+    .await
+    .unwrap();
+    db.execute(
         "INSERT INTO jobs(id, project_id, thread_id, node_name, status, uri_segment, created_at, updated_at)
          VALUES (?1, ?2, ?3, 'Thread', 'running', 'thread', 1, 1)",
         params![job_id.as_str(), project_id, thread_id.as_str()],

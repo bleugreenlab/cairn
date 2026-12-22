@@ -184,7 +184,7 @@ fn parse_repository_rust_channel(bytes: &[u8]) -> Result<Option<String>, String>
 pub(crate) const DB_SQL_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) async fn run_condition_sql(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     sql: &str,
 ) -> cairn_core_base::storage::DbResult<(String, usize, Option<usize>)> {
     run_sql_projection(
@@ -309,7 +309,7 @@ fn parse_db_sql_projection_with(
 use cairn_core::internal::resource_support::sql_policy::validate_read_only_sql;
 
 async fn produce_schema_overview(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     params: &[QueryParam],
     affordance: Option<Affordance>,
     resource: &str,
@@ -413,7 +413,7 @@ async fn produce_schema_overview(
 }
 
 async fn produce_sql_resource(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     params: &[QueryParam],
     affordance: Option<Affordance>,
     resource: &str,
@@ -518,7 +518,7 @@ async fn produce_sql_resource(
 }
 
 async fn sql_read_notes(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     projection: &DbSqlProjection,
     read: &AdHoc<SqlPage>,
     resource: &str,
@@ -551,35 +551,37 @@ async fn sql_read_notes(
 
 const QUERY_PLAN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn query_plan(db: &LocalDb, sql: &str) -> Option<Vec<String>> {
+async fn query_plan(db: &dyn SqlSource, sql: &str) -> Option<Vec<String>> {
     let statement = format!(
         "EXPLAIN QUERY PLAN {}",
         sql.trim().trim_end_matches(';').trim()
     );
-    db.read_ad_hoc(
-        AdHocRead {
-            bound: QUERY_PLAN_BOUND,
-            on_behalf_of: None,
-        },
-        move |conn| {
-            let statement = statement.clone();
-            Box::pin(async move {
-                enter_query_only(conn).await;
-                let mut rows = conn.query(&statement, ()).await?;
-                let mut details = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    let last = row.column_count().saturating_sub(1);
-                    if let cairn_db::turso::Value::Text(detail) = row.get_value(last)? {
-                        details.push(detail);
+    let scope = db.scope();
+    db.local()
+        .read_ad_hoc(
+            AdHocRead {
+                bound: QUERY_PLAN_BOUND,
+                on_behalf_of: None,
+            },
+            move |conn| {
+                let (statement, scope) = (statement.clone(), scope.clone());
+                Box::pin(async move {
+                    enter_query_only(conn).await;
+                    let mut rows = scope.query(conn, &statement, ()).await?;
+                    let mut details = Vec::new();
+                    while let Some(row) = rows.next().await? {
+                        let last = row.column_count().saturating_sub(1);
+                        if let cairn_db::turso::Value::Text(detail) = row.get_value(last)? {
+                            details.push(detail);
+                        }
                     }
-                }
-                Ok(details)
-            })
-        },
-    )
-    .await
-    .ok()
-    .map(|read| read.value)
+                    Ok(details)
+                })
+            },
+        )
+        .await
+        .ok()
+        .map(|read| read.value)
 }
 
 fn slow_read_hint(
@@ -623,6 +625,8 @@ fn slow_read_hint(
 }
 
 use cairn_core::internal::resource_support::sql_policy;
+use cairn_core::threads::db_store::ThreadStore;
+use cairn_core::threads::namespace::SqlSource;
 
 pub(crate) mod typed_sql;
 
@@ -644,7 +648,7 @@ enum SqlReadFailure {
 }
 
 async fn attempt_sql_read(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     params: &[QueryParam],
     resource: &str,
     read: AdHocRead,
@@ -758,7 +762,7 @@ async fn produce_db_sql_resource(
 ) -> RenderedResource {
     let read = agent_sql_read(orch, request, params).await;
     produce_sql_resource(
-        &orch.db.local,
+        orch.db.local.as_ref(),
         params,
         affordance,
         "cairn://db",
@@ -773,14 +777,12 @@ pub(crate) async fn open_thread_store(
     orch: &Orchestrator,
     project: &str,
     home: &cairn_uri::ThreadHome,
-) -> Result<Option<std::sync::Arc<LocalDb>>, String> {
+) -> Result<ThreadStore, String> {
     let routed = orch.db.for_project(project).await;
     let thread_id = super::threads::resolve_thread_id(&routed, project, home)
         .await?
         .ok_or_else(|| format!("Thread '{}' not found in {project}", home.path()))?;
-    cairn_core_base::threads::store::open_existing(&thread_id)
-        .await
-        .map_err(|error| format!("Failed to open thread database: {error}"))
+    ThreadStore::open(&routed, &thread_id).await
 }
 
 async fn produce_thread_db_resource(
@@ -798,15 +800,7 @@ async fn produce_thread_db_resource(
         }
     }
     let db = match open_thread_store(orch, project, home).await {
-        Ok(Some(db)) => db,
-        Ok(None) => {
-            let message = if find_query_value(params, "sql").is_some() {
-                "This thread database has not been created yet; write CREATE TABLE SQL to this resource first"
-            } else {
-                "(thread database not created; write CREATE TABLE SQL to this resource to create it)"
-            };
-            return sql_read_failure(message.to_string(), json, affordance);
-        }
+        Ok(db) => db,
         Err(error) => return sql_read_failure(error, json, affordance),
     };
     let read = agent_sql_read(orch, request, params).await;
@@ -879,7 +873,7 @@ async fn produce_thread_db_resource(
 
 async fn thread_db_grant_overview(
     orch: &Orchestrator,
-    store: &LocalDb,
+    store: &ThreadStore,
     project: &str,
     home: &cairn_uri::ThreadHome,
 ) -> Result<Vec<serde_json::Value>, String> {
@@ -896,27 +890,30 @@ async fn thread_db_grant_overview(
 }
 
 async fn thread_db_grant_documents(
-    store: &LocalDb,
+    store: &ThreadStore,
     grants: Vec<cairn_core::threads::db_grants::DbGrant>,
 ) -> cairn_core_base::storage::DbResult<Vec<serde_json::Value>> {
     if grants.is_empty() {
         return Ok(Vec::new());
     }
-    store.read(move |conn| {
+    let scope = store.scope();
+    store.db.read(move |conn| {
         let grants = grants.clone();
         Box::pin(async move {
         let mut result = Vec::with_capacity(grants.len());
         for grant in grants {
             let mut tables = Vec::with_capacity(grant.tables.len());
             for table in &grant.tables {
-                let mut rows = conn.query(
+                let mut rows = scope.query(
+                    conn,
                     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1 COLLATE NOCASE",
                     (table.clone(),),
                 ).await?;
                 let missing = rows.next().await?.is_none();
                 tables.push(serde_json::json!({"name": table, "missing": missing}));
             }
-            let mut rows = conn.query(
+            let mut rows = scope.query(
+                conn,
                 "SELECT count(*), (SELECT node FROM _cairn_grant_writes WHERE grant_id = ?1 ORDER BY id DESC LIMIT 1) FROM _cairn_grant_writes WHERE grant_id = ?1",
                 (grant.id.clone(),),
             ).await?;
@@ -946,13 +943,7 @@ async fn produce_thread_db_schema_resource(
     affordance: Option<Affordance>,
 ) -> RenderedResource {
     let db = match open_thread_store(orch, project, home).await {
-        Ok(Some(db)) => db,
-        Ok(None) => {
-            return RenderedResource::failed(
-                "This thread database has not been created yet".to_string(),
-                affordance,
-            )
-        }
+        Ok(db) => db,
         Err(error) => return RenderedResource::failed(error, affordance),
     };
     match cairn_core::internal::resource_support::sql_schema::render_source(&db).await {
@@ -980,13 +971,7 @@ async fn produce_db_rows_resource(
         | CairnResource::ThreadDbRow { project, home, .. } => {
             let root = format!("{}/db", cairn_uri::build_thread_uri(project, home));
             let db = match open_thread_store(orch, project, home).await {
-                Ok(Some(db)) => db,
-                Ok(None) => {
-                    return RenderedResource::failed(
-                        format!("(thread database not created; write CREATE TABLE SQL to {root} to create it)"),
-                        affordance,
-                    )
-                }
+                Ok(db) => db,
                 Err(error) => return RenderedResource::failed(error, affordance),
             };
             let store = Store {
@@ -1007,7 +992,7 @@ async fn produce_db_rows_resource(
         }
         _ => {
             let store = Store {
-                db: &orch.db.local,
+                db: orch.db.local.as_ref(),
                 root: "cairn://db".to_string(),
                 writable: false,
             };
@@ -1138,7 +1123,7 @@ struct SqlPage {
 }
 
 async fn run_sql_projection(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     projection: &DbSqlProjection,
     read: AdHocRead,
 ) -> cairn_core_base::storage::DbResult<AdHoc<SqlPage>> {
@@ -1152,69 +1137,71 @@ async fn run_sql_projection(
     let limit = projection.limit;
     let format = projection.format;
     let limits = projection.limits;
-    db.read_ad_hoc(read, move |conn| {
-        let sql = sql.clone();
-        Box::pin(async move {
-            enter_query_only(conn).await;
-            let mut rows = conn.query(&sql, ()).await?;
-            let columns = rows.column_names();
-            let prelude_lines = match format {
-                DbSqlFormat::Text => usize::from(!columns.is_empty()),
-                DbSqlFormat::Json => 1,
-            };
-            let mut rendered_rows = Vec::new();
-            let mut seen = 0usize;
-            let mut has_more = false;
-            while let Some(row) = rows.next().await? {
-                if seen < offset {
-                    seen += 1;
-                    continue;
-                }
-                if limit.is_some_and(|limit| rendered_rows.len() >= limit) {
-                    has_more = true;
-                    break;
-                }
-                match format {
-                    DbSqlFormat::Text => {
-                        let mut rendered = Vec::with_capacity(row.column_count());
-                        for idx in 0..row.column_count() {
-                            rendered.push(render_sql_value(row.get_value(idx)?, limits));
-                        }
-                        rendered_rows.push(rendered.join("\t"));
+    let scope = db.scope();
+    db.local()
+        .read_ad_hoc(read, move |conn| {
+            let (sql, scope) = (sql.clone(), scope.clone());
+            Box::pin(async move {
+                enter_query_only(conn).await;
+                let mut rows = scope.query(conn, &sql, ()).await?;
+                let columns = rows.column_names();
+                let prelude_lines = match format {
+                    DbSqlFormat::Text => usize::from(!columns.is_empty()),
+                    DbSqlFormat::Json => 1,
+                };
+                let mut rendered_rows = Vec::new();
+                let mut seen = 0usize;
+                let mut has_more = false;
+                while let Some(row) = rows.next().await? {
+                    if seen < offset {
+                        seen += 1;
+                        continue;
                     }
+                    if limit.is_some_and(|limit| rendered_rows.len() >= limit) {
+                        has_more = true;
+                        break;
+                    }
+                    match format {
+                        DbSqlFormat::Text => {
+                            let mut rendered = Vec::with_capacity(row.column_count());
+                            for idx in 0..row.column_count() {
+                                rendered.push(render_sql_value(row.get_value(idx)?, limits));
+                            }
+                            rendered_rows.push(rendered.join("\t"));
+                        }
+                        DbSqlFormat::Json => {
+                            let mut values = Vec::with_capacity(row.column_count());
+                            for idx in 0..row.column_count() {
+                                values.push(sql_value_to_json(row.get_value(idx)?));
+                            }
+                            rendered_rows.push(
+                                serde_json::json!({ "type": "row", "values": values }).to_string(),
+                            );
+                        }
+                    }
+                    seen += 1;
+                }
+                let total = {
+                    while rows.next().await?.is_some() {
+                        seen += 1;
+                    }
+                    Some(seen + usize::from(has_more))
+                };
+                let body = match format {
+                    DbSqlFormat::Text => render_sql_rows(columns, &rendered_rows),
                     DbSqlFormat::Json => {
-                        let mut values = Vec::with_capacity(row.column_count());
-                        for idx in 0..row.column_count() {
-                            values.push(sql_value_to_json(row.get_value(idx)?));
-                        }
-                        rendered_rows.push(
-                            serde_json::json!({ "type": "row", "values": values }).to_string(),
-                        );
+                        render_sql_json_lines(columns, &rendered_rows, offset, limit, has_more)
                     }
-                }
-                seen += 1;
-            }
-            let total = {
-                while rows.next().await?.is_some() {
-                    seen += 1;
-                }
-                Some(seen + usize::from(has_more))
-            };
-            let body = match format {
-                DbSqlFormat::Text => render_sql_rows(columns, &rendered_rows),
-                DbSqlFormat::Json => {
-                    render_sql_json_lines(columns, &rendered_rows, offset, limit, has_more)
-                }
-            };
-            Ok(SqlPage {
-                body,
-                shown: rendered_rows.len(),
-                total,
-                prelude_lines,
+                };
+                Ok(SqlPage {
+                    body,
+                    shown: rendered_rows.len(),
+                    total,
+                    prelude_lines,
+                })
             })
         })
-    })
-    .await
+        .await
 }
 
 fn render_sql_rows(columns: Vec<String>, rendered_rows: &[String]) -> String {
@@ -5728,17 +5715,22 @@ mod tests {
 
     #[tokio::test]
     async fn grant_overview_keeps_dropped_tables_and_counts_only_its_writers() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(dir.path().join("grants.db")).await.unwrap();
-        db.execute_batch(
+        let main = std::sync::Arc::new(
+            cairn_core_base::storage::migrated_test_db("grant-overview.db").await,
+        );
+        let db = cairn_core::threads::testing::seed_record(&main, "thread").await;
+        db.execute_script(
             "CREATE TABLE notes(id INTEGER PRIMARY KEY);
              CREATE TABLE dropped(id INTEGER PRIMARY KEY);
-             DROP TABLE dropped;
-             CREATE TABLE _cairn_grant_writes(id INTEGER PRIMARY KEY, grant_id TEXT, node TEXT);
-             INSERT INTO _cairn_grant_writes VALUES
-                 (1, 'g', 'cairn://p/test/42/1/a'),
-                 (2, 'other', 'not this grant'),
-                 (3, 'g', 'cairn://p/test/42/2/b');",
+             DROP TABLE dropped;",
+        )
+        .await
+        .unwrap();
+        main.execute_script(
+            "INSERT INTO thread_grant_writes(thread_id, id, grant_id, issue, node, table_name, action, changed) VALUES
+                 ('thread', 1, 'g', 'i', 'cairn://p/test/42/1/a', 'notes', 'insert', 1),
+                 ('thread', 2, 'other', 'i', 'not this grant', 'notes', 'insert', 1),
+                 ('thread', 3, 'g', 'i', 'cairn://p/test/42/2/b', 'notes', 'insert', 1);",
         )
         .await
         .unwrap();
@@ -5768,7 +5760,7 @@ mod tests {
             documents[0]["grantedAtLocal"],
             cairn_platform::clock::stamp(grant.granted_at).unwrap()
         );
-        db.execute_batch("DELETE FROM _cairn_grant_writes")
+        main.execute("DELETE FROM thread_grant_writes", ())
             .await
             .unwrap();
         let documents = thread_db_grant_documents(&db, vec![grant]).await.unwrap();
@@ -7078,7 +7070,6 @@ line2', X'0001020AFF', 2.5),
         use cairn_core_base::storage::{LocalDb, SearchIndex};
 
         let dir = tempfile::tempdir().unwrap();
-        cairn_core_base::threads::store::use_test_path("t-ux", dir.path().join("t-ux.db"));
         let local = LocalDb::open_migrated_for_test(dir.path().join("thread-read.db"))
             .await
             .unwrap();
@@ -7087,7 +7078,8 @@ line2', X'0001020AFF', 2.5),
                 "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                  VALUES ('p-thr', 'default', 'Threads', 'thr', '/tmp/thr', 1, 1);
                  INSERT INTO threads (id, project_id, name, created_at, updated_at)
-                 VALUES ('t-ux', 'p-thr', 'thread-ux', 2, 2);",
+                 VALUES ('t-ux', 'p-thr', 'thread-ux', 2, 2);
+                 INSERT INTO thread_intent (thread_id, id) VALUES ('t-ux', 1);",
             )
             .await
             .unwrap();

@@ -14,7 +14,7 @@ use cairn_db::{
 use tokio::sync::mpsc;
 
 use super::{
-    schema::{inventory, quote, Disposition, Table},
+    schema::{inventory, quote, thread_inventory, Disposition, Table},
     scrub::{ExportScrub, ExportScrubSeed},
 };
 
@@ -36,7 +36,7 @@ impl Source {
 }
 
 pub(super) struct CapturedDb {
-    source: Source,
+    source: Arc<Source>,
     tables: Vec<Table>,
     main: bool,
 }
@@ -56,7 +56,7 @@ impl CapturedDb {
             .map_err(|_| ExportError::Capture)?;
         let tables = inventory(source.conn(), main).await?;
         Ok(Self {
-            source,
+            source: Arc::new(source),
             tables,
             main,
         })
@@ -126,12 +126,15 @@ pub(super) async fn capture_threads(
     main: &CapturedDb,
     home: &Path,
 ) -> Result<Vec<CapturedThread>, ExportError> {
-    let mut registered = BTreeMap::new();
+    let mut registered: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut recorded = Vec::new();
     let mut rows = main
         .source
         .conn()
         .query(
-            "SELECT t.id, p.key FROM threads t LEFT JOIN projects p ON p.id = t.project_id",
+            "SELECT t.id, p.key,
+                    EXISTS (SELECT 1 FROM thread_intent i WHERE i.thread_id = t.id AND i.id = 1)
+               FROM threads t LEFT JOIN projects p ON p.id = t.project_id",
             (),
         )
         .await
@@ -139,19 +142,36 @@ pub(super) async fn capture_threads(
     while let Some(row) = rows.next().await.map_err(|_| ExportError::Capture)? {
         let id: String = row.get(0).map_err(|_| ExportError::Capture)?;
         let key: Option<String> = row.get(1).map_err(|_| ExportError::Capture)?;
+        if row.get::<i64>(2).map_err(|_| ExportError::Capture)? != 0 {
+            recorded.push(id.clone());
+        }
         if registered.insert(id, key).is_some() {
             return Err(ExportError::Capture);
         }
     }
     drop(rows);
+    let mut result = Vec::with_capacity(recorded.len());
+    for thread_id in &recorded {
+        result.push(CapturedThread {
+            project_key: registered.get(thread_id).cloned().flatten(),
+            db: CapturedDb {
+                source: Arc::clone(&main.source),
+                tables: thread_inventory(main.source.conn(), thread_id).await?,
+                main: false,
+            },
+            thread_id: thread_id.clone(),
+        });
+    }
     let existing = store::existing_stores(home)
         .await
         .map_err(|_| ExportError::Capture)?;
     // WHY: Turso shares the opened file by identity, so first normal opens
     // must wait for any read-only engine instance to close.
     let gate = Arc::new(store::lock_store_opens().await);
-    let mut result = Vec::with_capacity(existing.len());
     for store in existing {
+        if recorded.contains(&store.thread_id) {
+            continue;
+        }
         let db = if let Some(open) = store::open_cached_path(&store.path).await {
             tracked(&open, false).await?
         } else {
@@ -183,7 +203,7 @@ pub(super) async fn capture_threads(
 
 const MAX_ROW_BYTES: usize = 8 * 1024 * 1024;
 
-fn select_values(table: &str, columns: &[(&str, Disposition)]) -> String {
+fn select_values(table: &Table, columns: &[(&str, Disposition)]) -> String {
     let columns = columns
         .iter()
         .map(|(name, _)| quote(name))
@@ -199,7 +219,15 @@ fn select_values(table: &str, columns: &[(&str, Disposition)]) -> String {
         .map(|name| format!("CASE WHEN {oversized} THEN NULL ELSE {name} END"))
         .collect::<Vec<_>>()
         .join(",");
-    format!("SELECT {oversized},{guarded} FROM {}", quote(table))
+    let owner = table
+        .thread
+        .as_ref()
+        .map(|id| format!(" WHERE thread_id = '{}'", id.replace('\'', "''")))
+        .unwrap_or_default();
+    format!(
+        "SELECT {oversized},{guarded} FROM {}{owner}",
+        quote(&table.engine)
+    )
 }
 
 fn columns(table: &Table, include: impl Fn(Disposition) -> bool) -> Vec<(&str, Disposition)> {
@@ -223,7 +251,7 @@ pub(super) async fn collect_sensitive(
         let mut rows = db
             .source
             .conn()
-            .query(&select_values(&table.name, &columns), ())
+            .query(&select_values(table, &columns), ())
             .await
             .map_err(|_| ExportError::Capture)?;
         while let Some(row) = rows.next().await.map_err(|_| ExportError::Capture)? {
@@ -450,7 +478,7 @@ async fn stream_rows(
         let mut rows = db
             .source
             .conn()
-            .query(&select_values(&table.name, &columns), ())
+            .query(&select_values(table, &columns), ())
             .await
             .map_err(|_| ExportError::Capture)?;
         while let Some(row) = rows.next().await.map_err(|_| ExportError::Capture)? {

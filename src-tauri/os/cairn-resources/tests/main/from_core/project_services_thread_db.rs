@@ -50,11 +50,11 @@ async fn a_run_under_a_deny_fence_gets_no_launch_ticket() {
 
 #[tokio::test]
 async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
-    let (orch, config) = attached_orchestrator().await;
+    let (orch, _config) = attached_orchestrator().await;
     let db = orch.db.local.clone();
     testing::seed_project(&db).await;
     for name in ["prep", "other"] {
-        let thread = cairn_core::threads::crud::create(
+        cairn_core::threads::crud::create(
             &db,
             cairn_core::models::CreateThread {
                 parent_thread_id: None,
@@ -67,10 +67,6 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         )
         .await
         .unwrap();
-        cairn_core_base::threads::store::use_test_path(
-            &thread.id,
-            config.path().join(format!("{name}.db")),
-        );
     }
     let job = rows::ensure_service_job(&db, "p", &ServiceOwner::Project, "judge")
         .await

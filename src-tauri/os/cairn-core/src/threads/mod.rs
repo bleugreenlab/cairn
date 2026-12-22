@@ -14,6 +14,7 @@ pub mod onboarding;
 pub mod record;
 pub mod reporting;
 pub mod search_rows;
+pub mod store_import;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 pub(crate) use cairn_db::lineage::{is_dormant_thread_session, thread_status_conn};

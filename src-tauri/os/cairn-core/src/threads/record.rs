@@ -53,9 +53,10 @@ pub struct ThreadRecord {
 
 pub async fn load(db: &LocalDb, job_id: &str) -> Result<ThreadRecord, String> {
     let owner = record_owner(db, job_id).await?;
-    let store = cairn_core_base::threads::store::open(&owner.thread_id).await?;
-    let (intent, journal_open, open_total, journal_recent) = read_store(&store).await?;
-    let (headlines, headlines_live) = read_headlines(&store).await?;
+    super::db_store::require_record(db, &owner.thread_id).await?;
+    let (intent, journal_open, open_total, journal_recent) =
+        read_record(db, &owner.thread_id).await?;
+    let (headlines, headlines_live) = read_headlines(db, &owner.thread_id).await?;
     let headline_reader = super::headlines::reporting_cursor(db, &owner.thread_id).await?;
     let tenets = crate::tenets::for_thread(db, &owner.thread_id).await?;
     Ok(ThreadRecord {
@@ -75,18 +76,19 @@ pub async fn load(db: &LocalDb, job_id: &str) -> Result<ThreadRecord, String> {
     })
 }
 
-async fn read_store(
-    store: &LocalDb,
+async fn read_record(
+    db: &LocalDb,
+    thread_id: &str,
 ) -> Result<(Intent, Vec<JournalRow>, usize, Vec<JournalRow>), String> {
     let kinds = OPEN_KINDS
         .iter()
         .map(|kind| format!("'{kind}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    let intent = store
+    let intent = db
         .query_opt(
-            "SELECT current_intent, working FROM intent WHERE id = 1",
-            (),
+            "SELECT current_intent, working FROM thread_intent WHERE thread_id = ?1 AND id = 1",
+            (thread_id.to_string(),),
             |row| {
                 Ok(Intent {
                     current_intent: row.text(0)?,
@@ -97,34 +99,34 @@ async fn read_store(
         .await
         .map_err(|error| format!("failed to read the thread's intent: {error}"))?
         .unwrap_or_default();
-    let open = store
+    let open = db
         .query_all(
             format!(
-                "SELECT id, ts, kind, note, refs FROM journal
-                 WHERE kind IN ({kinds}) AND resolved_at IS NULL
+                "SELECT id, ts, kind, note, refs FROM thread_journal
+                 WHERE thread_id = ?1 AND kind IN ({kinds}) AND resolved_at IS NULL
                  ORDER BY id DESC LIMIT {OPEN_ROWS_READ}"
             ),
-            (),
+            (thread_id.to_string(),),
             journal_row,
         )
         .await
         .map_err(|error| format!("failed to read the thread's open journal rows: {error}"))?;
-    let open_total = store
+    let open_total = db
         .query_opt_i64(
-            format!("SELECT COUNT(*) FROM journal WHERE kind IN ({kinds}) AND resolved_at IS NULL"),
-            (),
+            format!("SELECT COUNT(*) FROM thread_journal WHERE thread_id = ?1 AND kind IN ({kinds}) AND resolved_at IS NULL"),
+            (thread_id.to_string(),),
         )
         .await
         .map_err(|error| format!("failed to count the thread's open journal rows: {error}"))?
         .unwrap_or(0) as usize;
-    let recent = store
+    let recent = db
         .query_all(
             format!(
-                "SELECT id, ts, kind, note, refs FROM journal
-                 WHERE kind NOT IN ({kinds})
+                "SELECT id, ts, kind, note, refs FROM thread_journal
+                 WHERE thread_id = ?1 AND kind NOT IN ({kinds})
                  ORDER BY id DESC LIMIT {RECENT_ROWS_READ}"
             ),
-            (),
+            (thread_id.to_string(),),
             journal_row,
         )
         .await
@@ -132,17 +134,20 @@ async fn read_store(
     Ok((intent, open, open_total, recent))
 }
 
-pub async fn read_headlines(store: &LocalDb) -> Result<(Vec<HeadlineRow>, usize), String> {
+pub async fn read_headlines(
+    db: &LocalDb,
+    thread_id: &str,
+) -> Result<(Vec<HeadlineRow>, usize), String> {
     const LIVE: &str = "until > strftime('%Y-%m-%dT%H:%M:%SZ','now')";
-    let rows = store
+    let rows = db
         .query_all(
             format!(
                 "SELECT id, line, ref,
                         CAST(strftime('%s', until) AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)
-                 FROM headlines WHERE {LIVE}
+                 FROM thread_headlines WHERE thread_id = ?1 AND {LIVE}
                  ORDER BY id DESC LIMIT {HEADLINES_READ}"
             ),
-            (),
+            (thread_id.to_string(),),
             |row| {
                 Ok(HeadlineRow {
                     id: row.i64(0)?,
@@ -154,8 +159,11 @@ pub async fn read_headlines(store: &LocalDb) -> Result<(Vec<HeadlineRow>, usize)
         )
         .await
         .map_err(|error| format!("failed to read the thread's headlines: {error}"))?;
-    let live = store
-        .query_opt_i64(format!("SELECT COUNT(*) FROM headlines WHERE {LIVE}"), ())
+    let live = db
+        .query_opt_i64(
+            format!("SELECT COUNT(*) FROM thread_headlines WHERE thread_id = ?1 AND {LIVE}"),
+            (thread_id.to_string(),),
+        )
         .await
         .map_err(|error| format!("failed to count the thread's headlines: {error}"))?
         .unwrap_or(0) as usize;
@@ -215,10 +223,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_store_read_takes_open_rows_newest_first_and_leaves_resolved_ones_out() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = cairn_core_base::threads::store::open_path(dir.path().join("record.db"))
-            .await
-            .unwrap();
+        let db = std::sync::Arc::new(cairn_core_base::storage::migrated_test_db("record.db").await);
+        let store = crate::threads::testing::seed_record(&db, "owner").await;
         store
             .execute_script(
                 "UPDATE intent SET current_intent = 'Ship it', working = 'Benchmarks' WHERE id = 1;
@@ -230,7 +236,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (intent, open, total, recent) = read_store(&store).await.unwrap();
+        let (intent, open, total, recent) = read_record(&db, "owner").await.unwrap();
         assert_eq!(
             intent,
             Intent {

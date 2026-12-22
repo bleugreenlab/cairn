@@ -164,6 +164,7 @@ enum HeadlineRequest {
 }
 
 async fn headline_request(
+    db: &cairn_core_base::storage::LocalDb,
     value: &serde_json::Value,
     home: &str,
     thread: Option<&SenderThread>,
@@ -198,14 +199,11 @@ async fn headline_request(
                 return Err(refusal());
             }
             let row_id = pk.parse::<i64>().map_err(|_| refusal())?;
-            let store = cairn_core_base::threads::store::open_existing(&thread.thread_id)
-                .await?
-                .ok_or_else(|| format!("{uri} names no headline: your thread has written none"))?;
-            let live = store
+            let live = db
                 .query_opt_i64(
-                    "SELECT COUNT(*) FROM headlines
-                      WHERE id = ?1 AND until > strftime('%Y-%m-%dT%H:%M:%SZ','now')",
-                    params![row_id],
+                    "SELECT COUNT(*) FROM thread_headlines
+                      WHERE thread_id = ?1 AND id = ?2 AND until > strftime('%Y-%m-%dT%H:%M:%SZ','now')",
+                    params![thread.thread_id.clone(), row_id],
                 )
                 .await
                 .map_err(|error| error.to_string())?
@@ -395,7 +393,9 @@ async fn send(
     let thread = sender_thread(orch, &agent.home).await?;
     let headline = match payload.get("headline") {
         None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(headline_request(value, &agent.home, thread.as_ref()).await?),
+        Some(value) => {
+            Some(headline_request(&orch.db.local, value, &agent.home, thread.as_ref()).await?)
+        }
     };
     let project_id = match &thread {
         Some(thread) => thread.project_id.clone(),
@@ -499,7 +499,7 @@ async fn claim_to_parent(
     let thread = sender_thread(orch, home).await?;
     let headline = match payload.get("headline") {
         None | Some(serde_json::Value::Null) => None,
-        Some(value) => Some(headline_request(value, home, thread.as_ref()).await?),
+        Some(value) => Some(headline_request(&orch.db.local, value, home, thread.as_ref()).await?),
     };
     if dry_run {
         return Ok(format!(
@@ -691,11 +691,11 @@ mod tests {
 
     const SETTINGS: &str = "channels:\n  app:\n    purpose: everything else\n  imessage:\n    enabled: true\n    to: '+15551234567'\n    purpose: blocking me or costing by the hour\n  telegram:\n    enabled: true\n    chatId: '-100'\n";
 
-    async fn orchestrator(name: &str) -> Orchestrator {
-        orchestrator_capturing(name).await.0
+    async fn orchestrator() -> Orchestrator {
+        orchestrator_capturing().await.0
     }
 
-    async fn orchestrator_capturing(name: &str) -> (Orchestrator, Arc<CapturingEmitter>) {
+    async fn orchestrator_capturing() -> (Orchestrator, Arc<CapturingEmitter>) {
         let general_id = format!("operator-general-{}", uuid::Uuid::new_v4());
         let other_id = format!("operator-other-{}", uuid::Uuid::new_v4());
         let emitter = Arc::new(CapturingEmitter::new());
@@ -718,10 +718,13 @@ mod tests {
             (general_id.as_str(), "r-live"),
             (other_id.as_str(), "r-other"),
         ] {
-            cairn_core_base::threads::store::use_test_path(
-                thread,
-                dir.join(format!("{name}-{thread}.db")),
-            );
+            local
+                .execute(
+                    "INSERT INTO thread_intent(thread_id, id) VALUES (?1, 1)",
+                    (thread,),
+                )
+                .await
+                .unwrap();
             let session = cairn_core::threads::ensure_thread_session(&local, thread)
                 .await
                 .unwrap();
@@ -857,7 +860,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_reads_its_channels_and_only_its_own_messages() {
-        let orch = orchestrator("render").await;
+        let orch = orchestrator().await;
         send(
             &orch,
             Some("r-live"),
@@ -889,7 +892,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_app_message_is_in_the_app_only_and_waits_only_with_a_default() {
-        let orch = orchestrator("app").await;
+        let orch = orchestrator().await;
         let plain = stored_id(
             &orch,
             &sent_id(
@@ -956,7 +959,7 @@ mod tests {
 
     #[tokio::test]
     async fn refusals_name_what_would_be_accepted() {
-        let orch = orchestrator("refusals").await;
+        let orch = orchestrator().await;
         let app = "cairn://channels/app";
         for (run, payload, _) in [
             (
@@ -1015,7 +1018,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_headline_is_linked_and_the_cursor_passing_it_sees_the_message() {
-        let orch = orchestrator("cursor").await;
+        let orch = orchestrator().await;
         let id = stored_id(
         &orch,
         &sent_id(
@@ -1039,10 +1042,12 @@ mod tests {
             message.headline.as_deref(),
             Some("cairn://p/prj/general/db/headlines/1")
         );
-        let store = cairn_core_base::threads::store::open_existing(&general_thread_id(&orch).await)
-            .await
-            .unwrap()
-            .unwrap();
+        let store = cairn_core::threads::db_store::ThreadStore::open(
+            &orch.db.local,
+            &general_thread_id(&orch).await,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             store
                 .query_opt_text("SELECT line FROM headlines WHERE id = 1", ())
@@ -1106,7 +1111,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_receipt_sees_the_message() {
-        let orch = orchestrator("receipt").await;
+        let orch = orchestrator().await;
         let id = stored_id(
         &orch,
         &sent_id(
@@ -1166,7 +1171,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_operator_opens_and_answers_through_the_door() {
-        let orch = orchestrator("door").await;
+        let orch = orchestrator().await;
         let id = stored_id(
         &orch,
         &sent_id(
@@ -1244,7 +1249,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_operator_read_writes_nothing_and_the_seen_write_records_it_once() {
-        let (orch, emitter) = orchestrator_capturing("pure-read").await;
+        let (orch, emitter) = orchestrator_capturing().await;
         let id = stored_id(
         &orch,
         &sent_id(
@@ -1348,7 +1353,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_with_no_run_holds_its_seen_notice_for_its_next_turn() {
-        let orch = orchestrator("seen-runless").await;
+        let orch = orchestrator().await;
         let local = &orch.db.local;
         local
             .execute_script(
@@ -1430,7 +1435,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_is_recorded_before_it_is_delivered() {
-        let orch = orchestrator("answer-order").await;
+        let orch = orchestrator().await;
         let id = stored_id(
         &orch,
         &sent_id(

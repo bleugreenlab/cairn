@@ -56,10 +56,6 @@ async fn fixture() -> Fixture {
     let intruder_run = unique_run("intruder");
     for (thread, run) in [(THREAD, run.as_str()), (INTRUDER, intruder_run.as_str())] {
         common::seed_authenticated_thread_run(&db, &project_id, thread, run).await;
-        cairn_core_base::threads::store::use_test_path(
-            &format!("thread-{run}"),
-            temp.path().join(format!("{run}.db")),
-        );
     }
     let events = Arc::new(CapturingEmitter::new());
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
@@ -1267,7 +1263,7 @@ async fn read_through(fixture: &Fixture, id: i64) {
 }
 
 async fn live_ids(fixture: &Fixture) -> Vec<i64> {
-    cairn_core_base::threads::store::open(&thread_id(fixture))
+    cairn_core::threads::db_store::ThreadStore::open(&fixture._db, &thread_id(fixture))
         .await
         .unwrap()
         .query_all(
@@ -1280,7 +1276,7 @@ async fn live_ids(fixture: &Fixture) -> Vec<i64> {
 }
 
 async fn store_text(fixture: &Fixture, sql: &str) -> String {
-    cairn_core_base::threads::store::open(&thread_id(fixture))
+    cairn_core::threads::db_store::ThreadStore::open(&fixture._db, &thread_id(fixture))
         .await
         .unwrap()
         .query_opt_text(sql, ())
@@ -1304,10 +1300,8 @@ fn seconds_from_now(stamp: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn an_append_past_the_cap_retires_the_oldest_read_headline_on_an_existing_store() {
+async fn an_append_past_the_cap_retires_the_oldest_read_headline() {
     let fixture = fixture().await;
-    let path = fixture._temp.path().join(format!("{}.db", fixture.run));
-    drop(cairn_core_base::threads::store::stage_store_for_test(&path, "0007").await);
     ten_headlines(&fixture).await;
     read_through(&fixture, 3).await;
 

@@ -6,28 +6,14 @@ use cairn_core_base::projects::export::export_project;
 use cairn_core_base::projects::thread_objects::decode_cell;
 use cairn_core_base::storage::{migrated_test_db, RowExt};
 use cairn_db::storage::history_pack::encode::stored_value;
-use cairn_db::storage::reclaim::{raise_sequence_sql, RowAddress};
 use serde_json::{json, Value as Json};
-use turso_ast::{Name, QualifiedName};
 
 use super::*;
 
+use super::restore::{restore_objects, ObjectSource, TableRows};
+use super::testing::ThreadSql;
+
 const STATIC_TABLES: [&str; 4] = ["projects", "threads", "thread_intent", "thread_journal"];
-
-#[derive(Clone)]
-struct Source {
-    object: Object,
-    thread: String,
-    logical: Stmt,
-    rows: Option<Rows>,
-}
-
-#[derive(Clone)]
-struct Rows {
-    columns: Vec<String>,
-    rows: Vec<(i64, Vec<Value>)>,
-    sequence: Option<i64>,
-}
 
 type StaticRows = Vec<(String, Vec<String>, Vec<Vec<Value>>)>;
 
@@ -63,7 +49,7 @@ fn strings(value: &Json) -> DbResult<Vec<String>> {
         .collect()
 }
 
-fn read_rows(dir: &Path, entry: &Json, n: i64) -> DbResult<Rows> {
+fn read_rows(dir: &Path, entry: &Json, n: i64) -> DbResult<TableRows> {
     let file = format!("thread_objects/{n}.jsonl");
     if entry["file"] != json!(file) {
         return Err(bad(format!("object {n} names a foreign row file")));
@@ -82,14 +68,14 @@ fn read_rows(dir: &Path, entry: &Json, n: i64) -> DbResult<Rows> {
             Ok((row["rowid"].as_i64().ok_or_else(|| bad("rowid"))?, values))
         })
         .collect::<DbResult<_>>()?;
-    Ok(Rows {
+    Ok(TableRows {
         columns,
         rows,
         sequence: entry["sequence"].as_i64(),
     })
 }
 
-fn load(dir: &Path) -> DbResult<(StaticRows, Vec<Source>)> {
+fn load(dir: &Path) -> DbResult<(StaticRows, Vec<ObjectSource>)> {
     let manifest: Json = serde_json::from_slice(
         &std::fs::read(dir.join("manifest.json")).map_err(|error| bad(error.to_string()))?,
     )
@@ -186,7 +172,7 @@ fn load(dir: &Path) -> DbResult<(StaticRows, Vec<Source>)> {
             _ if entry.get("file").is_some() => return Err(bad("rows of a non-table")),
             _ => None,
         };
-        sources.push(Source {
+        sources.push(ObjectSource {
             object: object.clone(),
             thread,
             logical,
@@ -196,84 +182,10 @@ fn load(dir: &Path) -> DbResult<(StaticRows, Vec<Source>)> {
     Ok((statics, sources))
 }
 
-fn placed(mut stmt: Stmt, object: &Object, objects: &[Object]) -> DbResult<Stmt> {
-    let quoted = |object: &Object| Name::from_string(sql_identifier(&object.physical_name()));
-    let header = QualifiedName::fullname(Name::exact("main".into()), quoted(object));
-    let attached = objects
-        .iter()
-        .find(|owner| Some(owner.n) == object.of_table);
-    match &mut stmt {
-        Stmt::CreateTable { tbl_name, .. } => *tbl_name = header,
-        Stmt::CreateView { view_name, .. } => *view_name = header,
-        Stmt::CreateIndex {
-            idx_name, tbl_name, ..
-        } => {
-            *idx_name = header;
-            *tbl_name = quoted(attached.ok_or_else(|| bad("attachment"))?);
-        }
-        Stmt::CreateTrigger {
-            trigger_name,
-            tbl_name,
-            ..
-        } => {
-            *trigger_name = header;
-            *tbl_name = QualifiedName::single(quoted(attached.ok_or_else(|| bad("attachment"))?));
-        }
-        _ => return Err(bad("schema")),
-    }
-    Ok(stmt)
-}
-
-async fn insert_rows(conn: &TrackedConnection, object: &Object, rows: Rows) -> DbResult<()> {
-    let table = object.physical_name();
-    let mut found = conn
-        .query(&format!("PRAGMA main.table_info({table})"), ())
-        .await?;
-    let mut shape = Vec::new();
-    while let Some(row) = found.next().await? {
-        shape.push((
-            row.text(1)?,
-            row.opt_text(2)?.unwrap_or_default(),
-            row.i64(5)?,
-        ));
-    }
-    drop(found);
-    if !shape.iter().map(|(name, _, _)| name).eq(&rows.columns) {
-        return Err(bad(format!("columns of {}", object.name)));
-    }
-    let address = RowAddress::of(&shape).ok_or_else(|| bad("rowid"))?;
-    let mut names: Vec<String> = rows
-        .columns
-        .iter()
-        .map(|name| sql_identifier(name))
-        .collect();
-    if !address.alias {
-        names.insert(0, address.column);
-    }
-    let sql = format!(
-        "INSERT INTO main.{table}({}) VALUES ({})",
-        names.join(", "),
-        vec!["?"; names.len()].join(", ")
-    );
-    for (rowid, mut values) in rows.rows {
-        if !address.alias {
-            values.insert(0, Value::Integer(rowid));
-        }
-        conn.execute(&sql, values).await?;
-    }
-    if let Some(sequence) = rows.sequence {
-        let mut raised = conn
-            .query(&raise_sequence_sql(&table, sequence), ())
-            .await?;
-        while raised.next().await?.is_some() {}
-    }
-    Ok(())
-}
-
 async fn restore(
     conn: &TrackedConnection,
     statics: StaticRows,
-    sources: Vec<Source>,
+    sources: Vec<ObjectSource>,
 ) -> DbResult<BTreeMap<i64, i64>> {
     conn.execute("PRAGMA defer_foreign_keys = ON", ()).await?;
     for (table, columns, rows) in statics {
@@ -286,49 +198,11 @@ async fn restore(
             conn.execute(&sql, values).await?;
         }
     }
-    let mut numbers = BTreeMap::new();
-    let mut fresh: BTreeMap<String, Vec<Object>> = BTreeMap::new();
-    for source in &sources {
-        let of_table = source.object.of_table.map(|owner| numbers[&owner]);
-        let object = allocate_object(
-            conn,
-            &source.thread,
-            &source.object.name,
-            source.object.kind,
-            of_table,
-        )
-        .await?;
-        numbers.insert(source.object.n, object.n);
-        fresh.entry(source.thread.clone()).or_default().push(object);
-    }
-    let mut loads: Vec<(Object, Rows)> = Vec::new();
-    // WHY: triggers come after every row is loaded, or restoring a row would fire them.
-    for stage in [
-        ObjectKind::Table,
-        ObjectKind::Index,
-        ObjectKind::View,
-        ObjectKind::Trigger,
-    ] {
-        if stage == ObjectKind::View {
-            for (object, rows) in loads.drain(..) {
-                insert_rows(conn, &object, rows).await?;
-            }
-        }
-        for source in sources.iter().filter(|source| source.object.kind == stage) {
-            let objects = &fresh[&source.thread];
-            let object = objects
-                .iter()
-                .find(|object| object.n == numbers[&source.object.n])
-                .ok_or_else(|| bad("allocation"))?;
-            let stmt = placed(source.logical.clone(), object, objects)?;
-            let sql = resolve::ddl::resolve_body(stmt, &source.thread, objects)?;
-            conn.execute(&sql, ()).await?;
-            if let Some(rows) = source.rows.clone() {
-                loads.push((object.clone(), rows));
-            }
-        }
-    }
-    Ok(numbers)
+    Ok(restore_objects(conn, &sources)
+        .await?
+        .into_iter()
+        .map(|(source, object)| (source, object.n))
+        .collect())
 }
 
 async fn replay(dir: &Path, db: &LocalDb) -> DbResult<BTreeMap<i64, i64>> {
@@ -416,8 +290,7 @@ async fn occupied_destination(name: &str) -> LocalDb {
 }
 
 async fn read(sql: &ThreadSql<'_>, owner: &str, query: &str) -> Vec<Vec<Value>> {
-    sql.reader(owner)
-        .execute(query, vec![])
+    sql.read(owner, query, vec![])
         .await
         .unwrap_or_else(|error| panic!("{error}: {query}"))
         .rows

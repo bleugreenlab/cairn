@@ -204,12 +204,13 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "Thread records in the application database",
             Reason::Derived,
             &[
-                t("thread_grant_writes", "One row per write a thread made through a table it was granted, with the grant, table, action and whether a row changed; nothing writes it any more, because each thread's own database records these.").text(),
+                t("thread_grant_writes", "One row per write a thread made through a table it was granted, with the grant, table, action and whether a row changed; written by threads/db_store in the same transaction as the granted write.").text(),
                 t("thread_headlines", "One row per headline a thread shows the operator, a short line with a canonical ref and an until time, at most ten live per thread; written through the thread db write path when the agent adds or retires one.").text(),
                 t("thread_intent", "One row per thread, its single current intent and working notes; written through the thread db write path when the thread's agent patches its intent.").text(),
                 t("thread_journal", "One row per journal entry a thread keeps (event, decision, lesson, watch, question or queue), with its note and resolution; written through the thread db write path when the agent appends or resolves an entry.").text(),
-                t("thread_object_drops", "One row per SQL object of a deleted project's threads that still has to be dropped, with its retired number and kind; written by the project deletion sweep and deleted when the object is dropped, right after the sweep or at the next boot.").secs(),
+                t("thread_object_drops", "One row per SQL object of a deleted thread that still has to be dropped, with its retired number and kind; written when a thread or its project is deleted, and deleted when the object is dropped, right after that or at the next boot.").secs(),
                 t("thread_objects", "One row per SQL object a thread has created in its own schema, a table, index, trigger or view; written by threads/namespace allocate, rename and retire when the thread's schema changes."),
+                t("thread_store_imports", "One row per thread whose own database file was copied into the shared tables, with the file's hash and each table's row count and digest; written once by threads/store_import at boot.").secs(),
             ],
         )
     },
@@ -983,13 +984,11 @@ mod tests {
 
     #[tokio::test]
     async fn thread_databases_yield_rows_only_for_addressable_tables() {
-        let dir = tempfile::tempdir().unwrap();
         let thread_id = "search-catalog-thread";
-        let path = dir.path().join("thread.db");
-        cairn_core_base::threads::store::use_test_path(thread_id, path.clone());
-        let store = cairn_core_base::threads::store::open_path(path)
-            .await
-            .unwrap();
+        let db = std::sync::Arc::new(
+            cairn_core_base::storage::migrated_test_db("search-catalog-thread.db").await,
+        );
+        let store = crate::threads::testing::seed_record(&db, thread_id).await;
         store
             .execute_script(
                 "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, note TEXT,
@@ -998,7 +997,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let source = crate::threads::search_rows::ThreadStoreRows;
+        let source = crate::threads::search_rows::ThreadStoreRows { db };
         let tables = source.tables(thread_id).await.unwrap();
         for starter in ["intent", "journal", "headlines"] {
             assert!(tables.iter().any(|table| table == starter), "{tables:?}");

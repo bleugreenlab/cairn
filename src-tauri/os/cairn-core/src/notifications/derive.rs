@@ -202,7 +202,7 @@ pub(super) async fn attach_headlines(
     if entries.is_empty() {
         return;
     }
-    let about = match crate::threads::headlines::by_ref_warm(db, &project.id, &project.key).await {
+    let about = match crate::threads::headlines::by_ref(db, &project.id, &project.key).await {
         Ok(about) if !about.is_empty() => about,
         Ok(_) => return,
         Err(error) => {
@@ -240,13 +240,14 @@ pub(super) async fn operator_messages(
                 default_text: message.default_text.clone().unwrap_or_default(),
             }),
         );
-        entry.headline = linked_headline(&message).await;
+        entry.headline = linked_headline(local, &message).await;
         entries.push(entry);
     }
     Ok(entries)
 }
 
 async fn linked_headline(
+    db: &LocalDb,
     message: &crate::operator::Message,
 ) -> Option<crate::threads::headlines::HeadlineAbout> {
     let (uri, thread_id, row_id) = (
@@ -254,12 +255,11 @@ async fn linked_headline(
         message.headline_thread_id.as_deref()?,
         message.headline_row_id?,
     );
-    let store = cairn_core_base::threads::store::open_existing(thread_id)
-        .await
-        .ok()
-        .flatten()?;
-    let line = store
-        .query_opt_text("SELECT line FROM headlines WHERE id = ?1", params![row_id])
+    let line = db
+        .query_opt_text(
+            "SELECT line FROM thread_headlines WHERE thread_id = ?1 AND id = ?2",
+            params![thread_id.to_string(), row_id],
+        )
         .await
         .ok()
         .flatten()?;

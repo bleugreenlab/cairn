@@ -164,9 +164,11 @@ fn rev_parse(repo: &str, spec: &str) -> Result<String, String> {
     }
 }
 
-fn index_at(path: &Path) -> SearchIndex {
+fn index_at(db: &Arc<LocalDb>, path: &Path) -> SearchIndex {
     let index = SearchIndex::open_or_create(path).unwrap();
-    index.set_thread_row_source(Arc::new(crate::threads::search_rows::ThreadStoreRows));
+    index.set_thread_row_source(Arc::new(crate::threads::search_rows::ThreadStoreRows {
+        db: db.clone(),
+    }));
     index
 }
 
@@ -206,12 +208,12 @@ fn latency_rows(index: &SearchIndex, when: &str) {
     }
 }
 
-async fn incremental(db: &LocalDb, index_path: &Path, config_dir: &Path) {
+async fn incremental(db: &Arc<LocalDb>, index_path: &Path, config_dir: &Path) {
     let metadata_path = PathBuf::from(format!("{}.db", index_path.display()));
     table_rows(db).await;
     println!("| index before | {} |", mib(dir_bytes(index_path)));
     println!("| metadata before | {} |", mib(dir_bytes(&metadata_path)));
-    let index = index_at(index_path);
+    let index = index_at(db, index_path);
     latency_rows(&index, "before");
 
     super::register(&index);
@@ -419,8 +421,8 @@ async fn supply_requests(db: &LocalDb) -> usize {
     supplied
 }
 
-async fn rebuild_with_every_source(db: &LocalDb, index_path: &Path, config_dir: &Path) {
-    let index = index_at(index_path);
+async fn rebuild_with_every_source(db: &Arc<LocalDb>, index_path: &Path, config_dir: &Path) {
+    let index = index_at(db, index_path);
     super::register(&index);
     index.add_external_source(Arc::new(super::files::ProjectFiles::new(
         config_dir.to_path_buf(),
@@ -457,11 +459,11 @@ async fn measure_search_sources_on_a_copy() {
     let index_path = env_path("CAIRN_SEARCH_MEASURE_INDEX");
     let config_dir = env_path("CAIRN_SEARCH_MEASURE_CONFIG");
     let phase = std::env::var("CAIRN_SEARCH_MEASURE_PHASE").unwrap_or_default();
-    let db = open_clone().await;
+    let db = Arc::new(open_clone().await);
     match phase.as_str() {
         "incremental" => incremental(&db, &index_path, &config_dir).await,
         "rebuild-baseline" => {
-            let index = index_at(&index_path);
+            let index = index_at(&db, &index_path);
             // WHY: Use the same binary without external sources to isolate the cost of registering them.
             rebuild_row(&index, &db, "rebuild, records only (control)").await;
             println!("| index after rebuild | {} |", mib(dir_bytes(&index_path)));

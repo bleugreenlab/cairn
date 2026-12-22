@@ -6,6 +6,7 @@ use cairn_core::internal::resource_support::sql_values::{
     maintenance_interruption, maintenance_retry_note, read_sql_rows_window, TypedSqlError,
     TypedSqlErrorKind, TypedSqlRead, TypedSqlRows,
 };
+use cairn_core::threads::namespace::SqlSource;
 use cairn_core_base::storage::DbError;
 use cairn_uri::CairnResource;
 
@@ -26,18 +27,13 @@ pub(crate) async fn read_typed_sql(
     let resolved = super::resolve_read_target(orch, request, target)
         .await
         .map_err(TypedSqlError::refused)?;
-    let (db, database) = match resolved.resource {
-        CairnResource::Db => (orch.db.local.clone(), "cairn://db".to_string()),
+    let (db, database): (Box<dyn SqlSource>, String) = match resolved.resource {
+        CairnResource::Db => (Box::new(orch.db.local.clone()), "cairn://db".to_string()),
         CairnResource::ThreadDb { project, home } => {
             sql_policy::refuse_retired_rulings(&read.sql).map_err(TypedSqlError::refused)?;
             let database = format!("{}/db", cairn_uri::build_thread_uri(&project, &home));
             match super::open_thread_store(orch, &project, &home).await {
-                Ok(Some(db)) => (db, database),
-                Ok(None) => {
-                    return Err(TypedSqlError::refused(format!(
-                        "{database} has not been created yet; write CREATE TABLE SQL to it first"
-                    )))
-                }
+                Ok(store) => (Box::new(store), database),
                 Err(error) => return Err(TypedSqlError::refused(error)),
             }
         }
@@ -66,7 +62,7 @@ pub(crate) async fn read_typed_sql(
     .await;
     let window = read.window();
     let started = std::time::Instant::now();
-    let outcome = read_sql_rows_window(&db, ad_hoc, &read.sql, window).await;
+    let outcome = read_sql_rows_window(db.as_ref(), ad_hoc, &read.sql, window).await;
     let page = match outcome {
         Ok(page) => page,
         Err(DbError::ReadBoundExceeded { bound, elapsed, .. }) => {

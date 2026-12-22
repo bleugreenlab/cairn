@@ -16,10 +16,6 @@ async fn fixture() -> (
     let (temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     common::seed_authenticated_thread_run(&db, &format!("project-{PROJECT}"), PLACEHOLDER, &run)
         .await;
-    cairn_core_base::threads::store::use_test_path(
-        &format!("thread-{run}"),
-        temp.path().join("thread-store.db"),
-    );
     (temp, db, orch, run)
 }
 
@@ -57,9 +53,9 @@ async fn thread_name(db: &LocalDb) -> String {
     .unwrap()
 }
 
-async fn written_intent(run: &str) -> Option<String> {
+async fn written_intent(db: &std::sync::Arc<LocalDb>, run: &str) -> Option<String> {
     let thread_id = format!("thread-{run}");
-    let store = cairn_core_base::threads::store::open(&thread_id)
+    let store = cairn_core::threads::db_store::ThreadStore::open(db, &thread_id)
         .await
         .unwrap();
     store
@@ -99,7 +95,7 @@ async fn a_thread_renames_itself_and_writes_its_intent_in_one_batch() {
 
     assert_eq!(thread_name(&db).await, "execution");
     assert_eq!(
-        written_intent(&run).await.as_deref(),
+        written_intent(&db, &run).await.as_deref(),
         Some("Placing work on machines.")
     );
 }
@@ -121,7 +117,7 @@ async fn an_item_that_resolves_through_a_failed_rename_names_the_rename() {
         "a refused rename leaves the thread where it was"
     );
     assert_eq!(
-        written_intent(&run).await,
+        written_intent(&db, &run).await,
         None,
         "the dependent item wrote nothing"
     );

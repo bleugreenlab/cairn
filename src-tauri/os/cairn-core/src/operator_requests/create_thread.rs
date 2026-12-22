@@ -577,9 +577,6 @@ async fn birth(
         .await
         .map_err(|error| NotBorn::Retry(error.to_string()))?;
     let id = acceptance.attempt_id.clone();
-    let store_path = crate::threads::crud::prepare_store(&db, &id)
-        .await
-        .map_err(|error| NotBorn::Retry(error.to_string()))?;
     let request_id = acceptance
         .request_ids
         .first()
@@ -646,13 +643,8 @@ async fn birth(
             super::delivery::kick();
             Ok(())
         }
-        Err(error) => {
-            crate::threads::crud::discard_store(&id, &store_path).await;
-            Err(match error {
-                DbError::Row(why) => NotBorn::Unavailable(why),
-                other => NotBorn::Retry(other.to_string()),
-            })
-        }
+        Err(DbError::Row(why)) => Err(NotBorn::Unavailable(why)),
+        Err(other) => Err(NotBorn::Retry(other.to_string())),
     }
 }
 

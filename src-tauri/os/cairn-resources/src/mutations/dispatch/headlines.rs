@@ -60,26 +60,27 @@ struct LiveLine {
     line: String,
 }
 
-async fn live_lines(thread_id: &str) -> Result<Vec<LiveLine>, String> {
-    cairn_core_base::threads::store::open(thread_id)
-        .await?
-        .query_all(
-            format!("SELECT id, line FROM headlines WHERE until > {NOW_SQL} ORDER BY id"),
-            (),
-            |row| {
-                Ok(LiveLine {
-                    id: row.i64(0)?,
-                    line: row.text(1)?,
-                })
-            },
+async fn live_lines(db: &LocalDb, thread_id: &str) -> Result<Vec<LiveLine>, String> {
+    db.query_all(
+        format!(
+            "SELECT id, line FROM thread_headlines
+                  WHERE thread_id = ?1 AND until > {NOW_SQL} ORDER BY id"
+        ),
+        (thread_id.to_string(),),
+        |row| {
+            Ok(LiveLine {
+                id: row.i64(0)?,
+                line: row.text(1)?,
+            })
+        },
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "failed to read the live headlines: {}",
+            cairn_core_base::threads::store::sanitize_error(error)
         )
-        .await
-        .map_err(|error| {
-            format!(
-                "failed to read the live headlines: {}",
-                cairn_core_base::threads::store::sanitize_error(error)
-            )
-        })
+    })
 }
 
 #[derive(Default)]
@@ -102,7 +103,7 @@ pub(super) async fn make_room(
             "at most {LIVE_CAP} headlines are live, so an append of {adding} cannot fit; append the {LIVE_CAP} that matter most"
         ));
     }
-    let live = live_lines(&scope.thread_id).await?;
+    let live = live_lines(main, &scope.thread_id).await?;
     let excess = (live.len() + adding).saturating_sub(LIVE_CAP);
     let Some(oldest) = live.first().filter(|_| excess > 0) else {
         return Ok(room);
@@ -285,6 +286,7 @@ pub(super) fn retired_line(stamp: &str) -> String {
 }
 
 pub(super) async fn still_live(
+    db: &LocalDb,
     thread_id: &str,
     row_uri: &str,
     pk: &str,
@@ -300,12 +302,12 @@ pub(super) async fn still_live(
         return None;
     }
     let id: i64 = pk.parse().ok()?;
-    let was_live = cairn_core_base::threads::store::open(thread_id)
-        .await
-        .ok()?
+    let was_live = db
         .query_opt_i64(
-            format!("SELECT until > {NOW_SQL} FROM headlines WHERE id = ?1"),
-            cairn_db::turso::params![id],
+            format!(
+                "SELECT until > {NOW_SQL} FROM thread_headlines WHERE thread_id = ?1 AND id = ?2"
+            ),
+            cairn_db::turso::params![thread_id.to_string(), id],
         )
         .await
         .ok()

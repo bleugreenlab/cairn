@@ -109,7 +109,7 @@ pub(super) fn seen(through: i64) -> ChangeItem {
 }
 
 async fn live_ids(tree: &Tree) -> Vec<i64> {
-    cairn_core_base::threads::store::open(&tree.child_id)
+    cairn_core::threads::db_store::ThreadStore::open(&tree.orch.db.local, &tree.child_id)
         .await
         .unwrap()
         .query_all(

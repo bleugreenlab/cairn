@@ -1,10 +1,9 @@
-use super::db_schema::{quote_identifier, USER_TABLE_PREDICATE};
+use super::db_schema::quote_identifier;
 use crate::storage::{db_set_paths, LocalDb, MigrationRunner, RowExt};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::UNIX_EPOCH,
 };
 use tokio::sync::RwLock;
 
@@ -40,13 +39,6 @@ fn cache() -> &'static RwLock<HashMap<PathBuf, Arc<LocalDb>>> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThreadDbCensus {
-    pub tables: Vec<(String, i64)>,
-    pub bytes: u64,
-    pub last_write: Option<i64>,
-}
-
 pub async fn open(thread_id: &str) -> Result<Arc<LocalDb>, String> {
     validate_thread_id(thread_id)?;
     let path = store_path(thread_id);
@@ -61,15 +53,6 @@ pub async fn open(thread_id: &str) -> Result<Arc<LocalDb>, String> {
     }
 
     open_path(path).await
-}
-
-pub async fn open_existing(thread_id: &str) -> Result<Option<Arc<LocalDb>>, String> {
-    validate_thread_id(thread_id)?;
-    let path = store_path(thread_id);
-    if !path.is_file() {
-        return Ok(None);
-    }
-    open_path(path).await.map(Some)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -133,11 +116,6 @@ fn collect_existing_stores(root: &Path) -> std::io::Result<Vec<ExistingStore>> {
 
 pub async fn open_cached_path(path: &Path) -> Option<Arc<LocalDb>> {
     cache().read().await.get(path).cloned()
-}
-
-pub async fn open_cached(thread_id: &str) -> Option<Arc<LocalDb>> {
-    validate_thread_id(thread_id).ok()?;
-    open_cached_path(&store_path(thread_id)).await
 }
 
 pub async fn lock_store_opens() -> tokio::sync::MutexGuard<'static, ()> {
@@ -297,7 +275,10 @@ fn rulings_imported(path: &Path) -> bool {
         .contains(path)
 }
 
-async fn unimported_rulings(db: &LocalDb, path: &Path) -> crate::storage::DbResult<Option<i64>> {
+pub async fn unimported_rulings(
+    db: &LocalDb,
+    path: &Path,
+) -> crate::storage::DbResult<Option<i64>> {
     if rulings_imported(path) {
         return Ok(None);
     }
@@ -437,51 +418,21 @@ pub async fn stage_store_for_test(path: &Path, through: &str) -> LocalDb {
     db
 }
 
-pub async fn census(thread_id: &str) -> Option<ThreadDbCensus> {
-    let db = open_existing(thread_id).await.ok().flatten()?;
-    let tables = db
-        .read(|conn| {
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        &format!(
-                            "SELECT name FROM sqlite_schema WHERE {USER_TABLE_PREDICATE} ORDER BY name"
-                        ),
-                        (),
-                    )
-                    .await?;
-                let mut names = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    names.push(row.get::<String>(0)?);
-                }
-                let mut tables = Vec::with_capacity(names.len());
-                for name in names {
-                    let sql = format!("SELECT COUNT(*) FROM {}", quote_identifier(&name));
-                    let mut count_rows = conn.query(&sql, ()).await?;
-                    let count = count_rows.next().await?.expect("COUNT always returns a row").get(0)?;
-                    tables.push((name, count));
-                }
-                Ok(tables)
-            })
-        })
-        .await
-        .ok()?;
-    let metadata = std::fs::metadata(db.path()).ok()?;
-    Some(ThreadDbCensus {
-        tables,
-        bytes: metadata.len(),
-        last_write: metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs() as i64),
-    })
-}
-
 pub async fn remove(thread_id: &str) -> Result<(), String> {
     validate_thread_id(thread_id)?;
     let path = store_path(thread_id);
-    remove_path(&path).await
+    remove_path(&path).await?;
+    remove_path(&imported_path(&path)).await
+}
+
+pub fn imported_path(path: &Path) -> PathBuf {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(".imported");
+    PathBuf::from(aside)
+}
+
+pub async fn close_path(path: &Path) {
+    cache().write().await.remove(path);
 }
 
 pub async fn remove_path(path: &Path) -> Result<(), String> {
@@ -496,7 +447,7 @@ pub async fn remove_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn sidecar_paths(path: &Path) -> [PathBuf; 4] {
+pub fn sidecar_paths(path: &Path) -> [PathBuf; 4] {
     let [main, wal, log] = db_set_paths(path);
     let mut shm = path.as_os_str().to_owned();
     shm.push("-shm");
@@ -952,7 +903,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn opening_a_preexisting_store_installs_app_schema_and_hides_it_from_census() {
+    async fn opening_a_preexisting_store_installs_app_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("thread.db");
         let preexisting = LocalDb::open(&path).await.unwrap();
@@ -964,8 +915,6 @@ mod tests {
             .unwrap();
         drop(preexisting);
 
-        let thread_id = "census-preexisting";
-        use_test_path(thread_id, path.clone());
         let db = open_path(path).await.unwrap();
         let names = db
             .read(|conn| {
@@ -995,9 +944,6 @@ mod tests {
         assert!(names
             .iter()
             .any(|name| name == "__turso_internal_mvcc_meta"));
-
-        let census = census(thread_id).await.unwrap();
-        assert_eq!(census.tables, [("xcairn_notes".to_string(), 1)]);
     }
 
     #[test]

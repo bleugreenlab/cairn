@@ -17,6 +17,16 @@ const TABLE_LIST: &[&str] = &["schema", "name", "type", "ncol", "wr", "strict"];
 const TABLE_INFO: &[&str] = &["cid", "name", "type", "notnull", "dflt_value", "pk"];
 const INDEX_LIST: &[&str] = &["seq", "name", "unique", "origin", "partial"];
 const INDEX_INFO: &[&str] = &["seqno", "cid", "name"];
+const FOREIGN_KEY_LIST: &[&str] = &[
+    "id",
+    "seq",
+    "table",
+    "from",
+    "to",
+    "on_update",
+    "on_delete",
+    "match",
+];
 
 type Rows = Vec<Vec<Value>>;
 
@@ -53,7 +63,7 @@ pub(super) fn empty_schema_projection() -> DbResult<Select> {
     project(SCHEMA, Vec::new())
 }
 
-fn project(columns: &[&str], rows: Rows) -> DbResult<Select> {
+pub(super) fn project(columns: &[&str], rows: Rows) -> DbResult<Select> {
     let rows = rows
         .into_iter()
         .map(|row| {
@@ -346,6 +356,7 @@ enum EnginePragma {
     TableInfo,
     IndexList,
     IndexInfo,
+    ForeignKeyList,
 }
 
 async fn engine_shape(
@@ -358,6 +369,7 @@ async fn engine_shape(
         EnginePragma::TableInfo => ("table_info", TABLE_INFO),
         EnginePragma::IndexList => ("index_list", INDEX_LIST),
         EnginePragma::IndexInfo => ("index_info", INDEX_INFO),
+        EnginePragma::ForeignKeyList => ("foreign_key_list", FOREIGN_KEY_LIST),
     };
     // WHY: direct PRAGMA cannot bind this argument; only a resolved physical name may reach it.
     let ident = physical.replace('"', "\"\"");
@@ -382,7 +394,7 @@ struct Index {
     row: Vec<Value>,
 }
 
-fn autoindex_suffix<'a>(index: &'a str, table: &str) -> Option<&'a str> {
+pub(super) fn autoindex_suffix<'a>(index: &'a str, table: &str) -> Option<&'a str> {
     let suffix = index
         .strip_prefix("sqlite_autoindex_")?
         .strip_prefix(table)?
@@ -551,6 +563,28 @@ pub(super) async fn pragma(
         ReadPragma::IndexInfo(name) => (INDEX_INFO, index_info(conn, objects, name).await?),
     };
     project(columns, rows)
+}
+
+pub(super) async fn foreign_key_list(
+    conn: &TrackedConnection,
+    objects: &[Object],
+    name: &str,
+) -> DbResult<Select> {
+    let mut rows = Vec::new();
+    if let Some(table @ Table::Owned(_)) = table(name, objects) {
+        rows = engine_shape(conn, EnginePragma::ForeignKeyList, &table.physical()).await?;
+        for row in &mut rows {
+            let Value::Text(parent) = &row[2] else {
+                return Err(invalid());
+            };
+            let parent = objects
+                .iter()
+                .find(|object| object.physical_name().eq_ignore_ascii_case(parent))
+                .ok_or_else(invalid)?;
+            row[2] = text(&parent.name);
+        }
+    }
+    project(FOREIGN_KEY_LIST, rows)
 }
 
 async fn index_info(conn: &TrackedConnection, objects: &[Object], name: &str) -> DbResult<Rows> {

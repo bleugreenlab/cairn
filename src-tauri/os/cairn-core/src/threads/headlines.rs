@@ -286,7 +286,7 @@ pub async fn mark_seen_with_appearance(
             return Err(OPERATOR_ONLY_REFUSAL.to_string())
         }
     }
-    let through = clamp_through(thread_id, through).await?;
+    let through = clamp_through(db, thread_id, through).await?;
     if through < 1 {
         return Ok(SeenOutcome {
             moved: false,
@@ -335,20 +335,28 @@ pub async fn mark_seen_with_appearance(
     })
 }
 
-async fn clamp_through(thread_id: &str, through: i64) -> Result<i64, String> {
+pub(super) async fn newest(
+    db: &LocalDb,
+    thread_id: &str,
+) -> cairn_core_base::storage::DbResult<i64> {
+    Ok(db
+        .query_opt_i64(
+            "SELECT MAX(id) FROM thread_headlines WHERE thread_id = ?1",
+            (thread_id.to_string(),),
+        )
+        .await?
+        .unwrap_or(0))
+}
+
+async fn clamp_through(db: &LocalDb, thread_id: &str, through: i64) -> Result<i64, String> {
     if through < 1 {
         return Err(format!(
             "seen.through must be a headline id (1 or more), not {through}"
         ));
     }
-    let newest = match cairn_core_base::threads::store::open_existing(thread_id).await? {
-        Some(store) => store
-            .query_opt_i64("SELECT MAX(id) FROM headlines", ())
-            .await
-            .map_err(|error| format!("failed to read the thread's headlines: {error}"))?
-            .unwrap_or(0),
-        None => 0,
-    };
+    let newest = newest(db, thread_id)
+        .await
+        .map_err(|error| format!("failed to read the thread's headlines: {error}"))?;
     Ok(through.min(newest))
 }
 
@@ -359,7 +367,7 @@ pub async fn mark_parent_seen(
     through: i64,
     now: i64,
 ) -> Result<SeenOutcome, String> {
-    let through = clamp_through(child_thread_id, through).await?;
+    let through = clamp_through(db, child_thread_id, through).await?;
     if through < 1 {
         return Ok(SeenOutcome {
             moved: false,
@@ -434,75 +442,54 @@ pub async fn merged(
     project_id: &str,
     filter: &HeadlineFilter,
 ) -> Result<MergedHeadlines, String> {
-    merged_from(db, project_id, filter, StoreOpen::Any).await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StoreOpen {
-    Any,
-    Warm,
-}
-
-async fn merged_from(
-    db: &LocalDb,
-    project_id: &str,
-    filter: &HeadlineFilter,
-    open: StoreOpen,
-) -> Result<MergedHeadlines, String> {
-    let threads: Vec<(String, String)> = db
+    let wanted = |name: &str| filter.thread.as_deref().is_none_or(|thread| thread == name);
+    let mut lines: Vec<MergedHeadline> = db
         .query_all(
-            "SELECT id, name FROM threads
-              WHERE project_id = ?1 AND status = 'active' AND parent_thread_id IS NULL
-              ORDER BY name",
+            format!(
+                "SELECT t.name, t.id, h.id, h.line, h.ref, h.ts, h.until,
+                        h.id <= COALESCE(c.seen_through_id, 0)
+                   FROM threads t
+                   JOIN thread_headlines h ON h.thread_id = t.id AND h.{LIVE}
+                   LEFT JOIN headline_read_cursors c ON c.thread_id = t.id AND c.reader = ?2
+                  WHERE t.project_id = ?1 AND t.status = 'active' AND t.parent_thread_id IS NULL"
+            ),
+            params![project_id.to_string(), OPERATOR_READER],
+            |row| {
+                Ok(MergedHeadline {
+                    thread: row.text(0)?,
+                    thread_id: row.text(1)?,
+                    id: row.i64(2)?,
+                    line: row.text(3)?,
+                    link: row.text(4)?,
+                    ts: row.text(5)?,
+                    until: row.text(6)?,
+                    seen: row.i64(7)? != 0,
+                })
+            },
+        )
+        .await
+        .map_err(|error| format!("failed to read the project's headlines: {error}"))?;
+    lines.retain(|line| wanted(&line.thread));
+    let mut errors: Vec<String> = db
+        .query_all(
+            "SELECT t.name, t.id FROM threads t
+              WHERE t.project_id = ?1 AND t.status = 'active' AND t.parent_thread_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM thread_intent i WHERE i.thread_id = t.id AND i.id = 1)
+              ORDER BY t.name",
             params![project_id.to_string()],
             |row| Ok((row.text(0)?, row.text(1)?)),
         )
         .await
         .map_err(|error| format!("failed to list the project's threads: {error}"))?
         .into_iter()
-        .filter(|(_, name)| filter.thread.as_ref().is_none_or(|wanted| wanted == name))
+        .filter(|(name, _)| wanted(name))
+        .map(|(name, id)| {
+            let why = super::store_import::held_reason(&id)
+                .unwrap_or_else(|| "it has no record in the database".to_string());
+            format!("{name}: its headlines are not in the database yet: {why}")
+        })
         .collect();
-    let cursors: HashMap<String, i64> = db
-        .query_all(
-            "SELECT c.thread_id, c.seen_through_id
-               FROM threads t
-               JOIN headline_read_cursors c ON c.reader = ?2 AND c.thread_id = t.id
-              WHERE t.project_id = ?1",
-            params![project_id.to_string(), OPERATOR_READER],
-            |row| Ok((row.text(0)?, row.i64(1)?)),
-        )
-        .await
-        .map_err(|error| format!("failed to read the headline cursors: {error}"))?
-        .into_iter()
-        .collect();
-
-    let reads = threads.into_iter().map(|(thread_id, name)| async move {
-        let lines = live_lines(&thread_id, open).await;
-        (thread_id, name, lines)
-    });
-    let mut lines = Vec::new();
-    let mut errors = Vec::new();
-    for (thread_id, name, read) in futures_util::future::join_all(reads).await {
-        let through = cursors.get(&thread_id).copied().unwrap_or(0);
-        match read {
-            Ok(rows) => {
-                lines.extend(
-                    rows.into_iter()
-                        .map(|(id, line, link, ts, until)| MergedHeadline {
-                            thread: name.clone(),
-                            thread_id: thread_id.clone(),
-                            id,
-                            line,
-                            link,
-                            ts,
-                            until,
-                            seen: id <= through,
-                        }),
-                )
-            }
-            Err(error) => errors.push(format!("{name}: {error}")),
-        }
-    }
+    errors.dedup();
     if filter.unseen_only {
         lines.retain(|line| !line.seen);
     }
@@ -549,24 +536,7 @@ pub async fn by_ref(
     project_id: &str,
     project_key: &str,
 ) -> Result<HashMap<String, HeadlineAbout>, String> {
-    by_ref_from(db, project_id, project_key, StoreOpen::Any).await
-}
-
-pub async fn by_ref_warm(
-    db: &LocalDb,
-    project_id: &str,
-    project_key: &str,
-) -> Result<HashMap<String, HeadlineAbout>, String> {
-    by_ref_from(db, project_id, project_key, StoreOpen::Warm).await
-}
-
-async fn by_ref_from(
-    db: &LocalDb,
-    project_id: &str,
-    project_key: &str,
-    open: StoreOpen,
-) -> Result<HashMap<String, HeadlineAbout>, String> {
-    let merged = merged_from(db, project_id, &HeadlineFilter::default(), open).await?;
+    let merged = merged(db, project_id, &HeadlineFilter::default()).await?;
     for error in &merged.errors {
         log::warn!("headlines for {project_key} missing a thread: {error}");
     }
@@ -591,47 +561,38 @@ async fn by_ref_from(
         .collect())
 }
 
-pub async fn warm_stores(dbs: Vec<std::sync::Arc<LocalDb>>) {
-    let started = std::time::Instant::now();
-    let mut opened = 0usize;
-    let mut projects = std::collections::BTreeSet::new();
-    for db in dbs {
-        let threads = match db
-            .query_all(
-                "SELECT id, project_id FROM threads WHERE status = 'active'",
-                (),
-                |row| Ok((row.text(0)?, row.text(1)?)),
-            )
-            .await
-        {
-            Ok(threads) => threads,
-            Err(error) => {
-                log::warn!("headline store warm-up could not list threads: {error}");
-                continue;
-            }
-        };
-        for (id, project_id) in threads {
-            match cairn_core_base::threads::store::open_existing(&id).await {
-                Ok(Some(_)) => {
-                    opened += 1;
-                    rearm_thread(&id, &project_id).await;
-                    projects.insert(project_id);
-                }
-                Ok(None) => {}
-                Err(error) => log::warn!("headline store warm-up skipped thread {id}: {error}"),
-            }
+pub async fn arm_expiries(db: &LocalDb) {
+    let threads = db
+        .query_all(
+            format!(
+                "SELECT t.id, t.project_id,
+                        (SELECT MIN(h.until) FROM thread_headlines h
+                          WHERE h.thread_id = t.id AND h.{LIVE})
+                   FROM threads t WHERE t.status = 'active'"
+            ),
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+        )
+        .await;
+    let threads = match threads {
+        Ok(threads) => threads,
+        Err(error) => {
+            log::warn!("headline expiries could not be armed at boot: {error}");
+            return;
         }
+    };
+    let mut projects = std::collections::BTreeSet::new();
+    for (thread_id, project_id, until) in threads {
+        arm(&thread_id, &project_id, until.as_deref());
+        projects.insert(project_id);
     }
+    crate::execution::gates::sweep::notify_gate_evidence_changed();
     for project_id in &projects {
         crate::orchestrator::stored_status_announcements::announce(
             cairn_db::stored_status::projection::OPERATOR_NOTIFICATIONS,
             project_id,
         );
     }
-    log::info!(
-        "thread stores warmed for headlines; stores={opened}; duration_ms={}",
-        started.elapsed().as_millis()
-    );
 }
 
 static NEXT_EXPIRY: std::sync::Mutex<std::collections::BTreeMap<String, (String, i64)>> =
@@ -644,28 +605,31 @@ fn next_expiry() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<St
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-pub(crate) async fn rearm_thread(thread_id: &str, project_id: &str) {
-    let earliest = match cairn_core_base::threads::store::open_existing(thread_id).await {
-        Ok(Some(store)) => store
-            .query_opt_text(format!("SELECT MIN(until) FROM headlines WHERE {LIVE}"), ())
-            .await
-            .ok()
-            .flatten()
-            .and_then(|until| chrono::DateTime::parse_from_rfc3339(&until).ok())
-            .map(|until| until.timestamp()),
-        _ => None,
-    };
-    {
-        let mut armed = next_expiry();
-        match earliest {
-            Some(at) => {
-                armed.insert(thread_id.to_string(), (project_id.to_string(), at));
-            }
-            None => {
-                armed.remove(thread_id);
-            }
+fn arm(thread_id: &str, project_id: &str, until: Option<&str>) {
+    let at = until
+        .and_then(|until| chrono::DateTime::parse_from_rfc3339(until).ok())
+        .map(|until| until.timestamp());
+    let mut armed = next_expiry();
+    match at {
+        Some(at) => {
+            armed.insert(thread_id.to_string(), (project_id.to_string(), at));
+        }
+        None => {
+            armed.remove(thread_id);
         }
     }
+}
+
+pub(crate) async fn rearm_thread(db: &LocalDb, thread_id: &str, project_id: &str) {
+    let earliest = db
+        .query_opt_text(
+            format!("SELECT MIN(until) FROM thread_headlines WHERE thread_id = ?1 AND {LIVE}"),
+            (thread_id.to_string(),),
+        )
+        .await
+        .ok()
+        .flatten();
+    arm(thread_id, project_id, earliest.as_deref());
     crate::execution::gates::sweep::notify_gate_evidence_changed();
 }
 
@@ -677,7 +641,7 @@ pub(crate) fn next_expiry_after(now: i64) -> Option<i64> {
         .min()
 }
 
-pub(crate) async fn announce_expired(now: i64) {
+pub(crate) async fn announce_expired(db: &LocalDb, now: i64) {
     let due: Vec<(String, String)> = next_expiry()
         .iter()
         .filter(|(_, (_, at))| *at <= now)
@@ -692,36 +656,8 @@ pub(crate) async fn announce_expired(now: i64) {
         );
     }
     for (thread_id, project_id) in &due {
-        rearm_thread(thread_id, project_id).await;
+        rearm_thread(db, thread_id, project_id).await;
     }
-}
-
-type LiveRow = (i64, String, String, String, String);
-
-async fn live_lines(thread_id: &str, open: StoreOpen) -> Result<Vec<LiveRow>, String> {
-    let store = match open {
-        StoreOpen::Any => cairn_core_base::threads::store::open_existing(thread_id).await?,
-        StoreOpen::Warm => cairn_core_base::threads::store::open_cached(thread_id).await,
-    };
-    let Some(store) = store else {
-        return Ok(Vec::new());
-    };
-    store
-        .query_all(
-            format!("SELECT id, line, ref, ts, until FROM headlines WHERE {LIVE} ORDER BY id DESC"),
-            (),
-            |row| {
-                Ok((
-                    row.i64(0)?,
-                    row.text(1)?,
-                    row.text(2)?,
-                    row.text(3)?,
-                    row.text(4)?,
-                ))
-            },
-        )
-        .await
-        .map_err(|error| format!("failed to read headlines: {error}"))
 }
 
 #[cfg(test)]

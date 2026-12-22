@@ -11,27 +11,8 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
     use cairn_core_base::storage::SearchIndex;
 
     let thread_id = format!("condition-integration-{}", uuid::Uuid::new_v4());
-    let thread_store = tempfile::tempdir().unwrap();
-    cairn_core_base::threads::store::use_test_path(
-        &thread_id,
-        thread_store.path().join("thread.db"),
-    );
-    cairn_core_base::threads::store::open(&thread_id)
-        .await
-        .unwrap()
-        .exclusive(|conn| {
-            Box::pin(async move {
-                conn.execute(
-                    "CREATE TABLE findings(id INTEGER PRIMARY KEY, ready INTEGER)",
-                    (),
-                )
-                .await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-    let local = cairn_core_base::storage::migrated_test_db("wake-condition-integration.db").await;
+    let local =
+        Arc::new(cairn_core_base::storage::migrated_test_db("wake-condition-integration.db").await);
     local
         .execute_script(format!(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -40,6 +21,14 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
          INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
            VALUES('{thread_id}','p','general','active','none',1,1);"
         ))
+        .await
+        .unwrap();
+    cairn_core::threads::testing::seed_record(&local, &thread_id)
+        .await
+        .execute(
+            "CREATE TABLE findings(id INTEGER PRIMARY KEY, ready INTEGER)",
+            (),
+        )
         .await
         .unwrap();
     let job_id = local
@@ -76,7 +65,7 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
 
     let search =
         Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
-    let db = Arc::new(DbState::new(Arc::new(local), search));
+    let db = Arc::new(DbState::new(local, search));
     let worktree = tempfile::tempdir().unwrap();
     let orch = OrchestratorBuilder::new(
         db.clone(),
@@ -132,7 +121,4 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
         .pop()
         .unwrap();
     assert_eq!(condition.last_outcome.as_deref(), Some("matched"));
-    cairn_core_base::threads::store::remove(&thread_id)
-        .await
-        .unwrap();
 }

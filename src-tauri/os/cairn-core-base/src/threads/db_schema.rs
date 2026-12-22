@@ -85,13 +85,6 @@ pub const CATALOG_TABLE_PREDICATE: &str = "type = 'table'
   AND substr(name, 1, 7) <> '_cairn_'
   AND name <> 'cairn_schema_migrations'";
 
-pub const USER_TABLE_PREDICATE: &str = "type = 'table'
-  AND substr(name, 1, 7) <> 'sqlite_'
-  AND substr(name, 1, 17) <> '__turso_internal_'
-  AND substr(name, 1, 7) <> '_cairn_'
-  AND name <> 'cairn_schema_migrations'
-  AND name NOT IN ('intent', 'journal', 'headlines')";
-
 pub fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }

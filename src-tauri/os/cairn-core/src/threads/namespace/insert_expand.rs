@@ -8,7 +8,7 @@ use turso_parser::parser::Parser;
 
 use super::resolve::expand_returning_star;
 use super::verify::verify;
-use super::{render_sql, rowid_name, sql_identifier, sql_text, Mode, Object, Starter};
+use super::{render_sql, row_values, rowid_name, sql_identifier, sql_text, Mode, Object, Starter};
 use crate::resource_support::sql_policy::parameter_count;
 
 #[derive(Debug, Default)]
@@ -328,12 +328,6 @@ fn scope_conflicts(upsert: &mut Upsert) -> DbResult<()> {
         scope_conflicts(next)?;
     }
     Ok(())
-}
-
-fn row_values(row: &cairn_db::turso::Row) -> DbResult<Vec<Value>> {
-    (0..row.column_count())
-        .map(|i| Ok(row.get_value(i)?))
-        .collect()
 }
 
 // WHY: materialization loses INTEGER PRIMARY KEY affinity; the backing composite key accepts non-integer IDs.

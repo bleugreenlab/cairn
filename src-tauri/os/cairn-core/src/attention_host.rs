@@ -89,15 +89,14 @@ impl AttentionHost for CoreAttentionHost {
         condition: &'a WakeCondition,
     ) -> BoxFuture<'a, ConditionOutcome> {
         Box::pin(async move {
-            let db = match cairn_core_base::threads::store::open_existing(&condition.home_id).await
+            let db = match crate::threads::db_store::ThreadStore::open(
+                &self.0.db.local,
+                &condition.home_id,
+            )
+            .await
             {
-                Ok(Some(db)) => db,
-                Ok(None) => return ConditionOutcome::Empty,
-                Err(error) => {
-                    return ConditionOutcome::Error(
-                        cairn_core_base::threads::store::sanitize_error(error),
-                    );
-                }
+                Ok(db) => db,
+                Err(error) => return ConditionOutcome::Error(error),
             };
             match self
                 .0

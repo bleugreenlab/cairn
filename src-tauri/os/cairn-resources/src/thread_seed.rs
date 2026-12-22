@@ -149,7 +149,7 @@ pub(crate) async fn compose_thread_seed_with_policy(
     let tools = thread_tools_section(db, thread_id.as_deref()).await;
     let store = format!(
         "{place}{tools}{}{}",
-        thread_store_census(thread_id, now).await,
+        thread_store_census(db, thread_id, now).await,
         open_questions_census(db, job_id, &coordinates.base_uri, now).await
     );
     let chat_uri = format!("{}/chat", coordinates.base_uri);
@@ -1252,11 +1252,11 @@ async fn thread_tools_section(db: &LocalDb, thread_id: Option<&str>) -> String {
     )
 }
 
-async fn thread_store_census(thread_id: Option<String>, now: i64) -> String {
+async fn thread_store_census(db: &LocalDb, thread_id: Option<String>, now: i64) -> String {
     let Some(thread_id) = thread_id else {
         return String::new();
     };
-    let Some(census) = cairn_core_base::threads::store::census(&thread_id).await else {
+    let Ok(census) = cairn_core::threads::db_store::census(db, &thread_id).await else {
         return String::new();
     };
     render_thread_store_census(&census, now)
@@ -1274,7 +1274,7 @@ async fn job_thread_id(
 }
 
 fn render_thread_store_census(
-    census: &cairn_core_base::threads::store::ThreadDbCensus,
+    census: &cairn_core::threads::db_store::ThreadCensus,
     now: i64,
 ) -> String {
     const MAX_TABLES: usize = 8;
@@ -1317,7 +1317,7 @@ fn render_thread_store_census(
     } else {
         tables
     };
-    let mut details = vec![tables, format_bytes(census.bytes)];
+    let mut details = vec![tables];
     if let Some(last_write) = census.last_write {
         let elapsed = now.saturating_sub(last_write);
         details.push(if elapsed < 60 {
@@ -1346,21 +1346,6 @@ fn format_count(value: i64) -> String {
         out.push(ch);
     }
     out
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["bytes", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{} {}", bytes, UNITS[unit])
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
 }
 
 fn collapsed_eras(count: usize) -> String {
@@ -3715,9 +3700,8 @@ mod tests {
             .collect::<Vec<_>>();
         tables[0].0 = "hostile\nname\rwith\tcontrols".to_string();
         let rendered = render_thread_store_census(
-            &cairn_core_base::threads::store::ThreadDbCensus {
+            &cairn_core::threads::db_store::ThreadCensus {
                 tables,
-                bytes: 0,
                 last_write: None,
             },
             NOW,
@@ -4015,10 +3999,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_stored_headline_five_hours_from_expiry_says_so_and_a_retired_one_is_gone() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = cairn_core_base::threads::store::open_path(dir.path().join("headlines.db"))
-            .await
-            .unwrap();
+        let db = std::sync::Arc::new(migrated_test_db("seed-headlines.db").await);
+        let store = cairn_core::threads::testing::seed_record(&db, "seed-headlines").await;
         store
             .execute_script(
                 "INSERT INTO headlines(line, ref, until) VALUES
@@ -4030,7 +4012,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (headlines, live) = cairn_core::threads::record::read_headlines(&store)
+        let (headlines, live) = cairn_core::threads::record::read_headlines(&db, "seed-headlines")
             .await
             .unwrap();
         assert_eq!(live, 2);
@@ -4069,7 +4051,7 @@ mod tests {
     }
 
     struct ThreadFixture {
-        db: LocalDb,
+        db: std::sync::Arc<LocalDb>,
         thread_id: String,
     }
 
@@ -4082,15 +4064,8 @@ mod tests {
     }
 
     async fn thread_fixture(name: &str) -> ThreadFixture {
-        let db = migrated_test_db(name).await;
+        let db = std::sync::Arc::new(migrated_test_db(name).await);
         let thread_id = format!("seed-{}", uuid::Uuid::new_v4());
-        cairn_core_base::threads::store::use_test_path(
-            &thread_id,
-            tempfile::tempdir().unwrap().keep().join("thread.db"),
-        );
-        cairn_core_base::threads::store::open(&thread_id)
-            .await
-            .unwrap();
         db.execute_script(format!(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p','default','P','prj','/tmp/p',1,1);
@@ -4098,6 +4073,7 @@ mod tests {
                VALUES ('i-thread','p',1,'Platform thread','active','none',1,1);
              INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
                VALUES ('{thread_id}','p','platform','active','none',1,1);
+             INSERT INTO thread_intent(thread_id, id) VALUES ('{thread_id}', 1);
              INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at, parent_thread_id)
                VALUES ('i-done','p',20,'Running panel for the executor fleet','merged','none',1,1,'{thread_id}');
              INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at, parent_thread_id)
@@ -4228,8 +4204,8 @@ mod tests {
         .unwrap();
     }
 
-    async fn write_intent(thread_id: &str, intent: &str) {
-        cairn_core_base::threads::store::open(thread_id)
+    async fn write_intent(fixture: &ThreadFixture, intent: &str) {
+        cairn_core::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
             .await
             .unwrap()
             .execute(
@@ -4240,8 +4216,8 @@ mod tests {
             .unwrap();
     }
 
-    async fn write_working(thread_id: &str, working: &str) {
-        cairn_core_base::threads::store::open(thread_id)
+    async fn write_working(fixture: &ThreadFixture, working: &str) {
+        cairn_core::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
             .await
             .unwrap()
             .execute(
@@ -4270,17 +4246,17 @@ mod tests {
         .await
         .unwrap();
         write_intent(
-            &db.thread_id,
+            &db,
             "Posture: `cairn:~/db/intent/1`; via cairn://mcp/consult/ask.",
         )
         .await;
         write_working(
-            &db.thread_id,
+            &db,
             &format!("Tracking cairn:@/20, {DONE_CHILD} and cairn://p/prj/999."),
         )
         .await;
         let clipped = format!("{} cairn://p/prj/2145", "x".repeat(385));
-        cairn_core_base::threads::store::open(&db.thread_id)
+        cairn_core::threads::db_store::ThreadStore::open(&db.db, &db.thread_id)
             .await
             .unwrap()
             .execute(
@@ -4326,12 +4302,12 @@ mod tests {
     #[tokio::test]
     async fn the_pointer_section_keeps_its_own_ceiling_and_leaves_the_record_alone() {
         let db = thread_fixture("thread-seed-pointer-ceiling.db").await;
-        append_journal(&db.thread_id, "watch", "Lease renewal.").await;
+        append_journal(&db, "watch", "Lease renewal.").await;
         let mut working = format!("cairn://p/prj/tenets/{} ", "測".repeat(2_000));
         for number in 900..990 {
             working.push_str(&format!("cairn://p/prj/{number} "));
         }
-        write_working(&db.thread_id, &working).await;
+        write_working(&db, &working).await;
 
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
         let section = pointer_section(&seed.content).unwrap();
@@ -4347,8 +4323,8 @@ mod tests {
         assert_eq!(seed.record_bytes, record.text.len() as i64);
     }
 
-    async fn append_journal(thread_id: &str, kind: &str, note: &str) {
-        cairn_core_base::threads::store::open(thread_id)
+    async fn append_journal(fixture: &ThreadFixture, kind: &str, note: &str) {
+        cairn_core::threads::db_store::ThreadStore::open(&fixture.db, &fixture.thread_id)
             .await
             .unwrap()
             .execute(
@@ -4407,12 +4383,8 @@ mod tests {
         )
         .await
         .unwrap();
-        write_intent(
-            &db.thread_id,
-            "Getting the fleet onto lease-based residency.",
-        )
-        .await;
-        append_journal(&db.thread_id, "question", "Who owns lease renewal?").await;
+        write_intent(&db, "Getting the fleet onto lease-based residency.").await;
+        append_journal(&db, "question", "Who owns lease renewal?").await;
 
         let seed = compose_thread_seed_with_policy(
             &db,
@@ -4629,11 +4601,9 @@ mod tests {
         use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
-        let db = Arc::new(
-            thread_fixture("thread-seed-missing-output-silent.db")
-                .await
-                .db,
-        );
+        let db = thread_fixture("thread-seed-missing-output-silent.db")
+            .await
+            .db;
         let now = NOW + 100 * DAY;
         child_with_missing_plan(&db, now, 3600).await;
         db.execute(
@@ -4991,11 +4961,7 @@ mod tests {
         let db = thread_fixture("thread-seed-children.db").await;
         mark_done_child(&db).await;
         make_open_child_live(&db).await;
-        write_intent(
-            &db.thread_id,
-            "Getting the fleet onto lease-based residency.",
-        )
-        .await;
+        write_intent(&db, "Getting the fleet onto lease-based residency.").await;
 
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
 
@@ -5183,11 +5149,7 @@ mod tests {
     async fn a_census_too_large_for_the_budget_collapses_without_losing_a_child() {
         let db = thread_fixture("thread-seed-oversized-census.db").await;
         many_live_open_children(&db, 20).await;
-        write_intent(
-            &db.thread_id,
-            "Getting the fleet onto lease-based residency.",
-        )
-        .await;
+        write_intent(&db, "Getting the fleet onto lease-based residency.").await;
 
         let policy = SeedPolicy {
             budget_tokens: 1_500,
@@ -5232,11 +5194,7 @@ mod tests {
     #[tokio::test]
     async fn a_newest_turn_larger_than_the_budget_is_cut_rather_than_dropped() {
         let db = thread_fixture("thread-seed-oversized-turn.db").await;
-        write_intent(
-            &db.thread_id,
-            "Getting the fleet onto lease-based residency.",
-        )
-        .await;
+        write_intent(&db, "Getting the fleet onto lease-based residency.").await;
         turn(
             &db,
             15,
@@ -5277,11 +5235,7 @@ mod tests {
     async fn a_budget_below_its_own_framing_falls_back_and_still_holds() {
         let db = thread_fixture("thread-seed-budget-below-framing.db").await;
         make_open_child_live(&db).await;
-        write_intent(
-            &db.thread_id,
-            "Getting the fleet onto lease-based residency.",
-        )
-        .await;
+        write_intent(&db, "Getting the fleet onto lease-based residency.").await;
 
         for budget in [seed_tokens(""), 12, 30, 60, 120, 240] {
             let seed = compose_thread_seed_with_policy(
@@ -5528,7 +5482,7 @@ mod tests {
         let db = thread_fixture("thread-replacement-seed.db").await;
         set_event_text(&db, "ev-10-user", "CANARY_TYPO").await;
         set_event_text(&db, "ev-12-assistant", "CANARY_ABANDONED_ANSWER").await;
-        write_intent(&db.thread_id, "CANARY_INTENT written by the replaced turn").await;
+        write_intent(&db, "CANARY_INTENT written by the replaced turn").await;
         cache_before_replacement(
             &db,
             &[(0, 3, "EARLY_ERA_SAFE"), (4, 10, "CANARY_ERA_OVER_CUT")],
@@ -5587,7 +5541,7 @@ mod tests {
         let db = thread_fixture("thread-replacement-active-tip.db").await;
         set_event_text(&db, "ev-10-user", "CANARY_TYPO").await;
         set_event_text(&db, "ev-11-assistant", "CANARY_ABANDONED_ANSWER").await;
-        write_intent(&db.thread_id, "CANARY_INTENT written by the replaced turn").await;
+        write_intent(&db, "CANARY_INTENT written by the replaced turn").await;
         install_turn_ten_replacement(&db).await;
         let policy = || SeedPolicy {
             budget_tokens: 20_000,
@@ -5632,10 +5586,10 @@ mod tests {
     async fn the_intent_changes_the_seed_without_changing_the_chapters() {
         let db = thread_fixture("thread-seed-intent-independence.db").await;
         mark_done_child(&db).await;
-        write_intent(&db.thread_id, "FIRST INTENT").await;
+        write_intent(&db, "FIRST INTENT").await;
         let first = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
 
-        write_intent(&db.thread_id, "SECOND INTENT").await;
+        write_intent(&db, "SECOND INTENT").await;
         let second = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
 
         assert!(first.content.contains("FIRST INTENT"));
@@ -5706,7 +5660,7 @@ mod tests {
             project_id: "p".into(),
             thread_id: Some(thread_id.clone()),
         };
-        let db = Arc::new(fixture.db);
+        let db = fixture.db.clone();
         let dir = tempfile::tempdir().unwrap();
         let search = Arc::new(SearchIndex::open_or_create(dir.path().join("search")).unwrap());
         let (effect_tx, mut effects) = tokio::sync::mpsc::unbounded_channel();

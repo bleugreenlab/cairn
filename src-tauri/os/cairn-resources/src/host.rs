@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use cairn_common::query::QueryParam;
 use cairn_common::references::ReferenceEntry;
 use cairn_platform::stack::BoxFuture;
@@ -243,7 +241,7 @@ impl ResourcePort for ResourcesHost {
 
     fn run_condition_sql<'a>(
         &'a self,
-        db: &'a LocalDb,
+        db: &'a dyn cairn_core::threads::namespace::SqlSource,
         sql: &'a str,
     ) -> BoxFuture<'a, DbResult<(String, usize, Option<usize>)>> {
         Box::pin(crate::run_condition_sql(db, sql))
@@ -263,7 +261,7 @@ impl ResourcePort for ResourcesHost {
         orch: &'a Orchestrator,
         project: &'a str,
         home: &'a cairn_uri::ThreadHome,
-    ) -> BoxFuture<'a, Result<Option<Arc<LocalDb>>, String>> {
+    ) -> BoxFuture<'a, Result<cairn_core::threads::db_store::ThreadStore, String>> {
         Box::pin(crate::open_thread_store(orch, project, home))
     }
 

@@ -120,14 +120,15 @@ pub fn decode_cell(cell: &Json) -> Option<Value> {
     }
 }
 
-pub(super) async fn retire(conn: &TrackedConnection, project_id: &str) -> DbResult<()> {
-    conn.execute(
-        "INSERT INTO thread_object_drops(n, kind, requested_at)
-         SELECT n, kind, unixepoch() FROM thread_objects
-         WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?1)",
-        (project_id,),
-    )
-    .await?;
+pub async fn retire(conn: &TrackedConnection, thread_ids: &[String]) -> DbResult<()> {
+    for thread_id in thread_ids {
+        conn.execute(
+            "INSERT INTO thread_object_drops(n, kind, requested_at)
+             SELECT n, kind, unixepoch() FROM thread_objects WHERE thread_id = ?1",
+            (thread_id.as_str(),),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -166,7 +167,7 @@ async fn drop_owed(conn: &TrackedConnection) -> DbResult<usize> {
         match schema.get(&name) {
             Some(entry) if entry.kind != kind => {
                 log::error!(
-                    "{name} is a {}, but its deleted project recorded a {kind}; it is kept",
+                    "{name} is a {}, but its deletion recorded a {kind}; it is kept",
                     entry.kind
                 );
                 continue;

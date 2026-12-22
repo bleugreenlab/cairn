@@ -19,12 +19,64 @@ pub(super) enum Disposition {
 
 pub(super) struct Table {
     pub name: String,
+    pub engine: String,
+    pub thread: Option<String>,
     pub columns: Vec<(String, Disposition)>,
 }
 
 const MAX_TABLES: usize = 4096;
 const MAX_COLUMNS: usize = 256;
 const MAX_IDENTIFIER_BYTES: usize = 1024;
+
+const STARTER_TABLES: &[(&str, &str, &[&str])] = &[
+    (
+        "intent",
+        "thread_intent",
+        &["id", "current_intent", "working", "updated_at"],
+    ),
+    (
+        "journal",
+        "thread_journal",
+        &[
+            "id",
+            "ts",
+            "kind",
+            "note",
+            "refs",
+            "resolution",
+            "resolved_at",
+        ],
+    ),
+    (
+        "headlines",
+        "thread_headlines",
+        &["id", "ts", "line", "ref", "until"],
+    ),
+    (
+        "_cairn_grant_writes",
+        "thread_grant_writes",
+        &[
+            "id",
+            "ts",
+            "grant_id",
+            "issue",
+            "node",
+            "run_id",
+            "table_name",
+            "action",
+            "row_key",
+            "changed",
+        ],
+    ),
+];
+
+fn thread_disposition(table: &str, column: &str) -> Disposition {
+    if table == "journal" && column == "refs" {
+        Disposition::Json
+    } else {
+        Disposition::Value
+    }
+}
 
 type Policy<'a> = BTreeMap<&'a str, BTreeMap<&'a str, (i64, Disposition)>>;
 
@@ -73,6 +125,67 @@ pub(super) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+fn thread_made(name: &str) -> bool {
+    let table = name
+        .strip_prefix("__turso_internal_seq___turso_internal_autoincrement_")
+        .unwrap_or(name);
+    cairn_db::storage::retention::is_thread_namespace(table)
+}
+
+pub(super) async fn thread_inventory(
+    conn: &Connection,
+    thread_id: &str,
+) -> Result<Vec<Table>, ExportError> {
+    let mut result: Vec<Table> = STARTER_TABLES
+        .iter()
+        .map(|(name, engine, columns)| Table {
+            name: (*name).to_owned(),
+            engine: (*engine).to_owned(),
+            thread: Some(thread_id.to_owned()),
+            columns: columns
+                .iter()
+                .map(|column| ((*column).to_owned(), thread_disposition(name, column)))
+                .collect(),
+        })
+        .collect();
+    let mut made = conn
+        .query(
+            "SELECT n, name FROM thread_objects WHERE thread_id = ?1 AND kind = 'table' ORDER BY name",
+            [thread_id],
+        )
+        .await
+        .map_err(|_| ExportError::Capture)?;
+    while let Some(row) = made.next().await.map_err(|_| ExportError::Capture)? {
+        let n: i64 = row.get(0).map_err(|_| ExportError::Capture)?;
+        let name: String = row.get(1).map_err(|_| ExportError::Capture)?;
+        let engine = cairn_db::storage::retention::thread_object_name(n);
+        let mut found = conn
+            .query(
+                "SELECT name FROM pragma_table_xinfo(?1) WHERE hidden = 0 ORDER BY cid",
+                [engine.as_str()],
+            )
+            .await
+            .map_err(|_| ExportError::Capture)?;
+        let mut columns = Vec::new();
+        while let Some(row) = found.next().await.map_err(|_| ExportError::Capture)? {
+            columns.push((
+                row.get(0).map_err(|_| ExportError::Capture)?,
+                Disposition::Value,
+            ));
+        }
+        if columns.is_empty() || columns.len() > MAX_COLUMNS || result.len() >= MAX_TABLES {
+            return Err(ExportError::UnsupportedSchema);
+        }
+        result.push(Table {
+            name,
+            engine,
+            thread: None,
+            columns,
+        });
+    }
+    Ok(result)
+}
+
 pub(super) async fn inventory(conn: &Connection, main: bool) -> Result<Vec<Table>, ExportError> {
     let policy = main.then(main_policy);
     let mut seen = BTreeSet::new();
@@ -93,6 +206,9 @@ pub(super) async fn inventory(conn: &Connection, main: bool) -> Result<Vec<Table
             || name.contains('\0')
         {
             return Err(ExportError::UnsupportedSchema);
+        }
+        if main && thread_made(&name) {
+            continue;
         }
         let expected = match &policy {
             Some(policy) => Some(
@@ -152,8 +268,7 @@ pub(super) async fn inventory(conn: &Connection, main: bool) -> Result<Vec<Table
                         {
                             return Err(ExportError::UnsupportedSchema);
                         }
-                        "journal" if column == "refs" => Disposition::Json,
-                        _ => Disposition::Value,
+                        _ => thread_disposition(&name, &column),
                     }
                 }
             };
@@ -163,7 +278,12 @@ pub(super) async fn inventory(conn: &Connection, main: bool) -> Result<Vec<Table
             return Err(ExportError::UnsupportedSchema);
         }
         seen.insert(name.clone());
-        result.push(Table { name, columns });
+        result.push(Table {
+            engine: name.clone(),
+            thread: None,
+            name,
+            columns,
+        });
     }
     if let Some(policy) = &policy {
         if policy

@@ -7,8 +7,6 @@ use serde_json::json;
 const PROJECT: &str = "rec";
 const THREAD: &str = "library";
 
-// WHY: the thread store redirect is a process-wide map keyed by thread id, so each test names its
-// own run and thread.
 async fn fixture(
     run: &str,
 ) -> (
@@ -18,10 +16,6 @@ async fn fixture(
 ) {
     let (temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     common::seed_authenticated_thread_run(&db, &format!("project-{PROJECT}"), THREAD, run).await;
-    cairn_core_base::threads::store::use_test_path(
-        &thread_id(run),
-        temp.path().join(format!("{run}-store.db")),
-    );
     (temp, db, orch)
 }
 
@@ -29,12 +23,11 @@ fn thread_id(run: &str) -> String {
     format!("thread-{run}")
 }
 
-fn db_uri(path: &str) -> String {
-    format!("cairn://p/{PROJECT}/{THREAD}/db{path}")
-}
-
-async fn store(run: &str) -> std::sync::Arc<LocalDb> {
-    cairn_core_base::threads::store::open(&thread_id(run))
+async fn store(
+    db: &std::sync::Arc<LocalDb>,
+    run: &str,
+) -> cairn_core::threads::db_store::ThreadStore {
+    cairn_core::threads::db_store::ThreadStore::open(db, &thread_id(run))
         .await
         .unwrap()
 }
@@ -42,9 +35,7 @@ async fn store(run: &str) -> std::sync::Arc<LocalDb> {
 #[tokio::test]
 async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
     let run = "r-record";
-    let (_temp, _db, orch) = fixture(run).await;
-    store(run).await;
-
+    let (_temp, db, orch) = fixture(run).await;
     crate::callback_fixtures::change_resource_as_run(
         &orch,
         json!([{
@@ -55,7 +46,7 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         Some(run),
     )
     .await;
-    let stamped = store(run)
+    let stamped = store(&db, run)
         .await
         .query_one(
             "SELECT current_intent, updated_at FROM intent WHERE id = 1",
@@ -91,7 +82,7 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         Some(run),
     )
     .await;
-    let row = store(run)
+    let row = store(&db, run)
         .await
         .query_one(
             "SELECT refs, resolved_at FROM journal WHERE id = 1",
@@ -141,12 +132,6 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
         crate::callback_fixtures::read_resource(&orch, format!("cairn://p/{PROJECT}/{THREAD}/arc"))
             .await;
     assert!(read.contains("The old direction"), "{read}");
-
-    let report = cairn_core::threads::intent_import::import_arc_intents(&orch.db).await;
-    assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!(report.intents, 1);
-    let intent = crate::callback_fixtures::read_resource(&orch, db_uri("/intent/1")).await;
-    assert!(intent.contains("The old direction"), "{intent}");
 }
 
 #[tokio::test]

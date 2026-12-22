@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 
 const FAR: &str = "2099-01-01T00:00:00Z";
@@ -8,8 +10,8 @@ fn operator() -> PrincipalRef {
     }
 }
 
-async fn fixture(dir: &std::path::Path, name: &str) -> LocalDb {
-    let db = cairn_core_base::storage::migrated_test_db(name).await;
+async fn fixture(name: &str) -> Arc<LocalDb> {
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
     db.execute_script(format!(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
          VALUES ('p-hl', 'default', 'Headlines', 'hl', '/tmp/hl', 1, 1);
@@ -24,13 +26,13 @@ async fn fixture(dir: &std::path::Path, name: &str) -> LocalDb {
     .unwrap();
     for suffix in ["a", "b", "c", "z"] {
         let id = format!("{name}-{suffix}");
-        cairn_core_base::threads::store::use_test_path(&id, dir.join(format!("{id}.db")));
+        crate::threads::testing::seed_record(&db, &id).await;
     }
     db
 }
 
-async fn lines(thread_id: &str, rows: &[(&str, &str, &str)]) {
-    let store = cairn_core_base::threads::store::open(thread_id)
+async fn lines(db: &Arc<LocalDb>, thread_id: &str, rows: &[(&str, &str, &str)]) {
+    let store = crate::threads::db_store::ThreadStore::open(db, thread_id)
         .await
         .unwrap();
     for (ts, line, until) in rows {
@@ -54,9 +56,9 @@ fn shape(merged: &MergedHeadlines) -> Vec<(String, i64, bool)> {
 
 #[tokio::test]
 async fn new_lines_lead_newest_first_then_seen_ones_and_expired_lines_are_gone() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = fixture(dir.path(), "hl-merge").await;
+    let db = fixture("hl-merge").await;
     lines(
+        &db,
         "hl-merge-a",
         &[
             ("2026-11-10T01:00:00Z", "Decided A1.", FAR),
@@ -66,6 +68,7 @@ async fn new_lines_lead_newest_first_then_seen_ones_and_expired_lines_are_gone()
     )
     .await;
     lines(
+        &db,
         "hl-merge-b",
         &[
             ("2026-11-10T02:00:00Z", "Decided B1.", FAR),
@@ -79,11 +82,17 @@ async fn new_lines_lead_newest_first_then_seen_ones_and_expired_lines_are_gone()
     )
     .await;
     lines(
+        &db,
         "hl-merge-c",
         &[("2026-11-10T03:00:00Z", "Decided C1.", FAR)],
     )
     .await;
-    lines("hl-merge-z", &[("2026-11-10T09:00:00Z", "Closed Z1.", FAR)]).await;
+    lines(
+        &db,
+        "hl-merge-z",
+        &[("2026-11-10T09:00:00Z", "Closed Z1.", FAR)],
+    )
+    .await;
 
     mark_seen(
         &db,
@@ -168,8 +177,7 @@ async fn merged_with(
 
 #[tokio::test]
 async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = fixture(dir.path(), "hl-cursor").await;
+    let db = fixture("hl-cursor").await;
     let thread = "hl-cursor-a";
     assert_eq!(cursor(&db, thread).await.unwrap(), None);
 
@@ -185,6 +193,7 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
     );
 
     lines(
+        &db,
         thread,
         &[
             ("2026-11-10T01:00:00Z", "One.", FAR),
@@ -227,7 +236,7 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
     let ahead = ahead.cursor.unwrap();
     assert_eq!(ahead.seen_through_id, 3);
     assert_eq!(ahead.seen_appearance, None);
-    lines(thread, &[("2026-11-10T04:00:00Z", "Four.", FAR)]).await;
+    lines(&db, thread, &[("2026-11-10T04:00:00Z", "Four.", FAR)]).await;
     let fresh = merged_with(&db, Some("alpha"), true, None).await;
     assert_eq!(shape(&fresh), [("alpha".to_string(), 4, false)]);
 
@@ -238,10 +247,9 @@ async fn the_cursor_never_moves_backward_or_past_the_newest_line() {
 
 #[tokio::test]
 async fn only_the_operator_moves_the_cursor() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = fixture(dir.path(), "hl-agent").await;
+    let db = fixture("hl-agent").await;
     let thread = "hl-agent-a";
-    lines(thread, &[("2026-11-10T01:00:00Z", "One.", FAR)]).await;
+    lines(&db, thread, &[("2026-11-10T01:00:00Z", "One.", FAR)]).await;
     let agent = PrincipalRef::Agent {
         node: "cairn://p/hl/alpha".into(),
         run_id: Some("run-1".into()),
@@ -253,4 +261,22 @@ async fn only_the_operator_moves_the_cursor() {
         OPERATOR_ONLY_REFUSAL
     );
     assert_eq!(cursor(&db, thread).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn boot_arms_every_active_threads_next_expiry() {
+    let db = fixture("hl-boot").await;
+    lines(
+        &db,
+        "hl-boot-a",
+        &[
+            ("2026-11-10T01:00:00Z", "Later.", FAR),
+            ("2026-11-10T01:00:00Z", "Sooner.", "2098-01-01T00:00:00Z"),
+        ],
+    )
+    .await;
+    arm_expiries(&db).await;
+    let armed = next_expiry().get("hl-boot-a").cloned();
+    assert_eq!(armed, Some(("p-hl".to_string(), 4_039_372_800)));
+    assert_eq!(next_expiry().get("hl-boot-b"), None);
 }

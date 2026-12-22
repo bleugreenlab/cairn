@@ -176,10 +176,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("thread_headlines", "threads"),
     owned("thread_grant_writes", "threads"),
     owned("thread_objects", "threads"),
+    owned("thread_store_imports", "threads"),
     owned_by(
         "thread_object_drops",
         "projects::thread_objects::drop_retired",
-        "a row leaves when its object is dropped, right after the project sweep or at the next boot",
+        "a row leaves when its object is dropped, right after the thread or project is deleted or at the next boot",
     ),
     keep("merge_requests", SKELETON),
     keep(

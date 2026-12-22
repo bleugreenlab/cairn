@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use cairn_common::query::QueryParam;
 use cairn_common::references::ReferenceEntry;
 
@@ -18,6 +16,8 @@ use crate::config::pack;
 use crate::db_records::DbJob;
 use crate::execution::jobs::liveness::WorkObserver;
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
+use crate::threads::db_store::ThreadStore;
+use crate::threads::namespace::SqlSource;
 use cairn_core_base::storage::{AdHocRead, DbResult, LocalDb};
 
 pub(crate) struct ResourceTripwire;
@@ -126,7 +126,7 @@ impl ResourcePort for ResourceTripwire {
     }
     fn run_condition_sql<'a>(
         &'a self,
-        _: &'a LocalDb,
+        _: &'a dyn SqlSource,
         _: &'a str,
     ) -> BoxFuture<'a, DbResult<(String, usize, Option<usize>)>> {
         tripped("run_condition_sql")
@@ -144,7 +144,7 @@ impl ResourcePort for ResourceTripwire {
         _: &'a Orchestrator,
         _: &'a str,
         _: &'a cairn_uri::ThreadHome,
-    ) -> BoxFuture<'a, Result<Option<Arc<LocalDb>>, String>> {
+    ) -> BoxFuture<'a, Result<ThreadStore, String>> {
         tripped("open_thread_store")
     }
     fn read_typed_sql<'a>(
@@ -351,7 +351,7 @@ impl ResourcePort for EventSeedResourcePort {
     }
     fn run_condition_sql<'a>(
         &'a self,
-        db: &'a LocalDb,
+        db: &'a dyn SqlSource,
         sql: &'a str,
     ) -> BoxFuture<'a, DbResult<(String, usize, Option<usize>)>> {
         ResourceTripwire.run_condition_sql(db, sql)
@@ -369,7 +369,7 @@ impl ResourcePort for EventSeedResourcePort {
         orch: &'a Orchestrator,
         project_id: &'a str,
         home: &'a cairn_uri::ThreadHome,
-    ) -> BoxFuture<'a, Result<Option<Arc<LocalDb>>, String>> {
+    ) -> BoxFuture<'a, Result<ThreadStore, String>> {
         ResourceTripwire.open_thread_store(orch, project_id, home)
     }
     fn read_typed_sql<'a>(

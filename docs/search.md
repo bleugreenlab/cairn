@@ -271,7 +271,7 @@ address given.
 | Thread eras and compaction overviews | `.../NODE/eras/SEQ` | Never: Generated summaries duplicate transcripts indexed as `chat_turn`. |
 | Buckets | `cairn://db?sql=` | Never: Bucket text is grepped at its own address; listings describe storage. |
 | Scoped tool definitions (`thread_tools`, `node_tools`) | `cairn:~/tools` | Never indexed. Owner-scoped executable definitions can contain sensitive commands and defaults. |
-| Thread records in the application database | `cairn://db?sql=` | Never indexed separately. The file-backed thread databases are the source for thread-row search. The shared starter tables, object registry and `thread_obj_` runtime table family belong to the application database's coverage catalog. |
+| Thread records in the application database | `cairn://db?sql=` | Never indexed as application rows: thread-row search reads the same tables through each thread's own scope and addresses rows under that thread. |
 | Run request report receipts | the request | Never: the report JSON holds command output. |
 | Permission asks and decisions | `.../NODE/permissions/SEG` | Never: The transcript records what was done with the tool-input JSON. |
 | Check observations and failures | `cairn://p/P/check-observations/N` | Never: Per-run rows repeat failures; cairn/10227 tracks search by deduplicated signature. |

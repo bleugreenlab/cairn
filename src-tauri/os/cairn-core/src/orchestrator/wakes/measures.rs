@@ -636,7 +636,10 @@ async fn nearest_existing_names(
             |row| row.text(0),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|name| !cairn_db::storage::retention::is_thread_namespace(name))
+        .collect();
     let wanted = missing.bare();
     let listed = |names: &[&str]| {
         names

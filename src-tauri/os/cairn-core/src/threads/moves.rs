@@ -187,7 +187,7 @@ pub async fn move_thread(
     input: MoveThread,
 ) -> Result<ThreadMove, CairnError> {
     validate_requested_name(&input)?;
-    let newest = newest_headline(&input.id).await;
+    let newest = super::headlines::newest(db, &input.id).await?;
     let now = chrono::Utc::now().timestamp();
     let process_state = orch.process_state.clone();
     let mut committed = db
@@ -218,7 +218,7 @@ pub async fn preview_move(
     input: MoveThread,
 ) -> Result<String, CairnError> {
     validate_requested_name(&input)?;
-    let newest = newest_headline(&input.id).await;
+    let newest = super::headlines::newest(db, &input.id).await?;
     let now = chrono::Utc::now().timestamp();
     let process_state = orch.process_state.clone();
     let preview = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -253,18 +253,6 @@ fn validate_requested_name(input: &MoveThread) -> Result<(), CairnError> {
         .map_err(CairnError::Internal)?;
     }
     Ok(())
-}
-
-async fn newest_headline(thread_id: &str) -> i64 {
-    match cairn_core_base::threads::store::open_existing(thread_id).await {
-        Ok(Some(store)) => store
-            .query_opt_i64("SELECT MAX(id) FROM headlines", ())
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0),
-        _ => 0,
-    }
 }
 
 async fn thread_uri_conn(conn: &TrackedConnection, thread_id: &str) -> DbResult<String> {

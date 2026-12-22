@@ -73,6 +73,12 @@ pub async fn import_database(db: &LocalDb, report: &mut IntentImportReport) {
             tracing::warn!(thread = %thread_id, "intent import skipped a thread with an invalid id");
             continue;
         }
+        // WHY: the marker that says a thread's questions were copied lives in its file, so once the
+        // record is in the database every boot would copy them again.
+        let path = cairn_core_base::threads::store::store_path(&thread_id);
+        if !path.is_file() || store_imported(db, &thread_id).await {
+            continue;
+        }
         let arc = arcs.remove(&thread_id).unwrap_or_default();
         match import_thread(&thread_id, arc).await {
             Ok((intent, questions)) => {
@@ -92,6 +98,16 @@ pub async fn import_database(db: &LocalDb, report: &mut IntentImportReport) {
             }
         }
     }
+}
+
+async fn store_imported(db: &LocalDb, thread_id: &str) -> bool {
+    let marker = db
+        .query_opt_i64(
+            "SELECT 1 FROM thread_store_imports WHERE thread_id = ?1",
+            (thread_id.to_string(),),
+        )
+        .await;
+    !matches!(marker, Ok(None))
 }
 
 async fn import_thread(thread_id: &str, arc: ThreadArc) -> Result<(bool, usize), String> {
@@ -257,6 +273,9 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap().keep();
         cairn_core_base::threads::store::use_test_path(&thread_id, dir.join("thread.db"));
+        cairn_core_base::threads::store::open(&thread_id)
+            .await
+            .unwrap();
         (db, thread_id)
     }
 
@@ -332,6 +351,17 @@ mod tests {
             .execute("UPDATE intent SET working = 'Mine now' WHERE id = 1", ())
             .await
             .unwrap();
+        store
+            .execute("DELETE FROM _cairn_arc_imports", ())
+            .await
+            .unwrap();
+        db.execute(
+            "INSERT INTO thread_store_imports(thread_id, file_hash, tables_json, rows, imported_at)
+             VALUES (?1, 'hash', '{}', 0, 1)",
+            (thread_id.as_str(),),
+        )
+        .await
+        .unwrap();
         let mut again = IntentImportReport::default();
         import_database(&db, &mut again).await;
         assert_eq!((again.intents, again.questions), (0, 0));

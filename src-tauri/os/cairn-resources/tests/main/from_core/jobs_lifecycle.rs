@@ -498,13 +498,8 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
     ))
     .await
     .unwrap();
-    cairn_core_base::threads::store::use_test_path(
-        &thread,
-        tempfile::tempdir().unwrap().keep().join("thread.db"),
-    );
-    cairn_core_base::threads::store::open(&thread)
+    cairn_core::threads::testing::seed_record(&db, &thread)
         .await
-        .unwrap()
         .execute(
             "UPDATE intent SET working = 'Tracking cairn://p/p/77.' WHERE id = 1",
             (),

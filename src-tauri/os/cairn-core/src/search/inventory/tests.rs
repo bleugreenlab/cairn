@@ -91,7 +91,8 @@ impl cairn_db::storage::ExternalSource for OneOfEachLibraryKind {
 
 #[tokio::test]
 async fn every_hit_address_parses_to_its_claimed_kind() {
-    let db = cairn_core_base::storage::migrated_test_db("search-inventory-addresses.db").await;
+    let db =
+        Arc::new(cairn_core_base::storage::migrated_test_db("search-inventory-addresses.db").await);
     db.execute_script(
         "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
          INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -146,16 +147,13 @@ async fn every_hit_address_parses_to_its_claimed_kind() {
     )
     .await
     .unwrap();
-    let store_dir = tempfile::tempdir().unwrap();
-    let store_path = store_dir.path().join("thread.db");
-    cairn_core_base::threads::store::use_test_path("th-a", store_path.clone());
-    cairn_core_base::threads::store::open_path(store_path)
-        .await
-        .unwrap();
+    crate::threads::testing::seed_record(&db, "th-a").await;
 
     let index_dir = tempfile::tempdir().unwrap();
     let index = SearchIndex::open_or_create(index_dir.path()).unwrap();
-    index.set_thread_row_source(Arc::new(crate::threads::search_rows::ThreadStoreRows));
+    index.set_thread_row_source(Arc::new(crate::threads::search_rows::ThreadStoreRows {
+        db: db.clone(),
+    }));
     crate::search::sources::register(&index);
     index.add_external_source(Arc::new(OneOfEachLibraryKind));
     index.rebuild(&db).await.unwrap();

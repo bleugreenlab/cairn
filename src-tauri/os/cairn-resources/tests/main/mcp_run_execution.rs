@@ -2317,18 +2317,13 @@ mod callback_surface {
             Some(issue_id.as_str()),
             "the job under test must actually belong to the thread"
         );
-        point_thread_store_at_fixture(db, &issue_id);
-    }
-
-    fn point_thread_store_at_fixture(db: &LocalDb, thread_id: &str) {
-        cairn_core_base::threads::store::use_test_path(
-            thread_id,
-            db.path()
-                .parent()
-                .expect("the fixture database lives in a directory")
-                .join("thread-databases")
-                .join(format!("{thread_id}.db")),
-        );
+        db.execute(
+            "INSERT INTO thread_intent(thread_id, id) SELECT ?1, 1
+              WHERE NOT EXISTS (SELECT 1 FROM thread_intent WHERE thread_id = ?1)",
+            (issue_id.as_str(),),
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

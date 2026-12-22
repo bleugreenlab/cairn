@@ -161,7 +161,7 @@ pub(crate) async fn sweep_with(
     }
     orch.sweep_pulse.retain_evaluated(&held_ids);
     report.asks = super::ask_conditions::sweep_ask_conditions(orch, vocabulary, now).await;
-    crate::threads::headlines::announce_expired(now).await;
+    crate::threads::headlines::announce_expired(&orch.db.local, now).await;
     Ok(report)
 }
 

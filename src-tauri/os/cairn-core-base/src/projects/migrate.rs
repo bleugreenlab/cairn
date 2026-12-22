@@ -566,10 +566,10 @@ async fn sweep_project(
         threads.push(row.text(0)?);
     }
     drop(rows);
-    for id in threads {
+    for id in &threads {
         released += crate::issues::endorsement::release_for_thread(
             conn,
-            &id,
+            id,
             "thread_deleted",
             now,
             device_id,
@@ -579,7 +579,7 @@ async fn sweep_project(
     if let Some(project_key) = project_key {
         sweep_channel_surfaces(conn, project_key).await?;
     }
-    super::thread_objects::retire(conn, project_id).await?;
+    super::thread_objects::retire(conn, &threads).await?;
     sweep_project_rows(conn, project_id).await?;
     Ok(released > 0)
 }

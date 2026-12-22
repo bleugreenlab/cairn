@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cairn_common::contract::AuthoredSearch;
@@ -827,7 +828,7 @@ fn lazy(value: &Value) -> Option<Lazy<'_>> {
     Some(Lazy::Snippet(number.parse().ok()?, key))
 }
 
-async fn thread_rows_json(keys: &BTreeSet<String>) -> HashMap<String, String> {
+async fn thread_rows_json(db: &Arc<LocalDb>, keys: &BTreeSet<String>) -> HashMap<String, String> {
     let mut groups: BTreeMap<(&str, &str), Vec<(&str, &String)>> = BTreeMap::new();
     for key in keys {
         let Some(rest) = key.strip_prefix("thread_row:") else {
@@ -844,8 +845,9 @@ async fn thread_rows_json(keys: &BTreeSet<String>) -> HashMap<String, String> {
     }
     let mut out = HashMap::new();
     for ((thread_id, table), members) in groups {
-        let Ok(Some(db)) = cairn_core_base::threads::store::open_existing(thread_id).await else {
-            continue;
+        let db = crate::threads::db_store::ThreadStore {
+            thread_id: thread_id.to_string(),
+            db: db.clone(),
         };
         let Ok(Some(shape)) = load_shape(&db, table).await else {
             continue;
@@ -1021,7 +1023,7 @@ async fn hydrate(
                 .collect(),
         );
     }
-    let thread_rows = thread_rows_json(&thread_rows).await;
+    let thread_rows = thread_rows_json(&orch.db.local, &thread_rows).await;
 
     let scrubber = Scrubber::new();
     let text = |value: Option<&String>| match value {

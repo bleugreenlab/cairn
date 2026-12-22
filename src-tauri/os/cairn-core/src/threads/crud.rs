@@ -288,21 +288,6 @@ pub(crate) fn validate_create(input: &CreateThread) -> Result<(), CairnError> {
     Ok(())
 }
 
-pub(crate) async fn prepare_store(
-    db: &LocalDb,
-    id: &str,
-) -> Result<std::path::PathBuf, CairnError> {
-    super::db_store::initialize_for_creation(id, db.path())
-        .await
-        .map_err(CairnError::Internal)
-}
-
-pub(crate) async fn discard_store(id: &str, store_path: &std::path::Path) {
-    if let Err(cleanup_error) = cairn_core_base::threads::store::remove_path(store_path).await {
-        tracing::error!(thread_id = %id, %cleanup_error, "failed to remove database for rolled-back thread creation");
-    }
-}
-
 pub(crate) async fn create_prepared(
     db: &LocalDb,
     input: CreateThread,
@@ -314,22 +299,14 @@ pub(crate) async fn create_prepared(
         .clone()
         .unwrap_or_else(|| ids::mint_child(&input.project_id));
     let now = chrono::Utc::now().timestamp();
-    let store_path = prepare_store(db, &id).await?;
-    let created = db
-        .write(|conn| {
-            let input = input.clone();
-            let id = id.clone();
-            let birth = birth.clone();
-            Box::pin(async move { birth_conn(conn, &input, &id, now, &birth).await })
-        })
-        .await;
-    match created {
-        Ok(thread) => Ok(thread),
-        Err(error) => {
-            discard_store(&id, &store_path).await;
-            Err(CairnError::from(error))
-        }
-    }
+    db.write(|conn| {
+        let input = input.clone();
+        let id = id.clone();
+        let birth = birth.clone();
+        Box::pin(async move { birth_conn(conn, &input, &id, now, &birth).await })
+    })
+    .await
+    .map_err(CairnError::from)
 }
 
 pub(crate) async fn birth_conn(
@@ -422,6 +399,11 @@ pub(crate) async fn birth_conn(
             error.into()
         }
     })?;
+    conn.execute(
+        "INSERT INTO thread_intent(thread_id, id) VALUES (?1, 1)",
+        params![id],
+    )
+    .await?;
     let thread = get_conn(conn, id)
         .await?
         .ok_or_else(|| DbError::Row("created thread was not found".into()))?;
@@ -712,9 +694,12 @@ pub async fn delete(
     for released in released_tenets {
         released.announce(emitter);
     }
+    if let Err(error) = cairn_core_base::projects::thread_objects::drop_retired(db).await {
+        tracing::warn!(%error, "a deleted thread's tables could not be dropped yet; the next boot retries");
+    }
     for thread in deleted {
         if let Err(error) = cairn_core_base::threads::store::remove(&thread).await {
-            tracing::error!(thread_id = %thread, %error, "failed to remove deleted thread database");
+            tracing::error!(thread_id = %thread, %error, "failed to remove a deleted thread's old database file");
         }
     }
     Ok((released_endorsements, forwards))
@@ -773,6 +758,12 @@ async fn delete_thread_rows_conn(
     .await?;
     conn.execute("DELETE FROM thread_moves WHERE thread_id = ?1", params![id])
         .await?;
+    cairn_core_base::projects::thread_objects::retire(conn, &[id.to_string()]).await?;
+    conn.execute(
+        "DELETE FROM thread_objects WHERE thread_id = ?1",
+        params![id],
+    )
+    .await?;
     conn.execute("DELETE FROM threads WHERE id = ?1", params![id])
         .await?;
     Ok((released_tenets, released_endorsements > 0))
@@ -1251,44 +1242,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn creation_mints_the_starter_record_before_any_database_resource_access() {
+    async fn creation_writes_the_record_in_the_threads_own_transaction_and_no_file() {
         let db = db("thread-eager-database.db").await;
         seed_project(&db, "project-a").await;
 
         let thread = create(&db, input("project-a", "roadmap")).await.unwrap();
-        let path = db
-            .path()
-            .parent()
-            .unwrap()
-            .join("thread-databases")
-            .join(format!("{}.db", thread.id));
-        assert!(path.is_file(), "thread creation must mint its database");
-
-        let store = cairn_core_base::threads::store::open_path(path)
+        crate::threads::db_store::require_record(&db, &thread.id)
             .await
             .unwrap();
-        let shape = store
-            .query_one(
-                "SELECT
-                   (SELECT COUNT(*) FROM sqlite_schema WHERE name = '_cairn_rulings'),
-                   (SELECT COUNT(*) FROM intent WHERE id = 1 AND updated_at IS NULL),
-                   (SELECT COUNT(*) FROM journal WHERE resolved_at IS NULL),
-                   (SELECT COUNT(*) FROM headlines),
-                   (SELECT COUNT(*) FROM cairn_schema_migrations WHERE version IN ('0001', '0002', '0005', '0006'))",
-                (),
-                |row| {
-                    Ok((
-                        row.i64(0)?,
-                        row.i64(1)?,
-                        row.i64(2)?,
-                        row.i64(3)?,
-                        row.i64(4)?,
-                    ))
-                },
+        let intent = db
+            .query_opt_i64(
+                "SELECT COUNT(*) FROM thread_intent WHERE thread_id = ?1 AND updated_at IS NULL",
+                (thread.id.clone(),),
             )
             .await
             .unwrap();
-        assert_eq!(shape, (0, 1, 0, 0, 4));
+        assert_eq!(intent, Some(1));
+        assert!(!cairn_core_base::threads::store::store_path(&thread.id).exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_a_thread_drops_its_tables_and_leaves_another_threads_alone() {
+        let db = std::sync::Arc::new(db("thread-delete-tables.db").await);
+        seed_project(&db, "project-a").await;
+        let doomed = create(&db, input("project-a", "doomed")).await.unwrap();
+        let nested = create(&db, child("project-a", &doomed, "nested"))
+            .await
+            .unwrap();
+        let kept = create(&db, input("project-a", "kept")).await.unwrap();
+        for thread in [&doomed, &nested, &kept] {
+            crate::threads::db_store::ThreadStore::open(&db, &thread.id)
+                .await
+                .unwrap()
+                .execute_script(
+                    "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT);
+                     CREATE INDEX by_body ON notes(body);
+                     INSERT INTO notes(body) VALUES ('mine');
+                     INSERT INTO journal(kind, note) VALUES ('event', 'mine');",
+                )
+                .await
+                .unwrap();
+        }
+        let _ = delete(
+            &db,
+            &cairn_core_base::services::testing::CapturingEmitter::new(),
+            &std::sync::Arc::default(),
+            &doomed.id,
+            "device",
+        )
+        .await
+        .unwrap();
+        let count = |sql: &'static str| {
+            let db = db.clone();
+            async move { db.query_opt_i64(sql, ()).await.unwrap() }
+        };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM sqlite_schema WHERE name GLOB 'thread_obj_[0-9]*'").await,
+            Some(2)
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM thread_objects").await, Some(2));
+        assert_eq!(
+            count("SELECT COUNT(*) FROM thread_object_drops").await,
+            Some(0)
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM thread_journal").await, Some(1));
+        let store = crate::threads::db_store::ThreadStore::open(&db, &kept.id)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .query_opt_text("SELECT body FROM notes", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("mine")
+        );
     }
 
     #[tokio::test]

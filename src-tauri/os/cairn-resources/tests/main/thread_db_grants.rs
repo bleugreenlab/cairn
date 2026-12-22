@@ -9,8 +9,6 @@ const PROJECT: &str = "grants";
 const OTHER_PROJECT: &str = "elsewhere";
 const THREAD: &str = "ironman";
 
-// WHY: a thread store's test path is process-global and keyed by thread id, so concurrent fixtures
-// sharing an id would share a store.
 fn unique_run() -> String {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -51,10 +49,6 @@ async fn fixture() -> Fixture {
     let project_id = common::insert_project_with_repo(&db, PROJECT, &repo).await;
     let owner = unique_run();
     common::seed_authenticated_thread_run(&db, &project_id, THREAD, &owner).await;
-    cairn_core_base::threads::store::use_test_path(
-        &format!("thread-{owner}"),
-        temp.path().join(format!("{owner}.db")),
-    );
     db.execute_script(SEED).await.unwrap();
     let orch = common::orchestrator(&temp, db.clone());
     let fixture = Fixture {

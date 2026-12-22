@@ -10,8 +10,9 @@ use crate::callback::read_policy::{is_run_less_readable, RUN_LESS_HOST_READ_REFU
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::sql_policy::{referenced_tables, CatalogEntry};
+use crate::threads::namespace::{query_all, SqlSource};
 use cairn_common::protocol::ApiClientOrigin;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::RowExt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageReadPurpose {
@@ -415,15 +416,12 @@ pub(crate) async fn target_scope(
         PageReadShape::Sql { sql } => match &target.store {
             PageStore::App => Some(statement_tables(&orch.db.local, sql).await?),
             PageStore::Thread { project, home } => {
-                match orch
+                let store = orch
                     .resources()
                     .open_thread_store(orch, project, home)
                     .await
-                    .map_err(PageCallError::Failed)?
-                {
-                    Some(db) => Some(statement_tables(&db, sql).await?),
-                    None => None,
-                }
+                    .map_err(PageCallError::Failed)?;
+                Some(statement_tables(&store, sql).await?)
             }
         },
     };
@@ -444,28 +442,28 @@ pub(crate) async fn target_scope(
     })
 }
 
-async fn statement_tables(db: &LocalDb, sql: &str) -> Result<Vec<String>, PageCallError> {
-    let catalog = db
-        .query_all(
-            "SELECT name, type, sql FROM sqlite_schema WHERE type IN ('table', 'view')",
-            (),
-            |row| {
-                Ok(CatalogEntry {
-                    name: row.text(0)?,
-                    view_sql: if row.text(1)? == "view" {
-                        row.text(2).ok()
-                    } else {
-                        None
-                    },
-                })
-            },
-        )
-        .await
-        .map_err(|error| {
-            PageCallError::Failed(format!(
-                "the tables this SQL reads could not be named: {error}"
-            ))
-        })?;
+async fn statement_tables(db: &dyn SqlSource, sql: &str) -> Result<Vec<String>, PageCallError> {
+    let catalog = query_all(
+        db,
+        "SELECT name, type, sql FROM sqlite_schema WHERE type IN ('table', 'view')",
+        (),
+        |row| {
+            Ok(CatalogEntry {
+                name: row.text(0)?,
+                view_sql: if row.text(1)? == "view" {
+                    row.text(2).ok()
+                } else {
+                    None
+                },
+            })
+        },
+    )
+    .await
+    .map_err(|error| {
+        PageCallError::Failed(format!(
+            "the tables this SQL reads could not be named: {error}"
+        ))
+    })?;
     Ok(referenced_tables(sql, &catalog))
 }
 

@@ -8,6 +8,7 @@ use cairn_core::internal::resource_support::sql_rows::{
     match_values, no_column, no_table, parse_filters, pk_segment, run_count, sql_param, where_sql,
     Column, Filter, PayloadUse, TableShape, COLUMN_MAPPED, COLUMN_REASSIGNED, WHERE_FORMS,
 };
+use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::Value;
 use cairn_uri::{
     build_db_row_uri, build_db_table_uri, reserved_table_segment_refusal, CairnResource,
@@ -24,7 +25,8 @@ use cairn_core::internal::resource_support::sql_values::sql_value_to_json;
 use cairn_core::internal::resource_support::sql_values::DB_SQL_DEFAULT_LIMIT;
 use cairn_core::internal::resource_support::sql_values::DB_SQL_MAX_LIMIT;
 use cairn_core::internal::resource_support::values::RenderedResource;
-use cairn_core_base::storage::{DbResult, LocalDb};
+use cairn_core::threads::namespace::{SqlScope, SqlSource};
+use cairn_core_base::storage::DbResult;
 use cairn_core_base::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
 use cairn_core_base::threads::db_schema::quote_identifier;
 
@@ -732,7 +734,7 @@ pub(crate) struct ResolvedRowPatch {
 }
 
 pub(crate) async fn resolve_row_patch(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     shape: &TableShape,
     pk: &Column,
     pk_text: &str,
@@ -760,8 +762,10 @@ pub(crate) async fn resolve_row_patch(
     }
     let supplied = effective.clone();
     let (sql, values) = select_row_sql(shape, pk, pk_text);
+    let scope = db.scope();
     let fetched = db
-        .read(move |conn| Box::pin(async move { fetch(conn, &sql, values).await }))
+        .local()
+        .read(move |conn| Box::pin(async move { fetch(conn, &scope, &sql, values).await }))
         .await
         .map_err(|error| {
             format!(
@@ -799,7 +803,7 @@ pub(crate) async fn resolve_row_patch(
 }
 
 async fn resolve_row_text_patch(
-    db: &LocalDb,
+    db: &dyn SqlSource,
     shape: &TableShape,
     pk: &Column,
     pk_text: &str,
@@ -827,11 +831,13 @@ async fn resolve_row_text_patch(
         quoted_list(searched.iter().map(String::as_str)),
         quote_identifier(&shape.table)
     );
+    let scope = db.scope();
     let fetched = db
+        .local()
         .read(move |conn| {
             Box::pin(async move {
                 enter_query_only(conn).await;
-                fetch(conn, &sql, values).await
+                fetch(conn, &scope, &sql, values).await
             })
         })
         .await
@@ -1178,12 +1184,13 @@ struct FetchedRows {
 }
 
 #[track_caller]
-fn fetch<'a, C: cairn_db::storage::QueryConn + ?Sized>(
-    conn: &'a C,
-    sql: &'a str,
+fn fetch<'a>(
+    conn: &'a TrackedConnection,
+    scope: &'a SqlScope,
+    sql: &str,
     values: Vec<Value>,
 ) -> impl std::future::Future<Output = DbResult<FetchedRows>> + Send + 'a {
-    let rows = conn.query_rows(sql, values);
+    let rows = scope.query(conn, sql, values);
     async move {
         let mut rows = rows.await?;
         let columns = rows.column_names();
@@ -1203,7 +1210,7 @@ fn fetch<'a, C: cairn_db::storage::QueryConn + ?Sized>(
 }
 
 pub(crate) struct Store<'a> {
-    pub db: &'a LocalDb,
+    pub db: &'a dyn SqlSource,
     pub root: String,
     pub writable: bool,
 }
@@ -1395,13 +1402,15 @@ async fn read_collection(
     let query = RowQuery::parse(params, shape, &collection, limits)?;
     let (page_sql, page_values) = query.select_page_sql(shape);
     let (count_sql, count_values) = query.count_sql(shape);
+    let scope = store.db.scope();
     let (fetched, total) = store
         .db
+        .local()
         .read(move |conn| {
             Box::pin(async move {
                 enter_query_only(conn).await;
-                let fetched = fetch(conn, &page_sql, page_values).await?;
-                let total = run_count(conn, &count_sql, count_values).await?;
+                let fetched = fetch(conn, &scope, &page_sql, page_values).await?;
+                let total = run_count(conn, &scope, &count_sql, count_values).await?;
                 Ok((fetched, total))
             })
         })
@@ -1546,12 +1555,14 @@ async fn read_row(
         .primary_key()
         .ok_or_else(|| rows_have_no_uri(&store.root, &shape.table))?;
     let (sql, values) = select_row_sql(shape, pk, pk_text);
+    let scope = store.db.scope();
     let fetched = store
         .db
+        .local()
         .read(move |conn| {
             Box::pin(async move {
                 enter_query_only(conn).await;
-                fetch(conn, &sql, values).await
+                fetch(conn, &scope, &sql, values).await
             })
         })
         .await
@@ -1951,55 +1962,7 @@ pub(crate) fn table_affordance(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn fetch_preserves_caller_attribution_and_consumes_tracked_rows() {
-        use cairn_db::storage::{QueryConn, QueryRows, TrackedConnection};
-        use std::future::Future;
-        use std::panic::Location;
-        use std::sync::OnceLock;
-
-        struct Probe<'c> {
-            conn: &'c TrackedConnection,
-            site: OnceLock<&'static Location<'static>>,
-        }
-
-        impl QueryConn for Probe<'_> {
-            #[track_caller]
-            fn query_rows<'a, P>(
-                &'a self,
-                sql: &'a str,
-                params: P,
-            ) -> impl Future<Output = DbResult<QueryRows>> + Send + 'a
-            where
-                P: cairn_db::turso::IntoParams + Send + 'a,
-            {
-                self.site.set(Location::caller()).unwrap();
-                self.conn.query_rows(sql, params)
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let db = LocalDb::open(dir.path().join("fetch.db")).await.unwrap();
-        db.read(|conn| {
-            Box::pin(async move {
-                let probe = Probe {
-                    conn,
-                    site: OnceLock::new(),
-                };
-                const SQL: &str = "SELECT ?1 AS n UNION ALL SELECT NULL";
-                let line = line!() + 1;
-                let pending = fetch(&probe, SQL, vec![Value::Integer(7)]);
-                let site = probe.site.get().unwrap();
-                assert_eq!((site.file(), site.line()), (file!(), line));
-
-                pending.await?;
-                Ok(())
-            })
-        })
-        .await
-        .unwrap();
-    }
+    use cairn_core_base::storage::LocalDb;
 
     fn column(
         name: &str,

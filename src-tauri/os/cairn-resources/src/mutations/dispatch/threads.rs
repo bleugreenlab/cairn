@@ -46,7 +46,8 @@ fn thread_model_selection(
     ))
 }
 use cairn_core::threads::db_store::{
-    apply_write, police, split_write_sql, RowAction, RowKey, RowTarget, WriteScope, WriteStatement,
+    apply_write, police, split_write_sql, RowAction, RowKey, RowTarget, ThreadStore, WriteScope,
+    WriteStatement,
 };
 use cairn_core_base::threads::queries::by_home as thread_by_home;
 
@@ -517,12 +518,16 @@ fn refuse_target_query(item: &ChangeItem, form: &str) -> Result<(), String> {
     }
 }
 
-async fn write_target_shape(scope: &WriteScope, table: &str) -> Result<TableShape, String> {
+async fn write_target_shape(
+    orch: &Orchestrator,
+    scope: &WriteScope,
+    table: &str,
+) -> Result<TableShape, String> {
     let root = scope.db_root();
     if table == cairn_uri::RESERVED_TABLE_SEGMENT {
         return Err(cairn_uri::reserved_table_segment_refusal(&root));
     }
-    let db = cairn_core_base::threads::store::open(&scope.thread_id).await?;
+    let db = ThreadStore::open(&orch.db.local, &scope.thread_id).await?;
     cairn_core::internal::resource_support::sql_rows::load_shape(&db, table)
         .await
         .map_err(cairn_core_base::threads::store::sanitize_error)?
@@ -646,7 +651,7 @@ async fn mutate_db_grant(
                 }
                 // WHY: revocation must work even after an owner drops the table.
                 if granting {
-                    let shape = write_target_shape(scope, table)
+                    let shape = write_target_shape(orch, scope, table)
                         .await
                         .map_err(|e| build_failure(index, item, e))?;
                     tables.push(shape.table);
@@ -821,7 +826,7 @@ pub(super) async fn dispatch(
             writer
                 .require_table(&scope, table)
                 .map_err(|error| build_failure(index, item, error))?;
-            let shape = write_target_shape(&scope, table)
+            let shape = write_target_shape(orch, &scope, table)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let append = db_rows::parse_append(&shape, payload)
@@ -971,7 +976,7 @@ pub(super) async fn dispatch(
             writer
                 .require_table(&scope, table)
                 .map_err(|error| build_failure(index, item, error))?;
-            let shape = write_target_shape(&scope, table)
+            let shape = write_target_shape(orch, &scope, table)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let filters = db_rows::parse_write_filters(&params, &shape, &collection, mode_name)
@@ -1084,7 +1089,7 @@ pub(super) async fn dispatch(
             writer
                 .require_table(&scope, table)
                 .map_err(|error| build_failure(index, item, error))?;
-            let shape = write_target_shape(&scope, table)
+            let shape = write_target_shape(orch, &scope, table)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
             let key = shape.primary_key().ok_or_else(|| {
@@ -1094,7 +1099,7 @@ pub(super) async fn dispatch(
             let mut replaced = None;
             let mut live_note = None;
             let (sql, params, action) = if mode == ChangeMode::Patch {
-                let db = cairn_core_base::threads::store::open(&scope.thread_id)
+                let db = ThreadStore::open(&orch.db.local, &scope.thread_id)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
                 let resolved = db_rows::resolve_row_patch(
@@ -1118,8 +1123,14 @@ pub(super) async fn dispatch(
                 )
                 .map_err(|error| build_failure(index, item, error))?;
                 if headline_patch && retired.is_none() {
-                    live_note =
-                        headlines::still_live(&scope.thread_id, &row_uri, pk, &columns).await;
+                    live_note = headlines::still_live(
+                        &orch.db.local,
+                        &scope.thread_id,
+                        &row_uri,
+                        pk,
+                        &columns,
+                    )
+                    .await;
                 }
                 let (sql, params) = db_rows::update_sql(&shape, key, pk, &columns);
                 (sql, params, RowAction::Update)

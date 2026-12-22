@@ -2299,10 +2299,6 @@ mod runtime_tests {
             cairn_core_base::storage::migrated_test_db("queue-hint.db").await,
         );
         let db = &orch.db.local;
-        cairn_core_base::threads::store::use_test_path(
-            "queue-hint-own",
-            orch.config_dir.join("queue-hint-thread.db"),
-        );
         seed_project(db).await;
         for (number, id) in [(1, "foreign"), (2, "sibling"), (3, "subject")] {
             seed_execution(db, number, id).await;
@@ -2310,6 +2306,7 @@ mod runtime_tests {
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,created_at,updated_at)
                VALUES('queue-hint-own','p','queue-hint-own',1,1),('queue-hint-other','p','queue-hint-other',1,1);
+             INSERT INTO thread_intent(thread_id,id) SELECT id,1 FROM threads;
              UPDATE issues SET parent_thread_id='queue-hint-own' WHERE id IN ('i-sibling','i-subject');
              UPDATE issues SET parent_thread_id='queue-hint-other' WHERE id='i-foreign';",
         )
@@ -2440,10 +2437,6 @@ mod runtime_tests {
         );
         let db = &orch.db.local;
         let own = format!("{name}-own");
-        cairn_core_base::threads::store::use_test_path(
-            &own,
-            orch.config_dir.join(format!("{name}-thread.db")),
-        );
         seed_project(db).await;
         for (number, id) in [(1, "r"), (2, "f"), (3, "w"), (4, "w2")] {
             seed_execution(db, number, id).await;
@@ -2451,6 +2444,7 @@ mod runtime_tests {
         db.execute_script(format!(
             "INSERT INTO threads(id,project_id,name,created_at,updated_at)
                VALUES('{own}','p','{own}',1,1),('{name}-other','p','{name}-other',1,1);
+             INSERT INTO thread_intent(thread_id,id) SELECT id,1 FROM threads;
              UPDATE issues SET parent_thread_id='{own}' WHERE id IN ('i-r','i-w','i-w2');
              UPDATE issues SET parent_thread_id='{name}-other' WHERE id='i-f';"
         ))
@@ -2772,10 +2766,6 @@ mod runtime_tests {
             cairn_core_base::storage::migrated_test_db("thread-queue-forms.db").await,
         );
         let db = &orch.db.local;
-        cairn_core_base::threads::store::use_test_path(
-            "queue-forms-own",
-            orch.config_dir.join("queue-forms-thread.db"),
-        );
         seed_project(db).await;
         for (number, id) in [(1, "a"), (2, "b")] {
             seed_execution(db, number, id).await;
@@ -2783,6 +2773,7 @@ mod runtime_tests {
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,created_at,updated_at)
                VALUES('queue-forms-own','p','queue-forms-own',1,1);
+             INSERT INTO thread_intent(thread_id,id) SELECT id,1 FROM threads;
              UPDATE issues SET parent_thread_id='queue-forms-own' WHERE id IN ('i-a','i-b');
              INSERT INTO issues(id,project_id,number,title,status,created_at,updated_at,parent_thread_id)
                VALUES('i-idle','p',3,'I','active',1,1,'queue-forms-own');",
@@ -2967,10 +2958,6 @@ mod runtime_tests {
             cairn_core_base::storage::migrated_test_db("thread-queue-protection.db").await,
         );
         let db = &orch.db.local;
-        cairn_core_base::threads::store::use_test_path(
-            "queue-dispatch-own",
-            orch.config_dir.join("queue-thread.db"),
-        );
         seed_project(db).await;
         for (number, id) in [(1, "a"), (2, "b"), (3, "foreign")] {
             seed_execution(db, number, id).await;
@@ -2978,6 +2965,7 @@ mod runtime_tests {
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,created_at,updated_at)
                VALUES('queue-dispatch-own','p','queue-dispatch-own',1,1),('queue-dispatch-other','p','queue-dispatch-other',1,1);
+             INSERT INTO thread_intent(thread_id,id) SELECT id,1 FROM threads;
              UPDATE issues SET parent_thread_id='queue-dispatch-own' WHERE id IN ('i-a','i-b');
              UPDATE issues SET parent_thread_id='queue-dispatch-other' WHERE id='i-foreign';",
         )

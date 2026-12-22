@@ -8,12 +8,18 @@ mod insert_expand;
 #[cfg(all(test, feature = "test-utils"))]
 mod replay;
 mod resolve;
+pub(super) mod restore;
+mod scope;
+#[cfg(all(test, feature = "test-utils"))]
+mod testing;
 #[cfg(all(test, feature = "test-utils"))]
 mod tests;
 mod verify;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ObjectKind {
+pub use scope::{query_all, SqlScope, SqlSource};
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum ObjectKind {
     Table,
     Index,
     Trigger,
@@ -21,7 +27,7 @@ enum ObjectKind {
 }
 
 impl ObjectKind {
-    fn from_schema(value: &str) -> DbResult<Self> {
+    pub(super) fn from_schema(value: &str) -> DbResult<Self> {
         match value {
             "table" => Ok(Self::Table),
             "index" => Ok(Self::Index),
@@ -31,7 +37,7 @@ impl ObjectKind {
         }
     }
 
-    const fn as_str(self) -> &'static str {
+    pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Table => "table",
             Self::Index => "index",
@@ -42,15 +48,15 @@ impl ObjectKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Object {
-    n: i64,
-    name: String,
-    kind: ObjectKind,
-    of_table: Option<i64>,
+pub(super) struct Object {
+    pub(super) n: i64,
+    pub(super) name: String,
+    pub(super) kind: ObjectKind,
+    pub(super) of_table: Option<i64>,
 }
 
 impl Object {
-    fn physical_name(&self) -> String {
+    pub(super) fn physical_name(&self) -> String {
         cairn_db::storage::retention::thread_object_name(self.n)
     }
 }
@@ -134,7 +140,7 @@ async fn rename_object(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Starter {
+pub(super) enum Starter {
     Intent,
     Journal,
     Headlines,
@@ -142,14 +148,14 @@ enum Starter {
 }
 
 impl Starter {
-    const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 4] = [
         Self::Intent,
         Self::Journal,
         Self::Headlines,
         Self::GrantWrites,
     ];
 
-    fn from_logical(name: &str) -> Option<Self> {
+    pub(super) fn from_logical(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|starter| starter.logical().eq_ignore_ascii_case(name))
@@ -161,7 +167,7 @@ impl Starter {
             .find(|starter| starter.physical().eq_ignore_ascii_case(name))
     }
 
-    const fn logical(self) -> &'static str {
+    pub(super) const fn logical(self) -> &'static str {
         match self {
             Self::Intent => "intent",
             Self::Journal => "journal",
@@ -170,7 +176,7 @@ impl Starter {
         }
     }
 
-    const fn physical(self) -> &'static str {
+    pub(super) const fn physical(self) -> &'static str {
         match self {
             Self::Intent => "thread_intent",
             Self::Journal => "thread_journal",
@@ -179,7 +185,7 @@ impl Starter {
         }
     }
 
-    const fn columns(self) -> &'static [&'static str] {
+    pub(super) const fn columns(self) -> &'static [&'static str] {
         match self {
             Self::Intent => &["id", "current_intent", "working", "updated_at"],
             Self::Journal => &[
@@ -377,11 +383,13 @@ fn rowid_name(name: &str) -> bool {
 
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use cairn_db::storage::LocalDb;
+use cairn_db::storage::{LocalDb, TrackedRows};
 use cairn_db::turso::Value;
+use futures_util::future::BoxFuture;
 use turso_ast::{Cmd, Stmt};
 use turso_parser::parser::Parser;
 
@@ -389,148 +397,99 @@ const SCHEMA_BUDGET: Duration = Duration::from_secs(2);
 const DDL_WINDOW: Duration = Duration::from_secs(60);
 const DDL_LIMIT: usize = 32;
 
-// WHY: retain this executor with the shared database so opening a resource does not reset DDL admission.
-pub struct ThreadSql<'a> {
-    db: &'a LocalDb,
-    ddl: Mutex<HashMap<String, VecDeque<(Instant, usize)>>>,
-}
+type DdlWindows = HashMap<(PathBuf, String), VecDeque<(Instant, usize)>>;
+
+static DDL_ADMISSION: LazyLock<Mutex<DdlWindows>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug, Default)]
-pub struct StatementResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
-    pub changed: u64,
+pub(super) struct StatementResult {
+    pub(super) columns: Vec<String>,
+    pub(super) rows: Vec<Vec<Value>>,
+    pub(super) changed: u64,
 }
 
-pub struct ThreadReader<'scope, 'db> {
-    namespace: &'scope ThreadSql<'db>,
-    owner: &'scope str,
-}
-
-pub struct ThreadWriter<'scope, 'db> {
-    namespace: &'scope ThreadSql<'db>,
-    owner: &'scope str,
-}
-
-impl ThreadReader<'_, '_> {
-    pub async fn execute(&self, sql: &str, params: Vec<Value>) -> Result<StatementResult, String> {
-        self.namespace.read(self.owner, sql, params).await
+pub(super) async fn transact<T: Send>(
+    db: &LocalDb,
+    thread_id: &str,
+    schema_statements: usize,
+    operation: impl for<'a> FnMut(&'a TrackedConnection) -> BoxFuture<'a, DbResult<T>> + Send,
+) -> DbResult<T> {
+    match NonZeroUsize::new(schema_statements) {
+        Some(count) => {
+            admit_ddl(db, thread_id, count.get())?;
+            db.schema_change(count, operation, SCHEMA_BUDGET).await
+        }
+        None => db.write(operation).await,
     }
 }
 
-impl ThreadWriter<'_, '_> {
-    pub async fn execute(
+fn admit_ddl(db: &LocalDb, thread_id: &str, count: usize) -> DbResult<()> {
+    let mut windows = DDL_ADMISSION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    windows.retain(|_, entries| {
+        while entries
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= DDL_WINDOW)
+        {
+            entries.pop_front();
+        }
+        !entries.is_empty()
+    });
+    let entries = windows
+        .entry((db.path().to_path_buf(), thread_id.to_owned()))
+        .or_default();
+    let used: usize = entries.iter().map(|(_, count)| count).sum();
+    if count > DDL_LIMIT - used {
+        return Err(DbError::internal(format!(
+            "thread schema changes are limited to {DDL_LIMIT} statements per minute"
+        )));
+    }
+    entries.push_back((now, count));
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Statement {
+    command: Cmd,
+    params: Vec<Value>,
+}
+
+impl Statement {
+    pub(super) fn parse(sql: &str, params: Vec<Value>) -> DbResult<Self> {
+        let mut batch = parse_batch(sql, vec![params])?;
+        batch.pop().ok_or_else(|| DbError::internal("SQL is empty"))
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(super) fn parse_script(sql: &str) -> DbResult<Vec<Self>> {
+        let mut parser = Parser::new(sql.as_bytes());
+        let mut count = 0;
+        while parser
+            .next_cmd()
+            .map_err(|error| DbError::internal(error.to_string()))?
+            .is_some()
+        {
+            count += 1;
+        }
+        parse_batch(sql, vec![Vec::new(); count])
+    }
+
+    pub(super) fn is_schema_change(&self) -> bool {
+        matches!(&self.command, Cmd::Stmt(stmt) if is_ddl(stmt))
+    }
+
+    pub(super) async fn execute(
         &self,
-        sql: &str,
-        params: Vec<Vec<Value>>,
-    ) -> Result<Vec<StatementResult>, String> {
-        self.namespace.write(self.owner, sql, params).await
-    }
-}
-
-impl<'a> ThreadSql<'a> {
-    pub fn new(db: &'a LocalDb) -> Self {
-        Self {
-            db,
-            ddl: Mutex::default(),
-        }
-    }
-
-    pub fn reader<'scope>(&'scope self, owner: &'scope str) -> ThreadReader<'scope, 'a> {
-        ThreadReader {
-            namespace: self,
-            owner,
-        }
-    }
-
-    pub fn writer<'scope>(&'scope self, owner: &'scope str) -> ThreadWriter<'scope, 'a> {
-        ThreadWriter {
-            namespace: self,
-            owner,
-        }
-    }
-
-    async fn read(
-        &self,
+        conn: &TrackedConnection,
         thread_id: &str,
-        sql: &str,
-        params: Vec<Value>,
-    ) -> Result<StatementResult, String> {
-        let mut batch = parse_batch(sql, vec![params]).map_err(public_error)?;
-        let (stmt, params) = batch.pop().expect("a single parsed statement");
-        if !matches!(stmt, Stmt::Select(_) | Stmt::Pragma { .. }) {
-            return Err("this thread SQL entry point is read-only".into());
-        }
-        let tenant = thread_id.to_owned();
-        self.db
-            .read(move |conn| {
-                Box::pin(async move { execute_one(conn, &tenant, stmt, &params, Mode::Read).await })
-            })
-            .await
-            .map_err(public_error)
-    }
-
-    async fn write(
-        &self,
-        thread_id: &str,
-        sql: &str,
-        params: Vec<Vec<Value>>,
-    ) -> Result<Vec<StatementResult>, String> {
-        let batch = parse_batch(sql, params).map_err(public_error)?;
-        let ddl = NonZeroUsize::new(batch.iter().filter(|(stmt, _)| is_ddl(stmt)).count());
-        if let Some(ddl) = ddl {
-            self.admit_ddl(thread_id, ddl.get()).map_err(public_error)?;
-        }
-        let tenant = thread_id.to_owned();
-        let result = match ddl {
-            Some(count) => {
-                self.db
-                    .schema_change(
-                        count,
-                        move |conn| execute_batch(conn, tenant.clone(), batch.clone()),
-                        SCHEMA_BUDGET,
-                    )
-                    .await
-            }
-            None => {
-                self.db
-                    .write(move |conn| execute_batch(conn, tenant.clone(), batch.clone()))
-                    .await
-            }
-        };
-        result.map_err(public_error)
-    }
-
-    fn admit_ddl(&self, thread_id: &str, count: usize) -> DbResult<()> {
-        let mut windows = self
-            .ddl
-            .lock()
-            .map_err(|_| DbError::internal("thread DDL admission is unavailable"))?;
-        let now = Instant::now();
-        windows.retain(|_, entries| {
-            while entries
-                .front()
-                .is_some_and(|(at, _)| now.duration_since(*at) >= DDL_WINDOW)
-            {
-                entries.pop_front();
-            }
-            !entries.is_empty()
-        });
-        let entries = windows.entry(thread_id.to_owned()).or_default();
-        let used: usize = entries.iter().map(|(_, count)| count).sum();
-        if count > DDL_LIMIT - used {
-            return Err(DbError::internal(
-                "thread schema changes are limited to 32 statements per minute",
-            ));
-        }
-        entries.push_back((now, count));
-        Ok(())
+    ) -> DbResult<StatementResult> {
+        execute_one(conn, thread_id, &self.command, &self.params, Mode::Write).await
     }
 }
 
-type Batch = Vec<(Stmt, Vec<Value>)>;
-
-fn parse_batch(sql: &str, params: Vec<Vec<Value>>) -> DbResult<Batch> {
+fn parse_batch(sql: &str, params: Vec<Vec<Value>>) -> DbResult<Vec<Statement>> {
     crate::resource_support::sql_policy::refuse_retired_rulings(sql).map_err(DbError::internal)?;
     let mut statements = Vec::new();
     let mut end = 0;
@@ -539,20 +498,13 @@ fn parse_batch(sql: &str, params: Vec<Vec<Value>>) -> DbResult<Batch> {
         .next_cmd()
         .map_err(|error| DbError::internal(error.to_string()))?
     {
-        match command {
-            Cmd::Stmt(stmt) => {
-                let start = end;
-                end = parser.offset();
-                let source = sql
-                    .get(start..end)
-                    .ok_or_else(|| DbError::internal("invalid SQL statement boundary"))?;
-                let count = crate::resource_support::sql_policy::parameter_count(source);
-                statements.push((stmt, count));
-            }
-            Cmd::Explain(_) | Cmd::ExplainQueryPlan { .. } => {
-                return Err(DbError::internal("EXPLAIN is not available for thread SQL"));
-            }
-        }
+        let start = end;
+        end = parser.offset();
+        let source = sql
+            .get(start..end)
+            .ok_or_else(|| DbError::internal("invalid SQL statement boundary"))?;
+        let count = crate::resource_support::sql_policy::parameter_count(source);
+        statements.push((command, count));
     }
     if statements.is_empty() {
         return Err(DbError::internal("SQL is empty"));
@@ -568,7 +520,7 @@ fn parse_batch(sql: &str, params: Vec<Vec<Value>>) -> DbResult<Batch> {
         .into_iter()
         .zip(params)
         .enumerate()
-        .map(|(index, ((stmt, count), params))| {
+        .map(|(index, ((command, count), params))| {
             if count != params.len() {
                 return Err(DbError::internal(format!(
                     "statement {} has {count} bind slots, {} values supplied",
@@ -576,7 +528,7 @@ fn parse_batch(sql: &str, params: Vec<Vec<Value>>) -> DbResult<Batch> {
                     params.len()
                 )));
             }
-            Ok((stmt, params))
+            Ok(Statement { command, params })
         })
         .collect()
 }
@@ -596,52 +548,51 @@ fn is_ddl(stmt: &Stmt) -> bool {
     )
 }
 
-fn execute_batch<'a>(
-    conn: &'a TrackedConnection,
-    tenant: String,
-    batch: Batch,
-) -> futures_util::future::BoxFuture<'a, DbResult<Vec<StatementResult>>> {
-    Box::pin(async move {
-        let mut results = Vec::with_capacity(batch.len());
-        for (stmt, params) in batch {
-            results.push(execute_one(conn, &tenant, stmt, &params, Mode::Write).await?);
-        }
-        Ok(results)
-    })
-}
-
-fn public_error(error: DbError) -> String {
-    cairn_core_base::threads::store::sanitize_error(error)
-}
-
 async fn execute_one(
     conn: &TrackedConnection,
     tenant: &str,
-    mut stmt: Stmt,
+    command: &Cmd,
     params: &[Value],
     mode: Mode,
 ) -> DbResult<StatementResult> {
     let objects = load_objects(conn, tenant).await?;
-    let starter = match &stmt {
+    execute_in_snapshot(conn, tenant, &objects, command, params, mode)
+        .await
+        .map_err(|error| logical_error(error, &objects, starter_target(command)))
+}
+
+fn starter_target(command: &Cmd) -> Option<Starter> {
+    let Cmd::Stmt(stmt) = command else {
+        return None;
+    };
+    match stmt {
         Stmt::Insert { tbl_name, .. } | Stmt::Delete { tbl_name, .. } => {
             Starter::from_logical(tbl_name.name.as_str())
         }
         Stmt::Update(update) => Starter::from_logical(update.tbl_name.name.as_str()),
         _ => None,
-    };
-    execute_in_snapshot(conn, tenant, &objects, &mut stmt, params, mode)
-        .await
-        .map_err(|error| map_error(error, &objects, starter))
+    }
 }
 
 async fn execute_in_snapshot(
     conn: &TrackedConnection,
     tenant: &str,
     objects: &[Object],
-    stmt: &mut Stmt,
+    command: &Cmd,
     params: &[Value],
     mode: Mode,
 ) -> DbResult<StatementResult> {
+    let Cmd::Stmt(stmt) = command else {
+        let mut rows = explain(conn, tenant, objects, command, params.to_vec(), mode).await?;
+        let mut result = StatementResult {
+            columns: rows.column_names(),
+            ..StatementResult::default()
+        };
+        while let Some(row) = rows.next().await? {
+            result.rows.push(row_values(&row)?);
+        }
+        return Ok(result);
+    };
     if is_ddl(stmt) {
         if mode != Mode::Write || !params.is_empty() {
             return Err(DbError::internal(
@@ -654,17 +605,35 @@ async fn execute_in_snapshot(
             ..StatementResult::default()
         });
     }
+    let (stmt, expanded, run_mode) = resolve_statement(conn, tenant, objects, stmt, mode).await?;
+    if expanded {
+        let expanded = insert_expand::execute(conn, stmt, tenant, objects, params).await?;
+        return Ok(StatementResult {
+            columns: expanded.columns,
+            rows: expanded.rows,
+            changed: expanded.changed,
+        });
+    }
+    run_verified(conn, stmt, params, run_mode, tenant, objects).await
+}
 
+async fn resolve_statement(
+    conn: &TrackedConnection,
+    tenant: &str,
+    objects: &[Object],
+    stmt: &Stmt,
+    mode: Mode,
+) -> DbResult<(Stmt, bool, Mode)> {
     if let Stmt::Pragma { name, body } = stmt {
         let argument = pragma_argument(name, body.as_ref())?;
         let pragma = pragma_by_name(name.name.as_str(), argument.as_deref())?;
-        *stmt = Stmt::Select(catalog::pragma(conn, objects, pragma).await?);
-        return run_verified(conn, stmt.clone(), params, Mode::Read, tenant, objects).await;
+        let select = catalog::pragma(conn, objects, pragma).await?;
+        return Ok((Stmt::Select(select), false, Mode::Read));
     }
 
     use resolve::CatalogKind;
     let mut sources = resolve::CatalogSources::default();
-    let (stmt, expanded, run_mode) = loop {
+    loop {
         let mut candidate = stmt.clone();
         let missing = std::cell::Cell::new(None);
         let attempt = resolve_regular(
@@ -693,19 +662,67 @@ async fn execute_in_snapshot(
             }
             None => {
                 let (expanded, run_mode) = attempt?;
-                break (candidate, expanded, run_mode);
+                return Ok((candidate, expanded, run_mode));
             }
         }
-    };
-    if expanded {
-        let expanded = insert_expand::execute(conn, stmt, tenant, objects, params).await?;
-        return Ok(StatementResult {
-            columns: expanded.columns,
-            rows: expanded.rows,
-            changed: expanded.changed,
-        });
     }
-    run_verified(conn, stmt, params, run_mode, tenant, objects).await
+}
+
+// WHY: the engine's plan names physical objects, so the rows are renamed and served again as
+// literals, which leaves every caller one kind of row stream.
+async fn explain(
+    conn: &TrackedConnection,
+    tenant: &str,
+    objects: &[Object],
+    command: &Cmd,
+    params: Vec<Value>,
+    mode: Mode,
+) -> DbResult<TrackedRows> {
+    let (Cmd::Explain(stmt) | Cmd::ExplainQueryPlan { stmt, .. } | Cmd::Stmt(stmt)) = command;
+    if is_ddl(stmt) {
+        return Err(DbError::internal(
+            "EXPLAIN is not available for a thread schema change",
+        ));
+    }
+    let (stmt, expanded, run_mode) = resolve_statement(conn, tenant, objects, stmt, mode).await?;
+    if expanded {
+        return Err(DbError::internal(
+            "EXPLAIN is not available for an INSERT into a starter record: Cairn runs it as several statements",
+        ));
+    }
+    let sql = render_sql(&Cmd::Stmt(stmt.clone()))?;
+    verify::verify(&sql, run_mode, tenant, objects)?;
+    let command = match command {
+        Cmd::ExplainQueryPlan { format, .. } => Cmd::ExplainQueryPlan {
+            stmt,
+            format: *format,
+        },
+        _ => Cmd::Explain(stmt),
+    };
+    let mut rows = conn.query(render_sql(&command)?, params).await?;
+    let columns = rows.column_names();
+    let mut plan = Vec::new();
+    while let Some(row) = rows.next().await? {
+        let mut values = row_values(&row)?;
+        for value in &mut values {
+            if let Value::Text(text) = value {
+                *text = logical_names(text, objects);
+            }
+        }
+        plan.push(values);
+    }
+    drop(rows);
+    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+    let select = catalog::project(&columns, plan)?;
+    Ok(conn
+        .query(render_sql(&Cmd::Stmt(Stmt::Select(select)))?, ())
+        .await?)
+}
+
+fn row_values(row: &cairn_db::turso::Row) -> DbResult<Vec<Value>> {
+    (0..row.column_count())
+        .map(|index| Ok(row.get_value(index)?))
+        .collect()
 }
 
 fn resolve_regular(
@@ -754,11 +771,7 @@ async fn run_verified(
     } else {
         let mut rows = statement.query(params.to_vec()).await?;
         while let Some(row) = rows.next().await? {
-            result.rows.push(
-                (0..row.column_count())
-                    .map(|column| row.get_value(column))
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            result.rows.push(row_values(&row)?);
         }
         if mode == Mode::Write {
             result.changed = result.rows.len() as u64;
@@ -812,27 +825,34 @@ fn pragma_by_name<'a>(name: &str, argument: Option<&'a str>) -> DbResult<catalog
     Ok(pragma)
 }
 
-fn map_error(error: DbError, objects: &[Object], starter: Option<Starter>) -> DbError {
+fn logical_names(text: &str, objects: &[Object]) -> String {
+    static PHYSICAL: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(sqlite_autoindex_)?(thread_obj_[0-9]+|thread_intent|thread_journal|thread_headlines|thread_grant_writes)(_[0-9]+)?\b",
+        )
+        .unwrap()
+    });
+    PHYSICAL
+        .replace_all(text, |token: &regex::Captures<'_>| {
+            let physical = &token[2];
+            let logical = match Starter::from_physical(physical) {
+                Some(starter) => starter.logical(),
+                None => objects
+                    .iter()
+                    .find(|object| object.physical_name().eq_ignore_ascii_case(physical))
+                    .map_or("thread object", |object| object.name.as_str()),
+            };
+            let around = |group| token.get(group).map_or("", |part| part.as_str());
+            format!("{}{logical}{}", around(1), around(3))
+        })
+        .into_owned()
+}
+
+fn logical_error(error: DbError, objects: &[Object], starter: Option<Starter>) -> DbError {
     if error.is_transient() || !matches!(error, DbError::Turso(_)) {
         return error;
     }
-    static PHYSICAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:thread_obj_[0-9]+|thread_intent|thread_journal|thread_headlines|thread_grant_writes)\b").unwrap()
-    });
-    let message = error.to_string();
-    let logical = PHYSICAL.replace_all(&message, |token: &regex::Captures<'_>| {
-        let physical = &token[0];
-        if let Some(starter) = Starter::from_physical(physical) {
-            return starter.logical().to_owned();
-        }
-        objects
-            .iter()
-            .find(|object| object.physical_name().eq_ignore_ascii_case(physical))
-            .map_or_else(|| "thread object".into(), |object| object.name.clone())
-    });
-    if let Some(fix) = super::db_store::check_failure_fix(&logical, starter.map(Starter::logical)) {
-        return DbError::internal(fix);
-    }
+    let logical = logical_names(&error.to_string(), objects);
     if let Some(starter) = starter {
         let name = starter.logical();
         let composite = format!("UNIQUE constraint failed: {name}.thread_id, {name}.id");
@@ -841,7 +861,7 @@ fn map_error(error: DbError, objects: &[Object], starter: Option<Starter>) -> Db
             return DbError::internal(logical.replacen(&composite, &legacy, 1));
         }
     }
-    DbError::internal(logical.into_owned())
+    DbError::internal(logical)
 }
 
 #[cfg(test)]

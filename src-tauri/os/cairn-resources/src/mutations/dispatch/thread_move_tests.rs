@@ -139,9 +139,10 @@ async fn a_move_keeps_the_threads_identity_and_bumps_all_three_rows() {
         Some(tree.child_id.clone()),
         "its issues stay its own"
     );
-    let store = cairn_core_base::threads::store::open(&tree.child_id)
-        .await
-        .unwrap();
+    let store =
+        cairn_core::threads::db_store::ThreadStore::open(&tree.orch.db.local, &tree.child_id)
+            .await
+            .unwrap();
     assert_eq!(
         store
             .query_opt_i64("SELECT COUNT(*) FROM headlines", ())

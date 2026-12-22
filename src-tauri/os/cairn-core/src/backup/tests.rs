@@ -187,6 +187,15 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         return;
     }
     seed_multipart(&orch.db.local).await;
+    crate::threads::testing::seed_record(&orch.db.local, "backup-thread")
+        .await
+        .execute_script(
+            "INSERT INTO journal(kind, note) VALUES ('decision', 'kept');
+             CREATE TABLE board(id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO board(body) VALUES ('mine');",
+        )
+        .await
+        .unwrap();
     let s3 = MockS3::start().await;
     let (ctx, _cancel) = context(&orch, &s3).await;
 
@@ -281,7 +290,19 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
         .await
         .unwrap();
     assert_eq!(row_digests(&restored).await, rows_at_first);
-    drop(restored);
+    let restored = Arc::new(restored);
+    let record = crate::threads::db_store::ThreadStore::open(&restored, "backup-thread")
+        .await
+        .unwrap();
+    assert_eq!(
+        record
+            .query_opt_text("SELECT j.note || b.body FROM journal j, board b", ())
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("keptmine")
+    );
+    drop((record, restored));
     let leftovers: Vec<_> = std::fs::read_dir(&parent)
         .unwrap()
         .flatten()

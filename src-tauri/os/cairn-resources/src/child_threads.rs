@@ -44,7 +44,9 @@ pub(crate) async fn section(db: &LocalDb, thread_id: &str) -> String {
             own.as_deref(),
             parent.as_deref(),
         ),
-        Ok(Some(Place::Parent { uri, open, closed })) => parent_section(&uri, open, closed).await,
+        Ok(Some(Place::Parent { uri, open, closed })) => {
+            parent_section(db, &uri, open, closed).await
+        }
         Ok(None) => String::new(),
         Err(error) => format!(
             "\n## Child threads\n\n_Could not read this thread's place in the tree: {error}_\n"
@@ -237,7 +239,7 @@ async fn load(
     Ok(Some(Place::Parent { uri, open, closed }))
 }
 
-async fn parent_section(uri: &str, open: Vec<Child>, closed: i64) -> String {
+async fn parent_section(db: &LocalDb, uri: &str, open: Vec<Child>, closed: i64) -> String {
     let mut out = format!(
         "\n## Child threads\n\n\
          _Each works inside your charter and reports to you: its headlines and questions come here, not to the operator. A new question wakes you with a message; headlines never do. Below are each child's unread headlines, oldest first: once read, patch the child's `db/headlines` with `{{seen:{{through:N}}}}` (N the last one you read), which is your cursor alone and lets the oldest read lines give way at the child's ten-line cap. Answer a child's question at its address, or, if it needs the operator, ask your own question with `source:\"<its address>\"`; steer a child by appending `{{content}}` to it; ask for a new one by appending `{{name, jurisdiction}}` to {uri}/threads, which files a request: the thread does not exist yet, the request is with the operator, and the verdict will wake you; close one by patching it with `{{status:\"closed\"}}`._\n\n"
@@ -276,7 +278,7 @@ async fn parent_section(uri: &str, open: Vec<Child>, closed: i64) -> String {
                 child.questions.len() - QUESTIONS_PER_CHILD
             ));
         }
-        let (lines, more) = unread_headlines(&child.id, child.seen_through, &now).await;
+        let (lines, more) = unread_headlines(db, &child.id, child.seen_through, &now).await;
         for (id, line, reference) in &lines {
             out.push_str(&format!(
                 "  - #{id} · unread — {} ({reference})\n",
@@ -304,17 +306,16 @@ async fn parent_section(uri: &str, open: Vec<Child>, closed: i64) -> String {
 }
 
 async fn unread_headlines(
+    db: &LocalDb,
     thread_id: &str,
     seen_through: i64,
     now: &str,
 ) -> (Vec<(i64, String, String)>, usize) {
-    let Ok(Some(store)) = cairn_core_base::threads::store::open_existing(thread_id).await else {
-        return (Vec::new(), 0);
-    };
-    let rows = store
+    let rows = db
         .query_all(
-            "SELECT id, line, ref FROM headlines WHERE until > ?1 AND id > ?2 ORDER BY id",
-            params![now.to_string(), seen_through],
+            "SELECT id, line, ref FROM thread_headlines
+              WHERE thread_id = ?1 AND until > ?2 AND id > ?3 ORDER BY id",
+            params![thread_id.to_string(), now.to_string(), seen_through],
             |row| Ok((row.i64(0)?, row.text(1)?, row.text(2)?)),
         )
         .await

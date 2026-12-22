@@ -141,8 +141,8 @@ fn the_wire_shape_is_camel_case_with_snake_case_kinds() {
 
 #[tokio::test]
 async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = cairn_core_base::storage::migrated_test_db("notif-headline").await;
+    let db =
+        std::sync::Arc::new(cairn_core_base::storage::migrated_test_db("notif-headline").await);
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES ('p-nh', 'default', 'Headlines', 'nh', '/tmp/nh', 1, 1);
@@ -158,10 +158,7 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
     )
     .await
     .unwrap();
-    cairn_core_base::threads::store::use_test_path("nh-thread", dir.path().join("nh-thread.db"));
-    let store = cairn_core_base::threads::store::open("nh-thread")
-        .await
-        .unwrap();
+    let store = crate::threads::testing::seed_record(&db, "nh-thread").await;
     for (ts, line, link) in [
         (
             "2026-11-10T01:00:00Z",

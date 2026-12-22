@@ -179,6 +179,23 @@ async fn exports_each_format_and_refuses_an_unclassified_schema_before_publicati
         thread.close().unwrap();
     }
 
+    db.execute(
+        "INSERT INTO threads (id, project_id, name, created_at, updated_at)
+         VALUES ('thread-export', 'project-export', 'recorded', 1, 1)",
+        (),
+    )
+    .await
+    .unwrap();
+    crate::threads::testing::seed_record(&db, "thread-export")
+        .await
+        .execute_script(format!(
+            "INSERT INTO journal(kind, note) VALUES ('event', 'ordinary entry {secret}');
+             CREATE TABLE board(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT);
+             INSERT INTO board(body) VALUES ('ordinary card {digest}');"
+        ))
+        .await
+        .unwrap();
+
     let empty = ExportSpec {
         destination: state.path().join("unsafe"),
         sqlite: false,
@@ -267,8 +284,8 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
             assert!(reader.status().unwrap().success());
         }
         assert_eq!(spec.destination.join(MAIN_DB).is_file(), sqlite);
-        assert_eq!(report.sqlite_paths.len(), if sqlite { 3 } else { 0 });
-        assert_eq!(report.counts.get("threadStores"), Some(&2));
+        assert_eq!(report.sqlite_paths.len(), if sqlite { 4 } else { 0 });
+        assert_eq!(report.counts.get("threadStores"), Some(&3));
         assert!(spec.destination.join(report.manifest_json).is_file());
         let readable_issues = spec.destination.join("readable/issues");
         assert_eq!(readable_issues.is_dir(), json_markdown);
@@ -306,6 +323,27 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
             assert!(readable_issues.join("workspace-000000.md").is_file());
         }
         if sqlite {
+            let recorded: Vec<(String, String)> = report
+                .sqlite_paths
+                .iter()
+                .filter_map(|relative| {
+                    let db = Connection::open_with_flags(
+                        spec.destination.join(relative),
+                        OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )
+                    .unwrap();
+                    db.query_row(
+                        "SELECT j.note, b.body FROM journal j JOIN board b ON b.id = j.id",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .ok()
+                })
+                .collect();
+            let [(note, body)] = recorded.as_slice() else {
+                panic!("one exported file holds the thread's record: {recorded:?}");
+            };
+            assert!(note.contains("ordinary entry") && body.contains("ordinary card"));
             let projected = Connection::open_with_flags(
                 spec.destination.join(MAIN_DB),
                 OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -325,6 +363,17 @@ for (const path of JSON.parse(process.env.CAIRN_TEST_EXPORTED_SQLITE)) {
                     projected.query_row(sql, [], |row| row.get(0)).unwrap();
                 assert!(projected_text.contains(marker));
             }
+            let copied: i64 = projected
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_schema WHERE name = 'thread_journal' OR name LIKE 'thread_obj_%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                copied, 0,
+                "a thread's rows are exported once, in its own file"
+            );
             let context: String = projected
                 .query_row(
                     "SELECT context FROM projects WHERE id = 'project-export'",

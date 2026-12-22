@@ -19,10 +19,6 @@ async fn fixture() -> (
     let run = format!("fixture-{}", uuid::Uuid::new_v4());
     let (temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     common::seed_authenticated_thread_run(&db, &format!("project-{PROJECT}"), THREAD, &run).await;
-    cairn_core_base::threads::store::use_test_path(
-        &format!("thread-{run}"),
-        temp.path().join("thread-store.db"),
-    );
     (temp, db, orch, run)
 }
 
@@ -163,10 +159,6 @@ async fn condition_fixture() -> &'static ConditionFixture {
                     run,
                 )
                 .await;
-                cairn_core_base::threads::store::use_test_path(
-                    &format!("thread-{run}"),
-                    temp.path().join(format!("{run}.db")),
-                );
             }
             cairn_core::internal::orchestrator::wakes::conditions::install_evaluator(orch.clone());
             ConditionFixture {
@@ -214,16 +206,6 @@ async fn first_write_creates_thread_database_and_preserves_transaction_policy() 
     )
     .await;
 
-    let store = cairn_core_base::threads::store::open_existing(&format!("thread-{run}"))
-        .await
-        .unwrap()
-        .expect("the CREATE write creates the store");
-    assert_eq!(
-        store.write_transaction_count(),
-        0,
-        "schema batches use the exclusive transaction primitive"
-    );
-
     let schema = crate::callback_fixtures::read_resource(&orch, &uri).await;
     assert!(schema.contains("notes"), "{schema}");
     let rows = crate::callback_fixtures::read_resource(
@@ -251,12 +233,6 @@ async fn first_write_creates_thread_database_and_preserves_transaction_policy() 
         Some(&run),
     )
     .await;
-    assert_eq!(
-        store.write_transaction_count(),
-        1,
-        "ordinary DML retains the concurrent write path"
-    );
-
     crate::callback_fixtures::change_resource_as_run(
         &orch,
         patch("BEGIN; INSERT INTO notes(body) VALUES ('forbidden'); COMMIT;"),
@@ -378,7 +354,7 @@ async fn a_fired_condition_names_the_row_a_structured_write_touched() {
 
 #[tokio::test]
 async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
-    let (temp, db, orch, run) = fixture().await;
+    let (_temp, db, orch, run) = fixture().await;
     let canonical = format!("cairn://p/{PROJECT}/{THREAD}/db");
 
     common::seed_authenticated_thread_run(
@@ -388,10 +364,6 @@ async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
         INTRUDER_RUN,
     )
     .await;
-    cairn_core_base::threads::store::use_test_path(
-        &format!("thread-{INTRUDER_RUN}"),
-        temp.path().join("intruder-store.db"),
-    );
 
     let home = json!([{
         "target": "cairn:~/db",

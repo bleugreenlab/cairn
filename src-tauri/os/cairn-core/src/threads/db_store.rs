@@ -1,16 +1,108 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
 
+use super::namespace::{self, SqlScope, SqlSource, Statement};
 use crate::resource_support::sql_policy;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_core_base::threads::db_schema::CATALOG_TABLE_PREDICATE;
-#[cfg(test)]
-use cairn_core_base::threads::store::use_test_path;
-use cairn_core_base::threads::store::{
-    open, open_path, sanitize_error, store_path, validate_thread_id,
-};
+use cairn_core_base::threads::store::sanitize_error;
+
+#[derive(Clone)]
+pub struct ThreadStore {
+    pub thread_id: String,
+    pub db: Arc<LocalDb>,
+}
+
+impl ThreadStore {
+    pub async fn open(db: &Arc<LocalDb>, thread_id: &str) -> Result<Self, String> {
+        require_record(db, thread_id).await?;
+        Ok(Self {
+            thread_id: thread_id.to_string(),
+            db: db.clone(),
+        })
+    }
+
+    pub async fn query_all<T: Send + 'static>(
+        &self,
+        sql: impl Into<String>,
+        params: impl cairn_db::turso::IntoParams + Send + 'static,
+        map: impl Fn(&cairn_db::turso::Row) -> DbResult<T> + Send + Sync + 'static,
+    ) -> DbResult<Vec<T>> {
+        namespace::query_all(self, sql, params, map).await
+    }
+}
+
+impl SqlSource for ThreadStore {
+    fn local(&self) -> &LocalDb {
+        &self.db
+    }
+
+    fn scope(&self) -> SqlScope {
+        SqlScope::Thread(self.thread_id.clone())
+    }
+}
+
+// WHY: birth and the store import both write the intent row, so a thread without one still has
+// its record in a file. An empty record served in its place would take new rows whose ids collide
+// with the file's when the import is retried.
+pub async fn require_record(db: &LocalDb, thread_id: &str) -> Result<(), String> {
+    let moved = db
+        .query_opt_i64(
+            "SELECT 1 FROM thread_intent WHERE thread_id = ?1 AND id = 1",
+            (thread_id.to_string(),),
+        )
+        .await
+        .map_err(sanitize_error)?
+        .is_some();
+    if moved {
+        return Ok(());
+    }
+    Err(match super::store_import::held_reason(thread_id) {
+        Some(reason) => format!(
+            "this thread's record has not been moved into the database yet: {reason}. Its file is untouched, and the next start of Cairn tries again"
+        ),
+        None => "this thread has no record in the database: it does not exist, or its record has not been moved in yet".to_string(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadCensus {
+    pub tables: Vec<(String, i64)>,
+    pub last_write: Option<i64>,
+}
+
+pub async fn census(db: &LocalDb, thread_id: &str) -> DbResult<ThreadCensus> {
+    let owner = thread_id.to_string();
+    let made = db
+        .query_all(
+            "SELECT n, name FROM thread_objects WHERE thread_id = ?1 AND kind = 'table' ORDER BY name",
+            (owner.clone(),),
+            |row| Ok((row.i64(0)?, row.text(1)?)),
+        )
+        .await?;
+    let mut tables = Vec::with_capacity(made.len());
+    for (n, name) in made {
+        let table = cairn_db::storage::retention::thread_object_name(n);
+        let rows = db
+            .query_opt_i64(format!("SELECT COUNT(*) FROM {table}"), ())
+            .await?;
+        tables.push((name, rows.unwrap_or(0)));
+    }
+    let mut newest: Option<String> = None;
+    for sql in [
+        "SELECT updated_at FROM thread_intent WHERE thread_id = ?1 AND id = 1",
+        "SELECT MAX(ts) FROM thread_journal WHERE thread_id = ?1",
+        "SELECT MAX(ts) FROM thread_headlines WHERE thread_id = ?1",
+        "SELECT MAX(ts) FROM thread_grant_writes WHERE thread_id = ?1",
+    ] {
+        newest = newest.max(db.query_opt_text(sql, (owner.clone(),)).await?);
+    }
+    Ok(ThreadCensus {
+        tables,
+        last_write: newest
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+            .map(|at| at.timestamp()),
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowAction {
@@ -100,49 +192,45 @@ pub async fn apply_write(
     scope: &WriteScope,
     statements: Vec<WriteStatement>,
     emitter: &dyn cairn_core_base::services::EventEmitter,
-    outbox: &LocalDb,
+    db: &Arc<LocalDb>,
 ) -> Result<WriteOutcome, String> {
     police(&statements)?;
-    let db = open(&scope.thread_id).await?;
-    let changes_schema = statements.iter().any(|statement| {
-        matches!(
-            sql_policy::sql_tokens(&statement.sql)
-                .first()
-                .map(String::as_str),
-            Some("CREATE" | "DROP" | "ALTER")
-        )
-    });
-    // WHY: Turso refuses DDL in concurrent write mode.
+    let store = ThreadStore::open(db, &scope.thread_id).await?;
+    let mut parsed = Vec::with_capacity(statements.len());
+    for (index, statement) in statements.iter().enumerate() {
+        let resolved =
+            Statement::parse(&statement.sql, statement.params.clone()).map_err(|error| {
+                let failed = StatementFailure {
+                    index,
+                    position: statement.row.as_ref().and_then(|target| target.position),
+                    error: error.to_string(),
+                };
+                format!("{}: {}", failed.label(), sanitize_error(&failed.error))
+            })?;
+        parsed.push((resolved, statement.clone()));
+    }
+    let schema_statements = parsed
+        .iter()
+        .filter(|(statement, _)| statement.is_schema_change())
+        .count();
     let failure: FailureSlot = Arc::default();
-    let executed = if changes_schema {
-        let statements = statements.clone();
-        let failure = failure.clone();
-        let attribution = scope.attribution.clone();
-        db.exclusive(move |conn| {
-            Box::pin(execute_statements(
-                conn,
-                statements.clone(),
-                failure.clone(),
-                attribution.clone(),
-            ))
-        })
-        .await
-    } else {
-        let statements = statements.clone();
-        let failure = failure.clone();
-        let attribution = scope.attribution.clone();
-        db.write(move |conn| {
-            Box::pin(execute_statements(
-                conn,
-                statements.clone(),
-                failure.clone(),
-                attribution.clone(),
-            ))
-        })
-        .await
-    };
+    let batch = Arc::new(WriteBatch {
+        thread_id: scope.thread_id.clone(),
+        statements: parsed,
+        attribution: scope.attribution.clone(),
+        reindex_thread: schema_statements > 0,
+    });
+    let slot = failure.clone();
+    let executed = namespace::transact(db, &scope.thread_id, schema_statements, move |conn| {
+        let (batch, failure) = (batch.clone(), slot.clone());
+        Box::pin(async move { execute_statements(conn, &batch, &failure).await })
+    })
+    .await;
     let executed = match executed {
         Ok(executed) => executed,
+        Err(DbError::SchemaChangeBudgetExceeded) => {
+            return Err("this schema change took longer than the 2 seconds one may hold the database for, so nothing was applied. Create the table in one write and fill it in a second".to_string())
+        }
         Err(error) => {
             let failed = failure
                 .lock()
@@ -150,37 +238,12 @@ pub async fn apply_write(
                 .take();
             return Err(match failed {
                 Some(failed) => {
-                    explain_failure(&db, scope, &statements[failed.index], &failed).await
+                    explain_failure(&store, scope, &statements[failed.index], &failed).await
                 }
                 None => sanitize_error(error),
             });
         }
     };
-
-    let mut indexing = super::search_rows::RowIndexing::default();
-    if changes_schema {
-        indexing.thread(&scope.thread_id);
-    }
-    for (statement, result) in statements.iter().zip(&executed.per_statement) {
-        match &statement.row {
-            Some(target) => match (&target.key, &result.returned_key) {
-                (RowKey::Known(key), _) | (RowKey::Returned, Some(key)) => indexing.row(
-                    &scope.thread_id,
-                    &target.table,
-                    key,
-                    target.action == RowAction::Delete,
-                ),
-                (RowKey::Matched, _) => indexing.table(&scope.thread_id, &target.table),
-                _ => {}
-            },
-            None => match sql_policy::statement_target(&statement.sql) {
-                Some((table, _)) => indexing.table(&scope.thread_id, &table),
-                None if is_read_statement(&statement.sql) => {}
-                None => indexing.thread(&scope.thread_id),
-            },
-        }
-    }
-    indexing.enqueue(outbox).await;
 
     let root = scope.db_root();
     let structured_rows = |table: &str, action: RowAction| {
@@ -267,7 +330,7 @@ pub async fn apply_write(
                 "threadId": scope.thread_id,
             }),
         );
-        super::headlines::rearm_thread(&scope.thread_id, &scope.project_id).await;
+        super::headlines::rearm_thread(db, &scope.thread_id, &scope.project_id).await;
     }
     let row_uris: Vec<String> = rows.iter().flatten().cloned().collect();
     crate::orchestrator::wakes::conditions::notify_thread_db_written(&scope.thread_id, &row_uris);
@@ -324,30 +387,6 @@ fn check_parameter_count(
     ))
 }
 
-pub(crate) async fn initialize_for_creation(
-    thread_id: &str,
-    main_db_path: &Path,
-) -> Result<PathBuf, String> {
-    validate_thread_id(thread_id)?;
-    #[cfg(test)]
-    use_test_path(
-        thread_id,
-        main_db_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("thread-databases")
-            .join(format!("{thread_id}.db")),
-    );
-    #[cfg(not(test))]
-    let _ = main_db_path;
-    let path = store_path(thread_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(sanitize_error)?;
-    }
-    open_path(path.clone()).await?;
-    Ok(path)
-}
-
 struct StatementResult {
     changed: u64,
     returned_key: Option<String>,
@@ -375,12 +414,47 @@ impl StatementFailure {
 
 type FailureSlot = Arc<std::sync::Mutex<Option<StatementFailure>>>;
 
+struct WriteBatch {
+    thread_id: String,
+    statements: Vec<(Statement, WriteStatement)>,
+    attribution: Option<GrantAttribution>,
+    reindex_thread: bool,
+}
+
+impl WriteBatch {
+    fn indexing(&self, executed: &Executed) -> super::search_rows::RowIndexing {
+        let mut indexing = super::search_rows::RowIndexing::default();
+        if self.reindex_thread {
+            indexing.thread(&self.thread_id);
+        }
+        for ((_, statement), result) in self.statements.iter().zip(&executed.per_statement) {
+            match &statement.row {
+                Some(target) => match (&target.key, &result.returned_key) {
+                    (RowKey::Known(key), _) | (RowKey::Returned, Some(key)) => indexing.row(
+                        &self.thread_id,
+                        &target.table,
+                        key,
+                        target.action == RowAction::Delete,
+                    ),
+                    (RowKey::Matched, _) => indexing.table(&self.thread_id, &target.table),
+                    _ => {}
+                },
+                None => match sql_policy::statement_target(&statement.sql) {
+                    Some((table, _)) => indexing.table(&self.thread_id, &table),
+                    None if is_read_statement(&statement.sql) => {}
+                    None => indexing.thread(&self.thread_id),
+                },
+            }
+        }
+        indexing
+    }
+}
+
 async fn execute_statements(
     conn: &cairn_db::storage::TrackedConnection,
-    statements: Vec<WriteStatement>,
-    failure: FailureSlot,
-    attribution: Option<GrantAttribution>,
-) -> cairn_core_base::storage::DbResult<Executed> {
+    batch: &WriteBatch,
+    failure: &FailureSlot,
+) -> DbResult<Executed> {
     let record = |failed: Option<StatementFailure>| {
         *failure
             .lock()
@@ -389,62 +463,48 @@ async fn execute_statements(
     record(None);
     let mut executed = Executed {
         changed: 0,
-        per_statement: Vec::with_capacity(statements.len()),
+        per_statement: Vec::with_capacity(batch.statements.len()),
     };
-    for (index, statement) in statements.into_iter().enumerate() {
+    for (index, (resolved, statement)) in batch.statements.iter().enumerate() {
         let position = statement.row.as_ref().and_then(|target| target.position);
-        let failed = |error: cairn_db::turso::Error| {
-            let failed = StatementFailure {
-                index,
-                position,
-                error: error.to_string(),
-            };
-            let message = format!("{}: {}", failed.label(), failed.error);
-            record(Some(failed));
-            cairn_core_base::storage::DbError::Row(message)
+        let result = match resolved.execute(conn, &batch.thread_id).await {
+            Ok(result) => result,
+            // WHY: a conflict with another writer is retried only while it keeps its own type.
+            Err(error) if error.is_transient() => return Err(error),
+            Err(error) => {
+                let failed = StatementFailure {
+                    index,
+                    position,
+                    error: error.to_string(),
+                };
+                let message = format!("{}: {}", failed.label(), failed.error);
+                record(Some(failed));
+                return Err(DbError::Row(message));
+            }
         };
-        let returning = statement
+        let returned_key = statement
             .row
             .as_ref()
-            .is_some_and(|target| target.key == RowKey::Returned);
-        let result = if returning {
-            let mut rows = conn
-                .query(&statement.sql, statement.params)
-                .await
-                .map_err(failed)?;
-            let mut changed = 0;
-            let mut returned_key = None;
-            while let Some(row) = rows.next().await.map_err(failed)? {
-                if returned_key.is_none() {
-                    returned_key = crate::resource_support::sql_rows::pk_segment(
-                        &row.get_value(0).map_err(failed)?,
-                    );
-                }
-                changed += 1;
-            }
-            StatementResult {
-                changed,
-                returned_key,
-            }
-        } else {
-            StatementResult {
-                changed: conn
-                    .execute(&statement.sql, statement.params)
-                    .await
-                    .map_err(failed)?,
-                returned_key: None,
-            }
+            .filter(|target| target.key == RowKey::Returned)
+            .and_then(|_| result.rows.first()?.first())
+            .and_then(crate::resource_support::sql_rows::pk_segment);
+        let result = StatementResult {
+            changed: result.changed,
+            returned_key,
         };
-        if let (Some(attribution), Some(target)) = (&attribution, &statement.row) {
+        if let (Some(attribution), Some(target)) = (&batch.attribution, &statement.row) {
             let key = match (&target.key, &result.returned_key) {
                 (RowKey::Known(key), _) | (RowKey::Returned, Some(key)) => Some(key.clone()),
                 _ => None,
             };
             conn.execute(
-                "INSERT INTO _cairn_grant_writes
-                 (grant_id, issue, node, run_id, table_name, action, row_key, changed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO thread_grant_writes
+                 (thread_id, id, grant_id, issue, node, run_id, table_name, action, row_key, changed)
+                 VALUES (?1,
+                         (SELECT COALESCE(MAX(id), 0) + 1 FROM thread_grant_writes WHERE thread_id = ?1),
+                         ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 cairn_db::turso::params![
+                    batch.thread_id.as_str(),
                     attribution.grant_id.clone(),
                     attribution.issue.clone(),
                     attribution.node.clone(),
@@ -460,11 +520,12 @@ async fn execute_statements(
         executed.changed += result.changed;
         executed.per_statement.push(result);
     }
+    batch.indexing(&executed).enqueue_conn(conn).await?;
     Ok(executed)
 }
 
 async fn explain_failure(
-    db: &LocalDb,
+    db: &ThreadStore,
     scope: &WriteScope,
     statement: &WriteStatement,
     failure: &StatementFailure,
@@ -477,7 +538,7 @@ async fn explain_failure(
 }
 
 async fn failure_fix(
-    db: &LocalDb,
+    db: &ThreadStore,
     scope: &WriteScope,
     statement: &WriteStatement,
     engine: &str,
@@ -577,11 +638,12 @@ fn validate_write_statement(statement: &str) -> Result<(), String> {
         .map(String::as_str)
         .ok_or_else(|| "SQL write is empty".to_string())?;
     match first {
-        "ATTACH" | "DETACH" => return Err("A thread's store is confined to its own file; ATTACH and DETACH would reach another database".to_string()),
+        "ATTACH" | "DETACH" => return Err("A thread's database holds only its own tables; ATTACH and DETACH would reach another database".to_string()),
         "VACUUM" => return Err("VACUUM is not permitted because VACUUM INTO can write an arbitrary path".to_string()),
         "PRAGMA" => sql_policy::validate_schema_pragma(&tokens)?,
+        "ANALYZE" | "REINDEX" => return Err(format!("{first} is not available to a thread database: it would run over Cairn's own tables and every other thread's")),
         "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CREATE"
-        | "DROP" | "ALTER" | "ANALYZE" | "REINDEX" | "EXPLAIN" => {}
+        | "DROP" | "ALTER" | "EXPLAIN" => {}
         other => return Err(format!("Unsupported SQL statement '{other}' for a thread database write")),
     }
     if matches!(first, "CREATE" | "DROP" | "ALTER") {
@@ -731,7 +793,12 @@ mod tests {
         for sql in ["ATTACH 'other.db' AS other", "DETACH other"] {
             assert!(validate_write_sql(sql)
                 .unwrap_err()
-                .contains("confined to its own file"));
+                .contains("holds only its own tables"));
+        }
+        for sql in ["ANALYZE", "REINDEX notes"] {
+            assert!(validate_write_sql(sql)
+                .unwrap_err()
+                .contains("every other thread's"));
         }
         assert!(validate_write_sql("VACUUM INTO '/tmp/export.db'")
             .unwrap_err()
@@ -809,9 +876,10 @@ mod tests {
 
     #[tokio::test]
     async fn granted_statements_attribute_bulk_upserts_and_roll_back_with_their_audit() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = open_path(dir.path().join("grants.db")).await.unwrap();
-        db.execute("CREATE TABLE board(id INTEGER PRIMARY KEY, note TEXT)", ())
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("grants.db").await);
+        let store = crate::threads::testing::seed_record(&db, "owner").await;
+        store
+            .execute("CREATE TABLE board(id INTEGER PRIMARY KEY, note TEXT)", ())
             .await
             .unwrap();
         let attribution = GrantAttribution {
@@ -833,13 +901,22 @@ mod tests {
         let apply = |statements: Vec<WriteStatement>, attribution: Option<GrantAttribution>| {
             let db = db.clone();
             async move {
+                let batch = Arc::new(WriteBatch {
+                    thread_id: "owner".into(),
+                    statements: statements
+                        .into_iter()
+                        .map(|statement| {
+                            let parsed =
+                                Statement::parse(&statement.sql, statement.params.clone()).unwrap();
+                            (parsed, statement)
+                        })
+                        .collect(),
+                    attribution,
+                    reindex_thread: false,
+                });
                 db.write(move |conn| {
-                    Box::pin(execute_statements(
-                        conn,
-                        statements.clone(),
-                        Arc::default(),
-                        attribution.clone(),
-                    ))
+                    let batch = batch.clone();
+                    Box::pin(async move { execute_statements(conn, &batch, &Arc::default()).await })
                 })
                 .await
             }
@@ -865,7 +942,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let records = db.query_all(
+        let records = store.query_all(
             "SELECT grant_id, issue, node, run_id, table_name, action, row_key, changed FROM _cairn_grant_writes ORDER BY id",
             (), |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.text(3)?, row.text(4)?, row.text(5)?, row.text(6)?, row.i64(7)?))
         ).await.unwrap();
@@ -890,13 +967,15 @@ mod tests {
         .await
         .is_err());
         assert_eq!(
-            db.query_opt_i64("SELECT COUNT(*) FROM board", ())
+            store
+                .query_opt_i64("SELECT COUNT(*) FROM board", ())
                 .await
                 .unwrap(),
             Some(2)
         );
         assert_eq!(
-            db.query_opt_i64("SELECT COUNT(*) FROM _cairn_grant_writes", ())
+            store
+                .query_opt_i64("SELECT COUNT(*) FROM _cairn_grant_writes", ())
                 .await
                 .unwrap(),
             Some(3)
@@ -905,22 +984,144 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            db.query_opt_i64("SELECT COUNT(*) FROM _cairn_grant_writes", ())
+            store
+                .query_opt_i64("SELECT COUNT(*) FROM _cairn_grant_writes", ())
                 .await
                 .unwrap(),
             Some(3)
         );
-        db.execute_script("CREATE TRIGGER reject_audit BEFORE INSERT ON _cairn_grant_writes BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END").await.unwrap();
+        db.execute_batch("CREATE TRIGGER reject_audit BEFORE INSERT ON thread_grant_writes BEGIN SELECT RAISE(ABORT, 'audit unavailable'); END").await.unwrap();
         assert!(
             apply(vec![statement(5, RowAction::Insert, "")], Some(attribution))
                 .await
                 .is_err()
         );
         assert_eq!(
-            db.query_opt_i64("SELECT COUNT(*) FROM board WHERE id = 5", ())
+            store
+                .query_opt_i64("SELECT COUNT(*) FROM board WHERE id = 5", ())
                 .await
                 .unwrap(),
             Some(0)
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_writers_take_distinct_ids_and_share_one_headline_cap() {
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("concurrent-writers.db").await);
+        let store = crate::threads::testing::seed_record(&db, "owner").await;
+        let emitter = cairn_core_base::services::testing::CapturingEmitter::default();
+        let write = |table: &'static str, granted: bool| {
+            let (db, emitter) = (db.clone(), &emitter);
+            async move {
+                let columns = match table {
+                    "journal" => "(kind, note) VALUES ('event', 'x')",
+                    _ => "(line, ref) VALUES ('x', 'cairn://p/p/1')",
+                };
+                let scope = WriteScope {
+                    thread_id: "owner".into(),
+                    project_id: "record-project".into(),
+                    project: "records".into(),
+                    home: cairn_uri::ThreadHome::top("owner"),
+                    attribution: granted.then(|| GrantAttribution {
+                        grant_id: "g".into(),
+                        issue: "i".into(),
+                        node: "n".into(),
+                        run_id: None,
+                    }),
+                };
+                apply_write(
+                    &scope,
+                    vec![WriteStatement {
+                        sql: format!("INSERT INTO {table} {columns} RETURNING id"),
+                        params: vec![],
+                        row: Some(RowTarget {
+                            table: table.into(),
+                            action: RowAction::Insert,
+                            key: RowKey::Returned,
+                            position: None,
+                        }),
+                    }],
+                    emitter,
+                    &db,
+                )
+                .await
+            }
+        };
+        let journal =
+            futures_util::future::join_all((0..8).map(|n| write("journal", n % 2 == 0))).await;
+        for outcome in journal {
+            outcome.unwrap();
+        }
+        let headlines =
+            futures_util::future::join_all((0..12).map(|_| write("headlines", false))).await;
+        assert_eq!(
+            headlines.iter().filter(|outcome| outcome.is_ok()).count(),
+            10
+        );
+        for (sql, expected) in [
+            ("SELECT count(DISTINCT id) FROM journal WHERE id <= 8", 8),
+            (
+                "SELECT count(DISTINCT id) FROM _cairn_grant_writes WHERE id <= 4",
+                4,
+            ),
+            ("SELECT count(*) FROM headlines", 10),
+        ] {
+            assert_eq!(
+                store.query_opt_i64(sql, ()).await.unwrap(),
+                Some(expected),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            db.query_opt_i64(
+                "SELECT COUNT(DISTINCT source_id) FROM search_outbox WHERE content_type = 'thread_row'",
+                (),
+            )
+            .await
+            .unwrap(),
+            Some(18)
+        );
+    }
+
+    #[tokio::test]
+    async fn explain_and_schema_references_name_only_the_threads_own_objects() {
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("explain-thread.db").await);
+        let store = crate::threads::testing::seed_record(&db, "owner").await;
+        store
+            .execute_script(
+                "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT UNIQUE);
+                 CREATE TABLE marks(id INTEGER PRIMARY KEY, note INTEGER REFERENCES notes(id));",
+            )
+            .await
+            .unwrap();
+        for sql in [
+            "EXPLAIN QUERY PLAN SELECT * FROM notes JOIN journal ON journal.id = notes.id WHERE body = 'x'",
+            "EXPLAIN SELECT note FROM journal",
+        ] {
+            let plan = store
+                .query_all(sql, (), |row| {
+                    (0..row.column_count())
+                        .map(|index| Ok(format!("{:?}", row.get_value(index)?)))
+                        .collect::<DbResult<Vec<_>>>()
+                })
+                .await
+                .unwrap()
+                .concat()
+                .join(" ");
+            assert!(!plan.is_empty(), "{sql}");
+            assert!(
+                !plan.contains("thread_obj") && !plan.contains("thread_journal"),
+                "{plan}"
+            );
+        }
+        let tables = crate::resource_support::sql_schema::schema_projection(&store)
+            .await
+            .unwrap();
+        let marks = tables.iter().find(|table| table.name == "marks").unwrap();
+        assert_eq!(marks.references[0].outgoing(), "(note) -> notes(id)");
+        assert!(tables
+            .iter()
+            .all(|table| table.references.iter().all(|key| key.to_table != "threads")));
     }
 }

@@ -359,8 +359,6 @@ async fn a_request_carries_the_headline_written_about_it() {
     ] {
         sql(&orch, statement).await;
     }
-    let dir = tempfile::tempdir().unwrap();
-    cairn_core_base::threads::store::use_test_path("hl-writer", dir.path().join("hl-writer.db"));
     register(&orch, RequestKind::Rebuild);
     let request = file_rebuild(&orch, "hl-run", "ship the fix").await;
     assert_eq!(request.requesters[0].origin_uri, "cairn://p/project/writer");
@@ -370,9 +368,7 @@ async fn a_request_carries_the_headline_written_about_it() {
     };
     assert_eq!(read(request.id.clone()).await, None);
 
-    let store = cairn_core_base::threads::store::open("hl-writer")
-        .await
-        .unwrap();
+    let store = crate::threads::testing::seed_record(&orch.db.local, "hl-writer").await;
     for (ts, line, link) in [
         ("2026-11-10T01:00:00Z", "Older word.", request.uri.as_str()),
         (
