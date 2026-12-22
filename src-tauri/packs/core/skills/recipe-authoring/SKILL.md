@@ -41,10 +41,13 @@ submit the payload before asking for acceptance. Replacing it requires review
 of the new revision. For dual delivery, submit the payload at the same commit
 as the PR.
 
-`review: {rounds: 1}` enables independent review with a one-round bound. Set
+`review: {rounds: 1}` enables independent review with a one-round bound.
+`rounds` is 1 to 6, and `review: true` means 6. Set
 `skills` to bare skill names. Filing captures those packages under the
 project's trust policy.
 
 Use a DAG recipe when a workflow needs its own nodes and edges. An
-`execution` mapping and a DAG body are mutually exclusive. See
+`execution` mapping and a DAG body are mutually exclusive. The same holds when
+filing: execution settings apply to presets only, so naming a DAG recipe beside
+one (`{recipe: setup, review: false}`) is refused. Change the graph instead. See
 `docs/recipe-execution.md` for graph and provenance design.
