@@ -115,7 +115,7 @@ fn json_rpc_errors_classify_signed_out_and_quota_refusals() {
         err.refusal_evidence(),
         Some((
             ProviderRefusal::Quota {
-                resets_at: Some("2026-12-08T19:53:36Z".to_string())
+                reset: Some(QuotaReset::At("2026-12-08T19:53:36Z".to_string()))
             },
             "upstream failed: RESOURCE_EXHAUSTED resets at 2026-12-08T19:53:36Z".to_string()
         ))

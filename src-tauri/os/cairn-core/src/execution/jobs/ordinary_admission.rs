@@ -526,7 +526,7 @@ pub(super) fn enqueue_or_start(
         ),
     };
     let routed_provider =
-        crate::credentials::RoutedProvider::for_backend(&backend.name().to_ascii_lowercase());
+        crate::credentials::RoutedProvider::for_backend(&backend_key_for(prepared));
     let mut routed_identity = None;
     if identity_override.is_none() {
         if let Some(provider) = routed_provider {

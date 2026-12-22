@@ -3,8 +3,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProviderRefusal {
-    Quota { resets_at: Option<String> },
+    Quota { reset: Option<QuotaReset> },
     AuthenticationRequired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaReset {
+    At(String),
+    InSeconds(i64),
 }
 
 const AUTHENTICATION: [&str; 13] = [
@@ -44,17 +51,53 @@ pub fn classify_refusal(text: &str) -> Option<ProviderRefusal> {
     }
     if QUOTA.iter().any(|phrase| lower.contains(phrase)) {
         return Some(ProviderRefusal::Quota {
-            resets_at: reported_reset(text),
+            reset: reported_reset(text),
         });
     }
     None
 }
 
-fn reported_reset(text: &str) -> Option<String> {
-    text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'))
+// WHY: agy delivers this notice as an assistant message on a turn that ends
+// normally, so only the whole message in agy's own framing counts.
+pub fn quota_notice(message: &str) -> Option<ProviderRefusal> {
+    let duration = message
+        .strip_prefix("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in ")?
+        .strip_suffix(".\n")?;
+    Some(ProviderRefusal::Quota {
+        reset: Some(QuotaReset::InSeconds(duration_seconds(duration)?)),
+    })
+}
+
+fn reported_reset(text: &str) -> Option<QuotaReset> {
+    let tokens: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | ',' | ';'))
         .map(|token| token.trim_end_matches('.'))
-        .find(|token| is_rfc3339_date_time(token))
-        .map(str::to_string)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if let Some(at) = tokens.iter().find(|token| is_rfc3339_date_time(token)) {
+        return Some(QuotaReset::At(at.to_string()));
+    }
+    tokens
+        .windows(3)
+        .filter(|words| {
+            words[0].eq_ignore_ascii_case("resets") && words[1].eq_ignore_ascii_case("in")
+        })
+        .find_map(|words| duration_seconds(words[2]))
+        .map(QuotaReset::InSeconds)
+}
+
+fn duration_seconds(text: &str) -> Option<i64> {
+    let mut rest = text;
+    let mut total: i64 = 0;
+    for (unit, seconds) in [('d', 86_400), ('h', 3_600), ('m', 60), ('s', 1)] {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if let Some(after) = rest[digits..].strip_prefix(unit) {
+            let count: i64 = rest[..digits].parse().ok()?;
+            total = total.checked_add(count.checked_mul(seconds)?)?;
+            rest = after;
+        }
+    }
+    (rest.is_empty() && !text.is_empty()).then_some(total)
 }
 
 fn is_rfc3339_date_time(token: &str) -> bool {
@@ -115,13 +158,19 @@ mod tests {
                 "RESOURCE_EXHAUSTED: Gemini quota exceeded; resets at 2026-12-08T19:53:36Z."
             ),
             Some(ProviderRefusal::Quota {
-                resets_at: Some("2026-12-08T19:53:36Z".to_string())
+                reset: Some(QuotaReset::At("2026-12-08T19:53:36Z".to_string()))
             })
         );
         assert_eq!(
             classify_refusal("rate limit reached (reset 2026-12-02T05:53:36-08:00)"),
             Some(ProviderRefusal::Quota {
-                resets_at: Some("2026-12-02T05:53:36-08:00".to_string())
+                reset: Some(QuotaReset::At("2026-12-02T05:53:36-08:00".to_string()))
+            })
+        );
+        assert_eq!(
+            classify_refusal("Quota reached. Resets in 2d3m."),
+            Some(ProviderRefusal::Quota {
+                reset: Some(QuotaReset::InSeconds(172_980))
             })
         );
         for text in [
@@ -130,9 +179,30 @@ mod tests {
         ] {
             assert_eq!(
                 classify_refusal(text),
-                Some(ProviderRefusal::Quota { resets_at: None }),
+                Some(ProviderRefusal::Quota { reset: None }),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn only_agys_whole_notice_is_a_quota_notice() {
+        let notice = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 60h50m27s.\n";
+        assert_eq!(
+            quota_notice(notice),
+            Some(ProviderRefusal::Quota {
+                reset: Some(QuotaReset::InSeconds(219_027))
+            })
+        );
+        for text in [
+            format!("agy printed:{notice}"),
+            format!("{notice}That is why it stopped."),
+            notice.trim().to_string(),
+            notice.replace("60h50m27s", "27s50m"),
+            notice.replace("60h50m27s", "a while"),
+            notice.replace("60h50m27s", ""),
+        ] {
+            assert_eq!(quota_notice(&text), None, "{text:?}");
         }
     }
 

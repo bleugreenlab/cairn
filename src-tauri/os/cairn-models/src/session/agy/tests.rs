@@ -1190,7 +1190,7 @@ fn mid_turn_rpc_error_and_unknown_stop_reason_emit_refusal_and_failure() {
     assert!(events.iter().any(|ev| matches!(
         ev,
         SessionEvent::ProviderRefused {
-            refusal: ProviderRefusal::Quota { resets_at: Some(ts) },
+            refusal: ProviderRefusal::Quota { reset: Some(crate::wire::agy_acp::QuotaReset::At(ts)) },
             ..
         } if ts == "2026-12-08T19:53:36Z"
     )));

@@ -156,6 +156,7 @@ const SESSION_UNRESOLVABLE_BOUNDARY_REASON: &str = "session_unresolvable";
 const PROVIDER_REFUSAL_BOUNDARY_REASON: &str = "provider_refusal";
 
 const CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON: &str = "transcript_missing";
+const AGY_ACCOUNT_CHANGED_BOUNDARY_REASON: &str = "Antigravity account changed";
 
 pub const SYSTEM_PROMPT_CHANGED_BOUNDARY_REASON: &str = "system_prompt_changed";
 
@@ -3850,71 +3851,77 @@ fn continue_job_launch_locked_inner(
                 && !answers_open_tool_call
                 && identity_override.is_none() =>
         {
-            match session.account_id.as_deref() {
-                Some(source) => {
-                    let source_refused = if let Some(turn) = preclaimed_successor_turn_id.as_deref()
-                    {
-                        run_db_borrowed(crate::orchestrator::wakes::agy_successor_source_refused(
-                            orch,
-                            &owning_db,
-                            turn,
-                            Some(&project_id),
-                            job.model.as_deref(),
-                            source,
-                            i64::from(now),
-                        ))?
-                    } else {
-                        false
-                    };
-                    use crate::orchestrator::session::{agy_residence, AgyResidence};
-                    match agy_residence(
+            let source = session.account_id.as_deref();
+            let unopened_or_warm = source.is_none()
+                && (session.backend_id.is_none()
+                    || orch
+                        .process_state
+                        .find_process_by_session(&session.id)
+                        .is_some());
+            if unopened_or_warm {
+                None
+            } else {
+                let source_refused = if let (Some(source), Some(turn)) =
+                    (source, preclaimed_successor_turn_id.as_deref())
+                {
+                    run_db_borrowed(crate::orchestrator::wakes::agy_successor_source_refused(
                         orch,
-                        job_id,
+                        &owning_db,
+                        turn,
                         Some(&project_id),
                         job.model.as_deref(),
                         source,
-                        source_refused,
                         i64::from(now),
-                    )? {
-                        AgyResidence::Resume => None,
-                        AgyResidence::Replace(account) => Some(account),
-                        AgyResidence::Wait => {
-                            let reason = "The Antigravity conversation cannot resume on an available account yet.";
-                            if let Some(turn) = precreated_turn_id.as_deref() {
-                                let held = HeldContinuation::capture(
-                                    message.as_ref(),
-                                    prompt_resume.as_ref(),
-                                    &continuation_intent,
-                                    cause,
-                                );
-                                let json =
-                                    serde_json::to_string(&held).map_err(|e| e.to_string())?;
-                                let refusal = cairn_models::supply::CapacityRefusal {
-                                    subject: format!(
-                                        "agy/{}",
-                                        job.model.as_deref().unwrap_or("the requested model")
-                                    ),
-                                    reason: reason.into(),
-                                    retry_at: None,
-                                    retry_account: None,
-                                };
-                                super::hold_refused_launch(
-                                    &owning_db,
-                                    job_id,
-                                    crate::orchestrator::wakes::HoldKind::Resume,
-                                    None,
-                                    Some(turn),
-                                    &refusal,
-                                    Some(&json),
-                                )?;
-                                pending_launch_turn.turn_id = None;
-                                pending_launch_turn.wrote_running_job_id = None;
-                            }
-                            return Err(reason.into());
+                    ))?
+                } else {
+                    false
+                };
+                use crate::orchestrator::session::{agy_residence, AgyResidence};
+                match agy_residence(
+                    orch,
+                    job_id,
+                    Some(&project_id),
+                    job.model.as_deref(),
+                    source,
+                    source_refused,
+                    i64::from(now),
+                )? {
+                    AgyResidence::Resume => None,
+                    AgyResidence::Replace(account) => Some(account),
+                    AgyResidence::Wait => {
+                        let reason = "The Antigravity conversation cannot resume on an available account yet.";
+                        if let Some(turn) = precreated_turn_id.as_deref() {
+                            let held = HeldContinuation::capture(
+                                message.as_ref(),
+                                prompt_resume.as_ref(),
+                                &continuation_intent,
+                                cause,
+                            );
+                            let json = serde_json::to_string(&held).map_err(|e| e.to_string())?;
+                            let refusal = cairn_models::supply::CapacityRefusal {
+                                subject: format!(
+                                    "agy/{}",
+                                    job.model.as_deref().unwrap_or("the requested model")
+                                ),
+                                reason: reason.into(),
+                                retry_at: None,
+                                retry_account: None,
+                            };
+                            super::hold_refused_launch(
+                                &owning_db,
+                                job_id,
+                                crate::orchestrator::wakes::HoldKind::Resume,
+                                None,
+                                Some(turn),
+                                &refusal,
+                                Some(&json),
+                            )?;
+                            pending_launch_turn.turn_id = None;
+                            pending_launch_turn.wrote_running_job_id = None;
                         }
+                        return Err(reason.into());
                     }
                 }
-                None => None,
             }
         }
         _ => None,
@@ -3955,7 +3962,7 @@ fn continue_job_launch_locked_inner(
             turn_adopted_in_rotation = true;
             session_boundary = Some(
                 SessionBoundary::digest_reseed(session.backend.clone(), seed.len())
-                    .with_reason("Antigravity account changed"),
+                    .with_reason(AGY_ACCOUNT_CHANGED_BOUNDARY_REASON),
             );
             reseed_outcome = Some(ReseedOutcome {
                 new_session_id: new_id.clone(),
@@ -4289,7 +4296,7 @@ fn continue_job_launch_locked_inner(
                                         .filter(|_| parent.backend == session.backend);
                                     let transcript_missing =
                                         fork_source.as_deref().is_some_and(|source| {
-                                            !fork_source_present(orch, &parent, source)
+                                            !fork_source_present(orch, &job, &parent, source)
                                         });
                                     if transcript_missing {
                                         warn_fork_transcript_missing(&parent, &session.id);
@@ -6401,7 +6408,31 @@ impl From<ComposeRefusal> for String {
     }
 }
 
-fn fork_source_present(orch: &Orchestrator, parent: &Session, source_backend_id: &str) -> bool {
+fn fork_source_present(
+    orch: &Orchestrator,
+    job: &DbJob,
+    parent: &Session,
+    source_backend_id: &str,
+) -> bool {
+    if parent.backend == crate::backends::agy::AGY_BACKEND_KEY {
+        use crate::orchestrator::session::{agy_residence, AgyResidence};
+        return agy_residence(
+            orch,
+            &job.id,
+            Some(&job.project_id),
+            job.model.as_deref(),
+            parent.account_id.as_deref(),
+            false,
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap_or_else(|error| {
+            log::warn!(
+                "Could not place Antigravity session {} before forking it: {error}",
+                parent.id
+            );
+            AgyResidence::Wait
+        }) == AgyResidence::Resume;
+    }
     if parent.backend != crate::backends::CLAUDE_FAMILY_BACKEND {
         return true;
     }
@@ -6413,7 +6444,8 @@ fn fork_source_present(orch: &Orchestrator, parent: &Session, source_backend_id:
 
 fn warn_fork_transcript_missing(parent: &Session, successor_id: &str) {
     log::warn!(
-        "Claude transcript for session {} is missing; reseeding {successor_id} from its digest instead of forking",
+        "The {} conversation of session {} cannot be forked here; reseeding {successor_id} from its digest instead",
+        parent.backend,
         parent.id
     );
 }
@@ -6440,9 +6472,14 @@ fn closed_work_boundary(
     outcome: &ReseedOutcome,
     transcript_missing: bool,
 ) -> SessionBoundary {
+    let reason = if backend == crate::backends::agy::AGY_BACKEND_KEY {
+        AGY_ACCOUNT_CHANGED_BOUNDARY_REASON
+    } else {
+        CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON
+    };
     let boundary = SessionBoundary::digest_reseed(backend, outcome.seed_content.len());
     if transcript_missing {
-        boundary.with_reason(CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON)
+        boundary.with_reason(reason)
     } else {
         boundary
     }
@@ -6512,7 +6549,7 @@ fn first_launch_fork_fallback(
         let db = owning_db.clone();
         run_db(async move { crate::sessions::queries::get(db.as_ref(), &parent_id).await })?
     };
-    if fork_source_present(orch, &parent, source_backend_id) {
+    if fork_source_present(orch, job, &parent, source_backend_id) {
         return Ok((session_start, None, None));
     }
     warn_fork_transcript_missing(&parent, &session.id);
@@ -8031,15 +8068,25 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(!super::fork_source_present(&orch, &claude, SOURCE));
-        assert!(super::fork_source_present(&orch, &codex, SOURCE));
+        db.execute_script(
+            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
+             INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('j','p','running',1,1);",
+        )
+        .await
+        .unwrap();
+        let job = super::load_job(db.clone(), "j".into(), "the job")
+            .await
+            .unwrap();
+        assert!(!super::fork_source_present(&orch, &job, &claude, SOURCE));
+        assert!(super::fork_source_present(&orch, &job, &codex, SOURCE));
 
         let root = orch.credential_store_handle().config_dir().to_path_buf();
         assert!(!root.as_os_str().is_empty());
         let project = cairn_common::claude_stores::claude_transcript_stores(&root)[0].join("-work");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join(format!("{SOURCE}.jsonl")), "{}\n").unwrap();
-        assert!(super::fork_source_present(&orch, &claude, SOURCE));
+        assert!(super::fork_source_present(&orch, &job, &claude, SOURCE));
 
         let outcome = super::ReseedOutcome {
             new_session_id: "successor".into(),

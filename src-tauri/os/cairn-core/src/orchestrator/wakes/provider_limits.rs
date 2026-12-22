@@ -128,7 +128,6 @@ impl ProviderLimitHold {
         self.state == "active"
             && self.backend == "agy"
             && self.kind == HoldKind::Yield
-            && self.account_id.is_some()
             && self.resume_gate.as_deref() == Some(RESUME_GATE_UNDECLARED_RESET)
     }
 
@@ -2011,14 +2010,21 @@ async fn hold_can_launch(
         return Ok(false);
     }
     let job = hold.job_id.clone();
-    let Some((project_id, model, pinned)) = db
+    let Some((project_id, model, pinned, conversation)) = db
         .query_opt(
-            "SELECT COALESCE(j.project_id, i.project_id), j.model, s.account_id FROM jobs j
+            "SELECT COALESCE(j.project_id, i.project_id), j.model, s.account_id, s.backend_id FROM jobs j
                LEFT JOIN issues i ON i.id = j.issue_id
                LEFT JOIN sessions s ON s.id = j.current_session_id
               WHERE j.id = ?1",
             (job,),
-            |row| Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+            |row| {
+                Ok((
+                    row.opt_text(0)?,
+                    row.opt_text(1)?,
+                    row.opt_text(2)?,
+                    row.opt_text(3)?,
+                ))
+            },
         )
         .await
         .map_err(|error| error.to_string())?
@@ -2034,28 +2040,33 @@ async fn hold_can_launch(
             project_id.as_deref(),
             snapshot.as_deref(),
         );
-        if hold.kind == HoldKind::Yield && hold.account_id.is_none() && pinned.is_none() {
-            return Ok(hold.is_queue_held() || hold.retry_not_before.is_some_and(|at| at <= now));
-        }
-        if let Some(source) = pinned.as_deref() {
-            let source_refused = agy_source_refused(
-                orch,
-                hold,
-                project_id.as_deref(),
-                model.as_deref(),
-                source,
-                now,
-            );
+        let legacy = pinned.is_none() && conversation.is_some_and(|id| !id.is_empty());
+        if pinned.is_some() || legacy {
+            let source_refused = pinned.as_deref().is_some_and(|source| {
+                agy_source_refused(
+                    orch,
+                    hold,
+                    project_id.as_deref(),
+                    model.as_deref(),
+                    source,
+                    now,
+                )
+            });
             use crate::orchestrator::session::{agy_residence, AgyResidence};
             match agy_residence(
                 orch,
                 &hold.job_id,
                 project_id.as_deref(),
                 model.as_deref(),
-                source,
+                pinned.as_deref(),
                 source_refused,
                 now,
             )? {
+                AgyResidence::Resume if legacy && hold.kind == HoldKind::Yield => {
+                    return Ok(
+                        hold.is_queue_held() || hold.retry_not_before.is_some_and(|at| at <= now)
+                    );
+                }
                 AgyResidence::Resume | AgyResidence::Replace(_) => return Ok(true),
                 AgyResidence::Wait => {
                     let future = hold.retry_not_before.filter(|at| *at > now);
@@ -2841,6 +2852,105 @@ mod tests {
         )
         .await
         .unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn holds_on_legacy_agy_conversations_release_by_residence() {
+        use crate::execution::queue::tests::{seed_project, seed_turn_job};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+        let db = orch.db.local.clone();
+        seed_project(&db).await;
+        seed_turn_job(&db, 1, "running", "complete").await;
+        seed_turn_job(&db, 2, "running", "running").await;
+        let uuid = uuid::Uuid::new_v4();
+        let account = format!("acc_{uuid}");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(cairn_common::paths::agy_profile_home(uuid))
+            .unwrap();
+        let mut healthy =
+            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
+        healthy
+            .register_agy_profile(account.clone(), "profile@example.test", None, NOW)
+            .unwrap();
+        orch.save_credential_store(healthy.clone()).unwrap();
+        orch.record_agy_quota_block(&account, NOW + 3600, NOW)
+            .unwrap();
+        db.execute_script(format!(
+            "UPDATE sessions SET backend='agy', backend_id='legacy-1' WHERE id='s-j1';
+             UPDATE sessions SET backend='agy', backend_id='legacy-2', account_id='{account}' WHERE id='s-j2';
+             UPDATE jobs SET current_session_id='s-' || id WHERE id IN ('j1','j2');"
+        ))
+        .await
+        .unwrap();
+
+        let resume = arm_supply_hold(
+            &db,
+            SupplyRefusal {
+                job_id: "j1".into(),
+                kind: HoldKind::Resume,
+                backend: "agy".into(),
+                run_id: None,
+                turn_id: Some("t1".into()),
+                refusal: CapacityRefusal {
+                    subject: "agy/gemini-4-neon".into(),
+                    reason: "profiles are still recovering".into(),
+                    retry_at: None,
+                    retry_account: None,
+                },
+                now: NOW,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!hold_can_launch(&orch, &db, &resume, NOW).await.unwrap());
+        orch.recover_agy_profiles().await.unwrap();
+        assert!(
+            hold_can_launch(&orch, &db, &resume, NOW).await.unwrap(),
+            "no profile can serve, so it resumes in the legacy home"
+        );
+
+        let armed = yield_and_arm_provider_limit_hold(
+            &db,
+            ProviderLimitObservation {
+                job_id: "j2".into(),
+                run_id: "r-j2".into(),
+                turn_id: "t2".into(),
+                backend: "agy".into(),
+                account_id: Some(account.clone()),
+                retry_not_before: Some(NOW + 3600),
+                boundary_source: "result_text".into(),
+                observed_text: None,
+                resume_gate: None,
+                boundary_account_id: Some(account.clone()),
+                now: NOW,
+            },
+        )
+        .await
+        .unwrap();
+        let clear_pins = cairn_core_base::storage::TURSO_MIGRATIONS
+            .iter()
+            .find(|migration| migration.name() == "clear_unhonoured_agy_pins")
+            .unwrap();
+        db.execute_script(clear_pins.sql()).await.unwrap();
+        let held = loaded(&db, &armed.id).await;
+        assert_eq!(
+            (&held.account_id, &held.boundary_account_id),
+            (&None, &None)
+        );
+        assert!(!hold_can_launch(&orch, &db, &held, NOW).await.unwrap());
+        assert!(hold_can_launch(&orch, &db, &held, NOW + 3600)
+            .await
+            .unwrap());
+        orch.save_credential_store(healthy).unwrap();
+        assert!(
+            hold_can_launch(&orch, &db, &held, NOW).await.unwrap(),
+            "the refusal was the legacy home's, so the profile can take over at once"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -19,5 +19,5 @@ pub use protocol::{
     PermissionRequest, PromptResult, SessionOpenResult, SessionUpdate, StopReason,
     MISSING_TOOL_OUTPUT_FALLBACK,
 };
-pub use refusal::{classify_refusal, ProviderRefusal};
+pub use refusal::{classify_refusal, quota_notice, ProviderRefusal, QuotaReset};
 pub use usage::{neutral_usage, AcpTurnUsage};

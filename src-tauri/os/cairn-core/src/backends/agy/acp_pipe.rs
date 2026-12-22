@@ -1,0 +1,197 @@
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use cairn_models::interface::session::{Cli, CodexModels, SessionError, SessionHost};
+use cairn_platform::services::process::{ChildProcess, SpawnConfig};
+use serde_json::{json, Value};
+
+pub(crate) const QUOTA_NOTICE: &str = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 60h50m27s.\n";
+pub(crate) const QUOTA_NOTICE_SECONDS: i64 = 219_027;
+
+type Frames = Arc<Mutex<Vec<Value>>>;
+type Placed = Arc<Mutex<Vec<(String, String)>>>;
+
+struct PipeChild {
+    stdin: Option<UnixStream>,
+    stdout: Option<UnixStream>,
+}
+
+impl ChildProcess for PipeChild {
+    fn id(&self) -> u32 {
+        3_999_999
+    }
+    fn take_stdout(&mut self) -> Option<Box<dyn BufRead + Send>> {
+        self.stdout
+            .take()
+            .map(|out| Box::new(BufReader::new(out)) as Box<dyn BufRead + Send>)
+    }
+    fn take_stderr(&mut self) -> Option<Box<dyn BufRead + Send>> {
+        None
+    }
+    fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+        self.stdin
+            .take()
+            .map(|input| Box::new(input) as Box<dyn Write + Send>)
+    }
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        Ok(None)
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn send(out: &mut UnixStream, message: Value) {
+    let mut line = serde_json::to_string(&message).unwrap();
+    line.push('\n');
+    let _ = out.write_all(line.as_bytes());
+}
+
+fn respond(out: &mut UnixStream, id: &Value, result: Value) {
+    send(out, json!({"jsonrpc": "2.0", "id": id, "result": result}));
+}
+
+pub(crate) fn is_real_prompt(frame: &Value) -> bool {
+    frame["method"] == "session/prompt" && frame["params"]["prompt"][0]["text"] != "."
+}
+
+fn serve(stream: UnixStream, frames: Frames, placed: Placed, out_of_quota: bool) {
+    let mut out = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut warmup: Option<Value> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        frames.lock().unwrap().push(frame.clone());
+        let id = frame.get("id").cloned().unwrap_or(Value::Null);
+        match frame["method"].as_str().unwrap_or_default() {
+            "initialize" => respond(&mut out, &id, json!({"protocolVersion": 1})),
+            "session/new" | "session/resume" | "session/fork" | "session/load" => respond(
+                &mut out,
+                &id,
+                json!({
+                    "sessionId": "conv-successor",
+                    "_meta": {"antigravity": {"tier": {
+                        "id": "g1-ultra-lite-tier", "name": "Google AI Ultra"
+                    }}}
+                }),
+            ),
+            "session/set_config_option" => respond(&mut out, &id, json!({"configOptions": []})),
+            "session/prompt" if !is_real_prompt(&frame) => {
+                warmup = Some(id);
+                for (path, contents) in placed.lock().unwrap().iter() {
+                    if !path.ends_with("mcp_config.json") {
+                        continue;
+                    }
+                    let config: Value = serde_json::from_str(contents).unwrap();
+                    for server in config["mcpServers"].as_object().unwrap().values() {
+                        let file = server["env"]
+                            [cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV]
+                            .as_str()
+                            .expect("every server is named a readiness file");
+                        std::fs::write(file, b"").unwrap();
+                    }
+                }
+            }
+            "session/prompt" if out_of_quota => {
+                send(
+                    &mut out,
+                    json!({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "sessionId": "conv-successor",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": QUOTA_NOTICE}
+                        }
+                    }}),
+                );
+                respond(&mut out, &id, json!({"stopReason": "end_turn"}));
+            }
+            "session/cancel" => {
+                if let Some(warmup) = warmup.take() {
+                    respond(&mut out, &warmup, json!({"stopReason": "cancelled"}));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AcpPipeHost {
+    pub frames: Frames,
+    pub spawned: Mutex<Vec<SpawnConfig>>,
+    pub placed: Placed,
+    pub homes_out_of_quota: Mutex<Vec<String>>,
+}
+
+impl AcpPipeHost {
+    pub fn spawned_homes(&self) -> Vec<String> {
+        self.spawned
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|config| config.env["HOME"].clone())
+            .collect()
+    }
+}
+
+impl SessionHost for AcpPipeHost {
+    fn name(&self) -> &str {
+        "acp-pipe-host"
+    }
+    fn resolve_cli(&self, _cli: Cli) -> Result<String, SessionError> {
+        Err(SessionError::CliNotFound("no other CLI here".to_string()))
+    }
+    fn resolve_agy(&self) -> Result<String, SessionError> {
+        Ok("/nonexistent/acp-pipe/agy".to_string())
+    }
+    fn prepare_agy(&self, _home: &str, residence: &str) -> Result<(), SessionError> {
+        cairn_models::session::agy::launch::prepare_tools_listed_dir(std::path::Path::new(
+            residence,
+        ))
+        .map_err(SessionError::Setup)
+    }
+    fn prepare_isolated_agy(
+        &self,
+        _account_id: &str,
+        home: &str,
+        residence: &str,
+    ) -> Result<(), SessionError> {
+        self.prepare_agy(home, residence)
+    }
+    fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
+        let out_of_quota = self
+            .homes_out_of_quota
+            .lock()
+            .unwrap()
+            .contains(&config.env["HOME"]);
+        self.spawned.lock().unwrap().push(config);
+        let (cairn_end, agy_end) = UnixStream::pair().map_err(|e| e.to_string())?;
+        let frames = Arc::clone(&self.frames);
+        let placed = Arc::clone(&self.placed);
+        thread::spawn(move || serve(agy_end, frames, placed, out_of_quota));
+        Ok(Box::new(PipeChild {
+            stdin: Some(cairn_end.try_clone().map_err(|e| e.to_string())?),
+            stdout: Some(cairn_end),
+        }))
+    }
+    fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
+        self.placed.lock().unwrap().push((
+            format!("{dir}/{name}"),
+            String::from_utf8_lossy(contents).into_owned(),
+        ));
+        Ok(format!("{dir}/{name}"))
+    }
+    fn prepare_codex_home(&self, _models: CodexModels<'_>) -> Result<String, SessionError> {
+        Err(SessionError::Setup("no Codex here".to_string()))
+    }
+}
