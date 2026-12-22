@@ -1,6 +1,6 @@
 // WHY: The standalone census and this admission path share `load_admission_cases.json`.
 
-use std::{fmt, future::Future, pin::Pin, time::Duration};
+use std::{fmt, future::Future, time::Duration};
 
 use cairn_common::executor_protocol::{
     CpuClusters, ExecutorSubstrateReport, StallGauge, StallInstrumentHealth, StallInstrumentPolicy,
@@ -13,8 +13,6 @@ use cairn_fleet::unix_time_ms;
 
 const SATURATION: f64 = StallInstrumentPolicy::CPU_DEFAULT.entry;
 const PROBE_BOUND: Duration = Duration::from_secs(2);
-
-pub(crate) type AdmissionFuture = Pin<Box<dyn Future<Output = LoadAdmission> + Send>>;
 
 #[derive(Clone, Copy, Debug)]
 struct CpuReading {
@@ -257,10 +255,6 @@ impl PostponedLine {
         }
         self.last = Some(now);
         true
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.last = None;
     }
 }
 

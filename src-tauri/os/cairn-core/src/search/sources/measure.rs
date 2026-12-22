@@ -135,9 +135,7 @@ async fn table_rows(db: &LocalDb) {
             .await
             .map(|count| count.unwrap_or(0).to_string())
             .unwrap_or_else(|error| format!("unreadable: {error}"));
-        let class = crate::previews::seed::seed_class(table)
-            .map_or_else(|| "unclassified".to_string(), |class| format!("{class:?}"));
-        println!("| rows, {table} ({class}) | {count} |");
+        println!("| rows, {table} | {count} |");
     }
 }
 
@@ -375,13 +373,13 @@ async fn advance_row(
     );
 }
 
-// WHY: Preview seeds leave out operator requests as credential-bearing, so the script
-// exports the text search indexes from the running orchestrator.
+// WHY: A copy may leave out operator requests as credential-bearing, so the script exports the
+// text search indexes from the running orchestrator. A copy that kept them keeps its own rows.
 async fn supply_requests(db: &LocalDb) -> usize {
     let export = std::fs::read_to_string(env_path("CAIRN_SEARCH_MEASURE_REQUESTS"))
         .expect("the request export reads");
     db.execute(
-        "INSERT INTO request_cohorts(id, workspace_id, kind, state, created_at, updated_at)
+        "INSERT OR IGNORE INTO request_cohorts(id, workspace_id, kind, state, created_at, updated_at)
          VALUES ('measure', 'default', 'rebuild', 'done', 0, 0)",
         (),
     )
@@ -400,7 +398,7 @@ async fn supply_requests(db: &LocalDb) -> usize {
         let int = |at: usize| line["values"][at].as_i64().expect("an integer column");
         let id = text(0).expect("a request id");
         db.execute(
-            "INSERT INTO requests(id, workspace_id, kind, target, target_identity, cohort_id,
+            "INSERT OR IGNORE INTO requests(id, workspace_id, kind, target, target_identity, cohort_id,
                                   state, created_at, updated_at, number)
              VALUES (?1, 'default', ?2, ?3, ?1, 'measure', 'done', ?4, ?4, ?5)",
             (id.clone(), text(2), text(4), int(3), int(1)),
@@ -408,7 +406,7 @@ async fn supply_requests(db: &LocalDb) -> usize {
         .await
         .unwrap();
         db.execute(
-            "INSERT INTO request_requesters(id, request_id, origin_uri, run_id, principal_json,
+            "INSERT OR IGNORE INTO request_requesters(id, request_id, origin_uri, run_id, principal_json,
                                             wake_destination, rationale, requirements_json,
                                             normalized_target_json, filing_key, active, created_at)
              VALUES (?1, ?1, '', '', 'null', '', ?2, '{}', 'null', '', 0, ?3)",

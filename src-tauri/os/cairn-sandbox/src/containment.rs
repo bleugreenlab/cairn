@@ -215,8 +215,7 @@ fn probe_batch_spawn_filesystem_at(
         }
         PolicyMode::Preview => {
             return Err(
-                "the preview policy is proved by the live preview-confinement tests, not a placement probe"
-                    .to_string(),
+                "no executor runs a branch preview, so its policy has no seam to probe".to_string(),
             )
         }
     };
@@ -398,7 +397,7 @@ pub fn probe_host_socket(
         }
         PolicyMode::Preview => {
             return Err(
-                "the preview policy runs on macOS only and is proved by the live preview-confinement tests"
+                "no executor runs a branch preview, so its policy has no host-socket seam"
                     .to_string(),
             )
         }

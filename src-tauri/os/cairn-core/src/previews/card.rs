@@ -1,15 +1,8 @@
-use std::time::Duration;
-
 use serde::Serialize;
 
-use super::lifecycle::{self, EnsureRequest, PreviewSource, PreviewView};
 use super::screenshots::{self, Screenshot, Viewport};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
-
-const OPEN_WAIT: Duration = Duration::from_secs(300);
-
-const CARD_ACTOR: &str = "operator";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,7 +74,6 @@ pub async fn card_for_branch(
 struct Subject {
     project_id: String,
     branch: String,
-    issue_id: Option<String>,
     issue_number: Option<i64>,
 }
 
@@ -106,7 +98,6 @@ async fn subject(orch: &Orchestrator, job_id: &str) -> Result<Subject, String> {
     Ok(Subject {
         project_id: context.project_id,
         branch: context.source_branch,
-        issue_id: context.issue_id,
         issue_number,
     })
 }
@@ -120,33 +111,4 @@ pub async fn card(orch: &Orchestrator, job_id: &str) -> Result<PreviewCard, Stri
         subject.issue_number,
     )
     .await
-}
-
-pub async fn open_from_card(orch: &Orchestrator, job_id: &str) -> Result<PreviewView, String> {
-    let subject = subject(orch, job_id).await?;
-    let view = lifecycle::ensure(
-        orch,
-        EnsureRequest {
-            project_id: subject.project_id,
-            branch: subject.branch,
-            issue_id: subject.issue_id,
-            job_id: Some(job_id.to_string()),
-            routes: Vec::new(),
-            source: PreviewSource::PrCard,
-            actor: Some(CARD_ACTOR.to_string()),
-        },
-        OPEN_WAIT,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    lifecycle::record_opened(
-        orch,
-        &view.project_id,
-        &view.branch,
-        PreviewSource::PrCard,
-        Some(CARD_ACTOR.to_string()),
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(view)
 }

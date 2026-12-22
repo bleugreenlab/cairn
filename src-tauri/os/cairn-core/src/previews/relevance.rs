@@ -87,36 +87,6 @@ pub fn settings_at(
     PreviewRelevance::from_settings(&settings)
 }
 
-pub async fn for_branch(
-    orch: &Orchestrator,
-    project_id: &str,
-    branch: &str,
-) -> Result<bool, String> {
-    let db = cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let project = cairn_core_base::projects::crud::get_db(&db, project_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("no project {project_id}"))?;
-    let repo = Path::new(&project.repo_path);
-    let (range, changed) = super::lifecycle::branch_changes(
-        orch,
-        repo,
-        branch,
-        project.default_branch.as_deref().unwrap_or("main"),
-    )
-    .await?;
-    let config = crate::config::project_source_context::ProjectSourceContext::load_in(
-        &db,
-        &orch.config_dir,
-        project_id,
-    )
-    .await?;
-    Ok(settings_at(&config.source(), repo, &range.target_head)?
-        .matches(changed.iter().map(String::as_str)))
-}
-
 pub async fn for_landing(
     orch: &Orchestrator,
     project: &str,
@@ -347,6 +317,5 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(judge("main", ui_tip).await, Some(false));
-        assert!(!for_branch(&orch, "proj-1", "agent/ui").await.unwrap());
     }
 }

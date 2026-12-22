@@ -2738,17 +2738,15 @@ mod tests {
 SELECT
   SUM(CASE WHEN r.preview_relevant = 1 THEN 1 ELSE 0 END) AS relevant,
   SUM(CASE WHEN r.preview_relevant = 1 AND EXISTS (
-        SELECT 1 FROM preview_events p
-         WHERE p.project_id = r.project_id AND p.branch = r.source_branch
-           AND p.kind = 'opened' AND p.source = 'pr_card' AND p.actor = 'operator'
-           AND p.at >= r.opened_at * 1000 AND p.at < r.merged_at * 1000)
-      THEN 1 ELSE 0 END) AS opened_before_merge,
+        SELECT 1 FROM preview_captures c
+         WHERE c.project_id = r.project_id AND c.branch = r.source_branch
+           AND c.captured_at < r.merged_at * 1000)
+      THEN 1 ELSE 0 END) AS with_screenshots,
   SUM(CASE WHEN r.preview_relevant = 0 THEN 1 ELSE 0 END) AS not_relevant,
   SUM(CASE WHEN r.preview_relevant IS NULL THEN 1 ELSE 0 END) AS unknown
 FROM (
-  SELECT m.project_id, m.source_branch, m.opened_at, m.merged_at,
-         MAX(COALESCE(json_extract(e.detail, '$.previewRelevant'),
-                      json_extract(e.detail, '$.previewRequired'))) AS preview_relevant
+  SELECT m.project_id, m.source_branch, m.merged_at,
+         MAX(json_extract(e.detail, '$.previewRelevant')) AS preview_relevant
     FROM merge_requests m
     LEFT JOIN merge_attempt_events e
       ON e.merge_request_id = m.id AND e.state = 'executing'
@@ -2759,16 +2757,14 @@ FROM (
 ) r;"#;
 
     #[tokio::test]
-    async fn preview_adoption_counts_journaled_relevance_not_preview_existence() {
+    async fn screenshot_adoption_counts_relevant_merges_captured_before_they_landed() {
         let fx = fixture("landing-preview-adoption.db").await;
         let (opened_at, merged_at): (i64, i64) = (1_799_990_000, 1_800_000_000);
-        let during = opened_at * 1000 + 1;
         for (name, landing, relevant) in [
             ("rel", sha('a'), Some(true)),
-            ("unopened", sha('w'), Some(true)),
-            ("stale", sha('s'), Some(true)),
+            ("uncaptured", sha('w'), Some(true)),
+            ("late", sha('s'), Some(true)),
             ("no", sha('b'), Some(false)),
-            ("held-era", sha('h'), None),
             ("legacy", sha('c'), None),
             ("none", sha('d'), None),
         ] {
@@ -2809,11 +2805,6 @@ FROM (
                         .unwrap();
                     None
                 }
-                ("held-era", None) => {
-                    let detail = intent_detail(&publication).unwrap();
-                    let body = detail.strip_suffix('}').expect("an intent is an object");
-                    Some(format!("{body},\"previewRequired\":true}}"))
-                }
                 ("legacy", None) => Some(intent_detail(&publication).unwrap()),
                 _ => None,
             };
@@ -2833,19 +2824,17 @@ FROM (
                 .unwrap();
             }
         }
-        for (id, branch, actor, at) in [
-            ("o-rel", "f-rel", "operator", during),
-            ("o-no", "f-no", "operator", during),
-            ("o-held-era", "f-held-era", "operator", during),
-            ("o-stale-old", "f-stale", "operator", opened_at * 1000 - 1),
-            ("o-stale-agent", "f-stale", "agent", during),
-            ("o-rel-after", "f-rel", "operator", merged_at * 1000),
+        for (id, branch, captured_at) in [
+            ("c-rel", "f-rel", merged_at * 1000 - 1),
+            ("c-late", "f-late", merged_at * 1000),
+            ("c-no", "f-no", merged_at * 1000 - 1),
+            ("c-legacy", "f-legacy", merged_at * 1000 - 1),
         ] {
             fx.db
                 .execute(
-                    "INSERT INTO preview_events (id, project_id, branch, kind, actor, source, at)
-                     VALUES (?1, 'proj-gh', ?2, 'opened', ?3, 'pr_card', ?4)",
-                    params![id, branch, actor, at],
+                    "INSERT INTO preview_captures (id, project_id, branch, label, image_uri, captured_at, sort_order)
+                     VALUES (?1, 'proj-gh', ?2, 'Card', 'cairn://p/gh/1/images/1', ?3, 0)",
+                    params![id, branch, captured_at],
                 )
                 .await
                 .unwrap();
@@ -2866,8 +2855,8 @@ FROM (
             .unwrap();
         assert_eq!(
             counts,
-            (4, 2, 1, 2),
-            "(relevant, opened_before_merge, not_relevant, unknown)"
+            (3, 1, 1, 2),
+            "(relevant, with_screenshots, not_relevant, unknown)"
         );
     }
 

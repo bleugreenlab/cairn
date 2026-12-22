@@ -727,25 +727,20 @@ impl HomePrices {
 }
 
 pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> CellRequest {
-    let colocated = matches!(acquisition.holder, ResidencyHolder::BranchPreview { .. });
     CellRequest {
         request_id: residency_queue_entry_id(&acquisition.holder),
         attempt_id: RESIDENCY_ACQUIRE_ATTEMPT_ID.into(),
         project_id: acquisition.repository.project_id().to_string(),
-        repository: if colocated {
-            acquisition.repository.clone()
-        } else {
-            match &acquisition.repository {
-                RepositoryLocator::ColocatedPath { .. } => {
-                    let identity = acquisition.repository.identity();
-                    RepositoryLocator::ManagedObjects {
-                        project_id: identity.project_id,
-                        repository_id: identity.repository_id,
-                        object_format: identity.object_format,
-                    }
+        repository: match &acquisition.repository {
+            RepositoryLocator::ColocatedPath { .. } => {
+                let identity = acquisition.repository.identity();
+                RepositoryLocator::ManagedObjects {
+                    project_id: identity.project_id,
+                    repository_id: identity.repository_id,
+                    object_format: identity.object_format,
                 }
-                repository => repository.clone(),
             }
+            repository => repository.clone(),
         },
         base_commit: acquisition.initial_base_commit.clone(),
         command: acquisition.holder.storage_key(),
@@ -787,12 +782,8 @@ pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> Cel
                 ..Default::default()
             })
             .or_else(|| acquisition.executor.clone()),
-        pinned_executor_id: colocated.then(|| COLOCATED_EXECUTOR_ID.to_string()),
-        placement_mobility: if colocated {
-            PlacementMobility::PinnedOrColocated
-        } else {
-            PlacementMobility::SpillEligible
-        },
+        pinned_executor_id: None,
+        placement_mobility: PlacementMobility::SpillEligible,
         verdict_platforms: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),

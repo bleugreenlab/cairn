@@ -44,7 +44,6 @@ pub mod pools;
 #[cfg(test)]
 use cairn_fleet::preparation::is_preparation_rejection;
 use cairn_fleet::preparation::runs_project_setup;
-mod preview_batch;
 use cairn_fleet::profile_reads;
 use cairn_fleet::reservation_plan::ReservationPlan;
 pub mod publishers;

@@ -24,18 +24,8 @@ pub(crate) const ABSTRACT_SCOPE_ABI: i32 = 6;
 
 pub(crate) const GLOB_WRITE_GRANTS_REFUSED: &str = "a policy with glob write grants cannot run under Landlock, which grants whole existing directory trees and cannot match a path pattern";
 
-const BRANCH_PREVIEW_REFUSED: &str = "a branch-preview policy withholds the operator's home, which Landlock cannot enforce; previews run on macOS";
-
 fn unenforceable(policy: &SandboxPolicy) -> Option<&'static str> {
-    if matches!(policy.reach.reads, ReadScope::Withholding { .. })
-        || matches!(policy.reach.network, NetworkScope::Loopback { .. })
-    {
-        Some(BRANCH_PREVIEW_REFUSED)
-    } else if !policy.writable_regex.is_empty() {
-        Some(GLOB_WRITE_GRANTS_REFUSED)
-    } else {
-        None
-    }
+    (!policy.writable_regex.is_empty()).then_some(GLOB_WRITE_GRANTS_REFUSED)
 }
 
 fn handled_rights() -> BitFlags<AccessFs> {
@@ -118,7 +108,6 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
                 AccessFs::from_read(abi_from_kernel(version.unwrap_or(0)))
             )
         }
-        ReadScope::Withholding { .. } => "withholding refused-on-linux".to_string(),
     };
     let network = match &policy.reach.network {
         NetworkScope::Ambient => "ambient".to_string(),
@@ -126,7 +115,6 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
             "tcp-connect-only={port} enforced={}",
             version.is_some_and(|v| v >= NET_TCP_ABI)
         ),
-        NetworkScope::Loopback { .. } => "loopback refused-on-linux".to_string(),
     };
     let write_globs = if policy.writable_regex.is_empty() {
         "none".to_string()
@@ -196,12 +184,10 @@ fn install_pre_exec_given(
             roots.extend(policy.readonly_projections.iter().cloned());
             Some(roots)
         }
-        ReadScope::Withholding { .. } => unreachable!("refused above"),
     };
     let relay = match &policy.reach.network {
         NetworkScope::Ambient => None,
         NetworkScope::RelayOnly { port } => Some(*port),
-        NetworkScope::Loopback { .. } => unreachable!("refused above"),
     };
     let kernel_floor = seccomp::kernel_floor();
 

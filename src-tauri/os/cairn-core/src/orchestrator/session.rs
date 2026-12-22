@@ -2335,8 +2335,8 @@ fn build_project_checks_section(
          which holds no batch, slot or branch while it waits (`cairn check run` files the same \
          request from a shell and exits). A request waits behind every other kind of work, so \
          under load it can wait an hour or more; a suite you run in a shell answers only for \
-         that shell. What checks do NOT cover: visual UI verification, which a branch preview \
-         or the browser gives you. A dev instance boots empty (no projects, accounts or remote \
+         that shell. What checks do NOT cover: visual UI verification, which a \
+         screenshot or the browser gives you. A dev instance boots empty (no projects, accounts or remote \
          executors), so reserve it for native desktop, Tauri IPC and live-boot behavior; \
          backend flows belong in in-process integration tests.\n\n",
     );

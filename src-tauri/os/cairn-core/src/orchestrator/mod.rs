@@ -784,7 +784,6 @@ impl OrchestratorBuilder {
             approval_keys: Arc::default(),
             page_renders: Arc::default(),
             host_scratch: Arc::default(),
-            seed_refresh: Arc::default(),
             relay: Arc::default(),
             private_lanes,
             admission_renewal,
@@ -1419,7 +1418,6 @@ pub struct Orchestrator {
     pub approval_keys: Arc<crate::approvals_client::ApprovalKeys>,
     pub(crate) page_renders: Arc<crate::pages::RenderSlots>,
     pub host_scratch: Arc<crate::scratch::residences::ResidenceState>,
-    pub seed_refresh: Arc<crate::previews::refresh::SeedRefreshState>,
     pub relay: Arc<crate::ingress::channel::RelaySignals>,
     pub(crate) private_lanes: Arc<crate::execution::jobs::PrivateLaneLedger>,
     pub(crate) admission_renewal: Arc<crate::execution::jobs::AdmissionRenewal>,
@@ -2949,14 +2947,6 @@ impl Orchestrator {
         let db = self.db.local.clone();
         let fleet = self.fleet.clone();
         cairn_common::task::spawn(async move { integrity_sweep::run(&db, &fleet, shutdown).await });
-    }
-
-    pub fn spawn_preview_seed_refresh(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
-        if self.seed_refresh.host().is_none() {
-            return;
-        }
-        let orch = self.clone();
-        cairn_common::task::spawn(crate::previews::refresh::run(orch, shutdown));
     }
 
     pub fn spawn_attention_retirement_backfill(&self) {

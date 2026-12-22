@@ -22,9 +22,7 @@ pub fn content_hash(bytes: &[u8]) -> String {
 }
 
 mod file;
-pub use file::{
-    CacheContentStore, CacheEntry, FileContentStore, Supplied, ARCHIVE_MARKER, CACHE_MARKER,
-};
+pub use file::{CacheContentStore, CacheEntry, FileContentStore, ARCHIVE_MARKER, CACHE_MARKER};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ContentStoreError {
@@ -47,45 +45,6 @@ pub trait ContentStore: Send + Sync {
 }
 
 impl LocalDb {
-    pub async fn check_local_packed_history(&self) -> Result<(), String> {
-        if !self.has_history_catalog() {
-            return Ok(());
-        }
-        let hashes = self.evicted_history_packs().await?;
-        let Some(first) = hashes.first() else {
-            return Ok(());
-        };
-        let store = self.content_store();
-        let root = store
-            .as_ref()
-            .and_then(|store| store.local_root())
-            .ok_or_else(|| format!("no local archive for history pack {first}"))?;
-        let archive = FileContentStore::open_read_only(root);
-        archive.status().map_err(|error| error.to_string())?;
-        for hash in hashes {
-            if !archive
-                .contains_object(&hash)
-                .map_err(|error| error.to_string())?
-            {
-                return Err(format!(
-                    "history pack {hash} is missing from {}",
-                    archive.root().display()
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn evicted_history_packs(&self) -> Result<Vec<String>, String> {
-        self.query_all(
-            "SELECT DISTINCT content_hash FROM history_tier WHERE evicted_at IS NOT NULL",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|error| error.to_string())
-    }
-
     pub async fn put_content(&self, hash: &str, bytes: &[u8]) -> Result<(), String> {
         self.execute(
             "INSERT OR IGNORE INTO cas_cache(hash, content, fetched_at) VALUES (?1, ?2, unixepoch())",

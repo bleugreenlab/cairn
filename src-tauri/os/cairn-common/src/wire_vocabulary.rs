@@ -24,6 +24,7 @@ pub enum ProcessSandboxMode {
     BranchCode,
     PageCall,
     OperatorUnsandboxed,
+    // WHY: Retired and refused, kept so an older runner's preview work still decodes.
     Preview,
 }
 

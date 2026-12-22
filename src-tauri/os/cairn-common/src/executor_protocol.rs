@@ -768,8 +768,8 @@ pub enum PolicyMode {
     Unconfined,
     NotApplicable,
     PageCall,
-    // WHY: Preview has no containment edge by design: it runs only on the colocated executor and
-    // carries no envelope. Its boundary is covered by the preview confinement tests instead.
+    // WHY: Retired and refused, kept so an older runner's preview work still decodes. It has no
+    // containment edge.
     Preview,
 }
 
@@ -11762,6 +11762,17 @@ pub struct LearnedResourceEstimate {
 /// only for tests and `test-utils` builds, on macOS as elsewhere. The import is
 /// compile-time only and no production code used it, so an older executor
 /// receives the same messages.
+///
+/// cairn/10565 does not move the number. Live branch previews are retired: a
+/// runner sends no [`ProcessSandboxMode::Preview`] batch or resident, no
+/// [`ResidencyHolder::BranchPreview`] acquisition and no
+/// [`ResidentProcessKind::BranchPreview`] process, and an executor refuses each
+/// with a reason before it prepares a checkout. The variants, [`PreviewSandbox`]
+/// and every field stay as they were, so each peer decodes what it did before.
+/// A runner gets nothing wrong talking to an older executor, which is never
+/// sent one; an older runner that asks this executor for a preview is told why
+/// it has none. The variants leave when the minimum passes the last version
+/// whose runner sends them.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
@@ -18251,6 +18262,7 @@ pub enum ResidencyHolder {
     DevInstance { instance_id: String },
     ProjectTerminals { project_id: String },
     Workflow { run_id: String },
+    // WHY: Retired and refused, kept so an older runner's acquisition still decodes.
     BranchPreview { preview_id: String },
 }
 
@@ -18574,6 +18586,7 @@ pub enum ResidentProcessKind {
     WorkflowRuntime {
         workflow: String,
     },
+    // WHY: Retired and refused, kept so an older runner's process start still decodes.
     BranchPreview {
         branch: String,
         role: PreviewProcessRole,
@@ -26344,6 +26357,8 @@ pub struct ProcessBatch {
     pub grant_widening: Option<GrantWidening>,
 }
 
+// WHY: Retired with ProcessSandboxMode::Preview and refused, kept so an older runner's batch or
+// resident still decodes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PreviewSandbox {

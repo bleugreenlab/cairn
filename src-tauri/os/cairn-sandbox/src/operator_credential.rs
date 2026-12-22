@@ -140,6 +140,7 @@ impl OperatorCredentialFloor {
         floor
     }
 
+    #[cfg(target_os = "macos")]
     pub(crate) fn os_home(&self) -> Option<&Path> {
         self.os_home.as_deref()
     }

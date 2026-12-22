@@ -13,7 +13,6 @@ pub mod macos;
 mod nested;
 pub mod operator_credential;
 pub mod page_call;
-mod preview;
 mod profile_refusal;
 pub mod scratch_refusal;
 pub mod standing_grant;
@@ -38,7 +37,6 @@ pub use operator_credential::{
     credential_denial, detect_credential_floor_denial, private_root_denial, Confinement,
     MacosProfile, OperatorCredentialFloor, OPERATOR_CREDENTIAL_REFUSAL,
 };
-pub use preview::{preview_quiet_probes, preview_toolchain_reads, PreviewScope, QuietProbe};
 pub use profile_refusal::{
     explained_profile_refusal, profile_refusal, profile_refusal_note, recognize_refusal,
 };
@@ -108,12 +106,6 @@ pub enum ReadScope {
     Allowlist {
         roots: Vec<PathBuf>,
     },
-    Withholding {
-        withheld: Vec<PathBuf>,
-        carved: Vec<PathBuf>,
-        listable: Vec<PathBuf>,
-        quiet: Vec<QuietProbe>,
-    },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -122,9 +114,6 @@ pub enum NetworkScope {
     Ambient,
     RelayOnly {
         port: u16,
-    },
-    Loopback {
-        ports: Vec<u16>,
     },
 }
 
@@ -947,35 +936,6 @@ pub(crate) fn recovered_denials(tag: &ViolationTag, since: SystemTime) -> Vec<Sa
         let _ = (tag, since);
         Vec::new()
     }
-}
-
-pub fn recovered_network_denials(tag: &ViolationTag, since: SystemTime) -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    {
-        macos::network_denials_since(tag, since, std::time::Duration::from_millis(1500))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (tag, since);
-        Vec::new()
-    }
-}
-
-pub fn is_network_denial(summary: &str) -> bool {
-    summary.starts_with("network")
-}
-
-pub fn asset_cache_dir() -> Option<PathBuf> {
-    asset_cache_dir_in(shared_cache_dirs())
-}
-
-fn asset_cache_dir_in(dirs: Vec<PathBuf>) -> Option<PathBuf> {
-    dirs.into_iter().find(|dir| {
-        dir.file_name()
-            == Some(std::ffi::OsStr::new(
-                cairn_common::executor_paths::ASSET_CACHE_LEAF,
-            ))
-    })
 }
 
 pub fn reported_denial_line(output: &str) -> Option<String> {

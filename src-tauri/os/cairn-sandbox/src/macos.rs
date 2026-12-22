@@ -129,38 +129,6 @@ fn sbpl_profile_with_metal_leaf(
     out.push_str("(allow default)\n");
     let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
     out.push_str(&format!("(deny file-write* (subpath \"/\") {report})\n"));
-    // WHY: a quiet deny must precede every allow, so each allow wins over it exactly as it wins over the reported deny.
-    let quiet = match &policy.reach.reads {
-        crate::ReadScope::Withholding { quiet, .. } => quiet.as_slice(),
-        _ => &[],
-    };
-    let quiet_subtrees: Vec<PathBuf> = quiet
-        .iter()
-        .filter_map(|probe| match probe {
-            crate::QuietProbe::Subtree(path) => Some(path.clone()),
-            crate::QuietProbe::Xattr(_) => None,
-        })
-        .collect();
-    let quiet_xattrs: Vec<PathBuf> = quiet
-        .iter()
-        .filter_map(|probe| match probe {
-            crate::QuietProbe::Xattr(path) => Some(path.clone()),
-            crate::QuietProbe::Subtree(_) => None,
-        })
-        .collect();
-    if !quiet_subtrees.is_empty() {
-        out.push_str(&format!(
-            "(deny file-write* {} (with no-report))\n",
-            subpath_rules(&quiet_subtrees)
-        ));
-    }
-    if !quiet_xattrs.is_empty() {
-        out.push_str(&format!(
-            "(deny file-write-xattr {} (with no-report))\n",
-            literal_rules(&quiet_xattrs)
-        ));
-    }
-
     let mut writable: Vec<PathBuf> = policy.writable_paths();
     writable.push(PathBuf::from("/dev"));
 
@@ -204,67 +172,6 @@ fn sbpl_profile_with_metal_leaf(
                 subpath_rules(&readable)
             ));
         }
-        crate::ReadScope::Withholding {
-            withheld,
-            carved,
-            listable,
-            quiet: _,
-        } => {
-            out.push_str(&format!(
-                "(deny file-read* {} {report})\n",
-                subpath_rules(withheld)
-            ));
-            let roots: Vec<PathBuf> = withheld
-                .iter()
-                .map(|root| canonicalize_best_effort(root))
-                .collect();
-            let quiet_reads: Vec<PathBuf> = quiet_subtrees
-                .iter()
-                .filter(|path| {
-                    let path = canonicalize_best_effort(path);
-                    roots
-                        .iter()
-                        .any(|root| path != *root && path.starts_with(root))
-                })
-                .cloned()
-                .collect();
-            if !quiet_reads.is_empty() {
-                out.push_str(&format!(
-                    "(deny file-read* {} (with no-report))\n",
-                    subpath_rules(&quiet_reads)
-                ));
-            }
-            out.push_str("(allow file-read-metadata)\n");
-            let mut readable: Vec<PathBuf> = carved.clone();
-            readable.extend(policy.readonly_projections.iter().cloned());
-            readable.extend(policy.writable_paths());
-            // WHY: bun reads its working directory's ancestors, so each directory down to an opened path stays listable by name.
-            let ancestors = withheld_ancestors(&readable, listable);
-            if !ancestors.is_empty() {
-                out.push_str(&format!("(allow file-read* {ancestors})\n"));
-            }
-            readable.push(PathBuf::from("/dev"));
-            out.push_str(&format!(
-                "(allow file-read* {})\n",
-                subpath_rules(&readable)
-            ));
-        }
-    }
-
-    if let crate::NetworkScope::Loopback { ports } = &policy.reach.network {
-        out.push_str(&format!("(deny network* {report})\n"));
-        for port in ports {
-            out.push_str(&format!(
-                "(allow network-bind network-inbound (local ip \"localhost:{port}\"))\n"
-            ));
-            out.push_str(&format!(
-                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
-            ));
-        }
-        out.push_str(&format!("(deny mach-lookup {report})\n"));
-        out.push_str(
-            "(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))\n",
-        );
     }
 
     if let crate::NetworkScope::RelayOnly { port } = policy.reach.network {
@@ -362,41 +269,6 @@ fn subpath_rules_with_metal_leaf(paths: &[PathBuf], metal_leaf: Option<&Path>) -
         let clause = format!("(subpath \"{}\")", literal);
         if !seen.contains(&clause) {
             seen.push(clause);
-        }
-    }
-    seen.join(" ")
-}
-
-fn literal_rules(paths: &[PathBuf]) -> String {
-    let mut seen: Vec<String> = Vec::new();
-    for path in paths {
-        let clause = format!(
-            "(literal \"{}\")",
-            escape_sbpl(&canonicalize_best_effort(path).to_string_lossy())
-        );
-        if !seen.contains(&clause) {
-            seen.push(clause);
-        }
-    }
-    seen.join(" ")
-}
-
-fn withheld_ancestors(opened: &[PathBuf], withheld: &[PathBuf]) -> String {
-    let roots: Vec<PathBuf> = withheld
-        .iter()
-        .map(|root| canonicalize_best_effort(root))
-        .collect();
-    let mut seen: Vec<String> = Vec::new();
-    for path in opened {
-        let path = canonicalize_best_effort(path);
-        for ancestor in path.ancestors().skip(1) {
-            if !roots.iter().any(|root| ancestor.starts_with(root)) {
-                break;
-            }
-            let clause = format!("(literal \"{}\")", escape_sbpl(&ancestor.to_string_lossy()));
-            if !seen.contains(&clause) {
-                seen.push(clause);
-            }
         }
     }
     seen.join(" ")
@@ -1053,13 +925,7 @@ impl ViolationStream {
         }
     }
 
-    fn tagged_denials(
-        &self,
-        tag: &str,
-        since: SystemTime,
-        wait: Duration,
-        keep: impl Fn(&str) -> bool,
-    ) -> Vec<String> {
+    fn tagged_denials(&self, tag: &str, since: SystemTime, wait: Duration) -> Vec<String> {
         let deadline = Instant::now() + wait;
         let Ok(mut seen) = self.seen.lock() else {
             return Vec::new();
@@ -1067,7 +933,7 @@ impl ViolationStream {
         loop {
             let mut found: Vec<String> = Vec::new();
             for (at, seen_tag, summary) in &seen.denials {
-                if seen_tag == tag && *at >= since && keep(summary) && !found.contains(summary) {
+                if seen_tag == tag && *at >= since && !found.contains(summary) {
                     found.push(summary.clone());
                 }
             }
@@ -1268,18 +1134,7 @@ pub(crate) fn denials_since(
 ) -> Vec<String> {
     watchers()
         .current()
-        .map(|stream| stream.tagged_denials(tag.as_str(), since, wait, |_| true))
-        .unwrap_or_default()
-}
-
-pub(crate) fn network_denials_since(
-    tag: &crate::ViolationTag,
-    since: SystemTime,
-    wait: Duration,
-) -> Vec<String> {
-    watchers()
-        .current()
-        .map(|stream| stream.tagged_denials(tag.as_str(), since, wait, crate::is_network_denial))
+        .map(|stream| stream.tagged_denials(tag.as_str(), since, wait))
         .unwrap_or_default()
 }
 
@@ -1758,147 +1613,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
     }
 
     #[test]
-    fn a_preview_profile_withholds_its_roots_and_reaches_only_its_own_ports() {
-        let policy = SandboxPolicy::for_preview_on(
-            &crate::PreviewScope {
-                own: vec![PathBuf::from("/b/previews/p1")],
-                readable: Vec::new(),
-                withheld: vec![PathBuf::from("/b")],
-                toolchain: vec![PathBuf::from("/Users/tester/.cargo/registry")],
-                ports: vec![5390],
-                quiet: Vec::new(),
-            },
-            &test_floor(),
-        )
-        .unwrap();
-        let profile = sbpl_profile(&policy, &test_floor());
-        let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
-        assert!(
-            profile.contains(&format!(
-                "(deny file-read* (subpath \"/Users/tester\") (subpath \"/b\") {report})"
-            )),
-            "{profile}"
-        );
-        assert!(
-            !profile.contains("no-report"),
-            "no quiet probe, no quiet rule:\n{profile}"
-        );
-        assert!(
-            profile.contains(
-                "(allow file-read-metadata)\n(allow file-read* (literal \"/b/previews\") (literal \"/b\"))"
-            ),
-            "{profile}"
-        );
-        assert!(
-            profile.contains(
-                "(allow file-read* (subpath \"/Users/tester/.cargo/registry\") (subpath \"/b/previews/p1\") (subpath \"/dev\"))"
-            ),
-            "{profile}"
-        );
-        assert!(
-            profile.contains("(allow file-write* (subpath \"/b/previews/p1\") (subpath \"/dev\"))")
-        );
-        assert!(profile.contains(&format!("(deny network* {report})")));
-        assert!(
-            profile.contains("(allow network-bind network-inbound (local ip \"localhost:5390\"))")
-        );
-        assert!(profile.contains("(allow network-outbound (remote ip \"localhost:5390\"))"));
-        assert!(profile.contains(&format!("(deny mach-lookup {report})")));
-        let mach_allows: Vec<&str> = profile
-            .lines()
-            .filter(|line| line.starts_with("(allow mach-lookup"))
-            .collect();
-        assert_eq!(
-            mach_allows,
-            ["(allow mach-lookup (global-name \"com.apple.SystemConfiguration.configd\"))"],
-            "the only Mach service a preview reaches is the network configuration daemon"
-        );
-        let floor_at = profile
-            .find(";; operator credential boundary")
-            .expect("the floor closes the profile");
-        assert!(profile.rfind("(allow file-read*").unwrap() < floor_at);
-    }
-
-    #[test]
-    fn a_preview_profile_refuses_its_quiet_probes_without_tagging_them() {
-        let policy = SandboxPolicy::for_preview_on(
-            &crate::PreviewScope {
-                own: vec![PathBuf::from("/b/previews/p1")],
-                readable: Vec::new(),
-                withheld: vec![PathBuf::from("/b")],
-                toolchain: vec![PathBuf::from("/Users/tester/.cargo/registry")],
-                ports: Vec::new(),
-                quiet: vec![
-                    crate::QuietProbe::Subtree("/Users/tester/.cargo/.package-cache".into()),
-                    crate::QuietProbe::Subtree("/opt/cargo/.package-cache".into()),
-                    crate::QuietProbe::Xattr("/Users/tester/.cargo/registry".into()),
-                ],
-            },
-            &test_floor(),
-        )
-        .unwrap();
-        let profile = sbpl_profile(&policy, &test_floor());
-        let lines: Vec<&str> = profile.lines().collect();
-        let at = |wanted: &str| {
-            lines
-                .iter()
-                .position(|line| line.starts_with(wanted))
-                .unwrap_or_else(|| panic!("no line starting {wanted}:\n{profile}"))
-        };
-        let quiet_write = "(deny file-write* (subpath \"/Users/tester/.cargo/.package-cache\") (subpath \"/opt/cargo/.package-cache\") (with no-report))";
-        let quiet_xattr =
-            "(deny file-write-xattr (literal \"/Users/tester/.cargo/registry\") (with no-report))";
-        let quiet_read =
-            "(deny file-read* (subpath \"/Users/tester/.cargo/.package-cache\") (with no-report))";
-        assert_eq!(at(quiet_write), at("(deny file-write* (subpath \"/\")") + 1);
-        assert_eq!(at(quiet_xattr), at(quiet_write) + 1);
-        assert_eq!(at(quiet_xattr) + 1, at("(allow file-write*"));
-        assert!(
-            !profile.lines().any(|line| line.contains("no-report")
-                && line.contains("registry")
-                && !line.starts_with("(deny file-write-xattr")),
-            "only the attribute write to the registry is quiet:\n{profile}"
-        );
-        assert_eq!(
-            at(quiet_read),
-            at("(deny file-read* (subpath \"/Users/tester\")") + 1
-        );
-        assert_eq!(at(quiet_read) + 1, at("(allow file-read-metadata)"));
-        assert!(
-            at("(allow file-read* (subpath \"/Users/tester/.cargo/registry\")") > at(quiet_read)
-        );
-        assert_eq!(profile.matches("no-report").count(), 3, "{profile}");
-    }
-
-    #[test]
-    fn a_portless_preview_profile_allows_no_network_at_all() {
-        let policy = SandboxPolicy::for_preview_on(
-            &crate::PreviewScope {
-                own: vec![PathBuf::from("/b/previews/p1")],
-                readable: Vec::new(),
-                withheld: vec![PathBuf::from("/b")],
-                toolchain: Vec::new(),
-                ports: Vec::new(),
-                quiet: Vec::new(),
-            },
-            &test_floor(),
-        )
-        .unwrap();
-        let profile = sbpl_profile(&policy, &test_floor());
-        let report = format!("(with message \"{}\")", policy.violation_tag.as_str());
-        assert!(
-            profile.contains(&format!("(deny network* {report})")),
-            "{profile}"
-        );
-        let network_allows: Vec<&str> = profile
-            .lines()
-            .filter(|line| line.starts_with("(allow network"))
-            .collect();
-        assert!(network_allows.is_empty(), "{network_allows:?}");
-        assert!(profile.contains(&format!("(deny mach-lookup {report})")));
-    }
-
-    #[test]
     fn profile_has_expected_structure() {
         let policy = SandboxPolicy {
             worktree: PathBuf::from("/work/wt"),
@@ -2129,25 +1843,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
     #[test]
     fn every_fenced_profile_withholds_the_github_login() {
         let wt = Path::new("/work/wt");
-        let mut withholding = SandboxPolicy::for_run(wt, &[], vec![]);
-        withholding.reach.reads = crate::ReadScope::Withholding {
-            withheld: vec![PathBuf::from("/b")],
-            carved: vec![PathBuf::from("/b/previews/p1")],
-            listable: vec![PathBuf::from("/b")],
-            quiet: Vec::new(),
-        };
-        let preview = SandboxPolicy::for_preview_on(
-            &crate::PreviewScope {
-                own: vec![PathBuf::from("/b/previews/p1")],
-                readable: Vec::new(),
-                withheld: vec![PathBuf::from("/b")],
-                toolchain: Vec::new(),
-                ports: vec![5390],
-                quiet: Vec::new(),
-            },
-            &test_floor(),
-        )
-        .unwrap();
         for (name, policy) in [
             ("broad", SandboxPolicy::for_run(wt, &[], vec![])),
             (
@@ -2162,8 +1857,6 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 "allowlist and relay-only",
                 SandboxPolicy::for_page_call(wt, &[], 4321),
             ),
-            ("withholding", withholding),
-            ("preview", preview),
         ] {
             let profile = sbpl_profile(&policy, &test_floor());
             let rule = withheld_github_rule(&policy);
@@ -2297,21 +1990,20 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
     }
 
     #[test]
-    fn a_network_refusal_is_told_apart_from_routine_mach_lookups() {
+    fn a_denial_summary_reads_the_same_behind_a_duplicate_report_count() {
         let entries = [
             (
                 "deny(1) network-outbound \\/private\\/var\\/run\\/mDNSResponder",
-                Some("network-outbound /private/var/run/mDNSResponder"),
+                "network-outbound /private/var/run/mDNSResponder",
             ),
             (
                 "deny(1) network-outbound remote:*:443",
-                Some("network-outbound remote:*:443"),
+                "network-outbound remote:*:443",
             ),
             (
-                "deny(1) mach-lookup com.apple.system.opendirectoryd.libinfo",
-                None,
+                "deny(1) mach-lookup com.apple.diagnosticd",
+                "mach-lookup com.apple.diagnosticd",
             ),
-            ("deny(1) mach-lookup com.apple.diagnosticd", None),
         ];
         for (denial, expected) in entries {
             for prefix in ["", "4 duplicate reports for "] {
@@ -2321,11 +2013,7 @@ print("MLX GPU output correct; version=" + importlib.metadata.version("mlx"))
                 let (tag, summary) = super::parse_denial_summary(&ndjson)
                     .unwrap_or_else(|| panic!("{ndjson} did not parse"));
                 assert_eq!(tag, TAG);
-                assert_eq!(
-                    crate::is_network_denial(&summary).then_some(summary.as_str()),
-                    expected,
-                    "{ndjson}"
-                );
+                assert_eq!(summary, expected, "{ndjson}");
             }
         }
         let untagged = format!(

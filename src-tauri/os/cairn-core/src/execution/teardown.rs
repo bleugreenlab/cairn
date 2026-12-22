@@ -28,23 +28,7 @@ pub(crate) async fn release_issue_dev_instances(
     for (project_id, branches) in &dev_targets {
         crate::dev_instances::release_issue_instances(orch, project_id, &job_ids, branches).await?;
     }
-    stop_issue_previews(orch, issue_id, &dev_targets).await
-}
-
-async fn stop_issue_previews(
-    orch: &Orchestrator,
-    issue_id: &str,
-    targets: &BTreeMap<String, Vec<String>>,
-) -> Result<(), String> {
-    let branches: Vec<(String, String)> = targets
-        .iter()
-        .flat_map(|(project_id, branches)| {
-            branches
-                .iter()
-                .map(move |branch| (project_id.clone(), branch.clone()))
-        })
-        .collect();
-    crate::previews::lifecycle::stop_issue_previews(orch, issue_id, &branches).await
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1304,7 +1288,6 @@ async fn teardown_jobs(
     for (project_id, branches) in &dev_targets {
         crate::dev_instances::release_issue_instances(orch, project_id, &job_ids, branches).await?;
     }
-    stop_issue_previews(orch, issue_id, &dev_targets).await?;
     let scratch_removed = !cleanup_pending && remove_issue_scratch(orch, issue_id, &job_ids).await;
 
     if archive {

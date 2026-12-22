@@ -5359,6 +5359,55 @@ mod rebuild_migration_tests {
     }
 
     #[tokio::test]
+    async fn dropping_branch_previews_keeps_published_screenshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_unsynced_for_test(temp.path().join("drop-previews.db"))
+            .await
+            .unwrap();
+        let at = TURSO_MIGRATIONS
+            .iter()
+            .position(|migration| migration.name() == "drop_branch_previews")
+            .expect("the drop branch previews migration is registered");
+        MigrationRunner::new(TURSO_MIGRATIONS[..at].to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
+             INSERT INTO preview_events(id, project_id, branch, kind, source, at)
+               VALUES ('e', 'p', 'b', 'started', 'agent', 1);
+             INSERT INTO preview_captures(id, project_id, branch, label, image_uri, captured_at, sort_order)
+               VALUES ('c', 'p', 'b', 'Card', 'cairn://p/prj/1/images/1', 1, 0);",
+        )
+        .await
+        .unwrap();
+        assert_eq!(count(&db, "SELECT COUNT(*) FROM previews").await, 0);
+
+        MigrationRunner::new(TURSO_MIGRATIONS[at..].to_vec())
+            .run(&db)
+            .await
+            .unwrap();
+
+        for gone in ["previews", "preview_events"] {
+            assert!(
+                db.query_opt_i64(format!("SELECT COUNT(*) FROM {gone}"), ())
+                    .await
+                    .is_err(),
+                "{gone} is dropped"
+            );
+        }
+        assert_eq!(
+            count(
+                &db,
+                "SELECT COUNT(*) FROM preview_captures WHERE id = 'c' AND label = 'Card'"
+            )
+            .await,
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn dropping_camps_keeps_posts_and_job_subscriptions() {
         let temp = tempfile::tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(temp.keep().join("drop-camps.db"))

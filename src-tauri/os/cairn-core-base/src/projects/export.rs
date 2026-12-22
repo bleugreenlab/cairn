@@ -78,8 +78,6 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("search_reads", "install-local search telemetry and stored searches (cairn/9051): addressed by this runner's own ids, evicted after 30 days"),
     ("search_results", "the result addresses of this runner's stored searches, evicted with them after 30 days"),
     ("upstream_sync_episodes", "this runner's record of its own attempts to sync the fork with upstream: the next poll derives a blocked sync again, and the Sync with upstream issue it opened travels as an issue"),
-    ("previews", "this runner's branch previews: processes, ports and paths on its own colocated executor, stopped at its next boot"),
-    ("preview_events", "the transition history of this runner's branch previews, which do not travel"),
     ("preview_captures", "this runner's index of each branch's published preview screenshots; the images travel as issue images"),
     ("run_queue", "runner-local membership and rank keys, not portable queue authority"),
     ("js_cell_state_owners", "a write guard holding only a timestamp per owner; the next store recreates it"),

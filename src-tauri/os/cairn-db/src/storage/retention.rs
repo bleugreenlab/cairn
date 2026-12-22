@@ -154,8 +154,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("merge_queue_incidents", "projects"),
     owned("merge_queue_fixes", "projects"),
     owned("executor_leases", "projects"),
-    owned("previews", "projects"),
-    owned("preview_events", "projects"),
     owned("preview_captures", "projects"),
     owned("check_in_risk_evaluations", "projects"),
     owned("check_in_risk_outcomes", "projects"),

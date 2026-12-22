@@ -43,7 +43,6 @@ pub async fn sync_live_branch_instances(
     branch: &str,
     new_tip: &str,
 ) -> Vec<String> {
-    crate::previews::lifecycle::note_branch_head(orch, project_id, branch, new_tip);
     let fences = live_branch_instance_fences(orch.fleet.snapshot(), project_id, branch);
 
     let mut failures = Vec::new();
@@ -2329,7 +2328,7 @@ mod tests {
 
     #[test]
     fn dev_instance_placement_is_transferable() {
-        let mut acquisition = ResidencyAcquireRequest {
+        let acquisition = ResidencyAcquireRequest {
             dev_setup_memory_bytes: NATIVE_DEV_MEMORY_BYTES,
             dev_home_actor: Some(home_owner::LaunchActor::Operator),
             explicit_executor_name: Some("mac".into()),
@@ -2366,14 +2365,6 @@ mod tests {
             request.resource_reservation.memory_bytes,
             NATIVE_DEV_MEMORY_BYTES
         );
-        acquisition.dev_setup_memory_bytes = 0;
-        acquisition.dev_home_actor = None;
-        acquisition.explicit_executor_name = None;
-        acquisition.holder = ResidencyHolder::BranchPreview {
-            preview_id: "preview".into(),
-        };
-        let preview = crate::fleet::residency_placement_request_for_test(&acquisition);
-        assert_eq!(preview.pinned_executor_id.as_deref(), Some("colocated"));
     }
 
     #[test]

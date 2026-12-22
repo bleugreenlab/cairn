@@ -7,8 +7,8 @@ terminalCommands:
 - name: Site
   command: cd web && bun dev
 defaultBranch: main
-# Which diffs a branch preview is relevant to (the PR card and adoption metric).
-# Despite the key name, a preview never holds a merge (docs/previews.md).
+# Which merges the preview-screenshot adoption metric counts. Despite the key
+# name, screenshots never hold a merge (docs/previews.md).
 previews:
   required:
     impact: ["src/**", "packages/ui/**"]
@@ -542,7 +542,6 @@ checks:
     - src-tauri/os/cairn-db/src/storage/migration_files.rs
     - src-tauri/os/cairn-db/src/storage/retention.rs
     - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
-    - src-tauri/os/cairn-core/src/previews/seed.rs
     - src-tauri/os/cairn-core/src/search/catalog.rs
     - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
     - docs/search.md
@@ -606,7 +605,6 @@ checks:
     - src-tauri/os/cairn-core/src/fleet/requirements.rs
     - src-tauri/os/cairn-core/src/fleet/operator_act.rs
     - src-tauri/os/cairn-core/src/fleet/operator_adoptions.rs
-    - src-tauri/os/cairn-core/src/fleet/preview_batch.rs
     - src-tauri/os/cairn-core/src/fleet/check_adoptions.rs
     - src-tauri/os/cairn-core/src/fleet/drain_projection.rs
     - src-tauri/os/cairn-fleet/src/admission_policy.rs
@@ -1003,8 +1001,6 @@ checks:
     - src-tauri/packs/**
     # Scripts the crates embed with include_str!.
     - scripts/cache-wrapper.sh
-    - scripts/db-census-clone.c
-    - scripts/db-census-window.ts
     - scripts/check-runner-isolation.sh
     - scripts/check-runner-isolation.ps1
     - scripts/lib/runner-isolation.ps1
@@ -1079,8 +1075,6 @@ checks:
     - src-tauri/os/cairn-core/src/embeddings/vibe_axes.json
     - src-tauri/packs/**
     - scripts/cache-wrapper.sh
-    - scripts/db-census-clone.c
-    - scripts/db-census-window.ts
     - scripts/check-runner-isolation.sh
     - scripts/check-runner-isolation.ps1
     - scripts/lib/runner-isolation.ps1
@@ -1143,8 +1137,6 @@ checks:
     - packages/ui/src/actions/definitions.ts
     - packages/ui/src/actions/types.ts
     - scripts/cache-wrapper.sh
-    - scripts/db-census-clone.c
-    - scripts/db-census-window.ts
     - scripts/lib/fence-violation-stream.sudoers-command
     - src-tauri/build-assets.json
     - src-tauri/packs/axon/services/**
@@ -1551,8 +1543,6 @@ checks:
     # Scripts crates declare under extraInputs.
     - scripts/executor-wire-paths.json
     - scripts/cache-wrapper.sh
-    - scripts/db-census-window.ts
-    - scripts/db-census-clone.c
     - scripts/stage-workflow-runtime.ts
     - scripts/setup-self-hosted-runner-*
     - scripts/check-runner-isolation.sh
@@ -1604,7 +1594,6 @@ checks:
     - scripts/lib/whole-surface-guards.ts
     - scripts/lib/workspace-hack.ts
     - package.json
-    - bun.lock
     # Exactly SOURCE_SCAN_INPUTS (scripts/lib/source-scans.ts), in its order;
     # scripts/lib/rust-related.test.ts holds the two equal.
     mainImpact:
@@ -1974,7 +1963,6 @@ extraInputs:
   - src-tauri/os/cairn-db/src/storage/migrations.rs
   - src-tauri/os/cairn-db/src/storage/retention.rs
   - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
-  - src-tauri/os/cairn-core/src/previews/seed.rs
   - src-tauri/os/cairn-core/src/search/catalog.rs
   - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
   - docs/search.md
@@ -2062,10 +2050,6 @@ extraInputs:
   - src-tauri/os/cairn-common/src/companion_protocol.rs
   # orchestrator/build_services.rs ships and installs the cache wrapper.
   - scripts/cache-wrapper.sh
-  # previews/refresh.rs writes the census window and its clone helper into
-  # the installed runner's seed kit.
-  - scripts/db-census-window.ts
-  - scripts/db-census-clone.c
   # search/catalog.rs tests hold the coverage registry to its document.
   - docs/search.md
   # runtime.rs embeds the Cairn runtime package file rule release staging reads,
@@ -2145,8 +2129,6 @@ extraInputs:
   - src-tauri/os/cairn-core/src/runs/batches/settlement.rs
   rust:cairn-orch:
   - scripts/install-orch.sh
-  # The preview-confinement tests run the Vite bun.lock pins (cairn/8457).
-  - bun.lock
   rust:cairn-sandbox:
   - scripts/lib/fence-violation-stream.sudoers-command
   rust:cairn-voice:

@@ -1225,18 +1225,13 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
 #[derive(Debug, Clone, Copy)]
 enum PreviewState {
     Absent,
-    FailedByTheBranch,
     Stale,
 }
 
-const PREVIEW_STATES: [PreviewState; 3] = [
-    PreviewState::Absent,
-    PreviewState::FailedByTheBranch,
-    PreviewState::Stale,
-];
+const PREVIEW_STATES: [PreviewState; 2] = [PreviewState::Absent, PreviewState::Stale];
 
 async fn ui_change_with_preview(bin: &str, state: PreviewState) -> MergeFixture {
-    use cairn_core::previews::{screenshots, store};
+    use cairn_core::previews::screenshots;
     let fx = setup_clean_merge_seeded(
         bin,
         MockGitClient::new(),
@@ -1246,55 +1241,17 @@ async fn ui_change_with_preview(bin: &str, state: PreviewState) -> MergeFixture 
         ],
     )
     .await;
-    let head = seal_in(
+    seal_in(
         &fx,
         "child",
         &fx.ctx.source_branch,
         "src/App.tsx",
         "export default 1;\n",
     );
-    let route = store::Route {
-        path: "/p/proj/i/2".into(),
-        label: "issue".into(),
-    };
-    let record =
-        |state: &str, attribution: Option<&str>, ready_at: Option<u64>| store::PreviewRecord {
-            id: "preview".into(),
-            project_id: "proj-1".into(),
-            branch: fx.ctx.source_branch.clone(),
-            issue_id: None,
-            job_id: Some("job-src".into()),
-            commit_id: Some(head.clone()),
-            runner_kind: "shared".into(),
-            runner_commit: None,
-            backend_key: None,
-            state: state.into(),
-            failure_attribution: attribution.map(str::to_string),
-            failure: attribution.map(|_| cairn_core::previews::lifecycle::PreviewFailure {
-                summary: "vite exited 1".into(),
-                sections: Vec::new(),
-            }),
-            routes: vec![route.clone()],
-            vite_port: None,
-            runner_port: None,
-            url: None,
-            seed_built_at: None,
-            started_at: 1,
-            ready_at,
-            stopped_at: None,
-            stop_reason: None,
-            touched_at: 2,
-        };
     let db = &fx.orch.db.local;
     match state {
         PreviewState::Absent => {}
-        PreviewState::FailedByTheBranch => store::save(db, &record("failed", Some("branch"), None))
-            .await
-            .unwrap(),
         PreviewState::Stale => {
-            store::save(db, &record("ready", None, Some(2)))
-                .await
-                .unwrap();
             screenshots::publish(
                 db,
                 &screenshots::Gallery {

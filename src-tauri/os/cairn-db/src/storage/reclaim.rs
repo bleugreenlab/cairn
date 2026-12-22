@@ -152,25 +152,6 @@ pub async fn copy_compacted(
     .await
 }
 
-pub async fn copy_selected(
-    source: &Path,
-    dest: &Path,
-    limits: ReclaimLimits,
-    carries: &(dyn Fn(&str) -> bool + Send + Sync),
-    observe: impl FnMut(CopyProgress<'_>),
-) -> Result<CopyReport, ReclaimError> {
-    run_copy(
-        source,
-        dest,
-        limits,
-        Mode::Copy,
-        Some(carries),
-        &cairn_common::memory::own_resident_bytes,
-        observe,
-    )
-    .await
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Copy,
@@ -207,16 +188,7 @@ async fn rehearse_with_reader(
         stop_after_bytes: None,
         ..limits
     };
-    let copy = run_copy(
-        source,
-        dest,
-        limits,
-        Mode::Rehearse,
-        None,
-        read_memory,
-        |_| {},
-    )
-    .await?;
+    let copy = run_copy(source, dest, limits, Mode::Rehearse, read_memory, |_| {}).await?;
     let verification = verify_in(source, dest, Mode::Rehearse).await;
     for member in db_set_paths(dest) {
         let _ = std::fs::remove_file(member);
@@ -234,17 +206,14 @@ async fn copy_with_reader(
     read_memory: &(dyn Fn() -> Option<u64> + Send + Sync),
     observe: impl FnMut(CopyProgress<'_>),
 ) -> Result<CopyReport, ReclaimError> {
-    run_copy(source, dest, limits, Mode::Copy, None, read_memory, observe).await
+    run_copy(source, dest, limits, Mode::Copy, read_memory, observe).await
 }
-
-type Carries<'a> = Option<&'a (dyn Fn(&str) -> bool + Send + Sync)>;
 
 async fn run_copy(
     source: &Path,
     dest: &Path,
     limits: ReclaimLimits,
     mode: Mode,
-    carries: Carries<'_>,
     read_memory: &(dyn Fn() -> Option<u64> + Send + Sync),
     mut observe: impl FnMut(CopyProgress<'_>),
 ) -> Result<CopyReport, ReclaimError> {
@@ -262,16 +231,7 @@ async fn run_copy(
     }
     let mut guard = MemoryGuard::new(limits.cap_bytes, read_memory);
     guard.check(0)?;
-    let result = copy_into(
-        source,
-        dest,
-        limits,
-        mode,
-        carries,
-        &mut guard,
-        &mut observe,
-    )
-    .await;
+    let result = copy_into(source, dest, limits, mode, &mut guard, &mut observe).await;
     match result {
         Ok(mut report) => {
             report.peak_resident_bytes = guard.peak;
@@ -293,7 +253,6 @@ async fn copy_into(
     dest_path: &Path,
     limits: ReclaimLimits,
     mode: Mode,
-    carries: Carries<'_>,
     guard: &mut MemoryGuard<'_>,
     observe: &mut impl FnMut(CopyProgress<'_>),
 ) -> Result<CopyReport, ReclaimError> {
@@ -339,9 +298,7 @@ async fn copy_into(
     let (mut rows, mut bytes) = (0u64, 0u64);
     let mut partial = false;
     let copied = |entry: &&SchemaEntry| {
-        entry.kind == "table"
-            && (mode == Mode::Copy || entry.name == MIGRATION_LEDGER)
-            && carries.is_none_or(|carries| carries(&entry.name))
+        entry.kind == "table" && (mode == Mode::Copy || entry.name == MIGRATION_LEDGER)
     };
     'tables: for entry in entries.iter().filter(copied) {
         let table_started = Instant::now();

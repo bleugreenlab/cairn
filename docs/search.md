@@ -837,10 +837,10 @@ data stays under `bench/` because its queries and addresses belong to a private
 workspace.
 
 The stored-text ranking comparison (`scripts/search-measure.sh
---stored-text-ranking FILE`) rebuilds two indexes over the same offline preview seed
-and the same external sources, both without remote packed transcripts. The
+--stored-text-ranking FILE`) rebuilds two indexes over the same offline database copy
+(`CAIRN_SEARCH_MEASURE_COPY`) and the same external sources, both without remote packed transcripts. The
 baseline omits question, thread, request and notice documents before indexing,
-so the added documents cannot affect its term statistics. Preview seeds leave
+so the added documents cannot affect its term statistics. A copy may leave
 out operator requests, so an agent's batch exports their text to FILE
 (`--export-requests FILE`) and the comparison loads it into its disposable clone. It ranks the evaluation queries without
 kind filters and again as asked, and reports accuracy, each query's rank before

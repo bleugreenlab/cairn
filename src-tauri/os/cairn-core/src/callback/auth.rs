@@ -361,7 +361,6 @@ mod tests {
             "src-tauri/os/cairn-sandbox/src/page_call.rs",
             "src-tauri/cairn-orch/src/main.rs",
             "src-tauri/cairn-server/src/main.rs",
-            "src-tauri/cairn-orch/src/preview.rs",
             "src-tauri/cairn-transport/src/auth.rs",
             "src-tauri/cairn-transport/src/runtime.rs",
             "src-tauri/cairn-transport/src/state.rs",

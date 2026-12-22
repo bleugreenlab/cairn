@@ -10111,26 +10111,6 @@ fn unpinned_job_residency_uses_transferable_placement_identity() {
 }
 
 #[test]
-fn branch_previews_remain_colocated_and_nontransferable() {
-    let acquisition = fleet_residency_request(ResidencyHolder::BranchPreview {
-        preview_id: "preview".into(),
-    });
-    let placement = residency_placement_request(&acquisition);
-    assert!(matches!(
-        placement.repository,
-        RepositoryLocator::ColocatedPath { .. }
-    ));
-    assert_eq!(
-        placement.pinned_executor_id.as_deref(),
-        Some(COLOCATED_EXECUTOR_ID)
-    );
-    assert_eq!(
-        placement.placement_mobility,
-        PlacementMobility::PinnedOrColocated
-    );
-}
-
-#[test]
 fn residency_dispatch_fences_the_selected_connection_generation() {
     let (id, entry) = fleet_entry("fedora", "linux", 0, &[]);
     let selected = SelectedExecutor {
@@ -14919,8 +14899,7 @@ async fn granted_batch(
 }
 
 #[tokio::test]
-async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_the_build_service_env(
-) {
+async fn operator_act_batches_reach_the_colocated_machine_without_the_build_service_env() {
     let temp = tempfile::tempdir().unwrap();
     let state_dir = temp.path().join("sccache-state").display().to_string();
     std::fs::write(
@@ -14956,10 +14935,10 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
         request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
         request
     };
-    let target = temp.path().join("previews/target").display().to_string();
-    let batch = |sandbox_mode, preview| ProcessBatch {
+    let target = temp.path().join("target").display().to_string();
+    let batch = |sandbox_mode| ProcessBatch {
         grant_widening: None,
-        preview,
+        preview: None,
         files: Vec::new(),
         runtime_packages: Vec::new(),
         sequential: true,
@@ -14984,7 +14963,7 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
         .unwrap_or_else(|outcome| panic!("a colocated request prepares: {outcome:?}"));
     let ordinary = {
         let orch = orch.clone();
-        let batch = batch(ProcessSandboxMode::Unconfined, None);
+        let batch = batch(ProcessSandboxMode::Unconfined);
         cairn_common::task::spawn(async move {
             orch.fleet
                 .execute_prepared_accounted(&*orch, request, Some(batch), prepared, None, None)
@@ -15002,22 +14981,6 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
     );
     ordinary.abort();
 
-    let preview = {
-        let orch = orch.clone();
-        let batch = batch(
-            ProcessSandboxMode::Preview,
-            Some(cairn_common::executor_protocol::PreviewSandbox {
-                writable: vec![target.clone()],
-                readable: Vec::new(),
-                ports: Vec::new(),
-                temp: None,
-            }),
-        );
-        let request = colocated_request("preview");
-        cairn_common::task::spawn(async move {
-            orch.fleet.submit_preview_batch(&orch, request, batch).await
-        })
-    };
     let only_its_own_env = |delivered: &ProcessBatch| {
         let env = &delivered.items[0].env;
         assert!(
@@ -15032,9 +14995,6 @@ async fn preview_and_operator_act_batches_reach_the_colocated_machine_without_th
         );
         assert_eq!(env, &vec![("CARGO_TARGET_DIR".to_string(), target.clone())]);
     };
-    only_its_own_env(&granted_batch(&orch, generation, &mut machine).await);
-    preview.abort();
-
     let mut request = colocated_request("operator-act");
     let prepared = orch
         .fleet
