@@ -1,5 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use cairn_core::internal::callback::read_policy::target_refusal;
 use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -34,7 +33,7 @@ impl UnavailableReason {
         match self {
             Self::Live => "no stored status",
             Self::NotImplemented => "not implemented for this address kind",
-            Self::ThreadRowCutover => "thread-row status unavailable until cutover",
+            Self::ThreadRowCutover => "thread rows carry no status yet; read the row",
         }
     }
 }
@@ -340,8 +339,8 @@ pub(crate) async fn read_statuses(
     let observed =
         cairn_core::internal::clock::stamp(at.timestamp()).unwrap_or_else(|| at.to_rfc3339());
     let outcomes = lookup_statuses(
-        request,
-        orch,
+        Some(request),
+        &orch.db.local,
         identities
             .iter()
             .map(|uri| {
@@ -364,7 +363,100 @@ pub(super) async fn pointer_suffix(
     source_project: Option<&str>,
     pointers: super::db_rows::RowPointers,
 ) -> String {
-    const LOOKUP_LIMIT: usize = 16;
+    let observed = chrono::Utc::now().format("%Y-%m-%d %H:%M");
+    let started = std::time::Instant::now();
+    let (resolved, omitted) = resolve_pointers(
+        Some(request),
+        &orch.db.local,
+        source_home,
+        source_project,
+        pointers,
+        16,
+        |_, _| true,
+    )
+    .await;
+    if !resolved.is_empty() {
+        cairn_core::internal::callback::answer_timeline::record_phase(
+            "pointer_status_batch",
+            started.elapsed(),
+        );
+    }
+    let lines = resolved
+        .into_iter()
+        .filter_map(|(spelling, status)| {
+            let fact = match status {
+                Ok(Status::Fixed) => return None,
+                Ok(Status::Fact(fact)) => fact,
+                _ => "Status unavailable.".to_owned(),
+            };
+            Some(pointer_line(&spelling, &fact))
+        })
+        .collect();
+    render_pointers(
+        &format!("\n\n**Pointer statuses · read {observed} UTC**"),
+        lines,
+        omitted,
+        400,
+    )
+}
+
+pub(super) const SEED_POINTER_BUDGET_TOKENS: u32 = 1_000;
+
+pub(super) const SEED_POINTER_LOOKUPS: usize = 48;
+
+pub(super) async fn seed_pointer_section(
+    db: &LocalDb,
+    home: &str,
+    pointers: super::db_rows::RowPointers,
+    tracked: usize,
+    now: i64,
+) -> String {
+    let (resolved, omitted) = resolve_pointers(
+        None,
+        db,
+        Some(home),
+        None,
+        pointers,
+        SEED_POINTER_LOOKUPS,
+        |index, reason| {
+            index < tracked
+                && reason.is_some_and(|reason| !matches!(reason, UnavailableReason::Live))
+        },
+    )
+    .await;
+    let lines = resolved
+        .into_iter()
+        .filter_map(|(spelling, status)| {
+            let fact = match status.ok()? {
+                Status::Fixed => return None,
+                Status::Fact(fact) => fact,
+                Status::Unsupported(reason) => {
+                    format!("Status unavailable: {}.", reason.message())
+                }
+                Status::Missing | Status::Denied => "No record at this address.".to_owned(),
+                Status::Failed => "Status unavailable: store lookup failed.".to_owned(),
+            };
+            Some(pointer_line(&spelling, &fact))
+        })
+        .collect();
+    let observed = cairn_core::internal::clock::stamp(now).unwrap_or_else(|| now.to_string());
+    render_pointers(
+        &format!("## Pointers in this record · read {observed}\n"),
+        lines,
+        omitted,
+        SEED_POINTER_BUDGET_TOKENS,
+    )
+}
+
+async fn resolve_pointers(
+    caller: Option<&McpCallbackRequest>,
+    db: &LocalDb,
+    source_home: Option<&str>,
+    source_project: Option<&str>,
+    pointers: super::db_rows::RowPointers,
+    limit: usize,
+    keeps_undated: impl Fn(usize, Option<UnavailableReason>) -> bool,
+) -> (Vec<(String, Result<Status, String>)>, bool) {
     let home = source_home
         .map(str::to_owned)
         .ok_or_else(|| "Relative pointer has no source home.".to_owned());
@@ -372,7 +464,7 @@ pub(super) async fn pointer_suffix(
     let mut spellings = Vec::new();
     let mut resources = Vec::new();
     let mut omitted = pointers.incomplete;
-    for spelling in pointers.spellings {
+    for (index, spelling) in pointers.spellings.into_iter().enumerate() {
         let base = if cairn_uri::project_relative_suffix(&spelling).is_some() {
             source_project
                 .map(str::to_owned)
@@ -391,66 +483,57 @@ pub(super) async fn pointer_suffix(
                         String::new(),
                     )
                 }
+                StatusSource::Unavailable(reason) if !keeps_undated(index, Some(reason)) => {
+                    continue
+                }
                 StatusSource::Unavailable(_) => (None, resource.to_uri()),
             },
+            Err(_) if !keeps_undated(index, None) => continue,
             Err(_) => (None, spelling.clone()),
         };
         if !seen.insert(identity) {
             continue;
         }
-        if resources.len() == LOOKUP_LIMIT {
+        if resources.len() == limit {
             omitted = true;
             break;
         }
         resources.push(resource);
         spellings.push(spelling);
     }
-    let observed = chrono::Utc::now().format("%Y-%m-%d %H:%M");
-    let statuses = if resources.is_empty() {
-        Vec::new()
-    } else {
-        let started = std::time::Instant::now();
-        let statuses = lookup_statuses(request, orch, resources).await;
-        cairn_core::internal::callback::answer_timeline::record_phase(
-            "pointer_status_batch",
-            started.elapsed(),
-        );
-        statuses
-    };
-    let mut lines = Vec::new();
-    for (spelling, status) in spellings.into_iter().zip(statuses) {
-        let fact = match status {
-            Ok(Status::Fixed) => continue,
-            Ok(Status::Fact(fact)) => fact,
-            _ => "Status unavailable.".to_owned(),
-        };
-        let spelling = spelling.replace(|c: char| c.is_control() || c == '`', "�");
-        lines.push(format!("\n- `{spelling}` · {fact}"));
+    if resources.is_empty() {
+        return (Vec::new(), omitted);
     }
-    render_pointer_suffix(&observed.to_string(), lines, omitted)
+    let statuses = lookup_statuses(caller, db, resources).await;
+    (spellings.into_iter().zip(statuses).collect(), omitted)
 }
 
-fn render_pointer_suffix(observed: &str, mut lines: Vec<String>, mut omitted: bool) -> String {
+fn pointer_line(spelling: &str, fact: &str) -> String {
+    let spelling = spelling.replace(|c: char| c.is_control() || c == '`', "�");
+    format!("\n- `{spelling}` · {fact}")
+}
+
+fn render_pointers(head: &str, lines: Vec<String>, omitted: bool, budget: u32) -> String {
+    const OMITTED: &str = "\n- More pointers omitted by scan or output limits.";
     if lines.is_empty() && !omitted {
         return String::new();
     }
-    let head = format!("\n\n**Pointer statuses · read {observed} UTC**");
-    loop {
-        let mut suffix = head.clone();
-        for line in &lines {
-            suffix.push_str(line);
+    let fits = |text: &str| cairn_tokenize::count(text, cairn_tokenize::Family::V5) <= budget;
+    if !omitted {
+        let whole = format!("{head}{}", lines.concat());
+        if fits(&whole) {
+            return whole;
         }
-        if omitted {
-            suffix.push_str("\n- More pointers omitted by scan or output limits.");
-        }
-        if cairn_tokenize::count(&suffix, cairn_tokenize::Family::V5) <= 400 {
-            return suffix;
-        }
-        if lines.pop().is_none() {
-            return String::new();
-        }
-        omitted = true;
     }
+    let mut section = head.to_owned();
+    for line in lines {
+        if fits(&format!("{section}{line}{OMITTED}")) {
+            section.push_str(&line);
+        } else if fits(&format!("{head}{line}{OMITTED}")) {
+            break;
+        }
+    }
+    section + OMITTED
 }
 
 #[derive(Clone)]
@@ -476,8 +559,8 @@ impl Status {
 }
 
 async fn lookup_statuses(
-    request: &McpCallbackRequest,
-    orch: &Orchestrator,
+    caller: Option<&McpCallbackRequest>,
+    db: &LocalDb,
     resources: Vec<Result<CairnResource, String>>,
 ) -> Vec<Result<Status, String>> {
     let mut replies = Vec::with_capacity(resources.len());
@@ -490,7 +573,7 @@ async fn lookup_statuses(
                 continue;
             }
         };
-        if target_refusal(request, &resource.to_uri()).is_some() {
+        if caller.is_some_and(|caller| target_refusal(caller, &resource.to_uri()).is_some()) {
             replies.push(Ok(Status::Denied));
             continue;
         }
@@ -509,21 +592,8 @@ async fn lookup_statuses(
             }
         }));
     }
-    let mut stores = HashMap::<_, (Arc<LocalDb>, BTreeMap<_, _>)>::new();
-    for (project, inputs) in projects {
-        let db = if project.is_empty() {
-            orch.db.local.clone()
-        } else {
-            orch.db.for_project(&project).await
-        };
-        stores
-            .entry(Arc::as_ptr(&db) as usize)
-            .or_insert_with(|| (db, BTreeMap::new()))
-            .1
-            .insert(project, inputs);
-    }
-    for (_, (db, projects)) in stores {
-        read_project_groups(&db, projects, &mut replies).await;
+    if !projects.is_empty() {
+        read_project_groups(db, projects, &mut replies).await;
     }
     replies
 }
@@ -1167,8 +1237,8 @@ mod tests {
         assert!(target_refusal(&viewer, targets[0]).is_some());
         assert!(target_refusal(&viewer, targets[1]).is_none());
         let statuses = lookup_statuses(
-            &viewer,
-            &orch,
+            Some(&viewer),
+            &orch.db.local,
             targets
                 .iter()
                 .map(|uri| normalize(uri, &Ok(String::new())))
@@ -1209,6 +1279,24 @@ mod tests {
         assert!(!capped.contains("cairn:@/26"), "{capped}");
         assert!(!capped.contains("cairn://p/prj"), "{capped}");
         assert!(capped.contains("More pointers omitted"), "{capped}");
+
+        let mut refs: Vec<String> = (0..60).map(|n| format!("cairn:bogus/{n}")).collect();
+        let seeded = |refs: &[String]| {
+            let mut found = super::super::db_rows::RowPointers::default();
+            found.collect_refs(refs);
+            found
+        };
+        let home = "cairn://p/prj/topic";
+        let bogus = seed_pointer_section(&orch.db.local, home, seeded(&refs), refs.len(), 1).await;
+        assert!(bogus.is_empty(), "{bogus}");
+        refs.push("cairn://p/prj/2".into());
+        let section =
+            seed_pointer_section(&orch.db.local, home, seeded(&refs), refs.len(), 1).await;
+        assert!(
+            section.contains("`cairn://p/prj/2` · Private fact"),
+            "{section}"
+        );
+        assert!(!section.contains("omitted"), "{section}");
     }
 
     #[test]
@@ -1218,12 +1306,33 @@ mod tests {
             "\n- `cairn://p/cairn/metrics/{}` · Status unavailable.",
             "測".repeat(2000)
         );
-        let suffix = render_pointer_suffix("2026-12-20 17:00:00", vec![first.clone(), huge], false);
+        let last = "\n- `cairn://p/cairn/2` · closed · changed 2025-01-01".to_owned();
+        let head = "\n\n**Pointer statuses · read 2026-12-20 17:00 UTC**";
+        let suffix = render_pointers(head, vec![first.clone(), huge, last.clone()], false, 400);
         assert!(suffix.contains(&first));
+        assert!(suffix.contains(&last), "one oversized line hides no other");
         assert!(!suffix.contains("測"));
         assert!(suffix.ends_with("More pointers omitted by scan or output limits."));
         assert!(cairn_tokenize::count(&suffix, cairn_tokenize::Family::V5) <= 400);
-        assert!(render_pointer_suffix("2026-12-20 17:00:00", vec![], false).is_empty());
+        assert!(render_pointers(head, vec![], false, 400).is_empty());
+
+        let normal = format!("{first} after a somewhat longer title than its neighbours");
+        let tight = cairn_tokenize::count(
+            &format!("{head}{first}{last}\n- More pointers omitted by scan or output limits."),
+            cairn_tokenize::Family::V5,
+        );
+        let ordered = render_pointers(
+            head,
+            vec![first.clone(), normal.clone(), last.clone()],
+            false,
+            tight,
+        );
+        assert!(ordered.contains(&first) && !ordered.contains(&normal));
+        assert!(
+            !ordered.contains(&last),
+            "nothing is admitted past the first line that ran out of room: {ordered}"
+        );
+        assert!(render_pointers(head, vec![normal.clone()], true, tight).contains(&normal));
     }
 
     #[test]

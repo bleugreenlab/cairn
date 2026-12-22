@@ -472,6 +472,164 @@ async fn a_cold_thread_with_foldable_chapters_compacts() {
     assert!(raw["reseedSkipped"].is_null());
 }
 
+async fn session_events(
+    db: &Arc<cairn_core_base::storage::LocalDb>,
+    session: &str,
+) -> Vec<(String, String, String)> {
+    use cairn_core_base::storage::RowExt as _;
+    db.query_all(
+        "SELECT id, event_type, data FROM events WHERE session_id = ?1 ORDER BY rowid",
+        params![session.to_string()],
+        |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() {
+    const HEADING: &str = "## Pointers in this record";
+    let (orch, db) = thread_with_foldable_history("seed-status-prefix").await;
+    let thread = format!("seed-status-{}", uuid::Uuid::new_v4());
+    db.execute_script(format!(
+        "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+           VALUES('{thread}','p','tracker','active','none',1,1);
+         UPDATE jobs SET thread_id = '{thread}' WHERE id = 'j';"
+    ))
+    .await
+    .unwrap();
+    cairn_core_base::threads::store::use_test_path(
+        &thread,
+        tempfile::tempdir().unwrap().keep().join("thread.db"),
+    );
+    cairn_core_base::threads::store::open(&thread)
+        .await
+        .unwrap()
+        .execute(
+            "UPDATE intent SET working = 'Tracking cairn://p/p/77.' WHERE id = 1",
+            (),
+        )
+        .await
+        .unwrap();
+    db.execute_script(
+        "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at, closed_at)
+           VALUES('tracked','p',77,'Tracked work','closed','none',1,1,1704067200);
+         UPDATE runs SET status = 'exited' WHERE id = 'r1';
+         UPDATE events SET created_at = -7200 WHERE id = 'e-request';",
+    )
+    .await
+    .unwrap();
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let _backend = {
+        let sent = sent.clone();
+        cairn_core::internal::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(RegisteringBackend(sent.clone())),
+        )
+    };
+    let resume = |message: &'static str| {
+        let orch = orch.clone();
+        async move {
+            let launcher = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                cairn_core::internal::execution::jobs::lifecycle::continue_job_impl(
+                    cairn_core::internal::execution::jobs::WakeCause::Addressed,
+                    &launcher,
+                    "j",
+                    Some(cairn_core::internal::execution::jobs::ResumeMessage::operator(message)),
+                    None,
+                    None,
+                )
+            })
+            .await
+            .unwrap()
+            .expect("the continuation is admitted");
+            assert_eq!(settled_admission(&orch).await, ("active".to_string(), None));
+        }
+    };
+
+    resume("first input").await;
+    let session = current_session(&db).await;
+    assert_ne!(session, "s1", "the cold thread was rebuilt");
+    let prefix = sent.lock().unwrap().clone();
+    let opening = String::from_utf8(prefix.clone()).unwrap();
+    assert!(
+        opening.contains(HEADING) && opening.contains("`cairn://p/p/77` · Tracked work · closed"),
+        "{opening}"
+    );
+    let recorded = session_events(&db, &session).await;
+    assert!(recorded
+        .iter()
+        .any(|(_, kind, data)| kind == "user:seed" && data.contains(HEADING)));
+
+    let run = orch
+        .process_state
+        .find_process_by_session(&session)
+        .expect("the rebuilt session is running");
+    orch.process_state.processes.lock().unwrap().remove(&run);
+    let now = orch.services.clock.now();
+    db.execute_script(format!(
+        "UPDATE issues SET status = 'merged', merged_at = 1735689600 WHERE id = 'tracked';
+         UPDATE sessions SET backend_id = 'native-2' WHERE id = '{session}';
+         UPDATE turns SET state = 'complete' WHERE session_id = '{session}';
+         INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data, created_at, input_tokens, output_tokens)
+           SELECT 'e-reply', id, '{session}', 1000, {now}, 'assistant', '{{\"content\":\"on it\"}}', {now}, 1200, 300
+             FROM runs WHERE session_id = '{session}' LIMIT 1;
+         UPDATE runs SET status = 'exited' WHERE session_id = '{session}';"
+    ))
+    .await
+    .unwrap();
+
+    resume("second input").await;
+    assert_eq!(
+        current_session(&db).await,
+        session,
+        "the same session continues"
+    );
+    let stream = sent.lock().unwrap().clone();
+    assert_eq!(
+        &stream[..prefix.len()],
+        &prefix[..],
+        "what the provider already holds is unchanged"
+    );
+    let added = String::from_utf8(stream[prefix.len()..].to_vec()).unwrap();
+    assert!(added.contains("second input"), "{added}");
+    assert!(
+        !added.contains(HEADING) && !added.contains("Tracked work"),
+        "{added}"
+    );
+    let after = session_events(&db, &session).await;
+    assert_eq!(
+        &after[..recorded.len()],
+        &recorded[..],
+        "every stored event a replay reads is unchanged"
+    );
+
+    let status = crate::callback_fixtures::read_resource(&orch, "cairn://p/p/77?status").await;
+    assert!(status.contains("merged"), "{status}");
+    let job = cairn_core::internal::execution::jobs::persistence::load_job(
+        db.clone(),
+        "j".into(),
+        "fresh seed",
+    )
+    .await
+    .unwrap();
+    let observer = cairn_core::internal::execution::jobs::liveness::WorkObserver::nothing();
+    let rebuilt = orch
+        .resources()
+        .compose_thread_seed_with_policy(&db, &job.id, now, Default::default(), &observer)
+        .await
+        .unwrap();
+    assert!(
+        rebuilt
+            .content
+            .contains("`cairn://p/p/77` · Tracked work · merged"),
+        "{}",
+        rebuilt.content
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_standing_session_takes_thirty_continuations_without_rotating() {
     use cairn_core::sessions::queries::get as get_session;

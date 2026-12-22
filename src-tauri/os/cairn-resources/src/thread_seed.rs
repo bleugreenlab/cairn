@@ -14,6 +14,7 @@ use cairn_core::threads::record::{HeadlineRow, Intent, JournalRow, ThreadRecord}
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 use super::common::{job_status_icon, read_resource};
+use super::db_rows::RowPointers;
 use super::transcript::DigestCoordinate;
 use super::transcript::{
     format_transcript_digest_with, group_turn_blocks, load_job_events_ordered, number_turn_blocks,
@@ -60,6 +61,8 @@ const HEADLINE_EXPIRY_NOTICE_SECS: i64 = 24 * 3600;
 pub(crate) const JOURNAL_BUDGET_TOKENS: usize = 2_000;
 
 const JOURNAL_NOTE_CHARS: usize = 400;
+
+const POINTER_SCAN_BYTES: usize = 64 * 1024;
 
 const NO_HISTORY_NOTICE: &str =
     "_Nothing has been compacted yet; the whole session so far is below._";
@@ -397,9 +400,21 @@ pub(crate) async fn compose_thread_seed_with_policy(
 
     let mut generated = format!("{queue_summary}{body}");
     generated.truncate(seed_cut(&generated, generated_budget));
+    let pointers = super::status::seed_pointer_section(
+        db,
+        &coordinates.base_uri,
+        record.pointers.found,
+        record.pointers.tracked,
+        now,
+    )
+    .await;
     let mut content = String::new();
     content.push_str(record.text.trim());
     content.push_str("\n\n");
+    if !pointers.is_empty() {
+        content.push_str(&pointers);
+        content.push_str("\n\n");
+    }
     content.push_str(&generated);
 
     let consumed_child_issue_ids = minted_eras
@@ -1514,6 +1529,7 @@ async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> RenderedRecord {
                     ..RecordSections::default()
                 },
                 text,
+                pointers: RecordPointers::default(),
             }
         }
     }
@@ -1522,6 +1538,35 @@ async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> RenderedRecord {
 pub(crate) struct RenderedRecord {
     pub text: String,
     pub sections: RecordSections,
+    pointers: RecordPointers,
+}
+
+#[derive(Default)]
+struct RecordPointers {
+    found: RowPointers,
+    tracked: usize,
+}
+
+fn record_pointers(record: &ThreadRecord, shown: &[&JournalRow]) -> RecordPointers {
+    let mut found = RowPointers::scanning_at_most(POINTER_SCAN_BYTES);
+    found.collect(&record.intent.current_intent, None);
+    found.collect(&record.intent.working, None);
+    let tracked = found.spellings.len();
+    for row in shown {
+        found.collect_refs(&row.refs);
+        let (note, clipped) = visible_note(row);
+        let whole = if clipped {
+            note.rsplit_once(' ').map_or("", |(whole, _)| whole)
+        } else {
+            &note
+        };
+        found.collect(whole, None);
+    }
+    for row in &record.headlines {
+        found.collect_refs(std::slice::from_ref(&row.link));
+        found.collect(&row.line, None);
+    }
+    RecordPointers { found, tracked }
 }
 
 pub(crate) fn render_thread_record(
@@ -1529,7 +1574,9 @@ pub(crate) fn render_thread_record(
     ranked: &[RankedTenet],
 ) -> RenderedRecord {
     let intent = format!("## Intent\n\n{}", render_intent(&record.intent));
-    let journal = format!("\n## Journal\n\n{}", render_journal(record));
+    let (journal, shown) = render_journal(record);
+    let pointers = record_pointers(record, &shown);
+    let journal = format!("\n## Journal\n\n{journal}");
     let headlines = format!("\n## Headlines\n\n{}", render_headlines(record));
     let mut tenets = render_tenets(record, ranked);
     if !tenets.is_empty() {
@@ -1560,6 +1607,7 @@ pub(crate) fn render_thread_record(
             tenets.awaiting, tenets.full, tenets.related, tenets.index
         ),
         sections,
+        pointers,
     }
 }
 
@@ -1579,9 +1627,9 @@ fn render_intent(intent: &Intent) -> String {
     out
 }
 
-fn render_journal(record: &ThreadRecord) -> String {
+fn render_journal(record: &ThreadRecord) -> (String, Vec<&JournalRow>) {
     if record.open_total == 0 && record.journal_recent.is_empty() {
-        return format!("{JOURNAL_EMPTY_NOTICE}\n");
+        return (format!("{JOURNAL_EMPTY_NOTICE}\n"), Vec::new());
     }
     let pointer = |hidden: usize| {
         if hidden == 0 {
@@ -1594,36 +1642,43 @@ fn render_journal(record: &ThreadRecord) -> String {
     let fits = |lines: &str| seed_tokens(&format!("{lines}{reserve}")) <= JOURNAL_BUDGET_TOKENS;
 
     let mut open = String::new();
-    let mut shown = 0;
+    let mut shown = Vec::new();
     for row in &record.journal_open {
         let candidate = format!("{open}{}", journal_line(row));
         if !fits(&candidate) {
             break;
         }
         open = candidate;
-        shown += 1;
+        shown.push(row);
     }
+    let hidden = record.open_total.saturating_sub(shown.len());
     let mut recent = String::new();
     for row in &record.journal_recent {
         let candidate = format!("{recent}{}", journal_line(row));
         if fits(&format!("{open}{candidate}")) {
             recent = candidate;
+            shown.push(row);
         }
     }
-    format!(
-        "{open}{}{recent}\n{JOURNAL_FULL_LINE}",
-        pointer(record.open_total.saturating_sub(shown))
-    )
+    let text = format!("{open}{}{recent}\n{JOURNAL_FULL_LINE}", pointer(hidden));
+    (text, shown)
+}
+
+fn visible_note(row: &JournalRow) -> (String, bool) {
+    let collapsed = row.note.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > JOURNAL_NOTE_CHARS {
+        let cut: String = collapsed.chars().take(JOURNAL_NOTE_CHARS).collect();
+        (cut.trim_end().to_owned(), true)
+    } else {
+        (collapsed, false)
+    }
 }
 
 fn journal_line(row: &JournalRow) -> String {
-    let collapsed = row.note.split_whitespace().collect::<Vec<_>>().join(" ");
-    let note = if collapsed.chars().count() > JOURNAL_NOTE_CHARS {
-        let cut: String = collapsed.chars().take(JOURNAL_NOTE_CHARS).collect();
-        format!("{}… (full: cairn:~/db/journal/{})", cut.trim_end(), row.id)
-    } else {
-        collapsed
-    };
+    let (mut note, clipped) = visible_note(row);
+    if clipped {
+        note.push_str(&format!("… (full: cairn:~/db/journal/{})", row.id));
+    }
     let date = row.ts.get(..10).unwrap_or(&row.ts);
     let mut line = format!("- **{}** #{} · {date} — {note}", row.kind, row.id);
     if !row.refs.is_empty() {
@@ -3948,7 +4003,7 @@ mod tests {
             .collect();
         record.open_total = 55;
         record.journal_recent = vec![journal_row(99, "event", "RECENT_ENTRY")];
-        let journal = render_journal(&record);
+        let (journal, _) = render_journal(&record);
         assert!(
             seed_tokens(&journal) <= JOURNAL_BUDGET_TOKENS,
             "{} tokens",
@@ -4183,6 +4238,113 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    async fn write_working(thread_id: &str, working: &str) {
+        cairn_core_base::threads::store::open(thread_id)
+            .await
+            .unwrap()
+            .execute(
+                "UPDATE intent SET working = ?1 WHERE id = 1",
+                params![working],
+            )
+            .await
+            .unwrap();
+    }
+
+    fn pointer_section(content: &str) -> Option<&str> {
+        let section = &content[content.find("## Pointers in this record")?..];
+        Some(&section[..section.find("\n\n## ").unwrap_or(section.len())])
+    }
+
+    #[tokio::test]
+    async fn the_seed_dates_the_addresses_its_record_names_tracked_ones_first() {
+        let db = thread_fixture("thread-seed-pointers.db").await;
+        let bare = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        assert_eq!(pointer_section(&bare.content), None);
+
+        db.execute(
+            "UPDATE issues SET merged_at = 1704067200 WHERE id = 'i-done'",
+            (),
+        )
+        .await
+        .unwrap();
+        write_intent(
+            &db.thread_id,
+            "Posture: `cairn:~/db/intent/1`; via cairn://mcp/consult/ask.",
+        )
+        .await;
+        write_working(
+            &db.thread_id,
+            &format!("Tracking cairn:@/20, {DONE_CHILD} and cairn://p/prj/999."),
+        )
+        .await;
+        let clipped = format!("{} cairn://p/prj/2145", "x".repeat(385));
+        cairn_core_base::threads::store::open(&db.thread_id)
+            .await
+            .unwrap()
+            .execute(
+                "INSERT INTO journal(kind, note, refs) VALUES ('watch', ?1, ?2)",
+                params![
+                    clipped.as_str(),
+                    r#"["cairn://p/prj/998","cairn://p/prj/20","cairn://p/prj/messages/7","cairn://p/prj/platform"]"#
+                ],
+            )
+            .await
+            .unwrap();
+
+        let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        let section = pointer_section(&seed.content).expect("the record names addresses");
+        let lines: Vec<&str> = section
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
+        assert_eq!(lines.len(), 4, "{section}");
+        assert_eq!(
+            lines[0],
+            "- `cairn:~/db/intent/1` · Status unavailable: thread rows carry no status yet; read the row."
+        );
+        assert!(
+            lines[1].starts_with("- `cairn:@/20` · ") && lines[1].contains("merged 20"),
+            "{section}"
+        );
+        assert_eq!(
+            lines[2],
+            "- `cairn://p/prj/999` · No record at this address."
+        );
+        assert_eq!(
+            lines[3],
+            "- `cairn://p/prj/998` · No record at this address."
+        );
+        assert!(
+            seed.content.find(section) < seed.content.find("## Children"),
+            "{}",
+            seed.content
+        );
+    }
+
+    #[tokio::test]
+    async fn the_pointer_section_keeps_its_own_ceiling_and_leaves_the_record_alone() {
+        let db = thread_fixture("thread-seed-pointer-ceiling.db").await;
+        append_journal(&db.thread_id, "watch", "Lease renewal.").await;
+        let mut working = format!("cairn://p/prj/tenets/{} ", "測".repeat(2_000));
+        for number in 900..990 {
+            working.push_str(&format!("cairn://p/prj/{number} "));
+        }
+        write_working(&db.thread_id, &working).await;
+
+        let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        let section = pointer_section(&seed.content).unwrap();
+        assert!(seed_tokens(section) <= super::super::status::SEED_POINTER_BUDGET_TOKENS as usize);
+        assert!(!section.contains('測'), "{section}");
+        assert!(section.contains("- `cairn://p/prj/900` · "), "{section}");
+        assert!(
+            section.ends_with("- More pointers omitted by scan or output limits."),
+            "{section}"
+        );
+        let record = render_record(&db, THREAD_JOB, NOW).await;
+        assert!(seed.content.starts_with(record.text.trim()));
+        assert_eq!(seed.record_bytes, record.text.len() as i64);
     }
 
     async fn append_journal(thread_id: &str, kind: &str, note: &str) {

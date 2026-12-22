@@ -1234,8 +1234,38 @@ pub(super) struct RowPointers {
 }
 
 impl RowPointers {
-    fn collect(&mut self, visible: &str, structured: Option<&str>) {
-        let remaining = self.remaining.get_or_insert(16_384);
+    pub fn scanning_at_most(bytes: usize) -> Self {
+        Self {
+            remaining: Some(bytes),
+            ..Self::default()
+        }
+    }
+
+    fn remaining(&mut self) -> &mut usize {
+        self.remaining.get_or_insert(16_384)
+    }
+
+    pub fn collect_refs(&mut self, refs: &[String]) {
+        for candidate in refs {
+            let remaining = self.remaining();
+            if candidate.len() > *remaining {
+                *remaining = 0;
+                self.incomplete = true;
+                return;
+            }
+            *remaining -= candidate.len();
+            self.push(candidate.clone());
+        }
+    }
+
+    fn push(&mut self, candidate: String) {
+        if candidate.starts_with("cairn:") && !self.spellings.contains(&candidate) {
+            self.spellings.push(candidate);
+        }
+    }
+
+    pub fn collect(&mut self, visible: &str, structured: Option<&str>) {
+        let remaining = self.remaining();
         let end = visible.floor_char_boundary(visible.len().min(*remaining));
         *remaining -= end;
         let clipped = end < visible.len();
@@ -1267,9 +1297,7 @@ impl RowPointers {
             cairn_uri::scan_cairn_pointers(complete)
         };
         for candidate in candidates {
-            if candidate.starts_with("cairn:") && !self.spellings.contains(&candidate) {
-                self.spellings.push(candidate);
-            }
+            self.push(candidate);
         }
     }
 }
