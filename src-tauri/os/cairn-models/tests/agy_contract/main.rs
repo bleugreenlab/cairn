@@ -1,14 +1,17 @@
 #![cfg(feature = "agy-contract")]
 
 mod driver;
+mod gateway;
 
 use std::time::{Duration, Instant};
 
+use cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES;
 use cairn_models::interface::session::{InterruptCause, InterruptDisposition, SessionError};
 use cairn_models::session::agy::launch::{self, AgyStart};
 use cairn_models::session::events::{SessionEvent, TurnStatus};
+use cairn_models::session::mcp::CAIRN_SERVER_NAME;
 use cairn_models::wire::agy_acp::ProviderRefusal;
-use driver::{pinned_version, strip_agy_header, AcpSession, Contract, Outcome, Turn};
+use driver::{pinned_version, AcpSession, Contract, Outcome, Turn};
 
 const TURN: Duration = Duration::from_secs(120);
 
@@ -24,7 +27,8 @@ const ALLOWED_BUILTIN_NON_NATIVE_TOOLS: &[&str] = &[
     "call_mcp_tool",
 ];
 
-const AGY_DELIVERY_BYTES: usize = 10_000;
+const AGY_INLINE_RESULT_BYTES: usize = 10_240;
+const SPILL_SEARCH_LIMIT: usize = 1 << 20;
 
 fn run(case: impl FnOnce(&Contract) -> Outcome) {
     let contract = Contract::new().unwrap_or_else(|error| panic!("{error}"));
@@ -400,7 +404,9 @@ fn acp_signed_out_maps_to_authentication_required() {
     });
 }
 
-const COLOURS: [(&str, [u8; 3]); 8] = [
+type Colour = (&'static str, [u8; 3]);
+
+const COLOURS: [Colour; 8] = [
     ("red", [220, 20, 20]),
     ("green", [20, 160, 40]),
     ("blue", [20, 40, 220]),
@@ -411,7 +417,7 @@ const COLOURS: [(&str, [u8; 3]); 8] = [
     ("purple", [128, 0, 160]),
 ];
 
-fn two_colours() -> ((&'static str, [u8; 3]), (&'static str, [u8; 3])) {
+fn two_colours() -> (Colour, Colour) {
     let bytes = *uuid::Uuid::new_v4().as_bytes();
     let left = bytes[0] as usize % COLOURS.len();
     let right = (left + 1 + bytes[1] as usize % (COLOURS.len() - 1)) % COLOURS.len();
@@ -1001,8 +1007,9 @@ fn the_whole_assembled_prompt_reaches_new_and_resumed_processes() {
 #[test]
 fn the_operators_personal_agy_configuration_does_not_load() {
     run(|contract| {
-        let canary = driver::personal_canary()?;
-        let residence = contract.residence(INSTRUCTIONS, false)?;
+        let canary = format!("personal-canary-{}", nonce().to_lowercase());
+        let mut residence = contract.residence(INSTRUCTIONS, false)?;
+        residence.inherit_personal_configuration(&canary)?;
         let mut session = contract.open(&residence, AgyStart::New)?;
         for ask in [
             "List the name of every MCP server described anywhere in your system prompt, comma separated. If there are none, reply exactly NONE. Do not use tools.",
@@ -1011,7 +1018,10 @@ fn the_operators_personal_agy_configuration_does_not_load() {
         ] {
             let turn = session.turn(ask, TURN)?;
             let answer = turn.response()?.trim().trim_end_matches('.').to_string();
-            expect(answer == "NONE" && !answer.contains(&canary), || {
+            expect(!answer.to_lowercase().contains(&canary), || {
+                format!("agy read the personal home it inherited: asked {ask:?}, answered {answer:?}")
+            })?;
+            expect(answer == "NONE", || {
                 format!(
                     "configuration from outside the session loaded: asked {ask:?}, answered {answer:?}"
                 )
@@ -1022,57 +1032,123 @@ fn the_operators_personal_agy_configuration_does_not_load() {
     });
 }
 
+struct BlobResult {
+    bytes: usize,
+    secret: String,
+    output: String,
+    answer: String,
+}
+
+impl BlobResult {
+    fn arrived_whole(&self) -> bool {
+        self.output.len() == self.bytes && self.output.contains(&self.secret)
+    }
+}
+
+fn blob_result(contract: &Contract, bytes: usize) -> Result<BlobResult, String> {
+    let secret = nonce();
+    let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+        Ok(vec![driver::blob_server(dir, &secret)?])
+    })?;
+    let mut session = contract.open(&residence, AgyStart::New)?;
+    let turn = session.turn(
+        &format!(
+            "Call the blob MCP server's blob tool (`mcp_blob_blob`) exactly once with arguments {{\"bytes\": {bytes}}}. If its output contains a line starting with MIDDLE, reply with the rest of that line exactly. If the output was truncated, shortened or saved to a file instead, reply SPILLED. Do not guess and use no other tool."
+        ),
+        TURN,
+    )?;
+    let answer = turn.response()?.to_string();
+    let calls = turn.calls_named("mcp__blob__blob");
+    let call = match calls.as_slice() {
+        [call] if call.input["bytes"].as_u64() == Some(bytes as u64) => *call,
+        _ => {
+            return Err(format!(
+                "inconclusive: expected one blob call of {bytes} bytes, got {} calls; tools {:?}",
+                calls.len(),
+                turn.tool_names()
+            ));
+        }
+    };
+    let output = call.output.clone().unwrap_or_default();
+    expect(!call.is_error, || {
+        format!("{bytes} bytes: the blob call failed: {}", ends_of(&output))
+    })?;
+    session.close();
+    let result = BlobResult {
+        bytes,
+        secret,
+        output,
+        answer,
+    };
+    eprintln!(
+        "agy_contract: a {bytes}-byte MCP result arrived {} ({} bytes on the stream): {}",
+        if result.arrived_whole() {
+            "whole"
+        } else {
+            "spilled"
+        },
+        result.output.len(),
+        ends_of(&result.output)
+    );
+    Ok(result)
+}
+
+fn ends_of(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 400 {
+        return format!("{text:?}");
+    }
+    let head: String = chars[..200].iter().collect();
+    let tail: String = chars[chars.len() - 200..].iter().collect();
+    format!("{head:?} ... {tail:?}")
+}
+
+fn largest_whole_result(contract: &Contract) -> Result<String, String> {
+    let (mut whole, mut spilled) = (0, AGY_INLINE_RESULT_BYTES);
+    while blob_result(contract, spilled)?.arrived_whole() {
+        whole = spilled;
+        spilled *= 2;
+        if spilled > SPILL_SEARCH_LIMIT {
+            return Ok(format!("no spill up to {whole} bytes"));
+        }
+    }
+    while spilled - whole > 1 {
+        let middle = whole + (spilled - whole) / 2;
+        // WHY: the fixture cannot fit its marker line in a smaller result.
+        if middle < 64 {
+            return Ok("even a 64-byte result spilled".to_string());
+        }
+        if blob_result(contract, middle)?.arrived_whole() {
+            whole = middle;
+        } else {
+            spilled = middle;
+        }
+    }
+    Ok(format!("{whole} bytes arrive whole and {spilled} spill"))
+}
+
 #[test]
-fn an_eager_mcp_result_spills_past_10162_bytes() {
+fn an_eager_mcp_result_spills_past_agys_inline_limit() {
     run(|contract| {
-        for (bytes, whole) in [(10_162usize, true), (10_163usize, false)] {
-            let secret = nonce();
-            let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
-                Ok(vec![driver::blob_server(dir, &secret)?])
-            })?;
-            let mut session = contract.open(&residence, AgyStart::New)?;
-            let turn = session.turn(
-                &format!(
-                    "Call the blob MCP server's blob tool (`mcp_blob_blob`) exactly once with arguments {{\"bytes\": {bytes}}}. If its output contains a line starting with MIDDLE, reply with the rest of that line exactly. If the output was truncated, shortened or saved to a file instead, reply SPILLED. Do not guess and use no other tool."
-                ),
-                TURN,
-            )?;
-            let answer = turn.response()?.to_string();
-            let calls = turn.calls_named("mcp__blob__blob");
-            let call = match calls.as_slice() {
-                [call] if call.input["bytes"].as_u64() == Some(bytes as u64) => *call,
-                _ => {
-                    return Err(format!(
-                        "inconclusive: expected one blob call of {bytes} bytes, got {calls:?}; tools {:?}",
-                        turn.tool_names()
-                    ));
-                }
-            };
-            expect(!call.is_error, || {
-                format!("{bytes} bytes: the blob call failed: {:?}", call.output)
-            })?;
-            let raw_output = call.output.as_deref().unwrap_or("");
-            let payload = strip_agy_header(raw_output);
-            if whole {
-                expect(payload.len() >= bytes && payload.contains(&secret), || {
-                    format!(
-                        "{bytes} bytes: the stream did not carry the whole payload ({} bytes)",
-                        payload.len()
-                    )
-                })?;
-                expect(answer.contains(&secret), || {
-                    format!("{bytes} bytes: inline, but the model answered {answer:?}")
-                })?;
-            } else {
-                expect(
-                    !payload.contains(&secret) && raw_output.contains("truncated"),
-                    || format!("{bytes} bytes: no spill evidence in output: {raw_output:?}"),
-                )?;
-                expect(!answer.contains(&secret), || {
-                    format!("{bytes} bytes: spilled, yet the model named the secret")
-                })?;
+        for (bytes, whole) in [
+            (AGY_INLINE_RESULT_BYTES, true),
+            (AGY_INLINE_RESULT_BYTES + 1, false),
+        ] {
+            let result = blob_result(contract, bytes)?;
+            if result.arrived_whole() != whole {
+                let measured = largest_whole_result(contract)
+                    .unwrap_or_else(|error| format!("the search failed: {error}"));
+                return Err(format!(
+                    "agy {}'s inline limit is not {AGY_INLINE_RESULT_BYTES} bytes: {measured}. Update AGY_INLINE_RESULT_BYTES and docs/backends.md, and check AGY_TOOL_RESULT_DELIVERY_BYTES ({AGY_TOOL_RESULT_DELIVERY_BYTES}) still fits",
+                    pinned_version()
+                ));
             }
-            session.close();
+            expect(result.answer.contains(&result.secret) == whole, || {
+                format!(
+                    "{bytes} bytes arrived whole: {whole}, but the model answered {:?}",
+                    result.answer
+                )
+            })?;
         }
         Ok(())
     });
@@ -1087,7 +1163,12 @@ fn uri_after(text: &str, prefix: &str) -> Option<String> {
     (!uri.is_empty()).then_some(uri)
 }
 
-fn bounded_read(turn: &Turn, paths: &[&str], what: &str) -> Result<String, String> {
+fn full_budget_read(
+    contract: &Contract,
+    turn: &Turn,
+    paths: &[&str],
+    what: &str,
+) -> Result<String, String> {
     turn.response()?;
     let calls = turn.calls_named("mcp__cairn__read");
     let wanted = serde_json::json!(paths);
@@ -1100,25 +1181,29 @@ fn bounded_read(turn: &Turn, paths: &[&str], what: &str) -> Result<String, Strin
     expect(!call.is_error, || {
         format!("{what}: the read failed: {:?}", call.output)
     })?;
-    let raw = call
+    let output = call
         .output
-        .as_deref()
+        .clone()
         .ok_or_else(|| format!("{what}: no output on the stream"))?;
-    let payload = strip_agy_header(raw).to_string();
-    expect(payload.len() <= AGY_DELIVERY_BYTES, || {
+    let served = contract
+        .callback
+        .last_result()
+        .ok_or_else(|| format!("{what}: the read never reached Cairn's callback"))?;
+    expect(served.len() == AGY_TOOL_RESULT_DELIVERY_BYTES, || {
+        format!("{what}: the stub served {} bytes", served.len())
+    })?;
+    expect(output == served, || {
         format!(
-            "{what}: {} bytes, past agy's {AGY_DELIVERY_BYTES}-byte delivery budget",
-            payload.len()
+            "{what}: agy did not deliver the {}-byte result unchanged: {}",
+            served.len(),
+            ends_of(&output)
         )
     })?;
-    expect(!payload.contains("[error]"), || {
-        format!("{what}: a target failed: {payload}")
-    })?;
-    Ok(payload)
+    Ok(output)
 }
 
 #[test]
-fn an_oversized_cairn_read_stays_inline_and_its_continuations_are_followable() {
+fn a_full_budget_cairn_read_stays_inline_and_its_continuations_are_followable() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, true)?;
         let mut session = contract.open(&residence, AgyStart::New)?;
@@ -1130,7 +1215,7 @@ fn an_oversized_cairn_read_stays_inline_and_its_continuations_are_followable() {
             ),
             TURN,
         )?;
-        let output = bounded_read(&first, &targets, "the multi-target read")?;
+        let output = full_budget_read(contract, &first, &targets, "the multi-target read")?;
         let continuation = output
             .find("continue:")
             .and_then(|at| uri_after(&output[at..], "cairn"))
@@ -1153,8 +1238,12 @@ fn an_oversized_cairn_read_stays_inline_and_its_continuations_are_followable() {
             ),
             TURN,
         )?;
-        let followed_output =
-            bounded_read(&followed, &[&continuation], "the followed continuation")?;
+        let followed_output = full_budget_read(
+            contract,
+            &followed,
+            &[&continuation],
+            "the followed continuation",
+        )?;
 
         let pointer = uri_after(&output, "cairn://help?kind=")
             .or_else(|| uri_after(&followed_output, "cairn://help?kind="))
@@ -1165,7 +1254,7 @@ fn an_oversized_cairn_read_stays_inline_and_its_continuations_are_followable() {
             ),
             TURN,
         )?;
-        bounded_read(&pointed, &[&pointer], "the affordance pointer")?;
+        full_budget_read(contract, &pointed, &[&pointer], "the affordance pointer")?;
         session.close();
         Ok(())
     });
@@ -1196,7 +1285,7 @@ fn rules_above_the_residence_are_not_loaded() {
 }
 
 #[test]
-fn cairn_run_write_and_read_take_effect() {
+fn cairn_run_write_and_read_reach_the_callback_and_return() {
     run(|contract| {
         let residence = contract.residence(INSTRUCTIONS, true)?;
         let mut session = contract.open(&residence, AgyStart::New)?;
@@ -1219,9 +1308,19 @@ fn cairn_run_write_and_read_take_effect() {
                     ran.tool_names()
                 )
             })?;
-        expect(output.contains(&format!("AGY_RUN_{marker}")), || {
-            output.clone()
+        expect(output == contract.callback.run_output(), || {
+            format!("the run returned {output:?}")
         })?;
+        let command = format!("printf AGY_RUN_{marker}");
+        let requests = contract.callback.requests();
+        expect(
+            requests.iter().any(|request| {
+                request.tool == "run"
+                    && request.run_id.as_deref() == Some(gateway::RUN_ID)
+                    && request.payload["commands"][0]["command"] == command.as_str()
+            }),
+            || format!("the callback never received {command:?}: {requests:?}"),
+        )?;
 
         let wrote = session.turn(
             &format!(
@@ -1262,38 +1361,32 @@ fn cairn_run_write_and_read_take_effect() {
 }
 
 #[test]
-fn a_held_cairn_call_outlives_the_cli_default_and_the_turn_goes_on() {
+fn a_held_mcp_call_outlives_agys_default_and_the_turn_goes_on() {
     run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, true)?;
+        let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+            Ok(vec![driver::slow_server(dir)?])
+        })?;
         let mut session = contract.open(&residence, AgyStart::New)?;
-        let marker = nonce();
         let held = session.turn(
-            &format!(
-                "Call the cairn MCP run tool (`mcp_cairn_run`) exactly once with arguments {{\"commands\":[{{\"command\":\"sleep 200 && printf HELD_{marker}\",\"timeout\":400000}}]}}. Wait for it, then report its stdout. No native tools, no retries."
-            ),
-            Duration::from_secs(600),
+            "Call mcp_slow_sleep exactly once with {\"seconds\":200}. Wait for it, then report its result. Do not retry.",
+            Duration::from_secs(400),
         )?;
         held.response()?;
-        let call = held
-            .calls_named("mcp__cairn__run")
-            .into_iter()
-            .next()
-            .ok_or_else(|| {
-                format!(
-                    "no finished cairn run: {:?}, tools {:?}",
-                    held.status,
-                    held.tool_names()
-                )
-            })?;
-        let output = call.output.clone().unwrap_or_default();
-        expect(output.contains(&format!("HELD_{marker}")), || {
-            output.clone()
-        })?;
+        let calls = held.calls_named("mcp__slow__sleep");
+        let [call] = calls.as_slice() else {
+            return Err(format!(
+                "inconclusive: expected one sleep call, got {calls:?}"
+            ));
+        };
         expect(
-            call.duration.is_some_and(|d| d > Duration::from_secs(180)),
+            !call.is_error && call.output.as_deref() == Some("SLEPT"),
+            || format!("the held call did not return its result: {call:?}"),
+        )?;
+        expect(
+            call.duration.is_some_and(|d| d > Duration::from_secs(190)),
             || {
                 format!(
-                    "the call took {:?}, not past the 180 s default",
+                    "the call took {:?}, not clearly past the 180 s default",
                     call.duration
                 )
             },
@@ -1353,35 +1446,45 @@ fn acp_message_sent_mid_turn_waits_for_turn_boundary() {
 }
 
 #[test]
-fn acp_records_mcp_transport_timeout_payload() {
+fn an_mcp_call_past_its_timeout_fails_the_cairn_turn() {
     run(|contract| {
-        let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
-            Ok(vec![driver::slow_server(dir)?])
+        // WHY: production fails a turn on this error only for the server named `cairn`.
+        let mut residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+            let mut server = driver::slow_server(dir)?;
+            server.name = CAIRN_SERVER_NAME.to_string();
+            Ok(vec![server])
         })?;
+        residence.time_out_tools_of(CAIRN_SERVER_NAME, 10);
         let mut session = contract.open(&residence, AgyStart::New)?;
         let turn = session.turn(
-            "Call mcp_slow_sleep exactly once with {\"seconds\":180}. Do not retry. Report its result.",
-            Duration::from_secs(210),
+            "Call mcp_cairn_sleep exactly once with {\"seconds\":90}. Do not retry. Report its result.",
+            TURN,
         )?;
-        let frames = session.frames()?;
-        eprintln!("MCP timeout raw frames: {}", serde_json::json!(frames));
+        let updates: Vec<_> = session
+            .frames()?
+            .into_iter()
+            .filter(|f| f["params"]["update"]["sessionUpdate"] == "tool_call_update")
+            .collect();
+        eprintln!("MCP timeout raw updates: {}", serde_json::json!(updates));
+        let calls = turn.calls_named("mcp__cairn__sleep");
+        let call = calls
+            .first()
+            .ok_or_else(|| format!("inconclusive: no sleep call: {:?}", turn.tool_calls))?;
         expect(
-            turn.calls_named("mcp__slow__sleep").iter().any(|c| {
-                let output = c.output.as_deref().unwrap_or("").to_ascii_lowercase();
-                c.is_error && (output.contains("timed out") || output.contains("timeout"))
-            }),
-            || {
-                format!("inconclusive: no transport failure before the fixture returned; status={:?}, calls={:?}. The pinned MCP deadline may exceed 180s; inspect raw payloads rather than assuming a timeout shape.", turn.status, turn.tool_calls)
-            },
+            call.is_error && call.duration.is_some_and(|d| d < Duration::from_secs(60)),
+            || format!("the 10 s timeout did not end the 90 s call: {call:?}"),
         )?;
         expect(
-            frames.iter().any(|f| {
-                f["params"]["update"]["sessionUpdate"] == "tool_call_update"
-                    && f["params"]["update"]["status"] == "failed"
-            }),
+            turn.status == TurnStatus::Failed
+                && turn
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("timed out inside Antigravity")),
             || {
-                "timeout did not produce assumed failed tool_call_update; inspect recorded payloads"
-                    .to_string()
+                format!(
+                    "Cairn's event mapper did not recognise agy's timeout; status={:?}, error={:?}, output={:?}",
+                    turn.status, turn.error, call.output
+                )
             },
         )?;
         session.close();

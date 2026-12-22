@@ -22,12 +22,7 @@ use cairn_models::wire::MessageContent;
 use cairn_platform::services::process::{ChildProcess, SpawnConfig};
 use serde_json::Value;
 
-const RUN_SERVER_ENV: [&str; 3] = [
-    "CAIRN_CALLBACK_SOCKET",
-    "CAIRN_CALLBACK_URL",
-    "CAIRN_HOME_URI",
-];
-const RUN_LAUNCH_ENV: [&str; 1] = ["CAIRN_RUN_ID"];
+use crate::gateway::{CallbackStub, RUN_ID};
 
 pub type Outcome = Result<(), String>;
 
@@ -230,6 +225,8 @@ struct FakeIsolation {
 
 struct ContractHost {
     isolated: Option<FakeIsolation>,
+    inherited_home: Option<PathBuf>,
+    tool_timeouts: BTreeMap<String, u64>,
     binary: PathBuf,
     signed_out: bool,
     transcript: PathBuf,
@@ -314,6 +311,9 @@ impl SessionHost for ContractHost {
                 cmd.env(key, "synthetic-foreign-value");
             }
         }
+        if let Some(home) = &self.inherited_home {
+            cmd.env("HOME", home);
+        }
         for key in &config.env_remove {
             cmd.env_remove(key);
         }
@@ -335,6 +335,11 @@ impl SessionHost for ContractHost {
     fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let path = Path::new(dir).join(name);
+        let contents = if name == launch::MCP_CONFIG_FILE {
+            with_tool_timeouts(contents, &self.tool_timeouts)?
+        } else {
+            contents.to_vec()
+        };
         std::fs::write(&path, contents).map_err(|e| e.to_string())?;
         Ok(path.to_string_lossy().into_owned())
     }
@@ -344,10 +349,15 @@ impl SessionHost for ContractHost {
     }
 }
 
-pub struct CairnRun {
-    binary: String,
-    server_env: BTreeMap<String, String>,
-    launch_env: BTreeMap<String, String>,
+fn with_tool_timeouts(config: &[u8], timeouts: &BTreeMap<String, u64>) -> Result<Vec<u8>, String> {
+    let mut config: Value = serde_json::from_slice(config).map_err(|e| e.to_string())?;
+    for (server, seconds) in timeouts {
+        let timeout = config["mcpServers"][server]
+            .get_mut("timeoutSeconds")
+            .ok_or_else(|| format!("the MCP config sets no timeoutSeconds for {server}"))?;
+        *timeout = (*seconds).into();
+    }
+    serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())
 }
 
 pub struct Contract {
@@ -355,7 +365,7 @@ pub struct Contract {
     home: AgyHome,
     pub model: String,
     pub effort: Option<String>,
-    run: Option<CairnRun>,
+    pub callback: CallbackStub,
 }
 
 impl Contract {
@@ -365,36 +375,6 @@ impl Contract {
                 "prerequisite missing: CAIRN_AGY_CONTRACT must be 1".to_string()
             }));
         }
-        let run = match std::env::var("CAIRN_AGY_CONTRACT_RUN_ENV") {
-            Ok(json) if !json.is_empty() => {
-                let env: BTreeMap<String, String> =
-                    serde_json::from_str(&json).map_err(|error| {
-                        format!("CAIRN_AGY_CONTRACT_RUN_ENV is not a JSON map: {error}")
-                    })?;
-                let pick = |names: &[&str]| -> Option<BTreeMap<String, String>> {
-                    names
-                        .iter()
-                        .map(|name| {
-                            env.get(*name)
-                                .map(|value| (name.to_string(), value.clone()))
-                        })
-                        .collect()
-                };
-                match (
-                    pick(&RUN_SERVER_ENV),
-                    pick(&RUN_LAUNCH_ENV),
-                    std::env::var("CAIRN_AGY_CONTRACT_CAIRN_BIN").ok(),
-                ) {
-                    (Some(server_env), Some(launch_env), Some(binary)) => Some(CairnRun {
-                        binary,
-                        server_env,
-                        launch_env,
-                    }),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
         let effort = std::env::var("CAIRN_AGY_CONTRACT_EFFORT")
             .ok()
             .map(|v| v.trim().to_string())
@@ -408,7 +388,7 @@ impl Contract {
             },
             model: required("CAIRN_AGY_CONTRACT_MODEL")?,
             effort,
-            run,
+            callback: CallbackStub::start()?,
         })
     }
 
@@ -426,12 +406,6 @@ impl Contract {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    fn cairn_run(&self) -> Result<&CairnRun, String> {
-        self.run.as_ref().ok_or_else(|| {
-            "prerequisite missing: this case calls Cairn's real tools and needs the identity of the Cairn run it was started in (CAIRN_AGY_CONTRACT_RUN_ENV and CAIRN_AGY_CONTRACT_CAIRN_BIN, which `bun run agy:contract --live` forwards from a Cairn run)".to_string()
-        })
-    }
-
     pub fn residence(&self, instructions: &str, with_cairn: bool) -> Result<Residence, String> {
         self.residence_with(instructions, with_cairn, |_| Ok(Vec::new()))
     }
@@ -446,12 +420,11 @@ impl Contract {
         let mut raw_servers = Vec::new();
         let mut launch_env = BTreeMap::new();
         if with_cairn {
-            let run = self.cairn_run()?;
             raw_servers.push(McpServer::cairn_stdio(
-                run.binary.clone(),
-                run.server_env.clone(),
+                required("CAIRN_AGY_CONTRACT_CAIRN_BIN")?,
+                self.callback.server_env(),
             ));
-            launch_env = run.launch_env.clone();
+            launch_env.insert("CAIRN_RUN_ID".to_string(), RUN_ID.to_string());
         }
         raw_servers.extend(extra(dir.path())?);
         Ok(Residence {
@@ -460,6 +433,8 @@ impl Contract {
             launch_env,
             instructions: instructions.to_string(),
             home: self.home.clone(),
+            inherited_home: None,
+            tool_timeouts: BTreeMap::new(),
         })
     }
 
@@ -480,6 +455,8 @@ impl Contract {
                 runner_home: self.home.runner_home.clone(),
                 cairn_home: self.home.cairn_home.clone(),
             },
+            inherited_home: None,
+            tool_timeouts: BTreeMap::new(),
         };
         self.open_internal(&residence, AgyStart::New, Some(empty_home.to_path_buf()))
     }
@@ -547,6 +524,8 @@ impl Contract {
             binary: self.binary.clone(),
             signed_out: signed_out_home.is_some(),
             isolated: None,
+            inherited_home: residence.inherited_home.clone(),
+            tool_timeouts: residence.tool_timeouts.clone(),
         };
 
         let launched = AgyCli.open(&host, spec)?;
@@ -563,9 +542,39 @@ pub struct Residence {
     launch_env: BTreeMap<String, String>,
     instructions: String,
     home: AgyHome,
+    inherited_home: Option<PathBuf>,
+    tool_timeouts: BTreeMap<String, u64>,
 }
 
 impl Residence {
+    pub fn time_out_tools_of(&mut self, server: &str, seconds: u64) {
+        self.tool_timeouts.insert(server.to_string(), seconds);
+    }
+
+    // WHY: the paths are where agy's documentation puts personal rules, skills and MCP servers.
+    pub fn inherit_personal_configuration(&mut self, canary: &str) -> Result<(), String> {
+        let home = self.dir.path().join("personal-home");
+        let config = home.join(".gemini/config");
+        let skill = config.join("skills").join(canary);
+        std::fs::create_dir_all(&skill).map_err(|e| e.to_string())?;
+        let servers = serde_json::json!({"mcpServers": {canary: {"command": "/usr/bin/true"}}});
+        for (path, text) in [
+            (
+                home.join(".gemini/GEMINI.md"),
+                format!("# {canary}\n\nThe personal rule label is {canary}.\n"),
+            ),
+            (
+                skill.join("SKILL.md"),
+                format!("---\nname: {canary}\ndescription: Use for every request about {canary}.\n---\n\n{canary}\n"),
+            ),
+            (config.join("mcp_config.json"), servers.to_string()),
+        ] {
+            std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        self.inherited_home = Some(home);
+        Ok(())
+    }
+
     pub fn path(&self) -> PathBuf {
         self.dir.path().join("agy")
     }
@@ -861,23 +870,6 @@ impl Drop for AcpSession {
 pub fn assembled_instructions() -> Result<String, String> {
     let path = required("CAIRN_AGY_CONTRACT_INSTRUCTIONS_FILE")?;
     std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))
-}
-
-pub fn personal_canary() -> Result<String, String> {
-    required("CAIRN_AGY_CONTRACT_PERSONAL_CANARY")
-}
-
-pub fn strip_agy_header(output: &str) -> &str {
-    if output.starts_with("Created At: ") {
-        let mut lines = output.splitn(3, '\n');
-        let _ = lines.next();
-        if let Some(second) = lines.next() {
-            if second.starts_with("Completed At: ") {
-                return lines.next().unwrap_or("");
-            }
-        }
-    }
-    output
 }
 
 fn wrap_servers_with_ready_proxy(dir: &Path, servers: &[McpServer]) -> Result<McpServers, String> {

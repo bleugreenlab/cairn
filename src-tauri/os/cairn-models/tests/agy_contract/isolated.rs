@@ -60,6 +60,8 @@ fn isolated_home_contract() {
             signed_out: false,
             transcript: root.path().join(format!("frames-{number}.jsonl")),
             input: Arc::new(Mutex::new(None)),
+            inherited_home: None,
+            tool_timeouts: BTreeMap::new(),
             isolated: Some(FakeIsolation {
                 account_id: account_id.clone(),
                 home: home.private.clone(),

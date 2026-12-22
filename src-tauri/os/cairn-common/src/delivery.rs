@@ -7,8 +7,8 @@ pub const CODEX_TOOL_OUTPUT_TOKEN_LIMIT: usize =
 // WHY: Codex's `APPROX_BYTES_PER_TOKEN` (utils/string/src/truncate.rs, pinned tag).
 const CODEX_BYTES_PER_TOKEN: usize = 4;
 
-// WHY: measured on the pinned agy client: 10,240 bytes of tool text stay inline
-// and the next byte spills to a file; 240 bytes are reserved for its framing.
+// WHY: agy 1.5.21 kept 10,240 bytes of tool text inline, its own header included, and
+// spilled the next byte to a file; 240 bytes are reserved for that framing.
 pub const AGY_TOOL_RESULT_DELIVERY_BYTES: usize = 10_000;
 
 pub const WINDOW_SHARE_MAX_DELIVERY_BYTES: usize = 100_000;
