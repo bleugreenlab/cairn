@@ -11744,6 +11744,13 @@ pub struct LearnedResourceEstimate {
 /// artifacts it fetches and the outcomes it reports keep their fields and
 /// meaning; an older executor reports that same refresh as failed, which a
 /// runner already handles.
+///
+/// cairn/10548 does not move the number. An executor now fills
+/// [`ProcessBatchItemOutcome::profile_refusal`] for a printed refusal only when
+/// it is a whole output line of a command that does more than print text. No
+/// frame or field changes. An older executor still reports a phrase quoted
+/// inside a longer line, so the runner checks the reported line again before it
+/// reruns an operator act with no sandbox.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]

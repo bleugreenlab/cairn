@@ -40,6 +40,10 @@ pub fn is_reserved_prefix(word: &Word) -> bool {
     word.plain && RESERVED_PREFIXES.contains(&word.text.as_str())
 }
 
+pub fn is_assignment(word: &Word) -> bool {
+    word.assignment
+}
+
 const LAUNCHERS: &[&str] = &["bash", "sh", "zsh", "/bin/bash", "/bin/sh", "/bin/zsh"];
 
 pub fn launcher_inner(command: &str) -> Option<String> {

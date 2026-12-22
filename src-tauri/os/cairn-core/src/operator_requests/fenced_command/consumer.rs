@@ -1243,6 +1243,7 @@ pub(crate) fn rerun_cell_attempt_id(attempt_id: &str) -> String {
 
 fn rerun_refusal(
     sandbox: ProcessSandboxMode,
+    command: &str,
     observed: &Observed,
 ) -> Result<ProfileRefusal, Option<String>> {
     let Observed::Ran {
@@ -1258,6 +1259,10 @@ fn rerun_refusal(
         return Err(None);
     }
     let line = &refusal.line;
+    // WHY: an older executor reports a refusal phrase quoted anywhere in a line.
+    if cairn_sandbox::recognize_refusal(command, *exit_code, line).is_none() {
+        return Err(None);
+    }
     match (exit_code, timed_out) {
         (_, true) => Err(Some(format!(
             "the output contains a sandbox refusal (`{line}`) but the command timed out, so it was not rerun; file it again with `sandbox:\"none\"` to run it with no sandbox"
@@ -1283,7 +1288,7 @@ pub(crate) async fn perform_raw(
         rerun: None,
         notes: Vec::new(),
     };
-    match rerun_refusal(filed, &outcome.first.observed) {
+    match rerun_refusal(filed, &accepted.act.command, &outcome.first.observed) {
         Err(note) => outcome.notes.extend(note),
         Ok(refusal) => {
             let not_rerun = |why: String| {
@@ -2277,6 +2282,89 @@ mod tests {
         assert_eq!(first.cell_attempt_id, "att");
         assert_eq!(first.sandbox_denials, [denial]);
         assert!(body.sandbox_denials.is_empty());
+    }
+
+    fn refused_with(line: &str, exit_code: i32) -> Observed {
+        use cairn_common::executor_protocol::ProfileRefusalSignature as Signature;
+        let mut observed = refused(exit_code, false);
+        if let Observed::Ran {
+            output,
+            profile_refusal: Some(refusal),
+            ..
+        } = &mut observed
+        {
+            *output = format!("{line}\n");
+            refusal.line = line.into();
+            refusal.signature = if line.contains("/bin/ps") {
+                Signature::SetuidExec
+            } else if line.contains("sandbox_apply") {
+                Signature::NestedSandboxApply
+            } else {
+                Signature::CannotRunWhileSandboxed
+            };
+        }
+        observed
+    }
+
+    #[tokio::test]
+    async fn genuine_refusals_are_rerun_once_and_quoted_ones_never() {
+        const APPLY: &str = "sandbox-exec: sandbox_apply: Operation not permitted";
+        for (command, line, exit_code, reruns) in [
+            ("log show --last 12h", LOG_REFUSAL, 64, true),
+            (
+                "make; ps -p \"$(cat pid)\" || st=1; exit $st",
+                "/bin/bash: line 16: /bin/ps: Operation not permitted",
+                1,
+                true,
+            ),
+            (
+                "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true && make",
+                APPLY,
+                71,
+                true,
+            ),
+            (
+                "/opt/homebrew/bin/brew install opencv pkgconf",
+                APPLY,
+                1,
+                true,
+            ),
+            (
+                "bun run test:rust",
+                r#"uncaught Error: lost its exit status: {"text":"sandbox-exec: sandbox_apply: Operation not permitted"}"#,
+                100,
+                false,
+            ),
+            (
+                "bun run test:rust",
+                r#"wait.rs:1137: "line": "log: Cannot run while sandboxed"},"#,
+                101,
+                false,
+            ),
+            ("cat captured.log; exit 1", LOG_REFUSAL, 1, false),
+        ] {
+            let mut accepted = accepted();
+            accepted.act.command = command.into();
+            let mut runs = vec![act_run(refused_with(line, exit_code))];
+            if reruns {
+                runs.push(act_run(ran(0, "device-1", 4)));
+            }
+            let (events, report) = perform(&accepted, runs, Ok(())).await;
+            let body = read(&report);
+            if reruns {
+                assert_eq!(
+                    events,
+                    [FIRST, "recheck None", RERUN, "report"],
+                    "{command}"
+                );
+                assert_eq!(body.sandbox_refusal.unwrap().refusal.line, line);
+            } else {
+                assert_eq!(events, [FIRST, "report"], "{command}");
+                assert_eq!(body.exit_code, Some(exit_code));
+                assert!(body.sandbox_refusal.is_none());
+                assert!(!body.detail.unwrap_or_default().contains("rerun"));
+            }
+        }
     }
 
     #[tokio::test]

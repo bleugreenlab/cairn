@@ -39,7 +39,9 @@ pub use operator_credential::{
     MacosProfile, OperatorCredentialFloor, OPERATOR_CREDENTIAL_REFUSAL,
 };
 pub use preview::{preview_quiet_probes, preview_toolchain_reads, PreviewScope, QuietProbe};
-pub use profile_refusal::{explained_profile_refusal, profile_refusal, profile_refusal_note};
+pub use profile_refusal::{
+    explained_profile_refusal, profile_refusal, profile_refusal_note, recognize_refusal,
+};
 pub use withheld_login::{withheld_login_denial, withheld_login_refusal};
 pub use write_refusal::{out_of_bounds_write_note, sandbox_denial_clause, sandbox_denial_note};
 

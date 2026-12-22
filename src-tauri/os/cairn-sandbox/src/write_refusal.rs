@@ -38,7 +38,9 @@ pub fn out_of_bounds_write_note(
     let Confinement::Fenced(policy) = confinement else {
         return None;
     };
-    if crate::profile_refusal(confinement, exit_code, output).is_some() {
+    if confinement.macos_profile().is_some()
+        && crate::profile_refusal::setuid_refusal(exit_code, output).is_some()
+    {
         return None;
     }
     if let Some((path, operation)) = recovered {
@@ -306,7 +308,7 @@ mod tests {
         let recovered = outside.path().join("file");
         let confinement = fenced(worktree.path());
         let output = "/bin/sh: /bin/ps: Operation not permitted";
-        assert!(crate::profile_refusal(&confinement, Some(1), output).is_some());
+        assert!(crate::profile_refusal(&confinement, "ps", Some(1), output).is_some());
         assert_eq!(
             out_of_bounds_write_note(
                 &confinement,
