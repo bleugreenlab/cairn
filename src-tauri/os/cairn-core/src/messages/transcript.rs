@@ -526,7 +526,7 @@ pub(crate) async fn insert_queued_user_event(
     }
     let data = transcript_event.observed().to_event_json();
 
-    let event_type = if msg.is_operator_message() {
+    let event_type = if msg.speaks_for_operator() {
         "user"
     } else {
         "system:message"
@@ -1150,8 +1150,10 @@ mod tests {
         orch.db
             .local
             .execute(
-                "INSERT INTO messages (id, channel_type, sender_name, content, created_at)
-             VALUES ('thread-input', 'thread', 'écho', ?1, 1)",
+                r#"INSERT INTO messages (id, channel_type, sender_name, content, created_at,
+                                         operator_author_provenance)
+             VALUES ('thread-input', 'thread', 'écho', ?1, 1,
+                     '{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}')"#,
                 (WORDS,),
             )
             .await

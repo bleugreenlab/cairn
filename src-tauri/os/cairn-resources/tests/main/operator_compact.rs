@@ -469,11 +469,12 @@ async fn cold_compact_carries_queued_messages() {
     let (_temp, orch) = common::test_orchestrator().await;
     let db = orch.db.local.clone();
     seed_running_job(&db).await;
-    db.execute_script(
-        "INSERT INTO queued_messages(id, job_id, content, delivery, created_at)
-           VALUES ('qm-1', 'job-1', 'first stuck message', 'queue', 2);
-         INSERT INTO queued_messages(id, job_id, content, delivery, created_at)
-           VALUES ('qm-2', 'job-1', 'second stuck message', 'queue', 3);",
+    db.execute(
+        "INSERT INTO queued_messages(id, job_id, content, delivery, created_at,
+                                     operator_author_provenance)
+           VALUES ('qm-1', 'job-1', 'first stuck message', 'queue', 2, ?1),
+                  ('qm-2', 'job-1', 'second stuck message', 'queue', 3, ?1)",
+        params![common::OPERATOR_PROVENANCE],
     )
     .await
     .unwrap();
@@ -518,18 +519,18 @@ async fn cold_compact_carries_queued_messages() {
         0,
         "both messages were claimed by the successor"
     );
-    for needle in [
-        "%first stuck message%",
-        "%second stuck message%",
-        "%inline input retained across Compact%",
+    for (needle, event_type) in [
+        ("%first stuck message%", "user"),
+        ("%second stuck message%", "user"),
+        ("%inline input retained across Compact%", "system:message"),
     ] {
         let delivered = db
             .query_one(
                 "SELECT COUNT(*) FROM events e JOIN jobs j ON j.id = 'job-1'
                   WHERE e.session_id = j.current_session_id
                     AND e.turn_id = j.current_turn_id
-                    AND e.event_type = 'user' AND e.data LIKE ?1",
-                params![needle],
+                    AND e.event_type = ?2 AND e.data LIKE ?1",
+                params![needle, event_type],
                 |row| row.i64(0),
             )
             .await
@@ -832,8 +833,10 @@ async fn cold_compact_carries_steers_raised_at_old_tool_boundaries() {
         if job_id == "job-1" && owns(orch, &own_db) {
             execute_blocking(
                 own_db.clone(),
-                "INSERT INTO queued_messages(id, job_id, content, delivery, created_at)
-                 VALUES ('qm-during', 'job-1', 'raised during the teardown', 'steer', 5)",
+                r#"INSERT INTO queued_messages(id, job_id, content, delivery, created_at,
+                                               operator_author_provenance)
+                 VALUES ('qm-during', 'job-1', 'raised during the teardown', 'steer', 5,
+                         '{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}')"#,
             );
             let mut unbounded = ReminderBudget::UNBOUNDED;
             *observed.lock().unwrap() = Some(deliver_at_tool_boundary(

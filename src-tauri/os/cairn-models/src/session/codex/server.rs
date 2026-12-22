@@ -976,6 +976,7 @@ mod tests {
 
     #[test]
     fn a_stale_resume_rebuilds_and_the_first_turn_carries_the_transcript() {
+        use crate::interface::session::RELAYED_LABEL;
         let (client, requests) =
             scripted_client(|request| match request["method"].as_str().unwrap() {
                 "thread/resume" => Err("no rollout found for thread id thread-old".to_string()),
@@ -1021,15 +1022,16 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(
             requests[3]["params"]["input"],
-            crate::wire::codex_app_server::build_codex_input(&MessageContent::text(
-                "TRANSCRIPT + latest"
-            ))
+            crate::wire::codex_app_server::build_codex_input(&MessageContent::text(format!(
+                "{RELAYED_LABEL}\n\nTRANSCRIPT + latest"
+            )))
             .unwrap()
         );
     }
 
     #[test]
     fn a_fork_of_a_missing_thread_rebuilds_and_the_first_turn_carries_the_transcript() {
+        use crate::interface::session::RELAYED_LABEL;
         let (client, requests) =
             scripted_client(|request| match request["method"].as_str().unwrap() {
                 "thread/fork" => Err("no rollout found for thread id thread-parent".to_string()),
@@ -1075,9 +1077,9 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert_eq!(
             requests[3]["params"]["input"],
-            crate::wire::codex_app_server::build_codex_input(&MessageContent::text(
-                "TRANSCRIPT + latest"
-            ))
+            crate::wire::codex_app_server::build_codex_input(&MessageContent::text(format!(
+                "{RELAYED_LABEL}\n\nTRANSCRIPT + latest"
+            )))
             .unwrap()
         );
     }

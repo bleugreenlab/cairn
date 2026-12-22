@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::interface::session::{
-    AgyHome, AgySpec, ApprovalMode, Cli, CodexModels, SecretEnv, SessionStart,
+    AgyHome, AgySpec, ApprovalMode, Cli, CodexModels, SecretEnv, SessionStart, RELAYED_LABEL,
 };
 use crate::session::events::{EventReader, SessionEvent, TurnStatus};
 use crate::session::mcp::{McpServer, McpServers};

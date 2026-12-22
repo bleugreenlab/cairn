@@ -29,7 +29,9 @@ pub(crate) fn build_conversation_messages(
             &config.project_key,
         )?);
     }
-    messages.push(ChatMessage::user_content(&config.message_content));
+    messages.push(ChatMessage::user_content(
+        &config.opening_author.labelled(&config.message_content),
+    ));
     Ok(messages)
 }
 

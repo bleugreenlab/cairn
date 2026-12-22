@@ -3,6 +3,7 @@ use crate::backends::run_state::run_backend_db;
 use crate::backends::SessionStart;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
+use cairn_models::interface::session::{InputAuthor, OperatorQuote};
 use std::sync::Arc;
 
 const RESUME_FALLBACK_TRANSCRIPT_CHARS: usize = 24_000;
@@ -10,7 +11,8 @@ const RESUME_FALLBACK_TRANSCRIPT_CHARS: usize = 24_000;
 pub(super) fn build_resume_fallback_prompt(
     run_db: &Arc<LocalDb>,
     start: &SessionStart,
-    latest_user_message: &str,
+    latest_message: &str,
+    author: InputAuthor,
 ) -> Option<String> {
     let stale_session_id = match start {
         SessionStart::Fork { session_id, .. } => parent_session(run_db, session_id)?,
@@ -34,7 +36,8 @@ pub(super) fn build_resume_fallback_prompt(
 
     Some(format_resume_fallback_prompt(
         &transcript,
-        latest_user_message,
+        latest_message,
+        author,
     ))
 }
 
@@ -102,12 +105,19 @@ fn parent_session(run_db: &Arc<LocalDb>, session_id: &str) -> Option<String> {
     .flatten()
 }
 
-fn format_resume_fallback_prompt(transcript: &str, latest_user_message: &str) -> String {
-    format!(
-        "The previous Codex thread could not be resumed, so you are continuing from a transcript snapshot instead.\n\n\
-## Prior Transcript\n\n{}\n\n\
-## Latest User Message\n\n{}",
-        transcript, latest_user_message
+fn format_resume_fallback_prompt(
+    transcript: &str,
+    latest_message: &str,
+    author: InputAuthor,
+) -> String {
+    OperatorQuote::prompt_behind(
+        &format!(
+            "The previous Codex thread could not be resumed, so you are continuing from a transcript snapshot instead.\n\n\
+## Prior Transcript\n\n{transcript}\n\n\
+## Latest Message"
+        ),
+        latest_message,
+        author,
     )
 }
 
@@ -134,7 +144,13 @@ mod tests {
     #[test]
     fn resume_fallback_prompt_includes_prior_context_and_latest_reply() {
         let transcript = "User: earlier question\nAssistant: earlier answer";
-        let prompt = format_resume_fallback_prompt(transcript, "the new reply");
+        let prompt =
+            format_resume_fallback_prompt(transcript, "the new reply", InputAuthor::Operator);
+        assert!(prompt.contains(">\nthe new reply\n</operator-message"));
+        assert!(
+            !format_resume_fallback_prompt(transcript, "a notice", InputAuthor::Cairn)
+                .contains("<operator-message")
+        );
         assert!(prompt.contains("earlier question"));
         assert!(prompt.contains("earlier answer"));
         assert!(prompt.contains("the new reply"));

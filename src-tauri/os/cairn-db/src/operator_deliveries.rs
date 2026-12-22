@@ -106,6 +106,18 @@ pub fn author_principal(provenance: &str) -> Option<cairn_common::identity::Prin
     .then_some(principal)
 }
 
+pub async fn message_names_operator(db: &LocalDb, message_id: &str) -> DbResult<bool> {
+    let provenance = db
+        .query_opt(
+            "SELECT operator_author_provenance FROM messages WHERE id = ?1",
+            params![message_id],
+            |row| row.opt_text(0),
+        )
+        .await?
+        .flatten();
+    Ok(provenance.as_deref().and_then(author_principal).is_some())
+}
+
 impl OperatorDelivery {
     pub fn is_owned_by(&self, actor: &cairn_common::identity::PrincipalRef) -> bool {
         author_principal(&self.author_provenance).as_ref() == Some(actor)
@@ -547,10 +559,10 @@ pub async fn record_thread_event_conn(
     let mut rows = conn
         .query(
             "SELECT r.job_id, e.run_id, e.session_id, e.turn_id, e.created_at, e.data, m.content,
-                m.operator_source_payload, m.operator_author_provenance
+                m.operator_source_payload, m.operator_author_provenance, e.event_type
          FROM events e JOIN runs r ON r.id = e.run_id
          JOIN messages m ON m.id = ?1 AND m.operator_job_id = r.job_id
-         WHERE e.id = ?2 AND e.event_type = 'user' AND e.parent_tool_use_id IS NULL
+         WHERE e.id = ?2 AND e.event_type IN ('user', 'system:message') AND e.parent_tool_use_id IS NULL
            AND m.operator_source_payload IS NOT NULL AND m.operator_author_provenance IS NOT NULL",
             params![message_id, event_id],
         )
@@ -558,6 +570,11 @@ pub async fn record_thread_event_conn(
     let Some(row) = rows.next().await? else {
         return Ok(());
     };
+    // WHY: relayed rows never hold the operator's words, but an unverified message carried by one
+    // still has to supersede the delivery he could edit before it.
+    if row.text(9)? != "user" && author_principal(&row.text(8)?).is_some() {
+        return Ok(());
+    }
     let carried = serde_json::from_str::<serde_json::Value>(&row.text(5)?)
         .ok()
         .and_then(|data| data.get("content")?.as_str().map(str::to_owned));
@@ -889,7 +906,7 @@ mod tests {
                 ("bundle3", "r2", "system:message", "bundle", None),
                 ("pushed-launch", "r2", "user", "pushed text", None),
                 ("wrapped-ev", "r2", "user", "[Interrupt wake pierced mute] wrapped text", None),
-                ("unv-ev", "r2", "user", "quiet", None),
+                ("unv-ev", "r2", "system:message", "quiet", None),
             ] {
                 conn.execute("INSERT INTO events (id,run_id,sequence,timestamp,event_type,data,created_at,parent_tool_use_id)
                     VALUES (?1,?2,9,1,?3,?4,1,?5)",

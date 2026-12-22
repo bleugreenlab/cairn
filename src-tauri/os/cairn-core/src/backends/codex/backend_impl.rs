@@ -284,7 +284,12 @@ impl AgentBackend for CodexBackend {
                 config.session_start = crate::backends::SessionStart::New {
                     session_id: successor.clone(),
                 };
-                config.prompt = format!("{}\n\n{}", native.fallback_seed, config.prompt);
+                config.prompt = cairn_models::interface::session::OperatorQuote::prompt_behind(
+                    &native.fallback_seed,
+                    &config.prompt,
+                    config.opening_author,
+                );
+                config.opening_author = cairn_models::interface::session::InputAuthor::Cairn;
                 config.message_content = config.message_content.with_text(config.prompt.clone());
             }
             crate::execution::jobs::replacement::record_native_start(
@@ -433,7 +438,8 @@ impl AgentBackend for CodexBackend {
             let run_db = run_db.clone();
             let start = config.session_start.clone();
             let prompt = config.prompt.clone();
-            Box::new(move || build_resume_fallback_prompt(&run_db, &start, &prompt))
+            let author = config.opening_author;
+            Box::new(move || build_resume_fallback_prompt(&run_db, &start, &prompt, author))
                 as Box<dyn FnMut() -> Option<String> + Send>
         };
         let spec = SessionSpec {
@@ -1269,11 +1275,12 @@ pub(crate) fn start_pooled_thread(
         let run_db = run_db.clone();
         let start = config.session_start.clone();
         let prompt = config.prompt.clone();
+        let author = config.opening_author;
         (
             config.session_start.clone(),
             native_goal(&config),
             Some(
-                Box::new(move || build_resume_fallback_prompt(&run_db, &start, &prompt))
+                Box::new(move || build_resume_fallback_prompt(&run_db, &start, &prompt, author))
                     as Box<dyn FnMut() -> Option<String> + Send>,
             ),
         )
@@ -3314,6 +3321,18 @@ mod tests {
             cairn_models::wire::codex_app_server::build_codex_input(&MessageContent::text(text))
                 .unwrap()
         };
+        let assert_seeded = |sent: &Value| {
+            let text = sent[0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(cairn_models::interface::session::RELAYED_LABEL),
+                "{text}"
+            );
+            let seed = text.find(SEED).unwrap();
+            assert!(
+                text[seed..].contains(&format!("\">\n{CORRECTED}\n</operator-message")),
+                "his correction is quoted behind the seed: {text}"
+            );
+        };
         let token = |id: &str| {
             let (db, id) = (db.clone(), id.to_string());
             async move {
@@ -3390,10 +3409,7 @@ mod tests {
             methods(&retried),
             ["thread/start", "mcpServerStatus/list", "turn/start"]
         );
-        assert_eq!(
-            retried[2]["params"]["input"],
-            input(&format!("{SEED}\n\n{CORRECTED}"))
-        );
+        assert_seeded(&retried[2]["params"]["input"]);
         assert_eq!(token("op-native").await, Some(format!("{boot}:run-next")));
         assert_eq!(rows("turn-op-native", "system:session_boundary").await, 2);
         assert_eq!(rows("turn-op-native", "user:seed").await, 1);
@@ -3407,10 +3423,7 @@ mod tests {
             methods(&restarted),
             ["thread/start", "mcpServerStatus/list", "turn/start"]
         );
-        assert_eq!(
-            restarted[2]["params"]["input"],
-            input(&format!("{SEED}\n\n{CORRECTED}"))
-        );
+        assert_seeded(&restarted[2]["params"]["input"]);
         assert_eq!(token("op-restarted").await, None);
         assert_eq!(
             rows("turn-op-restarted", "system:session_boundary").await,

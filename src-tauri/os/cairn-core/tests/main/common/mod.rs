@@ -1457,11 +1457,15 @@ pub async fn seed_authenticated_thread_run(
     .unwrap();
 }
 
+pub const OPERATOR_PROVENANCE: &str =
+    r#"{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}"#;
+
 pub async fn enqueue_steer(db: &LocalDb, id: &str, content: &str) {
     db.execute(
-        "INSERT INTO queued_messages(id, job_id, content, delivery, created_at)
-         VALUES (?1, 'job-1', ?2, 'steer', 5)",
-        params![id.to_string(), content.to_string()],
+        "INSERT INTO queued_messages(id, job_id, content, delivery, created_at,
+                                     operator_author_provenance)
+         VALUES (?1, 'job-1', ?2, 'steer', 5, ?3)",
+        params![id.to_string(), content.to_string(), OPERATOR_PROVENANCE],
     )
     .await
     .unwrap();

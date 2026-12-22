@@ -248,7 +248,7 @@ pub(crate) async fn install(
 
 pub(crate) struct ReplacementLaunch {
     pub(crate) run_id: Option<String>,
-    pub(crate) message: String,
+    pub(crate) message: super::speech::ResumeMessage<'static>,
     pub(crate) continuation: ReplacementContinuation,
     pub(crate) recovered: bool,
 }
@@ -416,8 +416,7 @@ pub(crate) fn launch_for_turn(
                 serde_json::from_str(&delivery.source_payload).map_err(|error| {
                     format!("a later operator delivery's source is incomplete: {error}")
                 })?;
-            message.push_str("\n\n");
-            message.push_str(&source.compose());
+            message = message.then(super::speech::ResumeMessage::operator(source.compose()));
         }
         let unused_hold = match &continuation {
             ReplacementContinuation::Held { run_id, .. } if !adoptable => {
@@ -448,14 +447,20 @@ pub(crate) fn launch_for_turn(
     Ok(Some(launch))
 }
 
-fn delivered_message(operation: &ReplacementOperation) -> Result<String, String> {
+fn delivered_message(
+    operation: &ReplacementOperation,
+) -> Result<super::speech::ResumeMessage<'static>, String> {
+    use super::speech::ResumeMessage;
     let source: cairn_db::operator_deliveries::OperatorSource =
         serde_json::from_str(&operation.replacement_payload)
             .map_err(|error| format!("installed replacement source is incomplete: {error}"))?;
-    let text = source.compose();
+    let words = ResumeMessage::operator(source.compose());
     Ok(match operation.effects_notice.as_deref() {
-        Some(notice) => format!("<system-reminder>\n{notice}\n</system-reminder>\n\n{text}"),
-        None => text,
+        Some(notice) => {
+            ResumeMessage::cairn(format!("<system-reminder>\n{notice}\n</system-reminder>"))
+                .then(words)
+        }
+        None => words,
     })
 }
 
@@ -1355,7 +1360,12 @@ mod continuation_tests {
                 stored_uri: None,
             }],
         };
-        let HeldLaunch::Fallback(first) = launch(&start, "run-held", &composed) else {
+        let HeldLaunch::Fallback(first) = launch(
+            &start,
+            "run-held",
+            &composed,
+            cairn_models::interface::session::InputAuthor::Cairn,
+        ) else {
             panic!("no process is held in this runner");
         };
         assert_eq!(first.text, format!("SAFE PREFIX\n\n{}", composed.text));

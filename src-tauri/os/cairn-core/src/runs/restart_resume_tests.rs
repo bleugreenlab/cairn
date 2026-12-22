@@ -2659,7 +2659,7 @@ async fn a_process_end_answers_each_cut_off_call_once_and_the_next_launch_hears_
             crate::execution::jobs::WakeCause::Addressed,
             &launcher,
             "jp",
-            Some(crate::execution::jobs::ResumeMessage::authored("carry on")),
+            Some(crate::execution::jobs::ResumeMessage::operator("carry on")),
             None,
             None,
         )

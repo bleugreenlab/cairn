@@ -86,8 +86,19 @@ pub(crate) async fn deliver_direct(
                 ..Default::default()
             }
         });
-        let message = if request.sender.is_some() || carried.is_some() {
-            crate::execution::jobs::ResumeMessage::authored(request.message)
+        let verified = match request.operator_message_id {
+            Some(id) => cairn_db::operator_deliveries::message_names_operator(&owning, id)
+                .await
+                .unwrap_or_else(|error| {
+                    log::warn!("could not read who wrote message {id}: {error}");
+                    false
+                }),
+            None => false,
+        };
+        let message = if verified {
+            crate::execution::jobs::ResumeMessage::operator(request.message)
+        } else if request.sender.is_some() || carried.is_some() {
+            crate::execution::jobs::ResumeMessage::peer(request.message)
         } else {
             crate::execution::jobs::ResumeMessage::cairn(request.message)
         };

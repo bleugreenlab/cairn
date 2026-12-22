@@ -6979,6 +6979,11 @@ mod tests {
         let prompts = owned_prompts(&requests);
         assert_eq!(prompts.len(), 1);
         assert!(prompts[0].contains("owned result"));
+        assert!(
+            prompts[0].starts_with(cairn_models::interface::session::RELAYED_LABEL),
+            "a wait's result is never the operator's words: {}",
+            prompts[0]
+        );
         let events = owned_event_data(&orch, "system:codex_goal_reactivated").await;
         assert_eq!(events.len(), 1);
         assert!(events[0].contains("durable_wait"));
@@ -7045,7 +7050,7 @@ mod tests {
             crate::execution::jobs::WakeCause::System,
             orch,
             "job-1",
-            Some(crate::execution::jobs::ResumeMessage::authored(
+            Some(crate::execution::jobs::ResumeMessage::operator(
                 if operator {
                     "operator resume"
                 } else {

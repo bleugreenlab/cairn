@@ -32,8 +32,6 @@ use crate::wire::{MessageContent, MessageImage};
 
 pub const AGY_PROVIDER: &str = crate::types::catalog::AGY_BACKEND_KEY;
 
-pub const RELAYED_LABEL: &str = "[Relayed by Cairn: not written by the operator]";
-
 pub const AGY_LAUNCH_ENV: &[(&str, &str)] = &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
 
 pub const FOREIGN_IDENTITY_ENV: [&str; 5] = [
@@ -495,12 +493,8 @@ impl AgyControl {
         if text.trim().is_empty() {
             return Err("Antigravity ACP sessions cannot send an empty message".to_string());
         }
-        let text = match author {
-            InputAuthor::Operator => text,
-            InputAuthor::Cairn => format!("{RELAYED_LABEL}\n\n{text}"),
-        };
         Ok(AgyPrompt {
-            text,
+            text: author.label_text(text),
             images: if prompt_images {
                 &content.images[..]
             } else {

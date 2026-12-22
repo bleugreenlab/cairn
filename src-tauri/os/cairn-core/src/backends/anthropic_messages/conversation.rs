@@ -25,7 +25,9 @@ pub(crate) fn build_conversation_messages(
             &config.project_key,
         )?);
     }
-    messages.push(MessagesMessage::user_content(&config.message_content));
+    messages.push(MessagesMessage::user_content(
+        &config.opening_author.labelled(&config.message_content),
+    ));
     Ok(coalesce_roles(messages))
 }
 

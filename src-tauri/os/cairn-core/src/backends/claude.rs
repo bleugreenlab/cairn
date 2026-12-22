@@ -1696,7 +1696,7 @@ impl AgentBackend for ClaudeBackend {
 
     fn start_session(
         &self,
-        config: SessionConfig,
+        mut config: SessionConfig,
         orch: &Orchestrator,
         _admitted: crate::backends::Admitted,
     ) -> Result<(), String> {
@@ -1732,7 +1732,12 @@ impl AgentBackend for ClaudeBackend {
                 .model
                 .as_ref()
                 .map(|model| model.as_str().to_string());
-            match super::claude_held::launch(&held, &config.run_id, &config.message_content) {
+            match super::claude_held::launch(
+                &held,
+                &config.run_id,
+                &config.message_content,
+                config.opening_author,
+            ) {
                 super::claude_held::HeldLaunch::Adopt(opened, first_input) => {
                     persist_system_prompt_event(
                         orch,
@@ -1765,6 +1770,7 @@ impl AgentBackend for ClaudeBackend {
                         model.as_deref(),
                         false,
                     )?;
+                    config.opening_author = cairn_models::interface::session::InputAuthor::Cairn;
                     return start_fresh(orch, &config, run_db, &first_input, start_time);
                 }
             }

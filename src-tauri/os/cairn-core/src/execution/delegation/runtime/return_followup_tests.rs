@@ -984,6 +984,17 @@ async fn parked_parent_resumes_once_when_boot_repair_settles_its_child() {
         .expect("the parent receives the repaired task's result");
     assert!(delivered.contains(RETURNED), "{delivered}");
     await_turn_starts(&requests, starts_before + 1).await;
+    let sent = requests.lock().unwrap();
+    let opened = sent
+        .iter()
+        .rfind(|request| request["method"] == "turn/start")
+        .and_then(|request| request["params"]["input"][0]["text"].as_str())
+        .unwrap();
+    assert!(
+        opened.starts_with(cairn_models::interface::session::RELAYED_LABEL),
+        "a task's completion is never the operator's words: {opened}"
+    );
+    assert!(opened.contains(RETURNED), "{opened}");
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn heal_parked_parents_releases_a_parent_whose_children_finished_without_a_resume() {
@@ -1058,7 +1069,7 @@ async fn a_process_under_a_closed_run_is_stopped_rather_than_reused() {
             crate::execution::jobs::WakeCause::Addressed,
             orch,
             &resumed,
-            Some(crate::execution::jobs::ResumeMessage::authored("carry on")),
+            Some(crate::execution::jobs::ResumeMessage::operator("carry on")),
             None,
             None,
         );

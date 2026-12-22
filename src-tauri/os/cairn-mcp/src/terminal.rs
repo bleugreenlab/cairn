@@ -10761,7 +10761,7 @@ mod release_keeps_terminal_tests {
                 cairn_core::execution::jobs::WakeCause::Addressed,
                 &woken,
                 "j",
-                Some(cairn_core::execution::jobs::ResumeMessage::authored(
+                Some(cairn_core::execution::jobs::ResumeMessage::operator(
                     "next message",
                 )),
                 None,

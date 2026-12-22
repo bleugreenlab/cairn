@@ -3,6 +3,7 @@ use crate::agent_process::stream::TranscriptEvent;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::events::history::{EventFilter, HistoryReader};
 use cairn_core_base::storage::run_db_blocking;
+use cairn_models::interface::session::InputAuthor;
 
 pub(in crate::backends) enum ReplayRow {
     User(MessageContent),
@@ -34,6 +35,7 @@ pub(in crate::backends) fn load_prior_rows(
                     "assistant",
                     "tool_result",
                     crate::transcripts::LAUNCH_EVENT_TYPE,
+                    crate::transcripts::RELAYED_EVENT_TYPE,
                 ]),
             )
             .await
@@ -46,9 +48,21 @@ pub(in crate::backends) fn load_prior_rows(
             let Ok(event) = serde_json::from_str::<TranscriptEvent>(&stored.data) else {
                 continue;
             };
-            if event_type == "user" || event_type == crate::transcripts::LAUNCH_EVENT_TYPE {
+            let relayed = crate::transcripts::is_relayed_input(event.raw.as_ref());
+            if event_type == crate::transcripts::RELAYED_EVENT_TYPE && !relayed {
+                continue;
+            }
+            if relayed
+                || event_type == "user"
+                || event_type == crate::transcripts::LAUNCH_EVENT_TYPE
+            {
                 let Some(text) = event.content.filter(|text| !text.trim().is_empty()) else {
                     continue;
+                };
+                let author = if relayed {
+                    InputAuthor::Cairn
+                } else {
+                    InputAuthor::Operator
                 };
                 let resolved = crate::agent_process::stdin::resolve_stable_images(
                     &orch.db,
@@ -57,7 +71,9 @@ pub(in crate::backends) fn load_prior_rows(
                     text,
                 )
                 .await?;
-                out.push(ReplayRow::User(resolved.content));
+                out.push(ReplayRow::User(
+                    author.labelled(&resolved.content).into_owned(),
+                ));
             } else {
                 out.push(ReplayRow::Event {
                     event_type,
@@ -176,6 +192,110 @@ mod tests {
         };
         assert_eq!(event_type, "tool_result");
         assert_eq!(event.tool_result.as_deref(), Some("tool output"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_http_wire_labels_relayed_input_when_sent_and_when_replayed() {
+        use crate::backends::{
+            anthropic_messages, openai_compat, openai_responses, SessionConfig, SessionStart,
+        };
+        use cairn_models::interface::session::RELAYED_LABEL;
+
+        let db = cairn_core_base::storage::migrated_test_db("http-relayed-input.db").await;
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES('project-coverage','w','Coverage','coverage','/tmp/repo',1,1);
+             INSERT INTO jobs(id, project_id, status, current_session_id, created_at, updated_at)
+               VALUES('job-1','project-coverage','running','sess-1',1,1);
+             INSERT INTO sessions(id, job_id, status, created_at, updated_at)
+               VALUES('sess-1','job-1','active',1,1);
+             INSERT INTO runs(id, project_id, job_id, session_id, status, created_at, updated_at)
+               VALUES('run-1','project-coverage','job-1','sess-1','exited',1,1);",
+        )
+        .await
+        .unwrap();
+        let row = |event_type: &str, content: &str, raw: serde_json::Value| {
+            let mut data: serde_json::Value =
+                serde_json::from_str(&event_json(event_type, Some(content), None)).unwrap();
+            data["raw"] = raw;
+            (event_type.to_string(), data.to_string())
+        };
+        let marked = serde_json::json!({crate::transcripts::RELAYED_INPUT_KEY: true});
+        for (seq, (event_type, data)) in [
+            row("user", "OPERATOR-WORDS", serde_json::Value::Null),
+            row("assistant", "on it", serde_json::Value::Null),
+            row("system:message", "RELAYED-NOTICE", marked),
+            row(
+                "system:message",
+                "CHAT-ONLY-LINE",
+                serde_json::json!({"sender_name": "system"}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            db.execute(
+                "INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at)
+                 VALUES(?1,'run-1','sess-1',?2,?2,?3,?4,?2)",
+                params![format!("e{seq}"), seq as i64, event_type, data],
+            )
+            .await
+            .unwrap();
+        }
+        let orch = test_orchestrator(db);
+        let build = |config: &SessionConfig| -> [String; 3] {
+            [
+                format!(
+                    "{:?}",
+                    anthropic_messages::conversation::build_conversation_messages(
+                        &orch, config, "sess-1", "SYSTEM"
+                    )
+                    .unwrap()
+                ),
+                format!(
+                    "{:?}",
+                    openai_compat::conversation::build_conversation_messages(
+                        &orch, config, "sess-1", "SYSTEM"
+                    )
+                    .unwrap()
+                ),
+                format!(
+                    "{:?}",
+                    openai_responses::conversation::build_conversation_messages(
+                        &orch, config, "sess-1", "SYSTEM"
+                    )
+                    .unwrap()
+                ),
+            ]
+        };
+        let mut config =
+            crate::orchestrator::launch_coverage_tests::config("run-2", "sess-1", "gpt", false);
+        config.message_content = MessageContent::text("THIS-TURN");
+        for wire in build(&config) {
+            assert!(!wire.contains(RELAYED_LABEL), "{wire}");
+        }
+        config.opening_author = InputAuthor::Cairn;
+        for wire in build(&config) {
+            assert!(
+                wire.contains(&format!("{RELAYED_LABEL}\\n\\nTHIS-TURN")),
+                "{wire}"
+            );
+        }
+        config.opening_author = InputAuthor::Operator;
+        config.session_start = SessionStart::Resume {
+            session_id: "sess-1".into(),
+            backend_id: "sess-1".into(),
+        };
+        for wire in build(&config) {
+            assert!(wire.contains("OPERATOR-WORDS"), "{wire}");
+            assert!(
+                wire.contains(&format!("{RELAYED_LABEL}\\n\\nRELAYED-NOTICE")),
+                "{wire}"
+            );
+            assert_eq!(wire.matches(RELAYED_LABEL).count(), 1, "{wire}");
+            assert!(!wire.contains("CHAT-ONLY-LINE"), "{wire}");
+        }
     }
 
     fn shape(rows: &[ReplayRow]) -> Vec<String> {

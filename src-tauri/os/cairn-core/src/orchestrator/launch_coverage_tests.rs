@@ -2780,7 +2780,14 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
         assert_eq!(fresh.flag("--session-id"), Some("sess-lost"));
         assert_eq!(fresh.flag("--resume"), None);
         assert_eq!(fresh.flag("--resume-session-at"), None);
-        assert_eq!(fresh.inputs(), ["SAFE-PREFIX-LOST\n\nCORRECTED-LOST"]);
+        let inputs = fresh.inputs();
+        assert_eq!(inputs.len(), 1);
+        let seed = inputs[0].find("SAFE-PREFIX-LOST").unwrap();
+        assert!(
+            inputs[0][seed..].contains("\">\nCORRECTED-LOST\n</operator-message"),
+            "his correction is quoted behind the seed: {}",
+            inputs[0]
+        );
     });
     assert_eq!(
         events_like(&orch, "run-lost", "user:seed", "SAFE-PREFIX-LOST").await,
@@ -2849,7 +2856,7 @@ async fn a_held_claude_replacement_delivers_its_correction_once_through_the_actu
         }
     );
     let seeded = crate::execution::jobs::lifecycle::apply_reseed_seed(
-        launch.message.clone(),
+        launch.message.text(),
         Some(&crate::execution::jobs::lifecycle::ReseedOutcome {
             new_session_id: "sess-other".to_string(),
             seed_content: seed.expect("a launch on another run is seeded"),

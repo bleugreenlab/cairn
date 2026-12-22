@@ -1921,7 +1921,7 @@ fn start_leased_inner(
         output.as_ref(),
         Some(&snapshot.execution_id),
         identity_override,
-        super::lifecycle::prepared_launch_author(snapshot.origin, snapshot.resume_json.as_deref()),
+        super::lifecycle::prepared_launch_author(snapshot.resume_json.as_deref()),
         snapshot.launch_branch.as_ref(),
         prepared_turn,
     );
@@ -2881,6 +2881,7 @@ mod tests {
                 next_send_error: None,
                 delivered: Arc::default(),
                 receipt_reads: self.receipt_reads.clone(),
+                author: config.opening_author,
             };
             control.open_turn(&config.message_content, config.opening_author)?;
             let _ = control.delivery_receipt();
@@ -3867,6 +3868,7 @@ mod tests {
                     next_send_error: refused.then_some(reason),
                     delivered: delivered.clone(),
                     receipt_reads: receipt_reads.clone(),
+                    author: cairn_models::interface::session::InputAuthor::Operator,
                 }) as Box<dyn crate::agent_process::process::SessionControl>
             })));
             let handle = crate::agent_process::process::RunHandle::new(

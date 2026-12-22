@@ -1553,6 +1553,13 @@ async fn exact_operator_message_id(
         return None;
     }
     let original = runtime.host.message(db, id).await?;
+    // WHY: the push key says a send used the operator's name; only the stored principal proves it.
+    if !cairn_db::operator_deliveries::message_names_operator(db, id)
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
     (original.id == id
         && original.channel_type == ChannelType::Thread
         && original.content == carrier.content)

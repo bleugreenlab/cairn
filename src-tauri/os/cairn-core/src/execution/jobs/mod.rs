@@ -65,6 +65,7 @@ pub(crate) mod parked_writes;
 pub(crate) use persistence::prepare_session_for_test;
 mod slash_commands;
 mod snapshots;
+mod speech;
 mod stale_plan;
 mod status;
 mod turns;
@@ -105,7 +106,6 @@ pub use lifecycle::{
     compose_launch_inputs, continue_job_impl, continue_job_or_enqueue,
     continue_job_or_enqueue_as_operator, continue_job_or_enqueue_as_remote, on_job_complete_impl,
     prepare_job, preview_job_digest, resume_job_from_digest, DigestPreview, ResumeContext,
-    ResumeMessage,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use lifecycle::{
@@ -130,6 +130,7 @@ pub(crate) use snapshots::{
     store_attention_push_event, store_seed_event_with_turn, store_user_event_with_turn,
     AttentionDelivery,
 };
+pub use speech::ResumeMessage;
 pub(crate) use turns::{
     admit_codex_goal_turn, goal_admission_reads_job_status, goal_start_superseded_by_delivery,
     CodexGoalTurnAdmission,
@@ -546,7 +547,7 @@ fn start_ordinary_session_now(
         prepared.artifact_schema_info.as_ref(),
         prepared.execution_id.as_deref(),
         identity_override,
-        lifecycle::prepared_launch_author(prepared.origin, prepared.resume_json.as_deref()),
+        lifecycle::prepared_launch_author(prepared.resume_json.as_deref()),
         prepared.launch_branch.as_ref(),
         prepared_turn,
     )

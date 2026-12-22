@@ -21,6 +21,19 @@ pub const LAUNCH_LABEL: &str = "**Launch prompt:** ";
 
 pub const LAUNCH_MARKER_LINE: &str = "· [launch prompt — the task this node was given]";
 
+pub const RELAYED_EVENT_TYPE: &str = "system:message";
+
+// WHY: `system:message` also carries rows only the reader of a chat sees; this key marks the ones
+// a model was sent as input, so a rebuilt conversation repeats those and no others.
+pub(crate) const RELAYED_INPUT_KEY: &str = "relayed_input";
+
+pub(crate) fn is_relayed_input(raw: Option<&Value>) -> bool {
+    raw.is_some_and(|raw| {
+        raw.get(RELAYED_INPUT_KEY).and_then(Value::as_bool) == Some(true)
+            || raw.get("reporter_uri").is_some()
+    })
+}
+
 pub(crate) const ERROR_LABEL: &str = "**System error:** ";
 
 pub fn format_transcript_full(events: &[TranscriptRow]) -> String {
@@ -61,6 +74,15 @@ pub fn format_transcript_full(events: &[TranscriptRow]) -> String {
 
                         transcript.push_str(&format!("**Tool Call ({}):**\n", name));
                         transcript.push_str(&input);
+                        transcript.push_str("\n\n");
+                    }
+                }
+            }
+            "user" | RELAYED_EVENT_TYPE if is_relayed_input(event_data.get("raw")) => {
+                if let Some(content) = event_data.get("content").and_then(|c| c.as_str()) {
+                    if !content.is_empty() {
+                        transcript.push_str("**System:** ");
+                        transcript.push_str(content);
                         transcript.push_str("\n\n");
                     }
                 }

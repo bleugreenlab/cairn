@@ -1,8 +1,8 @@
 use crate::codex::app_server::AppServerClient;
 use crate::interface::rewind::{CodexHistoryMode, DeliveryReceipt, NativeRewind, ProviderPin};
 use crate::interface::session::{
-    ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError, InterruptCause, ServerReply,
-    SessionControl, SessionInput, EXACT_INTERRUPT_ACK_TIMEOUT,
+    ExactTurn, ExactTurnInterrupt, ExactTurnInterruptError, InputAuthor, InterruptCause,
+    ServerReply, SessionControl, SessionInput, EXACT_INTERRUPT_ACK_TIMEOUT,
 };
 use crate::wire::codex_app_server::errors::{
     active_turn_id_from_mismatch, is_no_active_turn_error,
@@ -291,15 +291,11 @@ impl SessionControl for CodexControl {
         true
     }
 
-    fn open_turn(
-        &mut self,
-        content: &MessageContent,
-        _author: crate::interface::session::InputAuthor,
-    ) -> Result<(), String> {
+    fn open_turn(&mut self, content: &MessageContent, author: InputAuthor) -> Result<(), String> {
         let first_turn = std::mem::take(&mut self.first_turn);
         let content = match first_turn.transcript_preload {
-            Some(text) => content.with_text(text),
-            None => content.clone(),
+            Some(text) => content.with_text(InputAuthor::Cairn.label_text(text)),
+            None => author.labelled(content).into_owned(),
         };
         let mut params = serde_json::json!({
             "threadId": self.thread_id.clone(),
@@ -317,7 +313,7 @@ impl SessionControl for CodexControl {
     }
 
     fn send(&mut self, input: &SessionInput<'_>) -> Result<(), String> {
-        self.send_turn(input.content)
+        self.send_turn(&input.author.labelled(input.content))
     }
 
     fn interrupt(
@@ -549,6 +545,48 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn only_the_operators_own_turns_go_out_unlabelled() {
+        use crate::interface::session::RELAYED_LABEL;
+        let answer = || Ok(json!({ "turn": { "id": "turn" } }));
+        let sent = |requests: &Arc<Mutex<Vec<Value>>>, at: usize| {
+            requests.lock().unwrap()[at]["params"]["input"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let labelled = format!("{RELAYED_LABEL}\n\nhello");
+        for (author, expected) in [
+            (InputAuthor::Operator, "hello"),
+            (InputAuthor::Cairn, labelled.as_str()),
+        ] {
+            let (mut control, requests, _) = scripted_stdin(None, vec![answer(), answer()]);
+            let content = MessageContent::text("hello");
+            control.open_turn(&content, author).unwrap();
+            control
+                .send(&SessionInput {
+                    content: &content,
+                    session_id: "s",
+                    parent_tool_use_id: None,
+                    author,
+                })
+                .unwrap();
+            assert_eq!(sent(&requests, 0), expected);
+            assert_eq!(sent(&requests, 1), expected);
+        }
+
+        let (control, requests, _) = scripted_stdin(None, vec![answer()]);
+        control
+            .with_opening(None, Some("a transcript".into()))
+            .open_turn(&MessageContent::text("hello"), InputAuthor::Operator)
+            .unwrap();
+        assert_eq!(
+            sent(&requests, 0),
+            format!("{RELAYED_LABEL}\n\na transcript"),
+            "a transcript fallback is never the operator's own words"
+        );
     }
 
     #[test]

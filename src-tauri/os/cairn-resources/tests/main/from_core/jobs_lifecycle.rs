@@ -105,14 +105,19 @@ async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
         ("operator", &["ship it"][..], false),
         ("peer", &["please look"][..], true),
         ("notice", &[BATCH_NOTICE][..], true),
-        ("mixed", &["ship it", "please look"][..], false),
+        ("mixed", &["ship it", "please look"][..], true),
     ] {
         let orch = idle_cold_job(&format!("cold-opening-author-{case}")).await;
         if matches!(case, "operator" | "mixed") {
-            cairn_core::internal::execution::jobs::lifecycle::enqueue_continuation_message(
+            cairn_core::messages::queued::enqueue_idempotent_attributed(
                 &orch.db.local,
                 "j",
                 "ship it",
+                cairn_core::messages::queued::Delivery::Queue,
+                "operator-send",
+                &cairn_common::identity::PrincipalRef::Machine {
+                    device_id: "fixture".into(),
+                },
                 None,
             )
             .unwrap();
@@ -149,6 +154,11 @@ async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
         assert_eq!(
             opening.get("isSynthetic").cloned(),
             synthetic.then_some(serde_json::Value::Bool(true)),
+            "{case}: {opening}"
+        );
+        assert_eq!(
+            text.contains("<operator-message"),
+            case == "mixed",
             "{case}: {opening}"
         );
     }
@@ -1226,7 +1236,7 @@ async fn an_unconfirmed_spawned_session_rotates_on_its_next_continuation() {
         cairn_core::internal::execution::jobs::WakeCause::Addressed,
         &orch,
         "j",
-        Some(cairn_core::internal::execution::jobs::ResumeMessage::authored("carry this forward")),
+        Some(cairn_core::internal::execution::jobs::ResumeMessage::operator("carry this forward")),
         None,
         None,
     );
@@ -1332,7 +1342,7 @@ async fn an_unconfirmed_session_with_no_events_rotates_unseeded() {
         cairn_core::internal::execution::jobs::WakeCause::Addressed,
         &orch,
         "j",
-        Some(cairn_core::internal::execution::jobs::ResumeMessage::authored("carry this forward")),
+        Some(cairn_core::internal::execution::jobs::ResumeMessage::operator("carry this forward")),
         None,
         None,
     )
@@ -1783,7 +1793,7 @@ async fn a_reopen_forks_a_present_claude_transcript_and_reseeds_a_missing_one() 
             cairn_core::internal::execution::jobs::WakeCause::Addressed,
             &orch,
             "j",
-            Some(cairn_core::internal::execution::jobs::ResumeMessage::authored("carry on")),
+            Some(cairn_core::internal::execution::jobs::ResumeMessage::operator("carry on")),
             None,
             None,
         )

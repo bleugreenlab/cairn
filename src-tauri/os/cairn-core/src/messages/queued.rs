@@ -19,6 +19,8 @@ pub struct QueuedMessage {
     pub(crate) delivered_at: Option<i64>,
     pub(crate) kind: QueuedMessageKind,
     pub(crate) resolution: Option<cairn_db::models::ResolutionReceipt>,
+    #[serde(skip)]
+    verified_operator: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,9 +35,21 @@ impl QueuedMessage {
         self.kind == QueuedMessageKind::Operator
     }
 
+    // WHY: Cairn queues its own undelivered answers beside the operator's messages, so the row's
+    // kind does not say who wrote it; only a stored principal does.
+    pub(crate) fn speaks_for_operator(&self) -> bool {
+        self.is_operator_message() && self.verified_operator
+    }
+
     pub(crate) fn render(&self) -> String {
-        if self.is_operator_message() {
+        if self.speaks_for_operator() {
             return format!("The user sent a follow-up message:\n{}", self.content);
+        }
+        if self.is_operator_message() {
+            return format!(
+                "Queued for you, and not verified as written by the user:\n{}",
+                self.content
+            );
         }
         let label = self
             .resolution
@@ -110,11 +124,16 @@ fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<QueuedMessage> {
                     .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))
             })
             .transpose()?,
+        verified_operator: row
+            .opt_text(8)?
+            .as_deref()
+            .and_then(cairn_db::operator_deliveries::author_principal)
+            .is_some(),
     })
 }
 
 const SELECT_COLUMNS: &str =
-    "id, job_id, content, delivery, created_at, delivered_at, kind, resolution";
+    "id, job_id, content, delivery, created_at, delivered_at, kind, resolution, operator_author_provenance";
 
 pub fn enqueue(
     db: &LocalDb,
@@ -331,6 +350,7 @@ async fn record_operator_message(
                         delivered_at,
                         kind: QueuedMessageKind::Operator,
                         resolution: None,
+                        verified_operator,
                     },
                     true,
                 ))

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use cairn_models::interface::rewind::{RewindProvider, RewindTakesEffect};
+use cairn_models::interface::session::{InputAuthor, OperatorQuote};
 
 use super::claude::{open_claude, ClaudeOpenConfig, OpenedClaude};
 use crate::backends::SessionStart;
@@ -108,13 +109,15 @@ impl<P: HeldProcess> Registry<P> {
         start: &HeldReplacementStart,
         run_id: &str,
         composed: &crate::agent_process::stdin::MessageContent,
+        author: InputAuthor,
     ) -> HeldLaunch<P> {
         match self.take(&start.key(run_id)) {
             Some(process) => HeldLaunch::Adopt(process, composed.clone()),
-            None => HeldLaunch::Fallback(crate::agent_process::stdin::MessageContent {
-                text: format!("{}\n\n{}", start.fallback_seed, composed.text),
-                images: composed.images.clone(),
-            }),
+            None => HeldLaunch::Fallback(composed.with_text(OperatorQuote::prompt_behind(
+                &start.fallback_seed,
+                &composed.text,
+                author,
+            ))),
         }
     }
 
@@ -186,8 +189,9 @@ pub(crate) fn launch(
     start: &HeldReplacementStart,
     run_id: &str,
     composed: &crate::agent_process::stdin::MessageContent,
+    author: InputAuthor,
 ) -> HeldLaunch<OpenedClaude> {
-    registry().launch(start, run_id, composed)
+    registry().launch(start, run_id, composed, author)
 }
 
 pub(crate) fn discard(orch: &Orchestrator, job_id: &str, operation_id: &str) -> bool {
@@ -317,7 +321,9 @@ mod tests {
                 stored_uri: None,
             }],
         };
-        let HeldLaunch::Adopt(_, first) = registry.launch(&start, "run", &composed) else {
+        let HeldLaunch::Adopt(_, first) =
+            registry.launch(&start, "run", &composed, InputAuthor::Operator)
+        else {
             panic!("the held process is alive under this key");
         };
         assert_eq!(first.text, composed.text);
@@ -325,6 +331,24 @@ mod tests {
         assert_eq!(first.images.len(), 1);
         assert_eq!(first.images[0].bytes, vec![9, 9]);
         assert!(!stopped.load(Ordering::SeqCst));
+
+        let HeldLaunch::Fallback(seeded) =
+            registry.launch(&start, "run", &composed, InputAuthor::Operator)
+        else {
+            panic!("the held process was adopted once");
+        };
+        let seed_at = seeded.text.find("SAFE PREFIX").unwrap();
+        let words_at = seeded
+            .text
+            .find(">\nnotice\n\nfixed\n</operator-message")
+            .unwrap();
+        assert!(seed_at < words_at, "the seed stays outside his quotation");
+        let HeldLaunch::Fallback(relayed) =
+            registry.launch(&start, "run", &composed, InputAuthor::Cairn)
+        else {
+            panic!("the held process was adopted once");
+        };
+        assert_eq!(relayed.text, "SAFE PREFIX\n\nnotice\n\nfixed");
     }
 
     #[test]

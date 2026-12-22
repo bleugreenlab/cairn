@@ -146,14 +146,20 @@ pub(crate) fn queued_transcript_event(
     message: &crate::messages::queued::QueuedMessage,
 ) -> TranscriptEvent {
     let mut event = queued_user_transcript_event(session_id, &message.id, &message.content);
-    if !message.is_operator_message() {
-        event.event_type = "system:message".to_string();
+    if !message.speaks_for_operator() {
+        event.event_type = crate::transcripts::RELAYED_EVENT_TYPE.to_string();
         event.content = Some(message.render());
         event.raw = Some(serde_json::json!({
+            crate::transcripts::RELAYED_INPUT_KEY: true,
             "queued_message_id": message.id,
             "kind": message.kind,
             "resolution": message.resolution,
         }));
+        if message.is_operator_message() {
+            if let Some(raw) = event.raw.as_mut() {
+                raw["sender_name"] = serde_json::json!("system");
+            }
+        }
     }
     event
 }
@@ -845,6 +851,10 @@ pub(super) enum Carries<'a> {
     Pushes(&'a [crate::orchestrator::attention_push::PushReceipt]),
     ThreadMessage(&'a str),
     Reporter(&'a str),
+    Relayed {
+        speaker: super::speech::Speaker,
+        thread_message_id: Option<&'a str>,
+    },
 }
 
 pub(super) fn store_transcript_event_with_turn(
@@ -893,7 +903,11 @@ pub(super) fn store_transcript_event_with_turn(
             insert_event_stamping_pushes(owning, event, pushes.to_vec())?;
             pushes
         }
-        Carries::ThreadMessage(message_id) => {
+        Carries::ThreadMessage(message_id)
+        | Carries::Relayed {
+            thread_message_id: Some(message_id),
+            ..
+        } => {
             crate::transcripts::stream_store::insert_event_recording_thread_input(
                 owning,
                 event,
@@ -901,7 +915,7 @@ pub(super) fn store_transcript_event_with_turn(
             )?;
             &[]
         }
-        Carries::Nothing | Carries::Reporter(_) | Carries::Pushes(_) => {
+        Carries::Nothing | Carries::Reporter(_) | Carries::Pushes(_) | Carries::Relayed { .. } => {
             insert_event(owning, event)?;
             &[]
         }
@@ -971,6 +985,32 @@ pub(crate) fn store_thread_input_event_with_turn(
         turn_id,
         "user",
         Carries::ThreadMessage(message_id),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn store_relayed_event_with_turn(
+    orch: &Orchestrator,
+    run_id: &str,
+    session_id: &str,
+    content: &str,
+    now: i32,
+    turn_id: Option<&str>,
+    speaker: super::speech::Speaker,
+    thread_message_id: Option<&str>,
+) -> Result<(), String> {
+    store_user_like_event_with_turn(
+        orch,
+        run_id,
+        session_id,
+        content,
+        now,
+        turn_id,
+        crate::transcripts::RELAYED_EVENT_TYPE,
+        Carries::Relayed {
+            speaker,
+            thread_message_id,
+        },
     )
 }
 
@@ -1116,6 +1156,15 @@ fn store_user_like_event_with_turn(
         queued_message_id: None,
         raw: match &carries {
             Carries::Reporter(uri) => Some(serde_json::json!({"reporter_uri": uri})),
+            Carries::Relayed { speaker, .. } => {
+                let mut raw = serde_json::json!({
+                    crate::transcripts::RELAYED_INPUT_KEY: true,
+                });
+                if *speaker == super::speech::Speaker::Cairn {
+                    raw["sender_name"] = serde_json::json!("system");
+                }
+                Some(raw)
+            }
             _ => None,
         },
     };
