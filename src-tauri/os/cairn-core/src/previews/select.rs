@@ -91,10 +91,6 @@ pub fn backend_tree_key(store: &ObjectStore, commit: &str) -> Result<String, Str
 
 pub use crate::config::project_settings::PREVIEW_UI_TREE as UI_TREE;
 
-pub fn ui_tree_hash(store: &ObjectStore, commit: &str) -> Result<String, String> {
-    tree_key_over(UI_TREE.iter().copied(), store, commit)
-}
-
 pub fn tree_key_over<'a>(
     roots: impl IntoIterator<Item = &'a str>,
     store: &ObjectStore,

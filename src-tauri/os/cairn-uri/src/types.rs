@@ -1224,7 +1224,7 @@ pub enum CairnResource {
         exec_seq: i32,
         node_id: String,
     },
-    /// The live preview of this node's branch (`cairn:~/preview`). A preview
+    /// The preview screenshots of this node's branch (`cairn:~/preview`). A gallery
     /// belongs to the branch, so a task's `cairn:~/preview` is its node's.
     NodePreview {
         project: String,
@@ -1232,12 +1232,12 @@ pub enum CairnResource {
         exec_seq: i32,
         node_id: String,
     },
-    /// The live preview of an issue's current branch.
+    /// The preview screenshots of an issue's current branch.
     IssuePreview {
         project: String,
         number: i32,
     },
-    /// Every preview a project has, live or as it last stood.
+    /// Every branch of a project that has preview screenshots.
     ProjectPreviews {
         project: String,
     },

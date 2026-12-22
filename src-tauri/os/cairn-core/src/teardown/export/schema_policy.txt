@@ -248,7 +248,7 @@ pr_resolution_attributions id:0o merge_request_id:0o action:0o actor_kind:0o act
 pr_submissions id:0o project_id:0o issue_id:0o execution_id:0o job_id:0o node_id:0o merge_request_id:0o pr_number:0o branch:0o head_oid:0o base_oid:0o generation:0o artifact_id:0o artifact_version:0o publish_attempt_id:0o carried_from:0o submitted_at_ms:0o superseded_at_ms:0o superseded_by:0o
 prepared_ordinary_launches request_id:0o job_id:0o run_id:0o session_id:0o turn_id:0o execution_id:0o prompt:0o reason:0o session_start_json:0o model:0o agent_config_json:0o output_schema_json:0o runtime_capability_json:0o provider_account_id:0o identity_override_json:0o created_at:0o origin:0o resume_json:0o launch_branch_json:0o route:0o pool_ineligible_reason:0o
 prepared_runtime_calls request_id:0o run_id:0o prepared_json:0o created_at:0o
-preview_captures id:0o run_id:0o project_id:0o branch:0o issue_id:0o commit_id:0o ui_tree_hash:0o route_index:0o route_path:0o route_label:0o image_uri:0o captured_at:0o
+preview_captures id:0o project_id:0o branch:0o issue_id:0o label:0o scene:0o state:0o theme:0o viewport_width:0o viewport_height:0o image_uri:0o commit_id:0o captured_at:0o sort_order:0o
 preview_events id:0o project_id:0o issue_id:0o branch:0o commit_id:0o kind:0o actor:0o source:0o detail:0o at:0o
 previews id:0o project_id:0o branch:0o issue_id:0o job_id:0o commit_id:0o runner_kind:0o runner_commit:0o backend_key:0o state:0o failure_attribution:0o failure:0o routes:0o vite_port:0o runner_port:0o url:0o seed_built_at:0o started_at:0o ready_at:0o stopped_at:0o stop_reason:0o touched_at:0o failure_log:0o
 project_learned_requirements project_id:0o requirement:0o evidence_repository:0o executor_id:0o observation_id:0o first_learned_at_ms:0o last_seen_at_ms:0o

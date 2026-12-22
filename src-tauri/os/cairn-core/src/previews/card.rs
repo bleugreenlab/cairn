@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::capture::{list_captures, RouteCapture};
 use super::lifecycle::{self, EnsureRequest, PreviewSource, PreviewView};
+use super::screenshots::{self, Screenshot, Viewport};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::RowExt;
 
@@ -13,12 +13,69 @@ const CARD_ACTOR: &str = "operator";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PreviewScreenshot {
+    pub id: String,
+    pub label: String,
+    pub scene: Option<String>,
+    pub state: Option<String>,
+    pub theme: Option<String>,
+    pub viewport: Option<Viewport>,
+    pub image_uri: String,
+    pub commit_id: Option<String>,
+    pub captured_at: u64,
+    pub stale: bool,
+}
+
+impl PreviewScreenshot {
+    pub fn at_head(screenshot: Screenshot, head: Option<&str>) -> Self {
+        let stale = screenshots::is_stale(screenshot.commit_id.as_deref(), head);
+        Self {
+            id: screenshot.id,
+            label: screenshot.label,
+            scene: screenshot.scene,
+            state: screenshot.state,
+            theme: screenshot.theme,
+            viewport: screenshot.viewport,
+            image_uri: screenshot.image_uri,
+            commit_id: screenshot.commit_id,
+            captured_at: screenshot.captured_at,
+            stale,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PreviewCard {
     pub branch: String,
     pub issue_number: Option<i64>,
-    pub relevant: bool,
-    pub preview: Option<PreviewView>,
-    pub captures: Vec<RouteCapture>,
+    pub head_commit_id: Option<String>,
+    pub screenshots: Vec<PreviewScreenshot>,
+}
+
+pub async fn card_for_branch(
+    orch: &Orchestrator,
+    project_id: &str,
+    branch: &str,
+    issue_number: Option<i64>,
+) -> Result<PreviewCard, String> {
+    let stored = screenshots::list(&orch.db.local, project_id, branch).await?;
+    let head = match screenshots::branch_head(orch, project_id, branch).await {
+        Ok(head) => Some(head),
+        Err(error) => {
+            tracing::debug!(%error, branch, "a preview card has no branch head to compare with");
+            None
+        }
+    };
+    Ok(PreviewCard {
+        branch: branch.to_string(),
+        issue_number,
+        screenshots: stored
+            .into_iter()
+            .map(|screenshot| PreviewScreenshot::at_head(screenshot, head.as_deref()))
+            .collect(),
+        head_commit_id: head,
+    })
 }
 
 struct Subject {
@@ -56,31 +113,13 @@ async fn subject(orch: &Orchestrator, job_id: &str) -> Result<Subject, String> {
 
 pub async fn card(orch: &Orchestrator, job_id: &str) -> Result<PreviewCard, String> {
     let subject = subject(orch, job_id).await?;
-    let relevant = match super::relevance::for_branch(orch, &subject.project_id, &subject.branch)
-        .await
-    {
-        Ok(relevant) => relevant,
-        Err(error) => {
-            tracing::warn!(%error, branch = %subject.branch, "could not read what the branch changed");
-            true
-        }
-    };
-    let preview = lifecycle::get(orch, &subject.project_id, &subject.branch)
-        .await
-        .map_err(|error| error.to_string())?;
-    let captures = list_captures(&orch.db.local, &subject.project_id, &subject.branch)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, branch = %subject.branch, "could not read preview captures");
-            Vec::new()
-        });
-    Ok(PreviewCard {
-        branch: subject.branch,
-        issue_number: subject.issue_number,
-        relevant,
-        preview,
-        captures,
-    })
+    card_for_branch(
+        orch,
+        &subject.project_id,
+        &subject.branch,
+        subject.issue_number,
+    )
+    .await
 }
 
 pub async fn open_from_card(orch: &Orchestrator, job_id: &str) -> Result<PreviewView, String> {

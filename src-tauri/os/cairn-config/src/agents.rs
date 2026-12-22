@@ -123,7 +123,7 @@ impl FileAgent {
         use sha2::{Digest, Sha256};
         // WHY: The mirrored crate cannot embed worker definitions that ship only in the app pack.
         let shipped = match self.id.as_str() {
-            "build" => "80ea594604ff9dd84c6702c46e3895bdf5bd940311ef0586b09be6168dfaf7c7",
+            "build" => "7bfece4fdee5615149058ad46e38ede471895ae4e4c8e5e20a8a8465c006c6c3",
             "lead" => "2ad241764a9a94a774553b62940d6df7b6a3e3a368476cf135b3ddcf635b8df2",
             "report" => "681db356147c6622f7cdd4271b94ba4386e935a6eac8e33350073384573d8281",
             _ => return false,
