@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
@@ -131,26 +131,6 @@ pub enum ProtocolEvent {
 
 type EventSink = Arc<dyn Fn(ProtocolEvent) + Send + Sync>;
 
-const BUSY_EXECUTABLE_RETRIES: u32 = 50;
-const BUSY_EXECUTABLE_BACKOFF: Duration = Duration::from_millis(10);
-
-// WHY: Linux can return ETXTBSY just after a handoff while the rebuilding process still holds its write handle.
-pub(super) async fn spawn_engine(command: &mut Command) -> std::io::Result<Child> {
-    let mut attempts = 0;
-    loop {
-        match command.spawn() {
-            Err(error)
-                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && attempts < BUSY_EXECUTABLE_RETRIES =>
-            {
-                attempts += 1;
-                tokio::time::sleep(BUSY_EXECUTABLE_BACKOFF).await;
-            }
-            spawned => return spawned,
-        }
-    }
-}
-
 pub struct VoiceProcess {
     child: Arc<tokio::sync::Mutex<Child>>,
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
@@ -179,7 +159,7 @@ impl VoiceProcess {
         // WHY: A pre-exec hook can deadlock on inherited allocator locks after fork on macOS.
         #[cfg(unix)]
         command.process_group(0);
-        let mut child = spawn_engine(&mut command)
+        let mut child = cairn_common::spawn::spawn_staged(&mut command)
             .await
             .map_err(|e| VoiceError::Transport(format!("engine spawn failed: {e}")))?;
         let stdin = child
@@ -511,35 +491,6 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
         directory
-    }
-
-    #[cfg(target_os = "linux")]
-    #[tokio::test]
-    async fn an_engine_still_open_for_writing_spawns_once_released() {
-        let engine = fake_engine("exit 0");
-        let executable = engine.path().join("fake-voice-engine");
-        let writer = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&executable)
-            .unwrap();
-        let mut command = Command::new(&executable);
-        let refused = command
-            .spawn()
-            .expect_err("Linux refuses to execute a file open for writing");
-        assert_eq!(refused.kind(), std::io::ErrorKind::ExecutableFileBusy);
-
-        let release = cairn_common::task::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            drop(writer);
-        });
-        let status = spawn_engine(&mut command)
-            .await
-            .expect("the spawn waits out the writer")
-            .wait()
-            .await
-            .unwrap();
-        assert!(status.success());
-        release.await.unwrap();
     }
 
     #[test]

@@ -11738,6 +11738,12 @@ pub struct LearnedResourceEstimate {
 /// the same cargo arguments. The catalog is executor-local and no frame, field or
 /// fingerprint string crosses the boundary differently, so an older peer on
 /// either side sees nothing change.
+///
+/// No protocol bump: an executor waits up to 500 ms for a binary it has just
+/// staged to stop being open for writing before it runs the identity proof. The
+/// artifacts it fetches and the outcomes it reports keep their fields and
+/// meaning; an older executor reports that same refresh as failed, which a
+/// runner already handles.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]

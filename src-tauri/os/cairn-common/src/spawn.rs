@@ -1,7 +1,13 @@
 use std::ffi::OsStr;
+use std::io;
+use std::process::{Output, Stdio};
+use std::time::Duration;
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+const BUSY_EXECUTABLE_RETRIES: u32 = 50;
+const BUSY_EXECUTABLE_BACKOFF: Duration = Duration::from_millis(10);
 
 pub const fn silent_creation_flags(extra: u32) -> u32 {
     CREATE_NO_WINDOW | extra
@@ -24,6 +30,42 @@ pub fn tokio_command(program: impl AsRef<OsStr>) -> tokio::process::Command {
     #[cfg(windows)]
     command.set_silent_creation_flags(0);
     command
+}
+
+// WHY: Linux refuses to execute a file any process holds open for writing
+// (ETXTBSY). A child forked while the file was being written holds an inherited
+// descriptor until its own exec, so the writer closing its handle is not enough.
+async fn retry_while_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut retries = 0;
+    loop {
+        match attempt() {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                if retries == BUSY_EXECUTABLE_RETRIES {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "still open for writing after {} ms: {error}",
+                            (BUSY_EXECUTABLE_BACKOFF * BUSY_EXECUTABLE_RETRIES).as_millis()
+                        ),
+                    ));
+                }
+                retries += 1;
+            }
+            settled => return settled,
+        }
+        tokio::time::sleep(BUSY_EXECUTABLE_BACKOFF).await;
+    }
+}
+
+pub async fn spawn_staged(
+    command: &mut tokio::process::Command,
+) -> io::Result<tokio::process::Child> {
+    retry_while_busy(|| command.spawn()).await
+}
+
+pub async fn output_staged(command: &mut tokio::process::Command) -> io::Result<Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    spawn_staged(command).await?.wait_with_output().await
 }
 
 // WHY: an interactive child of a CLI run from a terminal (a password prompt)
@@ -87,6 +129,99 @@ mod tests {
         assert_eq!(command("x").get_program(), "x");
         assert_eq!(tokio_command("x").as_std().get_program(), "x");
         assert_eq!(console_command("x").get_program(), "x");
+    }
+
+    fn busy() -> io::Error {
+        io::Error::from(io::ErrorKind::ExecutableFileBusy)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_executable_is_retried_until_it_is_released() {
+        let mut attempts = 0;
+        let spawned = retry_while_busy(|| {
+            attempts += 1;
+            if attempts <= 3 {
+                Err(busy())
+            } else {
+                Ok("spawned")
+            }
+        })
+        .await;
+        assert_eq!(spawned.unwrap(), "spawned");
+        assert_eq!(attempts, 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_executable_that_stays_busy_fails_within_a_second_and_says_so() {
+        let started = tokio::time::Instant::now();
+        let mut attempts = 0;
+        let error = retry_while_busy(|| {
+            attempts += 1;
+            Err::<(), _>(busy())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, BUSY_EXECUTABLE_RETRIES + 1);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(error.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert!(
+            error
+                .to_string()
+                .contains("still open for writing after 500 ms"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_other_spawn_error_fails_on_the_first_attempt() {
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::ResourceBusy,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+        ] {
+            let started = tokio::time::Instant::now();
+            let mut attempts = 0;
+            let error = retry_while_busy(|| {
+                attempts += 1;
+                Err::<(), _>(io::Error::from(kind))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, 1, "{kind:?}");
+            assert_eq!(started.elapsed(), Duration::ZERO, "{kind:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_staged_executable_still_open_for_writing_runs_once_released() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("staged");
+        std::fs::write(&executable, "#!/bin/sh\necho staged\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&executable)
+            .unwrap();
+        let mut command = tokio_command(&executable);
+        let refused = command
+            .spawn()
+            .expect_err("Linux refuses to execute a file open for writing");
+        assert_eq!(refused.kind(), io::ErrorKind::ExecutableFileBusy);
+
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(writer);
+        };
+        let (output, ()) = tokio::join!(output_staged(&mut command), release);
+        let output = output.expect("the spawn waits out the writer");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"staged\n");
     }
 
     #[derive(Debug, PartialEq)]

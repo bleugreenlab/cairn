@@ -1091,15 +1091,8 @@ pub(crate) async fn probe_engine(path: &Path, version: &str) -> VoiceResult<Engi
         VoiceError::Install(format!("engine identity probe failed: {error}"))
     };
     let mut command = cairn_common::spawn::tokio_command(path);
-    command
-        .arg("--distribution-info")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let output = super::supervisor::spawn_engine(&mut command)
-        .await
-        .map_err(probe_failed)?
-        .wait_with_output()
+    command.arg("--distribution-info").stdin(Stdio::null());
+    let output = cairn_common::spawn::output_staged(&mut command)
         .await
         .map_err(probe_failed)?;
     if !output.status.success() {
