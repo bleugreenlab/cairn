@@ -1401,6 +1401,191 @@ async fn overlapping_reads_of_an_undelivered_conflict_announce_nothing() {
         Some(settled)
     );
 }
+fn conflict_at(branch: &'static str) -> crate::orchestrator::conflict_wake::Observation<'static> {
+    crate::orchestrator::conflict_wake::Observation {
+        project_id: "proj-1",
+        branch,
+        source_head: "source",
+        base_head: "base",
+        paths: &[],
+        detail: None,
+    }
+}
+async fn nudges_during(future: impl std::future::Future<Output = ()>) -> i64 {
+    use crate::merge_requests::merge_metrics::{measured, MergeAttempt};
+    let attempt = MergeAttempt::begin(JOB);
+    measured(attempt.clone(), future).await;
+    attempt.record(Ok(()))["wake_requests"].as_i64().unwrap()
+}
+async fn count_episode_writes(h: &Harness) {
+    h.db.execute_script(
+        "CREATE TABLE episode_updates(id TEXT);
+         CREATE TRIGGER count_episode_updates AFTER UPDATE ON branch_conflict_episodes
+         BEGIN INSERT INTO episode_updates VALUES (NEW.id); END;",
+    )
+    .await
+    .unwrap();
+}
+async fn episode_writes(h: &Harness) -> i64 {
+    h.db.query_opt_i64("SELECT COUNT(*) FROM episode_updates", ())
+        .await
+        .unwrap()
+        .unwrap()
+}
+async fn sweep_conflicts(h: &Harness) {
+    crate::orchestrator::conflict_wake::sweep_undelivered_in(&h.orch, &h.db).await;
+}
+async fn seed_owner_session(h: &Harness, status: &str) {
+    h.db.execute_script(format!(
+        "INSERT INTO sessions(id,job_id,backend,status,created_at,updated_at)
+           VALUES ('owner-session','{JOB}','claude','{status}',1,1);
+         UPDATE jobs SET current_session_id='owner-session' WHERE id='{JOB}';
+         UPDATE runs SET status='exited', session_id='owner-session' WHERE id='{RUN}';"
+    ))
+    .await
+    .unwrap();
+}
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn repeated_reads_of_a_settled_conflict_neither_nudge_nor_write() {
+    use crate::merge_requests::{conflict_probe::CachedProbe, snapshot::ConflictObservation};
+    use crate::orchestrator::conflict_wake as wake;
+    let h = harness_or_skip!("episode_reads_are_inert");
+    seed_owner_session(&h, "open").await;
+    let read = || async {
+        ConflictObservation {
+            project_id: "proj-1".into(),
+            repo_path: h.repo.to_string_lossy().into_owned(),
+            branch: BRANCH.into(),
+            target: "main".into(),
+            source: h.tip(BRANCH),
+            base: h.tip("main"),
+            probe: CachedProbe::unknown("not computed".into()),
+            provider_conflicting: true,
+            ticket: wake::begin(&h.db, "proj-1", BRANCH).await.unwrap(),
+            verified: Default::default(),
+            verification_runs: Default::default(),
+        }
+        .settle(&h.orch, JOB)
+        .await;
+    };
+    assert_eq!(
+        nudges_during(read()).await,
+        1,
+        "the first read announces it"
+    );
+    count_episode_writes(&h).await;
+    for state in ["queued", "undeliverable", "delivered"] {
+        h.db.execute(
+            "UPDATE branch_conflict_episodes SET delivery=?1, reason='kept'",
+            (state,),
+        )
+        .await
+        .unwrap();
+        let written = episode_writes(&h).await;
+        let nudged = nudges_during(async {
+            for _ in 0..5 {
+                read().await;
+                wake::observe(&h.orch, &h.db, conflict_at(BRANCH))
+                    .await
+                    .unwrap();
+            }
+        })
+        .await;
+        assert_eq!(
+            (nudged, episode_writes(&h).await - written),
+            (0, 0),
+            "(nudges, writes) from ten reads of a {state} episode"
+        );
+        assert_eq!(episode_state(&h).await, state);
+    }
+}
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn overlapping_first_reads_of_a_conflict_nudge_once() {
+    use crate::orchestrator::conflict_wake as wake;
+    let h = harness_or_skip!("episode_first_reads_overlap");
+    seed_owner_session(&h, "open").await;
+    let nudged = nudges_during(async {
+        let reads = (0..6).map(|_| wake::observe(&h.orch, &h.db, conflict_at(BRANCH)));
+        for read in futures_util::future::join_all(reads).await {
+            read.unwrap();
+        }
+    })
+    .await;
+    assert_eq!(nudged, 1);
+    assert_eq!(directs(&h).await.len(), 1);
+}
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn the_sweep_announces_an_undeliverable_conflict_once_its_owner_can_run_again() {
+    use crate::orchestrator::conflict_wake as wake;
+    let h = harness_or_skip!("episode_reopened_owner");
+    seed_owner_session(&h, "closed").await;
+    wake::observe(&h.orch, &h.db, conflict_at(BRANCH))
+        .await
+        .unwrap();
+    assert_eq!(episode_state(&h).await, "undeliverable");
+    assert!(directs(&h).await.is_empty());
+    count_episode_writes(&h).await;
+    let refused = nudges_during(async {
+        for _ in 0..3 {
+            sweep_conflicts(&h).await;
+        }
+    })
+    .await;
+    assert_eq!((refused, episode_writes(&h).await), (0, 0));
+
+    h.db.execute_script(format!(
+        "INSERT INTO sessions(id,job_id,backend,parent_session_id,status,sequence,created_at,updated_at)
+           VALUES ('reopened','{JOB}','claude','owner-session','open',2,2,2);
+         UPDATE jobs SET current_session_id='reopened' WHERE id='{JOB}';"
+    ))
+    .await
+    .unwrap();
+    for (case, block, unblock) in [
+        (
+            "resolved issue",
+            "UPDATE issues SET status='closed' WHERE id='issue-1'".to_string(),
+            "UPDATE issues SET status='active' WHERE id='issue-1'".to_string(),
+        ),
+        (
+            "merged pull request",
+            format!(
+                "INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,status,opened_at,updated_at)
+                 VALUES ('pr-owner','{JOB}','proj-1','issue-1','PR','{BRANCH}','main','merged',1,1)"
+            ),
+            "UPDATE merge_requests SET status='open' WHERE id='pr-owner'".to_string(),
+        ),
+    ] {
+        h.db.execute(block, ()).await.unwrap();
+        assert_eq!(nudges_during(sweep_conflicts(&h)).await, 0, "{case}");
+        assert_eq!(episode_state(&h).await, "undeliverable", "{case}");
+        h.db.execute(unblock, ()).await.unwrap();
+    }
+    assert_eq!(nudges_during(sweep_conflicts(&h)).await, 1);
+    assert_ne!(episode_state(&h).await, "undeliverable");
+    assert_eq!(directs(&h).await.len(), 1);
+}
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn the_sweep_settles_a_conflict_whose_push_was_already_delivered() {
+    use crate::orchestrator::conflict_wake as wake;
+    let h = harness_or_skip!("episode_missed_receipt");
+    seed_owner_session(&h, "open").await;
+    wake::observe(&h.orch, &h.db, conflict_at(BRANCH))
+        .await
+        .unwrap();
+    h.db.execute_script(format!(
+        "UPDATE attention_pushes SET delivered_event_id='carried';
+         UPDATE branch_conflict_episodes SET delivery='queued';
+         UPDATE jobs SET head_turn='idle' WHERE id='{JOB}';"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(nudges_during(sweep_conflicts(&h)).await, 0);
+    assert_eq!(episode_state(&h).await, "delivered");
+}
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn conflict_episode_close_retires_queued_notice_and_rejects_late_enqueue() {

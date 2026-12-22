@@ -8625,6 +8625,202 @@ mod tests {
         assert_eq!(carrying_turn, Some(turn_id));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweep_delivers_a_conflict_notice_once_its_launch_backoff_ends() {
+        use crate::orchestrator::conflict_wake as wake;
+        let orch = idle_cold_job("conflict-backoff-sweep").await;
+        let db = orch.db.local.clone();
+        let failed_at = chrono::Utc::now().timestamp() + 5;
+        db.execute_script(format!(
+            "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,failure_reason,start_reason,created_at,ended_at,updated_at)
+               VALUES('turn-failed','sess-a','run-0','j',2,'failed','account gone','initial',{failed_at},{failed_at},{failed_at});
+             UPDATE jobs SET branch='agent/p-1-builder-0', current_turn_id='turn-failed', head_turn='idle' WHERE id='j';"
+        ))
+        .await
+        .unwrap();
+        let _backend =
+            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
+                Box::new(RegisteringBackend::default())
+            });
+        wake::observe(
+            &orch,
+            &db,
+            wake::Observation {
+                project_id: "p",
+                branch: "agent/p-1-builder-0",
+                source_head: "source",
+                base_head: "base",
+                paths: &[],
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            "CREATE TABLE episode_updates(id TEXT);
+             CREATE TRIGGER count_episode_updates AFTER UPDATE ON branch_conflict_episodes
+             BEGIN INSERT INTO episode_updates VALUES (NEW.id); END;",
+        )
+        .await
+        .unwrap();
+        let state = || async {
+            db.query_opt_text("SELECT delivery FROM branch_conflict_episodes", ())
+                .await
+                .unwrap()
+        };
+        for _ in 0..3 {
+            wake::sweep_undelivered_in(&orch, &db).await;
+        }
+        assert_eq!(state().await.as_deref(), Some("queued"));
+        assert_eq!(
+            db.query_opt_i64("SELECT COUNT(*) FROM episode_updates", ())
+                .await
+                .unwrap(),
+            Some(0),
+            "a notice inside its backoff is left alone"
+        );
+
+        db.execute(
+            "UPDATE turns SET ended_at=ended_at-3600, updated_at=updated_at-3600 WHERE id='turn-failed'",
+            (),
+        )
+        .await
+        .unwrap();
+        // WHY: a push newer than the failure would lift the backoff on its own.
+        db.execute("UPDATE attention_pushes SET created_at=1", ())
+            .await
+            .unwrap();
+        wake::sweep_undelivered_in(&orch, &db).await;
+        assert_eq!(state().await.as_deref(), Some("delivered"));
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweep_leaves_a_conflict_notice_alone_while_its_owner_is_suspended() {
+        use crate::merge_requests::merge_metrics::{measured, MergeAttempt};
+        use crate::orchestrator::conflict_wake as wake;
+        let orch = idle_cold_job("conflict-suspended-sweep").await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "UPDATE turns SET state='yielded', yield_reason='user_input' WHERE id='turn-0';
+             UPDATE jobs SET branch='agent/p-1-builder-0', current_turn_id='turn-0', head_turn='idle' WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        let _backend =
+            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
+                Box::new(RegisteringBackend::default())
+            });
+        wake::observe(
+            &orch,
+            &db,
+            wake::Observation {
+                project_id: "p",
+                branch: "agent/p-1-builder-0",
+                source_head: "source",
+                base_head: "base",
+                paths: &[],
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        db.execute_script(
+            "UPDATE branch_conflict_episodes SET reason='kept';
+             CREATE TABLE episode_updates(id TEXT);
+             CREATE TRIGGER count_episode_updates AFTER UPDATE ON branch_conflict_episodes
+             BEGIN INSERT INTO episode_updates VALUES (NEW.id); END;",
+        )
+        .await
+        .unwrap();
+        let state = || async {
+            db.query_opt_text("SELECT delivery FROM branch_conflict_episodes", ())
+                .await
+                .unwrap()
+        };
+        for reason in crate::messages::delivery::SELF_SUSPEND_REASONS {
+            db.execute(
+                "UPDATE turns SET yield_reason=?1 WHERE id='turn-0'",
+                (reason,),
+            )
+            .await
+            .unwrap();
+            let attempt = MergeAttempt::begin("j");
+            measured(attempt.clone(), wake::sweep_undelivered_in(&orch, &db)).await;
+            let writes = db
+                .query_opt_i64("SELECT COUNT(*) FROM episode_updates", ())
+                .await
+                .unwrap();
+            assert_eq!(
+                (attempt.record(Ok(()))["wake_requests"].as_i64(), writes),
+                (Some(0), Some(0)),
+                "(nudges, writes) while suspended on {reason}"
+            );
+            assert_eq!(state().await.as_deref(), Some("queued"), "{reason}");
+        }
+
+        db.execute(
+            "UPDATE turns SET state='complete', yield_reason=NULL WHERE id='turn-0'",
+            (),
+        )
+        .await
+        .unwrap();
+        wake::sweep_undelivered_in(&orch, &db).await;
+        assert_eq!(state().await.as_deref(), Some("delivered"));
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_conflict_noticed_mid_turn_is_delivered_by_the_turn_end_flush() {
+        use crate::orchestrator::conflict_wake as wake;
+        let orch = idle_cold_job("conflict-turn-end-flush").await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "UPDATE jobs SET branch='agent/p-1-builder-0', current_turn_id='turn-0' WHERE id='j';
+             UPDATE turns SET state='running', ended_at=NULL WHERE id='turn-0';",
+        )
+        .await
+        .unwrap();
+        let _backend =
+            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
+                Box::new(RegisteringBackend::default())
+            });
+        wake::observe(
+            &orch,
+            &db,
+            wake::Observation {
+                project_id: "p",
+                branch: "agent/p-1-builder-0",
+                source_head: "source",
+                base_head: "base",
+                paths: &[],
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+        let state = || async {
+            db.query_opt_text("SELECT delivery FROM branch_conflict_episodes", ())
+                .await
+                .unwrap()
+        };
+        assert_eq!(state().await.as_deref(), Some("queued"));
+
+        db.execute(
+            "UPDATE turns SET state='complete', ended_at=3 WHERE id='turn-0'",
+            (),
+        )
+        .await
+        .unwrap();
+        let flusher = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::messages::delivery::flush_pending_directs_after_turn(
+                &flusher,
+                "run-0",
+                Some("turn-0"),
+            )
+        })
+        .await
+        .unwrap()
+        .expect("the flush resumes the idle job");
+        assert_eq!(state().await.as_deref(), Some("delivered"));
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_idle_flush_delivers_a_pending_rousing_push_to_the_warm_process() {
         let orch = test_orchestrator(migrated_test_db("idle-flush-warm").await);
         let db = orch.db.local.clone();

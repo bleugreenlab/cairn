@@ -123,7 +123,9 @@ async fn observe_inner(
     let Some((id, state, owner, key)) = episode else {
         return Ok(());
     };
-    if state == "delivered" {
+    // WHY: once the push exists, turn-end flushes and `sweep_undelivered` own its delivery; every
+    // read of a conflicted pull request lands here and must not retry it.
+    if state != "pending" {
         return Ok(());
     }
     let owner = match owner {
@@ -165,23 +167,29 @@ async fn observe_inner(
     )
     .await
     .map_err(|e| e.to_string())?;
-    match delivery_refusal(db, &owner).await {
-        Ok(Some(refusal)) => return mark(db, &id, "undeliverable", Some(refusal.describe())).await,
-        Err(error) => return mark(db, &id, "pending", Some(&error)).await,
+    announce(orch, db, &id, &owner, &key, observation).await
+}
+
+async fn announce(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    id: &str,
+    owner: &str,
+    key: &str,
+    observation: Observation<'_>,
+) -> Result<(), String> {
+    let Observation {
+        branch,
+        source_head,
+        base_head,
+        paths,
+        detail,
+        ..
+    } = observation;
+    match delivery_refusal(db, owner).await {
+        Ok(Some(refusal)) => return mark(db, id, "undeliverable", Some(refusal.describe())).await,
+        Err(error) => return mark(db, id, "pending", Some(&error)).await,
         Ok(None) => {}
-    }
-    let push_key = system_direct_once_push_key(&key);
-    let consumed = db
-        .query_opt(
-            "SELECT delivered_event_id FROM attention_pushes WHERE key=?1 AND recipient=?2
-         AND delivered_event_id IS NOT NULL LIMIT 1",
-            params![push_key.as_str(), owner.as_str()],
-            |row| row.text(0),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    if consumed.is_some() {
-        return mark(db, &id, "delivered", None).await;
     }
     let files = if paths.is_empty() {
         "Conflicting paths could not be computed.".to_string()
@@ -192,37 +200,202 @@ async fn observe_inner(
         "Your branch `{branch}` conflicts with its base (source {source_head}, base {base_head}). {files} {} Resolve it on this branch: read cairn:~/rebase for the current base, then commit or replay as usual.",
         detail.unwrap_or("Confirmed by an exact-head conflict observation.")
     );
-    match enqueue_episode(db, &id, &owner, &note, &key).await {
-        Ok(None) => Ok(()),
-        Ok(Some(inserted)) => {
-            if inserted {
+    match enqueue_episode(db, id, owner, &note, key).await {
+        Ok(Some(enqueued)) => {
+            if enqueued.inserted {
                 let _ = orch.services.emitter.emit(
                     "db-change",
                     serde_json::json!({"table":"messages","action":"insert"}),
                 );
             }
-            match crate::messages::delivery::nudge_job_for_urgency(
-                orch,
-                &owner,
-                DeliveryUrgency::Steer,
-            ) {
-                Ok(crate::messages::delivery::NudgeOutcome::Refused(refusal)) => {
-                    mark(db, &id, "undeliverable", Some(refusal.describe())).await
-                }
-                Ok(crate::messages::delivery::NudgeOutcome::Declined(reason)) => {
-                    mark(db, &id, "queued", Some(&reason)).await
-                }
-                Err(error) => mark(db, &id, "queued", Some(&error)).await,
-                Ok(_) => mark(db, &id, "queued", None).await,
+            if enqueued.newly_queued {
+                nudge(orch, db, id, owner).await
+            } else {
+                Ok(())
             }
         }
-        Err(error) => mark(db, &id, "pending", Some(&error)).await,
+        Ok(None) => Ok(()),
+        Err(error) => mark(db, id, "pending", Some(&error)).await,
     }
+}
+
+async fn nudge(orch: &Orchestrator, db: &LocalDb, id: &str, owner: &str) -> Result<(), String> {
+    use crate::messages::delivery::NudgeOutcome;
+    match crate::messages::delivery::nudge_job_for_urgency(orch, owner, DeliveryUrgency::Steer) {
+        Ok(NudgeOutcome::Refused(refusal)) => {
+            mark(db, id, "undeliverable", Some(refusal.describe())).await
+        }
+        Ok(NudgeOutcome::Declined(reason)) => mark(db, id, "queued", Some(&reason)).await,
+        Err(error) => mark(db, id, "queued", Some(&error)).await,
+        Ok(_) => mark(db, id, "queued", None).await,
+    }
+}
+
+struct Undelivered {
+    id: String,
+    project_id: String,
+    branch: String,
+    source_head: String,
+    base_head: String,
+    paths: String,
+    detail: Option<String>,
+    delivery: String,
+    owner: String,
+    key: String,
+    repo_path: String,
+    target: String,
+    push_pending: bool,
+    push_delivered: bool,
+}
+
+const UNDELIVERED_SQL: &str = concat!(
+    "SELECT e.id, e.project_id, e.branch, e.source_head, e.base_head, e.paths_json, e.detail,
+            e.delivery, e.owner_job_id, e.message_key, p.repo_path,
+            COALESCE((SELECT m.target_branch FROM merge_requests m
+                       WHERE m.project_id = e.project_id AND m.source_branch = e.branch
+                         AND m.status = 'open' ORDER BY m.opened_at DESC LIMIT 1),
+                     j.base_branch, p.default_branch, ''),
+            EXISTS (SELECT 1 FROM attention_pushes a
+                     WHERE a.recipient = e.owner_job_id AND a.key = ?1 || e.message_key
+                       AND a.delivered_event_id IS NULL AND a.retired_at IS NULL),
+            EXISTS (SELECT 1 FROM attention_pushes a
+                     WHERE a.recipient = e.owner_job_id AND a.key = ?1 || e.message_key
+                       AND a.delivered_event_id IS NOT NULL)
+       FROM branch_conflict_episodes e
+       JOIN jobs j ON j.id = e.owner_job_id
+       JOIN projects p ON p.id = e.project_id
+       LEFT JOIN issues i ON i.id = j.issue_id
+      WHERE e.closed_at IS NULL AND e.delivery <> 'delivered' AND e.message_key IS NOT NULL
+        AND j.head_turn = 'idle'
+        AND (i.id IS NULL OR i.status NOT IN (",
+    cairn_db::resolved_issue_statuses_sql!(),
+    "))
+        AND (NOT EXISTS (SELECT 1 FROM merge_requests m
+                          WHERE m.project_id = e.project_id AND m.source_branch = e.branch)
+             OR EXISTS (SELECT 1 FROM merge_requests m
+                         WHERE m.project_id = e.project_id AND m.source_branch = e.branch
+                           AND m.status = 'open'))"
+);
+
+pub(crate) async fn sweep_undelivered(orch: &Orchestrator) {
+    if !orch.restart_resume_boot_pass_over() {
+        return;
+    }
+    for db in orch.db.all_dbs().await {
+        sweep_undelivered_in(orch, &db).await;
+    }
+}
+
+pub(crate) async fn sweep_undelivered_in(orch: &Orchestrator, db: &LocalDb) {
+    let episodes = db
+        .query_all(
+            UNDELIVERED_SQL,
+            params![system_direct_once_push_key("")],
+            |row| {
+                Ok(Undelivered {
+                    id: row.text(0)?,
+                    project_id: row.text(1)?,
+                    branch: row.text(2)?,
+                    source_head: row.text(3)?,
+                    base_head: row.text(4)?,
+                    paths: row.text(5)?,
+                    detail: row.opt_text(6)?,
+                    delivery: row.text(7)?,
+                    owner: row.text(8)?,
+                    key: row.text(9)?,
+                    repo_path: row.text(10)?,
+                    target: row.text(11)?,
+                    push_pending: row.i64(12)? != 0,
+                    push_delivered: row.i64(13)? != 0,
+                })
+            },
+        )
+        .await;
+    let episodes = match episodes {
+        Ok(episodes) => episodes,
+        Err(error) => {
+            log::warn!("undelivered conflict notices are unreadable: {error}");
+            return;
+        }
+    };
+    for episode in episodes {
+        let (project, branch) = (episode.project_id.as_str(), episode.branch.as_str());
+        let before = status(db, project, branch).await;
+        if let Err(error) = redeliver(orch, db, &episode).await {
+            log::warn!("conflict notice for `{branch}` was not redelivered: {error}");
+        }
+        if let (Ok(before), Ok(after)) = (before, status(db, project, branch).await) {
+            if after != before {
+                changed(orch, project, branch);
+            }
+        }
+    }
+}
+
+async fn redeliver(orch: &Orchestrator, db: &LocalDb, episode: &Undelivered) -> Result<(), String> {
+    let (id, owner) = (episode.id.as_str(), episode.owner.as_str());
+    if episode.push_delivered {
+        return mark(db, id, "delivered", None).await;
+    }
+    if let Some(refusal) = delivery_refusal(db, owner).await? {
+        return mark(db, id, "undeliverable", Some(refusal.describe())).await;
+    }
+    if !crate::messages::delivery::can_resume_for_notice(db, owner).await? {
+        return Ok(());
+    }
+    if episode.delivery == "queued" {
+        return if episode.push_pending {
+            nudge(orch, db, id, owner).await
+        } else {
+            Ok(())
+        };
+    }
+    let store = cairn_core_base::jj::project_store_dir(
+        &orch.config_dir,
+        std::path::Path::new(&episode.repo_path),
+    );
+    if super::base_advance::preparation::held_by_parent_conflict(
+        db,
+        &store,
+        &episode.branch,
+        &episode.target,
+    )
+    .await?
+    .is_some()
+    {
+        return Ok(());
+    }
+    db.execute(
+        "UPDATE branch_conflict_episodes SET delivery='pending', reason=NULL
+         WHERE id=?1 AND delivery='undeliverable' AND closed_at IS NULL",
+        params![id],
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let paths: Vec<String> = serde_json::from_str(&episode.paths).map_err(|e| e.to_string())?;
+    announce(
+        orch,
+        db,
+        id,
+        owner,
+        &episode.key,
+        Observation {
+            project_id: &episode.project_id,
+            branch: &episode.branch,
+            source_head: &episode.source_head,
+            base_head: &episode.base_head,
+            paths: &paths,
+            detail: episode.detail.as_deref(),
+        },
+    )
+    .await
 }
 
 async fn mark(db: &LocalDb, id: &str, delivery: &str, reason: Option<&str>) -> Result<(), String> {
     db.execute(
-        "UPDATE branch_conflict_episodes SET delivery=?2, reason=?3 WHERE id=?1\n         AND (delivery<>\x27delivered\x27 OR ?2=\x27delivered\x27)",
+        "UPDATE branch_conflict_episodes SET delivery=?2, reason=?3 WHERE id=?1
+         AND (delivery<>'delivered' OR ?2='delivered')
+         AND (delivery IS NOT ?2 OR reason IS NOT ?3)",
         params![id, delivery, reason],
     )
     .await
@@ -445,13 +618,19 @@ pub(crate) async fn consumed(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Enqueued {
+    inserted: bool,
+    newly_queued: bool,
+}
+
 pub(super) async fn enqueue_episode(
     db: &LocalDb,
     episode_id: &str,
     owner: &str,
     note: &str,
     key: &str,
-) -> Result<Option<bool>, String> {
+) -> Result<Option<Enqueued>, String> {
     let run = crate::messages::delivery::latest_run_for_job_async(db, owner).await?;
     db.write({
         let (id, owner, note, key) = (
@@ -499,18 +678,19 @@ pub(super) async fn enqueue_episode(
                         params![id.as_str(), push],
                     )
                     .await?;
-                // WHY: every read of a conflicted pull request lands here, and an overlapping read
-                // announces any difference it sees, so a notice already queued or refused keeps its
-                // recorded outcome until the nudge settles the next one.
-                if consumed == 0 {
-                    conn.execute(
-                        "UPDATE branch_conflict_episodes SET delivery='queued', reason=NULL
-                         WHERE id=?1 AND delivery='pending'",
-                        params![id.as_str()],
-                    )
-                    .await?;
-                }
-                Ok(Some(inserted))
+                let newly_queued = consumed == 0
+                    && conn
+                        .execute(
+                            "UPDATE branch_conflict_episodes SET delivery='queued', reason=NULL
+                             WHERE id=?1 AND delivery='pending'",
+                            params![id.as_str()],
+                        )
+                        .await?
+                        > 0;
+                Ok(Some(Enqueued {
+                    inserted,
+                    newly_queued,
+                }))
             })
         }
     })
