@@ -352,8 +352,10 @@ pub struct RunInput {
     /// Commits them once when the batch settles, whatever its items' exit
     /// codes: a failed item does not prevent the commit, and the result then
     /// leads with the failure and names the commit that landed. Run checks
-    /// without commit_msg when a verdict must come first. Use "^" to amend the
-    /// previous commit. Without a commit_msg, a managed batch's changes are
+    /// without commit_msg when a verdict must come first. Use "^" to commit
+    /// with the previous commit's description instead of a new one; on an agent
+    /// branch this always creates a new commit, and the previous commit is
+    /// never rewritten in place. Without a commit_msg, a managed batch's changes are
     /// discarded rather than published. Cannot be combined with branch.
     #[serde(
         rename = "commit_msg",

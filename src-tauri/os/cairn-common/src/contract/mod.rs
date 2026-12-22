@@ -426,6 +426,42 @@ mod tests {
     }
 
     #[test]
+    fn every_library_mutation_declares_the_layer_it_writes() {
+        use ResourceKind as K;
+        for kind in [
+            K::Agents,
+            K::Agent,
+            K::ProjectAgents,
+            K::ProjectAgent,
+            K::Recipes,
+            K::Recipe,
+            K::ProjectRecipes,
+            K::ProjectRecipe,
+            K::Skills,
+            K::Skill,
+            K::ProjectSkills,
+            K::ProjectSkill,
+            K::Responses,
+            K::Response,
+            K::ProjectResponses,
+            K::ProjectResponse,
+            K::Routes,
+            K::Route,
+            K::ProjectRoutes,
+            K::ProjectRoute,
+        ] {
+            let contract = RESOURCE_CONTRACTS
+                .iter()
+                .find(|contract| contract.kind == kind)
+                .unwrap();
+            assert!(!contract.mutations.is_empty(), "{kind:?}");
+            for spec in contract.mutations {
+                assert!(spec.accepts_key("layer"), "{kind:?} {:?}", spec.mode);
+            }
+        }
+    }
+
+    #[test]
     fn every_mutation_example_names_its_required_keys() {
         for contract in RESOURCE_CONTRACTS {
             for spec in contract.mutations {

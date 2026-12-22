@@ -69,7 +69,7 @@ pub(super) async fn dispatch(
                 if dry_run {
                     format!("Would delete recipe '{recipe_id}'")
                 } else {
-                    apply_recipe_delete(orch, request, recipe_id, None)
+                    apply_recipe_delete(orch, request, item.payload.as_ref(), recipe_id, None)
                         .await
                         .map_err(|error| build_failure(index, item, error))?
                 }
@@ -78,9 +78,15 @@ pub(super) async fn dispatch(
                 if dry_run {
                     format!("Would delete project recipe '{project}/{recipe_id}'")
                 } else {
-                    apply_recipe_delete(orch, request, recipe_id, Some(project))
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?
+                    apply_recipe_delete(
+                        orch,
+                        request,
+                        item.payload.as_ref(),
+                        recipe_id,
+                        Some(project),
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?
                 }
             }
             _ => return Ok(None),

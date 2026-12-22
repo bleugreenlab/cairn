@@ -13,6 +13,27 @@ fn the_entry_must_be_a_js_module_among_the_files() {
     validate(&mjs).unwrap();
 }
 #[test]
+fn refusals_say_a_page_call_cannot_fetch_an_outside_source() {
+    let network = json!({"title": "t", "entry": "index.js", "files": {"index.js": ""},
+                         "manifest": {"network": {"hosts": ["api.github.com"]}}});
+    let retired = validate(&network).unwrap_err();
+    for text in [
+        retired.as_str(),
+        super::read::ROWS_ONLY,
+        include_str!("page_imports.js"),
+    ] {
+        assert!(
+            text.contains("on the service's schedule, or when an agent calls it"),
+            "{text}"
+        );
+        assert!(
+            text.contains("it reads and writes only the page's owning thread's database"),
+            "{text}"
+        );
+        assert!(!text.contains("on demand"), "{text}");
+    }
+}
+#[test]
 fn file_paths_follow_the_segment_grammar_and_never_climb() {
     for bad in [
         "../x.js",

@@ -142,7 +142,8 @@ pub(super) async fn apply_agent_create(
     let id = slugify(name);
 
     let roots = super::scope_roots(orch, request, explicit_project).await?;
-    let layer = super::write_layer(payload, &roots, explicit_project)?.unwrap_or(Origin::Workspace);
+    let layer =
+        super::write_layer(Some(payload), &roots, explicit_project)?.unwrap_or(Origin::Workspace);
     if agent_file_exists(&roots, &id, &layer) {
         return Err(format!("Agent already exists: {id}"));
     }
@@ -198,9 +199,10 @@ pub(super) async fn apply_agent_patch(
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
     let roots = super::scope_roots(orch, request, explicit_project).await?;
-    let mut agent = addressed_agent(&roots, agent_id, explicit_project)?;
-    let layer = super::write_layer(payload, &roots, explicit_project)?
-        .filter(|layer| *layer != agent.origin);
+    let layer = super::write_layer(Some(payload), &roots, explicit_project)?;
+    let view = super::layer_view(&roots, layer.as_ref());
+    let mut agent = addressed_agent(&view, agent_id, explicit_project)?;
+    let layer = layer.filter(|layer| *layer != agent.origin);
 
     if let Some(name) = super::payload_trimmed_non_empty_str(payload, "name", &[]) {
         agent.name = name.to_string();
@@ -230,15 +232,19 @@ pub(super) async fn apply_agent_patch(
 pub(super) async fn apply_agent_delete(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
+    payload: Option<&serde_json::Value>,
     agent_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
     let roots = super::scope_roots(orch, request, explicit_project).await?;
-    let agent = addressed_agent(&roots, agent_id, explicit_project)?;
+    let origin = match super::write_layer(payload, &roots, explicit_project)? {
+        Some(layer) if explicit_project.is_none() => layer,
+        _ => addressed_agent(&roots, agent_id, explicit_project)?.origin,
+    };
     let changed = config_agents::delete_agent(
         &roots,
         agent_id,
-        Some(&agent.origin),
+        Some(&origin),
         config_agents::AgentFenceGate::Unverified,
     )?
     .ok_or_else(|| not_found(agent_id, explicit_project))?;
@@ -246,7 +252,7 @@ pub(super) async fn apply_agent_delete(
         &config_agents::agent_stage_paths(&roots, &changed),
         &format!("cairn: delete agent {agent_id}"),
     );
-    Ok(match agent.origin.pack_id() {
+    Ok(match origin.pack_id() {
         Some(pack) => format!("Removed agent '{agent_id}' from pack {pack}"),
         None => format!("Deleted agent '{agent_id}'"),
     })

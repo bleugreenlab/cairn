@@ -1462,10 +1462,10 @@ mod tests {
             callback_id: None,
         };
         let events_before = pack_events(&ws);
-        super::super::routes::delete(&ws.orch, &request, "ping", None, false)
+        super::super::routes::delete(&ws.orch, &request, None, "ping", None, false)
             .await
             .unwrap();
-        super::super::responses::delete(&ws.orch, &request, "conveyor", None)
+        super::super::responses::delete(&ws.orch, &request, None, "conveyor", None)
             .await
             .unwrap();
         assert_eq!(pack_events(&ws), events_before + 2);

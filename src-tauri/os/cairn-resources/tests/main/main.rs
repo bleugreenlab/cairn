@@ -45,6 +45,7 @@ mod from_core;
 mod grant_revocation;
 #[cfg(unix)]
 mod launch_credentials;
+mod library_layer_writes;
 mod mcp_attachment_resources;
 mod mcp_config_resources;
 mod mcp_file_changes;

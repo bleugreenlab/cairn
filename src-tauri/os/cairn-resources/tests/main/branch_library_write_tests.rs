@@ -102,6 +102,7 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
     assert_main_untouched();
 
     exercise_skill_bytes(&repo).await;
+    exercise_project_layer(&repo).await;
     assert_main_untouched();
     let patched_head = repo.branch_head();
     let ledger_before = count_rows(
@@ -324,6 +325,51 @@ async fn exercise_skill_bytes(repo: &ChangeTestRepo) {
         .path()
         .join(".cairn/skills/binary-skill")
         .exists());
+}
+
+async fn exercise_project_layer(repo: &ChangeTestRepo) {
+    use cairn_config::library::{test_support, LibraryKind};
+    let packed = "---\nname: Layered\ndescription: Packed agent\n---\n\nPacked prompt";
+    let pack = test_support::pack_root(repo.config.path(), "binary-test");
+    let pack_file = test_support::write_item(&pack, LibraryKind::Agent, "layered", packed);
+    let path = ".cairn/agents/layered.md";
+    let workspace_file = repo.config.path().join("agents/layered.md");
+
+    let patched = repo
+        .change_report(json!({"changes":[{
+            "target":"cairn://agents/layered","mode":"patch",
+            "payload":{"icon":"star","layer":"project"}
+        }]}))
+        .await;
+    assert_successful_change(&patched, 1);
+    let written = repo.read(path);
+    assert!(written.contains("Packed prompt"), "{written}");
+    assert!(written.contains("star"), "{written}");
+    assert!(!workspace_file.exists());
+    assert_eq!(std::fs::read_to_string(&pack_file).unwrap(), packed);
+
+    let contradiction = json!({"preview":true,"changes":[{
+        "target":"cairn://p/chg/agents/layered","mode":"patch",
+        "payload":{"icon":"moon","layer":"workspace"}
+    }]});
+    record_branch_write_call(&repo.orch.db.local, "layer-preview", &contradiction).await;
+    let refused = repo
+        .change_report_as_tool_use("layer-preview", contradiction)
+        .await;
+    assert_eq!(failure_count(&refused), 1, "{refused}");
+    assert!(
+        refused.to_string().contains("contradicts this address"),
+        "{refused}"
+    );
+
+    let delete = json!({"changes":[{
+        "target":"cairn://agents/layered","mode":"delete","payload":{"layer":"project"}
+    }]});
+    assert_successful_change(&repo.change_report(delete.clone()).await, 1);
+    assert!(!repo.logical_exists(path));
+    let missing = repo.change_raw(delete).await;
+    assert!(missing.contains("not found"), "{missing}");
+    assert_eq!(std::fs::read_to_string(&pack_file).unwrap(), packed);
 }
 
 async fn persist_preview_result(repo: &ChangeTestRepo, id: &str, report: &serde_json::Value) {

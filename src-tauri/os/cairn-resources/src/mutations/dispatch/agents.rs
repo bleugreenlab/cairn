@@ -69,7 +69,7 @@ pub(super) async fn dispatch(
                 if dry_run {
                     format!("Would delete agent '{agent_id}'")
                 } else {
-                    apply_agent_delete(orch, request, agent_id, None)
+                    apply_agent_delete(orch, request, item.payload.as_ref(), agent_id, None)
                         .await
                         .map_err(|error| build_failure(index, item, error))?
                 }
@@ -78,9 +78,15 @@ pub(super) async fn dispatch(
                 if dry_run {
                     format!("Would delete project agent '{project}/{agent_id}'")
                 } else {
-                    apply_agent_delete(orch, request, agent_id, Some(project))
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?
+                    apply_agent_delete(
+                        orch,
+                        request,
+                        item.payload.as_ref(),
+                        agent_id,
+                        Some(project),
+                    )
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?
                 }
             }
             _ => return Ok(None),

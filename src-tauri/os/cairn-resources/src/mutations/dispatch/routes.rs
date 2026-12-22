@@ -56,7 +56,7 @@ pub(super) async fn dispatch(
             )
             .await
         }
-        _ => super::super::routes::delete(o, r, id.unwrap(), p, dry).await,
+        _ => super::super::routes::delete(o, r, x.payload.as_ref(), id.unwrap(), p, dry).await,
     }
     .map_err(|e| build_failure(i, x, e))?;
     Ok(Some(z))

@@ -250,7 +250,7 @@ pub const PAGE_APP_TABLES: &[&str] = &[
     "issue_criteria",
 ];
 
-const ROWS_ONLY: &str = "a page reads only database rows: its thread's tables (cairn:~/db/<table>, cairn:~/db/<table>/<pk>), the application database read-only (cairn://db/<table>), or ?sql= over either, through useRows, useRow and useQuery. Anything else (an https API, vcs history, transcripts, any other resource) reaches a page as rows a service writes: a service method, called on demand or on the service's schedule, reads the source with its own authority and writes rows to the thread's database, and the page shows those rows";
+pub(super) const ROWS_ONLY: &str = "a page reads only database rows: its thread's tables (cairn:~/db/<table>, cairn:~/db/<table>/<pk>), the application database read-only (cairn://db/<table>), or ?sql= over either, through useRows, useRow and useQuery. Anything else (an https API, vcs history, transcripts, any other resource) reaches a page as rows a service writes: a service method reads the source on the service's schedule, or when an agent calls it, and writes rows to the thread's database, and the page shows those rows. A call the page itself makes cannot fetch the source: it reads and writes only the page's owning thread's database";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PageStore {

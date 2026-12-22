@@ -226,7 +226,9 @@ impl HeldRow {
     pub(crate) fn origin(&self) -> String {
         let first_line = self.commit_message.lines().next().unwrap_or("").trim();
         match first_line {
-            "^" => "from an earlier batch that amended the previous commit".to_string(),
+            "^" => {
+                "from an earlier batch committed with the previous commit's description".to_string()
+            }
             "" => "from an earlier batch".to_string(),
             line => format!("from an earlier batch: \"{line}\""),
         }

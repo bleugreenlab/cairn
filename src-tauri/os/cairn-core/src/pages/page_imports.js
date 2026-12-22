@@ -42,7 +42,7 @@ const PAGE_IMPORTS = (() => {
   // (tenet #1312). A page still importing one fails at mount, and both
   // loaders turn the engine's bare missing-export error into this.
   const ROWS_ONLY =
-    "a page reads only database rows. Read the thread's tables with useRows(table, {where, order, limit, offset}) and useRow(table, pk), the app database read-only with useRows(table, options, {store: \"app\"}), and SQL over either with useQuery(sql, {store}). Anything else (an https API, vcs history, transcripts) reaches a page as rows a service writes: a service method, called on demand or on the service's schedule, writes rows to the thread's database, and the page shows them. See the pages skill.";
+    "a page reads only database rows. Read the thread's tables with useRows(table, {where, order, limit, offset}) and useRow(table, pk), the app database read-only with useRows(table, options, {store: \"app\"}), and SQL over either with useQuery(sql, {store}). Anything else (an https API, vcs history, transcripts) reaches a page as rows a service writes: a service method reads the source on the service's schedule, or when an agent calls it, and writes rows to the thread's database, and the page shows them. A call the page itself makes cannot fetch the source: it reads and writes only the page's owning thread's database. See the pages skill.";
 
   // `subscribe` is a common word, so it is matched only as a named import.
   const RETIRED = [

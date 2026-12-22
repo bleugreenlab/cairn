@@ -143,7 +143,7 @@ pub(crate) const SKILLS_CONTRACT: ResourceContract =
         mutations: &[MutationSpec {
             mode: ChangeMode::Create,
             required: &[SKILL_NAME, DESCRIPTION, SKILL_PROMPT],
-            optional: &[SKILL_ALLOWED_TOOLS, SKILL_SOURCE_ISSUE],
+            optional: &[SKILL_ALLOWED_TOOLS, SKILL_SOURCE_ISSUE, LIBRARY_LAYER],
             authority: Authority::Anyone,
             label: "create skill",
             example: "write({changes:[{target:\"cairn://skills\",mode:\"create\",payload:{name:\"...\",description:\"...\",prompt:\"...\"}}]})",
@@ -171,6 +171,7 @@ pub(crate) const SKILL_CONTRACT: ResourceContract =
                     SKILL_REPLACE_SECTION,
                     SKILL_ALLOWED_TOOLS,
                     SKILL_SOURCE_ISSUE,
+                    LIBRARY_LAYER,
                 ],
                 authority: Authority::Anyone,
                 label: "patch skill",
@@ -179,7 +180,7 @@ pub(crate) const SKILL_CONTRACT: ResourceContract =
             MutationSpec {
                 mode: ChangeMode::Delete,
                 required: &[],
-                optional: &[KeySpec::new("reason", KeyType::Str, "why it was removed")],
+                optional: &[DELETE_REASON, LIBRARY_LAYER],
                 authority: Authority::Anyone,
                 label: "delete skill",
                 example: "write({changes:[{target:\"cairn://skills/ID\",mode:\"delete\"}]})",
@@ -199,7 +200,7 @@ pub(crate) const PROJECT_SKILLS_CONTRACT: ResourceContract =
         mutations: &[MutationSpec {
             mode: ChangeMode::Create,
             required: &[SKILL_NAME, DESCRIPTION, SKILL_PROMPT],
-            optional: &[SKILL_ALLOWED_TOOLS, SKILL_SOURCE_ISSUE],
+            optional: &[SKILL_ALLOWED_TOOLS, SKILL_SOURCE_ISSUE, LIBRARY_LAYER],
             authority: Authority::Anyone,
             label: "create skill",
             example: "write({changes:[{target:\"cairn://p/PROJECT/skills\",mode:\"create\",payload:{name:\"...\",description:\"...\",prompt:\"...\"}}]})",
@@ -227,6 +228,7 @@ pub(crate) const PROJECT_SKILL_CONTRACT: ResourceContract =
                     SKILL_REPLACE_SECTION,
                     SKILL_ALLOWED_TOOLS,
                     SKILL_SOURCE_ISSUE,
+                    LIBRARY_LAYER,
                 ],
                 authority: Authority::Anyone,
                 label: "patch skill",
@@ -235,7 +237,7 @@ pub(crate) const PROJECT_SKILL_CONTRACT: ResourceContract =
             MutationSpec {
                 mode: ChangeMode::Delete,
                 required: &[],
-                optional: &[KeySpec::new("reason", KeyType::Str, "why it was removed")],
+                optional: &[DELETE_REASON, LIBRARY_LAYER],
                 authority: Authority::Anyone,
                 label: "delete skill",
                 example: "write({changes:[{target:\"cairn://p/PROJECT/skills/ID\",mode:\"delete\"}]})",

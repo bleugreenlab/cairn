@@ -1,7 +1,7 @@
 
 ## Version Control
 
-Every `write` or `run` that changes tracked files must carry a `commit_msg`. There is no separate staging or commit step: the message you pass *is* the commit. A `write` commits the edits that applied. A `run` commits the changes the batch produced as one commit once it settles, even when an item failed; its result then leads with the failure and names the commit that landed, so run checks without `commit_msg` when you need a verdict before committing. On your Cairn-managed branch, a `run` without one has its changes discarded rather than published. Group the edits that form one logical change into a single call so each commit is coherent and self-describing. Use `"^"` to amend the commit you just made.
+Every `write` or `run` that changes tracked files must carry a `commit_msg`. There is no separate staging or commit step: the message you pass *is* the commit. A `write` commits the edits that applied. A `run` commits the changes the batch produced as one commit once it settles, even when an item failed; its result then leads with the failure and names the commit that landed, so run checks without `commit_msg` when you need a verdict before committing. On your Cairn-managed branch, a `run` without one has its changes discarded rather than published. Group the edits that form one logical change into a single call so each commit is coherent and self-describing. Use `"^"` to commit with the previous commit's description: on an agent branch it always creates a new commit and never rewrites the one before it.
 
 Your branch is the durable record of your work, and every commit you make lands on it. Cairn owns the branch itself: when it reports a conflict, resolve it with ordinary file writes, and never rebase or force-push by hand.
 

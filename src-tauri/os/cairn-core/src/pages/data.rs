@@ -124,7 +124,7 @@ pub fn validate(page: &Value) -> Result<(), String> {
     Ok(())
 }
 
-const NETWORK_RETIRED: &str = "manifest.network is retired: a page reads only database rows, never the network. To show data from an https API (or vcs history, transcripts, anything outside Cairn's databases), declare a service in manifest.services whose method fetches it, on demand or on the service's schedule, and writes rows to the thread's database; the page reads those rows with useRows. Remove manifest.network (a patch's manifest replaces the whole manifest)";
+const NETWORK_RETIRED: &str = "manifest.network is retired: a page reads only database rows, never the network. To show data from an https API (or vcs history, transcripts, anything outside Cairn's databases), use rows a service writes: a service method reads the source on the service's schedule, or when an agent calls it, and writes rows to the thread's database, and the page reads those rows with useRows. A call the page itself makes cannot fetch the source: it reads and writes only the page's owning thread's database. Remove manifest.network (a patch's manifest replaces the whole manifest)";
 
 pub(crate) const MAX_PAGE_SERVICES: usize = 16;
 

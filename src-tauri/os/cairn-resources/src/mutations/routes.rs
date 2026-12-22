@@ -10,10 +10,9 @@ async fn write_roots(o: &Orchestrator, p: Option<&str>) -> Result<LibraryRoots, 
         .roots)
 }
 
-fn route_path(roots: &LibraryRoots, id: &str) -> Result<PathBuf, String> {
-    let layer = roots.project_origin().unwrap_or(Origin::Workspace);
+fn route_path(roots: &LibraryRoots, layer: &Origin, id: &str) -> Result<PathBuf, String> {
     Ok(roots
-        .layer_dir(LibraryKind::Route, &layer)
+        .layer_dir(LibraryKind::Route, layer)
         .ok_or("a route layer has a directory")?
         .join(format!("{id}.yaml")))
 }
@@ -82,6 +81,21 @@ pub(super) async fn refuse_unanswerable(
         .await
 }
 
+async fn ack(
+    o: &Orchestrator,
+    r: &McpCallbackRequest,
+    text: String,
+    layer: &Origin,
+    id: &str,
+) -> String {
+    if !layer.is_workspace() {
+        return text;
+    }
+    match super::scope_roots(o, r, None).await {
+        Ok(roots) => super::workspace_write_ack(text, &roots, LibraryKind::Route, id),
+        Err(_) => text,
+    }
+}
 pub(super) async fn create(
     o: &Orchestrator,
     r: &McpCallbackRequest,
@@ -98,7 +112,9 @@ pub(super) async fn create(
     reject(r, &id, p)?;
     validate_references(o, r, p, &route).await?;
     refuse_unanswerable(o, &route, p).await?;
-    let path = route_path(&write_roots(o, p).await?, &id)?;
+    let roots = write_roots(o, p).await?;
+    let layer = super::write_layer(Some(pay), &roots, p)?.unwrap_or(Origin::Workspace);
+    let path = route_path(&roots, &layer, &id)?;
     if path.exists() {
         return Err(format!("Route already exists: {id}"));
     }
@@ -109,7 +125,7 @@ pub(super) async fn create(
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
     cairn_core::config::commit_config_paths(&[path], &format!("cairn: create route {id}"));
     emit_change(o, "created", &id);
-    Ok(format!("Created route '{id}'"))
+    Ok(ack(o, r, format!("Created route '{id}'"), &layer, &id).await)
 }
 pub(super) async fn patch(
     o: &Orchestrator,
@@ -123,19 +139,15 @@ pub(super) async fn patch(
     let (_, text, route) = definition(pay)?;
     validate_references(o, r, p, &route).await?;
     refuse_unanswerable(o, &route, p).await?;
-    let mut path = route_path(&write_roots(o, p).await?, id)?;
+    let roots = write_roots(o, p).await?;
+    let requested = super::write_layer(Some(pay), &roots, p)?;
+    let layer = requested.clone().unwrap_or(Origin::Workspace);
+    let path = route_path(&roots, &layer, id)?;
     if !path.exists() {
         let roots = cairn_config::library::LibraryRoots::workspace(&o.config_dir);
         match cairn_core::config::routes::resolve_route(&roots, id) {
             Ok(resolved) => match resolved.origin.pack_id() {
-                Some(pack)
-                    if p.is_none()
-                        && super::payload_trimmed_non_empty_str(pay, "layer", &[])
-                            == Some("workspace") =>
-                {
-                    let _ = pack;
-                    path = o.config_dir.join("routes").join(format!("{id}.yaml"));
-                }
+                Some(_) if requested.as_ref().is_some_and(Origin::is_workspace) => {}
                 Some(pack) => {
                     return Err(cairn_config::library::pack_edit_refusal(
                         cairn_config::library::LibraryKind::Route,
@@ -156,19 +168,21 @@ pub(super) async fn patch(
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
     cairn_core::config::commit_config_paths(&[path], &format!("cairn: update route {id}"));
     emit_change(o, "modified", id);
-    Ok(format!("Updated route '{id}'"))
+    Ok(ack(o, r, format!("Updated route '{id}'"), &layer, id).await)
 }
 pub(super) async fn delete(
     o: &Orchestrator,
     r: &McpCallbackRequest,
+    pay: Option<&serde_json::Value>,
     id: &str,
     p: Option<&str>,
     dry: bool,
 ) -> Result<String, String> {
     reject(r, id, p)?;
     let roots = write_roots(o, p).await?;
-    let layer = p.and(roots.project_origin());
+    let layer = super::write_layer(pay, &roots, p)?;
     let exists = match &layer {
+        Some(Origin::Workspace) => route_path(&roots, &Origin::Workspace, id)?.is_file(),
         Some(_) => cairn_core::config::routes::get_project_route(&roots, id)
             .map(|route| route.is_some())
             .unwrap_or(true),

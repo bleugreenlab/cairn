@@ -50,6 +50,21 @@ pub(super) fn markdown(
     cairn_core::responses::parse_definition(&text)?;
     Ok(text)
 }
+async fn ack(
+    o: &Orchestrator,
+    r: &McpCallbackRequest,
+    text: String,
+    layer: &Origin,
+    id: &str,
+) -> String {
+    if !layer.is_workspace() {
+        return text;
+    }
+    match super::scope_roots(o, r, None).await {
+        Ok(roots) => super::workspace_write_ack(text, &roots, LibraryKind::Response, id),
+        Err(_) => text,
+    }
+}
 pub(super) async fn create(
     o: &Orchestrator,
     r: &McpCallbackRequest,
@@ -61,7 +76,7 @@ pub(super) async fn create(
     let id = cairn_core::models::slugify(name);
     reject(r, &id, p)?;
     let roots = scope_roots(o, p).await?;
-    let layer = roots.project_origin().unwrap_or(Origin::Workspace);
+    let layer = super::write_layer(Some(pay), &roots, p)?.unwrap_or(Origin::Workspace);
     let path = roots
         .layer_dir(LibraryKind::Response, &layer)
         .ok_or("a response layer has a directory")?
@@ -72,7 +87,7 @@ pub(super) async fn create(
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&path, markdown(pay, None)?).map_err(|e| e.to_string())?;
     cairn_core::config::commit_config_paths(&[path], &format!("cairn: create response {id}"));
-    Ok(format!("Created response '{id}'"))
+    Ok(ack(o, r, format!("Created response '{id}'"), &layer, &id).await)
 }
 pub(super) async fn patch(
     o: &Orchestrator,
@@ -95,7 +110,7 @@ pub(super) async fn patch(
         Err(error) if error.is_not_found() => return Err(format!("Response not found: {id}")),
         Err(error) => return Err(error.to_string()),
     };
-    let target = super::write_layer(pay, &roots, p)?.unwrap_or_else(|| x.origin.clone());
+    let target = super::write_layer(Some(pay), &roots, p)?.unwrap_or_else(|| x.origin.clone());
     let path = match &target {
         Origin::Pack { id: pack } => {
             return Err(library::pack_edit_refusal(LibraryKind::Response, id, pack))
@@ -110,17 +125,18 @@ pub(super) async fn patch(
         .map_err(|e| e.to_string())?;
     std::fs::write(&path, markdown(pay, Some(&x))?).map_err(|e| e.to_string())?;
     cairn_core::config::commit_config_paths(&[path], &format!("cairn: update response {id}"));
-    Ok(format!("Updated response '{id}'"))
+    Ok(ack(o, r, format!("Updated response '{id}'"), &target, id).await)
 }
 pub(super) async fn delete(
     o: &Orchestrator,
     r: &McpCallbackRequest,
+    pay: Option<&serde_json::Value>,
     id: &str,
     p: Option<&str>,
 ) -> Result<String, String> {
     reject(r, id, p)?;
     let roots = scope_roots(o, p).await?;
-    let layer = p.and(roots.project_origin());
+    let layer = super::write_layer(pay, &roots, p)?;
     let changed = cairn_core::config::responses::delete_response(&roots, id, layer.as_ref())?
         .ok_or_else(|| format!("Response not found: {id}"))?;
     cairn_core::config::commit_config_paths(&[changed], &format!("cairn: delete response {id}"));

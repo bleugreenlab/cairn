@@ -41,6 +41,8 @@ async fn hash_skill_target(
     };
 
     let roots = super::scope_roots(orch, request, explicit_project.as_deref()).await?;
+    let layer = super::write_layer(item.payload.as_ref(), &roots, explicit_project.as_deref())?;
+    let roots = super::layer_view(&roots, layer.as_ref());
     let skill =
         skills_resources::resolve_skill_for_scope(&roots, &skill_id, explicit_project.is_some())?;
     let exists = skill.is_some();

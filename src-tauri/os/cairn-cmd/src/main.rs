@@ -386,7 +386,7 @@ enum Command {
         /// (shape below). If omitted, JSON is read from stdin.
         #[arg(long)]
         json: Option<String>,
-        /// Commit message for file-target changes (`^` to amend).
+        /// Commit message for file-target changes (`^` reuses the previous commit's description).
         #[arg(long = "commit-msg")]
         commit_msg: Option<String>,
     },

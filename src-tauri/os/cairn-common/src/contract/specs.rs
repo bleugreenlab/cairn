@@ -689,6 +689,11 @@ pub(crate) const RECIPE_REPLACE_ALL: KeySpec = KeySpec::new(
     KeyType::Bool,
     "replace every occurrence of old_string instead of requiring a unique match",
 );
+pub(crate) const LIBRARY_LAYER: KeySpec = KeySpec::new(
+    "layer",
+    KeyType::Str,
+    "workspace | project: the one layer this write touches. A patch creates that layer's definition from what it inherits when it has none; a delete removes only that layer's definition. Omitted: a create goes to the workspace, a patch or delete to the definition in force. A cairn://p/PROJECT address already means project",
+);
 pub(crate) const DELETE_REASON: KeySpec =
     KeySpec::new("reason", KeyType::Str, "why it was removed");
 pub(crate) const AGENT_NAME: KeySpec = KeySpec::new(
@@ -1313,7 +1318,7 @@ pub(crate) const PS_MATERIALIZATION_POPULATE: KeySpec = KeySpec::with_aliases(
     "materializationPopulate",
     &["materialization_populate"],
     KeyType::Object,
-    "{copy[],symlink[]} gitignored-path populate rules",
+    "{copy[]} gitignored-path populate rules",
 );
 pub(crate) const PS_ACCOUNT_OVERRIDES: KeySpec = KeySpec::with_aliases(
     "accountOverrides",

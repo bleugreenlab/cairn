@@ -133,7 +133,8 @@ spans resources rather than belonging to any single one:
   `patch`, `old_string`/`new_string`, `replace_all`) ride under `payload`,
   exactly where resource-target keys live.
 - `commit_msg: "Add X"` commits the batch's file-target changes as a new commit.
-- `commit_msg: "^"` amends the previous commit (for multi-file atomic changes).
+- `commit_msg: "^"` commits with the previous commit's description. On an agent
+  branch it always creates a new commit; the previous one is never rewritten.
 - Your branch is the only durable record. `write` requires a `commit_msg` for
   file-target edits, and a mutating `run` commits to the same branch; without a
   `commit_msg`, a run's changes are undone.
@@ -269,6 +270,11 @@ mod tests {
         ] {
             assert_eq!(authoring.matches(phrase).count(), count, "{phrase}");
         }
+        for surface in [authoring.as_str(), HELP_GRAMMAR] {
+            assert!(surface.contains("the previous commit's description"));
+            assert!(!surface.contains("amend"), "{surface}");
+        }
+        assert!(!cairn_help().contains("symlink[]"));
         assert!(authoring.ends_with("land.\n"), "one trailing newline");
         assert_no_substrate_vocabulary("authoring system prompt", &authoring);
     }

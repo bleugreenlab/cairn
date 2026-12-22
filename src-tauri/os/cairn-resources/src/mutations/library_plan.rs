@@ -1,4 +1,5 @@
 mod definitions;
+use super::RequestedLayer;
 use cairn_config::library::{LibraryKind, LibraryKindLayout};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -44,6 +45,36 @@ fn address(r: &CairnResource) -> Option<(LibraryKind, Option<&str>, Option<&str>
         ProjectRoute { project, route_id } => (LibraryKind::Route, Some(project), Some(route_id)),
         _ => return None,
     })
+}
+pub(super) fn layer_refusal(
+    resource: &CairnResource,
+    payload: Option<&serde_json::Value>,
+) -> Option<String> {
+    let (_, project, _) = address(resource)?;
+    super::requested_layer(payload, project).err()
+}
+pub(super) fn definition_exists(dir: &std::path::Path, kind: LibraryKind, id: &str) -> bool {
+    let relative = kind.item_rel_path(id);
+    let tail = relative
+        .split_once('/')
+        .map_or(relative.as_str(), |(_, tail)| tail);
+    let path = dir.join(tail);
+    path.exists()
+        || path.with_extension("yml").exists()
+        || (kind == LibraryKind::Skill && dir.join(format!("{id}.md")).exists())
+        || (kind == LibraryKind::Recipe
+            && std::fs::read_dir(dir).ok().is_some_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let path = entry.path();
+                    path.file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case(id))
+                        && path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| matches!(ext, "yaml" | "yml"))
+                })
+            }))
 }
 fn existing_path(
     files: &BTreeMap<String, String>,
@@ -149,20 +180,18 @@ pub(crate) async fn plan(
             return Err(fail(*index,format!("Project library writes must match the caller's project ({}). Use a child issue / branch in the target project, or the workspace layer.",project_key)));
         }
     }
-    let needs_project = addressed.iter().any(|(index, _, project, _)| {
-        project.is_some()
-            || changes[*index]
-                .payload
-                .as_ref()
-                .and_then(|p| p.get("layer"))
-                .and_then(|v| v.as_str())
-                == Some("project")
-    });
-    if !needs_project
-        && addressed
-            .iter()
-            .all(|(index, _, _, _)| changes[*index].mode == ChangeMode::Create)
-    {
+    let mut direct = true;
+    for (index, _, project, _) in &addressed {
+        let item = &changes[*index];
+        let layer = super::requested_layer(item.payload.as_ref(), project.as_deref())
+            .map_err(|e| fail(*index, e))?;
+        direct &= match layer {
+            Some(RequestedLayer::Workspace) => true,
+            Some(RequestedLayer::Project) => false,
+            None => item.mode == ChangeMode::Create,
+        };
+    }
+    if direct {
         return Ok(None);
     }
     let context = cairn_core::config::project_source_context::ProjectSourceContext::load_in(
@@ -239,26 +268,16 @@ pub(crate) async fn plan(
         let item = &changes[index];
         let empty = serde_json::json!({});
         let payload = item.payload.as_ref().unwrap_or(&empty);
-        let layer = super::payload_trimmed_non_empty_str(payload, "layer", &[]);
-        if let Some(layer) = layer {
-            if !matches!(layer, "project" | "workspace") {
-                return Err(fail(
-                    index,
-                    format!("payload.layer must be workspace or project, not {layer}"),
-                ));
-            }
-        }
+        let layer = super::requested_layer(item.payload.as_ref(), project.as_deref())
+            .map_err(|e| fail(index, e))?;
         let existing = id
             .as_deref()
             .map(|id| existing_path(&files, kind, id))
             .transpose()
             .map_err(|e| fail(index, e))?
             .flatten();
-        let project_write = project.is_some()
-            || layer == Some("project")
-            || (layer != Some("workspace")
-                && item.mode != ChangeMode::Create
-                && existing.is_some());
+        let project_write = layer == Some(RequestedLayer::Project)
+            || (layer.is_none() && item.mode != ChangeMode::Create && existing.is_some());
         if !project_write {
             continue;
         }
@@ -538,42 +557,17 @@ pub(super) async fn refuse_direct(
     let Some((kind, project, id)) = address(resource) else {
         return Ok(());
     };
-    let layer = item
-        .payload
-        .as_ref()
-        .and_then(|p| p.get("layer"))
-        .and_then(|v| v.as_str());
+    let layer = super::requested_layer(item.payload.as_ref(), project)?;
     let scope = crate::library_scope::LibraryScope::resolve(orch, request, project).await?;
     let directory = scope
         .roots
         .project_origin()
         .and_then(|origin| scope.roots.layer_dir(kind, &origin));
-    let implicit = id.zip(directory.as_ref()).is_some_and(|(id, dir)| {
-        let relative = kind.item_rel_path(id);
-        let tail = relative
-            .split_once('/')
-            .map_or(relative.as_str(), |(_, tail)| tail);
-        let path = dir.join(tail);
-        path.exists()
-            || path.with_extension("yml").exists()
-            || (kind == LibraryKind::Skill && dir.join(format!("{id}.md")).exists())
-            || (kind == LibraryKind::Recipe
-                && std::fs::read_dir(dir).ok().is_some_and(|entries| {
-                    entries.flatten().any(|entry| {
-                        let path = entry.path();
-                        path.file_stem()
-                            .and_then(|stem| stem.to_str())
-                            .is_some_and(|stem| stem.eq_ignore_ascii_case(id))
-                            && path
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| matches!(ext, "yaml" | "yml"))
-                    })
-                }))
-    });
-    if project.is_some()
-        || layer == Some("project")
-        || (layer != Some("workspace") && item.mode != ChangeMode::Create && implicit)
+    let implicit = id
+        .zip(directory.as_ref())
+        .is_some_and(|(id, dir)| definition_exists(dir, kind, id));
+    if layer == Some(RequestedLayer::Project)
+        || (layer.is_none() && item.mode != ChangeMode::Create && implicit)
     {
         if scope
             .source

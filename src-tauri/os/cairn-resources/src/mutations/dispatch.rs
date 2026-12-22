@@ -295,6 +295,9 @@ pub(super) fn gate_resource_change(
             ));
         }
     }
+    if let Some(refusal) = super::library_plan::layer_refusal(resource, item.payload.as_ref()) {
+        return Err(build_failure(index, item, refusal));
+    }
     let candidates = candidate_specs(kind, item.mode);
     if candidates.is_empty() {
         return Err(build_failure(

@@ -97,7 +97,8 @@ pub(super) async fn apply_skill_create(
     let roots = crate::library_scope::LibraryScope::for_project(orch, explicit_project)
         .await?
         .roots;
-    let layer = super::write_layer(payload, &roots, explicit_project)?.unwrap_or(Origin::Workspace);
+    let layer =
+        super::write_layer(Some(payload), &roots, explicit_project)?.unwrap_or(Origin::Workspace);
 
     let conflict_exists = roots
         .layer_dir(LibraryKind::Skill, &layer)
@@ -146,9 +147,12 @@ pub(super) async fn apply_skill_create(
         cairn_core::internal::embeddings::resources::skill_embed_text(description),
     );
 
+    let in_force = super::scope_roots(orch, request, explicit_project)
+        .await
+        .unwrap_or(roots);
     Ok(super::library_write_ack(
         super::created_resource_ack("skill", name, &skill_uri),
-        &roots,
+        &in_force,
         LibraryKind::Skill,
         &skill.origin,
         &skill,
@@ -198,10 +202,11 @@ pub(super) async fn apply_skill_patch(
     }
 
     let roots = super::scope_roots(orch, request, explicit_project).await?;
-    let mut skill = addressed_skill(&roots, skill_id, explicit_project)?
+    let layer = super::write_layer(Some(payload), &roots, explicit_project)?;
+    let view = super::layer_view(&roots, layer.as_ref());
+    let mut skill = addressed_skill(&view, skill_id, explicit_project)?
         .ok_or_else(|| skill_not_found_message(skill_id, explicit_project))?;
-    let layer = super::write_layer(payload, &roots, explicit_project)?
-        .filter(|layer| *layer != skill.origin);
+    let layer = layer.filter(|layer| *layer != skill.origin);
     let project_target = layer
         .as_ref()
         .map_or(skill.is_project_scoped(), Origin::is_project);
@@ -274,11 +279,16 @@ pub(super) async fn apply_skill_delete(
 ) -> Result<String, String> {
     let roots = super::scope_roots(orch, request, explicit_project).await?;
     // WHY: an explicit project URI must not delete the workspace skill via the store fallthrough.
-    let Some(skill) = addressed_skill(&roots, skill_id, explicit_project)? else {
-        return Err(skill_not_found_message(skill_id, explicit_project));
+    let origin = match super::write_layer(payload, &roots, explicit_project)? {
+        Some(layer) if explicit_project.is_none() => layer,
+        _ => {
+            addressed_skill(&roots, skill_id, explicit_project)?
+                .ok_or_else(|| skill_not_found_message(skill_id, explicit_project))?
+                .origin
+        }
     };
-    reject_project_skill_write_from_agent(request, skill_id, skill.is_project_scoped())?;
-    let changed = config_skills::delete_skill(&roots, skill_id, Some(&skill.origin))?
+    reject_project_skill_write_from_agent(request, skill_id, origin.is_project())?;
+    let changed = config_skills::delete_skill(&roots, skill_id, Some(&origin))?
         .ok_or_else(|| skill_not_found_message(skill_id, explicit_project))?;
     cairn_core::config::commit_config_paths(
         std::slice::from_ref(&changed),

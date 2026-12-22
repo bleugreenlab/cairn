@@ -57,7 +57,8 @@ pub(super) async fn apply_recipe_create(
     }
 
     let roots = super::scope_roots(orch, request, explicit_project).await?;
-    let layer = super::write_layer(payload, &roots, explicit_project)?.unwrap_or(Origin::Workspace);
+    let layer =
+        super::write_layer(Some(payload), &roots, explicit_project)?.unwrap_or(Origin::Workspace);
     if recipe_file_exists(&roots, &id, &layer) {
         return Err(format!("Recipe already exists: {id}"));
     }
@@ -96,9 +97,10 @@ pub(super) async fn apply_recipe_patch(
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
     let roots = super::scope_roots(orch, request, explicit_project).await?;
-    let existing = addressed_recipe(&roots, recipe_id, explicit_project)?;
-    let target = super::write_layer(payload, &roots, explicit_project)?
-        .unwrap_or_else(|| existing.origin.clone());
+    let layer = super::write_layer(Some(payload), &roots, explicit_project)?;
+    let view = super::layer_view(&roots, layer.as_ref());
+    let existing = addressed_recipe(&view, recipe_id, explicit_project)?;
+    let target = layer.unwrap_or_else(|| existing.origin.clone());
     if let Origin::Pack { id: pack } = &target {
         return Err(library::pack_edit_refusal(
             LibraryKind::Recipe,
@@ -186,18 +188,22 @@ fn recipe_text_replacement(
 pub(super) async fn apply_recipe_delete(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
+    payload: Option<&serde_json::Value>,
     recipe_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
     let roots = super::scope_roots(orch, request, explicit_project).await?;
-    let existing = addressed_recipe(&roots, recipe_id, explicit_project)?;
-    let changed = config_recipes::delete_recipe(&roots, recipe_id, Some(&existing.origin))?
+    let origin = match super::write_layer(payload, &roots, explicit_project)? {
+        Some(layer) if explicit_project.is_none() => layer,
+        _ => addressed_recipe(&roots, recipe_id, explicit_project)?.origin,
+    };
+    let changed = config_recipes::delete_recipe(&roots, recipe_id, Some(&origin))?
         .ok_or_else(|| not_found(recipe_id, explicit_project))?;
     cairn_core::config::commit_config_paths(
         std::slice::from_ref(&changed),
         &format!("cairn: delete recipe {recipe_id}"),
     );
-    Ok(match existing.origin.pack_id() {
+    Ok(match origin.pack_id() {
         Some(pack) => format!("Removed recipe '{recipe_id}' from pack {pack}"),
         None => format!("Deleted recipe '{recipe_id}'"),
     })

@@ -108,11 +108,33 @@ pub(super) fn library_write_ack<T: cairn_config::library::LibraryItem>(
     layer: &cairn_config::library::Origin,
     item: &T,
 ) -> String {
+    if layer.is_workspace() {
+        return workspace_write_ack(ack, roots, kind, item.library_id());
+    }
     if !layer.is_project() {
         return ack;
     }
     match roots.not_in_force(kind, item) {
         Some(refusal) => format!("{ack}. Not in force: {refusal}"),
+        None => ack,
+    }
+}
+
+pub(super) fn workspace_write_ack(
+    ack: String,
+    roots: &cairn_config::library::LibraryRoots,
+    kind: cairn_config::library::LibraryKind,
+    id: &str,
+) -> String {
+    let shadowing = roots.project.as_ref().filter(|project| {
+        project.trust.is_trusted()
+            && library_plan::definition_exists(&project.definitions_root.join(kind.dir()), kind, id)
+    });
+    match shadowing {
+        Some(project) => format!(
+            "{ack} in the workspace. Project {} defines its own {kind} `{id}`, which stays in force there",
+            project.key
+        ),
         None => ack,
     }
 }
@@ -129,29 +151,63 @@ async fn scope_roots(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedLayer {
+    Workspace,
+    Project,
+}
+
+fn requested_layer(
+    payload: Option<&serde_json::Value>,
+    explicit_project: Option<&str>,
+) -> Result<Option<RequestedLayer>, String> {
+    let requested = match payload.and_then(|payload| payload.get("layer")) {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_str().map(str::trim) {
+            Some("workspace") => Some(RequestedLayer::Workspace),
+            Some("project") => Some(RequestedLayer::Project),
+            _ => {
+                return Err(format!(
+                    "payload.layer must be \"workspace\" or \"project\", not {value}"
+                ))
+            }
+        },
+    };
+    match (explicit_project, requested) {
+        (Some(project), Some(RequestedLayer::Workspace)) => Err(format!(
+            "payload.layer \"workspace\" contradicts this address: cairn://p/{project}/... names the project layer. Write the bare address (cairn://agents/ID, cairn://skills/ID, ...) to reach the workspace layer."
+        )),
+        (Some(_), _) => Ok(Some(RequestedLayer::Project)),
+        (None, requested) => Ok(requested),
+    }
+}
+
 fn write_layer(
-    payload: &serde_json::Value,
+    payload: Option<&serde_json::Value>,
     roots: &cairn_config::library::LibraryRoots,
     explicit_project: Option<&str>,
 ) -> Result<Option<cairn_config::library::Origin>, String> {
-    use cairn_config::library::Origin;
-    let project = || {
-        roots.project_origin().ok_or_else(|| {
+    match requested_layer(payload, explicit_project)? {
+        None => Ok(None),
+        Some(RequestedLayer::Workspace) => Ok(Some(cairn_config::library::Origin::Workspace)),
+        Some(RequestedLayer::Project) => roots.project_origin().map(Some).ok_or_else(|| {
             "layer \"project\" needs a project: write from a run in one, or address cairn://p/<key>/..."
                 .to_string()
-        })
-    };
-    if explicit_project.is_some() {
-        return project().map(Some);
+        }),
     }
-    match payload_trimmed_non_empty_str(payload, "layer", &[]) {
-        None => Ok(None),
-        Some("workspace") => Ok(Some(Origin::Workspace)),
-        Some("project") => project().map(Some),
-        Some(other) => Err(format!(
-            "payload.layer must be \"workspace\" or \"project\", not \"{other}\""
-        )),
+}
+
+// WHY: a workspace patch must start from the workspace's own definition or the pack's;
+// resolving with the project in front would copy project content into the workspace.
+fn layer_view(
+    roots: &cairn_config::library::LibraryRoots,
+    layer: Option<&cairn_config::library::Origin>,
+) -> cairn_config::library::LibraryRoots {
+    let mut view = roots.clone();
+    if layer.is_some_and(cairn_config::library::Origin::is_workspace) {
+        view.project = None;
     }
+    view
 }
 
 pub(super) async fn target_resource_for_request(

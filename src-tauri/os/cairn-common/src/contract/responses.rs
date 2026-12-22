@@ -1,4 +1,6 @@
-use super::specs::{DELETE_REASON, DESCRIPTION, NO_CROSS_ACTIONS, NO_PROJECTIONS, NO_RELATED};
+use super::specs::{
+    DELETE_REASON, DESCRIPTION, LIBRARY_LAYER, NO_CROSS_ACTIONS, NO_PROJECTIONS, NO_RELATED,
+};
 use super::types::*;
 use cairn_uri::ResourceKind;
 
@@ -37,10 +39,10 @@ const EXAMPLES: KeySpec = KeySpec::new(
 const NONE: &[MutationSpec] = &[];
 
 const fn collection(kind: ResourceKind, uri: &'static str, name: &'static str) -> ResourceContract {
-    ResourceContract { kind, uri_template: uri, name, description: "Named one-shot model completion definitions", read_projections: NO_PROJECTIONS, related: NO_RELATED, cross_actions: NO_CROSS_ACTIONS, mutations: &[MutationSpec { mode: ChangeMode::Create, required: &[NAME, DESCRIPTION, PROMPT], optional: &[MODELS, OPTIONS, VARIABLES, OUTPUT, TIMEOUT, EXAMPLES], authority: Authority::Anyone, label: "create response", example: "write({changes:[{target:\"cairn://responses\",mode:\"create\",payload:{name:\"...\",description:\"...\",prompt:\"...\"}}]})" }] }
+    ResourceContract { kind, uri_template: uri, name, description: "Named one-shot model completion definitions", read_projections: NO_PROJECTIONS, related: NO_RELATED, cross_actions: NO_CROSS_ACTIONS, mutations: &[MutationSpec { mode: ChangeMode::Create, required: &[NAME, DESCRIPTION, PROMPT], optional: &[MODELS, OPTIONS, VARIABLES, OUTPUT, TIMEOUT, EXAMPLES, LIBRARY_LAYER], authority: Authority::Anyone, label: "create response", example: "write({changes:[{target:\"cairn://responses\",mode:\"create\",payload:{name:\"...\",description:\"...\",prompt:\"...\"}}]})" }] }
 }
 const fn member(kind: ResourceKind, uri: &'static str, name: &'static str) -> ResourceContract {
-    ResourceContract { kind, uri_template: uri, name, description: "A named one-shot model completion definition", read_projections: NO_PROJECTIONS, related: NO_RELATED, cross_actions: NO_CROSS_ACTIONS, mutations: &[MutationSpec { mode: ChangeMode::Patch, required: &[], optional: &[NAME, DESCRIPTION, PROMPT, MODELS, OPTIONS, VARIABLES, OUTPUT, TIMEOUT, EXAMPLES], authority: Authority::Anyone, label: "patch response", example: "write({changes:[{target:\"cairn://responses/ID\",mode:\"patch\",payload:{prompt:\"...\"}}]})" }, MutationSpec { mode: ChangeMode::Delete, required: &[], optional: &[DELETE_REASON], authority: Authority::Anyone, label: "delete response", example: "write({changes:[{target:\"cairn://responses/ID\",mode:\"delete\"}]})" }] }
+    ResourceContract { kind, uri_template: uri, name, description: "A named one-shot model completion definition", read_projections: NO_PROJECTIONS, related: NO_RELATED, cross_actions: NO_CROSS_ACTIONS, mutations: &[MutationSpec { mode: ChangeMode::Patch, required: &[], optional: &[NAME, DESCRIPTION, PROMPT, MODELS, OPTIONS, VARIABLES, OUTPUT, TIMEOUT, EXAMPLES, LIBRARY_LAYER], authority: Authority::Anyone, label: "patch response", example: "write({changes:[{target:\"cairn://responses/ID\",mode:\"patch\",payload:{prompt:\"...\"}}]})" }, MutationSpec { mode: ChangeMode::Delete, required: &[], optional: &[DELETE_REASON, LIBRARY_LAYER], authority: Authority::Anyone, label: "delete response", example: "write({changes:[{target:\"cairn://responses/ID\",mode:\"delete\"}]})" }] }
 }
 const fn readonly(
     kind: ResourceKind,
