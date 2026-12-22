@@ -54,8 +54,7 @@ Prefer these over local style or naming feedback.
 For every added or edited `// WHY:` comment, ask: could an agent deduce
 this by reading the code? If yes, report a finding. Narration, restated
 identifiers, and history do not belong in comments. Flag added doc comments
-outside clap, schemars, and exported `@cairn/sdk` API, and added comments
-that rely on a grandfathered slice: the ceiling catches counts, not substitutions.
+outside clap, schemars, and exported `@cairn/sdk` API.
 
 ## Standard
 
