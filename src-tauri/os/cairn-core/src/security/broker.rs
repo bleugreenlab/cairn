@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::config::mcp_servers::McpServerConfig;
 
-use super::registry::registry;
+use super::registry::{registry, SecretGuard};
 use super::secret::{BrokeredSecret, SecretCategory, SecretId, SecretMaterial};
 
 fn workspace_id() -> String {
@@ -67,6 +67,13 @@ pub enum CredentialSource {
         name: String,
         field: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LeasedValueEnds {
+    WithItsLease,
+    AtProviderExpiry,
+    Unknown,
 }
 
 const GITHUB_PROVIDER: &str = "github";
@@ -165,6 +172,26 @@ impl CredentialSource {
         })
     }
 
+    pub(super) fn leased_value_ends(&self) -> LeasedValueEnds {
+        match self {
+            Self::RunMcpBearer { .. } | Self::CodexPoolMcpBearer { .. } => {
+                LeasedValueEnds::WithItsLease
+            }
+            // WHY: GitHub honours these until their own expiry, whatever this process revokes.
+            Self::GitHubApp { .. } | Self::GitHubInstallation { .. } => {
+                LeasedValueEnds::AtProviderExpiry
+            }
+            Self::McpVar { .. }
+            | Self::McpOAuth { .. }
+            | Self::WebProvider { .. }
+            | Self::PackCredential { .. }
+            | Self::PackOAuth { .. }
+            | Self::ModelBackend { .. }
+            | Self::AccountDevice
+            | Self::SecretSlot { .. } => LeasedValueEnds::Unknown,
+        }
+    }
+
     fn category(&self) -> SecretCategory {
         match self {
             Self::McpVar { .. } => SecretCategory::ConfiguredMcp,
@@ -211,10 +238,18 @@ pub(super) fn register(
     purpose: &str,
     value: String,
 ) -> Result<SecretId, Unregistered> {
-    let secret_id = source.secret_id();
-    if declared == Declared::Configuration {
-        return Ok(secret_id);
+    if declared == Declared::Secret {
+        hold(source, purpose, value)?.retain_for_process();
     }
+    Ok(source.secret_id())
+}
+
+pub(super) fn hold(
+    source: &CredentialSource,
+    purpose: &str,
+    value: String,
+) -> Result<SecretGuard<'static>, Unregistered> {
+    let secret_id = source.secret_id();
     let scope = source.scope();
     debug_assert_eq!(
         scope.action,
@@ -222,21 +257,17 @@ pub(super) fn register(
         "the broker resolves credentials for use; reveal is not an authority it can mint"
     );
     let provenance = format!("{} ({purpose})", scope.shorthand());
-    match registry().register(
-        secret_id.clone(),
-        source.category(),
-        provenance,
-        SecretMaterial::from_string(value),
-    ) {
-        Ok(guard) => {
-            guard.retain_for_process();
-            Ok(secret_id)
-        }
-        Err(error) => Err(Unregistered {
+    registry()
+        .register(
+            secret_id.clone(),
+            source.category(),
+            provenance,
+            SecretMaterial::from_string(value),
+        )
+        .map_err(|error| Unregistered {
             id: secret_id,
             error: error.to_string(),
-        }),
-    }
+        })
 }
 
 pub(super) struct Unregistered {

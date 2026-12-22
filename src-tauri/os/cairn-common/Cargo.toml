@@ -35,8 +35,7 @@ tokio = { version = "1", features = ["fs", "net", "process", "rt", "time"] }
 # The executor link's keepalive and TCP_USER_TIMEOUT (`link_transport`); `all`
 # is what exposes the keepalive probe count and the user timeout.
 socket2 = { version = "0.6", features = ["all"] }
-# Scrubbing borrows each needle rather than owning it, so scanning never makes
-# a second, un-zeroized copy of a registered credential.
+# Finding line ends in a line-framed stream (`security::stream`).
 memchr = "2"
 # Per-file copy-on-write clones (FICLONE, clonefile, ReFS block cloning) for
 # `cow::clone_tree`, strictly: its `reflink` never falls back to a byte copy.

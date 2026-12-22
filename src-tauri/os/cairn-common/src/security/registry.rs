@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use zeroize::Zeroizing;
 
-use super::secret::{is_scrubbable_bytes, MatchRule, SecretCategory, SecretId, SecretMaterial};
+use super::secret::{
+    is_scrubbable_bytes, MatchRule, SecretCategory, SecretId, SecretMaterial, MIN_REGISTERABLE_LEN,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum RegistrationRefused {
@@ -31,8 +33,57 @@ struct Needle {
     bytes: Zeroizing<Vec<u8>>,
 }
 
+const PREFIX_LEN: usize = 8;
+
+// WHY: every derived form is at least as long as the value it spells, and a shorter
+// value is refused, so every needle has a whole prefix to look up.
+const _: () = assert!(PREFIX_LEN <= MIN_REGISTERABLE_LEN);
+
+struct PrefixFilter {
+    bits: Vec<u64>,
+    shift: u32,
+}
+
+impl PrefixFilter {
+    const BITS_PER_NEEDLE: usize = 64;
+    const MIN_BITS: usize = 4096;
+
+    fn new(needles: &[Needle]) -> Self {
+        let size = (needles.len() * Self::BITS_PER_NEEDLE)
+            .next_power_of_two()
+            .max(Self::MIN_BITS);
+        let mut filter = Self {
+            bits: vec![0; size / 64],
+            shift: u64::BITS - size.trailing_zeros(),
+        };
+        for needle in needles {
+            let slot = filter.slot(needle.prefix());
+            filter.bits[slot / 64] |= 1 << (slot % 64);
+        }
+        filter
+    }
+
+    fn slot(&self, prefix: &[u8]) -> usize {
+        let mut bytes = [0u8; PREFIX_LEN];
+        bytes.copy_from_slice(prefix);
+        (u64::from_le_bytes(bytes).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> self.shift) as usize
+    }
+
+    fn may_start(&self, prefix: &[u8]) -> bool {
+        let slot = self.slot(prefix);
+        self.bits[slot / 64] & (1 << (slot % 64)) != 0
+    }
+}
+
+impl Needle {
+    fn prefix(&self) -> &[u8] {
+        &self.bytes[..PREFIX_LEN]
+    }
+}
+
 pub struct RegistrySnapshot {
     needles: Vec<Needle>,
+    prefixes: PrefixFilter,
     max_len: usize,
     alphabet: ByteSet,
 }
@@ -56,13 +107,12 @@ impl ByteSet {
 
 impl RegistrySnapshot {
     fn from_needles(mut needles: Vec<Needle>) -> Self {
-        needles.sort_by(|a, b| {
-            b.bytes
-                .len()
-                .cmp(&a.bytes.len())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let max_len = needles.first().map_or(0, |needle| needle.bytes.len());
+        needles.sort_unstable_by(|a, b| a.bytes.cmp(&b.bytes).then_with(|| a.id.cmp(&b.id)));
+        let max_len = needles
+            .iter()
+            .map(|needle| needle.bytes.len())
+            .max()
+            .unwrap_or(0);
         let mut alphabet = ByteSet::empty();
         for needle in &needles {
             for byte in needle.bytes.iter() {
@@ -70,6 +120,7 @@ impl RegistrySnapshot {
             }
         }
         Self {
+            prefixes: PrefixFilter::new(&needles),
             needles,
             max_len,
             alphabet,
@@ -77,11 +128,16 @@ impl RegistrySnapshot {
     }
 
     fn empty() -> Self {
-        Self {
-            needles: Vec::new(),
-            max_len: 0,
-            alphabet: ByteSet::empty(),
-        }
+        Self::from_needles(Vec::new())
+    }
+
+    fn starting_with<'a>(&'a self, prefix: &'a [u8]) -> impl Iterator<Item = &'a Needle> {
+        let first = self
+            .needles
+            .partition_point(|needle| needle.prefix() < prefix);
+        self.needles[first..]
+            .iter()
+            .take_while(move |needle| needle.prefix() == prefix)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -99,17 +155,26 @@ impl RegistrySnapshot {
         if !self.alphabet.contains(*last) {
             return 0;
         }
-        let mut longest = 0;
-        for needle in &self.needles {
-            let limit = cap.min(needle.bytes.len().saturating_sub(1)).min(buf.len());
-            for length in (longest + 1..=limit).rev() {
-                if buf[buf.len() - length..] == needle.bytes[..length] {
-                    longest = length;
-                    break;
-                }
-            }
+        let limit = cap.min(self.max_len.saturating_sub(1)).min(buf.len());
+        (1..=limit)
+            .rev()
+            .find(|length| self.starts_a_longer_needle(&buf[buf.len() - length..]))
+            .unwrap_or(0)
+    }
+
+    fn starts_a_longer_needle(&self, text: &[u8]) -> bool {
+        if text
+            .get(..PREFIX_LEN)
+            .is_some_and(|prefix| !self.prefixes.may_start(prefix))
+        {
+            return false;
         }
-        longest
+        let next = self
+            .needles
+            .partition_point(|needle| needle.bytes.as_slice() <= text);
+        self.needles
+            .get(next)
+            .is_some_and(|needle| needle.bytes.starts_with(text))
     }
 
     pub fn scrub_bytes(&self, buf: &[u8], found: &mut Detections) -> Option<Vec<u8>> {
@@ -118,18 +183,14 @@ impl RegistrySnapshot {
         }
 
         let mut spans: Vec<(usize, usize, &Needle)> = Vec::new();
-        for needle in &self.needles {
-            let len = needle.bytes.len();
-            let mut from = 0usize;
-            while from + len <= buf.len() {
-                let Some(offset) = memchr::memmem::find(&buf[from..], &needle.bytes) else {
-                    break;
-                };
-                let at = from + offset;
-                spans.push((at, at + len, needle));
-                // WHY: `at + 1`: a needle with an internal period can match itself overlapping,
-                // and both matches must join one covered span.
-                from = at + 1;
+        for (at, prefix) in buf.windows(PREFIX_LEN).enumerate() {
+            if !self.prefixes.may_start(prefix) {
+                continue;
+            }
+            for needle in self.starting_with(prefix) {
+                if buf[at..].starts_with(&needle.bytes) {
+                    spans.push((at, at + needle.bytes.len(), needle));
+                }
             }
         }
         if spans.is_empty() {
@@ -362,17 +423,19 @@ impl SecretRegistry {
         let Some(entry) = entries.get_mut(id) else {
             return;
         };
-        if let Some(index) = entry
+        let Some(index) = entry
             .values
             .iter()
             .position(|held| held.generation == generation)
-        {
-            let held = &mut entry.values[index];
-            held.holders = held.holders.saturating_sub(1);
-            if held.holders == 0 {
-                entry.values.remove(index);
-            }
+        else {
+            return;
+        };
+        let held = &mut entry.values[index];
+        held.holders = held.holders.saturating_sub(1);
+        if held.holders > 0 {
+            return;
         }
+        entry.values.remove(index);
         if entry.values.is_empty() {
             entries.remove(id);
         }
@@ -718,6 +781,145 @@ mod tests {
         drop(a2);
         assert!(registry.is_empty());
         assert!(registry.metadata().is_empty());
+    }
+
+    struct Draw(u64);
+
+    impl Draw {
+        fn below(&mut self, bound: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % bound
+        }
+    }
+
+    fn scrub_by_searching_every_form(
+        snapshot: &RegistrySnapshot,
+        buf: &[u8],
+    ) -> (Option<Vec<u8>>, usize) {
+        let mut spans = Vec::new();
+        for needle in &snapshot.needles {
+            for at in 0..buf.len() {
+                if buf[at..].starts_with(&needle.bytes) {
+                    spans.push((at, at + needle.bytes.len()));
+                }
+            }
+        }
+        if spans.is_empty() {
+            return (None, 0);
+        }
+        spans.sort_unstable();
+        let mut joined: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in &spans {
+            match joined.last_mut() {
+                Some((_, close)) if start < close => *close = (*close).max(*end),
+                _ => joined.push((*start, *end)),
+            }
+        }
+        let mut out = Vec::new();
+        let mut emitted = 0;
+        for (start, end) in joined {
+            out.extend_from_slice(&buf[emitted..start]);
+            out.extend_from_slice(super::super::REDACTION_MARKER_BYTES);
+            emitted = end;
+        }
+        out.extend_from_slice(&buf[emitted..]);
+        (Some(out), spans.len())
+    }
+
+    fn suffix_by_trying_every_form(snapshot: &RegistrySnapshot, buf: &[u8], cap: usize) -> usize {
+        snapshot
+            .needles
+            .iter()
+            .flat_map(|needle| {
+                (1..needle.bytes.len())
+                    .filter(|length| *length <= cap && buf.ends_with(&needle.bytes[..*length]))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn the_indexed_match_agrees_with_searching_every_form() {
+        const ALPHABET: &[u8] = b"abcde/\\\"\n";
+        let mut draw = Draw(7);
+        let mut redacted = 0;
+        let mut withheld = 0;
+        for _ in 0..40 {
+            let registry = local();
+            let stem: Vec<u8> = (0..14)
+                .map(|_| ALPHABET[draw.below(ALPHABET.len())])
+                .collect();
+            for index in 0..12 {
+                let mut value = stem[draw.below(10)..].to_vec();
+                let length = 12 + draw.below(14);
+                while value.len() < length {
+                    value.push(ALPHABET[draw.below(ALPHABET.len())]);
+                }
+                if let Ok(guard) = registry.register(
+                    SecretId::new(format!("s-{index}")),
+                    SecretCategory::ConfiguredMcp,
+                    "test",
+                    SecretMaterial::from_bytes(&value),
+                ) {
+                    guard.retain_for_process();
+                }
+            }
+            let snapshot = registry.snapshot();
+            for _ in 0..40 {
+                let mut text = Vec::new();
+                for _ in 0..6 {
+                    let needle = &snapshot.needles[draw.below(snapshot.needles.len())].bytes;
+                    let start = draw.below(4) * draw.below(needle.len()) / 3;
+                    let end = match draw.below(2) {
+                        0 => needle.len(),
+                        _ => start + draw.below(needle.len() - start + 1),
+                    };
+                    text.extend_from_slice(&needle[start..end]);
+                    if draw.below(2) == 0 {
+                        text.push(b' ');
+                    }
+                }
+                let mut found = Detections::new();
+                let scrubbed = snapshot.scrub_bytes(&text, &mut found);
+                let matches = found.entries().iter().map(|entry| entry.count).sum();
+                redacted += usize::from(scrubbed.is_some());
+                assert_eq!(
+                    (scrubbed, matches),
+                    scrub_by_searching_every_form(&snapshot, &text)
+                );
+                for cap in [5, 64] {
+                    let length = snapshot.unsettled_suffix_len(&text, cap);
+                    withheld += usize::from(length > 0);
+                    assert_eq!(length, suffix_by_trying_every_form(&snapshot, &text, cap));
+                }
+            }
+        }
+        assert!(redacted > 500 && withheld > 500, "{redacted} {withheld}");
+    }
+
+    #[test]
+    fn a_release_that_leaves_the_value_held_does_not_rebuild_the_snapshot() {
+        let registry = local();
+        let hold = || {
+            registry
+                .register(
+                    SecretId::new("held-twice"),
+                    SecretCategory::ProviderKey,
+                    "test",
+                    material("wJalrXUtnFEMIK7MDENGbPxRfiCY"),
+                )
+                .unwrap()
+        };
+        let first = hold();
+        let second = hold();
+        let before = registry.snapshot();
+        drop(first);
+        assert!(Arc::ptr_eq(&before, &registry.snapshot()));
+        drop(second);
+        assert!(registry.is_empty());
     }
 
     #[test]

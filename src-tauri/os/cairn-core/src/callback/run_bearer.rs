@@ -823,6 +823,29 @@ mod tests {
     }
 
     #[test]
+    fn finished_runs_leave_no_bearer_in_the_scrub_registry() {
+        let book = RunBearerBook::default();
+        let registered = || {
+            cairn_common::security::registry()
+                .metadata()
+                .into_iter()
+                .filter(|secret| secret.id.as_str().starts_with("run-mcp-bearer:run-churn-"))
+                .count()
+        };
+        let runs: Vec<String> = (0..20).map(|index| format!("run-churn-{index}")).collect();
+        for run in &runs {
+            book.mint(run, NODE, local()).unwrap();
+        }
+        assert_eq!(registered(), 20, "a live run's bearer is scrubbed");
+        for run in &runs[1..] {
+            book.revoke_run(run, "finalized (exited)");
+        }
+        assert_eq!(registered(), 1);
+        book.revoke_run(&runs[0], "finalized (exited)");
+        assert_eq!(registered(), 0);
+    }
+
+    #[test]
     fn a_run_revoked_before_a_mint_refuses_it() {
         let book = RunBearerBook::default();
         assert_eq!(book.revoke_run("run-empty", "finalized (exited)"), 0);

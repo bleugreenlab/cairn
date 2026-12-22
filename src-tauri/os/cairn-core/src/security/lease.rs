@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use super::broker::CredentialSource;
-use super::registry::registry;
+use super::broker::{CredentialSource, LeasedValueEnds};
+use super::registry::{registry, SecretGuard};
 use super::secret::SecretId;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -48,6 +48,46 @@ struct LeaseState {
     issued_at: i64,
     expires_at: i64,
     material: RwLock<Option<Zeroizing<String>>>,
+    value_ends: LeasedValueEnds,
+    registration: Mutex<Option<SecretGuard<'static>>>,
+}
+
+// WHY: a provider's clock may run behind this one, and it honours the value until its own expiry.
+const PROVIDER_CLOCK_GRACE_SECS: i64 = 60;
+
+impl LeaseState {
+    fn take_material(&self) -> bool {
+        self.material
+            .write()
+            .expect("lease material lock poisoned")
+            .take()
+            .is_some()
+    }
+
+    // WHY: the material goes first. A bearer is verified against it, so a token that is no
+    // longer scrubbed is one that can no longer be accepted, even if the clock steps back.
+    fn retire(&self) -> bool {
+        let taken = self.take_material();
+        self.registration
+            .lock()
+            .expect("lease registration lock poisoned")
+            .take();
+        taken
+    }
+
+    fn revoke(&self) -> bool {
+        match self.value_ends {
+            LeasedValueEnds::WithItsLease => self.retire(),
+            LeasedValueEnds::AtProviderExpiry | LeasedValueEnds::Unknown => self.take_material(),
+        }
+    }
+
+    fn ended(&self, at: i64) -> bool {
+        match self.value_ends {
+            LeasedValueEnds::AtProviderExpiry => self.expires_at + PROVIDER_CLOCK_GRACE_SECS <= at,
+            LeasedValueEnds::WithItsLease | LeasedValueEnds::Unknown => !is_live(self, at),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -101,27 +141,22 @@ impl CredentialLease {
             .material
             .read()
             .expect("lease material lock poisoned");
-        if guard.is_none() {
-            return Err(LeaseDenied::Revoked {
-                lease: self.0.id.clone(),
-            });
-        }
         if self.0.expires_at <= now {
             return Err(LeaseDenied::Expired {
                 lease: self.0.id.clone(),
                 expired_at: self.0.expires_at,
             });
         }
+        if guard.is_none() {
+            return Err(LeaseDenied::Revoked {
+                lease: self.0.id.clone(),
+            });
+        }
         Ok(Presented { guard })
     }
 
     pub fn revoke(&self) -> bool {
-        self.0
-            .material
-            .write()
-            .expect("lease material lock poisoned")
-            .take()
-            .is_some()
+        self.0.revoke()
     }
 }
 
@@ -185,13 +220,17 @@ impl LeaseBook {
     }
 
     pub fn issue(&self, terms: LeaseTerms<'_>, material: String) -> CredentialLease {
-        let secret_id = super::broker::register(
-            terms.source,
-            super::broker::Declared::Secret,
-            terms.purpose,
-            material.clone(),
-        )
-        .unwrap_or_else(super::broker::Unregistered::logged);
+        let value_ends = terms.source.leased_value_ends();
+        let held = super::broker::hold(terms.source, terms.purpose, material.clone());
+        let (secret_id, registration) = match held {
+            Ok(guard) if value_ends == LeasedValueEnds::Unknown => {
+                let id = guard.id().clone();
+                guard.retain_for_process();
+                (id, None)
+            }
+            Ok(guard) => (guard.id().clone(), Some(guard)),
+            Err(refused) => (refused.logged(), None),
+        };
         registry().set_expiry(&secret_id, Some(terms.expires_at));
 
         let id = LeaseId(format!(
@@ -206,9 +245,18 @@ impl LeaseBook {
             issued_at: now(),
             expires_at: terms.expires_at,
             material: RwLock::new(Some(Zeroizing::new(material))),
+            value_ends,
+            registration: Mutex::new(registration),
         });
         let mut leases = self.leases.lock().expect("lease book poisoned");
-        leases.retain(|_, state| is_live(state, now()));
+        let at = now();
+        leases.retain(|_, state| {
+            let ended = state.ended(at);
+            if ended {
+                state.retire();
+            }
+            !ended
+        });
         leases.insert(id, state.clone());
         CredentialLease(state)
     }
@@ -444,6 +492,143 @@ mod tests {
                 .is_none(),
             "reuse must not cross audiences"
         );
+    }
+
+    fn is_scrubbed(value: &str) -> bool {
+        registry()
+            .snapshot()
+            .scrub_str(value, &mut cairn_common::security::Detections::new())
+            .is_some()
+    }
+
+    fn issue_from(
+        book: &LeaseBook,
+        source: &CredentialSource,
+        expires_at: i64,
+        material: &str,
+    ) -> CredentialLease {
+        book.issue(
+            LeaseTerms {
+                source,
+                audience: LeaseAudience::process("lifetime-test"),
+                expires_at,
+                purpose: "lease test",
+            },
+            material.to_string(),
+        )
+    }
+
+    fn run_bearer(run_id: &str) -> CredentialSource {
+        CredentialSource::RunMcpBearer {
+            run_id: run_id.to_string(),
+            node_uri: "cairn://p/CAIRN/1/1/builder".to_string(),
+            serial: 0,
+        }
+    }
+
+    const SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+
+    #[test]
+    fn a_revoked_bearer_stays_scrubbed_until_it_can_no_longer_be_presented() {
+        let book = LeaseBook::new();
+        let value = "bearer-Rv41Kq83Zt07Wm";
+        let lease = issue_from(&book, &run_bearer("revoke-order"), now() + 600, value);
+        let presented = lease.present(lease.audience()).expect("a live lease");
+
+        std::thread::scope(|scope| {
+            let revoking = scope.spawn(|| lease.revoke());
+            std::thread::sleep(SETTLE);
+            assert!(!revoking.is_finished());
+            assert!(is_scrubbed(value), "a presentable token must be registered");
+            drop(presented);
+            assert!(revoking.join().unwrap());
+        });
+        assert!(lease.present(lease.audience()).is_err());
+        assert!(!is_scrubbed(value));
+    }
+
+    #[test]
+    fn an_expired_bearer_stays_scrubbed_until_it_can_no_longer_be_presented() {
+        let book = LeaseBook::new();
+        let value = "bearer-Xp58Jd26Ny94Bc";
+        let earlier = now() - 10;
+        let lease = issue_from(&book, &run_bearer("expiry-order"), now() - 1, value);
+        let presented = lease
+            .present_at(lease.audience(), earlier)
+            .expect("a lease is presentable before its deadline");
+
+        std::thread::scope(|scope| {
+            let sweeping = scope.spawn(|| {
+                issue_from(
+                    &book,
+                    &run_bearer("expiry-sweeper"),
+                    now() + 600,
+                    "bearer-Lh19Vf73Gs60Qa",
+                )
+            });
+            std::thread::sleep(SETTLE);
+            assert!(!sweeping.is_finished());
+            assert!(is_scrubbed(value), "a presentable token must be registered");
+            drop(presented);
+            sweeping.join().expect("the sweep finishes");
+        });
+        assert!(
+            lease.present_at(lease.audience(), earlier).is_err(),
+            "a clock that steps back must not revive a token that is no longer scrubbed"
+        );
+        assert!(!is_scrubbed(value));
+        assert!(matches!(
+            lease.present(lease.audience()),
+            Err(LeaseDenied::Expired { .. })
+        ));
+    }
+
+    #[test]
+    fn a_provider_token_stays_scrubbed_until_its_provider_stops_honouring_it() {
+        let book = LeaseBook::new();
+        let revoked = "ghs-Tk62Wb05Rm38Ye";
+        let in_grace = "ghs-Pn27Cx81Hv46Du";
+        let dead = "ghs-Fz93Lg14Jq70So";
+        let lease = issue(&book, LeaseAudience::process("a"), now() + 600, revoked);
+        assert!(lease.revoke());
+        assert!(lease.present(lease.audience()).is_err());
+        drop(lease);
+        issue(&book, LeaseAudience::process("b"), now() - 1, in_grace);
+        issue(
+            &book,
+            LeaseAudience::process("c"),
+            now() - PROVIDER_CLOCK_GRACE_SECS - 1,
+            dead,
+        );
+        assert!(is_scrubbed(dead));
+
+        issue(
+            &book,
+            LeaseAudience::process("d"),
+            now() + 600,
+            "ghs-Mw50Ek39Uc82Ir",
+        );
+        assert!(is_scrubbed(revoked));
+        assert!(is_scrubbed(in_grace));
+        assert!(!is_scrubbed(dead));
+    }
+
+    #[test]
+    fn a_model_key_stays_scrubbed_after_its_lease_ends() {
+        let book = LeaseBook::new();
+        let value = "sk-Oa74Yn18Xe53Kj";
+        let source = CredentialSource::ModelBackend {
+            provider: "lifetime-test".to_string(),
+            account_id: "account".to_string(),
+        };
+        issue_from(&book, &source, now() - 1, value).revoke();
+        issue_from(
+            &book,
+            &run_bearer("model-sweeper"),
+            now() + 600,
+            "bearer-Ub36Sd92Cw47Tf",
+        );
+        assert!(is_scrubbed(value));
     }
 
     #[test]

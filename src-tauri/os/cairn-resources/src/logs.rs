@@ -2,7 +2,9 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cairn_common::query::{QueryParam, GREP_MODIFIER_KEYS};
 use cairn_common::security::{Detections, RegistrySnapshot};
@@ -21,6 +23,8 @@ const LOGS_TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
 const LOGS_MAX_ENTRIES: usize = 2_000;
 
 const LOGS_SCAN_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+const LOGS_SCAN_BUDGET_TIME: Duration = Duration::from_secs(60);
 
 // WHY: concurrent writers interleave lines; the largest measured inversion in a
 // 2 M-line day was 0.652 s.
@@ -295,11 +299,43 @@ pub(crate) async fn read_logs_body(
     let limits = ReadLimits::for_request(request);
     let params = params.to_vec();
     let scrub = cairn_common::security::registry().snapshot();
-    tokio::task::spawn_blocking(move || {
-        logs_body(&dir, &query, &params, ScanLimits::for_read(limits), &scrub)
+    cancellable_scan(move |cancelled| {
+        logs_body(
+            &dir,
+            &query,
+            &params,
+            ScanLimits::for_read(limits),
+            &scrub,
+            cancelled,
+        )
     })
     .await
     .map_err(|error| format!("Log read failed: {error}"))?
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+// WHY: aborting a read drops this future, but `spawn_blocking` work runs on, so the drop is
+// what tells the scan to stop.
+async fn cancellable_scan<T: Send + 'static>(
+    scan: impl FnOnce(&Arc<AtomicBool>) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+    tokio::task::spawn_blocking(move || scan(&cancelled)).await
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(io::Error::other("the log read was cancelled"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn grep_logs(
@@ -329,8 +365,16 @@ async fn grep_logs_inner(
     let params = params.to_vec();
     let payload = payload.clone();
     let scrub = cairn_common::security::registry().snapshot();
-    tokio::task::spawn_blocking(move || {
-        grep_logs_window(&dir, &query, &params, &payload, ScanLimits::grep(), &scrub)
+    cancellable_scan(move |cancelled| {
+        grep_logs_window(
+            &dir,
+            &query,
+            &params,
+            &payload,
+            ScanLimits::grep(),
+            &scrub,
+            cancelled,
+        )
     })
     .await
     .map_err(|error| format!("Log grep failed: {error}"))?
@@ -339,23 +383,48 @@ async fn grep_logs_inner(
 #[derive(Debug, Clone, Copy)]
 struct ScanLimits {
     bytes: u64,
+    time: Duration,
     entries: Option<usize>,
 }
 
 impl ScanLimits {
     fn for_read(limits: ReadLimits) -> Self {
         Self {
-            bytes: LOGS_SCAN_BUDGET_BYTES,
             entries: (limits == ReadLimits::Paged).then_some(LOGS_MAX_ENTRIES),
+            ..Self::grep()
         }
     }
 
     fn grep() -> Self {
         Self {
             bytes: LOGS_SCAN_BUDGET_BYTES,
+            time: LOGS_SCAN_BUDGET_TIME,
             entries: None,
         }
     }
+
+    fn describe(&self, bound: ScanBound) -> String {
+        match bound {
+            ScanBound::Bytes => format!(
+                "the read scanned its {} MiB budget",
+                self.bytes / (1024 * 1024)
+            ),
+            ScanBound::Time => {
+                format!("the read reached its {} s time bound", self.time.as_secs())
+            }
+            ScanBound::Entries => format!(
+                "a read returns at most {} entries",
+                self.entries.unwrap_or(LOGS_MAX_ENTRIES)
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanBound {
+    Bytes,
+    Time,
+    Entries,
 }
 
 fn logs_body(
@@ -364,6 +433,7 @@ fn logs_body(
     params: &[QueryParam],
     scan: ScanLimits,
     scrub: &Arc<RegistrySnapshot>,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     if !dir.exists() {
         return Ok(format!(
@@ -372,13 +442,13 @@ fn logs_body(
         ));
     }
     if !query.windowed() {
-        return tail_body(dir, query, scan, scrub);
+        return tail_body(dir, query, scan, scrub, cancelled);
     }
     let plan = plan_window(dir, query)?;
     if plan.is_empty() {
         return Ok(no_files_message(dir, query));
     }
-    let mut stream = WindowStream::new(&plan, scan, Arc::clone(scrub));
+    let mut stream = WindowStream::new(&plan, scan, Arc::clone(scrub), Arc::clone(cancelled));
     let mut lines = Vec::new();
     while let Some(entry) = stream.next_entry().map_err(|error| error.to_string())? {
         lines.push(entry);
@@ -403,6 +473,7 @@ fn grep_logs_window(
     payload: &GrepPayload,
     scan: ScanLimits,
     scrub: &Arc<RegistrySnapshot>,
+    cancelled: &Arc<AtomicBool>,
 ) -> Result<GrepWindow, String> {
     if payload.line_window.is_some() {
         return Err("offset/limit beside grep choose lines of a rendered body, and a log grep streams its window instead: narrow it with since= and until=".to_string());
@@ -417,7 +488,7 @@ fn grep_logs_window(
     if plan.is_empty() {
         return Err(no_files_message(dir, query));
     }
-    let stream = WindowStream::new(&plan, scan, Arc::clone(scrub));
+    let stream = WindowStream::new(&plan, scan, Arc::clone(scrub), Arc::clone(cancelled));
     let mut reader = EntryReader::new(stream);
     let mut window = grep_reader(&mut reader, payload)?;
     if let Some(error) = reader.error.take() {
@@ -522,6 +593,7 @@ fn tail_body(
     query: &LogsQuery,
     scan: ScanLimits,
     scrub: &RegistrySnapshot,
+    cancelled: &AtomicBool,
 ) -> Result<String, String> {
     let date = query
         .date
@@ -558,6 +630,7 @@ fn tail_body(
                 ));
             }
             for line in &lines {
+                check_cancelled(cancelled).map_err(|error| error.to_string())?;
                 let Some(entry) = render_log_entry(line) else {
                     continue;
                 };
@@ -913,13 +986,27 @@ struct WindowStream {
     scanned: u64,
     accepted: usize,
     first_entry: Option<DateTime<Utc>>,
-    cut: Option<DateTime<Utc>>,
+    cut: Option<Cut>,
+    unstamped_skipped: usize,
     scrub: Arc<RegistrySnapshot>,
     tagged: bool,
+    started: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    at: DateTime<Utc>,
+    bound: ScanBound,
 }
 
 impl WindowStream {
-    fn new(plan: &WindowPlan, scan: ScanLimits, scrub: Arc<RegistrySnapshot>) -> Self {
+    fn new(
+        plan: &WindowPlan,
+        scan: ScanLimits,
+        scrub: Arc<RegistrySnapshot>,
+        cancelled: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             sources: plan
                 .sources
@@ -942,9 +1029,38 @@ impl WindowStream {
             accepted: 0,
             first_entry: None,
             cut: None,
+            unstamped_skipped: 0,
             scrub,
             tagged: plan.sources.len() > 1,
+            started: Instant::now(),
+            cancelled,
         }
+    }
+
+    fn spent_work_bound(&self) -> Option<ScanBound> {
+        if self.scanned > self.scan.bytes {
+            Some(ScanBound::Bytes)
+        } else if self.started.elapsed() >= self.scan.time {
+            Some(ScanBound::Time)
+        } else {
+            None
+        }
+    }
+
+    fn spent_bound(&self) -> Option<ScanBound> {
+        self.spent_work_bound().or_else(|| {
+            self.scan
+                .entries
+                .is_some_and(|entries| self.accepted >= entries)
+                .then_some(ScanBound::Entries)
+        })
+    }
+
+    // WHY: the next page starts at the cut, so a cut at this page's own start would repeat it.
+    fn cut_advances(&self, stamped: DateTime<Utc>) -> bool {
+        self.first_entry
+            .or(self.since)
+            .is_none_or(|start| stamped > start)
     }
 
     fn reading_done(&self) -> bool {
@@ -996,13 +1112,14 @@ impl WindowStream {
 
     fn past_cut(&self, stamped: Option<DateTime<Utc>>) -> bool {
         match (self.cut, stamped) {
-            (Some(cut), Some(stamped)) => stamped >= cut,
+            (Some(cut), Some(stamped)) => stamped >= cut.at,
             (Some(_), None) => true,
             (None, _) => false,
         }
     }
 
     fn read_line(&mut self) -> io::Result<()> {
+        check_cancelled(&self.cancelled)?;
         for source in &mut self.sources {
             source.fill(self.since)?;
         }
@@ -1024,7 +1141,7 @@ impl WindowStream {
         }
         if let Some(stamped) = stamped {
             let stop_after = match (self.until, self.cut) {
-                (_, Some(cut)) => Some(cut),
+                (_, Some(cut)) => Some(cut.at),
                 (Some(until), None) => Some(until),
                 (None, None) => None,
             };
@@ -1037,16 +1154,14 @@ impl WindowStream {
             if !in_window {
                 return Ok(());
             }
-            if self.cut.is_none()
-                && self.first_entry.is_some_and(|first| stamped > first)
-                && (self.scanned > self.scan.bytes
-                    || self
-                        .scan
-                        .entries
-                        .is_some_and(|entries| self.accepted >= entries))
-            {
-                self.cut = Some(stamped);
+            if self.cut.is_none() && self.cut_advances(stamped) {
+                self.cut = self.spent_bound().map(|bound| Cut { at: stamped, bound });
             }
+        } else if self.cut.is_none() && self.spent_work_bound().is_some() {
+            // WHY: a page can only resume at a timestamp, so past a bound the scan stops
+            // rendering and looks only for the next stamped line.
+            self.unstamped_skipped += usize::from(!bytes.trim_ascii().is_empty());
+            return Ok(());
         }
         if self.past_cut(stamped) {
             return Ok(());
@@ -1075,27 +1190,29 @@ impl WindowStream {
     }
 
     fn page_note(&self, plan: &WindowPlan, params: &[QueryParam], noun: &str) -> Option<String> {
-        let cut = self.cut?;
+        let skipped = (self.unstamped_skipped > 0).then(|| {
+            format!(
+                "({} lines without a timestamp were not searched: the read had reached its bound)",
+                self.unstamped_skipped
+            )
+        });
+        let Some(cut) = self.cut else {
+            return skipped;
+        };
         let from = plan
             .since
             .or(self.first_entry)
             .map_or("the start".to_string(), stamp);
-        let why = if self.scanned > self.scan.bytes {
-            format!(
-                "the read scanned its {} MiB budget",
-                self.scan.bytes / (1024 * 1024)
-            )
-        } else {
-            format!(
-                "a read returns at most {} entries",
-                self.scan.entries.unwrap_or(LOGS_MAX_ENTRIES)
-            )
-        };
-        Some(format!(
+        let why = self.scan.describe(cut.bound);
+        let page = format!(
             "(searched {from}–{} of the window, where {why}; the {noun} above cover that span)\ncontinue: {}",
-            stamp(cut),
-            continuation_uri(params, cut, plan.dated)
-        ))
+            stamp(cut.at),
+            continuation_uri(params, cut.at, plan.dated)
+        );
+        Some(match skipped {
+            Some(skipped) => format!("{skipped}\n{page}"),
+            None => page,
+        })
     }
 }
 
