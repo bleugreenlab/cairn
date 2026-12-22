@@ -1747,6 +1747,8 @@ checks:
     - src-tauri/**/Cargo.toml
     - src-tauri/source-audits/Cargo.lock
     - src-tauri/verification-specs/**
+    # The core-pack portability audit reads every bundled skill file.
+    - src-tauri/packs/core/skills/**
     - src/lib/tauri/**
     - src/**/*.css
     - src/**/*.json

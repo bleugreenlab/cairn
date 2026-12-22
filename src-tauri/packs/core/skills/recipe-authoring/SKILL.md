@@ -49,5 +49,5 @@ project's trust policy.
 Use a DAG recipe when a workflow needs its own nodes and edges. An
 `execution` mapping and a DAG body are mutually exclusive. The same holds when
 filing: execution settings apply to presets only, so naming a DAG recipe beside
-one (`{recipe: setup, review: false}`) is refused. Change the graph instead. See
-`docs/recipe-execution.md` for graph and provenance design.
+one (`{recipe: setup, review: false}`) is refused. Change the graph instead. For a
+graph's shape, read one that ships: `cairn://recipes` lists them.
