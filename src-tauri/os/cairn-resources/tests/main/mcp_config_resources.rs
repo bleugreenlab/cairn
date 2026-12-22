@@ -209,6 +209,39 @@ async fn agent_workspace_create_read_patch_delete_roundtrip() {
     assert!(!file.exists(), "agent file should be gone");
 }
 
+#[tokio::test]
+async fn agent_pack_delete_records_the_removal_in_the_pack_lock() {
+    use cairn_config::library::{test_support, LibraryKind};
+    use cairn_config::pack::{lock::read_lock, PackItemKind};
+
+    let (temp, db) = common::migrated_db().await;
+    let orch = orchestrator(&temp, Arc::new(db));
+    let cfg = config_dir(&temp);
+    test_support::install_pack_lock(&cfg, "core", &[]);
+    let body = "---\nname: Packed\ndescription: Shipped by a pack\n---\n\nPacked prompt.";
+    let shipped = test_support::write_pack_item(&cfg, "core", LibraryKind::Agent, "packed", body);
+
+    let item = read(&orch, "cairn://agents/packed").await;
+    assert!(item.contains("Shipped by a pack"), "read: {item}");
+
+    let deleted = change(
+        &orch,
+        json!([{ "target": "cairn://agents/packed", "mode": "delete" }]),
+    )
+    .await;
+    assert!(
+        deleted.contains("Removed agent 'packed' from pack core"),
+        "delete: {deleted}"
+    );
+    let lock = read_lock(&cfg, "core").unwrap();
+    assert!(lock.is_removed(PackItemKind::Agent, "packed"));
+    assert!(lock.item(PackItemKind::Agent, "packed").is_none());
+    assert_eq!(std::fs::read_to_string(&shipped).unwrap(), body);
+
+    let item = read(&orch, "cairn://agents/packed").await;
+    assert!(!item.contains("Shipped by a pack"), "read: {item}");
+}
+
 const COLON_DESCRIPTION: &str = "Owns one issue from plan to merge: plans, reviews";
 
 #[tokio::test]

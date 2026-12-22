@@ -505,7 +505,7 @@ pub fn delete_agent(
         .lock()
         .map_err(|_| "Agent write lock was poisoned")?;
     let (origin, path) = match layer {
-        Some(origin) => {
+        Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
             let Some(dir) = roots.layer_dir(LibraryKind::Agent, origin) else {
                 return Err(format!("No {origin} layer to delete agent `{id}` from"));
             };
@@ -515,6 +515,16 @@ pub fn delete_agent(
             }
             (origin.clone(), path)
         }
+        Some(origin @ Origin::Pack { .. }) => match find_agent_in(roots, origin, id) {
+            Ok(resolved) => (resolved.origin, resolved.item.file_path),
+            Err(ResolveError::Invalid {
+                path,
+                origin: Some(origin),
+                ..
+            }) => (origin, path),
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        },
         None => match resolve_agent(roots, id) {
             Ok(resolved) => (resolved.origin, resolved.item.file_path),
             Err(ResolveError::Invalid {
@@ -730,6 +740,76 @@ mod tests {
         assert!(
             personal.exists(),
             "the earlier proof cannot expose a wider fallback"
+        );
+    }
+
+    #[test]
+    fn a_malformed_pack_agent_can_be_removed_from_its_pack() {
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path();
+        install_pack_lock(config_dir, "core", &[]);
+        let shipped = write_pack_item(
+            config_dir,
+            "core",
+            LibraryKind::Agent,
+            "broken",
+            "no frontmatter",
+        );
+
+        let core = Origin::Pack { id: "core".into() };
+        let roots = LibraryRoots::workspace(config_dir);
+        assert!(matches!(
+            resolve_agent(&roots, "broken"),
+            Err(ResolveError::Invalid { .. })
+        ));
+
+        let changed = delete_agent(&roots, "broken", Some(&core), AgentFenceGate::Unverified)
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed, crate::pack::lock::lock_path(config_dir, "core"));
+        assert_eq!(std::fs::read_to_string(shipped).unwrap(), "no frontmatter");
+        assert!(
+            resolve_agent(&LibraryRoots::workspace(config_dir), "broken")
+                .unwrap_err()
+                .is_not_found()
+        );
+    }
+
+    #[test]
+    fn removing_a_pack_agent_cannot_expose_a_wider_fallback() {
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path();
+        for (pack, fence) in [("narrow", "deny"), ("wide", "allow")] {
+            install_pack_lock(config_dir, pack, &[]);
+            write_pack_item(
+                config_dir,
+                pack,
+                LibraryKind::Agent,
+                "audit",
+                &agent_body(pack)
+                    .replace("description: d", &format!("description: d\nfence: {fence}")),
+            );
+        }
+        let roots = LibraryRoots::workspace(config_dir);
+        let remove = |pack: &str| {
+            let origin = Origin::Pack { id: pack.into() };
+            delete_agent(&roots, "audit", Some(&origin), AgentFenceGate::Unverified)
+        };
+
+        assert_eq!(remove("narrow").unwrap_err(), Fence::WIDENING_REFUSAL);
+        assert!(crate::pack::lock::read_lock(config_dir, "narrow")
+            .unwrap()
+            .removed
+            .is_empty());
+
+        remove("wide").unwrap().unwrap();
+        assert_eq!(
+            resolve_agent(&LibraryRoots::workspace(config_dir), "audit")
+                .unwrap()
+                .origin,
+            Origin::Pack {
+                id: "narrow".into()
+            }
         );
     }
 

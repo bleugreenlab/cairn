@@ -1076,6 +1076,21 @@ pub mod test_support {
             .unwrap();
     }
 
+    pub fn write_pack_item(
+        workspace: &Path,
+        pack_id: &str,
+        kind: LibraryKind,
+        name: &str,
+        body: &str,
+    ) -> PathBuf {
+        let mut lock = pack::lock::read_lock(workspace, pack_id).expect("the pack is installed");
+        lock.items
+            .push(pack::PackItem::file(kind.pack_kind(), name, kind.item_rel_path(name)).into());
+        pack::lock::write_lock(&cairn_platform::services::RealFileSystem, workspace, &lock)
+            .unwrap();
+        write_item(&pack_root(workspace, pack_id), kind, name, body)
+    }
+
     pub fn project(path: &Path, key: &str, trust: ProjectTrust) -> ProjectLayer {
         ProjectLayer {
             key: key.to_string(),
