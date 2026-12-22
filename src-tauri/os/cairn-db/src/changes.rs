@@ -1119,6 +1119,15 @@ pub fn pending_deliveries_published_db_change(job_id: &str) -> Value {
     })
 }
 
+pub fn run_batch_detached_db_change(job_id: &str) -> Value {
+    json!({
+        "table": "run_batch_detached",
+        "action": "update",
+        "jobId": job_id,
+        "job_id": job_id,
+    })
+}
+
 pub fn job_presence_db_change(scope: &EventRunScope) -> Value {
     json!({
         "table": "job_presence",

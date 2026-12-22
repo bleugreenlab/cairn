@@ -504,6 +504,15 @@ impl Inventory {
         self.models.insert(model.name.clone(), model);
     }
 
+    pub fn model_of(&self, profile: &InferenceProfile) -> Option<&Model> {
+        let name = profile.model.name.trim();
+        self.models.get(name).or_else(|| {
+            self.models
+                .values()
+                .find(|model| model.name.trim().eq_ignore_ascii_case(name))
+        })
+    }
+
     pub fn insert_profile(&mut self, profile: InferenceProfile) {
         self.profiles.insert(profile.id.clone(), profile);
     }

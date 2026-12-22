@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine_pins::EnginePins;
 use crate::hf::{AuxiliaryFile, WeightFormat, WeightSource};
 use crate::machine::MachineName;
-use crate::model::Model;
+use crate::model::{Model, ModelFacts};
 use crate::profile::{
     Accelerator, AcceleratorFamily, AcceleratorRuntime, Artifact, Container, Engine, HostOptions,
     InferenceProfile, Interconnect, MemoryPerMachine, ModelRef, Mount, MountSource, Native,
@@ -355,7 +355,48 @@ fn kv_bytes_per_token(model: &Model, k: u32) -> Option<u64> {
     } else {
         u64::from(k.min(model.facts.kv_heads.unwrap_or(1).max(1)))
     };
-    Some((elements * 2).div_ceil(shards))
+    Some((elements * KV_ELEMENT_BYTES).div_ceil(shards))
+}
+
+const KV_ELEMENT_BYTES: u64 = 2;
+
+pub const OMLX_DISK_CACHE_FLOOR: u64 = 8 * GIB;
+pub const OMLX_DISK_CACHE_CEILING: u64 = 64 * GIB;
+const OMLX_CACHED_SESSIONS: u64 = 2;
+const OMLX_ASSUMED_CONTEXT: u64 = 262_144;
+
+// WHY: oMLX's block size for a model with ArraysCache layers (its scheduler's
+// `_ARRAYS_CACHE_BLOCK_SIZE`); each block stores those layers' whole windows again.
+const OMLX_BLOCK_TOKENS: u64 = 2_048;
+
+pub fn omlx_disk_cache_bytes(native: &Native, facts: Option<&ModelFacts>) -> u64 {
+    if let Some(stated) = native.disk_cache_bytes {
+        return stated;
+    }
+    let context = native
+        .context
+        .or_else(|| facts?.context)
+        .unwrap_or(OMLX_ASSUMED_CONTEXT);
+    facts
+        .and_then(|facts| omlx_session_bytes(facts, context))
+        .map_or(OMLX_DISK_CACHE_FLOOR, |session| {
+            session
+                .saturating_mul(OMLX_CACHED_SESSIONS)
+                .clamp(OMLX_DISK_CACHE_FLOOR, OMLX_DISK_CACHE_CEILING)
+        })
+}
+
+fn omlx_session_bytes(facts: &ModelFacts, context: u64) -> Option<u64> {
+    let growing = facts.kv_elements_per_token()?.saturating_mul(context);
+    let windows = facts
+        .window_elements()
+        .unwrap_or(0)
+        .saturating_mul(context.div_ceil(OMLX_BLOCK_TOKENS));
+    Some(
+        growing
+            .saturating_add(windows)
+            .saturating_mul(KV_ELEMENT_BYTES),
+    )
 }
 
 fn floor_1024(tokens: u64) -> u64 {
@@ -959,6 +1000,10 @@ pub fn predict_need(
     let kv = match (runs, model) {
         (Runs::LlamaCpp | Runs::Mlx, Some(model)) => flag::<u64>(&words, &["-c", "--ctx-size"])
             .filter(|tokens| *tokens > 0)
+            .or(match &profile.engine {
+                Engine::Native(native) => native.context,
+                _ => None,
+            })
             .or(model.facts.context)
             .zip(kv_bytes_per_token(model, machines))
             .map(|(tokens, per_token)| (tokens, tokens * per_token)),
@@ -1182,6 +1227,7 @@ mod tests {
         };
         let start = crate::render::render(
             &profile,
+            Some(&model.facts),
             &deployment,
             &[crate::render::MachineAt {
                 name: "studio".into(),
@@ -1456,6 +1502,7 @@ mod tests {
         };
         let start = crate::render::render(
             &profile,
+            Some(&model.facts),
             &deployment,
             &[crate::render::MachineAt {
                 name: "fedora".into(),
@@ -1909,6 +1956,115 @@ mod tests {
                 .bytes_on(Some(100 * GIB)),
             Some(70 * GIB)
         );
+    }
+
+    fn omlx_native(context: Option<u64>, disk_cache_bytes: Option<u64>) -> Native {
+        let template = template("omlx-metal");
+        Native {
+            server: Server::Omlx,
+            artifact: template.artifact.clone().unwrap(),
+            program: template.command[0].clone(),
+            args: template.command[1..].to_vec(),
+            env: BTreeMap::new(),
+            context,
+            disk_cache_bytes,
+        }
+    }
+
+    fn inkling() -> ModelFacts {
+        ModelFacts {
+            context: Some(1_048_576),
+            layers: Some(24),
+            kv_layers: Some(8),
+            window_layers: Some(40),
+            sliding_window: Some(1024),
+            attention_heads: Some(24),
+            kv_heads: Some(8),
+            head_dim: Some(128),
+            ..ModelFacts::default()
+        }
+    }
+
+    #[test]
+    fn an_omlx_ssd_cache_holds_two_sessions_of_the_model_s_blocks() {
+        const MIB: u64 = 1 << 20;
+        let facts = inkling();
+        assert_eq!(omlx_session_bytes(&facts, 2_048), Some((64 + 160) * MIB));
+        assert_eq!(
+            omlx_session_bytes(&facts, 2_049),
+            Some((64 + 2 * 160) * MIB + 32 * 1024),
+            "a partial block stores whole windows"
+        );
+        assert_eq!(
+            omlx_disk_cache_bytes(&omlx_native(Some(131_072), None), Some(&facts)),
+            2 * 64 * 224 * MIB,
+            "the profile's context, not the model's"
+        );
+        let native = omlx_native(None, None);
+        let observed = omlx_session_bytes(&facts, 181_878).unwrap();
+        let default = omlx_disk_cache_bytes(&native, Some(&facts));
+        assert_eq!(default, OMLX_DISK_CACHE_CEILING);
+        assert!(observed > OMLX_DISK_CACHE_FLOOR && 3 * observed < default);
+    }
+
+    #[test]
+    fn an_omlx_ssd_cache_is_finite_whatever_is_known() {
+        let native = omlx_native(None, None);
+        let sized = |facts: &ModelFacts| omlx_disk_cache_bytes(&native, Some(facts));
+        assert_eq!(omlx_disk_cache_bytes(&native, None), OMLX_DISK_CACHE_FLOOR);
+        assert_eq!(
+            sized(&ModelFacts {
+                context: Some(1_048_576),
+                ..ModelFacts::default()
+            }),
+            OMLX_DISK_CACHE_FLOOR,
+            "no geometry"
+        );
+        assert_eq!(
+            sized(&ModelFacts {
+                context: Some(4_096),
+                ..inkling()
+            }),
+            OMLX_DISK_CACHE_FLOOR
+        );
+        let unread_context = ModelFacts {
+            context: None,
+            kv_layers: None,
+            window_layers: None,
+            sliding_window: None,
+            ..inkling()
+        };
+        assert_eq!(sized(&unread_context), 48 * GIB);
+        assert_eq!(
+            sized(&ModelFacts {
+                context: Some(u64::MAX),
+                ..inkling()
+            }),
+            OMLX_DISK_CACHE_CEILING
+        );
+        for stated in [GIB, 200 * GIB] {
+            assert_eq!(
+                omlx_disk_cache_bytes(&omlx_native(None, Some(stated)), Some(&inkling())),
+                stated,
+                "a stated size is never clamped"
+            );
+        }
+    }
+
+    #[test]
+    fn an_omlx_profile_s_context_bounds_its_predicted_kv() {
+        let mut profile = command("unused", None);
+        profile.quantization = Some("4bit".into());
+        profile.engine = Engine::Native(omlx_native(Some(131_072), None));
+        let mut model = Model::named("m");
+        model.facts = inkling();
+        model.facts.parameters = Some(26_000_000_000);
+        let PredictedNeed::Sized { kv, .. } =
+            predict_need(&profile, Some(&model), EnginePins::embedded()).unwrap()
+        else {
+            panic!("an MLX profile is sized");
+        };
+        assert_eq!(kv, Some((131_072, 4 * GIB)));
     }
 
     #[test]

@@ -67,16 +67,8 @@ pub fn resolve_capabilities(
     profile: &InferenceProfile,
     inventory: Option<&Inventory>,
 ) -> EffectiveCapabilities {
-    let name = profile.model.name.trim();
     let facts = inventory
-        .and_then(|inventory| {
-            inventory.models.get(name).or_else(|| {
-                inventory
-                    .models
-                    .values()
-                    .find(|model| model.name.trim().eq_ignore_ascii_case(name))
-            })
-        })
+        .and_then(|inventory| inventory.model_of(profile))
         .map(|model| &model.facts);
     capabilities(
         profile.verbs.as_ref(),

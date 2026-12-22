@@ -521,9 +521,6 @@ const OMLX_RENDERED_FLAGS: [&str; 6] = [
 // the SSD cache the renderer bounds.
 const OMLX_RENDERED_ENV: [&str; 2] = ["OMLX_SSD_CACHE_DIR", "OMLX_SSD_CACHE_MAX_SIZE"];
 
-// WHY: a measured bound; docs/backends.md gives the reading behind it.
-pub const OMLX_DISK_CACHE_BYTES: u64 = 8 << 30;
-
 // WHY: the folder is oMLX's model name, a segment of its load URL and a key of its
 // settings file.
 pub(crate) fn is_folder_name(name: &str) -> bool {
@@ -1601,6 +1598,7 @@ mod tests {
         let profile = profile(Engine::Native(omlx()), vec![weight(SHA)]);
         let json = serde_json::to_string(&profile).unwrap();
         assert!(!json.contains("\"context\""), "{json}");
+        assert!(!json.contains("diskCacheBytes"), "{json}");
         let mut set = profile.clone();
         let Engine::Native(native) = &mut set.engine else {
             unreachable!()

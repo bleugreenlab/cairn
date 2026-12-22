@@ -55,6 +55,10 @@ pub struct ModelFacts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_layers: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_layers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sliding_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention_heads: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_heads: Option<u32>,
@@ -74,6 +78,18 @@ impl ModelFacts {
         }
         let kv_heads = u64::from(self.kv_heads.or(self.attention_heads)?);
         Some(layers * kv_heads * u64::from(self.head_dim?) * 2)
+    }
+
+    pub fn window_elements(&self) -> Option<u64> {
+        let layers = u64::from(self.window_layers?);
+        let kv_heads = u64::from(self.kv_heads.or(self.attention_heads)?);
+        Some(
+            layers
+                .saturating_mul(kv_heads)
+                .saturating_mul(u64::from(self.head_dim?))
+                .saturating_mul(u64::from(self.sliding_window?))
+                .saturating_mul(2),
+        )
     }
 }
 

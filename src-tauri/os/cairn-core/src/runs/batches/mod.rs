@@ -1,5 +1,6 @@
 pub mod adopted;
 pub mod bounds;
+pub mod call_batches;
 pub mod cancel;
 pub mod checks;
 pub mod commit_barrier;

@@ -1155,18 +1155,36 @@ pub(crate) fn notice_sentence(batch: &DetachedBatch) -> String {
 
 pub use cairn_workflow::advancement::recompute::INLINE_CAPTURE;
 
-pub async fn detach_inline(db: &LocalDb, request_id: &str, reason: &str) -> Result<(), String> {
-    db.execute(
-        "UPDATE run_batch_detached SET reason=?2 WHERE request_id=?1 AND reason=?3",
-        (
-            request_id.to_string(),
-            reason.to_string(),
-            INLINE_CAPTURE.to_string(),
-        ),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+pub async fn detach_inline(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    request_id: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let (id, reason) = (request_id.to_string(), reason.to_string());
+    let detached = db
+        .write(|c| {
+            let (id, reason) = (id.clone(), reason.clone());
+            Box::pin(async move {
+                let mut rows = c
+                    .query(
+                        "UPDATE run_batch_detached SET reason=?2 WHERE request_id=?1 AND reason=?3 RETURNING job_id",
+                        params![id, reason, INLINE_CAPTURE],
+                    )
+                    .await?;
+                let mut job_id = None;
+                while let Some(row) = rows.next().await? {
+                    job_id = Some(row.text(0)?);
+                }
+                Ok(job_id)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(job_id) = detached {
+        super::call_batches::announce(orch, &job_id);
+    }
+    Ok(())
 }
 
 fn late_publication_sentence(batch: &DetachedBatch, late: &LateReport) -> String {
@@ -1616,6 +1634,7 @@ pub(crate) async fn discard_granted(
     ).await.map_err(|error| format!("Could not withdraw durable grant: {error}"))?;
     if changed > 0 {
         if let Some(batch) = load(db, request_id).await? {
+            super::call_batches::announce(orch, &batch.job_id);
             if batch.commits {
                 crate::orchestrator::base_advance::on_branch_hold_released(orch, &batch.job_id);
             }
@@ -1976,6 +1995,7 @@ async fn end(
         return Ok(None);
     };
     note_settlement();
+    super::call_batches::announce(orch, &batch.job_id);
     if held_branch {
         crate::orchestrator::base_advance::on_branch_hold_released(orch, &batch.job_id);
     }
@@ -2982,7 +3002,7 @@ mod tests {
         let mut transferred = running("req-parked-transferred");
         transferred.reason = INLINE_CAPTURE.into();
         insert(db, &transferred).await.unwrap();
-        detach_inline(db, &transferred.request_id, "its wait was abandoned")
+        detach_inline(&orch, db, &transferred.request_id, "its wait was abandoned")
             .await
             .unwrap();
         settle_after_park(&orch, db, &transferred.request_id, "succeeded", "notice").await;

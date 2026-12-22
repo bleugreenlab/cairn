@@ -1077,7 +1077,7 @@ async fn release_wait(orch: &Orchestrator, db: &LocalDb, record: &Record, text: 
         })
         .await;
     match converted {
-        Ok(true) => {}
+        Ok(true) => super::call_batches::announce(orch, &record.job_id),
         Ok(false) => {
             log::info!(
                 "wait {} settled before its unheard batch was released; its answer stands",

@@ -518,12 +518,7 @@ fn settled_need(
             basis: DeploymentNeedBasis::Stated,
         });
     }
-    let model = inventory.models.get(&profile.model.name).or_else(|| {
-        inventory
-            .models
-            .values()
-            .find(|model| model.name.eq_ignore_ascii_case(&profile.model.name))
-    });
+    let model = inventory.model_of(profile);
     let predicted = predict_need(profile, model, &super::inference_pins::current())?;
     Ok(DeploymentNeed {
         per_machine: machines
@@ -843,7 +838,9 @@ impl Plan {
             let head = ranks.remove(index);
             (head.start, Some(head.stop.clone()), Some(head.stop), ranks)
         } else {
-            let rendered = render(profile, deployment, &machines).map_err(|refusal| refusal.0)?;
+            let facts = inventory.model_of(profile).map(|model| &model.facts);
+            let rendered =
+                render(profile, facts, deployment, &machines).map_err(|refusal| refusal.0)?;
             (rendered.start, rendered.stop, rendered.cleanup, Vec::new())
         };
         let (head, serves) = head_health(deployment, profile, &addresses)?;

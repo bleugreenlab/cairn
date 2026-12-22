@@ -1,4 +1,4 @@
-use super::batches::{adopted, detached, PersistedSettlement};
+use super::batches::{adopted, call_batches, detached, PersistedSettlement};
 use super::host_wait_successor::emit_successor_turn_events;
 use super::{mcp_continuation, owned_wait};
 use crate::authorization::handoff::{
@@ -584,6 +584,7 @@ fn steer_with(
     let Some(records) = claimed else {
         return Ok(None);
     };
+    call_batches::announce(orch, job_id);
     let labels = records
         .iter()
         .map(|(record, _)| record.condition.label())
@@ -596,6 +597,7 @@ fn steer_with(
                     if let Condition::RunBatch { request_id, .. } = &record.condition {
                         if let Some(control) = detached::live_control(request_id) {
                             control.adopt_converted_row(db.clone()).await;
+                            call_batches::announce(&orch, &record.job_id);
                         }
                     }
                 }
@@ -734,6 +736,7 @@ pub(crate) async fn supersede_terminal_waits(
         let Some(records) = claim_parked_waits(db, job_id, &turn_id, &claim).await? else {
             continue;
         };
+        call_batches::announce(orch, job_id);
         labels.extend(records.iter().map(|(record, _)| record.condition.label()));
         let (orch, db) = (orch.clone(), db.clone());
         cairn_common::task::spawn(async move {
@@ -1700,6 +1703,9 @@ async fn abandon(
         complete_resolution_in_fact(orch, db, call).await?;
         return Ok(false);
     }
+    if matches!(call.condition, Some(Condition::RunBatch { .. })) {
+        call_batches::announce_for_run(orch, db, &call.run_id).await;
+    }
     let _guard = claim_resolver(orch, &call.id);
     finish_abandonment(orch, db, call, cause).await?;
     Ok(true)
@@ -2373,6 +2379,7 @@ async fn divert_to_job(
     let Some(steered) = diverted else {
         return Ok(());
     };
+    call_batches::announce(orch, &r.job_id);
     log::info!(
         "run batch suspension {} resolved after its turn ended; its result goes to job {} as a notice",
         r.id,

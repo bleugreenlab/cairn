@@ -5,10 +5,10 @@ use crate::control::Refusal;
 use crate::deployment::Deployment;
 use crate::inventory::ValidationError;
 use crate::machine::MachineName;
+use crate::model::ModelFacts;
 use crate::profile::{
     is_folder_name, placeholders, secret_references, AcceleratorFamily, AcceleratorRuntime,
     Container, Engine, InferenceProfile, MountSource, Native, Packaging, Server, WeightFile,
-    OMLX_DISK_CACHE_BYTES,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +145,7 @@ pub fn cached_weight_path(cache: &str, weight: &WeightFile) -> String {
 
 pub fn render(
     profile: &InferenceProfile,
+    facts: Option<&ModelFacts>,
     deployment: &Deployment,
     machines: &[MachineAt],
 ) -> Result<Rendered, Refusal> {
@@ -222,7 +223,7 @@ pub fn render(
                 }
             }
             let ranks = Ranks::of(profile, deployment, machines)?;
-            let start = native_start_script(profile, native, deployment, &ranks)?;
+            let start = native_start_script(profile, native, facts, deployment, &ranks)?;
             let stop = native_stop_script(native, deployment);
             Ok(Rendered {
                 start,
@@ -1351,6 +1352,7 @@ fn install_artifact(out: &mut String, native: &Native) {
 fn native_start_script(
     profile: &InferenceProfile,
     native: &Native,
+    facts: Option<&ModelFacts>,
     deployment: &Deployment,
     ranks: &Ranks<'_>,
 ) -> Result<String, Refusal> {
@@ -1428,7 +1430,7 @@ fn native_start_script(
             native.context,
             profile.decide_supports_post_context_adapters == Some(true),
         );
-        let disk_cache = native.disk_cache_bytes.unwrap_or(OMLX_DISK_CACHE_BYTES);
+        let disk_cache = crate::fit::omlx_disk_cache_bytes(native, facts);
         command.extend([
             "'--model-dir'".into(),
             "\"$models\"".into(),
@@ -1568,6 +1570,14 @@ mod tests {
     use crate::record::RecordSource;
 
     const SHA: &str = "a83948492cf13df455170fb42885f5ef4db54fefe0feff0f841ecbff464ac9d8";
+
+    fn render(
+        profile: &InferenceProfile,
+        deployment: &Deployment,
+        machines: &[MachineAt],
+    ) -> Result<Rendered, Refusal> {
+        super::render(profile, None, deployment, machines)
+    }
 
     fn weight(repo: &str, path: &str) -> WeightFile {
         WeightFile {
@@ -2887,11 +2897,34 @@ exit 2
             set(native);
             render(&profile, &omlx_deployment(), &studio()).map(|rendered| rendered.start)
         };
-        assert_eq!(bound(&with(&|_| {}).unwrap()), OMLX_DISK_CACHE_BYTES);
+        assert_eq!(
+            bound(&with(&|_| {}).unwrap()),
+            crate::fit::OMLX_DISK_CACHE_FLOOR
+        );
         assert_eq!(
             bound(&with(&|native| native.disk_cache_bytes = Some(20 << 30)).unwrap()),
             20 << 30
         );
+        let facts = ModelFacts {
+            context: Some(262_144),
+            layers: Some(16),
+            kv_heads: Some(4),
+            head_dim: Some(256),
+            ..ModelFacts::default()
+        };
+        let known = |disk_cache_bytes: Option<u64>| {
+            let mut profile = omlx_chat();
+            let Engine::Native(native) = &mut profile.engine else {
+                unreachable!()
+            };
+            native.disk_cache_bytes = disk_cache_bytes;
+            let rendered =
+                super::render(&profile, Some(&facts), &omlx_deployment(), &studio()).unwrap();
+            bound(&rendered.start)
+        };
+        assert_eq!(known(None), 32 << 30, "two sessions of the model's context");
+        assert_eq!(known(Some(1 << 30)), 1 << 30);
+        assert_eq!(known(Some(200 << 30)), 200 << 30);
         for refused in [
             with(&|native| native.disk_cache_bytes = Some(0)),
             with(&|native| {

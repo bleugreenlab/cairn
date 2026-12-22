@@ -370,13 +370,15 @@ fn cancel_owned_waits_for_run(orch: &Orchestrator, run_id: &str, stop: ExternalS
     orch.write_stops.raise(run_id);
     let cause = stop.withdrawal_cause();
     let cancelled = run_db_blocking({
-        let dbs = orch.db.clone();
+        let owned = orch.clone();
         let run_id = run_id.to_string();
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = cairn_core_base::routing::owning_db_for_run(&owned.db, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            crate::runs::durable_suspend::cancel_run_waits_for_stop(&db, &run_id, cause).await
+            crate::runs::durable_suspend::cancel_run_waits_for_stop(&db, &run_id, cause).await?;
+            crate::runs::batches::call_batches::announce_for_run(&owned, &db, &run_id).await;
+            Ok(())
         }
     });
     match cancelled {
@@ -1189,7 +1191,7 @@ pub(crate) async fn revoke_for_resolution(
     let registered =
         serde_json::to_string(&orch.process_state.run_ids()).map_err(|error| error.to_string())?;
     let process_state = orch.process_state.clone();
-    let (mut revocation, forwards) = db
+    let (mut revocation, forwards, waiting_jobs) = db
         .write(|conn| {
             let roots_json = roots_json.clone();
             let registered = registered.clone();
@@ -1306,15 +1308,17 @@ pub(crate) async fn revoke_for_resolution(
 
                 let mut rows = conn
                     .query(
-                        "SELECT DISTINCT run_id FROM agent_waits
+                        "SELECT DISTINCT run_id, job_id FROM agent_waits
                           WHERE job_id IN (SELECT value FROM json_each(?1))
                             AND state IN ('pending', 'resolving')",
                         (jobs,),
                     )
                     .await?;
-                let mut waiting_runs = Vec::new();
+                let mut waiting_runs = std::collections::BTreeSet::new();
+                let mut waiting_jobs = std::collections::BTreeSet::new();
                 while let Some(row) = rows.next().await? {
-                    waiting_runs.push(row.text(0)?);
+                    waiting_runs.insert(row.text(0)?);
+                    waiting_jobs.insert(row.text(1)?);
                 }
                 drop(rows);
                 for run in waiting_runs {
@@ -1395,11 +1399,14 @@ pub(crate) async fn revoke_for_resolution(
                 )
                 .await?;
                 conn.on_commit(cairn_db::admission_hint::evidence_changed);
-                Ok((revocation, forwards))
+                Ok((revocation, forwards, waiting_jobs))
             })
         })
         .await
         .map_err(|error| error.to_string())?;
+    for job in &waiting_jobs {
+        crate::runs::batches::call_batches::announce(orch, job);
+    }
     forwards.deliver(orch, db).await;
     if mode == RevokeRoots::Archive {
         let cancelled = db

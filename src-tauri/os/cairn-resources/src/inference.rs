@@ -1306,7 +1306,8 @@ pub(crate) fn render_profile(
     {
         let machines = addresses.machines_at(deployment);
         let _ = writeln!(out, "## As deployment {}\n", deployment.id);
-        match cairn_inference::render::render(profile, deployment, &machines) {
+        let facts = view.inventory.model_of(profile).map(|model| &model.facts);
+        match cairn_inference::render::render(profile, facts, deployment, &machines) {
             Ok(rendered) => {
                 fenced(&mut out, "start", &rendered.start);
                 if let Some(stop) = &rendered.stop {

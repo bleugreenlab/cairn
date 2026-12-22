@@ -675,7 +675,9 @@ fn facts_of_config(config: &Value) -> ModelFacts {
         architecture,
         model_type,
         dtype,
-        context: text.get("max_position_embeddings").and_then(Value::as_u64),
+        context: ["max_position_embeddings", "model_max_length"]
+            .iter()
+            .find_map(|key| text.get(key)?.as_u64()),
         layers,
         attention_heads,
         ..ModelFacts::default()
@@ -696,19 +698,84 @@ fn facts_of_config(config: &Value) -> ModelFacts {
         let hidden = uint(text, "hidden_size")?;
         Some(hidden / attention_heads.filter(|h| *h > 0)?)
     });
-    facts.kv_layers = match text.get("layer_types").and_then(Value::as_array) {
-        Some(types) => Some(
+    if let Some(kinds) = layer_kinds(text, layers) {
+        let visits_of = |wanted: LayerKind| {
+            kinds
+                .iter()
+                .zip(0..)
+                .filter(|(kind, _)| **kind == wanted)
+                .fold(0u32, |sum, (_, layer)| {
+                    sum.saturating_add(layer_visits(text, layer))
+                })
+        };
+        facts.kv_layers = Some(visits_of(LayerKind::Full));
+        let windowed = visits_of(LayerKind::Sliding);
+        let window = uint(text, "sliding_window").or_else(|| uint(text, "sliding_window_size"));
+        if let Some(window) = window.filter(|_| windowed > 0) {
+            facts.window_layers = Some(windowed);
+            facts.sliding_window = Some(window);
+        }
+    }
+    facts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerKind {
+    Full,
+    Sliding,
+    Other,
+}
+
+const MAX_LAYERS: u32 = 4096;
+
+fn layer_kinds(text: &Value, layers: Option<u32>) -> Option<Vec<LayerKind>> {
+    if let Some(types) = text.get("layer_types").and_then(Value::as_array) {
+        return Some(
             types
                 .iter()
-                .filter(|t| t.as_str() == Some("full_attention"))
-                .count() as u32,
-        ),
-        None => uint(text, "full_attention_interval")
-            .filter(|interval| *interval > 0)
-            .zip(layers)
-            .map(|(interval, layers)| layers / interval),
+                .map(|kind| match kind.as_str() {
+                    Some("full_attention" | "hybrid") => LayerKind::Full,
+                    Some("sliding_attention" | "hybrid_sliding") => LayerKind::Sliding,
+                    _ => LayerKind::Other,
+                })
+                .collect(),
+        );
+    }
+    let layers = 0..layers.filter(|layers| *layers <= MAX_LAYERS)?;
+    if let Some(local) = text.get("local_layer_ids").and_then(Value::as_array) {
+        let local: BTreeSet<u64> = local.iter().filter_map(Value::as_u64).collect();
+        return Some(
+            layers
+                .map(|layer| match local.contains(&u64::from(layer)) {
+                    true => LayerKind::Sliding,
+                    false => LayerKind::Full,
+                })
+                .collect(),
+        );
+    }
+    if let Some(interval) = uint(text, "full_attention_interval").filter(|every| *every > 0) {
+        return Some(
+            layers
+                .map(|layer| match (layer + 1) % interval {
+                    0 => LayerKind::Full,
+                    _ => LayerKind::Other,
+                })
+                .collect(),
+        );
+    }
+    text.get("loop_config")?.as_object()?;
+    Some(layers.map(|_| LayerKind::Full).collect())
+}
+
+// WHY: an engine keeps a separate cache for each pass of a looped layer.
+fn layer_visits(text: &Value, layer: u32) -> u32 {
+    let looped = || {
+        let config = text.get("loop_config")?;
+        let core = uint(config, "core_start")?..uint(config, "core_end")?;
+        let passes = uint(text, "loop_num_passes").or_else(|| uint(config, "num_passes"))?;
+        core.contains(&layer).then_some(passes)
     };
-    facts
+    looped().unwrap_or(1)
 }
 
 fn quantization_label(config: &Value) -> Option<String> {
@@ -798,6 +865,48 @@ mod tests {
         assert_eq!(facts.head_dim, Some(256));
         assert_eq!(facts.kv_elements_per_token(), Some(10 * 2 * 256 * 2));
         assert!(!repo.is_derivative());
+    }
+
+    #[test]
+    fn inkling_counts_every_loop_pass_and_its_sliding_windows() {
+        let mut config: Value =
+            serde_json::from_str(fixture!("thinkingmachines--Inkling-2-Mini", config)).unwrap();
+        let facts = facts_of_config(&config);
+        assert_eq!(facts.layers, Some(24));
+        assert_eq!(facts.context, Some(1_048_576));
+        assert_eq!(facts.kv_layers, Some(8));
+        assert_eq!(facts.window_layers, Some(40));
+        assert_eq!(facts.sliding_window, Some(1024));
+        assert_eq!(facts.kv_elements_per_token(), Some(8 * 8 * 128 * 2));
+        assert_eq!(facts.window_elements(), Some(40 * 8 * 128 * 2 * 1024));
+
+        config["text_config"]["loop_num_passes"] = serde_json::json!(1);
+        let once = facts_of_config(&config);
+        assert_eq!((once.kv_layers, once.window_layers), (Some(4), Some(20)));
+    }
+
+    #[test]
+    fn layer_types_name_the_sliding_layers_and_an_unused_window_is_no_fact() {
+        let read = |text: &str| facts_of_config(&serde_json::from_str(text).unwrap());
+        let mixed = read(
+            r#"{"num_hidden_layers":3,"num_attention_heads":4,"head_dim":8,"sliding_window":512,
+                "layer_types":["sliding_attention","full_attention","linear_attention"]}"#,
+        );
+        assert_eq!(mixed.kv_layers, Some(1));
+        assert_eq!(mixed.window_layers, Some(1));
+        assert_eq!(mixed.sliding_window, Some(512));
+
+        let unused = read(
+            r#"{"num_hidden_layers":3,"num_attention_heads":4,"head_dim":8,"sliding_window":512}"#,
+        );
+        assert_eq!(
+            (
+                unused.kv_layers,
+                unused.window_layers,
+                unused.sliding_window
+            ),
+            (None, None, None)
+        );
     }
 
     #[test]

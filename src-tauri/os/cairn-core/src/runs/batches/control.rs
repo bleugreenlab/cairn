@@ -995,6 +995,9 @@ impl BatchControl {
                     "The batch was retired before grant; nothing ran.".into(),
                 ));
             }
+            if let Some(owner) = self.owner() {
+                super::call_batches::announce(orch, &owner.job_id);
+            }
             #[cfg(any(test, feature = "test-utils"))]
             if let Some(landed) = landed {
                 landed.hold().await;

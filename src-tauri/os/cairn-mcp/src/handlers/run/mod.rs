@@ -33,7 +33,7 @@ use cairn_core::internal::runs::batches::residence::{outdated_home_wait, HomeFac
 use cairn_core::internal::runs::batches::types::build_slot_command_parts;
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_core::internal::runs::batches::PersistedSettlement;
-use cairn_core::internal::runs::batches::{detached, BatchControl, PlacedOn};
+use cairn_core::internal::runs::batches::{call_batches, detached, BatchControl, PlacedOn};
 use cairn_core::internal::runs::inline_child::{InlineChild, InlineChildMark};
 use cairn_core::operator_requests::fenced_command::direct_run::NestedRun;
 mod capture;
@@ -5392,6 +5392,9 @@ pub async fn record_detached(
     if admitted && waiting_on.is_some() {
         control.mark_row_admitted(&db).await;
     }
+    if reason != detached::INLINE_CAPTURE {
+        call_batches::announce(orch, &batch.job_id);
+    }
     Ok(DetachedRecord { db })
 }
 
@@ -5503,7 +5506,8 @@ async fn detach_dropped_call(
     match record {
         Ok(record) => {
             if let Err(error) =
-                detached::detach_inline(&record.db, &control.request_id, TRANSPORT_CLOSED).await
+                detached::detach_inline(&orch, &record.db, &control.request_id, TRANSPORT_CLOSED)
+                    .await
             {
                 log::warn!("could not record run batch transport loss: {error}");
             }
@@ -5813,8 +5817,13 @@ impl CallAnswer {
                 return Err(Box::new(answer));
             }
         };
-        if let Err(error) =
-            detached::detach_inline(&record.db, &self.control.request_id, TURN_SUSPENDED).await
+        if let Err(error) = detached::detach_inline(
+            &self.orch,
+            &record.db,
+            &self.control.request_id,
+            TURN_SUSPENDED,
+        )
+        .await
         {
             log::warn!("could not record run batch turn suspension: {error}");
         }
@@ -6143,7 +6152,7 @@ impl CallAnswer {
             }
         };
         if let Err(error) =
-            detached::detach_inline(&record.db, &self.control.request_id, reason).await
+            detached::detach_inline(&self.orch, &record.db, &self.control.request_id, reason).await
         {
             log::warn!("could not record run batch steering: {error}");
         }
@@ -6222,7 +6231,7 @@ impl CallAnswer {
             }
         };
         if let Err(error) =
-            detached::detach_inline(&record.db, &self.control.request_id, reason).await
+            detached::detach_inline(&self.orch, &record.db, &self.control.request_id, reason).await
         {
             log::warn!("could not record run batch transport handoff: {error}");
         }
