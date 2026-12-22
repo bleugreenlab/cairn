@@ -12,12 +12,13 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use cairn_common::operator_floor::REMOTE_CLIENT_COMMANDS;
+use cairn_common::preview_shell;
 use cairn_gui_client::{ActiveBundle, Error, GuiClient, InvokeResponse};
 use futures::{SinkExt, StreamExt};
 use rand::RngCore;
@@ -458,6 +459,7 @@ impl Bridge {
             .route("/_cairn/session", get(session))
             .route("/_cairn/invoke", axum::routing::post(invoke))
             .route("/_cairn/events", get(events))
+            .route(preview_shell::PATH, get(previews_shell))
             .fallback(get(assets))
             .layer(middleware::from_fn_with_state(self.0.clone(), boundary))
             .with_state(self.0.clone())
@@ -752,6 +754,11 @@ async fn pump(
         }
     }
     let _ = socket.close().await;
+}
+
+// WHY: the shell carries no data and its policy forces an opaque origin, so it needs no session.
+async fn previews_shell() -> Response {
+    (preview_shell::HEADERS, preview_shell::document()).into_response()
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -1457,6 +1464,20 @@ mod tests {
             rig.send("GET", "/_cairn/nothing", &[], "").await.status,
             404
         );
+    }
+
+    #[tokio::test]
+    async fn the_preview_shell_is_served_under_its_policy_instead_of_the_bundle() {
+        let rig = rig().await;
+        let shell = rig.send("GET", preview_shell::PATH, &[], "").await;
+        assert_eq!(shell.status, 200);
+        assert_eq!(
+            shell.header("content-security-policy"),
+            Some(preview_shell::CONTENT_SECURITY_POLICY)
+        );
+        assert_eq!(shell.header("cache-control"), Some("no-store"));
+        assert_eq!(shell.header("set-cookie"), None);
+        assert_eq!(shell.body, preview_shell::document());
     }
 
     #[tokio::test]

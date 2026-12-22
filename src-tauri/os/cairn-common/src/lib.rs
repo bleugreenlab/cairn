@@ -61,6 +61,7 @@ pub mod paths;
 pub mod pinned_tls;
 pub mod pipe_health;
 pub mod pq;
+pub mod preview_shell;
 pub mod process_identity;
 pub mod protocol;
 pub mod query;

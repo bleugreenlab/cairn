@@ -1981,9 +1981,10 @@ extraInputs:
   - src-tauri/os/cairn-packs/src/manifest.rs
   # The remote GUI refusal test holds its handoff list to the operator floor.
   - src-tauri/os/cairn-common/src/operator_floor.rs
-  # Contract tests import the page shell and import map the backend serves,
-  # the bundle config, and the marketing site's hero fixture.
+  # Contract tests import the page and preview shells and import map the backend
+  # serves, the bundle config, and the marketing site's hero fixture.
   - src-tauri/cairn-transport/src/routes/pages_shell.js
+  - src-tauri/os/cairn-common/src/preview_shell/shell.js
   - src-tauri/os/cairn-core/src/pages/page_imports.js
   - src-tauri/tauri.conf.json
   - web/src/components/scenes/heroFixture.ts
