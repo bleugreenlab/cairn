@@ -1,3 +1,4 @@
+//! Canonical bytes accepted by native operator-act signers.
 use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
@@ -153,9 +154,11 @@ pub enum OperatorAct<'a> {
         project_id: &'a str,
         command: &'a str,
     },
+    /// Enrolling this Mac's key, signed by an enrolled security key.
     MacKeyEnroll {
         key_label: &'a str,
     },
+    /// Removing this Mac's key now; `key_id` is its bare `mk_` record id.
     MacKeyRemove {
         key_id: &'a str,
         key_label: &'a str,
@@ -164,9 +167,12 @@ pub enum OperatorAct<'a> {
         key_id: &'a str,
         key_label: &'a str,
     },
+    /// Enrolling a security key, signed by this Mac's key.
     SecurityKeyEnroll {
         key_label: &'a str,
     },
+    /// Removing a security key, signed by this Mac's key; `key_id` is its
+    /// registry reference.
     SecurityKeyRevoke {
         key_id: &'a str,
         key_label: &'a str,
@@ -178,10 +184,14 @@ pub enum OperatorAct<'a> {
         max_cores: &'a str,
         max_memory_bytes: &'a str,
     },
+    /// Changing `storage.backend`; `from` and `to` are the in-force and
+    /// proposed backend descriptors.
     StorageBackendSet {
         from: &'a str,
         to: &'a str,
     },
+    /// A `storage.backup` edit that reduces recovery depth; `from` and `to`
+    /// are the in-force and proposed backup descriptors.
     StorageBackupReduce {
         from: &'a str,
         to: &'a str,
@@ -429,6 +439,7 @@ fn ascii(text: &str) -> String {
     escaped
 }
 
+/// `text`'s length as an act's summary encodes it, escaped for display.
 pub fn escaped_len(text: &str) -> usize {
     ascii(text).len()
 }
@@ -440,6 +451,9 @@ fn variable(bytes: &mut Vec<u8>, value: &[u8]) -> Result<(), EncodingError> {
     Ok(())
 }
 
+/// `summary` is the runner's rendering of validated, current act facts.
+/// Fields retain their original UTF-8 bytes. The signer uses the same escaping
+/// for display, which is injective because a literal backslash is doubled.
 pub fn encode(
     act: &OperatorAct<'_>,
     audience: Audience<'_>,

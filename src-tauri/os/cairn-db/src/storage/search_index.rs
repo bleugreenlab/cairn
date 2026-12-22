@@ -2413,26 +2413,18 @@ impl SearchIndex {
             ));
         }
 
-        let scoped = |field, value: &str| -> Box<dyn Query> {
-            let own = self.exact_filter_query(field, value);
-            if !filters.tables_beside_scope {
-                return own;
-            }
-            let table = SearchContentType::DbTable.to_string();
-            Box::new(BooleanQuery::new(vec![
-                (Occur::Should, own),
-                (
-                    Occur::Should,
-                    self.exact_filter_query(self.fields.content_type, &table),
-                ),
-            ]))
-        };
         if let Some(ref issue_id) = filters.issue_id {
-            clauses.push((Occur::Must, scoped(self.fields.issue_id, issue_id)));
+            clauses.push((
+                Occur::Must,
+                self.exact_filter_query(self.fields.issue_id, issue_id),
+            ));
         }
 
         if let Some(ref thread_id) = filters.thread_id {
-            clauses.push((Occur::Must, scoped(self.fields.thread_id, thread_id)));
+            clauses.push((
+                Occur::Must,
+                self.exact_filter_query(self.fields.thread_id, thread_id),
+            ));
         }
 
         if let Some(ref content_types) = filters.content_types {
@@ -4301,7 +4293,6 @@ fn doc_i64(doc: &TantivyDocument, field: Field) -> DbResult<i64> {
 }
 
 fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
-    let beside = filters.tables_beside_scope && hit.content_type == SearchContentType::DbTable;
     if let Some(ref project_id) = filters.project_id {
         if &hit.project_id != project_id {
             return false;
@@ -4309,13 +4300,13 @@ fn hit_matches_filters(hit: &SearchIndexHit, filters: &SearchFilters) -> bool {
     }
 
     if let Some(ref issue_id) = filters.issue_id {
-        if !beside && !hit.issue_ids.contains(issue_id) {
+        if !hit.issue_ids.contains(issue_id) {
             return false;
         }
     }
 
     if let Some(ref thread_id) = filters.thread_id {
-        if !beside && !hit.thread_ids.contains(thread_id) {
+        if !hit.thread_ids.contains(thread_id) {
             return false;
         }
     }

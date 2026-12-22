@@ -3,7 +3,7 @@ use cairn_models::wire::claude_stream::{
     extract_assistant_content, extract_user_content, parse_event, ClaudeEvent, Usage,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -228,65 +228,7 @@ impl TranscriptEvent {
         Self::from_claude_event_unchecked(event, raw).observed()
     }
 
-    fn system_notice(session_id: &str, content: String, raw: Value) -> Self {
-        TranscriptEvent {
-            event_type: "system:message".to_string(),
-            session_id: Some(session_id.to_string()),
-            parent_tool_use_id: None,
-            content: Some(content),
-            thinking: None,
-            tool_name: None,
-            tool_input: None,
-            tool_uses: None,
-            tool_use_id: None,
-            tool_result: None,
-            is_error: false,
-            thinking_ms: None,
-            queued_message_id: None,
-            raw: Some(raw),
-        }
-    }
-
-    fn refusal_notice(event: &ClaudeEvent, raw: &Value) -> Option<Self> {
-        if let ClaudeEvent::User { session_id, .. } = event {
-            // WHY: the CLI relays its own retry prompt as a user line; the operator never wrote it.
-            return (raw.get("refusal_retry") == Some(&Value::Bool(true))).then(|| {
-                Self::system_notice(
-                    session_id,
-                    "Claude's safeguards stopped this response. Claude Code is retrying once on the same model."
-                        .to_string(),
-                    json!({"kind": "model_refusal_retry", "sender_name": "system"}),
-                )
-            });
-        }
-        let switch = event.model_refusal_fallback()?;
-        let ClaudeEvent::System { session_id, .. } = event else {
-            return None;
-        };
-        let category = switch
-            .category
-            .map(|category| format!(" ({category})"))
-            .unwrap_or_default();
-        Some(Self::system_notice(
-            session_id,
-            format!(
-                "Claude Code switched models after a refusal{category}: {} → {}. This session continues on {}.",
-                switch.original_model, switch.fallback_model, switch.fallback_model
-            ),
-            json!({
-                "kind": "model_refusal_fallback",
-                "sender_name": "system",
-                "originalModel": switch.original_model,
-                "fallbackModel": switch.fallback_model,
-                "category": switch.category,
-            }),
-        ))
-    }
-
     fn from_claude_event_unchecked(event: &ClaudeEvent, raw: Value) -> Self {
-        if let Some(notice) = Self::refusal_notice(event, &raw) {
-            return notice;
-        }
         match event {
             ClaudeEvent::System {
                 subtype,

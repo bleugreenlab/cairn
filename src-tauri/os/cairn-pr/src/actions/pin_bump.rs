@@ -817,36 +817,21 @@ pub(crate) async fn collect_inputs(
     base_branch: &str,
     policy: HumanBaseMergePolicyReadState,
 ) -> PinBumpInputs {
-    let unpinned = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         Path::new(&merge_context.mr.repo_path),
     );
-    let pinned = unpinned.pin_settled_read(&store);
-    let jj = pinned.as_ref().unwrap_or(&unpinned);
-    let head = pinned.clone().and_then(|jj| {
-        cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &merge_context.source_branch)?
-            .ok_or_else(|| {
-                format!(
-                    "the bookmark `{}` does not exist in the store",
-                    merge_context.source_branch
-                )
-            })
-    });
-    let target_tip = pinned.clone().and_then(|jj| {
-        let target = merge_context.target_branch.as_str();
-        if target == base_branch && !merge_context.mr.is_local {
-            cairn_core_base::jj::default_base_commit(&jj, &store, target)?
-                .ok_or_else(|| format!("the base branch `{target}` has no tip in the store"))
-        } else {
-            cairn_core_base::jj::bookmark_commit_checked(&jj, &store, target)?
-                .ok_or_else(|| format!("the bookmark `{target}` does not exist in the store"))
-        }
-    });
+    let resolve = |branch: &str| {
+        cairn_core_base::jj::bookmark_commit_checked(&jj, &store, branch)?
+            .ok_or_else(|| format!("the bookmark `{branch}` does not exist in the store"))
+    };
+    let head = resolve(&merge_context.source_branch);
+    let target_tip = resolve(&merge_context.target_branch);
 
     let merge_base = match (&head, &target_tip) {
         (Ok(head), Ok(target_tip)) => cairn_core_base::jj::revset_commit_checked(
-            jj,
+            &jj,
             &store,
             &format!("heads(::{head} & ::{target_tip})"),
         )
@@ -857,7 +842,7 @@ pub(crate) async fn collect_inputs(
     };
     let changed_files = match (&head, &merge_base) {
         (Ok(head), Ok(merge_base)) => {
-            cairn_core_base::jj::logical_changed_files(jj, &store, merge_base, head)
+            cairn_core_base::jj::logical_changed_files(&jj, &store, merge_base, head)
                 .map_err(|error| format!("jj could not diff {merge_base}..{head}: {error}"))
         }
         (Err(error), _) | (_, Err(error)) => Err(error.clone()),
@@ -867,7 +852,14 @@ pub(crate) async fn collect_inputs(
         .map_err(|error| format!("the project's config source could not be selected: {error}"));
     let base_config = target_tip.clone().and_then(|tip| {
         let config = config.as_ref().map_err(Clone::clone)?;
-        read_base_gate_config(&config.source(), &tip, &JjStoreTree { jj, store: &store })
+        read_base_gate_config(
+            &config.source(),
+            &tip,
+            &JjStoreTree {
+                jj: &jj,
+                store: &store,
+            },
+        )
     });
 
     let matched = match (&changed_files, &base_config) {
@@ -880,7 +872,7 @@ pub(crate) async fn collect_inputs(
         revision
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|revision| cairn_core_base::jj::text_at_revision(jj, &store, revision, path))
+            .and_then(|revision| cairn_core_base::jj::text_at_revision(&jj, &store, revision, path))
     };
     let (base_pin, head_pin, required) = match &matched {
         Some((spec, required)) => (

@@ -1,3 +1,4 @@
+//! Single-threaded virtual-time replay over the production dispatcher.
 use super::super::{
     candidate::{assemble_candidate, CandidateInputs},
     dispatcher::{Assignment, Candidate, Dispatcher, Effects, HardKey, Waiting},
@@ -17,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
+/// Preserve the pre-seat ordering, not the origin of a present-day check.
+/// The corpus validator separately proves immediate entitlement for standing work.
 fn pre_1502_seat(model: SeatModel, standing: bool) -> super::super::seat::Seat {
     use super::super::seat::Seat;
     match model {
@@ -40,6 +43,9 @@ pub(super) fn compile_slots(machine: &Machine) -> CompileSlots {
             .max(1),
     }
 }
+/// The reservation replay charges `entry` on `machine`: the recorded reservation with only the
+/// measured stamp that production's `charge_measured_peak` applies. Replay never charges a class
+/// prior, since the corpus lacks the own-evidence facts production's `charge_class_prior` reads.
 pub(super) fn replayed_reservation(entry: &Arrival, machine: &Machine) -> ResourceReservation {
     let mut reservation = entry.reservation.clone();
     if let Some(evidence) = entry.process_evidence_by_machine.get(&machine.id) {
@@ -81,6 +87,7 @@ pub struct TraceRun {
     #[serde(skip)]
     pub reservation_table: BTreeMap<String, BTreeMap<String, Vec<serde_json::Value>>>,
     pub entries: Vec<EntryOutcome>,
+    /// Initial occupants are tracked to settlement, but never enter arrival wait metrics.
     pub seeded_entries: Vec<EntryOutcome>,
     pub placements: Vec<PlacementOutcome>,
     pub violations: BTreeMap<String, u64>,
@@ -104,6 +111,7 @@ pub struct TraceRun {
     pub memory_safety_regressions_by_class: BTreeMap<String, u64>,
 }
 
+/// The CLI has exactly one implementation. Synthetic policies are confined to tests.
 pub(super) trait PlacementPolicy {
     fn configure_shared(&mut self, _corpus: &Corpus) -> Result<(), String> {
         Ok(())
@@ -241,6 +249,7 @@ enum Event {
     Finish(String, u64),
     Machine(MachineEvent),
     Claim(String, u64),
+    /// An executor's refusal of an offer outside the entry's handed candidate set.
     Reject(Assignment),
     Deadline,
 }
@@ -264,6 +273,7 @@ impl Event {
                     MachineEventKind::DiskClose => 9,
                 }
             }
+            // Both are an executor's answer to an offer.
             Self::Claim(..) | Self::Reject(_) => 13,
             Self::Deadline => 14,
         }
@@ -300,10 +310,13 @@ pub(super) struct EngineOptions {
     fault: Option<IntegrityFault>,
 }
 
+/// Deliberate harness corruption, injected only by tests to prove the integrity stops fire.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IntegrityFault {
+    /// The adapter's assembled need no longer follows from its source inputs.
     AdapterNeed,
+    /// A retained offer snapshot no longer describes the machine its candidate was handed for.
     UnboundSnapshot,
 }
 
@@ -333,12 +346,16 @@ impl EngineOptions {
     }
 }
 
+/// The source facts one candidate is assembled from, captured before its assembly. The adapter
+/// assembles from it and the audit reconstructs from it, so parity compares two derivations of
+/// one input, never an offer-time derivation with a later one.
 struct AdmissionSnapshot {
     machine: Machine,
     slots: CompileSlots,
     era: PeerProtocolEra,
 }
 
+/// A candidate as handed to the policy, inseparable from the snapshot it was assembled from.
 struct HandedCandidate {
     candidate: Candidate,
     source: AdmissionSnapshot,
@@ -346,6 +363,7 @@ struct HandedCandidate {
 
 struct Engine<'a, P> {
     seat_model: SeatModel,
+    /// Every recorded peer version and required feature name is read through this one era.
     peer_protocol: PeerProtocolEra,
     #[cfg(test)]
     options: EngineOptions,
@@ -367,6 +385,7 @@ struct Engine<'a, P> {
     running: BTreeMap<String, Running>,
     pending: BTreeMap<String, Pending>,
     executor_holds: BTreeMap<String, (String, Need)>,
+    /// Each entry's latest handed set, every candidate with its pre-assembly snapshot.
     handed_candidates: BTreeMap<String, BTreeMap<String, HandedCandidate>>,
     announced_rooms: BTreeMap<String, (u64, AnnouncedRoom)>,
     announced_holds: BTreeMap<String, BTreeMap<String, (u64, Need)>>,
@@ -390,6 +409,8 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         self.serial += 1;
         self.events.insert((at, event.class(), self.serial), event);
     }
+    /// The timed span is the policy's own work alone. Snapshot capture precedes the command;
+    /// reconstruction, parity, auditing and every effect follow the timer.
     fn call(&mut self, command: PolicyCommand) -> Result<(), String> {
         let start = Instant::now();
         let effects = self.policy.apply(command, self.now);
@@ -439,6 +460,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         self.shared_blocked = blocked;
         Ok(())
     }
+    /// The source facts the adapter reads for `id`, captured once per handed candidate.
     fn snapshot(&self, id: &str) -> AdmissionSnapshot {
         let machine = self.hosts[id].machine.clone();
         AdmissionSnapshot {
@@ -514,6 +536,8 @@ impl<P: PlacementPolicy> Engine<'_, P> {
     fn slots(&self, id: &str) -> CompileSlots {
         compile_slots(&self.hosts[id].machine)
     }
+    /// Hands `entry` its candidates. Each one's source snapshot is captured before its assembly
+    /// and retained with it; the entry's previous handed set is replaced whole.
     fn candidates(&mut self, entry: &Arrival) -> Result<HashMap<String, Candidate>, String> {
         let era = self.peer_protocol;
         let ids: Vec<_> = self
@@ -557,6 +581,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
     }
     fn enqueue(&mut self, id: &str) -> Result<(), String> {
         let e = self.entries[id].clone();
+        // A lost claim restarts only within its original caller horizon.
         if self.now >= e.horizon_ms {
             let out = self
                 .outcomes
@@ -715,6 +740,8 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                 room.charge(&need.clone());
             }
         }
+        // Reserve requests take no share until the executor answers. Only
+        // unresolved ordinary deliveries spend the engine's announced figures.
         for (id, pending) in &self.pending {
             if pending.assignment.executor_id == machine
                 && pending.assignment.generation == generation
@@ -736,6 +763,8 @@ impl<P: PlacementPolicy> Engine<'_, P> {
     fn effects(&mut self, effects: Effects) -> Result<(), String> {
         let mut changed = Vec::new();
         for id in effects.expired {
+            // Expiring no entry that has arrived is the policy's own invalidity: the named gate,
+            // checked before any entry is indexed, with no outcome invented.
             if !self.outcomes.contains_key(&id) {
                 audit::record(&mut self.result.violations, "candidate_set");
                 continue;
@@ -757,6 +786,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             }
         }
         for (entry, machine, generation) in effects.released {
+            // Releasing a hold on a machine the corpus lacks is the policy's own invalidity.
             let Some(host) = self.hosts.get(&machine) else {
                 audit::record(&mut self.result.violations, "candidate_set");
                 continue;
@@ -781,6 +811,9 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             }
         }
         for a in effects.assigned {
+            // An assignment naming no entry that has arrived is the policy's own invalidity, and
+            // is checked before any entry, outcome or host is indexed. With no live entry there is
+            // nothing to audit, charge or refuse, and no outcome to invent.
             let Some(outcome) = self.outcomes.get(&a.entry_id) else {
                 audit::record(&mut self.result.violations, "candidate_set");
                 continue;
@@ -856,6 +889,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
             }
             self.serial += 1;
             let token = self.serial;
+            // Only zero-latency fixtures need pacing after a same-instant refusal.
             let retry_floor =
                 u64::from(self.delivery_refused_at.get(&a.entry_id) == Some(&self.now));
             let at = self.now.saturating_add(self.latency.max(retry_floor));
@@ -878,6 +912,10 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         }
         Ok(())
     }
+    /// The need every charge, hold and delivery of a handed candidate uses: the independent audit
+    /// reconstruction from the candidate's own offer-time snapshot. The adapter's need is read
+    /// here only to prove it equal. A snapshot that no longer describes its candidate, or a
+    /// disagreement, is a harness integrity failure, never a policy result.
     fn authoritative_need(
         &self,
         entry_id: &str,
@@ -913,6 +951,10 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         }
         Ok(need)
     }
+    /// An assignment naming a machine the entry was not handed is the policy's own invalidity: a
+    /// named gate, audited on need-free source facts. It is charged nothing, never becomes
+    /// pending and reconstructs no need. The executor's refusal arrives after the offer latency,
+    /// at least one millisecond, so a policy repeating the offer advances toward the horizon.
     fn refuse_outside_candidate_set(&mut self, a: Assignment) {
         audit::record(&mut self.result.violations, "candidate_set");
         let kinds = self
@@ -932,6 +974,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         self.schedule(at, Event::Reject(a));
     }
     fn reject(&mut self, mut a: Assignment) -> Result<(), String> {
+        // A later valid offer, a start or a terminal outcome supersedes the refused offer.
         if self.pending.contains_key(&a.entry_id)
             || self.running.contains_key(&a.entry_id)
             || self
@@ -944,6 +987,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         let Some(seq) = self.hosts.get(&a.executor_id).map(|host| host.seq) else {
             return self.call(PolicyCommand::Decline(a));
         };
+        // Refusal names the latest figures received, as a delivery refusal does.
         a.seq = seq;
         let machine = a.executor_id.clone();
         self.call(PolicyCommand::Decline(a))?;
@@ -1055,8 +1099,8 @@ impl<P: PlacementPolicy> Engine<'_, P> {
         }
         let room = self.room(&machine);
         let holds = self.holds(&machine);
-        // WHY: mirrors cairn-exec's evaluate_admission_ledger, room_of and admission_verdict, and
-        // its protected-headroom branch: admission is evaluated anew at delivery.
+        // Mirrors cairn-exec's evaluate_admission_ledger/room_of/admission_verdict
+        // and its protected-headroom branch: admission is evaluated anew at delivery.
         {
             let entry = &self.entries[&id];
             let passed = room
@@ -1096,8 +1140,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                         .entry(self.entries[&id].work_class.as_str().into())
                         .or_default() += 1;
                 }
-                // WHY: mirrors the runner's placement_for, which attaches headroom only for
-                // authorized offers.
+                // The runner's placement_for attaches headroom only for authorized offers.
                 if (!pending.need.interactive || (pending.need.compile && room.slots.slots == 1))
                     && self.now < self.entries[&id].horizon_ms
                     && pending
@@ -1112,6 +1155,7 @@ impl<P: PlacementPolicy> Engine<'_, P> {
                 {
                     self.result.headroom_holds_installed += 1;
                 }
+                // Refusal names the latest figures received, not the old offer's room.
                 pending.assignment.seq = self.hosts[&machine].seq;
                 self.settle_shared(&id, pending.assignment.shared_charge_id)?;
                 self.call(PolicyCommand::Decline(pending.assignment))?;
@@ -1182,6 +1226,8 @@ impl<P: PlacementPolicy> Engine<'_, P> {
     fn machine_event(&mut self, event: MachineEvent) -> Result<(), String> {
         let id = event.machine;
         let kind = event.kind;
+        // The corpus's era validated this replacement's recorded protocol, and filtering and the
+        // audit read it through that era from here on.
         if let Some(capacity) = event.capacity {
             self.hosts.get_mut(&id).unwrap().machine = capacity;
         }
@@ -1368,6 +1414,10 @@ pub(super) fn run_trace_force_classified(
     )
 }
 
+/// Every harness integrity failure (an era refusal, an offer snapshot unbound from its
+/// candidate, or adapter/audit disagreement) returns `Err` at once through `?`: no further
+/// policy command, stranded check or envelope follows. A policy's own invalidity is instead a
+/// measured violation.
 fn run_with_options<P: PlacementPolicy>(
     corpus: &Corpus,
     trace: &Trace,
@@ -1545,6 +1595,7 @@ fn run_with_options<P: PlacementPolicy>(
     for id in ids {
         engine.announce(&id)?;
     }
+    // Canonical source order precedes the only seeded operation: equal-class permutation.
     let mut source = Vec::new();
     for entry in &trace.arrivals {
         source.push((
@@ -1575,6 +1626,7 @@ fn run_with_options<P: PlacementPolicy>(
         engine.schedule(at, event);
     }
     loop {
+        // Claims and withdrawals cancel dispatcher deadlines; never retain stale wakeups.
         engine.events.retain(|(_, class, _), _| *class != 14);
         if let Some(deadline) = engine.policy.next_deadline() {
             if !engine

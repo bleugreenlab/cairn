@@ -256,9 +256,6 @@ pub(super) fn gate_resource_change(
         return Err(build_failure(index, item, refusal));
     }
     let kind = resource.kind();
-    if let Some(refusal) = previews::legacy_refusal(kind, item.mode, item.payload.as_ref()) {
-        return Err(build_failure(index, item, refusal));
-    }
     if let Some(refusal) = retired_model_keys_refusal(kind, item.payload.as_ref()) {
         return Err(build_failure(index, item, refusal));
     }

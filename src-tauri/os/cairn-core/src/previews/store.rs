@@ -342,3 +342,80 @@ pub async fn current_cairn_unavailable(
     })
     .map_err(|error| format!("read trusted preview failure: {error}"))
 }
+
+pub(crate) async fn record_capture_failure(
+    db: &LocalDb,
+    record: &PreviewRecord,
+    message: &str,
+    source: &'static str,
+    actor: Option<String>,
+    at: u64,
+) -> Result<(), String> {
+    let record = record.clone();
+    let message = failure_summary(message);
+    db.write(move |conn| {
+        let record = record.clone();
+        let message = message.clone();
+        let actor = actor.clone();
+        Box::pin(async move {
+            let changed = conn.execute(
+                "UPDATE previews SET failure_attribution = 'cairn', failure = ?1, failure_log = NULL \
+                 WHERE id = ?2 AND commit_id IS ?3 AND started_at = ?4 \
+                 AND ready_at IS ?5 AND routes = ?6 AND state = 'ready'",
+                params![
+                    message.clone(),
+                    record.id.clone(),
+                    record.commit_id.clone(),
+                    record.started_at as i64,
+                    record.ready_at.map(|value| value as i64),
+                    serde_json::to_string(&record.routes).unwrap_or_else(|_| "[]".into())
+                ],
+            ).await?;
+            if changed > 0 {
+                let detail = serde_json::json!({
+                    "phase": "capture",
+                    "previewId": record.id,
+                    "startedAt": record.started_at,
+                    "message": message,
+                });
+                conn.execute(
+                    "INSERT INTO preview_events (id, project_id, issue_id, branch, commit_id, kind, actor, source, detail, at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'cairn_unavailable', ?6, ?7, ?8, ?9)",
+                    params![
+                        uuid::Uuid::now_v7().to_string(),
+                        record.project_id,
+                        record.issue_id,
+                        record.branch,
+                        record.commit_id,
+                        actor,
+                        source,
+                        detail.to_string(),
+                        at as i64
+                    ],
+                ).await?;
+            }
+            Ok(())
+        })
+    }).await.map_err(|error| format!("record preview capture failure: {error}"))
+}
+
+pub(crate) async fn clear_capture_failure(
+    db: &LocalDb,
+    record: &PreviewRecord,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE previews SET failure_attribution = NULL, failure = NULL, failure_log = NULL \
+         WHERE id = ?1 AND commit_id IS ?2 AND started_at = ?3 \
+         AND ready_at IS ?4 AND routes = ?5 AND state = 'ready'",
+        params![
+            record.id.clone(),
+            record.commit_id.clone(),
+            record.started_at as i64,
+            record.ready_at.map(|value| value as i64),
+            serde_json::to_string(&record.routes).unwrap_or_else(|_| "[]".into())
+        ],
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| format!("clear preview capture failure: {error}"))
+}

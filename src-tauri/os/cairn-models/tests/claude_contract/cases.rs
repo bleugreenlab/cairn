@@ -13,11 +13,10 @@ use cairn_models::session::events::{SessionEvent, TurnStatus};
 use cairn_models::session::mcp::{McpServer, McpServers, McpTransport};
 use cairn_models::wire::claude_stream::init::{builtin_tools, missing_core_verbs};
 use cairn_models::wire::claude_stream::{
-    extract_tool_start, message_start_usage, stderr_failure, terminal_claude_refusal,
-    terminal_provider_depletion, ClaudeEvent, ControlResponseInner, PendingRefusal,
-    ProviderDepletion, StderrFailure, StreamEventInner, StreamEvidence,
+    extract_tool_start, message_start_usage, stderr_failure, terminal_provider_depletion,
+    ClaudeEvent, ControlResponseInner, ProviderDepletion, StderrFailure, StreamEventInner,
+    StreamEvidence,
 };
-use cairn_models::wire::{ProviderRefusal, ProviderRefusalKind};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -428,111 +427,6 @@ pub fn result_is_error_is_authoritative(env: &ContractEnv) -> CaseResult {
         ),
         || format!("Cairn read the failed turn as {complete:?}"),
     )
-}
-
-const REFUSAL_EXPLANATION: &str = "CANARY-refusal-explanation";
-
-fn flagged_turn(c: Check, env: &ContractEnv) -> Result<(Session, Vec<String>), CaseFailure> {
-    c.setup(
-        std::fs::write(
-            env.config.join("settings.json"),
-            json!({"switchModelsOnFlag": true}).to_string(),
-        ),
-        "planting user settings that allow model switching",
-    )?;
-    let refusal = || Mode::Refusal {
-        category: "frontier_llm",
-        explanation: REFUSAL_EXPLANATION,
-    };
-    // WHY: the CLI answers a first refusal by retrying once on the same model whatever the
-    // setting says, so only a second refusal reaches the choice to switch models.
-    env.fake.queue([refusal(), refusal()]);
-    let mut session = launch(c, env, Launch::new().model(Model::OPUS))?;
-    session.run_turn(c, "Say hello.")?;
-    let models = env
-        .fake
-        .inference()
-        .iter()
-        .map(|request| {
-            request.body["model"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string()
-        })
-        .collect();
-    Ok((session, models))
-}
-
-fn refusal(session: &Session) -> Option<ProviderRefusal> {
-    let mut pending = PendingRefusal::default();
-    for event in session.events() {
-        pending.observe(event);
-        if let ClaudeEvent::Result {
-            is_error,
-            result,
-            data,
-            ..
-        } = event
-        {
-            return terminal_claude_refusal(*is_error, result.as_deref(), data, pending.take());
-        }
-    }
-    None
-}
-
-pub fn a_flagged_turn_ends_refused_without_switching_models(env: &ContractEnv) -> CaseResult {
-    let c = Check("a_flagged_turn_ends_refused_without_switching_models");
-    let (session, models) = flagged_turn(c, env)?;
-    c.that(
-        !models.is_empty() && models.iter().all(|model| *model == models[0]),
-        || format!("the flagged turn switched models: {models:?}"),
-    )?;
-    c.that(
-        session
-            .events()
-            .all(|event| event.model_refusal_fallback().is_none()),
-        || format!("the CLI announced a model switch\n{}", session.report()),
-    )?;
-    c.that(
-        session
-            .frames
-            .iter()
-            .any(|frame| frame.subtype() == "model_refusal_no_fallback"),
-        || {
-            format!(
-                "the CLI sent no model_refusal_no_fallback\n{}",
-                session.report()
-            )
-        },
-    )?;
-    let refusal = c.some(refusal(&session), "a terminal refusal")?;
-    c.that(
-        refusal.kind == ProviderRefusalKind::ClaudeStopReasonRefusal
-            && refusal.message.contains("frontier_llm")
-            && refusal.message.contains(REFUSAL_EXPLANATION),
-        || format!("the refusal read as {refusal:?}"),
-    )
-}
-
-pub fn a_model_switch_reads_as_a_recovered_turn(env: &ContractEnv) -> CaseResult {
-    let c = Check("a_model_switch_reads_as_a_recovered_turn");
-    let (session, models) = flagged_turn(c, env)?;
-    let switch = c.some(
-        session
-            .events()
-            .find_map(ClaudeEvent::model_refusal_fallback),
-        "a model_refusal_fallback naming both models",
-    )?;
-    c.that(
-        models.first().map(String::as_str) == Some(switch.original_model)
-            && models.last().map(String::as_str) == Some(switch.fallback_model)
-            && switch.original_model != switch.fallback_model,
-        || format!("the CLI announced {switch:?} but asked {models:?}"),
-    )?;
-    let refusal = refusal(&session);
-    c.that(refusal.is_none(), || {
-        format!("a recovered turn read as refused: {refusal:?}")
-    })
 }
 
 fn depletion(session: &Session) -> Option<ProviderDepletion> {

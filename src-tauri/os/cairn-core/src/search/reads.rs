@@ -134,11 +134,6 @@ pub(crate) struct SearchRecord {
     pub query: String,
     pub filters: String,
     pub results: Vec<StoredResult>,
-    pub section: Vec<StoredResult>,
-}
-
-fn section_rank(position: usize) -> i64 {
-    -(position as i64 + 1)
 }
 
 pub(crate) fn caller_of(run_id: Option<&str>) -> Option<String> {
@@ -314,25 +309,6 @@ impl SearchRecords {
         });
         while run.searches.len() > RECENT_PER_RUN {
             run.searches.pop_front();
-        }
-    }
-
-    pub(crate) fn remember_section(&self, run_id: &str, id: i64, section: &[StoredResult]) {
-        let Ok(mut recent) = self.recent.lock() else {
-            return;
-        };
-        let Some(search) = recent
-            .runs
-            .get_mut(run_id)
-            .and_then(|run| run.searches.iter_mut().find(|search| search.id == id))
-        else {
-            return;
-        };
-        for (position, result) in section.iter().enumerate() {
-            search
-                .ranks
-                .entry(normalise_for_match(&result.uri))
-                .or_insert(section_rank(position));
         }
     }
 
@@ -617,22 +593,10 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
         text(timing.web.redirect.map(|legacy| legacy.name().to_string())),
     ];
     let id = search.id;
-    let ranked: Vec<(i64, StoredResult)> = search
-        .results
-        .into_iter()
-        .enumerate()
-        .map(|(position, result)| (position as i64 + 1, result))
-        .chain(
-            search
-                .section
-                .into_iter()
-                .enumerate()
-                .map(|(position, result)| (section_rank(position), result)),
-        )
-        .collect();
+    let results = search.results;
     db.write(move |conn| {
         let params = params.clone();
-        let ranked = ranked.clone();
+        let results = results.clone();
         Box::pin(async move {
             conn.execute(
                 "INSERT INTO search_reads (id, created_at, scope_kind, mode, lexical_ms, \
@@ -645,13 +609,13 @@ async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
                 params,
             )
             .await?;
-            for (rank, result) in ranked {
+            for (rank, result) in results.into_iter().enumerate() {
                 conn.execute(
                     "INSERT INTO search_results (search_id, rank, uri, kind) \
                      VALUES (?1, ?2, ?3, ?4)",
                     vec![
                         Value::Integer(id),
-                        Value::Integer(rank),
+                        Value::Integer(rank as i64 + 1),
                         Value::Text(result.uri),
                         Value::Text(result.kind),
                     ],

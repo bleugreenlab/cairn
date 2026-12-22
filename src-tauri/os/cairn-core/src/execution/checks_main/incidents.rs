@@ -5,7 +5,7 @@ use cairn_core_base::issues::authorship::IssueAuthorship;
 use cairn_core_base::storage::{DbError, DbResult};
 use sha2::{Digest, Sha256};
 
-pub(super) fn digest(parts: &[&str]) -> String {
+fn digest(parts: &[&str]) -> String {
     let mut hash = Sha256::new();
     for part in parts {
         hash.update((part.len() as u64).to_le_bytes());

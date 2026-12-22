@@ -2,24 +2,25 @@ use super::specs::*;
 use super::types::*;
 use cairn_uri::ResourceKind;
 
-pub const PREVIEW_LIVE_RETIRED: &str = "cairn:~/preview no longer runs a live preview (tenet 1565): routes, wait and action are retired, and so are modes create and patch. Publish screenshots of component scenes instead: commit the change, write a scene under $TMPDIR (or proto/) and run `bun run screenshot <scene.tsx> --publish`, or write mode replace {screenshots:[{label, scene?, state?, theme?, viewport?:{width,height}, pngBase64 | imageUri}]}.";
-
-pub const PREVIEW_RETIRED_KEYS: &[&str] = &["routes", "wait", "action"];
-
-const PREVIEW_SCREENSHOTS: KeySpec = KeySpec::new(
-    "screenshots",
+const PREVIEW_ROUTES: KeySpec = KeySpec::new(
+    "routes",
     KeyType::Array(&KeyType::Object),
-    "[{label, scene?, state?, theme?:\"light\"|\"dark\", viewport?:{width,height}, pngBase64 | imageUri}] in gallery order, at least one. pngBase64 is the raw base64 of a PNG or WebP of at most 15 MiB (a leading data:image/png;base64, is stripped); imageUri is an image already stored on this issue (cairn://p/P/N/images/K). Cairn stamps the branch head's commit; a client commit is refused",
+    "[{path, label}]: the app paths the preview opens on, path starting with `/`; absent keeps the preview's routes (a new preview opens on `/`)",
 );
-const PREVIEW_IDS: KeySpec = KeySpec::new(
-    "ids",
-    KeyType::Array(&KeyType::Str),
-    "the ids of the entries to remove, as a read lists them; omit to clear the gallery (an empty list is refused)",
+const PREVIEW_WAIT: KeySpec = KeySpec::new(
+    "wait",
+    KeyType::Int,
+    "seconds to wait for ready or failed (default 300, at most 900; 0 returns at once with the preview building)",
+);
+const PREVIEW_ACTION: KeySpec = KeySpec::new(
+    "action",
+    KeyType::Str,
+    "restart: stop the preview and start it again from the branch head, keeping its routes; returns at once with it building",
 );
 
 const PREVIEW_PROJECTIONS: &[ProjectionSpec] = &[ProjectionSpec {
     key: "format",
-    values: "json for the PreviewCard {branch, issueNumber, headCommitId, screenshots} (absent = Markdown)",
+    values: "json for the preview as structured data (absent = Markdown)",
 }];
 
 const PREVIEW_RELATED: &[RelatedSpec] = &[RelatedSpec {
@@ -32,41 +33,53 @@ macro_rules! preview_mutations {
     ($target:literal) => {
         &[
             MutationSpec {
-                mode: ChangeMode::Replace,
-                required: &[PREVIEW_SCREENSHOTS],
-                optional: &[],
+                mode: ChangeMode::Create,
+                required: &[],
+                optional: &[PREVIEW_ROUTES, PREVIEW_WAIT],
                 authority: Authority::Anyone,
-                label: "publish this branch's preview screenshots, replacing the gallery (earlier images stay readable)",
+                label: "start this branch's preview, or join the running one, and wait for it",
                 example: concat!(
                     "write({changes:[{target:\"",
                     $target,
-                    "\",mode:\"replace\",payload:{screenshots:[{label:\"Review, empty\",scene:\"ReviewPanel\",state:\"empty\",theme:\"dark\",viewport:{width:1280,height:800},pngBase64:\"iVBORw0KGgo...\"}]}}]}) | from a shell: bun run screenshot <scene.tsx> --publish"
+                    "\",mode:\"create\",payload:{routes:[{path:\"/\",label:\"home\"}]}}]})"
                 ),
             },
             MutationSpec {
-                mode: ChangeMode::Append,
-                required: &[PREVIEW_SCREENSHOTS],
-                optional: &[],
+                mode: ChangeMode::Replace,
+                required: &[],
+                optional: &[PREVIEW_ROUTES, PREVIEW_WAIT],
                 authority: Authority::Anyone,
-                label: "add preview screenshots after the gallery's existing ones",
+                label: "ensure this branch's preview (same as create)",
                 example: concat!(
                     "write({changes:[{target:\"",
                     $target,
-                    "\",mode:\"append\",payload:{screenshots:[{label:\"Review, error\",imageUri:\"cairn://p/PROJECT/NUMBER/images/3\"}]}}]}) | from a shell: bun run screenshot <scene.tsx> --publish --append"
+                    "\",mode:\"replace\",payload:{wait:60}}]})"
+                ),
+            },
+            MutationSpec {
+                mode: ChangeMode::Patch,
+                required: &[],
+                optional: &[PREVIEW_ACTION, PREVIEW_ROUTES, PREVIEW_WAIT],
+                authority: Authority::Anyone,
+                label: "restart the preview from the branch head, or change its routes",
+                example: concat!(
+                    "restart: write({changes:[{target:\"",
+                    $target,
+                    "\",mode:\"patch\",payload:{action:\"restart\"}}]}) | new routes: write({changes:[{target:\"",
+                    $target,
+                    "\",mode:\"patch\",payload:{routes:[{path:\"/settings\",label:\"settings\"}]}}]})"
                 ),
             },
             MutationSpec {
                 mode: ChangeMode::Delete,
                 required: &[],
-                optional: &[PREVIEW_IDS],
+                optional: &[],
                 authority: Authority::Anyone,
-                label: "remove preview screenshots from the gallery: all, or those named by id (the images stay readable)",
+                label: "stop the preview; it leaves nothing running",
                 example: concat!(
-                    "all: write({changes:[{target:\"",
+                    "write({changes:[{target:\"",
                     $target,
-                    "\",mode:\"delete\"}]}) | some: write({changes:[{target:\"",
-                    $target,
-                    "\",mode:\"delete\",payload:{ids:[\"ID\"]}}]})"
+                    "\",mode:\"delete\"}]})"
                 ),
             },
         ]
@@ -76,8 +89,8 @@ macro_rules! preview_mutations {
 pub(crate) const NODE_PREVIEW_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::NodePreview,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/preview",
-    name: "Preview screenshots",
-    description: "The PR Preview Screenshots of this node's branch: labelled captures of component scenes, shown on the PR card. A read lists each with its image, scene, state, theme, viewport, the commit it was published at and whether that is still the branch head. Publish them with `bun run screenshot <scene.tsx> --publish` from a committed tree, or a replace or append write carrying pngBase64 or an imageUri already on this issue; Cairn stamps the branch head's commit, and the reply gives each entry's id, image URI and a ![label](uri) line to paste into a PR body. A gallery belongs to the branch, so a delegated task's cairn:~/preview is its owning node's. Screenshots are evidence for the reviewer and never gate a merge.",
+    name: "Branch preview",
+    description: "The real Cairn app for this node's branch, served live over a sanitized copy of the operator's data. A read shows its state (building, starting, ready, failed or stopped), URL, routes, runner kind and commit, timings, a failure summary and log with whether the branch or Cairn owns it, the idle deadline, and a log tail; reading it counts as use. Create ensures it and waits for ready or failed; open the URL in cairn:~/browser. A preview belongs to the branch, so a delegated task's cairn:~/preview is its owning node's. It stops after 30 minutes unused, when the branch merges, or when the issue resolves.",
     read_projections: PREVIEW_PROJECTIONS,
     related: PREVIEW_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
@@ -87,25 +100,20 @@ pub(crate) const NODE_PREVIEW_CONTRACT: ResourceContract = ResourceContract {
 pub(crate) const ISSUE_PREVIEW_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::IssuePreview,
     uri_template: "cairn://p/{project}/{number}/preview",
-    name: "Issue preview screenshots",
-    description: "The preview screenshots of the issue's current branch: the branch of its most recent execution that has one. Reads and writes exactly as a node's cairn:~/preview does.",
+    name: "Issue branch preview",
+    description: "The live preview of the issue's current branch: the branch of its most recent execution that has one. Reads and writes exactly as a node's cairn:~/preview does.",
     read_projections: PREVIEW_PROJECTIONS,
     related: PREVIEW_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: preview_mutations!("cairn://p/PROJECT/NUMBER/preview"),
 };
 
-const PROJECT_PREVIEWS_PROJECTIONS: &[ProjectionSpec] = &[ProjectionSpec {
-    key: "format",
-    values: "json for [{branch, issueNumber, count, newestAt, stale}] (absent = Markdown)",
-}];
-
 pub(crate) const PROJECT_PREVIEWS_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectPreviews,
     uri_template: "cairn://p/{project}/previews",
-    name: "Project preview screenshots",
-    description: "Every branch of this project with preview screenshots, most recently published first: branch, issue, how many, when, and how many were taken at a commit other than the branch head. Publish or remove them at the node's cairn:~/preview or the issue's /preview.",
-    read_projections: PROJECT_PREVIEWS_PROJECTIONS,
+    name: "Project previews",
+    description: "Every branch preview this project has, live or as it last stood, most recently used first: branch, state, URL, runner kind and issue. Start or stop one at its node's cairn:~/preview or its issue's /preview.",
+    read_projections: PREVIEW_PROJECTIONS,
     related: NO_RELATED,
     cross_actions: NO_CROSS_ACTIONS,
     mutations: NO_MUTATIONS,

@@ -10,7 +10,7 @@ pub enum AuthoredSearch {
 }
 
 pub const SEARCH_KIND_VALUES: &str =
-    "comma list of issue, comment, artifact, chat_turn, message, post, tenet, thread_row, help, file, skill, agent, recipe, workflow, response, route, db_table";
+    "comma list of issue, comment, artifact, chat_turn, message, post, tenet, thread_row, help, file, skill, agent, recipe, workflow, response, route";
 
 macro_rules! search_description {
     ($scope:literal) => {
@@ -28,11 +28,9 @@ macro_rules! search_description {
              branch changed is marked; read file:PATH for your branch's text. Library definitions in \
              force (kinds skill, agent, recipe, workflow, response, route, at cairn://skills/ID and \
              the like) are the project's for a project search and the workspace's for one without \
-             a project. Each main-database table is a hit too (kind db_table, at \
-             cairn://db?table=NAME), found by what its rows hold; its rows are not indexed. \
-             docs/search.md lists \
+             a project. docs/search.md lists \
              what it does not cover and where to look instead. It returns only what a plain read \
-             would: an outside client's grant excludes thread_row and db_table (cairn/8011).\n\
+             would: an outside client's grant excludes thread_row (cairn/8011).\n\
              q= ranks lexically, two lines per hit (uri, kind, time, role, turn span, then an \
              excerpt), and adjacent turns of one conversation merge into one hit. Add &semantic to \
              request the meaning lane (live benchmark: about 1.3 s total at p90 when it fell back \
@@ -49,7 +47,7 @@ macro_rules! search_description {
              documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, \
              created_at): key is the unique `type:id` source key; uri opens the document, and \
              several events of one turn share it, as do an artifact's versions; kind is \
-             issue|comment|artifact|chat_turn|message|post|tenet|thread_row|help|file|skill|agent|recipe|workflow|response|route|db_table; project and thread are today's names (NULL for a \
+             issue|comment|artifact|chat_turn|message|post|tenet|thread_row|help|file|skill|agent|recipe|workflow|response|route; project and thread are today's names (NULL for a \
              workspace post or a document outside any thread); issue is the issue number; node is \
              `exec/node[/task/T]`; turn is the transcript turn; created_at is epoch seconds.\n\
              thread_rows(key, uri, thread, table_name, row_key, row, created_at): one per row of a \

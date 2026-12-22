@@ -1,3 +1,4 @@
+//! Only typed fields cross this boundary. Raw diagnostics have no output slot.
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -24,6 +25,7 @@ pub struct Sanitizer {
     machines: BTreeMap<String, String>,
     pub provenance: Provenance,
 }
+// RFC 2104 HMAC-SHA256, with a fixed 32-byte per-corpus key.
 fn hmac(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
     let mut inner = Sha256::new();
     let mut outer = Sha256::new();

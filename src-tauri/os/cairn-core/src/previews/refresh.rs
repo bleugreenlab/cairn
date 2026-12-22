@@ -503,7 +503,7 @@ impl FailCause {
 #[derive(Debug)]
 enum Classified {
     Refreshed {
-        manifest: Box<SeedManifest>,
+        manifest: SeedManifest,
         report: PathBuf,
         budget_ms: u64,
     },
@@ -588,7 +588,7 @@ fn classify(run: WindowRun, out: &Path) -> Classified {
                 (limits.window_ms - limits.reserve_ms).max(0.0) as u64
             });
             Classified::Refreshed {
-                manifest: Box::new(manifest),
+                manifest,
                 report: report_path,
                 budget_ms,
             }

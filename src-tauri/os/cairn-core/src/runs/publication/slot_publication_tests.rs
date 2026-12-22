@@ -481,7 +481,6 @@ async fn a_cancel_after_the_upload_is_observed_leaves_the_publication_to_stand()
             waiting_on: None,
             late_report: None,
             published_ms: None,
-            notice_undeliverable: None,
             number: None,
             owner_home: None,
         },

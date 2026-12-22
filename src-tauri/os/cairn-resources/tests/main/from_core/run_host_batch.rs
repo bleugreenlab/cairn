@@ -162,7 +162,6 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
             settlement: None,
             late_report: None,
             published_ms: None,
-            notice_undeliverable: None,
             number: None,
             owner_home: None,
         },

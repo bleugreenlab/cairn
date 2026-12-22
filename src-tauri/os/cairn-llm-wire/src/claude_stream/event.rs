@@ -188,8 +188,6 @@ pub struct ClaudeMessage {
     pub content: MessageContentInner,
     #[serde(default)]
     pub stop_reason: Option<String>,
-    #[serde(default)]
-    pub stop_details: Option<Value>,
 }
 
 impl ClaudeMessage {

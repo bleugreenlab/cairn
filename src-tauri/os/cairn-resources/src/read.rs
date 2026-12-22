@@ -360,7 +360,6 @@ async fn produce_schema_overview(
         table: find_query_value(params, "table").map(str::to_string),
         offset,
         limit,
-        described: resource == "cairn://db",
     };
     let overview = if json {
         cairn_core::internal::resource_support::sql_schema::overview_document(

@@ -1,3 +1,23 @@
+//! Contributing fork work upstream (`execution.cutFrom`): a job cut from
+//! upstream's default branch that ports named fork-main landings onto it.
+//!
+//! Filing resolves each named fork issue to every landing it has on the
+//! fork's default branch, refuses anything it cannot carry, and freezes the result
+//! into the execution's snapshot as an [`UpstreamCut`]. The job's branch
+//! starts at upstream's tip as a read-only upstream base and catches up by
+//! replay.
+//!
+//! Every commit on the branch names the landings it carries in a
+//! `Cairn-Fork-Commit` trailer. The agent writes the trailers and Cairn
+//! verifies them at the boundary, [`verify_fork_provenance`], which the PR
+//! step runs before the branch can leave Cairn's store and the contribution
+//! request's facts run again.
+//!
+//! The PR step never opens a pull request, never seeds a merge request and
+//! never pushes: [`publish_step`] verifies the branch and hands it to
+//! [`file_open`], the seam the `upstream_contribution` request's `open` act
+//! fills.
+
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -11,17 +31,23 @@ use cairn_core_base::storage::LocalDb;
 
 const NOTHING_FILED: &str = "Nothing was filed.";
 
+/// The trailer naming the fork-main landing a cut commit carries.
 pub const FORK_COMMIT_TRAILER: &str = "Cairn-Fork-Commit";
 
+/// The forms one `execution.cutFrom` entry takes.
 pub const CUT_FROM_FORMS: &str = "`<project>/<number>`, `#<number>` or `<number>`";
 
+/// One fork issue a filer named in `execution.cutFrom`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutSourceRef {
+    /// The project key when the filer wrote one; it must be the filing's own.
     pub project: Option<String>,
     pub number: i64,
 }
 
 impl CutSourceRef {
+    /// Parse the `cutFrom` list. The error is the sentence after the key's
+    /// name.
     pub fn parse_list(value: &serde_json::Value) -> Result<Vec<Self>, String> {
         let refused = || {
             format!(
@@ -88,6 +114,7 @@ impl CutSourceRef {
     }
 }
 
+/// The launch options `cutFrom` cannot be combined with.
 pub fn refuse_launch_options(
     branch: Option<BranchTarget>,
     continuity: Option<&Continuity>,
@@ -116,6 +143,7 @@ pub fn refuse_launch_options(
     Ok(())
 }
 
+/// The trailer line a commit carrying `source` writes.
 pub fn fork_commit_trailer(source: &ForkSource) -> String {
     format!(
         "{FORK_COMMIT_TRAILER}: {} {}",
@@ -123,6 +151,7 @@ pub fn fork_commit_trailer(source: &ForkSource) -> String {
     )
 }
 
+/// The project facts a cut is resolved against.
 struct CutProject {
     project_id: String,
     key: String,
@@ -188,6 +217,7 @@ async fn cut_project(orch: &Orchestrator, project_key: &str) -> Result<CutProjec
     })
 }
 
+/// A cut resolved for filing, or for a preview: it writes nothing.
 #[derive(Debug, Clone)]
 pub struct ResolvedCut {
     pub project_id: String,
@@ -196,6 +226,7 @@ pub struct ResolvedCut {
 }
 
 impl ResolvedCut {
+    /// One sentence saying what the execution carries upstream.
     pub fn porting(&self) -> String {
         let sources: Vec<String> = self
             .cut
@@ -225,6 +256,14 @@ fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
+/// Resolve `cutFrom` for a filing in `project_key`: every named issue to its
+/// one landing on the fork's default branch, each landing reachable from the
+/// fork's default branch and not yet from upstream's, in the fork's history
+/// order. Reads only; a refusal names its remedy and files nothing.
+/// Refuses a cut on issue `number` when it stewards an upstream pull request.
+/// A cut holds no reservation, so the launch's own admission refuses it as a
+/// plain launch; this answers first, before a filing writes anything, and
+/// names the pull request.
 pub async fn refuse_stewarded_issue(
     orch: &Orchestrator,
     project_key: &str,
@@ -359,6 +398,8 @@ pub(super) async fn refuse_upstreamed(
     Ok(())
 }
 
+/// Every landing of issue `number` on the fork's default branch, one source
+/// per landing commit: an issue reopened and merged again carries both.
 async fn landings(
     db: &LocalDb,
     project: &CutProject,
@@ -423,6 +464,8 @@ struct ForkLine {
     history: Vec<String>,
 }
 
+/// Check every landing against the store and put them in the fork's
+/// first-parent order: the order they landed on its default branch.
 fn order_in_fork(
     store: &Path,
     key: &str,
@@ -501,6 +544,9 @@ fn order_in_fork(
     })
 }
 
+/// Whether `recipe_id` can carry a cut: the shape stewardship needs (a
+/// builder feeding the PR node, and a review that follows it), with the PR
+/// node kept. Writes nothing.
 pub async fn check_recipe(
     orch: &Orchestrator,
     project_id: &str,
@@ -511,6 +557,7 @@ pub async fn check_recipe(
     crate::execution::branch_target::check_cut_shape(&snapshot)
 }
 
+/// One commit of a cut branch, as the verifier reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutCommit {
     pub id: String,
@@ -518,15 +565,20 @@ pub struct CutCommit {
     pub message: String,
 }
 
+/// The landings one verified commit carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitProvenance {
     pub commit: String,
     pub sources: Vec<ForkSource>,
 }
 
+/// Why a cut branch's provenance does not verify.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProvenanceRefusal {
+    /// The branch could not be read from the store.
     Unreadable(String),
+    /// What is wrong, one sentence per problem, each naming its commit and
+    /// the trailer it needs.
     Commits(Vec<String>),
 }
 
@@ -545,6 +597,19 @@ impl fmt::Display for ProvenanceRefusal {
     }
 }
 
+/// Verify the commits `base_tip..head` against `cut`: every commit is an
+/// ordinary commit naming at least one of the cut's landings in a
+/// `Cairn-Fork-Commit` trailer, every trailer names a landing of the cut with
+/// its own issue, and every landing is named. The answer is the per-commit
+/// mapping, oldest first.
+///
+/// Both ends are read live from the store, never from the job row: where the
+/// branch was anchored when it was minted says nothing about where it sits
+/// after a replay onto a newer upstream tip. The head must share history with
+/// `upstream_tip`; given that, every commit outside `upstream_tip..head` is
+/// upstream's own, so the range is the whole of what the branch adds. A branch
+/// cut from the fork's own history puts the fork's commits in that range,
+/// where they fail for carrying no trailer.
 pub fn verify_fork_provenance(
     store: &Path,
     cut: &UpstreamCut,
@@ -598,6 +663,7 @@ fn verify_in(
     check_provenance(cut, &commits)
 }
 
+/// The commits `base_tip..head`, oldest first.
 fn read_cut_commits(git: &StoreGit, base_tip: &str, head: &str) -> Result<Vec<CutCommit>, String> {
     let log = git.output(&[
         "log",
@@ -627,6 +693,7 @@ fn read_cut_commits(git: &StoreGit, base_tip: &str, head: &str) -> Result<Vec<Cu
         .collect())
 }
 
+/// [`verify_fork_provenance`] over commits already read.
 pub fn check_provenance(
     cut: &UpstreamCut,
     commits: &[CutCommit],
@@ -663,6 +730,11 @@ pub fn check_provenance(
             ));
             continue;
         }
+        // Only the final trailer block counts. A line that begins with
+        // `Cairn-Fork-Commit:` anywhere else (an example in the body, a block
+        // followed by prose) is refused rather than read as provenance or
+        // silently skipped; a line that only mentions the trailer, quoted or
+        // mid-sentence, is ignored.
         let trailers: Vec<&str> = cairn_core_base::jj::final_trailer_block(&commit.message)
             .into_iter()
             .filter(|(key, _)| *key == FORK_COMMIT_TRAILER)
@@ -758,26 +830,36 @@ pub fn check_provenance(
     }
 }
 
+/// The cut branch's head, verified, as the PR step hands it to the
+/// contribution request.
 #[derive(Debug, Clone)]
 pub struct CutHead {
     pub project_id: String,
     pub execution_id: String,
     pub job_id: String,
     pub issue_id: Option<String>,
+    /// The job's bookmark in Cairn's store. Never pushed by the PR step.
     pub branch: String,
     pub head: String,
+    /// `owner/name` of the upstream repository the contribution targets.
     pub upstream_repository: String,
     pub upstream_branch: String,
+    /// Upstream's tip the branch was verified against.
     pub upstream_tip: String,
     pub stack: Option<StackBase>,
     pub provenance: Vec<CommitProvenance>,
+    /// The builder's PR title and body, the contribution's agent-written
+    /// parts.
     pub title: String,
     pub body: Option<String>,
 }
 
+/// What filing a cut's `open` act answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenFiling {
+    /// The request was filed; its URI.
     Filed { request: String },
+    /// Nothing was filed, and why.
     Unavailable { reason: String },
 }
 
@@ -820,6 +902,9 @@ async fn opened_for_execution(db: &LocalDb, execution_id: &str) -> Result<Option
     .map_err(|error| error.to_string())
 }
 
+/// File the `upstream_contribution` request's `open` act for a verified cut
+/// head: the one seam between the PR step and the contribution request.
+///
 pub async fn file_open(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1228,8 +1313,11 @@ pub async fn rearm_live_cuts(orch: &Orchestrator) {
     }
 }
 
+/// What a cut job's PR step did: the action run's `contribution` output and
+/// the publish attempt's detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContributionStep {
+    /// `filed` or `unavailable`.
     pub state: &'static str,
     pub detail: String,
     pub request: Option<String>,
@@ -1245,6 +1333,8 @@ impl ContributionStep {
     }
 }
 
+/// The hand-off a PR node's stored output records, when the node is a cut's:
+/// `(state, detail)`. `None` for a node that opened a pull request.
 pub fn recorded_step(output: Option<&str>) -> Option<(String, String)> {
     let value: serde_json::Value = serde_json::from_str(output?).ok()?;
     let contribution = value.get("contribution")?;
@@ -1258,6 +1348,8 @@ pub fn recorded_step(output: Option<&str>) -> Option<(String, String)> {
     ))
 }
 
+/// One sentence for a recorded hand-off, as the node and issue reads print
+/// it: never "published", and "filed" only when the request was.
 pub fn describe_step(state: &str, detail: &str) -> String {
     match state {
         "filed" => format!("No pull request: the contribution request was filed. {detail}"),
@@ -1265,6 +1357,9 @@ pub fn describe_step(state: &str, detail: &str) -> String {
     }
 }
 
+/// The PR step of a job on a read-only upstream base: verify the branch's
+/// provenance and hand its head to [`file_open`]. Never opens a pull request,
+/// seeds a merge request or pushes anything.
 #[allow(clippy::too_many_arguments)]
 pub async fn publish_step(
     orch: &Orchestrator,
@@ -1368,6 +1463,7 @@ pub async fn publish_step(
     })
 }
 
+/// The cut `execution_id` carries, from its snapshot.
 pub async fn execution_cut(
     db: &LocalDb,
     execution_id: &str,
@@ -1656,18 +1752,22 @@ mod tests {
             message,
         };
         let refused = [
+            // An example in the body, with no final block.
             (
                 with(format!("Port\n\nFor example:\n{trailer}\nmeans this.\n"), 1),
                 "outside its final trailer block",
             ),
+            // A block followed by prose is not the final block.
             (
                 with(format!("Port\n\n{trailer}\n\nMore prose.\n"), 1),
                 "outside its final trailer block",
             ),
+            // A valid trailer beside an empty one.
             (
                 with(format!("Port\n\n{trailer}\n{FORK_COMMIT_TRAILER}:\n"), 1),
                 "is not `<40-hex",
             ),
+            // A commit with no parent starts a history of its own.
             (with(format!("Port\n\n{trailer}\n"), 0), "is a root commit"),
         ];
         for (commit, expected) in refused {

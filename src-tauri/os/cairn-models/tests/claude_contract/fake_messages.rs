@@ -38,10 +38,6 @@ pub enum Mode {
         unified_status: &'static str,
     },
     RateLimitHeaders,
-    Refusal {
-        category: &'static str,
-        explanation: &'static str,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -463,19 +459,6 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
                 stream.write_all(&block_stop(index))?;
             }
             stream.write_all(&finish("tool_use"))?;
-        }
-        Mode::Refusal {
-            category,
-            explanation,
-        } => {
-            stream.write_all(&sse(
-                "message_delta",
-                json!({"type": "message_delta", "delta": {"stop_reason": "refusal",
-                    "stop_sequence": null, "stop_details": {"type": "refusal",
-                    "category": category, "explanation": explanation}},
-                    "usage": {"output_tokens": 0}}),
-            ))?;
-            stream.write_all(&sse("message_stop", json!({"type": "message_stop"})))?;
         }
         Mode::Tool { name, args } => stream.write_all(&tool_call(name, args))?,
         Mode::StructuredOutput => {

@@ -1,3 +1,38 @@
+//! The one place this runner's fleet is managed from.
+//!
+//! Enrollment, configuration, and removal exist once, here. Both callers reach
+//! the same code: the authenticated invoke surface the desktop app and the CLI
+//! use, and the `cairn://executors` resource writes agents use. The runner owns
+//! the side effects — SSH bootstrap and removal, enrollment, and durable fleet
+//! mutation — and installs itself behind [`RemoteExecutorLifecycle`]; everything above that
+//! trait is request normalization, authorization, and the safety rules that must
+//! hold no matter which surface asked.
+//!
+//! Two rules are load-bearing and belong to this module rather than to either
+//! caller:
+//!
+//! - **Enrollment is observable.** An SSH bootstrap takes minutes and can fail
+//!   at eight different places. Starting one returns an operation id
+//!   immediately and the manager records the phase it is actually in, so a
+//!   waiting surface renders the truth instead of a spinner.
+//! - **Removal cannot cross occupied work.** Draining is what disabling a
+//!   machine means; removal is refused while anything is still running, queued,
+//!   or resident on it, and the check is repeated under the runner's own
+//!   mutation gate so an admission cannot slip in behind it.
+//! - **Removal cannot wait on the machine.** What a removal protects is work,
+//!   and a machine that never attached is holding none by construction. Every
+//!   remote call the runner makes is bounded, and a machine demonstrably not
+//!   there is named in the result instead of blocking the operation. An enrollment must never
+//!   be made permanent by the unreachability of the machine it points at.
+//!   Demonstrably is the load-bearing word: overrunning a bound is not evidence
+//!   of absence — only the transport finishing and reporting that it could not
+//!   reach the host is — so a removal that cannot obtain that verdict refuses
+//!   rather than assuming the machine it cannot see is not there.
+//!
+//! Credential verification belongs to each caller's boundary. Drain ownership
+//! and removal exceptions additionally require the typed actors derived here;
+//! an anonymous installation's fleet-management gate grants neither authority.
+
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
@@ -15,11 +50,26 @@ use super::{FleetConfig, RemoteExecutorConfig, RemoteExecutorDeclaration};
 use crate::orchestrator::Orchestrator;
 use cairn_fleet::unix_time_ms;
 
+/// How many finished enrollment operations are kept for inspection. Terminal
+/// records are evidence, not state: an operator wants the last few failures and
+/// nothing more, and a runner that has enrolled machines for a year must not be
+/// holding a year of them.
 const RETAINED_TERMINAL_OPERATIONS: usize = 8;
 
+/// How old an unfinished enrollment operation may be before it is treated as
+/// abandoned: nothing is still running it, so it will never move again.
+///
+/// The runner bounds every enrollment by one wall-clock budget, and a queued
+/// one by that budget again while it waits for the machine's previous
+/// enrollment, so a live operation always reaches a terminal phase well inside
+/// this window. One that has not was stranded by something that did not
+/// settle it (a task that died), and leaving it in flight would refuse its
+/// machine's removal with `still enrolling` forever. The runner asserts that
+/// its budget stays inside this window.
 pub const ENROLLMENT_OPERATION_ABANDONED_AFTER: std::time::Duration =
     std::time::Duration::from_secs(3 * 60 * 60);
 
+/// What a lifecycle mutation did, in the words the caller reports.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteExecutorMutationResult {
@@ -29,17 +79,29 @@ pub struct RemoteExecutorMutationResult {
     pub os: Option<String>,
     pub arch: Option<String>,
     pub attach_state: String,
+    /// What a removed machine's host still holds. Information, never a
+    /// refusal: removal is a registry change that completes without the host,
+    /// and the executor takes these off the host itself the next time it dials
+    /// in. `None` for a removal that left nothing there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_on_host: Option<LeftOnHost>,
 }
 
+/// What a removed machine's host holds until its executor next dials in, is
+/// refused as revoked, and uninstalls itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LeftOnHost {
     pub binary_path: String,
     pub cairn_home: String,
+    /// The service registration, named as that host's service manager knows it.
     pub service: String,
+    /// The whole account in one sentence, for a surface to show as it is.
     pub summary: String,
+    /// A registration the executor stops but cannot remove, because only root
+    /// can, with the command that removes it: the macOS LaunchDaemon root
+    /// registers for an account with no login session. Removal never reaches
+    /// the host, so this is what the host may hold, not what it was seen to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_registration: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -53,6 +115,7 @@ impl LeftOnHost {
         details
     }
 
+    /// What the host of `config` holds once the runner has forgotten it.
     pub fn after_removal(config: &RemoteExecutorConfig) -> Self {
         let service = match config.platform {
             RemotePlatform::LinuxX86_64 | RemotePlatform::LinuxArm64 => format!(
@@ -68,6 +131,13 @@ impl LeftOnHost {
                 cairn_common::service::executor_task_name(&config.ssh_user)
             ),
         };
+        // The executor account can never register the task again, so the
+        // executor stops it and leaves it registered; without the binary its
+        // tick runs nothing.
+        // Removal does not reach the host, so which macOS registration it ran
+        // under is unknown here: a LaunchAgent, or the LaunchDaemon root
+        // registered for an account with no login session, which the executor
+        // stops and only root can remove.
         let daemon_removal = (config.platform == RemotePlatform::DarwinArm64).then(|| {
             cairn_common::service::launchd_daemon::daemon_removal_command(&config.ssh_user)
         });
@@ -111,17 +181,35 @@ impl LeftOnHost {
     }
 }
 
+/// The runner-owned side of fleet management.
+///
+/// Implemented by the runner's remote-executor manager, which is the only thing
+/// that may drive SSH bootstrap and removal or mutate an enrollment. Everything
+/// a caller does arrives through the free functions in this module, which uphold
+/// the shared rules first and then delegate here.
 #[async_trait]
 pub trait RemoteExecutorLifecycle: Send + Sync {
+    /// Provision, enroll, and attach a machine, reporting each real phase it
+    /// reaches through `progress`.
     async fn add(
         &self,
         declaration: RemoteExecutorDeclaration,
         progress: EnrollmentProgress,
     ) -> Result<RemoteExecutorMutationResult, String>;
 
-    // WHY: the runner's implementation repeats the occupancy refusal under its own mutation
-    // gate and must carry `acknowledged` into it; an override honoured at one gate and refused
-    // at the other is no override.
+    /// Revoke a machine's enrollment and forget it, once it is empty.
+    ///
+    /// A registry change that never reaches the host, so no machine is ever
+    /// un-removable: the executor uninstalls itself when it next dials in with
+    /// its revoked credential, and the result names what the host holds until
+    /// then.
+    ///
+    /// The occupancy refusal is applied before this is called AND again inside
+    /// the implementation under its own mutation gate; an implementation that
+    /// skips the second check has a race, not a shortcut. `acknowledged` is the
+    /// operator having already been shown the occupancy and asked for the
+    /// removal anyway, and it must be carried into that second check — an
+    /// override honoured at one gate and refused at the other is no override.
     async fn remove(
         &self,
         executor_id: &str,
@@ -129,6 +217,13 @@ pub trait RemoteExecutorLifecycle: Send + Sync {
         removal: &cairn_config::drain::RemovalApplication,
     ) -> Result<RemoteExecutorMutationResult, String>;
 
+    /// Give an enrolled machine a different public address.
+    ///
+    /// A name is what placement requests are written in, so changing one is a
+    /// fleet-wide operation rather than a label edit: the configuration, the
+    /// enrollment claim, and the running executor's own advertisement all have
+    /// to move together or the machine answers to two names, one of which
+    /// reaches nothing.
     async fn rename(
         &self,
         executor_id: &str,
@@ -136,10 +231,21 @@ pub trait RemoteExecutorLifecycle: Send + Sync {
     ) -> Result<RemoteExecutorMutationResult, String>;
 }
 
+/// Where an enrollment actually is, named at the boundaries the manager really
+/// crosses.
+///
+/// Each variant is a place the operation can stop, which is the point: an
+/// enrollment that fails at `InstallingBinary` and one that fails at
+/// `AwaitingReady` ask different things of a person, and a single "failed" would
+/// hide which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EnrollmentPhase {
+    /// Waiting for another enrollment of the same machine to finish. Every
+    /// operation starts here, and leaves the moment it holds the machine.
     Queued,
+    /// Waiting for this runner's own executor listener to serve. A runner-side
+    /// precondition: nothing has touched the machine yet.
     AwaitingRunnerListener,
     Validating,
     ProbingHost,
@@ -157,6 +263,7 @@ pub enum EnrollmentPhase {
 }
 
 impl EnrollmentPhase {
+    /// The phase in the words a surface renders.
     pub fn label(self) -> &'static str {
         match self {
             Self::Queued => "waiting for another enrollment or removal of this machine to finish",
@@ -177,11 +284,17 @@ impl EnrollmentPhase {
         }
     }
 
+    /// True once the operation has stopped moving on its own.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Ready | Self::Failed | Self::RetryRemoveRequired)
     }
 }
 
+/// Whether the runner managed to undo a failed enrollment.
+///
+/// A clean rollback and an incomplete one are different situations for the
+/// person reading them: the first leaves nothing behind, the second leaves a
+/// tombstone that only a remove can clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EnrollmentCleanup {
@@ -190,10 +303,12 @@ pub enum EnrollmentCleanup {
     Incomplete,
 }
 
+/// One enrollment attempt, as it is happening or as it ended.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollmentOperation {
     pub id: String,
+    /// The public name the machine will answer to, and the name its URI uses.
     pub name: String,
     pub host: String,
     pub executor_id: String,
@@ -201,16 +316,22 @@ pub struct EnrollmentOperation {
     pub phase: EnrollmentPhase,
     pub started_at_unix_ms: u64,
     pub updated_at_unix_ms: u64,
+    /// The runner's own account of a failure. Never carries a credential or the
+    /// ssh argument vector; a diagnostic is for a person, not for replaying a
+    /// command.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
     pub cleanup: EnrollmentCleanup,
-    // WHY: abandonment is judged on the monotonic clock, which does not advance while a laptop
-    // sleeps mid-enrollment.
+    /// When this process started the operation, on the monotonic clock the
+    /// runner's enrollment budget runs on. Abandonment is judged on it rather
+    /// than on the wall clock: a laptop asleep for hours mid-enrollment has
+    /// not spent any of the budget, and the add is still alive when it wakes.
     #[serde(skip, default = "std::time::Instant::now")]
     started: std::time::Instant,
 }
 
 impl EnrollmentOperation {
+    /// How long this operation has been running, against the supplied instant.
     pub fn elapsed_ms(&self, now_unix_ms: u64) -> u64 {
         let end = if self.phase.is_terminal() {
             self.updated_at_unix_ms
@@ -221,6 +342,10 @@ impl EnrollmentOperation {
     }
 }
 
+/// The handle a lifecycle implementation reports progress through.
+///
+/// Cheap to clone and safe to hold across awaits, so the manager can record a
+/// phase exactly where it crosses the boundary rather than guessing afterwards.
 #[derive(Clone)]
 pub struct EnrollmentProgress {
     operations: std::sync::Arc<EnrollmentOperations>,
@@ -228,10 +353,13 @@ pub struct EnrollmentProgress {
 }
 
 impl EnrollmentProgress {
+    /// Record the phase this enrollment has actually reached.
     pub fn phase(&self, phase: EnrollmentPhase) {
         self.operations.record(&self.id, phase, None, None);
     }
 
+    /// Record a failure, with the runner's account of it and whether the
+    /// rollback finished.
     pub fn failed(&self, diagnostic: impl Into<String>, cleanup: EnrollmentCleanup) {
         let phase = match cleanup {
             EnrollmentCleanup::Incomplete => EnrollmentPhase::RetryRemoveRequired,
@@ -241,24 +369,32 @@ impl EnrollmentProgress {
             .record(&self.id, phase, Some(diagnostic.into()), Some(cleanup));
     }
 
+    /// The operation this handle reports for.
     pub fn id(&self) -> &str {
         &self.id
     }
 
+    /// The phase this operation is in now, or `None` once it has been evicted
+    /// or forgotten.
     pub fn current_phase(&self) -> Option<EnrollmentPhase> {
         self.operations.phase_of(&self.id)
     }
 }
 
+/// The bounded record of enrollment attempts this runner has made.
 #[derive(Default)]
 pub struct EnrollmentOperations {
     entries: Mutex<VecDeque<EnrollmentOperation>>,
 }
 
 impl EnrollmentOperations {
-    // WHY: the id carries a process-unique counter because two enrollments of one name can
-    // start in the same millisecond; the per-machine gate serializes their work, not their
-    // arrival, and a shared id would strand the second at `queued`.
+    /// Begin recording an enrollment for a public name.
+    ///
+    /// The id carries a process-unique counter, not just the clock: two
+    /// enrollments of the same name can start inside one millisecond — the
+    /// manager's per-machine gate serializes their *work*, not their arrival —
+    /// and two records sharing an id would send both progress handles to the
+    /// first one, stranding the second at `queued` forever.
     pub fn start(&self, name: &str, host: &str, executor_id: &str) -> EnrollmentOperation {
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = unix_time_ms();
@@ -288,6 +424,13 @@ impl EnrollmentOperations {
         operation
     }
 
+    /// Every phase change goes through here, so this is the one place each
+    /// transition is logged: the orchestrator log alone then places where an
+    /// operation stopped.
+    ///
+    /// A terminal operation is final. Nothing moves it again, so a verdict
+    /// once recorded (ready, failed, or abandoned) is the one every surface
+    /// keeps showing.
     fn record(
         &self,
         id: &str,
@@ -343,6 +486,10 @@ impl EnrollmentOperations {
             .map(|entry| entry.phase)
     }
 
+    /// Settle every unfinished operation older than
+    /// [`ENROLLMENT_OPERATION_ABANDONED_AFTER`] as failed: nothing is still
+    /// running it. Its cleanup is `NotApplicable` because nothing is known
+    /// about what it reached, which is also what lets removal dismiss it.
     fn reap_abandoned(entries: &mut VecDeque<EnrollmentOperation>, now: std::time::Instant) {
         let now_unix_ms = unix_time_ms();
         for entry in entries.iter_mut() {
@@ -371,17 +518,24 @@ impl EnrollmentOperations {
         Self::evict(entries);
     }
 
+    /// The record, with abandoned operations settled first so no reader is
+    /// shown one as still in flight.
     fn current(&self) -> std::sync::MutexGuard<'_, VecDeque<EnrollmentOperation>> {
         let mut entries = self.entries.lock().unwrap();
         Self::reap_abandoned(&mut entries, std::time::Instant::now());
         entries
     }
 
+    /// Reap as a reader would at `now`, for tests that stand in the future
+    /// rather than move an operation into the past.
     #[cfg(test)]
     fn reap_at(&self, now: std::time::Instant) {
         Self::reap_abandoned(&mut self.entries.lock().unwrap(), now);
     }
 
+    /// Drop the oldest finished operations once there are more than the runner
+    /// keeps. In-flight operations are never evicted: they are live state, and
+    /// losing one would strand the surface waiting on it.
     fn evict(entries: &mut VecDeque<EnrollmentOperation>) {
         loop {
             let terminal = entries.iter().filter(|e| e.phase.is_terminal()).count();
@@ -395,6 +549,7 @@ impl EnrollmentOperations {
         }
     }
 
+    /// A handle a lifecycle implementation reports phases through.
     pub fn progress(self: &std::sync::Arc<Self>, id: &str) -> EnrollmentProgress {
         EnrollmentProgress {
             operations: self.clone(),
@@ -402,10 +557,12 @@ impl EnrollmentOperations {
         }
     }
 
+    /// Every recorded operation, oldest first.
     pub fn all(&self) -> Vec<EnrollmentOperation> {
         self.current().iter().cloned().collect()
     }
 
+    /// Operations that have not finished yet.
     pub fn in_flight(&self) -> Vec<EnrollmentOperation> {
         self.current()
             .iter()
@@ -414,6 +571,7 @@ impl EnrollmentOperations {
             .collect()
     }
 
+    /// The most recent operation for a public name, in flight or finished.
     pub fn latest_for(&self, name: &str) -> Option<EnrollmentOperation> {
         self.current()
             .iter()
@@ -421,6 +579,8 @@ impl EnrollmentOperations {
             .cloned()
     }
 
+    /// Drop the operations of one removed machine. Not by host: a host can
+    /// carry a second enrollment, whose operations are not this machine's.
     fn forget_identity(&self, reference: &str) -> Vec<EnrollmentOperation> {
         let mut entries = self.entries.lock().unwrap();
         let mut removed = Vec::new();
@@ -436,6 +596,9 @@ impl EnrollmentOperations {
     }
 }
 
+/// Runner-scoped fleet-management state: who implements the lifecycle, what
+/// enrollments are in flight, and whether machine-local callers may manage the
+/// fleet at all.
 #[derive(Default)]
 pub struct ExecutorManagementState {
     lifecycle: OnceLock<std::sync::Arc<dyn RemoteExecutorLifecycle>>,
@@ -443,6 +606,7 @@ pub struct ExecutorManagementState {
 }
 
 impl ExecutorManagementState {
+    /// Install the runner's lifecycle implementation. Called once at startup.
     pub fn install(&self, lifecycle: std::sync::Arc<dyn RemoteExecutorLifecycle>) {
         let _ = self.lifecycle.set(lifecycle);
     }
@@ -454,11 +618,13 @@ impl ExecutorManagementState {
             .ok_or_else(|| "remote executors are unavailable on this host".to_string())
     }
 
+    /// Enrollment operations this runner has recorded.
     pub fn operations(&self) -> &std::sync::Arc<EnrollmentOperations> {
         &self.operations
     }
 }
 
+/// What is on a machine right now, in the terms a removal refusal states.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecutorOccupancy {
     pub running: usize,
@@ -472,6 +638,9 @@ impl ExecutorOccupancy {
         *self == Self::default()
     }
 
+    /// The occupancy in the words a refusal uses. Counts only: the holders
+    /// behind them are opaque runner identities, and naming one would put an
+    /// address in front of an operator that addresses nothing.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         if self.running > 0 {
@@ -497,9 +666,20 @@ impl ExecutorOccupancy {
     }
 }
 
+/// What one machine holds, and whether that reading is current.
+///
+/// The two travel together because a count means opposite things depending on
+/// its age. A machine reporting four resident environments a second ago is
+/// occupied; the same four counted from a connection that has said nothing for
+/// fifteen minutes is a fossil of a machine that may already be gone, and
+/// serving it as current truth is how a removal comes to be refused on behalf
+/// of work that no longer exists (CAIRN-4360).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OccupancyReading {
     pub occupancy: ExecutorOccupancy,
+    /// How long this machine's link has been silent, when the counts came from
+    /// a connection that has stopped reporting. `None` means the reading is
+    /// fresh, or that there is no connection behind it at all.
     pub silence_ms: Option<u64>,
 }
 
@@ -508,6 +688,7 @@ impl OccupancyReading {
         self.occupancy.is_empty()
     }
 
+    /// Whether these counts describe a machine that is still reporting.
     pub fn is_current(&self) -> bool {
         self.silence_ms.is_none()
     }
@@ -521,6 +702,8 @@ impl super::Fleet {
     fn management_occupancy(&self, executor_id: &str, now: u64) -> OccupancyReading {
         let connections = self.lock_connections();
         let Some(entry) = connections.get(executor_id) else {
+            // Work lives in the executor process; an unattached machine has no
+            // occupancy visible to this runner.
             return OccupancyReading::default();
         };
         let snapshot = entry.occupancy();
@@ -539,6 +722,7 @@ impl super::Fleet {
                     .map(|cell| cell.occupancy.processes.len())
                     .sum(),
             },
+            // Use the same liveness bound placement applies.
             silence_ms: cairn_fleet::connection::link_silence_ms(entry, now),
         }
     }
@@ -551,6 +735,7 @@ impl super::Fleet {
                 (executor_names_match(&name, reference) || entry.identity.executor_id == reference)
                     .then_some((name, &entry.identity.executor_id))
             })
+            // Preserve the first match in public-name order.
             .min_by(|(a, _), (b, _)| a.cmp(b))
             .map(|(_, id)| id.clone())
     }
@@ -582,10 +767,18 @@ impl super::Fleet {
     }
 }
 
+/// What is currently on one machine, from the authoritative fleet snapshot.
 pub fn occupancy(orch: &Orchestrator, executor_id: &str) -> OccupancyReading {
     orch.fleet.management_occupancy(executor_id, unix_time_ms())
 }
 
+/// Refuse a removal while the machine still holds work, unless the caller has
+/// acknowledged stranding it.
+///
+/// Removal revokes the enrollment, disconnects the generation, and abandons the
+/// machine's held work. Doing that underneath running work does not
+/// stop the work politely — it strands it. So the default answer is a refusal
+/// that says what is still there and what to do about it.
 pub fn refuse_removal_while_occupied(
     orch: &Orchestrator,
     executor_id: &str,
@@ -595,6 +788,21 @@ pub fn refuse_removal_while_occupied(
     removal_refusal(occupancy(orch, executor_id), name, acknowledged)
 }
 
+/// The removal rule itself, over an occupancy reading.
+///
+/// Separated from the snapshot it reads so the rule can be stated once and
+/// checked against each kind of occupancy independently: running work, queued
+/// work, and residency each refuse on their own, and none of them is allowed to
+/// be the one that quietly does not.
+///
+/// The refusal is not a wall. Draining is the way out only while the machine is
+/// answering — a drain empties a machine by letting its work finish, and a
+/// machine that has stopped reporting is not finishing anything. Counts that
+/// nothing on the machine will ever clear used to leave an operator with a
+/// permanently unremovable enrollment and a refusal pointing at a lever that
+/// could not move it. So every refusal names the acknowledged override, and
+/// taking it strands lanes that re-arm on another machine rather than work that
+/// silently disappears.
 pub fn removal_refusal(
     reading: OccupancyReading,
     name: &str,
@@ -616,6 +824,7 @@ pub fn removal_refusal(
     }
 }
 
+/// How long a machine has been silent, in the coarse words a refusal uses.
 fn silence_phrase(ms: u64) -> String {
     let seconds = ms / 1_000;
     if seconds < 60 {
@@ -629,6 +838,12 @@ fn silence_phrase(ms: u64) -> String {
     }
 }
 
+/// Resolve whatever a caller addressed a machine by — its public name, or the
+/// internal identity older surfaces hold — to the identity manager calls take.
+///
+/// Operators and agents address machines by name; only the runner's own
+/// machinery needs the identity. A reference that addresses nothing is refused
+/// with the ones that do.
 pub fn resolve_executor_reference(orch: &Orchestrator, reference: &str) -> Result<String, String> {
     let configured = crate::config::settings::load_fleet(&orch.config_dir);
     if let Some(config) = configured.remote_executors.values().find(|config| {
@@ -636,6 +851,8 @@ pub fn resolve_executor_reference(orch: &Orchestrator, reference: &str) -> Resul
     }) {
         return Ok(config.executor_id.clone());
     }
+    // A host can carry two enrollments (an ordinary executor and its
+    // publisher), so a host addresses a machine only when it names one.
     let by_host: Vec<_> = configured
         .remote_executors
         .values()
@@ -656,6 +873,8 @@ pub fn resolve_executor_reference(orch: &Orchestrator, reference: &str) -> Resul
             ));
         }
     }
+    // Attached machines include the runner's own colocated executor, which has
+    // no remote declaration but is still a live target for drain and policy.
     if let Some(executor_id) = orch.fleet.attached_executor_id(reference) {
         return Ok(executor_id);
     }
@@ -694,6 +913,12 @@ pub fn resolve_executor_reference(orch: &Orchestrator, reference: &str) -> Resul
     ))
 }
 
+/// The public name a machine is addressed by: the one placement matches a
+/// `{name}` selector against. A connected machine answers to its live name,
+/// which for an enrolled remote is its enrolled name; one that is away falls
+/// back to its configuration.
+/// Removal revokes the machine's enrollment, so it is refused while a lease
+/// holds the machine: the operator ends the lease first.
 pub fn refuse_removal_while_leased(
     orch: &Orchestrator,
     executor_id: &str,
@@ -720,12 +945,22 @@ pub fn public_name(orch: &Orchestrator, executor_id: &str) -> String {
         .unwrap_or_else(|| executor_id.to_string())
 }
 
+/// An enrollment request, in the shape both surfaces accept.
+///
+/// Only the host and the SSH user are required. Everything else is derived, and
+/// an omitted field means "derive it" while a blank one is a value the runner
+/// rejects — which is why every optional field is an `Option<String>` rather
+/// than a defaulted `String`.
+///
+/// Unknown keys are refused rather than dropped: a misspelled `role` would
+/// otherwise enroll an inference-only machine as general, which is the one
+/// mistake that lets batch work crush it.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnrollmentRequest {
     pub host: String,
-    // WHY: the snake_case aliases are the keys the `cairn://executors` contract advertises,
-    // which `deny_unknown_fields` would otherwise refuse.
+    // The snake_case aliases are the ones the `cairn://executors` contract
+    // advertises; refusing unknown keys makes honouring them load-bearing.
     #[serde(alias = "ssh_user")]
     pub ssh_user: String,
     #[serde(alias = "binary_path")]
@@ -738,29 +973,47 @@ pub struct EnrollmentRequest {
     pub device_id: Option<String>,
     #[serde(alias = "display_name")]
     pub display_name: Option<String>,
+    /// Project keys this machine serves. Omitted or empty means every project;
+    /// a nonempty list restricts it to exactly those.
     #[serde(alias = "project_keys")]
     pub project_keys: Option<Vec<String>>,
     #[serde(alias = "extra_ssh_args")]
     pub extra_ssh_args: Option<Vec<String>>,
+    /// What the machine is for. Omitted means general for a new machine and
+    /// the role it already holds for one being enrolled again.
     pub role: Option<crate::fleet::MachineRole>,
+    /// What a `publishOnly` machine publishes. Omitted means the default set
+    /// for a new publisher and the kinds it already holds for one being
+    /// enrolled again; named for any other role, it is refused.
     #[serde(alias = "publish_kinds")]
     pub publish_kinds: Option<Vec<cairn_common::executor_protocol::PublicationKind>>,
     pub inference_host: Option<String>,
 }
 
+/// What starting an enrollment answers with, immediately.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnrollmentStarted {
     pub operation_id: String,
+    /// The name the machine will answer to, and the URI it will be readable at.
     pub name: String,
     pub uri: String,
 }
 
+/// Derive the identity and paths a minimal request leaves out.
+///
+/// A repeated add of an already-configured machine reconstructs its persisted
+/// declaration rather than deriving a second one, so re-running an enrollment is
+/// idempotent instead of creating a conflicting identity.
 pub fn declaration_defaults(
     request: &EnrollmentRequest,
     configured: &FleetConfig,
 ) -> Result<RemoteExecutorDeclaration, String> {
     let mut derived_executor_id = safe_executor_id(&request.host);
+    // The identity a host derives belongs to the account enrolled there. A
+    // second account on that host (the publisher beside its ordinary
+    // executor) is a new enrollment, not a re-add of that one, so it derives
+    // its own.
     if configured
         .remote_executors
         .get(&derived_executor_id)
@@ -818,6 +1071,7 @@ pub fn declaration_defaults(
     })
 }
 
+/// A filename- and identity-safe executor id derived from a host.
 pub fn safe_executor_id(host: &str) -> String {
     let id = host
         .trim_end_matches(dot)
@@ -837,6 +1091,10 @@ fn dot(character: char) -> bool {
     character == '.'
 }
 
+/// Resolve project keys to the project ids a declaration carries.
+///
+/// An empty or omitted selection means every project: eligibility is the
+/// default, and a nonempty list is a restriction the operator chose.
 pub async fn resolve_project_ids(
     orch: &Orchestrator,
     keys: &[String],
@@ -869,6 +1127,8 @@ pub async fn resolve_project_ids(
     Ok(project_ids)
 }
 
+/// Turn a request into the declaration the runner enrolls, resolving project
+/// keys and filling in everything the caller left out.
 pub async fn build_declaration(
     orch: &Orchestrator,
     request: EnrollmentRequest,
@@ -897,6 +1157,10 @@ pub async fn build_declaration(
     })
 }
 
+/// The role a request enrols under and the publication kinds that go with
+/// it. Kinds are only for a publisher, and a publisher named with kinds
+/// publishes at least one; an omitted role or kinds list keeps what the
+/// defaults (a re-enrolment's stored state) hold.
 fn resolve_role_and_publish_kinds(
     request: &EnrollmentRequest,
     defaults: &RemoteExecutorDeclaration,
@@ -922,6 +1186,13 @@ fn resolve_role_and_publish_kinds(
     Ok((role, publish_kinds))
 }
 
+/// Start enrolling a machine and answer with the operation to watch.
+///
+/// The SSH bootstrap runs on its own task: it probes a host, may install a
+/// binary, and waits for the executor to report Ready, which is minutes of work
+/// no caller should be held open for. What comes back immediately is the
+/// operation id and the URI the machine will be readable at, and the phases
+/// arrive on the operation as the manager actually reaches them.
 pub async fn enroll(
     orch: &Orchestrator,
     request: EnrollmentRequest,
@@ -930,6 +1201,8 @@ pub async fn enroll(
     let name = normalize_executor_name(&declaration.display_name)
         .unwrap_or_else(|| declaration.display_name.clone());
     let management = orch.fleet.management();
+    // Fail before an operation exists if there is nothing to run it, so a
+    // caller is not handed an id that will never move.
     management.lifecycle()?;
     let operation = management
         .operations
@@ -949,13 +1222,18 @@ pub async fn enroll(
     cairn_common::task::spawn(async move {
         let outcome = lifecycle.add(declaration, progress.clone()).await;
         match outcome {
+            // The lifecycle settled the operation itself, with a cleanup
+            // verdict this mapping cannot reconstruct from the message: an
+            // enrollment that ran out of budget after it was persisted stays
+            // enrolled, which is not a completed rollback.
             _ if progress
                 .current_phase()
                 .is_some_and(EnrollmentPhase::is_terminal) => {}
             Ok(_) => progress.phase(EnrollmentPhase::Ready),
             Err(error) => {
-                // WHY: "Retry Remove" is the remote-executor manager's wording for a rollback
-                // it could not finish.
+                // "Retry Remove" is the manager's own words for a rollback it
+                // could not finish, and it is the difference between an
+                // enrollment that left nothing behind and one that did.
                 let cleanup = if error.contains("Retry Remove") {
                     EnrollmentCleanup::Incomplete
                 } else {
@@ -970,8 +1248,11 @@ pub async fn enroll(
     Ok(started)
 }
 
+/// The app event that says enrollment state moved. A hint, not the state: a
+/// surface that receives one rereads the operation and the fleet.
 pub const ENROLLMENT_CHANGED_EVENT: &str = "executor-enrollment-changed";
 
+/// Give an enrolled machine a different public name.
 pub async fn rename(
     orch: &Orchestrator,
     reference: &str,
@@ -999,6 +1280,7 @@ async fn rename_enrolled(
     Ok((result, old_name, canonical_name))
 }
 
+/// Rename for the resource patch, returning the canonical address and any stale check pins.
 pub async fn rename_with_check_warnings(
     orch: &Orchestrator,
     reference: &str,
@@ -1058,6 +1340,11 @@ async fn stale_check_pins(orch: &Orchestrator, old_name: &str) -> BTreeSet<(Stri
     pins
 }
 
+/// Remove a machine and revoke its enrollment, once it is empty.
+///
+/// Bounded by construction: this returns with an outcome — removed, or refused
+/// with a reason — whether or not the machine is reachable, because both callers
+/// are foreground surfaces with a person behind them.
 pub async fn remove(
     orch: &Orchestrator,
     reference: &str,
@@ -1069,6 +1356,8 @@ pub async fn remove(
         .ok_or_else(|| "removal requires a caller-retained operationId; reuse it with the stable executor ID after an ambiguous failure".to_string())?
         .to_owned();
     let install_id = orch.anon_device_manager.device_id().to_string();
+    // Read a receipt before resolving inventory: the machine may no longer be
+    // enrolled, or its former public name may now name a different machine.
     let replay = mutate_fleet(orch, |config| {
         if let Some(receipt) = config.drains.removal_receipts().get(&operation_id) {
             if receipt.application.install_id != install_id
@@ -1127,6 +1416,9 @@ pub async fn remove(
                 operation.name
             ));
         }
+        // A completed rollback left nothing behind. So did an abandoned
+        // operation, as far as this registry can tell: its machine is neither
+        // configured nor attached, which is what a removal would have undone.
         if operation.phase != EnrollmentPhase::Failed
             || !matches!(
                 operation.cleanup,
@@ -1195,6 +1487,7 @@ pub async fn remove(
     })
 }
 
+/// A removal's durable evidence is distinct from accepted-request evidence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemovalOutcome {
@@ -1204,6 +1497,17 @@ pub struct RemovalOutcome {
     pub replayed: bool,
 }
 
+/// Apply a runtime policy to a machine, persisting it and applying it live.
+///
+/// The settings write happens first so a restart keeps the policy, and is rolled
+/// back if the live application is refused — a persisted policy the running
+/// executor never accepted is a lie the next reader would believe.
+/// Activate a placement profile and atomically apply its effective runtime policies.
+///
+/// The profile becomes durable before live application. If any attached executor
+/// refuses its new policy, already-updated executors and the settings document are
+/// restored before the error is returned, so operators never observe a partially
+/// active mode.
 pub async fn activate_placement_profile(
     orch: &Orchestrator,
     name: &str,
@@ -1340,6 +1644,10 @@ async fn apply_profile_runtime_policy(
                     .into_iter()
                     .find(|executor| executor.identity.executor_id == executor_id)
                     .map(|executor| executor.connection_generation);
+                // The generation fence prevents a policy request intended for
+                // one connection from being applied to its replacement. Follow
+                // that replacement so settings and live state converge; only a
+                // genuinely detached executor has no live state to reconcile.
                 match current_generation {
                     None => return Ok(None),
                     Some(current) if current != generation && attempts < 2 => generation = current,
@@ -1390,6 +1698,8 @@ pub async fn set_runtime_policy(
     }
 }
 
+/// Credential-proven operator attribution, constructed only at a verified door.
+/// A session token, page, or agent appearance is not operator authority.
 #[derive(Debug, Clone)]
 pub struct ProvenOperator {
     principal: cairn_common::identity::PrincipalRef,
@@ -1427,6 +1737,8 @@ impl ProvenOperator {
         })
     }
 
+    /// The operator as a record names them: the signed-in person, or this
+    /// install's desktop operator.
     pub fn label(&self) -> String {
         use cairn_common::identity::PrincipalRef;
         match &self.principal {
@@ -1440,6 +1752,7 @@ impl ProvenOperator {
     }
 }
 
+/// Removal authority cannot be supplied as JSON or inferred from a missing run.
 pub struct RemovalActor {
     principal: cairn_common::identity::PrincipalRef,
     provenance: String,
@@ -1455,6 +1768,13 @@ impl From<&ProvenOperator> for RemovalActor {
     }
 }
 impl RemovalActor {
+    /// A caller the fleet gate admits but that proves no operator credential:
+    /// on a no-JWT install, the runner's ordinary session token or any local
+    /// process that can reach the invoke route, agents included. Removing an
+    /// undrained machine is fleet management and stays open to it; clearing a
+    /// drain is not, so this actor never takes the same-principal exception and
+    /// never replays a receipt that cleared one. The appearance is recorded as
+    /// presented, so its receipt cannot later read as operator proof.
     pub fn unproven(
         appearance: cairn_common::identity::AppearanceSnapshot,
     ) -> Result<Self, String> {
@@ -1476,6 +1796,7 @@ impl From<&ThreadDrainActor> for RemovalActor {
     }
 }
 
+/// A run's authenticated ancestry, not an owner supplied in a write payload.
 pub struct ThreadDrainActor {
     pub thread_id: String,
     principal: cairn_common::identity::PrincipalRef,
@@ -1508,6 +1829,8 @@ async fn owning_drain_thread(
     db: &cairn_db::storage::LocalDb,
     job_id: &str,
 ) -> Result<String, String> {
+    // Walk in nearest-parent order and refuse cycles rather than selecting an
+    // arbitrary thread from an invalid ancestry graph.
     let mut seen = std::collections::BTreeSet::new();
     let mut cursor = Some(job_id.to_owned());
     let mut nearest_issue = None;
@@ -1544,6 +1867,9 @@ async fn owning_drain_thread(
         }
         cursor = row.1;
     }
+    // Issue-backed runs do not necessarily carry jobs.thread_id. As with
+    // operator-request attribution, use the nearest job's issue ancestry only
+    // when no job in the delegation chain directly owns a thread.
     let mut seen_issues = std::collections::BTreeSet::new();
     let mut issue = nearest_issue;
     while let Some(id) = issue {
@@ -1617,6 +1943,10 @@ pub async fn set_thread_drain(
     Ok(drain_outcome(orch, &executor_id, before, remaining))
 }
 
+/// The operator's drain toggle. Imposing records the operator's own drain;
+/// lifting clears the operator record this same principal imposed, at the
+/// generation they were shown, plus any legacy record. Another principal's
+/// operator record still needs an accepted `lift_drain`.
 pub async fn set_operator_drain(
     orch: &Orchestrator,
     reference: &str,
@@ -1672,6 +2002,14 @@ pub async fn set_operator_drain(
     Ok(drain_outcome(orch, &executor_id, before, remaining))
 }
 
+/// Decline the open `lift_drain` cards whose published facts name exactly the
+/// operator generation just lifted directly: there is nothing left for them to
+/// lift. This runs after the fleet guard is released, so a replacement drain
+/// may already stand; a card filed for it, or refreshed onto it, names another
+/// generation and survives, and the decline compares the facts version it read
+/// so a refresh racing this cleanup wins. Accepted or acting attempts are left
+/// to `apply_lift`, which records them stale. The lift is already durable, so a
+/// failure here is logged rather than returned.
 pub(crate) async fn settle_moot_lift_requests(
     orch: &Orchestrator,
     executor_id: &str,
@@ -1730,6 +2068,7 @@ pub(crate) async fn settle_moot_lift_requests(
     }
 }
 
+/// Clear only imported legacy provenance, never a standing attributed owner.
 pub fn clear_operator_legacy_drain(
     orch: &Orchestrator,
     reference: &str,
@@ -1744,6 +2083,7 @@ pub fn clear_operator_legacy_drain(
     Ok(drain_outcome(orch, &executor_id, before, remaining))
 }
 
+/// Persist a runtime hold before the caller directs an executor to change build.
 pub fn impose_runtime_drain(
     orch: &Orchestrator,
     reference: &str,
@@ -1767,6 +2107,7 @@ pub fn impose_runtime_drain(
     })
 }
 
+/// A runtime's exact generation can be released despite another owner's edits.
 pub fn release_runtime_drain(
     orch: &Orchestrator,
     token: &cairn_config::drain::RuntimeDrainToken,
@@ -1794,6 +2135,8 @@ fn drain_outcome(
         effective_effect: cairn_fleet::admission_policy::effective_effect(&blockers),
         changed_records,
         remaining_records: remaining,
+        // Publication enqueues the effective wire state synchronously. It does
+        // not wait for a network acknowledgement under the settings lock.
         application: crate::fleet::DrainApplication::Published,
         residents: enabled
             .then(|| orch.fleet.drain_residents(executor_id))
@@ -1801,24 +2144,35 @@ fn drain_outcome(
     }
 }
 
+/// What a drain write did: the durable state it recorded, and whether the
+/// machine itself was in any condition to be told.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DrainOutcome {
     pub name: String,
     pub enabled: bool,
+    /// The strictest effect among every standing hold, other owners and
+    /// fences included; absent when nothing stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_effect: Option<cairn_common::executor_protocol::ExecutorDrainAdmissionEffect>,
     pub changed_records: Vec<cairn_config::drain::DrainRecord>,
     pub remaining_records: Vec<cairn_config::drain::DrainRecord>,
     #[serde(flatten)]
     pub application: crate::fleet::DrainApplication,
+    /// What the drain keeps on the machine, from its last snapshot. Present
+    /// for a drain enabled on an attached machine; an unattached one reports
+    /// nothing to count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub residents: Option<cairn_fleet::residency_store::DrainResidents>,
 }
 
 impl DrainOutcome {
+    /// A few sentences for a person or an agent: what now holds, what the
+    /// machine knows about it, and what the drain keeps there.
     pub fn summary(&self) -> String {
         use cairn_common::executor_protocol::ExecutorDrainAdmissionEffect;
+        // Only holds refusing new environments stand, such as a self-update:
+        // a resident job's next batch is still admitted there.
         let environments_only =
             self.effective_effect == Some(ExecutorDrainAdmissionEffect::RefuseNewEnvironments);
         let held = if !self.enabled {
@@ -1846,6 +2200,8 @@ impl DrainOutcome {
                 "{held}. The machine was not told because {reason}; the runner is holding this itself and will tell it when it attaches."
             ),
         };
+        // The account says idle environments are released at their job's next
+        // batch, which a hold admitting resident work does not do.
         if let Some(residents) = self
             .residents
             .as_ref()
@@ -1858,6 +2214,15 @@ impl DrainOutcome {
     }
 }
 
+/// Set what a machine is for, so an operator can change its purpose without
+/// enrolling it again.
+///
+/// Durable and unfenced, like a drain: the role is this runner's own placement
+/// rule rather than a setting on the machine, so it needs no live link and the
+/// machine is not told. The settings write comes first and the fleet's cache is
+/// re-adopted from what was written, so placement never enforces a role the
+/// settings file does not hold. A failed write changes nothing. A change to or
+/// from `publishOnly` is refused: that role is fixed at enrolment.
 pub fn set_machine_role(
     orch: &Orchestrator,
     reference: &str,
@@ -1874,6 +2239,8 @@ pub fn set_machine_role(
     })
 }
 
+/// Opt a remotely enrolled executor into the object plane or revoke its
+/// assignment. Returns the sentence a patch answers with.
 pub fn set_object_mirror(
     orch: &Orchestrator,
     reference: &str,
@@ -1900,6 +2267,7 @@ pub fn set_object_mirror(
     })
 }
 
+/// Rotate the active key, retaining the previous verifier during its grace period.
 pub fn rotate_object_grant_key(orch: &Orchestrator) -> Result<(), String> {
     orch.object_grant_signer
         .rotate(&orch.object_grant_issuer())?;
@@ -1907,6 +2275,9 @@ pub fn rotate_object_grant_key(orch: &Orchestrator) -> Result<(), String> {
     Ok(())
 }
 
+/// Give a machine extra read-only weight roots, replacing its earlier ones
+/// (an empty list removes them). The machine is told at once when attached,
+/// and at every attach after. Returns the sentence a patch answers with.
 pub fn set_weight_roots(
     orch: &Orchestrator,
     reference: &str,
@@ -1928,6 +2299,9 @@ pub fn set_weight_roots(
     })
 }
 
+/// The overlap an operator authorizes: one question, one displaced item, and
+/// the machine it may still be running on (absent only for an item that was
+/// never placed).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizeOverlapRequest {
@@ -1938,6 +2312,7 @@ pub struct AuthorizeOverlapRequest {
     pub executor: Option<String>,
 }
 
+/// What an authorized overlap settled.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OverlapAuthorized {
@@ -1947,6 +2322,13 @@ pub struct OverlapAuthorized {
     pub placement: String,
 }
 
+/// Act on an executor enrollment that has just been revoked.
+///
+/// A revoked credential can never report again, so everything the machine
+/// holds is gone by this runner's authority whether or not it is attached. An
+/// attached machine is shut down over its link; a detached one has no link to
+/// end, and without the abandonment below its held claims, and the purpose
+/// debts behind them, would wait for a snapshot that can never come.
 pub fn enrollment_revoked(orch: &Orchestrator, executor_id: &str, device_id: &str) {
     if let Some(generation) = orch.fleet.managed_generation(executor_id, device_id) {
         orch.fleet.revoke_object_link(executor_id, generation);
@@ -1969,15 +2351,25 @@ pub fn enrollment_revoked(orch: &Orchestrator, executor_id: &str, device_id: &st
     );
 }
 
+/// Every question held back by a purpose debt, for the app.
 pub fn purpose_debts(orch: &Orchestrator) -> Vec<crate::fleet::BlockedQuestion> {
     orch.fleet.blocked_questions(None, unix_time_ms())
 }
 
+/// Settle the one purpose debt an operator named, so a second answer to its
+/// question may run beside the displaced one.
+///
+/// This is the only escape from a debt no evidence has settled, and it is
+/// exact: question, item, and machine must all name one outstanding debt.
+/// Reached only from the operator-gated invoke surface; the `cairn://executors`
+/// resource has no person behind its writes and offers no equivalent.
 pub fn authorize_purpose_overlap(
     orch: &Orchestrator,
     request: AuthorizeOverlapRequest,
     operator: &str,
 ) -> Result<OverlapAuthorized, String> {
+    // The machine may be one that has since been removed, which no name
+    // resolves any more; the debt still names it by identity.
     let executor_id = request.executor.as_deref().map(|reference| {
         resolve_executor_reference(orch, reference).unwrap_or_else(|_| reference.to_string())
     });
@@ -1996,6 +2388,17 @@ pub fn authorize_purpose_overlap(
     })
 }
 
+/// Move the runner's own executor's build root to `path`, a directory on another
+/// volume, or back to the home with `None`.
+///
+/// Only the colocated executor has one: a remote keeps all of its state under
+/// the home its declaration names. The directory must already exist, because
+/// the build root is never created in place of a volume that is not mounted.
+/// Its marker is written now, while the volume is here, or adopted when one is
+/// already there, so a root the operator moves between machines keeps its
+/// identity. The setting is read when the runner starts, which is when it takes
+/// effect: a predecessor's held cells are never looked for under a root it did
+/// not use.
 pub fn set_colocated_build_root(
     orch: &Orchestrator,
     reference: &str,
@@ -2021,6 +2424,7 @@ pub fn set_colocated_build_root(
     })
 }
 
+/// Validate a build root and give it its marker.
 pub(crate) fn prepare_build_root(
     path: &std::path::Path,
     home: &std::path::Path,
@@ -2076,10 +2480,12 @@ pub(crate) fn prepare_build_root(
     Ok(BuildRootDeclaration { path: root, id })
 }
 
+/// What a build-root write recorded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuildRootOutcome {
     pub name: String,
+    /// The configured root, or `None` for the home.
     pub build_root: Option<std::path::PathBuf>,
 }
 
@@ -2099,6 +2505,7 @@ impl BuildRootOutcome {
     }
 }
 
+/// Change explicit shared-host membership and publish it in disk order.
 pub fn set_host_memory_groups(
     orch: &Orchestrator,
     groups: std::collections::BTreeMap<String, cairn_config::fleet::HostMemoryGroup>,
@@ -2109,6 +2516,15 @@ pub fn set_host_memory_groups(
     })
 }
 
+/// Change the fleet settings as one serialized step: read the current block,
+/// apply `mutate`, write it, and have placement adopt the roles it now holds
+/// before any other fleet write can run.
+///
+/// Every write that can change a machine's role goes through here, never
+/// through a snapshot read earlier and written back: a snapshot taken before
+/// an operator's role change would restore the old role on disk and in
+/// placement. Other fleet writes use `settings::set_fleet`, which keeps the
+/// roles on disk, so they cannot change a role at all.
 pub fn mutate_fleet<T>(
     orch: &Orchestrator,
     mutate: impl FnOnce(&mut FleetConfig) -> Result<T, String>,
@@ -2128,15 +2544,32 @@ pub fn mutate_fleet<T>(
     })
 }
 
+/// One machine's changes to its machine-service selections, as a patch on
+/// `cairn://executors/<name>` carries them: a selection to set (`{}` for the
+/// pack's artifact, `{override:{command}}` for the operator's binary) or `null`
+/// to unselect.
 pub type MachineServiceChanges =
     std::collections::BTreeMap<String, Option<cairn_config::fleet::MachineSelection>>;
 
+/// What one machine-service change would do to the row as it stands now.
+///
+/// Only the two selections widen what runs on a machine, and only they cross
+/// an authority boundary. Unselecting stops a resident and clearing an
+/// override stops a binary of somebody's naming in favour of the pack's pinned
+/// artifact, so neither asks anyone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineServiceChange {
+    /// Run the pack's pinned artifact where the service was not selected.
+    /// `program` names that artifact as the card shows it.
     SelectArtifact { program: String },
+    /// Run `command` instead of the pack's artifact, newly or in place of
+    /// another selection.
     SelectOverride { command: String },
+    /// Replace the override `command` with the pack's own artifact.
     ClearOverride { command: String },
+    /// Stop running the service on this machine.
     Unselect,
+    /// Already selected that way, or unselecting what is not selected.
     Unchanged,
 }
 
@@ -2148,6 +2581,7 @@ impl MachineServiceChange {
         )
     }
 
+    /// The action as the approval's act names it.
     fn action(&self) -> &'static str {
         match self {
             Self::SelectArtifact { .. } => "select",
@@ -2158,6 +2592,7 @@ impl MachineServiceChange {
         }
     }
 
+    /// What would run, or what stops running: the artifact or the command.
     fn program(&self) -> &str {
         match self {
             Self::SelectArtifact { program } => program,
@@ -2167,21 +2602,28 @@ impl MachineServiceChange {
     }
 }
 
+/// One machine's machine-service changes, resolved against its current row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineServicePlan {
     pub executor_id: String,
     pub device_id: String,
+    /// The machine's public name, which is what the row is keyed by.
     pub machine: String,
+    /// The machine's artifact-plane target, when it is known.
     pub target: Option<&'static str>,
     pub changes: Vec<(cairn_config::fleet::MachineServiceKey, MachineServiceChange)>,
+    /// The keys that are `placement: fleet` services, which the runner's MCP
+    /// gateway launches on its own host rather than a resident on the machine.
     pub fleet_keys: std::collections::BTreeSet<cairn_config::fleet::MachineServiceKey>,
 }
 
 impl MachineServicePlan {
+    /// Whether any change starts something that was not running.
     pub fn widens(&self) -> bool {
         self.changes.iter().any(|(_, change)| change.widens())
     }
 
+    /// Each change as the operator should read it, in key order.
     pub fn sentences(&self) -> Vec<String> {
         let machine = &self.machine;
         self.changes
@@ -2202,6 +2644,8 @@ impl MachineServicePlan {
             .collect()
     }
 
+    /// What the operator is asked to approve: each change, then for each
+    /// widening one where it runs and what it can read there.
     pub fn card_summary(&self) -> String {
         let mut summary = format!("{}.", self.sentences().join("; "));
         for (key, change) in &self.changes {
@@ -2240,6 +2684,8 @@ impl MachineServicePlan {
     }
 }
 
+/// What the credential floor does for an override on a machine of `target`.
+/// Only macOS enforces it; elsewhere it cannot stop a read (cairn/5492).
 fn floor_sentence(target: Option<&str>, machine: &str) -> String {
     match target_os(target) {
         Some("macos") => format!(
@@ -2257,6 +2703,7 @@ fn floor_sentence(target: Option<&str>, machine: &str) -> String {
     }
 }
 
+/// The operating system an artifact-plane target names.
 fn target_os(target: Option<&str>) -> Option<&'static str> {
     let target = target?;
     if target.contains("apple-darwin") {
@@ -2270,6 +2717,7 @@ fn target_os(target: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// This runner's own target, where a fleet service's gateway child runs.
 fn host_target() -> Option<&'static str> {
     cairn_common::executor_protocol::RemotePlatform::from_os_arch(
         std::env::consts::OS,
@@ -2278,14 +2726,30 @@ fn host_target() -> Option<&'static str> {
     .map(|platform| platform.target())
 }
 
+/// Who may make a machine-service change, as its door authenticated them.
+///
+/// Each door decides this from the [`MachineServicePlan`] it judged, and the
+/// writer holds it to that: only the first two may make a plan that widens.
 pub enum MachineServiceAuthority {
+    /// A credential-proven operator: a signed-in owner or admin, or the
+    /// desktop operator credential.
     Operator(Box<ProvenOperator>),
-    Approved { node_uri: String, approval: String },
+    /// An agent whose exact act an operator approved.
+    Approved {
+        node_uri: String,
+        /// The grant that covered the act.
+        approval: String,
+    },
+    /// A caller making only reductions, which need no approval.
     Reduction(ReductionActor),
 }
 
+/// Who made a reduction.
 pub enum ReductionActor {
+    /// An agent run, by its node.
     Agent { node_uri: String },
+    /// A caller the runner could not prove: on a no-JWT install, the runner's
+    /// ordinary session token, which any local process can present.
     Unproven { label: String },
 }
 
@@ -2329,6 +2793,8 @@ impl MachineServiceAuthority {
     }
 }
 
+/// "the operator", or the agent and the approval that let it, as a summary
+/// and the executor page say who chose a selection.
 pub fn describe_setter(set_by: Option<&cairn_config::fleet::SetBy>) -> String {
     use cairn_config::fleet::SetByKind;
     let Some(set_by) = set_by else {
@@ -2352,6 +2818,12 @@ pub fn describe_setter(set_by: Option<&cairn_config::fleet::SetBy>) -> String {
     }
 }
 
+/// Classify each change against the machine's current row, without writing.
+///
+/// Comparing with the row is what tells `{}` that selects a service apart from
+/// `{}` that clears an override: the payload is the same and only one of them
+/// widens what runs. A change that could not be made is refused here, so no
+/// approval is ever asked for one.
 pub fn plan_machine_services(
     orch: &Orchestrator,
     reference: &str,
@@ -2400,6 +2872,7 @@ pub fn plan_machine_services(
     })
 }
 
+/// What setting `wanted` (`None` to unselect) does where `held` stands.
 fn classify_change(
     wanted: Option<&cairn_config::fleet::MachineSelection>,
     held: Option<&cairn_config::fleet::MachineSelection>,
@@ -2408,6 +2881,8 @@ fn classify_change(
 ) -> MachineServiceChange {
     match (wanted, held) {
         (None, None) => MachineServiceChange::Unchanged,
+        // A fleet service's row entry is only ever an override, so removing
+        // it puts the pack's artifact back.
         (None, Some(held)) => match held.override_command() {
             Some(command) if fleet => MachineServiceChange::ClearOverride {
                 command: command.to_string(),
@@ -2432,6 +2907,9 @@ fn classify_change(
     }
 }
 
+/// The pack's artifact for `machine` as a card names it: the version, the
+/// executable inside it and its pinned digest, from the same declaration the
+/// supervisor resolves the program from.
 fn artifact_program(
     orch: &Orchestrator,
     key: &cairn_config::fleet::MachineServiceKey,
@@ -2464,6 +2942,8 @@ fn artifact_program(
     }
 }
 
+/// The device an executor's enrollment names, or its live identity's for the
+/// runner's own machine.
 pub(crate) fn executor_device_id(orch: &Orchestrator, executor_id: &str) -> String {
     if let Some(config) = crate::config::settings::load_fleet(&orch.config_dir)
         .remote_executors
@@ -2476,6 +2956,14 @@ pub(crate) fn executor_device_id(orch: &Orchestrator, executor_id: &str) -> Stri
         .unwrap_or_default()
 }
 
+/// The authority request a widening plan raises: `Executor + Write` at the
+/// machine, bound to the act of exactly these changes.
+///
+/// The gate and the dispatcher both derive it here from the plan, so they name
+/// the same act. The act covers the runner, the machine's identity and public
+/// name, and each key's action and program: approving `local` does not
+/// approve a renamed or re-enrolled machine, and approving one command does
+/// not approve another.
 pub fn machine_service_request(
     orch: &Orchestrator,
     plan: &MachineServicePlan,
@@ -2512,6 +3000,21 @@ pub fn machine_service_request(
     .with_act(act)
 }
 
+/// Select and unselect machine services on one machine, in one fleet write.
+///
+/// This is the one write path for the row: the resource patch, the typed
+/// invoke and the desktop's Settings all reach it. It reads, changes and
+/// writes the row under the fleet lock, so two selections made at once cannot
+/// lose one another. Returns a sentence per change, naming who made it.
+///
+/// Deciding whether `authority` may is the door's, on `judged`, the
+/// [`plan_machine_services`] it authorized. The writer holds it to that: the
+/// plan must still be what was judged, under the lock as well as before it,
+/// or an unselect landing in between would turn an approved "clear the
+/// override" into a new selection nobody approved; a plan that widens needs an
+/// authority that may widen; and an override is refused inside any place an
+/// agent can write, whoever asks, because an approval binds a path and not the
+/// bytes found there.
 pub async fn set_machine_services(
     orch: &Orchestrator,
     reference: &str,
@@ -2637,6 +3140,12 @@ pub async fn set_machine_services(
     Ok(summaries)
 }
 
+/// Every project checkout this runner has registered, from every database it
+/// holds. A checkout is where agents' branches land, so an override inside one
+/// is a binary an agent's merge could replace.
+/// The refusal for a plan that would run an override from inside a place an
+/// agent can write, whoever asks. The door checks it before raising a card,
+/// since no approval can make it land, and the writer checks it again.
 pub async fn agent_writable_override_refusal(
     orch: &Orchestrator,
     plan: &MachineServicePlan,
@@ -2680,6 +3189,7 @@ async fn project_checkouts(orch: &Orchestrator) -> Vec<std::path::PathBuf> {
     roots
 }
 
+/// Temp roots on every platform a machine could run, by their usual spellings.
 const TEMP_ROOTS: &[&str] = &[
     "/tmp",
     "/private/tmp",
@@ -2690,6 +3200,14 @@ const TEMP_ROOTS: &[&str] = &[
     "/dev/shm",
 ];
 
+/// The agent-writable place `command` lies inside on the plan's machine, named
+/// for the refusal, or `None` when it lies in none Cairn knows of.
+///
+/// Matched on whole path components. On the runner's own machine the path is
+/// checked as written and as it resolves (through its deepest existing
+/// ancestor), so a `/var` or symlinked spelling of a scratch path is still
+/// refused. A remote machine's path is checked only as written: the runner
+/// cannot resolve it there.
 fn agent_writable_place(
     orch: &Orchestrator,
     plan: &MachineServicePlan,
@@ -2766,13 +3284,23 @@ fn agent_writable_place(
     place_holding(&spellings, roots, local, windows)
 }
 
+/// The place, among `roots` (each a root path and the place it names, empty
+/// for a Cairn home), that holds any of `spellings`, or a Cairn home by shape.
+/// The deepest match wins. With `local` each root is also matched as it
+/// resolves on this machine.
 fn place_holding(
     spellings: &[String],
     mut roots: Vec<(String, String)>,
     local: bool,
     windows: bool,
 ) -> Option<String> {
+    // The deepest root that holds the path names it, so a Cairn home that
+    // sits inside a temp directory is still named for what it is.
     let mut found: Option<(usize, String)> = None;
+    // A root may be spelled through a symlink (a checkout registered as
+    // `~/projects/app` that is `/Volumes/work/app`), so on the runner's own
+    // machine each root is matched as written and as it resolves, against
+    // both spellings of the command.
     if local {
         let resolved: Vec<(String, String)> = roots
             .iter()
@@ -2806,6 +3334,8 @@ fn place_holding(
                 )
             })
             .collect();
+        // Any Cairn home by shape, on any machine: `.cairn` or `.cairn-*`
+        // directly in a user's home.
         if let Some(at) = cairn_home_by_shape(&path) {
             candidates.push((at + 1, cairn_home_place(&path[at + 1..])));
         }
@@ -2818,6 +3348,7 @@ fn place_holding(
     found.map(|(_, place)| place)
 }
 
+/// `path` resolved through its deepest existing ancestor, the rest appended.
 fn resolve_existing(path: &std::path::Path) -> std::path::PathBuf {
     let mut rest = Vec::new();
     let mut current = path;
@@ -2838,6 +3369,8 @@ fn resolve_existing(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// A path's components, separators of either kind, empty ones dropped, and
+/// case folded for a Windows path.
 fn components(path: &str, windows: bool) -> Vec<String> {
     path.split(['/', '\\'])
         .filter(|part| !part.is_empty() && *part != ".")
@@ -2851,6 +3384,9 @@ fn components(path: &str, windows: bool) -> Vec<String> {
         .collect()
 }
 
+/// Where a Cairn home sits in `path` by shape: the index of a `.cairn` or
+/// `.cairn-*` component directly inside a user's home (`/Users/<name>`,
+/// `/home/<name>`, `C:\Users\<name>`, `/root`, `/var/root`).
 fn cairn_home_by_shape(path: &[String]) -> Option<usize> {
     path.iter().enumerate().find_map(|(at, part)| {
         let is_home = part == ".cairn" || part.starts_with(".cairn-");
@@ -2868,6 +3404,8 @@ fn cairn_home_by_shape(path: &[String]) -> Option<usize> {
     })
 }
 
+/// What a path inside a Cairn home is, by the layout `ExecutorPaths` and the
+/// runner keep there.
 fn cairn_home_place(rest: &[String]) -> String {
     match rest {
         [first, ..] if first == cairn_common::runtime::BUILD_SLOTS_DIR => "a build cell",
@@ -2887,6 +3425,8 @@ fn cairn_home_place(rest: &[String]) -> String {
     .to_string()
 }
 
+/// The artifact-plane target a machine runs, from its live advertisement, else
+/// its enrollment's platform. `None` for a machine neither can name.
 fn machine_target(orch: &Orchestrator, executor_id: &str, machine: &str) -> Option<&'static str> {
     orch.fleet
         .attached_executor_platform(machine)
@@ -2899,6 +3439,8 @@ fn machine_target(orch: &Orchestrator, executor_id: &str, machine: &str) -> Opti
         .map(|platform| platform.target())
 }
 
+/// Whether `key` is a fleet service an installed pack declares: one whose row
+/// entry on a machine is only ever an override.
 fn is_fleet_service(orch: &Orchestrator, key: &cairn_config::fleet::MachineServiceKey) -> bool {
     cairn_fleet::project_services::pack_source::declared_machine_service(&orch.config_dir, key)
         .and_then(|declared| declared.package.ok())
@@ -2908,6 +3450,10 @@ fn is_fleet_service(orch: &Orchestrator, key: &cairn_config::fleet::MachineServi
         })
 }
 
+/// Refuse a selection nothing could run: a service no installed pack
+/// declares, or a machine whose target the service ships no artifact for when
+/// the selection gives no binary of its own. A fleet service takes only an
+/// override: it is delivered everywhere, so there is nothing to select.
 fn check_selectable(
     orch: &Orchestrator,
     key: &cairn_config::fleet::MachineServiceKey,
@@ -2961,6 +3507,7 @@ fn check_selectable(
     ))
 }
 
+/// What a role write recorded.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleOutcome {
@@ -2969,6 +3516,8 @@ pub struct RoleOutcome {
 }
 
 impl RoleOutcome {
+    /// One sentence naming the role and what it now refuses, computed from the
+    /// role's own derivation rather than written out here.
     pub fn summary(&self) -> String {
         let refused = self.role.refused_classes();
         if refused.is_empty() || self.role == crate::fleet::MachineRole::ExplicitOnly {
@@ -2994,6 +3543,7 @@ impl RoleOutcome {
     }
 }
 
+/// A diagnostic selects a registered runner run, never caller-supplied kernel identity.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryDiagnosticSelection {
@@ -3038,6 +3588,7 @@ pub async fn set_memory_diagnostic(
         .await
 }
 
+/// Refuse a fenced control whose generation is not the one that is live.
 pub fn ensure_current_generation(
     orch: &Orchestrator,
     executor_id: &str,
@@ -3063,6 +3614,9 @@ mod tests {
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::{LocalDb, SearchIndex};
 
+    /// A removed Mac may have run under the LaunchDaemon root registered for
+    /// its account, which outlives the removal; the report says so, with the
+    /// root command, as what the host may hold. Elsewhere there is none.
     #[test]
     fn a_removed_macs_report_names_the_launch_daemon_root_must_remove() {
         let mac = RemoteExecutorConfig {
@@ -3126,6 +3680,10 @@ mod tests {
         .build()
     }
 
+    /// cairn/6637's specimen: settings enroll machine `fedora` as `bginf-halo`,
+    /// while its own executor.json, written before that rename, still says
+    /// `fedora`. Placement addresses it by the enrolled name only, never by the
+    /// stale label, until a rename back re-declares it.
     #[tokio::test]
     async fn a_renamed_machine_answers_only_to_its_enrolled_name() {
         use cairn_common::executor_protocol::{
@@ -3204,6 +3762,8 @@ mod tests {
             "the machine's own label is not a second address"
         );
 
+        // The heal: renaming it back to the name its executor.json carries
+        // re-declares it, and the live connection follows without a redial.
         orch.fleet
             .declare_enrolled_remote("fedora", "fedora", "linux", "x86_64");
         assert_eq!(orch.fleet.executor_ids_named("fedora"), ["fedora"]);
@@ -3268,6 +3828,7 @@ mod tests {
         cairn_common::protocol::CallbackRequest {
             run_id: Some(run.into()),
             tool: "write".into(),
+            // Payload identity is deliberately irrelevant.
             payload: serde_json::json!({"owner":"operator","threadId":"tb"}),
             ..Default::default()
         }
@@ -3496,6 +4057,8 @@ mod tests {
         })
         .unwrap();
         let before = crate::config::settings::load_fleet(temp.path());
+        // This is the same public entry used by invoke/resource callers. It
+        // must not need a lifecycle manager or rerun revocation after a crash.
         let replay = remove(&orch, &id, true, &actor, Some("exact-removal"))
             .await
             .unwrap();
@@ -3527,6 +4090,8 @@ mod tests {
         );
     }
 
+    /// An unverified local call attributed to `device_id`: the same principal
+    /// the desktop operator carries, without its credential.
     fn unproven_local_actor(device_id: &str) -> RemovalActor {
         use cairn_common::identity::*;
         let verification = VerificationRecord::new(
@@ -3563,6 +4128,9 @@ mod tests {
         .unwrap()
     }
 
+    /// Sharing the operator's principal is not sharing its authority: an
+    /// unproven caller cannot take the same-principal exception, cannot replay
+    /// a receipt that cleared a drain, and still removes an undrained machine.
     #[tokio::test]
     async fn trusted_drains_unproven_removal_never_clears_or_replays_a_clear() {
         let temp = tempfile::tempdir().unwrap();
@@ -3616,6 +4184,8 @@ mod tests {
         assert_eq!(fleet.drains.records(&id).len(), 1);
         assert!(!fleet.drains.removal_receipts().contains_key("fresh"));
 
+        // An undrained machine passes the drain gate and reaches the host's
+        // lifecycle, which this test orchestrator does not have.
         let mut other = remote.clone();
         other.executor_id = "remote-other".into();
         other.display_name = "remote-other".into();
@@ -3886,6 +4456,10 @@ mod tests {
         assert!(replacement_generation > snapshotted_generation);
     }
 
+    /// The durability half, end to end: a drain is written to fleet settings
+    /// before the machine is told, so a runner restart reading those settings
+    /// finds it. What evaporated across a reconnect twice in one hour was
+    /// exactly this write not existing (CAIRN-4360).
     #[tokio::test]
     async fn a_drain_is_persisted_before_the_machine_is_told() {
         let temp = tempfile::tempdir().unwrap();
@@ -3894,6 +4468,8 @@ mod tests {
         mutate_fleet(&orch, |_| Ok(())).unwrap();
         let (sender, mut executor) = tokio::sync::mpsc::unbounded_channel();
         orch.fleet.attach_executor(sender);
+        // Attaching states this machine's drain either way, so the message that
+        // matters here is the one the write produces.
         assert!(matches!(
             executor.recv().await,
             Some(ExecutorMessage::DrainModeRequest { enabled: false, .. })
@@ -3950,8 +4526,12 @@ mod tests {
         );
     }
 
+    /// A role patch reaches disk and the live entry together, and reads back
+    /// the same through the config a restart would load.
     const FLEET_PROBE: &str = "name: Probe\nruntime: native\nplacement: fleet\ntransport: mcp-stdio\nargs: [serve]\nartifacts:\n  version: 1.0.0\n  prove: [--version]\n  targets:\n    x86_64-unknown-linux-gnu:\n      url: https://example.invalid/probe\n      sha256: eb5765e715747caccda94ba30266d6d8616861bc9893ca152700546db938df54\n      size: 10\n      executable: probe\n";
 
+    /// Install the bundled pack `kit`, shipping the fleet service `probe`, into
+    /// `config_dir`. Keep the returned directory: it is the pack's source.
     fn install_fleet_pack(config_dir: &std::path::Path) -> tempfile::TempDir {
         let resources = tempfile::tempdir().unwrap();
         let root = resources.path().join("packs/kit");
@@ -3973,6 +4553,9 @@ mod tests {
         resources
     }
 
+    /// A fleet service is delivered everywhere, so the one write path takes an
+    /// override or `null` for it and refuses `{}` by name; removing the item
+    /// clears every override it had.
     #[tokio::test]
     async fn a_fleet_service_takes_an_override_or_null_and_refuses_an_install() {
         use cairn_config::fleet::{MachineSelection, SetByKind};
@@ -4001,6 +4584,7 @@ mod tests {
         assert_eq!(held.override_command(), Some("/opt/probe"));
         assert_eq!(held.set_by.unwrap().kind, SetByKind::Operator);
 
+        // Clearing a fleet override is a reduction anyone may make.
         let reduction = MachineServiceAuthority::Reduction(ReductionActor::Agent {
             node_uri: "cairn://p/cairn/1/1/builder".to_string(),
         });
@@ -4031,6 +4615,7 @@ mod tests {
         Some(cairn_config::fleet::MachineSelection::overriding(command))
     }
 
+    /// Plan and write on `local`, as a door does.
     async fn write(
         orch: &Orchestrator,
         changes: &MachineServiceChanges,
@@ -4107,6 +4692,10 @@ mod tests {
         }
     }
 
+    /// Selecting is the operator's: a reduction-only caller is refused a
+    /// widening plan and writes nothing; it may still clear and unselect, and
+    /// re-sending what runs keeps who chose it. A caller cannot name the
+    /// setter.
     #[tokio::test]
     async fn only_an_authority_that_may_widen_selects_and_the_row_names_who_did() {
         use cairn_config::fleet::{SetBy, SetByKind};
@@ -4144,6 +4733,8 @@ mod tests {
         assert_eq!(set_by.node_uri.as_deref(), Some(node.as_str()));
         assert_eq!(set_by.approval.as_deref(), Some("grant-7"));
 
+        // The operator re-sending the same override changes nothing, so the
+        // agent and its approval stay on the row.
         write(
             &orch,
             &probe_change(overriding("/opt/probe")),
@@ -4167,6 +4758,8 @@ mod tests {
         plan_machine_services(&orch, "local", &probe_change(Some(forged))).unwrap_err();
     }
 
+    /// An approval of one plan is not an approval of what the row has become
+    /// since: a plan judged before another write landed is refused whole.
     #[tokio::test]
     async fn a_plan_that_no_longer_matches_the_row_is_refused() {
         let temp = tempfile::tempdir().unwrap();
@@ -4178,9 +4771,11 @@ mod tests {
         write(&orch, &probe_change(overriding("/opt/probe")), &operator)
             .await
             .unwrap();
+        // Judged: clearing the override, a reduction.
         let clearing = probe_change(None);
         let judged = plan_machine_services(&orch, "local", &clearing).unwrap();
         assert!(!judged.widens());
+        // Meanwhile the override is replaced.
         write(&orch, &probe_change(overriding("/opt/other")), &operator)
             .await
             .unwrap();
@@ -4205,6 +4800,8 @@ mod tests {
         );
     }
 
+    /// An approval binds a path, not bytes, so an override inside a place an
+    /// agent can write is refused by name whoever asks, the operator included.
     #[tokio::test]
     async fn an_override_an_agent_could_rewrite_is_refused_by_name_whoever_asks() {
         let temp = tempfile::tempdir().unwrap();
@@ -4233,6 +4830,7 @@ mod tests {
                 "a temp directory ($TMPDIR)",
             ),
             ("/tmp/probe".to_string(), "a temp directory ($TMPDIR)"),
+            // Another machine's home, by shape.
             (
                 "/home/dev/.cairn-exec/build-slots/cairn/slot-2/probe".to_string(),
                 "a build cell",
@@ -4262,6 +4860,9 @@ mod tests {
             .is_empty());
     }
 
+    /// A writable root registered through a symlink still holds a path that
+    /// names the root's real target. Only the symlinked root is offered, so
+    /// the place can come from nowhere else, wherever the temp directory lies.
     #[cfg(unix)]
     #[test]
     fn a_symlinked_roots_real_target_is_held_by_that_root() {
@@ -4285,6 +4886,8 @@ mod tests {
             place_holding(&spellings, roots, true, false).as_deref(),
             Some("a project checkout")
         );
+        // Without that root nothing names a checkout. (The temp directory may
+        // itself sit in a Cairn home by shape, so the answer need not be None.)
         assert_ne!(
             place_holding(&spellings, Vec::new(), true, false).as_deref(),
             Some("a project checkout")
@@ -4311,6 +4914,9 @@ mod tests {
         }
     }
 
+    /// The card names the machine, the key, the action and the command, says
+    /// the bytes are not pinned, and says per platform what the binary can
+    /// read; a fleet override says it runs as a child of the runner.
     #[test]
     fn the_card_says_what_runs_where_and_what_it_can_read() {
         let command = MachineServiceChange::SelectOverride {
@@ -4323,6 +4929,8 @@ mod tests {
         );
     }
 
+    /// The act binds the command: approving one override is not approving
+    /// another, nor the same command on another machine.
     #[tokio::test]
     async fn a_machine_service_request_is_bound_to_its_exact_act() {
         let temp = tempfile::tempdir().unwrap();
@@ -4352,6 +4960,8 @@ mod tests {
         assert!(!approval.covers(&machine_service_request(&orch, &renamed)));
     }
 
+    /// The patch path the executors resource and the Settings page share:
+    /// a machine never becomes, or stops being, a publisher by a patch.
     #[tokio::test]
     async fn publish_only_is_never_patched_in_or_out() {
         let temp = tempfile::tempdir().unwrap();
@@ -4443,6 +5053,7 @@ mod tests {
         );
     }
 
+    /// A misspelled key must not enroll a machine as something it is not.
     #[test]
     fn an_enrollment_request_refuses_unknown_keys_and_names_bad_roles() {
         let good = serde_json::from_value::<EnrollmentRequest>(serde_json::json!({
@@ -4466,6 +5077,8 @@ mod tests {
         }
     }
 
+    /// Publication kinds go only with `publishOnly`, name at least one kind,
+    /// and a re-enrolment that omits them keeps what the publisher holds.
     #[test]
     fn publish_kinds_resolve_only_for_a_publisher() {
         use crate::fleet::MachineRole;
@@ -4508,6 +5121,8 @@ mod tests {
         );
     }
 
+    /// Enrolling a machine again keeps the role it holds unless the request
+    /// names another.
     #[test]
     fn a_repeated_enrollment_keeps_the_stored_role() {
         let first = declaration_defaults(&request("sp1.local"), &FleetConfig::default()).unwrap();
@@ -4544,6 +5159,8 @@ mod tests {
         }
     }
 
+    /// A second account on an enrolled host derives an identity of its own
+    /// rather than being read as a re-add of the account already there.
     #[test]
     fn a_second_account_on_an_enrolled_host_derives_its_own_identity() {
         let ordinary = declaration_defaults(&request("fedora"), &FleetConfig::default()).unwrap();
@@ -4617,6 +5234,9 @@ mod tests {
         );
     }
 
+    /// An enrollment that is still working is live state; a finished one is
+    /// evidence. The registry keeps every one of the first and a bounded window
+    /// of the second, so a long-lived runner does not accumulate them.
     #[test]
     fn finished_operations_are_bounded_and_in_flight_ones_are_never_evicted() {
         let operations = EnrollmentOperations::default();
@@ -4640,6 +5260,10 @@ mod tests {
         assert_eq!(operations.in_flight().len(), 1);
     }
 
+    /// Two enrollments of the same name starting in the same millisecond must
+    /// remain two distinguishable operations. Sharing an id sent both progress
+    /// handles to whichever was recorded first, leaving the other pinned at its
+    /// opening phase and, because that is not terminal, never evicted.
     #[test]
     fn same_name_enrollments_started_together_stay_distinguishable() {
         let operations = std::sync::Arc::new(EnrollmentOperations::default());
@@ -4724,6 +5348,7 @@ mod tests {
         assert!(resolve_executor_reference(&orch, "Build host").is_err());
     }
 
+    /// Reap as a reader would once the abandonment window has passed.
     fn after_the_window(operations: &EnrollmentOperations) {
         operations.reap_at(
             std::time::Instant::now()
@@ -4732,6 +5357,8 @@ mod tests {
         );
     }
 
+    /// An operation nothing is running any more is settled as failed the next
+    /// time anyone reads the record, rather than shown in flight forever.
     #[test]
     fn an_operation_older_than_the_abandonment_window_is_reaped() {
         let operations = std::sync::Arc::new(EnrollmentOperations::default());
@@ -4747,6 +5374,8 @@ mod tests {
             "inside the window both are live"
         );
 
+        // Just past the stranded operation's window, and 25ms short of the
+        // younger one's.
         let stranded_started = operations.entries.lock().unwrap()[0].started;
         operations.reap_at(
             stranded_started
@@ -4767,6 +5396,8 @@ mod tests {
         assert_eq!(reaped.cleanup, EnrollmentCleanup::NotApplicable);
     }
 
+    /// A terminal verdict is final: a late progress report cannot move a
+    /// finished or reaped operation back into flight.
     #[test]
     fn a_terminal_operation_is_never_moved_again() {
         let operations = std::sync::Arc::new(EnrollmentOperations::default());
@@ -4782,6 +5413,9 @@ mod tests {
         assert_eq!(recorded.diagnostic.as_deref(), Some("refused"));
     }
 
+    /// The refusal `still enrolling; wait for it to finish` ends with the
+    /// abandonment window: an abandoned operation for a machine that was never
+    /// configured or attached is dismissed like a rolled-back one.
     #[tokio::test]
     async fn an_abandoned_enrollment_of_an_unconfigured_machine_is_removable() {
         let temp = tempfile::tempdir().unwrap();
@@ -4819,6 +5453,9 @@ mod tests {
         assert!(orch.fleet.unattached_enrolled_remotes().is_empty());
     }
 
+    /// Each kind of occupancy refuses on its own. A rule that only caught
+    /// running commands would let a removal cross a resident dev instance,
+    /// which is exactly the work that has no other way to survive it.
     #[test]
     fn every_kind_of_occupancy_refuses_removal_on_its_own() {
         for occupancy in [
@@ -4849,11 +5486,18 @@ mod tests {
         }
     }
 
+    /// Once the machine is empty — which is what draining produces — removal
+    /// proceeds. There is no timeout and no force: emptiness is the condition.
     #[test]
     fn an_empty_machine_may_be_removed() {
         assert!(removal_refusal(OccupancyReading::default(), "bglab-ub", false).is_ok());
     }
 
+    /// Counts read off a machine that stopped reporting are history. The
+    /// refusal must not offer draining as the way out of them: a drain empties
+    /// a machine by letting its work finish, and a machine that is not
+    /// answering is not finishing anything. Pointing at that lever is what left
+    /// an operator with an unremovable enrollment (CAIRN-4360).
     #[test]
     fn a_fossil_occupancy_is_refused_as_history_and_never_by_pointing_at_drain() {
         removal_refusal(
@@ -4871,6 +5515,9 @@ mod tests {
         .expect_err("a non-empty reading still refuses by default");
     }
 
+    /// The override is what makes every refusal survivable. An operator who has
+    /// read the counts and asked anyway is removing the machine, whether those
+    /// counts are live or fossil.
     #[test]
     #[allow(clippy::single_element_loop)]
     fn an_acknowledged_removal_crosses_any_occupancy() {
@@ -4893,6 +5540,10 @@ mod tests {
         }
     }
 
+    /// A build root is a mounted directory apart from the home. One that is
+    /// not there, or that sits inside or above the home, is refused with what
+    /// to do; a marker already on the volume is adopted, so the same drive
+    /// keeps its identity, and otherwise one is written.
     #[test]
     fn a_build_root_is_validated_and_marked() {
         use cairn_common::executor_paths::{read_build_root_marker, write_build_root_marker};

@@ -344,8 +344,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::NodePermission | ResourceKind::TaskPermission => NotIndexed(PERMISSION),
         ResourceKind::NodeEra => NotIndexed(ERAS),
         ResourceKind::ProjectImage | ResourceKind::ProjectAttachment => NotIndexed(BINARY),
-        ResourceKind::Db => Indexed(T::DbTable),
-        ResourceKind::DbTable | ResourceKind::DbRow => NotIndexed(LIVE_DB),
+        ResourceKind::Db | ResourceKind::DbTable | ResourceKind::DbRow => NotIndexed(LIVE_DB),
         ResourceKind::JobSearch | ResourceKind::ProjectSearch | ResourceKind::WorkspaceSearch => {
             NotIndexed(SEARCH)
         }

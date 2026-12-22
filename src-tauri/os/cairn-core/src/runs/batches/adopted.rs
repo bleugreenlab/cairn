@@ -1579,7 +1579,6 @@ mod parked_cancel_tests {
                 waiting_on: None,
                 late_report: None,
                 published_ms: None,
-                notice_undeliverable: None,
                 number: None,
                 owner_home: None,
             },

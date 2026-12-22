@@ -1,3 +1,37 @@
+//! Observe a stewarded PR's state and reconcile its steward's resolution.
+//!
+//! A poll that sees the PR merged resolves the issue `done`, and one that
+//! sees it closed resolves it `closed`, through the system's resolution door.
+//!
+//! Each round's resolution is its own settlement row, keyed by the round (the
+//! execution its reservation promoted), with GitHub's observation (state,
+//! merge commit, GitHub's merged or closed time, and when Cairn saw it)
+//! snapshotted as its evidence. It is written as an intent before the issue
+//! is resolved, and only while the contribution still names that round as
+//! its steward's, then held by a resolution attempt of this process while the
+//! attempt holds the issue's resolution hold; the write that resolves the
+//! issue applies it ([`apply_cairn_resolution_conn`]). So the settlement is
+//! applied exactly when Cairn's own resolution happened, whenever the daemon
+//! stops: an intent left pending is completed by the next refresh while its
+//! issue is unresolved, and dropped when someone else resolved the issue
+//! meanwhile. A steward that is `failed` when the PR settles is left as it is
+//! and recorded so, and its filer is told.
+//!
+//! Finishing a pending settlement and telling an untold filer need no GitHub
+//! read, so three parties do both, of any round: every refresh, before
+//! anything else depends on GitHub; a filing whose claim a pending
+//! settlement refuses, which then claims once more ([`claim_for_filing`]);
+//! and the poller's first tick once startup recovery is done,
+//! which covers every intent and notice a stopped process left. A notice is
+//! keyed by its settlement, so a repeat is never delivered twice. The store
+//! still refuses to reserve the PR while a settlement is pending, and a new
+//! round never writes an earlier round's settlement, so a PR reopened
+//! upstream and filed again keeps its earlier settlement and notice, and its
+//! next settlement resolves its new steward and tells that filer. A completed round is never a resolution: between
+//! rounds the issue reads `complete` and the PR stays open. A refresh that
+//! sees the PR's head at an `unconfirmed` update's pushed head settles that
+//! update `done`.
+
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
 
@@ -11,6 +45,7 @@ use crate::orchestrator::Orchestrator;
 use crate::transitions::Resolution;
 use cairn_core_base::storage::{DbResult, LocalDb, TrackedConnection};
 
+/// Reconcile the current round and any pending settlement left by an earlier poll.
 pub(super) async fn settle_observation(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -19,19 +54,22 @@ pub(super) async fn settle_observation(
     settle(&OrchSteward { orch, db }, db, row, row.state).await
 }
 
+/// Read the PR from GitHub and record what it shows.
 pub(super) async fn observe(
     db: &LocalDb,
     row: &ContributionRow,
 ) -> Result<ContributionState, String> {
     let number = row.pr_number.ok_or("the contribution has no PR number")?;
     let upstream = UpstreamRepo::new(&row.upstream_full_name)?;
-    // WHY: stamped before the read, so this observation is older than any a filing makes after it,
-    // and never overwrites one.
+    // Stamped before the read, so this observation is older than any a
+    // filing makes after it, and never overwrites one.
     let observed_at_ms = chrono::Utc::now().timestamp_millis();
     let pr = github::read_pr(&upstream, number)
         .await
         .map_err(|error| error.sentence(&row.upstream_full_name, number))?;
     let state = ContributionState::parse(&pr.state).map_err(|error| error.to_string())?;
+    // A push GitHub had not shown when it was made is confirmed once the
+    // PR's head is that push's head.
     store::confirm_update(db, &row.id, &pr.head_sha)
         .await
         .map_err(|error| error.to_string())?;
@@ -48,6 +86,7 @@ pub(super) async fn observe(
     Ok(state)
 }
 
+/// The issue status an upstream PR's settled state resolves its steward to.
 pub fn resolution_for(state: ContributionState) -> Option<&'static str> {
     match state {
         ContributionState::Merged => Some("done"),
@@ -56,6 +95,7 @@ pub fn resolution_for(state: ContributionState) -> Option<&'static str> {
     }
 }
 
+/// GitHub's observation, as the evidence the resolution carries.
 pub fn observation_sentence(row: &ContributionRow, evidence: &ContributionSettlement) -> String {
     let pr = format!(
         "{}#{}",
@@ -80,8 +120,13 @@ pub fn observation_sentence(row: &ContributionRow, evidence: &ContributionSettle
     }
 }
 
+/// The resolution attempts this process has under way. An intent is applied
+/// only by the resolving write of an attempt still in this set, so an intent
+/// whose attempt ended, here or in a process that stopped, is never applied by
+/// a resolution someone else makes.
 static ATTEMPTS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// One resolution attempt: live from [`Attempt::begin`] until dropped.
 struct Attempt {
     holder: String,
 }
@@ -113,6 +158,11 @@ fn attempt_is_live(holder: &str) -> bool {
         .contains(holder)
 }
 
+/// Apply, in the write that resolves `issue_id` to `resolution`, every
+/// contribution settlement intent on it that a live attempt holds for that
+/// status. Called by `issues::crud::resolve` when its write crosses the issue
+/// into a terminal status; for an issue no attempt is resolving it is one
+/// indexed lookup that finds nothing.
 pub(crate) async fn apply_cairn_resolution_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -126,9 +176,14 @@ pub(crate) async fn apply_cairn_resolution_conn(
     };
     for intent in store::held_intents_conn(conn, issue_id).await? {
         if intent.status == status && attempt_is_live(&intent.holder) {
-            // WHY: the issue must never resolve without its settlement: failing rolls the
-            // resolving write back and leaves the intent pending, rather than losing Cairn's
-            // record and the filer's notice.
+            // The intent was read in this write transaction, held by
+            // `holder` and unapplied, and only the live attempt `holder`
+            // changes it, so this applies it. Were it ever not to, the
+            // issue must not resolve without its settlement: the attempt
+            // would release the intent and the next finish would drop it as
+            // someone else's resolution, losing Cairn's record and the
+            // filer's notice. Failing rolls the resolving write back and
+            // leaves the intent pending.
             if !store::apply_settlement_conn(conn, &intent.settlement_id, &intent.holder, at_ms)
                 .await?
             {
@@ -143,18 +198,31 @@ pub(crate) async fn apply_cairn_resolution_conn(
     Ok(())
 }
 
+/// Where a steward stands when its PR settles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Standing {
+    /// Open: Cairn resolves it.
     Unresolved,
+    /// Its work failed: Cairn leaves it and tells its filer.
     Failed,
+    /// Merged, closed or done already.
     Resolved,
 }
 
+/// What resolving a settled PR's steward does outside the contribution
+/// record: hold, read and resolve the issue, and tell its filer.
 trait Steward {
     type Hold;
+    /// The issue's resolution hold: no other resolution of the issue in this
+    /// process runs until it is dropped.
     async fn hold(&self, issue_id: &str) -> Result<Self::Hold, String>;
     async fn standing(&self, issue_id: &str) -> Result<Standing, String>;
+    /// Resolve the issue to `status` under `hold`, through the system's own
+    /// resolution.
     async fn resolve(&self, hold: &Self::Hold, issue_id: &str, status: &str) -> Result<(), String>;
+    /// Tell the filer of `issue_id` what Cairn did (`status`, a resolution or
+    /// [`store::LEFT_UNRESOLVED`]), with `observation` as the evidence. An
+    /// issue with no filer is told no one.
     async fn tell_filer(
         &self,
         issue_id: &str,
@@ -242,6 +310,10 @@ impl Steward for OrchSteward<'_> {
     }
 }
 
+/// Settle the PR's rounds: when upstream has settled the PR (`state`),
+/// resolve its current round's steward once; then finish every settlement
+/// still pending, of any round; then tell every filer not yet told, of any
+/// round, once each.
 async fn settle<S: Steward>(
     steward: &S,
     db: &LocalDb,
@@ -259,13 +331,16 @@ fn db_error(error: cairn_db::storage::DbError) -> String {
     error.to_string()
 }
 
+/// Resolve the current round's steward under its resolution hold: write the
+/// round's settlement as an intent and finish it. A round already settled is
+/// left; one whose steward someone else resolved first records nothing.
 async fn resolve_round<S: Steward>(
     steward: &S,
     db: &LocalDb,
     row: &ContributionRow,
 ) -> Result<(), String> {
-    // WHY: `row` was read before the GitHub read; a filing may have moved the steward since, and a
-    // reservation is never the steward.
+    // `row` was read before the GitHub read; a filing may have moved the
+    // steward since, and a reservation is never the steward.
     let Some(round) = store::settled_round(db, &row.id).await.map_err(db_error)? else {
         return Ok(());
     };
@@ -281,6 +356,7 @@ async fn resolve_round<S: Steward>(
         return Ok(());
     }
     let hold = steward.hold(&round.steward).await?;
+    // A concurrent refresh may have settled it while this one waited.
     let existing = store::round_settlement(db, &row.id, &round.round_execution_id)
         .await
         .map_err(db_error)?;
@@ -288,6 +364,7 @@ async fn resolve_round<S: Steward>(
         return Ok(());
     }
     if existing.is_none() && steward.standing(&round.steward).await? == Standing::Resolved {
+        // Resolved by someone else before Cairn meant to: nothing to record.
         return Ok(());
     }
     let now = chrono::Utc::now().timestamp_millis();
@@ -295,11 +372,15 @@ async fn resolve_round<S: Steward>(
         .await
         .map_err(db_error)?
     else {
+        // The PR reopened, or a later round owns it, since the round was
+        // read: nothing was written, and that round settles itself.
         return Ok(());
     };
     finish_held(steward, db, &hold, &settlement.id).await
 }
 
+/// Finish every pending settlement of the PR, of any round: an intent whose
+/// attempt failed or whose daemon stopped before its issue resolved.
 async fn finish_pending<S: Steward>(
     steward: &S,
     db: &LocalDb,
@@ -315,6 +396,13 @@ async fn finish_pending<S: Steward>(
     Ok(())
 }
 
+/// Finish the intent `settlement_id` under its issue's resolution `hold`.
+/// Cairn resolves an unresolved issue, and its resolving write applies the
+/// intent; an issue someone else resolved has its intent dropped, since
+/// Cairn's resolution never applied it; a failed issue is left and recorded
+/// so. A write that changes no row means the settlement was applied or
+/// dropped since it was read, which is only another process finishing it,
+/// and what that left stands: its filer is told from it.
 async fn finish_held<S: Steward>(
     steward: &S,
     db: &LocalDb,
@@ -369,23 +457,31 @@ async fn finish_held<S: Steward>(
         .resolve(hold, &settlement.issue_id, &settlement.status)
         .await;
     if let Err(error) = store::release_settlement(db, settlement_id, &attempt.holder).await {
+        // Inert once the attempt ends below: no later write applies it.
         log::warn!("the settlement intent {settlement_id} was not released: {error}");
     }
     drop(attempt);
     resolved
 }
 
+/// How a filing's claim came out once the settlements refusing it were
+/// finished.
 #[derive(Debug)]
 pub(crate) enum ClaimOutcome {
+    /// The store's answer, after finishing any pending settlement that
+    /// refused the first claim; `unfinished` says why finishing failed.
     Claimed {
         claim: store::Claim,
         unfinished: Option<String>,
     },
-    FilingIssueResolved {
-        status: String,
-    },
+    /// Finishing an earlier round's settlement resolved the filing issue
+    /// itself to `status`. An execution filed on a resolved issue never
+    /// starts, so nothing was claimed.
+    FilingIssueResolved { status: String },
 }
 
+/// Claim `pr` for `execution_id` on the filing's database, finishing what
+/// refuses it: see [`claim_round`].
 pub(crate) async fn claim_for_filing(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -395,6 +491,13 @@ pub(crate) async fn claim_for_filing(
     claim_round(&OrchSteward { orch, db }, db, pr, execution_id).await
 }
 
+/// Claim `pr` for `execution_id`. A claim refused by a pending settlement
+/// finishes the PR's pending settlements here, which needs no GitHub read,
+/// and claims once more; a second refusal is returned as it is. The stored
+/// state is not re-resolved: the filer has just read the PR open, which is
+/// newer than any settled state on the row. Every call then tells the untold
+/// filers of the PR's applied settlements, of any round; a notice that fails
+/// is logged and left for the next filing, read or boot.
 async fn claim_round<S: Steward>(
     steward: &S,
     db: &LocalDb,
@@ -402,6 +505,7 @@ async fn claim_round<S: Steward>(
     execution_id: &str,
 ) -> Result<ClaimOutcome, String> {
     let claim = store::claim(db, pr, execution_id).await.map_err(db_error)?;
+    // `pr.id` names the row only when the claim created it.
     let row = store::find_by_pr(db, &pr.project_id, &pr.upstream_full_name, pr.pr_number)
         .await
         .map_err(db_error);
@@ -434,6 +538,8 @@ async fn claim_round<S: Steward>(
     Ok(outcome)
 }
 
+/// Finish `row`'s pending settlements, each under its own issue's resolution
+/// hold, then claim once more, unless finishing resolved the filing issue.
 async fn finish_then_claim<S: Steward>(
     steward: &S,
     db: &LocalDb,
@@ -466,6 +572,7 @@ async fn finish_then_claim<S: Steward>(
     Ok(ClaimOutcome::Claimed { claim, unfinished })
 }
 
+/// Exercise recovery of existing intents without creating a new one.
 #[cfg(test)]
 async fn settle_owed<S: Steward>(
     steward: &S,
@@ -477,10 +584,15 @@ async fn settle_owed<S: Steward>(
     finished.and(told)
 }
 
+/// The key of a settlement's notice: one notice per settlement, however
+/// often it is sent.
 fn notice_key(settlement: &ContributionSettlement) -> String {
     format!("upstream-contribution-settlement:{}", settlement.id)
 }
 
+/// Tell the filer of every applied settlement of the PR not yet told, of any
+/// round. A notice that fails leaves its settlement untold for the next
+/// refresh and does not hold back the others.
 async fn tell_filers<S: Steward>(
     steward: &S,
     db: &LocalDb,
@@ -508,6 +620,8 @@ async fn tell_filers<S: Steward>(
             .await
             .map_err(db_error)?
         {
+            // A concurrent refresh marked it first; the keyed notice was
+            // delivered once.
             log::info!(
                 "upstream contribution settlement {} was already marked told",
                 settlement.id
@@ -524,6 +638,8 @@ mod tests {
     use super::*;
     use cairn_core_base::storage::RowExt;
 
+    /// Only upstream's merge or close resolves the steward; an open PR, which
+    /// is what a completed round leaves, resolves nothing.
     #[test]
     fn only_a_settled_pr_resolves_its_steward() {
         assert_eq!(resolution_for(ContributionState::Merged), Some("done"));
@@ -532,6 +648,14 @@ mod tests {
         assert_eq!(resolution_for(ContributionState::Draft), None);
     }
 
+    /// The issue and filer, as a refresh sees them. Resolving flips the issue
+    /// the way `issues::crud::resolve` does, applying a live attempt's intent
+    /// in the resolving write. `stop_after_resolve` makes the next resolution
+    /// land and then fail, as a daemon stopping right after it would;
+    /// `fail_tells` notices fail before one goes through; `fail_resolve` makes
+    /// every resolution fail without resolving. `claim_when_intended`
+    /// files a round of the PR the first time the issue's standing is read
+    /// while a settlement is pending: between the intent and the resolution.
     struct Fake<'a> {
         db: &'a LocalDb,
         standing: Cell<Standing>,
@@ -561,12 +685,16 @@ mod tests {
             }
         }
 
+        /// Someone else resolves the issue: the same resolving write, made by
+        /// no attempt of Cairn's.
         async fn resolved_by_someone_else(&self, issue_id: &str, status: &str) {
             flip(self.db, issue_id, status).await;
             self.standing.set(Standing::Resolved);
         }
     }
 
+    /// The resolving write's part in the record, as `issues::crud::resolve`
+    /// runs it.
     async fn flip(db: &LocalDb, issue_id: &str, status: &str) {
         let resolution = match status {
             "done" => Resolution::Done,
@@ -656,6 +784,7 @@ mod tests {
         }
     }
 
+    /// `issue_id` files a round of PR 5780 and becomes its steward.
     async fn steward(db: &LocalDb, issue_id: &str, execution_id: &str, observed_at_ms: i64) {
         let claim = store::claim(db, &filed_from(issue_id, observed_at_ms), execution_id)
             .await
@@ -683,10 +812,15 @@ mod tests {
         store::get(db, "row").await.unwrap().unwrap()
     }
 
+    /// When `issue-a`'s round sees PR 5780 merged.
     const A_SETTLED: i64 = 1_765_500_000_000;
+    /// When `issue-b` files the reopened PR.
     const B_FILED: i64 = 1_765_550_000_000;
+    /// When `issue-b`'s round sees it settle.
     const B_SETTLED: i64 = 1_765_600_000_000;
 
+    /// PR 5780 stewarded by `issue-a`'s round `execution-a`, observed merged
+    /// by GitHub.
     async fn merged() -> (tempfile::TempDir, LocalDb, ContributionRow) {
         let root = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(root.path().join("refresh.db"))
@@ -704,12 +838,15 @@ mod tests {
         (root, db, row)
     }
 
+    /// The settlement of `execution_id`'s round.
     async fn round(db: &LocalDb, execution_id: &str) -> Option<ContributionSettlement> {
         store::round_settlement(db, "row", execution_id)
             .await
             .unwrap()
     }
 
+    /// `issue-a`'s round's settlement, intended and held by `holder`, as a
+    /// refresh that stopped before resolving the issue leaves it.
     async fn intended(db: &LocalDb, holder: &str) -> ContributionSettlement {
         let read = store::settled_round(db, "row").await.unwrap().unwrap();
         let settlement = store::open_settlement(db, &read, A_SETTLED)
@@ -722,6 +859,8 @@ mod tests {
         settlement
     }
 
+    /// The settlement is recorded with GitHub's observation as its evidence:
+    /// the state, the merge commit, GitHub's merge time and when Cairn saw it.
     #[tokio::test]
     async fn a_resolution_records_githubs_observation_as_its_evidence() {
         let (_root, db, row) = merged().await;
@@ -769,6 +908,8 @@ mod tests {
         );
     }
 
+    /// A notice that failed is sent on the next refresh, although the issue
+    /// is terminal by then, and the issue is not resolved a second time.
     #[tokio::test]
     async fn a_failed_notice_is_sent_on_the_next_refresh() {
         let (_root, db, row) = merged().await;
@@ -791,6 +932,7 @@ mod tests {
         assert!(recorded.filer_told_at_ms.is_some());
     }
 
+    /// A notice that went out is never sent again.
     #[tokio::test]
     async fn a_sent_notice_is_not_repeated() {
         let (_root, db, row) = merged().await;
@@ -804,6 +946,8 @@ mod tests {
         assert_eq!(fake.resolved.borrow().len(), 1);
     }
 
+    /// An issue someone else resolved first is not claimed as Cairn's
+    /// resolution, and its filer hears nothing from Cairn.
     #[tokio::test]
     async fn an_issue_resolved_by_someone_else_records_no_resolution() {
         let (_root, db, row) = merged().await;
@@ -817,6 +961,9 @@ mod tests {
         assert!(store::settlements(&db, "row").await.unwrap().is_empty());
     }
 
+    /// The daemon stops right after the issue resolved, before anything else
+    /// runs. The resolving write applied the settlement, so the next refresh
+    /// tells the filer once and does not resolve again.
     #[tokio::test]
     async fn a_resolution_interrupted_after_the_issue_resolved_keeps_its_record() {
         let (_root, db, row) = merged().await;
@@ -843,6 +990,9 @@ mod tests {
         assert_eq!(fake.told.borrow().len(), 1);
     }
 
+    /// The daemon stopped after writing the intent and before the issue
+    /// resolved: the next refresh finishes that resolution, records it and
+    /// tells the filer.
     #[tokio::test]
     async fn an_intent_left_before_the_issue_resolved_is_completed() {
         let (_root, db, row) = merged().await;
@@ -863,6 +1013,10 @@ mod tests {
         assert_eq!(fake.told.borrow().len(), 1);
     }
 
+    /// An intent whose daemon stopped before the issue resolved, after which
+    /// someone else resolved it: their resolution does not apply Cairn's
+    /// intent, and the next refresh drops it, records nothing and tells no
+    /// one.
     #[tokio::test]
     async fn someone_elses_resolution_after_a_stopped_intent_is_not_cairns() {
         let (_root, db, row) = merged().await;
@@ -877,6 +1031,8 @@ mod tests {
         assert!(store::settlements(&db, "row").await.unwrap().is_empty());
     }
 
+    /// A steward whose work failed is left failed when upstream merges, and
+    /// its filer is told once that Cairn left it.
     #[tokio::test]
     async fn a_failed_steward_is_left_and_its_filer_told() {
         let (_root, db, row) = merged().await;
@@ -901,6 +1057,10 @@ mod tests {
         );
     }
 
+    /// Upstream merges `issue-a`'s round, then reopens the PR; a new round is
+    /// filed from `issue-b`, and upstream closes it. The second settlement
+    /// resolves the new steward and tells its filer once, and the first
+    /// round's settlement stays as it was, with its own evidence.
     #[tokio::test]
     async fn a_reopened_pr_resolves_its_next_steward() {
         let (_root, db, row) = merged().await;
@@ -938,6 +1098,12 @@ mod tests {
         );
     }
 
+    /// General's first ordering: a refresh writes `issue-a`'s intent, and a
+    /// filing of the reopened PR from `issue-b` claims it before the issue
+    /// resolves. The claim is refused while the intent is pending, so the
+    /// intent stands: `issue-a` is resolved and recorded, and its filer told
+    /// once. Filed again, `issue-b`'s round is its own and settles on its
+    /// own.
     #[tokio::test]
     async fn a_claim_between_an_intent_and_its_resolution_leaves_the_intent() {
         let (_root, db, row) = merged().await;
@@ -980,6 +1146,9 @@ mod tests {
         assert_eq!(round(&db, "execution-a").await.unwrap(), a);
     }
 
+    /// The first ordering with a failed steward: the claim lands between the
+    /// intent and the record that Cairn left `issue-a` failed. It is refused,
+    /// the record is made, the status is untouched and the filer told once.
     #[tokio::test]
     async fn a_claim_between_an_intent_and_a_failed_record_leaves_the_intent() {
         let (_root, db, row) = merged().await;
@@ -1015,6 +1184,9 @@ mod tests {
         assert_eq!(first.told.borrow().len(), 1);
     }
 
+    /// A refused claim waits only for the next refresh: an intent left by a
+    /// stopped daemon is finished by a refresh that reads the PR open again,
+    /// and the claim then succeeds.
     #[tokio::test]
     async fn a_pending_settlement_refuses_a_claim_until_a_refresh_finishes_it() {
         let (_root, db, _) = merged().await;
@@ -1039,6 +1211,12 @@ mod tests {
         steward(&db, "issue-b", "execution-b", B_FILED + 1).await;
     }
 
+    /// A refresh reads PR 5780 settled with `issue-a`'s round stewarding,
+    /// then pauses. Upstream reopens it, `issue-b` files a round and becomes
+    /// the steward, and upstream merges. The paused refresh's settlement of
+    /// `issue-a`'s round, as an intent or as a failed-steward record (both are
+    /// written by this one write), is refused: it neither resolves the wrong
+    /// issue nor touches `issue-b`'s round, which still resolves.
     #[tokio::test]
     async fn a_settlement_from_before_a_reopen_is_refused() {
         let (_root, db, _) = merged().await;
@@ -1067,6 +1245,12 @@ mod tests {
         assert_eq!(fake.told.borrow().len(), 1);
     }
 
+    /// General's second ordering: `issue-a`'s settlement is applied and its
+    /// notice fails (or the daemon stops before the message is inserted).
+    /// Upstream reopens the PR, `issue-b` claims it, and its round settles.
+    /// The next refresh tells `issue-a`'s filer once, from `issue-a`'s own
+    /// settlement, and settles `issue-b`'s independently; an acknowledgement
+    /// of `issue-a`'s notice marks only its own settlement.
     #[tokio::test]
     async fn a_notice_owed_across_a_reopen_is_still_sent_once() {
         let (_root, db, row) = merged().await;
@@ -1079,6 +1263,7 @@ mod tests {
         let a = round(&db, "execution-a").await.unwrap();
         assert!(a.applied_at_ms.is_some() && a.filer_told_at_ms.is_none());
 
+        // An applied settlement, told or not, does not hold the PR.
         steward(&db, "issue-b", "execution-b", B_FILED).await;
         assert_eq!(round(&db, "execution-a").await.unwrap(), a);
         let closed = observe(&db, ContributionState::Closed, B_SETTLED).await;
@@ -1110,9 +1295,13 @@ mod tests {
                 .filer_told_at_ms
                 .is_some());
         }
+        // A late acknowledgement of the first notice changes nothing.
         assert!(!store::mark_filer_told(&db, &a.id, B_SETTLED).await.unwrap());
     }
 
+    /// An abandonment drops only an intent: an applied settlement is never
+    /// dropped, so a refresh that finds its issue resolved cannot erase
+    /// Cairn's own resolution.
     #[tokio::test]
     async fn an_abandonment_never_drops_an_applied_settlement() {
         let (_root, db, row) = merged().await;
@@ -1132,6 +1321,7 @@ mod tests {
         assert_eq!(round(&db, "execution-a").await.unwrap(), applied);
     }
 
+    /// The claim a filing makes, as [`claim_round`] decides it.
     async fn file_round(fake: &Fake<'_>, issue_id: &str, execution_id: &str) -> ClaimOutcome {
         claim_round(fake, fake.db, &filed_from(issue_id, B_FILED), execution_id)
             .await
@@ -1148,6 +1338,10 @@ mod tests {
         )
     }
 
+    /// The issue's case: an intent left by a stopped daemon, the PR reopened,
+    /// and no one reads `issue-a`. The filing from `issue-b` finishes the
+    /// settlement and reserves the PR on this one call; the settlement keeps
+    /// its evidence and its filer is told once, here and never again.
     #[tokio::test]
     async fn a_filing_finishes_the_settlement_that_refuses_it_and_reserves() {
         let (_root, db, _) = merged().await;
@@ -1189,6 +1383,8 @@ mod tests {
         assert_eq!(round(&db, "execution-a").await.unwrap(), a);
     }
 
+    /// As above with `issue-a` failed: the filing records that Cairn left it,
+    /// leaves its status, tells its filer once and reserves.
     #[tokio::test]
     async fn a_filing_records_a_failed_steward_and_reserves() {
         let (_root, db, _) = merged().await;
@@ -1207,6 +1403,9 @@ mod tests {
         assert!(fake.told.borrow()[0].starts_with("issue-a unresolved: "));
     }
 
+    /// `issue-a`'s settlement is applied and its notice failed. With no read
+    /// of `issue-a`, the filing of the reopened PR tells that filer once,
+    /// under that settlement's key.
     #[tokio::test]
     async fn a_filing_sends_a_notice_owed_from_an_earlier_round() {
         let (_root, db, row) = merged().await;
@@ -1229,6 +1428,8 @@ mod tests {
         assert!(again.told.borrow().is_empty());
     }
 
+    /// A settlement the filing cannot finish refuses it with the reason, and
+    /// stays pending for the next filing, read or boot.
     #[tokio::test]
     async fn a_settlement_a_filing_cannot_finish_stays_pending() {
         let (_root, db, _) = merged().await;
@@ -1257,6 +1458,10 @@ mod tests {
         assert_eq!(retry.told.borrow().len(), 1);
     }
 
+    /// The pending settlement is on the filing issue itself. Finishing it
+    /// resolves that issue, so the filing claims nothing (an execution filed
+    /// on a resolved issue never starts): no reservation is left behind, the
+    /// settlement stands with its evidence, and its filer is told once.
     #[tokio::test]
     async fn a_filing_on_the_issue_its_settlement_resolves_claims_nothing() {
         let (_root, db, _) = merged().await;
@@ -1276,6 +1481,7 @@ mod tests {
         assert_eq!(fake.told.borrow().len(), 1);
         let row = store::get(&db, "row").await.unwrap().unwrap();
         assert_eq!(row.filing_issue_id.as_deref(), Some("issue-a"));
+        // Nothing holds the PR: another issue's filing reserves it at once.
         let other = Fake::new(&db);
         assert!(reserved(
             &file_round(&other, "issue-b", "execution-b").await
@@ -1284,11 +1490,15 @@ mod tests {
         assert_eq!(round(&db, "execution-a").await.unwrap(), a);
     }
 
+    /// Restart recovery includes a final activity read, pending intents and
+    /// untold settlements, then leaves the settled contribution alone.
     #[tokio::test]
     async fn polling_retries_final_activity_and_owed_settlements() {
         let (_root, db, row) = merged().await;
         assert!(store::final_activity_due(&db, &row.id).await.unwrap());
         assert_eq!(store::pollable(&db).await.unwrap(), vec![row.clone()]);
+        // A migrated row baselines even activity newer than the contribution
+        // itself on the first successful activity read.
         db.execute(
             "UPDATE upstream_contributions SET activity_since_ms=NULL WHERE id='row'",
             (),
@@ -1348,6 +1558,9 @@ mod tests {
         assert!(store::pollable(&db).await.unwrap().is_empty());
     }
 
+    /// A GitHub read begun before a filing read the PR reopened lands after
+    /// that filing's claim: its stale settled state changes nothing, so the
+    /// new round never inherits the previous round's settlement.
     #[tokio::test]
     async fn a_stale_observation_does_not_overwrite_a_newer_claim() {
         let (_root, db, _) = merged().await;

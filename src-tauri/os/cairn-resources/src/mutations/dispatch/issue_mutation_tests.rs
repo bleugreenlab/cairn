@@ -3351,9 +3351,6 @@ async fn gate_parity_mismatches(
     const UNSUPPORTED: &str = "Unsupported resource mutation";
     let pre_gate_refusal = |kind| match kind {
         cairn_uri::ResourceKind::ProjectTenet => Some(cairn_core::tenets::WHOLE_TENET_REFUSAL),
-        cairn_uri::ResourceKind::NodePreview | cairn_uri::ResourceKind::IssuePreview => {
-            Some(cairn_common::contract::PREVIEW_LIVE_RETIRED)
-        }
         _ => None,
     };
     let carried_as_create = |kind, mode| {

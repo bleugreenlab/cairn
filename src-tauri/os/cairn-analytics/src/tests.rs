@@ -2581,7 +2581,7 @@ async fn split_model_labels_roll_up_under_one_key() {
 
     seam_insert(
         &db,
-        assistant("s1", "s", 1, 100, 10, &claude_message("claude-opus-5-6")),
+        assistant("s1", "s", 1, 100, 10, &claude_message("claude-opus-5-5")),
     )
     .await;
     db.execute("UPDATE jobs SET model = 'Opus' WHERE id = 'job-s'", ())
@@ -3452,7 +3452,7 @@ async fn historical_backfill_attributes_report_keyed_runs_including_archived_eve
              parent_tool_use_id, created_at, input_tokens)
          VALUES ('hot', 'run-old', 'sess-old', 2, 110, 'assistant', ?1, NULL, 110, 5),
                 ('child', 'run-old', 'sess-old', 3, 120, 'assistant', ?1, 'tool-1', 120, 7)",
-        (claude_message("claude-opus-5-6"),),
+        (claude_message("claude-opus-5-5"),),
     )
     .await
     .unwrap();
@@ -3474,7 +3474,7 @@ async fn historical_backfill_attributes_report_keyed_runs_including_archived_eve
                 "arch".to_string(),
                 Some("claude-sonnet-4-5-20250929".to_string())
             ),
-            ("hot".to_string(), Some("claude-opus-5-6".to_string())),
+            ("hot".to_string(), Some("claude-opus-5-5".to_string())),
             ("child".to_string(), None),
         ]
     );

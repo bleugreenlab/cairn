@@ -28,7 +28,6 @@ mod vcs;
 mod workspace;
 
 pub use nodes::ARTIFACT_PATCH_LABEL;
-pub use previews::{PREVIEW_LIVE_RETIRED, PREVIEW_RETIRED_KEYS};
 pub use search::{AuthoredSearch, SEARCH_KIND_VALUES};
 pub use specs::{BROWSER_ACTIONS, BUG_CATEGORY_VALUES};
 pub use types::*;

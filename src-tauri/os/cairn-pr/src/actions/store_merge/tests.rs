@@ -1236,7 +1236,7 @@ const PREVIEW_STATES: [PreviewState; 3] = [
 ];
 
 async fn ui_change_with_preview(bin: &str, state: PreviewState) -> MergeFixture {
-    use cairn_core::previews::{screenshots, store};
+    use cairn_core::previews::{capture, store};
     let fx = setup_clean_merge_seeded(
         bin,
         MockGitClient::new(),
@@ -1295,24 +1295,17 @@ async fn ui_change_with_preview(bin: &str, state: PreviewState) -> MergeFixture 
             store::save(db, &record("ready", None, Some(2)))
                 .await
                 .unwrap();
-            screenshots::publish(
+            capture::record_pass(
                 db,
-                &screenshots::Gallery {
+                &capture::CapturePass {
                     project_id: "proj-1".into(),
                     branch: fx.ctx.source_branch.clone(),
                     issue_id: None,
+                    commit_id: Some(head.clone()),
+                    ui_tree_hash: "a UI tree the head no longer has".into(),
+                    images: vec![(route.clone(), "cairn://p/proj/1/images/1".into())],
+                    captured_at: 3,
                 },
-                screenshots::PublishMode::Replace,
-                vec![screenshots::NewScreenshot {
-                    label: "issue".into(),
-                    scene: None,
-                    state: None,
-                    theme: None,
-                    viewport: None,
-                    image_uri: "cairn://p/proj/1/images/1".into(),
-                }],
-                Some("a commit the head has moved past".into()),
-                3,
             )
             .await
             .unwrap();
@@ -1491,6 +1484,5 @@ mod identifier_repair;
 mod merge_queue_batch;
 mod merge_queue_driver;
 mod operator_save_tests;
-mod pin_bump_base;
 mod request_landing;
 mod upstream_sync;

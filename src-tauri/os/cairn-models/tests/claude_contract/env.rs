@@ -126,7 +126,6 @@ pub enum Surface {
     SessionInUseText,
     UnsolicitedControlRequest,
     Egress,
-    SettingsDropped,
 }
 
 impl Surface {
@@ -145,7 +144,6 @@ impl Surface {
             Self::SessionInUseText => "session-in-use-text",
             Self::UnsolicitedControlRequest => "unsolicited-control-request",
             Self::Egress => "egress",
-            Self::SettingsDropped => "settings-dropped",
         }
     }
 }

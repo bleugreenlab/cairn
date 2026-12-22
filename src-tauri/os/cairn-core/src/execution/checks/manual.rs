@@ -258,9 +258,6 @@ pub(super) async fn capture_manual_check_coordinate(
         Some(number) => Some(check_request_named(orch, row, number, check_name).await),
         None => None,
     };
-    let request_spec = request_named
-        .as_ref()
-        .and_then(|request| request.revision_spec.clone());
     let captured = match revision {
         ManualCheckRevision::Captured(captured) => *captured,
         ManualCheckRevision::Managed(revision) => {
@@ -289,24 +286,7 @@ pub(super) async fn capture_manual_check_coordinate(
                 .map_err(Into::into);
         }
     };
-    let judged_base = if row.branch.is_some()
-        && off_frame(|| names_a_commit(orch, row, &captured, request_spec.as_deref())).await
-    {
-        off_frame(|| {
-            crate::execution::checks_status::base_judging_own_commit(
-                orch,
-                &row.job_id,
-                &captured.commit_id,
-            )
-        })
-        .await
-    } else {
-        None
-    };
-    let (attribution_label, attribution_commit) = match judged_base {
-        Some(base) => (row.integration_target.clone(), Some(base)),
-        None => captured.attribution(),
-    };
+    let (attribution_label, attribution_commit) = captured.attribution();
     Ok(ManualCheckCoordinate {
         commit: captured.commit_id.clone(),
         attribution_label,
@@ -315,47 +295,8 @@ pub(super) async fn capture_manual_check_coordinate(
     })
 }
 
-// WHY: A redrive classifies the recorded commit, so only the filed spec still says that the
-// request named the default branch or a ref rather than a commit.
-async fn names_a_commit(
-    orch: &Orchestrator,
-    row: &ManualRunRow,
-    captured: &CapturedRevision,
-    request_spec: Option<&str>,
-) -> bool {
-    use crate::runs::branch::{
-        resolve_typed_revision, ExactRevisionKind, RevisionAuthority, RevisionScope,
-    };
-    let exact_commit = matches!(
-        captured.revision.authority,
-        RevisionAuthority::Exact {
-            kind: ExactRevisionKind::Commit,
-            ..
-        }
-    );
-    if captured.prepared.is_some() || !exact_commit {
-        return false;
-    }
-    let Some(spec) = request_spec.filter(|spec| *spec != captured.commit_id) else {
-        return true;
-    };
-    resolve_typed_revision(orch, RevisionScope::Project(&row.project_id), spec)
-        .await
-        .is_ok_and(|filed| {
-            matches!(
-                filed.authority,
-                RevisionAuthority::Managed { .. }
-                    | RevisionAuthority::Exact {
-                        kind: ExactRevisionKind::Commit,
-                        ..
-                    }
-            )
-        })
-}
-
 pub(super) struct CheckRequestNamed {
     named: String,
-    revision_spec: Option<String>,
     requester_job_id: Option<String>,
 }
 
@@ -381,9 +322,6 @@ async fn check_request_named(
     };
     CheckRequestNamed {
         named,
-        revision_spec: request
-            .as_ref()
-            .and_then(|request| request.revision_spec.clone()),
         requester_job_id: request.and_then(|request| request.requester_job_id),
     }
 }
@@ -420,7 +358,6 @@ pub(super) async fn capture_managed_for_check(
         Some(CheckRequestNamed {
             named,
             requester_job_id,
-            ..
         }) => CapturePurpose::CheckRequest {
             named,
             requester_job_id,
@@ -1103,9 +1040,7 @@ pub(super) async fn resolve_base_relative_change(
             .await
             .map_err(|error| format!("coordinate repository task failed: {error}"))??
         };
-        let target_revision =
-            cairn_core_base::jj::store_base_revision(&repository, target_revision);
-        let base = cairn_vcs::merge_base(&repository, head, &target_revision)
+        let base = cairn_vcs::merge_base(&repository, head, target_revision)
             .await
             .map_err(|error| {
                 format!(

@@ -564,6 +564,16 @@ fn spawn_keepalive(
     })
 }
 
+pub(crate) async fn capture_event_context(id: &str) -> (PreviewSource, Option<String>) {
+    SERVICE
+        .live
+        .lock()
+        .await
+        .get(id)
+        .map(|live| (live.source, live.actor.clone()))
+        .unwrap_or((PreviewSource::Resource, None))
+}
+
 async fn update_live(id: &str, change: impl FnOnce(&mut LivePreview)) {
     if let Some(live) = SERVICE.live.lock().await.get_mut(id) {
         change(live);
@@ -1096,6 +1106,7 @@ async fn follow_branch_head(orch: &Orchestrator, project_id: &str, branch: &str,
                 record.failure = None;
             })
             .await;
+            super::capture::spawn_capture(orch, &record.id);
         }
         Err(diagnostic) => {
             tracing::warn!(project_id, branch, %diagnostic, "a preview's Vite did not restart over its new head");
@@ -1341,6 +1352,7 @@ async fn run_launch(orch: &Orchestrator, id: &str) {
                     })),
                 )
                 .await;
+                super::capture::spawn_capture(orch, id);
             }
         }
         Some(mut failure) => {

@@ -599,7 +599,10 @@ async fn a_cut_that_needs_an_open_contribution_stacks_on_its_head() {
         "c-dep"
     );
     let later = explicit(&["#2"]).await.unwrap_err();
-    assert!(later.contains("precede this cut's last landing"), "{later}");
+    assert!(
+        later.contains("precede this cut's first landing"),
+        "{later}"
+    );
 }
 
 #[tokio::test]

@@ -1,3 +1,15 @@
+//! The security pin for workspace-held project configuration: a planted,
+//! trusted, committed in-tree `.cairn/` (setup, check, recipe, workflow and
+//! service) in a project whose row selects the Workspace store is never
+//! executed, through the real dispatch path.
+//!
+//! That the Workspace resolver never reads the code tree is pinned at the
+//! resolver (`project_source` and `project_config_store` tests); this fixture
+//! pins what dispatch, checks, listings and a real executor do with it. An
+//! executor runs only the setup its prepared `ExecutorConfig` carries and never
+//! reads a checkout's `.cairn/`, so the empty-store project is pinned at the
+//! prepared config rather than by a second real execution.
+
 use super::*;
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::execution::checks::{
@@ -26,6 +38,9 @@ fn write(root: &Path, rel: &str, body: &str) {
     std::fs::write(path, body).unwrap();
 }
 
+/// Setup runs confined to its cell, so its marker is a cell-relative file name
+/// (found afterwards with [`left_anywhere`]); check commands never run, so
+/// theirs may name any path.
 fn config_yaml(setup_marker: &str, check_marker: &Path, check: &str) -> String {
     format!(
         "setupCommands:\n  - \"printf ran > {setup_marker}\"\nchecks:\n  {check}:\n    command: \"printf ran > '{}'\"\n    policy: gate\n    when: write\n",
@@ -33,6 +48,7 @@ fn config_yaml(setup_marker: &str, check_marker: &Path, check: &str) -> String {
     )
 }
 
+/// Whether a file named `name` exists anywhere under `root`.
 fn left_anywhere(root: &Path, name: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
@@ -52,6 +68,8 @@ fn recipe(name: &str) -> String {
     format!("cairnVersion: 1\nname: {name}\ntrigger: manual\nnodes: []\nedges: []\n")
 }
 
+/// A committed checkout whose `.cairn/` declares everything under `tree-*`
+/// names, with setup and check commands that would leave `tree-*` markers.
 fn plant_checkout(root: &Path, markers: &Path) -> (PathBuf, String) {
     let checkout = root.join("checkout");
     std::fs::create_dir_all(&checkout).unwrap();
@@ -85,11 +103,15 @@ fn plant_checkout(root: &Path, markers: &Path) -> (PathBuf, String) {
         SERVICE_MAIN,
     );
     write(&checkout, "file", "code\n");
+    // A test script an in-tree project's package.json would make a declared
+    // check, run without a fence profile.
     write(
         &checkout,
         "package.json",
         "{\"scripts\":{\"test\":\"printf ran\"}}\n",
     );
+    // Setup output is ignored, as dependency trees are; an untracked file would
+    // fail the executor's clean-tree check after preparation.
     write(&checkout, ".gitignore", "*-setup-ran\n");
     git(&checkout, &["add", "-A"]);
     git(&checkout, &["commit", "-qm", "planted"]);
@@ -109,6 +131,7 @@ async fn register_workspace_project(orch: &Orchestrator, id: &str, checkout: &Pa
         )
         .await
         .unwrap();
+    // Even the operator's trust in the checkout must not admit its `.cairn/`.
     crate::config::trust_for_test(checkout, id);
 }
 
@@ -164,6 +187,8 @@ fn colocated_request(id: &str, checkout: &Path, base: &str) -> CellRequest {
     }
 }
 
+/// Run `request` on a real executor fleet configured with exactly what
+/// dispatch prepared, the way a machine receives its config and a grant.
 async fn execute_on_machine(
     machine_home: &Path,
     config: ExecutorConfig,
@@ -248,6 +273,8 @@ async fn listed_ids(
     (recipes, workflows, services)
 }
 
+/// Every acquisition uses the selected snapshot, including when no code object
+/// repository is available. An empty store never borrows planted tree checks.
 async fn assert_store_check_contract(orch: &Orchestrator, id: &str, checkout: &Path, commit: &str) {
     let context = ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, id)
         .await
@@ -297,6 +324,7 @@ async fn assert_store_check_contract(orch: &Orchestrator, id: &str, checkout: &P
             .is_some(),
         expected.is_some()
     );
+    // The code tree's package.json still does not sanction an unfenced run.
     assert!(
         !crate::runs::batches::sandbox_policy::is_declared_check(
             orch,
@@ -317,6 +345,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     std::fs::create_dir_all(&markers).unwrap();
     let orch = Arc::new(test_orchestrator(&home).await);
 
+    // Store-backed project: every definition differs from the tree's.
     let (checkout, commit) = plant_checkout(&temp.path().join("ws"), &markers);
     register_workspace_project(&orch, "ws", &checkout).await;
     let store = ProjectConfigStore::initialize(&home, "ws", &creator()).unwrap();
@@ -360,6 +389,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         )
         .unwrap();
 
+    // Real dispatch preparation carries the store's setup, not the tree's.
     let pool = Fleet::default();
     let mut request = colocated_request("ws", &checkout, &commit);
     let prepared = pool
@@ -368,6 +398,8 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         .unwrap_or_else(|outcome| panic!("dispatch refused the store config: {outcome:?}"));
     let config = prepared.executor_config.clone();
     assert_eq!(config.setup_commands, ["printf ran > store-setup-ran"]);
+    // Warm, dispatch re-reads no blob: each source-context load it makes
+    // resolves HEAD with one git process, whatever the store holds.
     let census = head.repo_path().to_path_buf();
     let before = cairn_core_base::project_config_store::spawn_census::count(&census);
     pool.prepare_execution(
@@ -397,6 +429,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     assert_eq!(workflows, ["store-flow"]);
     assert_eq!(services, ["store-service"]);
 
+    // A store that declares nothing: the tree is still inert, not a fallback.
     let (bare_checkout, bare_commit) = plant_checkout(&temp.path().join("bare"), &markers);
     register_workspace_project(&orch, "bare", &bare_checkout).await;
     ProjectConfigStore::initialize(&home, "bare", &creator()).unwrap();
@@ -413,6 +446,9 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     assert!(workflows.is_empty(), "{workflows:?}");
     assert!(services.is_empty(), "{services:?}");
 
+    // Last, because it needs a machine that can launch processes: a real
+    // executor runs exactly what dispatch prepared, so the store's setup runs
+    // and the tree's setup and both checks never do.
     let outcome = execute_on_machine(&temp.path().join("machine-ws"), config, request).await;
     assert!(
         matches!(
@@ -438,6 +474,8 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     }
 }
 
+/// Publication after sealing must not alter preparation, while ordinary batches
+/// continue to read Live policy. Both still populate code from the checkout.
 #[tokio::test]
 async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication() {
     let temp = tempfile::tempdir().unwrap();
@@ -514,6 +552,7 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
         .env
         .iter()
         .any(|(key, _)| key == cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV));
+    // Deleting a derived view is not losing a retained snapshot.
     std::fs::remove_dir_all(snapshot.definitions_root()).unwrap();
     let rebuilt = store.snapshot_at(snapshot.sha()).unwrap();
     assert_eq!(
@@ -522,6 +561,9 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
     );
 }
 
+/// Run the repository's real runner helper, `loadExtraInputs`, the way a
+/// scoped runner in a checkpoint's command does: against `checkout`, with the
+/// cell's sealed declarations when it has them. Returns the declared globs.
 fn runner_helper_reads(checkout: &Path, sealed: Option<&str>) -> String {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut command = std::process::Command::new(crate::env::resolve_sidecar("bun"));
@@ -551,6 +593,11 @@ fn runner_helper_reads(checkout: &Path, sealed: Option<&str>) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// A workflow checkpoint is a verdict like any configured lane: in a Workspace
+/// project it is sealed through the same seal, so the checkout's planted
+/// `extraInputs` never reach the real runner helper its command may invoke, a
+/// later store publication does not reach its queued cell, and dispatch
+/// refuses that cell once the seal is taken off it.
 #[tokio::test]
 async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inputs() {
     use crate::execution::check_identity::runner_inputs_json;
@@ -565,12 +612,14 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
     let mut planted = std::fs::read_to_string(checkout.join(".cairn/config.yaml")).unwrap();
     planted.push_str("extraInputs:\n  rust:planted-crate:\n    - tree-planted/**\n");
     write(&checkout, ".cairn/config.yaml", &planted);
+    // The evaluated tree carries the real helper, which speaks the protocol.
     let helper = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/lib/extra-inputs.ts");
     write(
         &checkout,
         "scripts/lib/extra-inputs.ts",
         &std::fs::read_to_string(helper).unwrap(),
     );
+    // Positive control: unsealed, the helper reads the planted declaration.
     let unsealed_reads = runner_helper_reads(&checkout, None);
     assert!(
         unsealed_reads.contains("tree-planted/**"),
@@ -598,6 +647,7 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
         )
     };
 
+    // A store that declares nothing seals an empty set, never the checkout's.
     let empty = checkpoint(&code).await.unwrap();
     let empty = empty.item.sealed_workspace_check.unwrap();
     assert_eq!(empty.sha, store.snapshot().unwrap().sha());
@@ -611,6 +661,7 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
         "{}"
     );
 
+    // A store with preparation and declarations but no checks still seals.
     let initial = store.snapshot().unwrap();
     store
         .transaction(
@@ -631,6 +682,7 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
     assert!(seal.runner_inputs.contains("store-only/**"));
     assert!(!seal.runner_inputs.contains("tree-planted"));
 
+    // Published after sealing: must reach neither preparation nor runners.
     store
         .transaction(
             snapshot.sha(),
@@ -679,9 +731,11 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
         .map(|(_, value)| value)
         .collect::<Vec<_>>();
     assert_eq!(cell_inputs, [&seal.runner_inputs]);
+    // What the cell hands the helper is the store's, over the planted file.
     let sealed_reads = runner_helper_reads(&checkout, Some(cell_inputs[0]));
     assert_eq!(sealed_reads.trim(), r#"{"store-crate":["store-only/**"]}"#);
 
+    // The same verdict cell without its seal is refused, not prepared from HEAD.
     match fleet
         .prepare_execution(orch.residency_ports().as_ref(), &mut unsealed.clone())
         .await
@@ -693,6 +747,8 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
         Ok(_) => panic!("an unsealed Workspace check was prepared"),
     }
 
+    // An evaluated runner helper that predates sealed declarations would read
+    // the checkout's file instead, so the checkpoint fails closed.
     write(
         &checkout,
         "scripts/lib/extra-inputs.ts",

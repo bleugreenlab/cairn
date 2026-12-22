@@ -1462,37 +1462,6 @@ fn handoff_wave(head: &str) -> HandoffWave {
     }
 }
 
-async fn route_handoff_snapshot(
-    orch: &Orchestrator,
-    wave: &HandoffWave,
-    snapshot: &crate::execution::checks_settlement::ChecksSnapshot,
-) -> Result<WakeRouteAction, String> {
-    route_handoff_checks(orch, wave, &HandoffSettlement::of(snapshot)).await
-}
-
-fn reading(
-    snapshot: crate::execution::checks_settlement::ChecksSnapshot,
-) -> impl FnOnce() -> std::future::Ready<Option<crate::execution::checks_settlement::ChecksSnapshot>>
-{
-    move || std::future::ready(Some(snapshot))
-}
-
-async fn seed_handoff_attempt(db: &LocalDb, head: &str) {
-    db.execute(
-        "INSERT INTO turn_end_check_attempts(id, job_id, state, sealed_commit, created_at, updated_at)
-         VALUES('wave-a', 'j', 'completed', ?1, 1, 1)",
-        (head.to_string(),),
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "UPDATE jobs SET turn_end_check_attempt_id = 'wave-a' WHERE id = 'j'",
-        (),
-    )
-    .await
-    .unwrap();
-}
-
 async fn handoff_messages(db: &LocalDb) -> Vec<String> {
     db.query_all(
         "SELECT m.content FROM messages m JOIN message_recipients mr ON mr.message_id = m.id
@@ -1531,7 +1500,7 @@ async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
     assert!(handoff_wave_due(&green));
     let wave = handoff_wave("af7994f8892eb430e9b4d8928adb98677a9755aa");
     for _edge in ["wave released", "artifact refreshed", "PR opened"] {
-        route_handoff_snapshot(&orch, &wave, &green).await.unwrap();
+        route_handoff_checks(&orch, &wave, &green).await.unwrap();
     }
 
     let told = handoff_messages(&orch.db.local).await;
@@ -1546,207 +1515,6 @@ async fn a_handed_off_heads_green_wave_wakes_its_coordinator_once() {
     assert!(message.contains("- rust-tests [passed]"), "{message}");
     assert!(message.contains("- migrations [passed]"), "{message}");
     assert!(message.contains(HANDOFF_CHECKS), "{message}");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_handoff_wave_is_told_from_its_kept_settlement_whatever_its_lanes_later_read() {
-    use crate::execution::checks_status::NodeCheckState::{Failed, NotApplicable, Passed, Pending};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    const HEAD: &str = "67dc390a1894a5e1c0de";
-
-    let db = migrated_db().await;
-    seed_job(&db).await;
-    seed_child_issue(&db).await;
-    seed_handoff_attempt(&db, HEAD).await;
-    let orch = test_orchestrator(db);
-    let wave = handoff_wave(HEAD);
-
-    let settled = handoff_snapshot(
-        vec![
-            handoff_lane("rust-tests", Failed, Some("obs-red")),
-            handoff_lane("migrations", Passed, Some("obs-mig")),
-        ],
-        false,
-    );
-    let kept = handoff_settlement(&orch, &orch.db.local, "wave-a", &wave, reading(settled))
-        .await
-        .unwrap()
-        .expect("a settled wave is owed its notice");
-    route_handoff_checks(&orch, &wave, &kept).await.unwrap();
-
-    let mut earlier_build = handoff_lane("migrations", Passed, Some("obs-carried"));
-    earlier_build.notice = Some(
-        "recorded at this head by an earlier Cairn build (source-v1:37564ffaf8752a17); a verdict \
-         is reused only by the build that recorded it, so a new wave on this head runs the lane \
-         again"
-            .to_string(),
-    );
-    let rebuilt = handoff_snapshot(
-        vec![
-            handoff_lane("rust-tests", Pending, None),
-            earlier_build,
-            handoff_lane("frontend-tests", NotApplicable, None),
-        ],
-        false,
-    );
-    let reread = AtomicBool::new(false);
-    for _boot in 0..2 {
-        let flag = &reread;
-        let lanes = rebuilt.clone();
-        let again = handoff_settlement(&orch, &orch.db.local, "wave-a", &wave, move || {
-            flag.store(true, Ordering::SeqCst);
-            std::future::ready(Some(lanes))
-        })
-        .await
-        .unwrap();
-        assert_eq!(again.as_ref(), Some(&kept), "the kept settlement answers");
-        route_handoff_checks(&orch, &wave, &kept).await.unwrap();
-    }
-    assert!(
-        !reread.load(Ordering::SeqCst),
-        "a kept settlement never re-reads the live lanes"
-    );
-    let told = handoff_messages(&orch.db.local).await;
-    assert_eq!(told.len(), 1, "{told:#?}");
-    assert!(told[0].contains("\u{2014} failed"), "{}", told[0]);
-    assert!(told[0].contains("- rust-tests [failed]"), "{}", told[0]);
-
-    assert_eq!(
-        handoff_settlement(
-            &orch,
-            &orch.db.local,
-            "no-such-attempt",
-            &handoff_wave("b48d6f7ad50f00000000"),
-            reading(rebuilt)
-        )
-        .await
-        .unwrap(),
-        None,
-        "an attempt that is not on record has nothing to tell"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn a_wave_announced_before_its_settlement_was_kept_reaches_only_reviewers_it_missed() {
-    use crate::execution::checks_status::NodeCheckState::{Failed, Pending};
-    const HEAD: &str = "41120e742198a5e1c0de";
-
-    let db = migrated_db().await;
-    seed_job(&db).await;
-    seed_child_issue(&db).await;
-    seed_handoff_attempt(&db, HEAD).await;
-    let orch = test_orchestrator(db);
-    let wave = handoff_wave(HEAD);
-
-    let announced = HandoffSettlement::of(&handoff_snapshot(
-        vec![handoff_lane("rust-tests", Failed, Some("obs-red"))],
-        false,
-    ));
-    route_handoff_checks(&orch, &wave, &announced)
-        .await
-        .unwrap();
-
-    seed_second_job(&orch.db.local).await;
-    seed_run(&orch.db.local, "j2").await;
-    orch.db
-        .local
-        .execute(
-            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, state, created_by, created_at, updated_at)
-             VALUES('late', 'j2', 'issue', ?1, 'active', 'agent', 2, 2)",
-            (CHILD_URI.to_string(),),
-        )
-        .await
-        .unwrap();
-
-    let rebuilt = handoff_snapshot(vec![handoff_lane("rust-tests", Pending, None)], false);
-    let kept = handoff_settlement(&orch, &orch.db.local, "wave-a", &wave, reading(rebuilt))
-        .await
-        .unwrap()
-        .expect("the wave is still owed to a reviewer who missed it");
-    assert_eq!(
-        kept.identity, announced.identity,
-        "the wave keeps the identity it was announced under"
-    );
-    route_handoff_checks(&orch, &wave, &kept).await.unwrap();
-
-    assert_eq!(
-        handoff_messages(&orch.db.local).await.len(),
-        1,
-        "the reviewer who holds the wave is not told again"
-    );
-    let reached = orch
-        .db
-        .local
-        .query_all(
-            "SELECT DISTINCT recipient_id FROM delivery_receipts
-              WHERE fact_key LIKE 'handoff-checks:%' ORDER BY recipient_id",
-            (),
-            |row| row.text(0),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        reached.len(),
-        2,
-        "the reviewer who missed it is told once: {reached:?}"
-    );
-}
-
-#[test]
-fn a_handoff_notice_leaves_the_earlier_build_sentence_to_the_checks_page() {
-    use crate::execution::checks_status::NodeCheckState::Passed;
-    let earlier = "recorded at this head by an earlier Cairn build (source-v1:37564ffaf8752a17); a \
-                   verdict is reused only by the build that recorded it, so a new wave on this head \
-                   runs the lane again";
-    let mut both = handoff_lane("rust-tests", Passed, Some("obs-rust"));
-    both.notice = Some(format!(
-        "a newer attempt ended without a verdict; {earlier}"
-    ));
-    let mut only = handoff_lane("migrations", Passed, Some("obs-mig"));
-    only.notice = Some(earlier.to_string());
-    let snapshot = handoff_snapshot(vec![both, only], false);
-    let settlement = HandoffSettlement::of(&snapshot);
-    assert!(
-        !settlement.body.contains("earlier Cairn build"),
-        "{}",
-        settlement.body
-    );
-    assert!(
-        settlement
-            .body
-            .contains("a newer attempt ended without a verdict"),
-        "{}",
-        settlement.body
-    );
-    assert_eq!(settlement.identity, snapshot.settlement_identity());
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn the_announced_handoff_lookup_seeks_the_receipt_key_index() {
-    let db = migrated_db().await;
-    let plan = db
-        .query_all(
-            format!(
-                "EXPLAIN QUERY PLAN {}",
-                super::checks::ANNOUNCED_HANDOFF_KEYS_SQL
-            ),
-            ("a".to_string(), "b".to_string(), 0_i64),
-            |row| row.text(3),
-        )
-        .await
-        .unwrap();
-    assert!(
-        plan.iter()
-            .any(|line| line.starts_with("SEARCH delivery_receipts USING")
-                && line.contains("fact_key>")),
-        "seeks receipts by key range: {plan:#?}"
-    );
-    assert!(
-        !plan
-            .iter()
-            .any(|line| line.starts_with("SCAN delivery_receipts")),
-        "never walks every receipt: {plan:#?}"
-    );
 }
 
 #[test]
@@ -1791,7 +1559,7 @@ fn a_handoff_wake_lists_an_unverified_lint_lanes_findings() {
     );
     let message = super::checks::format_handoff_checks_message(
         &handoff_wave("af7994f8892eb430e9b4d8928adb98677a9755aa"),
-        &HandoffSettlement::of(&snapshot),
+        &snapshot,
     );
     assert!(
         message.contains(&format!(
@@ -1835,7 +1603,7 @@ async fn a_red_wave_and_each_new_head_are_their_own_wake() {
         ],
         false,
     );
-    let action = route_handoff_snapshot(&orch, &handoff_wave("1111111111111111"), &red)
+    let action = route_handoff_checks(&orch, &handoff_wave("1111111111111111"), &red)
         .await
         .unwrap();
     assert_eq!(action, WakeRouteAction::Delivered);
@@ -1846,7 +1614,7 @@ async fn a_red_wave_and_each_new_head_are_their_own_wake() {
         ],
         false,
     );
-    route_handoff_snapshot(&orch, &handoff_wave("2222222222222222"), &fixed)
+    route_handoff_checks(&orch, &handoff_wave("2222222222222222"), &fixed)
         .await
         .unwrap();
 
@@ -1887,7 +1655,7 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
     );
     let mut wave = handoff_wave("3333333333333333");
     wave.kept_across = vec!["replay: comparison unchanged".to_string()];
-    let action = route_handoff_snapshot(&orch, &wave, &green).await.unwrap();
+    let action = route_handoff_checks(&orch, &wave, &green).await.unwrap();
     assert_eq!(
         action,
         WakeRouteAction::Suppressed,
@@ -1906,7 +1674,7 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
     let mut same_head = handoff_wave("3333333333333333");
     same_head.kept_across = wave.kept_across.clone();
     same_head.declined_onto = Some("main@abcdef012345".to_string());
-    route_handoff_snapshot(&orch, &same_head, &green)
+    route_handoff_checks(&orch, &same_head, &green)
         .await
         .unwrap();
     let told = handoff_messages(&orch.db.local).await;
@@ -1915,9 +1683,9 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
         2,
         "the first decline on a reported head is told: {told:#?}"
     );
-    assert!(told[1].contains("The wave found this head behind its base `main@abcdef012345`"));
+    assert!(told[1].contains("This head is behind its base `main@abcdef012345`"));
     same_head.declined_onto = Some("main@0123456789ab".to_string());
-    route_handoff_snapshot(&orch, &same_head, &green)
+    route_handoff_checks(&orch, &same_head, &green)
         .await
         .unwrap();
     assert_eq!(
@@ -1928,13 +1696,11 @@ async fn a_muted_reviewer_is_not_woken_and_a_kept_wave_names_its_carry() {
 
     let mut behind = handoff_wave("4444444444444444");
     behind.declined_onto = Some("main@abcdef012345".to_string());
-    route_handoff_snapshot(&orch, &behind, &green)
-        .await
-        .unwrap();
+    route_handoff_checks(&orch, &behind, &green).await.unwrap();
     let told = handoff_messages(&orch.db.local).await;
     assert!(
         told.iter().any(|message| message
-            .contains("The wave found this head behind its base `main@abcdef012345`")
+            .contains("This head is behind its base `main@abcdef012345`")
             && message.contains("the merge carries it")),
         "a head judged without its carry tells the reviewer the merge carries it: {told:#?}"
     );
@@ -1995,14 +1761,14 @@ async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_con
         "A waking conflict notice is queued for the branch's owner.",
     );
     assert!(handoff_wave_due(&queued));
-    route_handoff_snapshot(&orch, &wave(base), &queued)
+    route_handoff_checks(&orch, &wave(base), &queued)
         .await
         .unwrap();
     let received = snapshot(
         base,
         "The branch's owner has received a waking conflict notice.",
     );
-    route_handoff_snapshot(&orch, &wave(base), &received)
+    route_handoff_checks(&orch, &wave(base), &received)
         .await
         .unwrap();
 
@@ -2028,7 +1794,7 @@ async fn a_handoff_wave_that_conflicts_with_base_tells_its_reviewer_once_per_con
     );
 
     let moved = "f43e6130c95bba30d514";
-    route_handoff_snapshot(
+    route_handoff_checks(
         &orch,
         &wave(moved),
         &snapshot(

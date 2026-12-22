@@ -1,3 +1,37 @@
+//! The operator's escrow and restore acts on the secret store, each journaled.
+//!
+//! Every act here is reached only from the runner's desktop-operator invoke
+//! (`sync_commands/secret_store.rs` in `cairn-transport`, behind
+//! `require_desktop_operator`), which the desktop calls after Touch ID or an
+//! enrolled security key's tap on macOS. Each one is attributed to the
+//! principal and appearance that invoke proved, and written to
+//! `secret_store_escrow_events` with non-secret detail.
+//!
+//! # A key tap claims the act first
+//!
+//! The sealed store is a file, so no transaction spans it and the database. A
+//! key-authorized act (`*_with_key`) resolves the store first, so a store not
+//! yet open spends no tap, and is then durably claimed, consuming its
+//! single-use ceremony, before the file is touched; the claim then records
+//! whether the store did it or refused. A retry of the same tap is refused
+//! and never repeats the effect; a claim left open means its outcome is
+//! unknown, not that nothing happened.
+//!
+//! # The recovery code on screen
+//!
+//! A code is returned once and kept nowhere. While it is on the operator's
+//! screen this process holds it in the scrubbing registry, in the form shown
+//! and without its hyphens, so a code that reached output by accident would be
+//! redacted. The hold ends when the desktop reports the dialog closed
+//! ([`dismiss_recovery_code`]) or after [`SHOWN_FOR`], whichever is first.
+//!
+//! # A restore moves values, never authority
+//!
+//! The restored generations are lifted above every generation a grant on this
+//! install binds ([`cairn_db::storage::authority::slot_grant_generations`]),
+//! so no grant made before the restore matches a restored value. See
+//! `cairn_secret_store::restore`.
+
 use std::sync::Arc;
 
 use cairn_common::identity::{
@@ -29,16 +63,21 @@ use cairn_common::security::shown::{recovery_code_forms, ShownHold, SHOWN_FOR};
 
 const SHOWN_ID: &str = "secret-store/recovery-code";
 
+/// This process's hold on the code on screen. The desktop holds its own.
 static SHOWN: ShownHold = ShownHold::new();
 
+/// The desktop closed the dialog showing `issuance`: stop holding it, if it is
+/// still the code held. A late dismissal of an earlier code changes nothing.
 pub fn dismiss_recovery_code(issuance: u64) -> bool {
     SHOWN.release(issuance)
 }
 
+/// A recovery code issued for the operator's screen.
 pub struct IssuedRecoveryCode {
     pub code: Zeroizing<String>,
     pub code_id: String,
     pub issued_at: i64,
+    /// What its dismissal names. Non-secret.
     pub issuance: u64,
 }
 
@@ -100,6 +139,10 @@ async fn journal(
     .map_err(|error| format!("the act was done but could not be journaled: {error}"))
 }
 
+/// Issue a new recovery code, replacing `replacing`: the code id the operator
+/// saw as current, `None` for none. Refused, with nothing written or held, if
+/// the store's code has changed since; that is what keeps a late request from
+/// replacing a newer code that is on screen.
 pub async fn issue_recovery_code(
     orch: &Orchestrator,
     replacing: Option<String>,
@@ -170,17 +213,21 @@ async fn issue(
     Ok(issued)
 }
 
+/// The operator's restore: a backup's bytes and the code they typed.
 pub struct RestoreRequest {
     pub backup: Vec<u8>,
     pub code: Zeroizing<String>,
+    /// The name of the file the operator chose, for the journal.
     pub file_name: Option<String>,
     pub allow_older: bool,
     pub replace_existing: bool,
 }
 
+/// What a restore did, for the operator. Non-secret.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreReport {
+    /// `keyInstalled`, `resealedUnderBackupKey` or `resealedUnderLocalKey`.
     pub kind: &'static str,
     pub slots: usize,
     pub recovery_code_kept: bool,
@@ -188,14 +235,19 @@ pub struct RestoreReport {
     pub backup_epoch: u64,
     pub backup_written_at: Option<i64>,
     pub epoch: u64,
+    /// Who the backup says set up its recovery code: carried by whoever held
+    /// the data key, not witnessed here.
     pub recorded_in_backup: Value,
 }
 
+/// A refused restore, for the operator: the typed reason's code and its
+/// message.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestoreRefused {
     pub reason: &'static str,
     pub message: String,
+    /// Set when only the operator's explicit say-so can proceed.
     pub needs: Option<&'static str>,
 }
 
@@ -213,6 +265,8 @@ impl From<RestoreRefusal> for RestoreRefused {
     }
 }
 
+/// Restore the store from a backup and its recovery code. A refusal is
+/// journaled with its reason and changes nothing.
 pub async fn restore(
     orch: &Orchestrator,
     request: RestoreRequest,
@@ -254,8 +308,9 @@ async fn restore_claimed(
         needs: None,
     })?;
     let file_name = request.file_name.clone();
-    // WHY: only a typed refusal says the store was left as it was; a restore task that died
-    // mid-way leaves the claim open, outcome unknown, and is not journaled as refused.
+    // Only a typed refusal says the store was left as it was. A restore task
+    // that died mid-way leaves the claim open, outcome unknown, and is not
+    // journaled as refused.
     let attempt = attempt_restore(orch, store, request)
         .await
         .map_err(|message| RestoreRefused {
@@ -310,11 +365,14 @@ async fn restore_claimed(
     }
 }
 
+/// The restore's typed outcome, or `Err` when the blocking task failed and
+/// whether the store changed is unknown.
 async fn attempt_restore(
     orch: &Orchestrator,
     store: Arc<SealedFileStore>,
     request: RestoreRequest,
 ) -> Result<Result<RestoreReport, RestoreRefusal>, String> {
+    // Typed by the operator, so held like the shown code while it is in hand.
     let _typed = registry()
         .register(
             SecretId::new("secret-store/recovery-code-typed"),
@@ -381,6 +439,8 @@ fn apply(
     })
 }
 
+/// Reset the store after its key was lost: the old file is moved aside and
+/// kept, a new key is minted, and the store starts empty.
 pub async fn reset(
     orch: &Orchestrator,
     principal: &PrincipalRef,
@@ -423,6 +483,8 @@ async fn reset_claimed(
     Ok(kept)
 }
 
+/// A store act a security-key tap may authorize, with the arguments the
+/// native side froze for it.
 pub enum KeyedAct<'a> {
     IssueRecoveryCode { replacing_code_id: Option<&'a str> },
     Reset,
@@ -460,12 +522,16 @@ impl KeyedAct<'_> {
     }
 }
 
+/// One key tap for one store act: the operator credential's key scope, the
+/// assertion the native side presented, and the desktop operator's
+/// credential-proven appearance the key raises.
 pub struct KeyApproval<'a> {
     pub scope: &'a SecurityKeyScope,
     pub presented: &'a PresentedProof,
     pub template: &'a AppearanceSnapshot,
 }
 
+/// Issue the challenge for `act`. Nothing is touched until it is answered.
 pub async fn prepare_with_key(
     orch: &Orchestrator,
     scope: &SecurityKeyScope,
@@ -483,9 +549,9 @@ pub async fn prepare_with_key(
     .await
 }
 
-// WHY: the sealed store is a file that no database transaction spans, so the act is claimed
-// durably, spending the ceremony, before the file is touched; a retry is refused rather than
-// repeating the effect.
+/// Verify the key's assertion for `act` and durably claim the act, consuming
+/// the ceremony, before any file is touched. From here the ceremony is spent:
+/// a retry is refused and the effect never runs twice.
 async fn claim_with_key(
     orch: &Orchestrator,
     key: &KeyApproval<'_>,
@@ -512,6 +578,8 @@ async fn claim_with_key(
     Ok((verified.principal, verified.appearance, id))
 }
 
+/// Record how a claimed act's effect ended. A claim that cannot be settled
+/// stays `claimed`, which reads as outcome unknown, never as nothing done.
 async fn settle_claim(orch: &Orchestrator, claim: Option<&CeremonyId>, done: bool) {
     let Some(id) = claim else { return };
     let outcome = if done {
@@ -525,6 +593,7 @@ async fn settle_claim(orch: &Orchestrator, claim: Option<&CeremonyId>, done: boo
     }
 }
 
+/// [`issue_recovery_code`], authorized by a security-key tap.
 pub async fn issue_recovery_code_with_key(
     orch: &Orchestrator,
     replacing: Option<String>,
@@ -533,6 +602,7 @@ pub async fn issue_recovery_code_with_key(
     issue_recovery_code_with_key_on(orch, secret_store::sealed()?, replacing, key).await
 }
 
+/// [`issue_recovery_code_with_key`] on `store`.
 pub(crate) async fn issue_recovery_code_with_key_on(
     orch: &Orchestrator,
     store: Arc<SealedFileStore>,
@@ -558,10 +628,12 @@ pub(crate) async fn issue_recovery_code_with_key_on(
     .await
 }
 
+/// [`reset`], authorized by a security-key tap.
 pub async fn reset_with_key(orch: &Orchestrator, key: KeyApproval<'_>) -> Result<String, String> {
     reset_with_key_on(orch, secret_store::sealed()?, key).await
 }
 
+/// [`reset_with_key`] on `store`.
 pub(crate) async fn reset_with_key_on(
     orch: &Orchestrator,
     store: Arc<SealedFileStore>,
@@ -571,6 +643,8 @@ pub(crate) async fn reset_with_key_on(
     reset_claimed(orch, store, &principal, &appearance, Some(&claim)).await
 }
 
+/// [`restore`], authorized by a security-key tap over exactly these backup
+/// bytes, code and flags.
 pub async fn restore_with_key(
     orch: &Orchestrator,
     request: RestoreRequest,
@@ -580,6 +654,7 @@ pub async fn restore_with_key(
     restore_with_key_on(orch, store, request, key).await
 }
 
+/// [`restore_with_key`] on `store`.
 pub(crate) async fn restore_with_key_on(
     orch: &Orchestrator,
     store: Arc<SealedFileStore>,
@@ -596,6 +671,8 @@ pub(crate) async fn restore_with_key_on(
     restore_claimed(orch, store, request, &principal, &appearance, Some(&claim)).await
 }
 
+/// What agents may know of the store's escrow: whether each kind is set up
+/// and when, nothing more. Read by `cairn://settings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EscrowSummary {
@@ -636,7 +713,8 @@ fn state_name(state: &StoreState) -> &'static str {
     }
 }
 
-// WHY: OpenBao escrow and scheduled backup are not built yet, so both read as not configured.
+/// The agent-visible summary. OpenBao escrow and scheduled backup are not
+/// built yet (cairn/8347's later parts), so both read as not configured.
 pub fn summary() -> EscrowSummary {
     let store = secret_store::sealed().ok();
     let state = store
@@ -664,6 +742,9 @@ pub fn summary() -> EscrowSummary {
     }
 }
 
+/// The desktop's view: the summary plus what only the operator sees: the
+/// current code's short id, the store's write counter and date, where its key
+/// is held, and the recent acts.
 pub async fn detail(orch: &Orchestrator) -> Result<Value, String> {
     let summary = summary();
     let store = secret_store::sealed().ok();

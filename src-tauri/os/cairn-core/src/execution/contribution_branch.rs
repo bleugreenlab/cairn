@@ -1,3 +1,18 @@
+//! The agent branch of a round that stewards an upstream pull request
+//! (`execution.contribution`, cairn/9036).
+//!
+//! Such a branch is born at the PR's fork tip, which the operator fixed by
+//! accepting the round's `adopt` act, and is declared on upstream's followed
+//! default branch as a read-only upstream base (`<default>@upstream`). Tenet
+//! 1436 lets a branch catch up by merge only when the operator set it so; the
+//! adopt acceptance is that act, so the mint sets merge catch-up mode for the
+//! round's own bookmark with the accepting operator as `set_by`. Every round
+//! mints a new bookmark, so every round sets it again.
+//!
+//! A contribution branch is never replayed: rewriting it would rewrite a
+//! published pull request. With no merge mode in force, every rebase and
+//! replay entry point refuses it ([`refuse_replay`]) rather than falling back.
+
 use std::path::Path;
 
 use cairn_common::identity::PrincipalRef;
@@ -7,19 +22,29 @@ use cairn_db::storage::{requests, upstream_contributions};
 use crate::models::ContributionTarget;
 use cairn_core_base::storage::LocalDb;
 
+/// What a contribution round waits on before its branch can exist, and what
+/// every refused replay of a contribution branch says.
 pub const AWAITING_ADOPTION: &str = "awaiting the operator's adopt acceptance";
 
+/// The one call that merges a stewarded PR's moved head into its round
+/// (`cairn:~/rebase` `merge-origin`), as the `update` refusal and the rebase
+/// page both print it.
 pub const MERGE_ORIGIN_CALL: &str =
     "write({changes:[{target:\"cairn:~/rebase\",mode:\"patch\",payload:{action:\"merge-origin\"}}]})";
 
+/// The fork tip the operator's accepted `adopt` act fixed for one round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdoptedTip {
     pub contribution_id: String,
+    /// `owner/name#N`.
     pub pr: String,
+    /// The fork tip, verified against GitHub when the act was accepted.
     pub tip: String,
+    /// Who accepted the act, as merge mode's `set_by` records it.
     pub operator: String,
 }
 
+/// The contribution `execution_id` stewards, from its snapshot.
 pub async fn execution_contribution(
     db: &LocalDb,
     execution_id: &str,
@@ -39,6 +64,7 @@ pub async fn execution_contribution(
     .map_err(|error| format!("load the execution's contribution: {error}"))
 }
 
+/// The contribution the job's execution stewards, if any.
 pub async fn job_contribution(
     db: &LocalDb,
     job_id: &str,
@@ -49,6 +75,8 @@ pub async fn job_contribution(
     }
 }
 
+/// Why `job_id`'s execution may sit on an upstream base, from its snapshot:
+/// it stewards a contribution, or it ports fork landings upstream.
 async fn job_upstream_use(db: &LocalDb, job_id: &str) -> Result<Option<UpstreamBaseUse>, String> {
     let Some(execution_id) = job_execution(db, job_id).await? else {
         return Ok(None);
@@ -84,6 +112,9 @@ pub(crate) async fn job_execution(db: &LocalDb, job_id: &str) -> Result<Option<S
         .filter(|id| !id.is_empty()))
 }
 
+/// Admit a declared base for `job_id`: any ordinary base passes, and a
+/// read-only upstream base passes only for a job that stewards a
+/// contribution or ports fork landings upstream.
 pub async fn admit_upstream_base(
     db: &LocalDb,
     job_id: Option<&str>,
@@ -100,6 +131,8 @@ pub async fn admit_upstream_base(
     Ok(Some(upstream))
 }
 
+/// The tip the operator adopted for `execution_id`'s round, once the adopt
+/// act is accepted and done; `None` while it is not.
 pub async fn adopted_tip(
     db: &LocalDb,
     execution_id: &str,
@@ -150,6 +183,7 @@ fn operator_label(operator: &PrincipalRef, request: &str, attempt: &str) -> Stri
     format!("operator {who} (accepted adopt request {request}, attempt {attempt})")
 }
 
+/// The refusal a round gives before its adopt act is accepted.
 pub fn awaiting_adoption(pr: &str) -> String {
     format!(
         "Refusing to start: {pr} is {AWAITING_ADOPTION}. This round's branch starts at the fork \
@@ -158,6 +192,8 @@ pub fn awaiting_adoption(pr: &str) -> String {
     )
 }
 
+/// Set merge catch-up mode for the round's new bookmark, as the adopting
+/// operator, through the audited per-bookmark path.
 pub async fn set_merge_mode(
     db: &LocalDb,
     project_id: &str,
@@ -183,6 +219,8 @@ pub async fn set_merge_mode(
     .map(|_| ())
 }
 
+/// Refuse a replay of a branch whose owner stewards a contribution: such a
+/// branch catches up only by merge, and with no merge mode in force it waits
 pub async fn refuse_replay(db: &LocalDb, owner_job_id: &str, branch: &str) -> Result<(), String> {
     if let Some(contribution) = job_contribution(db, owner_job_id).await? {
         return Err(format!(

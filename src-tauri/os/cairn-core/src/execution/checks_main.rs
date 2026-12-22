@@ -6,7 +6,6 @@ mod corroboration;
 mod dispatch_tests;
 mod incident_sources;
 mod incidents;
-mod pass_failure;
 pub(crate) mod promotion;
 mod restart_streaks;
 
@@ -857,15 +856,39 @@ fn arm(
                 SETTLE_WINDOW
             };
             tokio::time::sleep(settle).await;
-            attempt_pass(
-                &orch,
-                &project_id,
-                &repo_path,
-                &default_branch,
-                reason,
-                &scope,
-            )
+            let pass = cairn_common::task::spawn({
+                let orch = orch.clone();
+                let project_id = project_id.clone();
+                let repo_path = repo_path.clone();
+                let default_branch = default_branch.clone();
+                let scope = scope.clone();
+                async move {
+                    run_pass(
+                        &orch,
+                        &project_id,
+                        &repo_path,
+                        &default_branch,
+                        reason,
+                        &scope,
+                    )
+                    .await
+                }
+            })
             .await;
+            let failure = match pass {
+                Ok(Ok(())) => None,
+                Ok(Err(failure)) => Some(failure),
+                Err(join) => Some(PassFailure::from(format!(
+                    "the cadence pass panicked: {join}"
+                ))),
+            };
+            if let Some(PassFailure { cause, level }) = failure {
+                log::log!(
+                    level,
+                    "main cadence pass for project {project_id} failed: {cause}"
+                );
+                announce_pass_failure(&orch, &project_id, &scope, &cause).await;
+            }
             let next = orch
                 .main_cadence
                 .lock()
@@ -878,46 +901,6 @@ fn arm(
         }
         deliver_bouts(&orch, &project_id).await;
     });
-}
-
-async fn attempt_pass(
-    orch: &Orchestrator,
-    project_id: &str,
-    repo_path: &str,
-    default_branch: &str,
-    reason: Reason,
-    scope: &LaneScope,
-) {
-    let pass = cairn_common::task::spawn({
-        let orch = orch.clone();
-        let project_id = project_id.to_string();
-        let repo_path = repo_path.to_string();
-        let default_branch = default_branch.to_string();
-        let scope = scope.clone();
-        async move {
-            run_pass(
-                &orch,
-                &project_id,
-                &repo_path,
-                &default_branch,
-                reason,
-                &scope,
-            )
-            .await
-        }
-    })
-    .await;
-    let PassFailure { cause, level } = match pass {
-        Ok(Ok(PassReach::Lanes)) => return pass_failure::recovered(orch, project_id).await,
-        Ok(Ok(PassReach::NoLanes)) => return,
-        Ok(Err(failure)) => failure,
-        Err(join) => PassFailure::from(format!("the cadence pass panicked: {join}")),
-    };
-    log::log!(
-        level,
-        "main cadence pass for project {project_id} failed: {cause}"
-    );
-    pass_failure::announce(orch, project_id, scope, &cause).await;
 }
 
 fn start_lane(orch: &Orchestrator, tip: Tip, lane: CadenceLane, reason: Reason) {
@@ -1722,12 +1705,6 @@ impl PassContext<'_> {
 }
 
 #[derive(Debug, PartialEq)]
-enum PassReach {
-    Lanes,
-    NoLanes,
-}
-
-#[derive(Debug, PartialEq)]
 struct PassFailure {
     cause: String,
     level: log::Level,
@@ -1805,7 +1782,7 @@ async fn run_pass(
     default_branch: &str,
     reason: Reason,
     scope: &LaneScope,
-) -> Result<PassReach, PassFailure> {
+) -> Result<(), PassFailure> {
     let source_db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -1863,7 +1840,7 @@ async fn run_pass(
                 config_publication::acknowledge(&source_db, project_id, sha).await?;
             }
         }
-        return Ok(PassReach::NoLanes);
+        return Ok(());
     }
     let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
@@ -1897,7 +1874,7 @@ async fn run_pass(
     )
     .await?
     else {
-        return Ok(PassReach::NoLanes);
+        return Ok(());
     };
     let cache_capture =
         (!context.is_workspace()).then(|| crate::execution::checks::CheckCapture::of(&captured));
@@ -1930,7 +1907,7 @@ async fn run_pass(
                 config_publication::acknowledge(&db, project_id, sha).await?;
             }
         }
-        return Ok(PassReach::NoLanes);
+        return Ok(());
     }
     {
         let mut slots = orch.main_cadence.lock().unwrap();
@@ -1943,14 +1920,14 @@ async fn run_pass(
         .filter(|lane| scope.includes(lane))
         .collect();
     if lanes.is_empty() {
-        return Ok(PassReach::NoLanes);
+        return Ok(());
     }
     if let ConfigRevision::WorkspaceCommit { sha, .. } = &governing_revision {
         if matches!(scope, LaneScope::All) {
             let expected: Vec<_> = lanes.iter().map(|lane| lane.key()).collect();
             config_publication::prepare_lanes(&db, project_id, sha, &commit, &expected).await?;
             if config_publication::settle(orch, &db, project_id).await? && !reason.independent {
-                return Ok(PassReach::Lanes);
+                return Ok(());
             }
         }
     }
@@ -1975,7 +1952,7 @@ async fn run_pass(
             start_lane(orch, tip.clone(), lane, reason);
         }
     }
-    Ok(PassReach::Lanes)
+    Ok(())
 }
 
 async fn tip_lanes<F, Fut>(
@@ -3968,6 +3945,62 @@ async fn announce_lane_death(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane,
         &Attempted::default(),
     )
     .await;
+}
+
+async fn announce_pass_failure(
+    orch: &Orchestrator,
+    project_id: &str,
+    scope: &LaneScope,
+    cause: &str,
+) {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await else {
+        return;
+    };
+    let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load_in(
+        &db,
+        &orch.config_dir,
+        project_id,
+    )
+    .await
+    else {
+        return;
+    };
+    if context.is_workspace() {
+        return;
+    }
+    let Some(checks) = crate::config::project_settings::load_checks(&context.source()) else {
+        return;
+    };
+    let lanes: Vec<CadenceLane> = cadence_lanes(&checks)
+        .into_iter()
+        .filter(|lane| scope.includes(lane))
+        .collect();
+    if lanes.is_empty() {
+        return;
+    }
+    let Ok(project_key) = project_key(&db, project_id).await else {
+        return;
+    };
+    for lane in lanes {
+        report_lane(
+            orch,
+            &db,
+            project_id,
+            &project_key,
+            None,
+            &lane,
+            None,
+            cancelled_by_restart(
+                CadenceVerdict::Death {
+                    row: None,
+                    cause: format!("the cadence pass failed before this lane could run: {cause}"),
+                },
+                orch.fleet.runner_stopping_since(),
+            ),
+            &Attempted::default(),
+        )
+        .await;
+    }
 }
 
 async fn deliver(orch: &Orchestrator, db: &LocalDb, project_id: &str, thread: &str, content: &str) {
@@ -9530,7 +9563,7 @@ mod tests {
         (db, orch)
     }
 
-    pub(super) async fn count_rows(db: &LocalDb, sql: &str) -> i64 {
+    async fn count_rows(db: &LocalDb, sql: &str) -> i64 {
         db.query_all(sql, (), |row| row.i64(0)).await.unwrap()[0]
     }
 
@@ -11823,9 +11856,7 @@ mod tests {
         }
     }
 
-    pub(super) async fn notifying_orchestrator(
-        root: &tempfile::TempDir,
-    ) -> (Orchestrator, Arc<LocalDb>) {
+    async fn notifying_orchestrator(root: &tempfile::TempDir) -> (Orchestrator, Arc<LocalDb>) {
         let db = Arc::new(cadence_db(root).await);
         db.execute_script(
             "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)

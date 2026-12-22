@@ -1392,8 +1392,6 @@ mod tests {
     #[test]
     fn claude_context_window_is_the_window_every_observed_cli_grants() {
         assert_eq!(claude_context_window("claude-fable-5-1"), 1_000_000);
-        assert_eq!(claude_context_window("claude-opus-5-6"), 1_000_000);
-        assert_eq!(claude_context_window("claude-sonnet-5-6"), 1_000_000);
         assert_eq!(claude_context_window("claude-opus-4-6"), 200_000);
         assert_eq!(claude_context_window("claude-opus-5"), 200_000);
         assert_eq!(claude_context_window("claude-opus-5[1m]"), 1_000_000);
@@ -1405,8 +1403,6 @@ mod tests {
     fn claude_generation_reads_the_version_after_the_family() {
         assert_eq!(claude_generation("claude-haiku-5-5"), Some((5, 5)));
         assert_eq!(claude_generation("claude-opus-5-5[1m]"), Some((5, 5)));
-        assert_eq!(claude_generation("claude-opus-5-6"), Some((5, 6)));
-        assert_eq!(claude_generation("claude-sonnet-5-6[1m]"), Some((5, 6)));
         assert_eq!(claude_generation("claude-fable-5-1"), Some((5, 1)));
         assert_eq!(claude_generation("claude-opus-5"), Some((5, 0)));
         assert_eq!(

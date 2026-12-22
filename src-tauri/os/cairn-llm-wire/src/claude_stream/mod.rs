@@ -3,7 +3,6 @@ mod event;
 mod evidence;
 pub mod init;
 mod input;
-mod refusal;
 mod tool_input;
 
 #[cfg(test)]
@@ -27,5 +26,4 @@ pub use input::{
     build_message_content, send_interrupt_request, send_set_model_request,
     send_set_permission_mode_request, send_update_environment_variables, send_user_message,
 };
-pub use refusal::{ModelRefusalFallback, PendingRefusal};
 pub use tool_input::{InputDefect, RejectedToolInput};

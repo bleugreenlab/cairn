@@ -493,7 +493,6 @@ pub(super) fn external_uri(content_type: &SearchContentType, source_id: &str) ->
         SearchContentType::Workflow => Some(format!("cairn://workflows/{key}")),
         SearchContentType::Response => Some(format!("cairn://responses/{key}")),
         SearchContentType::Route => Some(format!("cairn://routes/{key}")),
-        SearchContentType::DbTable => Some(format!("cairn://db?table={key}")),
         _ => None,
     }
 }

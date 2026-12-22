@@ -21,8 +21,8 @@ use cairn_models::wire::claude_stream::{
     extract_tool_start, init::missing_core_verbs, message_start_usage,
     parse_thinking_tokens_estimate, result_is_rate_limited, stderr_failure,
     terminal_claude_refusal, terminal_provider_depletion, ClaudeEvent, ControlResponseInner,
-    DeltaContent, Init, PendingRefusal, ProviderDepletion, RateLimitInfo, StderrFailure,
-    StreamEventInner, StreamEvidence, Usage,
+    DeltaContent, Init, ProviderDepletion, RateLimitInfo, StderrFailure, StreamEventInner,
+    StreamEvidence, Usage,
 };
 use cairn_models::wire::ProviderRefusal;
 use cairn_platform::services::emitter::EventEmitter;
@@ -1358,7 +1358,7 @@ impl ClaudeRuntime {
         let mut persisted_rate_limit_quarantine = false;
         // WHY: the CLI reports credit exhaustion as an assistant error before a generic result.
         let mut pending_depletion: Option<ProviderDepletion> = None;
-        let mut pending_refusal = PendingRefusal::default();
+        let mut pending_refusal: Option<ProviderRefusal> = None;
         let mut depletion_handled = false;
         let mut turn_block_recorded = false;
         let mut blocking_reset = None;
@@ -1416,6 +1416,7 @@ impl ClaudeRuntime {
                     evidence.observe(&event);
                     if matches!(&event, ClaudeEvent::User { .. }) {
                         pending_depletion = None;
+                        pending_refusal = None;
                         depletion_handled = false;
                         turn_block_recorded = false;
                         blocking_reset = None;
@@ -1423,15 +1424,8 @@ impl ClaudeRuntime {
                     if let Some(depletion) = event.provider_depletion() {
                         pending_depletion = Some(depletion);
                     }
-                    pending_refusal.observe(&event);
-                    if let Some(switch) = event.model_refusal_fallback() {
-                        log::warn!(
-                            "Claude Code switched run {run_id} from {} to {} after a refusal",
-                            switch.original_model,
-                            switch.fallback_model
-                        );
-                        host.process_state
-                            .set_reported_model(run_id, switch.fallback_model);
+                    if let Some(refusal) = event.provider_refusal() {
+                        pending_refusal = Some(refusal);
                     }
                     if let Ok(mut watchdog) = progress_watchdog.lock() {
                         let now = Instant::now();
@@ -2641,7 +2635,6 @@ mod depletion_order_tests {
         calls: Mutex<Vec<String>>,
         snapshots: Mutex<Vec<ContextTokenState>>,
         events: Mutex<Vec<EventInsert>>,
-        refusals: Mutex<Vec<String>>,
         handle_refusals: bool,
     }
 
@@ -2708,7 +2701,6 @@ mod depletion_order_tests {
         }
         fn provider_refusal(&self, refusal: &ProviderRefusal) -> bool {
             self.record(format!("provider_refusal:{}", refusal.kind.as_str()));
-            self.refusals.lock().unwrap().push(refusal.message.clone());
             self.handle_refusals
         }
         fn context_snapshot(&self, snapshot: ContextTokenState) {
@@ -3195,109 +3187,6 @@ mod depletion_order_tests {
         assert_eq!(
             *rate_limited.calls.lock().unwrap(),
             ["provider_limit:RollingWindow { resets_at: None }:false:None"]
-        );
-    }
-
-    async fn run_refusal_fixture(
-        fixture: &str,
-        handle_refusals: bool,
-    ) -> (Arc<RecordingHost>, Arc<AgentProcessState>) {
-        let db = Arc::new(cairn_db::storage::migrated_test_db("claude-refusals.db").await);
-        let host = Arc::new(RecordingHost {
-            handle_refusals,
-            ..Default::default()
-        });
-        let process_state = Arc::new(AgentProcessState::default());
-        process_state.processes.lock().unwrap().register(
-            "run-refusal".to_string(),
-            crate::agent_process::process::RunHandle::test_handle(None, None),
-        );
-        process_state.set_current_turn_id("run-refusal", Some("turn-1"));
-        let runtime = ClaudeRuntime {
-            process_state: process_state.clone(),
-            emitter: Arc::new(cairn_platform::services::emitter::CapturingEmitter::default()),
-            boot_id: "boot".to_string(),
-            host: host.clone(),
-        };
-        let stdout = fixture.as_bytes().to_vec();
-        std::thread::spawn(move || {
-            ClaudeRuntime::reader_thread(
-                &runtime,
-                "run-refusal",
-                None,
-                None,
-                false,
-                Box::new(std::io::Cursor::new(stdout)),
-                None,
-                db,
-            );
-        })
-        .join()
-        .expect("reader thread");
-        (host, process_state)
-    }
-
-    fn notices(host: &RecordingHost) -> Vec<serde_json::Value> {
-        host.events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|event| event.event_type == "system:message")
-            .map(|event| serde_json::from_str(&event.data).unwrap())
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn a_turn_the_cli_recovered_on_a_fallback_model_completes_and_names_the_switch() {
-        let (host, state) = run_refusal_fixture(
-            include_str!("../../tests/fixtures/claude_refusal_fallback.jsonl"),
-            true,
-        )
-        .await;
-        assert_eq!(
-            *host.calls.lock().unwrap(),
-            ["complete", "eof:handled=false:blocking=false"]
-        );
-        assert_eq!(
-            state.reported_model_and_window("run-refusal").0.as_deref(),
-            Some("claude-opus-5-5")
-        );
-        let notices = notices(&host);
-        let kinds: Vec<_> = notices.iter().map(|n| n["raw"]["kind"].clone()).collect();
-        assert_eq!(kinds, ["model_refusal_retry", "model_refusal_fallback"]);
-        let content = notices[1]["content"].as_str().unwrap();
-        assert!(
-            content.contains("claude-opus-5-6 → claude-opus-5-5"),
-            "{content}"
-        );
-        assert!(
-            !host
-                .events
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|event| event.event_type == "user"),
-            "the CLI's retry prompt must not read as the operator's words"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_turn_refused_without_a_fallback_reaches_the_failover() {
-        let (host, _) = run_refusal_fixture(
-            include_str!("../../tests/fixtures/claude_refusal_no_fallback.jsonl"),
-            true,
-        )
-        .await;
-        assert_eq!(
-            *host.calls.lock().unwrap(),
-            [
-                "provider_refusal:claude_stop_reason_refusal",
-                "eof:handled=false:blocking=false"
-            ]
-        );
-        assert_eq!(
-            *host.refusals.lock().unwrap(),
-            ["Claude refused the request (frontier_llm): Declined as frontier research."]
         );
     }
 

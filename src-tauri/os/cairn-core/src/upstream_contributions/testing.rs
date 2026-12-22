@@ -1,6 +1,13 @@
-// WHY: origin's directory path ends `github.com/bleugreen/omlx.git` and the checkout reaches it
-// through a `url.<dir>.insteadOf` rewrite, so every reader of origin's name answers
-// `bleugreen/omlx` while git talks to the directory.
+//! A fork project whose upstream pull request is real on disk, for tests of
+//! stewardship from any crate.
+//!
+//! `upstream` and `origin` are bare repositories in a tempdir. The project's
+//! checkout reaches origin through a `url.<dir>.insteadOf` rewrite of a GitHub
+//! URL, and the directory's own path ends `github.com/bleugreen/omlx.git`, so
+//! every reader of origin's name (the configured URL and `git remote get-url`
+//! alike) answers `bleugreen/omlx` while git talks to the directory. GitHub's
+//! reads of the PR are served by a double that logs each call and reports the
+//! PR's head as origin's branch tip, read live, as GitHub reports a fork PR.
 
 use std::path::{Path, PathBuf};
 
@@ -12,18 +19,27 @@ pub const ORIGIN: &str = "bleugreen/omlx";
 pub const HEAD_REF: &str = "perf/x";
 pub const PR: i64 = 5780;
 
+/// A project following an upstream whose PR's head lives on origin.
 pub struct Fork {
     pub root: tempfile::TempDir,
     pub checkout: PathBuf,
     pub origin: PathBuf,
     pub upstream_git: PathBuf,
+    /// `owner/name` of the upstream repository, unique to the fork so its
+    /// GitHub double is its own.
     pub upstream: String,
     pub gh_log: PathBuf,
     pub jj: cairn_core_base::jj::JjEnv,
     pub store: PathBuf,
+    /// The PR's head as opened: work on the fork that its default branch
+    /// lacks.
     pub tip: String,
 }
 
+/// Make project `project_id` a fork following a fresh upstream with PR
+/// [`PR`] open from origin's [`HEAD_REF`], with its store, upstream tracking
+/// and the `upstream_contribution` consumer in place. `None` when jj is not
+/// resolvable here.
 pub async fn fork(orch: &Orchestrator, project_id: &str) -> Option<Fork> {
     fork_with_config(orch, project_id, None).await
 }
@@ -67,6 +83,8 @@ pub async fn fork_with_config(
     git(&checkout, &["commit", "-q", "-m", "prefill"]);
     let tip = git_stdout(&checkout, &["rev-parse", "HEAD"]);
     git(&checkout, &["push", "-q", "origin", HEAD_REF]);
+    // The fork branch exists only on origin, so the store has never seen the
+    // tip and the mint must import it from the adopt act's observation.
     git(&checkout, &["checkout", "-q", "main"]);
     git(&checkout, &["branch", "-D", HEAD_REF]);
     let tracking = format!("refs/remotes/origin/{HEAD_REF}");
@@ -88,6 +106,9 @@ pub async fn fork_with_config(
         .unwrap();
     let jj = cairn_core_base::jj::environment(&bin, &orch.config_dir);
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &checkout);
+    // The store, and what upstream tracking imports into it: `main@upstream`,
+    // untracked. Store work runs off the runtime's thread, as preparation's
+    // does.
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
@@ -116,6 +137,9 @@ pub fn bare(path: &Path) {
     git(path, &["init", "-q", "--bare", "-b", "main"]);
 }
 
+/// Register GitHub's read of the PR for `upstream`: a program run in place of
+/// `gh` that logs its arguments and answers the PR open on `upstream` into
+/// `main`, its head on origin at origin's current tip. Returns the log.
 fn serve_pr_reads(root: &Path, upstream: &str, origin: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let log = root.join("gh.log");

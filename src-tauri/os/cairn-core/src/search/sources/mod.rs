@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt, SearchIndex};
 
-pub mod db_tables;
 pub mod files;
 pub mod help;
 pub mod library;
@@ -21,13 +20,10 @@ pub(crate) async fn start(orch: &crate::orchestrator::Orchestrator) {
 
 pub fn register(index: &SearchIndex) {
     index.add_external_source(Arc::new(help::HelpPages));
-    index.add_external_source(Arc::new(db_tables::DbTables));
 }
 
 pub async fn sweep(db: &LocalDb) -> DbResult<()> {
-    let help = help::sweep(db).await;
-    db_tables::sweep(db).await?;
-    help
+    help::sweep(db).await
 }
 
 pub(crate) async fn cursor(db: &LocalDb, source: &str, scope: &str) -> DbResult<Option<String>> {

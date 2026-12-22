@@ -1,3 +1,4 @@
+//! Clone-only typed extraction; diagnostic strings never enter the corpus.
 use super::corpus::*;
 use super::protocol_era::PeerProtocolEra;
 use super::sanitize::{Provenance, Sanitizer};
@@ -39,6 +40,8 @@ pub struct ExtractionSummary {
     pub excluded_bursts: usize,
     pub tuning_exclusions: Exclusions,
     pub heldout_exclusions: Exclusions,
+    /// Runner-event rows outside every retained trace span of both splits, read from the whole
+    /// table. Not assigned to a split, and no completeness claim for unreplayed time.
     pub outside_retained_spans: RunnerEventCoverage,
 }
 pub struct ExtractedCorpus {
@@ -103,8 +106,10 @@ struct Row {
     at: u64,
     sequence: u64,
     source_order: u64,
+    /// Read only to derive the entry's admission kind; never stored or tokenized.
     attempt: String,
 }
+/// One `runner_events` row as split coverage counts it.
 struct RunnerRow {
     at: u64,
     kind: RunnerEventKind,
@@ -179,6 +184,9 @@ fn nullable_text(v: &Value) -> Res<Option<String>> {
         _ => Err("expected text or null".into()),
     }
 }
+/// One entry's admission kind under `AdmissionModel::AttemptSentinelV1`. Every journal row of an
+/// entry is written from that entry's one request, so an empty or changing attempt id is a
+/// journal this model cannot read: refuse it rather than classify the entry from one row.
 fn entry_admission_kind(rows: &[Row]) -> Res<CellAdmissionKind> {
     let (first, rest) = rows.split_first().ok_or("journal entry has no rows")?;
     if first.attempt.is_empty() {
@@ -189,12 +197,15 @@ fn entry_admission_kind(rows: &[Row]) -> Res<CellAdmissionKind> {
     }
     Ok(admission_kind_of_attempt(&first.attempt))
 }
+/// Refuses a stored kind the vocabulary does not register, rather than skipping the row.
 fn runner_event_kind(raw: &str) -> Res<RunnerEventKind> {
     RunnerEventKind::ALL
         .into_iter()
         .find(|kind| kind.as_str() == raw)
         .ok_or_else(|| "runner_events row has an unregistered kind".into())
 }
+/// The availability effect of one `executor_self_update` row. A phase outside these lists is a
+/// transition the replay cannot place, so extraction refuses it instead of dropping it.
 fn self_update_effect(detail: &Json) -> Res<MachineEventKind> {
     if let Some(refusing) = detail.get("refusing") {
         return match refusing.as_bool() {
@@ -214,6 +225,7 @@ fn self_update_effect(detail: &Json) -> Res<MachineEventKind> {
         None => Err("executor_self_update row has neither a phase nor a refusing flag".into()),
     }
 }
+/// A modeled row changes one machine's state, so it must name that machine.
 fn modeled_executor(
     kind: RunnerEventKind,
     executor: Option<String>,
@@ -221,6 +233,7 @@ fn modeled_executor(
 ) -> Res<String> {
     executor.ok_or_else(|| format!("{} row {ordinal} names no executor", kind.as_str()))
 }
+/// Indices of `rows` inside any closed span, each row once however many spans hold it.
 fn covered_runner_rows(rows: &[RunnerRow], spans: &[(u64, u64)]) -> Vec<usize> {
     rows.iter()
         .enumerate()
@@ -232,6 +245,8 @@ fn covered_runner_rows(rows: &[RunnerRow], spans: &[(u64, u64)]) -> Vec<usize> {
         .map(|(index, _)| index)
         .collect()
 }
+/// Absolute retained reaches of traces: the one interval set that per-split and capture-wide
+/// runner-event coverage count against, and the one split separation checks.
 fn retained_spans<'a>(
     traces: impl IntoIterator<Item = &'a Trace>,
     origin_unix_ms: u64,
@@ -339,8 +354,8 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     if !o.clone.is_file() {
         return Err("clone does not exist".into());
     }
-    // WHY: the engine must know the database is read-only, not only its file handles, because its
-    // recovery and checkpoint paths consult this flag.
+    // Read-only must be known to the engine, not only its file handles:
+    // recovery and checkpoint paths also consult this flag.
     let db = Builder::new_local(o.clone.to_str().ok_or("non-UTF8 path")?)
         .read_only(true)
         .build()
@@ -397,6 +412,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         }
     }
     for r in &runner_source {
+        // Null-executor rows are read only to be counted; they name no machine.
         if let Some(machine) = nullable_text(&r[3])? {
             appearances.push((int(&r[2])?, machine));
         }
@@ -458,7 +474,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         .map(|r| Ok((text(&r[0])?, text(&r[1])?)))
         .collect::<Res<BTreeMap<_, _>>>()?;
     let mut requests: BTreeMap<String, Vec<JoinedRequest>> = BTreeMap::new();
-    // WHY: PRAGMA statements cannot take the LIMIT/OFFSET that query() adds.
+    // PRAGMA statements cannot take the LIMIT/OFFSET added by query().
     let mut columns = conn
         .query("PRAGMA table_info(check_requests)", ())
         .await
@@ -481,6 +497,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     for r in query(&conn, &request_sql).await? {
         let token = s.token(&text(&r[0])?);
         s.source(&token, "check_requests", &text(&r[4])?, &request_sql);
+        // Consumer is context only; it never establishes a cadence or seat.
         let selection = match crate::check_declaration::RequestedSelection::from_stored(
             opt_text(&r[5]).as_deref(),
         ) {
@@ -659,6 +676,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         if c.required_peer_features.is_empty() {
             flags.push(Derivation::PeerFeatures);
         }
+        // Names are kept as recorded; the capture's own era refuses any it cannot read.
         let capture = PeerProtocolEra::of(EXECUTOR_PROTOCOL_VERSION)?;
         capture.requirements(&c.required_peer_features)?;
         let id = s.token(&first.entry);
@@ -829,9 +847,8 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
         let kind = runner_event_kind(&text(&r[1])?)
             .map_err(|e| format!("{e} (row {ordinal} of the runner_events read)"))?;
         let executor = nullable_text(&r[3])?;
-        // WHY: events sort by (time, sequence), so only executor-attributed rows take a
-        // sequence; reading null-executor rows must not reorder modeled events against
-        // journal-derived ones at equal times.
+        // Sequences number executor-attributed rows only, so reading null-executor rows cannot
+        // reorder modeled events against journal-derived ones at equal times.
         let seq = attributed;
         attributed += u64::from(executor.is_some());
         runner_rows.push(RunnerRow {
@@ -1228,10 +1245,12 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
             });
         }
         exclusions.excluded_fraction = exclusions.excluded_share();
+        // The reach split separation checks, seed tails included, in journal time.
         let spans = retained_spans(&traces, window_start)?;
         let covered = covered_runner_rows(&runner_rows, &spans);
         for &index in &covered {
             let row = &runner_rows[index];
+            // Modeled rows were sourced per machine when read.
             if let RunnerEventClass::Ignored(_) = runner_event_class(row.kind) {
                 s.source(row.kind.as_str(), "runner_events", &row.id, RUNNER);
             }
@@ -1334,6 +1353,7 @@ pub async fn extract_with_options(o: &ExtractOptions) -> Res<ExtractedCorpus> {
     };
     let tuning = build(Split::Tuning, &tw)?;
     let heldout = build(Split::Heldout, &hw)?;
+    // Independent of the bound: recomputed from the stored records, as freeze does again.
     split_separation(&tuning, &heldout)?;
     let retained = retained_spans(tuning.traces.iter().chain(&heldout.traces), window_start)?;
     let inside: BTreeSet<usize> = covered_runner_rows(&runner_rows, &retained)
@@ -1376,6 +1396,10 @@ fn validate_capture_window(window_end: u64) -> Res<()> {
     }
     Ok(())
 }
+/// The machine a measured resident occupies when a region starting at `region_start` opens.
+/// Replay seeds exactly these residents, and the split bound takes the end of exactly these, so
+/// the two cannot disagree. A resident whose end is unknown is never measured here; it keeps the
+/// unknown-resident recovery or exclusion path.
 fn seeded_machine(h: &Historical, region_start: u64) -> Option<&str> {
     let measured = h.arrival.observed_duration_ms.is_some();
     let running = h.claim.is_some_and(|claim| claim < region_start) && h.end > region_start;
@@ -1385,6 +1409,10 @@ fn seeded_machine(h: &Historical, region_start: u64) -> Option<&str> {
         None
     }
 }
+/// Each kept window with the latest source time its outcomes can reach: its wait end, every
+/// known arrival queued by then, and every measured resident seeded into it or any earlier
+/// window. Cumulative, so a cut after a window bounds everything before it. Initial-only residents
+/// only constrain the cut; they never become arrivals or region edges.
 fn split_bounds(history: &[Historical], kept: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut reach = 0;
     kept.iter()
@@ -1448,6 +1476,8 @@ fn merge_regions(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     regions
 }
 fn burst_windows(history: &[Historical]) -> Vec<(u64, u64)> {
+    // Each entry's interval hull is its identity edge. Merging those hulls
+    // reaches the temporal/shared-identity fixed point before any filtering.
     let mut hulls = Vec::new();
     for h in history.iter().filter(|h| h.known_arrival) {
         let intervals = waiting_intervals(h);
@@ -1511,6 +1541,10 @@ fn add_profile_evidence(
     evidence: &mut Vec<ServiceEvidence>,
     s: &mut Sanitizer,
 ) -> Res<()> {
+    // A profile stores no per-sample timestamps. Its newest stamp alone does
+    // not establish split ownership. Accept a retained window only when every
+    // value is reproduced by the latest same-identity/context observations and
+    // all those source runs start AND finish inside this trace.
     let direct_classes = warmth_classes(evidence);
     for r in profiles {
         let identity = text(&r[0])?;
@@ -1655,6 +1689,7 @@ fn write_extracted(out: &Path, data: &ExtractedCorpus) -> Res<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // Restrict the entire corpus, not only the salt-bearing directory.
         std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
     }
@@ -1788,6 +1823,8 @@ mod tests {
                 let start = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + start + item * 5000;
                 let id = format!("raw-entry-{burst}-{item}");
                 let request = format!("physical-{burst}-{item}");
+                // One heldout arrival is a residency acquisition; every other id is distinct and
+                // raw, so the corpus must carry only the derived kind.
                 let attempt = if burst == 1 && item == 0 {
                     cairn_common::executor_protocol::RESIDENCY_ACQUIRE_ATTEMPT_ID.to_owned()
                 } else {
@@ -1840,6 +1877,7 @@ mod tests {
                 }
             }
         }
+        // A completed resident that began before the first kept burst.
         for (seq, state, at) in [
             (0, "queued", 100_000u64),
             (1, "claimed", 100_001),
@@ -1848,6 +1886,9 @@ mod tests {
             db.execute("INSERT INTO execution_queue(event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,generation,constraints_json,scoring_json,horizon_unix_ms,created_at) VALUES(?1,'resident',?2,'inc','resident','a','p',?3,'secret-host',7,?4,?5,?7,?6)",
                 cairn_db::turso::params![format!("resident-{seq}"),seq as i64,state,constraints.to_string(),scoring.to_string(),(SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + at) as i64,(SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + 2_000_000) as i64]).await.unwrap();
         }
+        // Ignored kinds with and without an executor: inside a span, on both closed edges, between
+        // the splits and just past the heldout end. The attributed row's detail is not JSON, so it
+        // passes only if ignored rows are classified before their machine or detail is read.
         for (id, kind, executor, at, detail) in [
             ("rt-retention", "retention_pass", None, 1_020_000u64, "{}"),
             ("rt-started", "runner_started", None, 10_000_000, "{}"),
@@ -1928,6 +1969,7 @@ mod tests {
         let variant_db = cairn_core_base::storage::LocalDb::open(&variant_path)
             .await
             .unwrap();
+        // Model the older schema without removing rows or rebuilding their joins.
         variant_db
             .execute(
                 "ALTER TABLE check_requests RENAME COLUMN cadence TO historical_cadence",
@@ -1966,6 +2008,7 @@ mod tests {
                 ExclusionReason::UnknownInitialRemaining
             );
             assert!(corpus.header.exclusions.require_freeze_coverage().is_err());
+            // Rows existed in the excluded regions; an excluded region counts none of them.
             assert!(corpus
                 .header
                 .runner_events
@@ -2023,6 +2066,7 @@ mod tests {
                 let mut encoded = serde_json::to_value(arrival).unwrap();
                 encoded.as_object_mut().unwrap().remove("admission_kind");
                 assert!(serde_json::from_value::<Arrival>(encoded.clone()).is_err());
+                // A raw attempt id is not a kind.
                 encoded["admission_kind"] = json!("acquire");
                 assert!(serde_json::from_value::<Arrival>(encoded).is_err());
             }
@@ -2069,6 +2113,7 @@ mod tests {
                         + arrival.at_ms
                 );
             }
+            // The same validation boundary covers live arrivals and seeded occupants.
             for initial in [false, true] {
                 let mut invalid = corpus.clone();
                 if initial {
@@ -2215,6 +2260,7 @@ mod tests {
                 },
             }
         );
+        // Zero seeded occupants is an observation, not an omission.
         assert_eq!(
             result.heldout.admission_kind_evidence(),
             AdmissionKindEvidence {
@@ -2446,6 +2492,7 @@ mod tests {
         assert!(serde_json::to_string(&result.provenance)
             .unwrap()
             .contains("secret@example.com"));
+        // Attempts are never tokenized, so not even the evaluator-only provenance holds them.
         assert!(!serde_json::to_string(&result.provenance)
             .unwrap()
             .contains("raw-attempt"));
@@ -2509,6 +2556,7 @@ mod tests {
             entry_admission_kind(&[journal_row(ACQUIRE), journal_row(ACQUIRE)]).unwrap(),
             CellAdmissionKind::Residency
         );
+        // Generated, fence, start-process and near-miss ids are all commands.
         for attempt in [
             "0193c2d4-attempt",
             "fence",
@@ -2526,6 +2574,7 @@ mod tests {
         assert!(entry_admission_kind(&[journal_row("")])
             .unwrap_err()
             .contains("empty attempt_id"));
+        // The first row alone would classify residency; the changed second row refuses it.
         assert!(
             entry_admission_kind(&[journal_row(ACQUIRE), journal_row("raw")])
                 .unwrap_err()
@@ -2569,6 +2618,7 @@ mod tests {
                 ),
             ]
         );
+        // The six health and operator kinds main added are named, counted and never replayed.
         use IgnoredRunnerEvent::{DatabaseWriteHealth, OperatorAction};
         for (kind, class) in [
             (RunnerEventKind::DatabaseWriteStalled, DatabaseWriteHealth),
@@ -2656,6 +2706,7 @@ mod tests {
             row(20, RunnerEventKind::OperatorRequestAcceptRefused),
             row(21, RunnerEventKind::RetentionPass),
         ];
+        // Retained reaches within one split can overlap; each row still counts once.
         let covered = covered_runner_rows(&rows, &[(5, 10), (8, 20)]);
         assert_eq!(covered, vec![1, 2, 3]);
         let coverage =
@@ -2672,6 +2723,7 @@ mod tests {
         assert_eq!(count(RunnerEventKind::RunnerStarted), 1);
         assert_eq!(count(RunnerEventKind::OperatorRequestAcceptRefused), 1);
         assert_eq!(coverage.kinds.iter().map(|c| c.rows).sum::<u64>(), 3);
+        // No retained span: every registered kind is still listed, with zero rows.
         assert!(covered_runner_rows(&rows, &[]).is_empty());
         let empty = serde_json::to_value(RunnerEventCoverage::from_rows([]).unwrap()).unwrap();
         assert_eq!(
@@ -2690,6 +2742,7 @@ mod tests {
             .unwrap()
             .require_journal_integrity()
             .unwrap();
+        // Every other ignored class is counted and still freezable.
         RunnerEventCoverage::from_rows(
             RunnerEventKind::ALL
                 .into_iter()
@@ -2717,6 +2770,7 @@ mod tests {
             remaining_ms,
         }
     }
+    /// Tuning: two traces at [0, 1000] and [2000, 3000], both seeding `resident`.
     fn tuning_pair() -> Corpus {
         let mut corpus = super::super::engine::tests::fixture();
         let mut second = corpus.traces[0].clone();
@@ -2747,6 +2801,7 @@ mod tests {
     #[test]
     fn split_separation_refuses_cross_split_identity_overlap_and_short_purge() {
         let tuning = tuning_pair();
+        // Within one split a resident may be seeded twice; each record counts.
         assert_eq!(tuning.admission_kind_evidence().initial_running.command, 2);
         assert_eq!(
             split_separation(&tuning, &heldout_at(3000 + PURGE_GAP_MS)).unwrap(),
@@ -2765,10 +2820,12 @@ mod tests {
             overlap.contains("tuning second [2000, 3000] overlaps heldout heldout"),
             "{overlap}"
         );
+        // A seeded occupant's recorded end extends its trace's reach past the trace end.
         let mut long = tuning_pair();
         long.traces[1].initial_running[0].remaining_ms = 10_000;
         let reach = split_separation(&long, &heldout_at(3000 + PURGE_GAP_MS)).unwrap_err();
         assert!(reach.contains("last tuning reach 12000"), "{reach}");
+        // Seed and seed across splits.
         let mut seeded = heldout_at(3000 + PURGE_GAP_MS);
         let resident = seed(&seeded, "resident", 50);
         seeded.traces[0].initial_running.push(resident);
@@ -2779,6 +2836,7 @@ mod tests {
         );
         assert!(shared.contains("seeded in second [2000, 3000]"), "{shared}");
         assert!(shared.contains("heldout seeded in heldout"), "{shared}");
+        // Member and seed across splits.
         let mut crossed = heldout_at(3000 + PURGE_GAP_MS);
         let member = seed(&crossed, "e1", 50);
         crossed.traces[0].initial_running.push(member);
@@ -2788,6 +2846,7 @@ mod tests {
             "{role}"
         );
         assert!(role.contains("heldout seeded in heldout"), "{role}");
+        // Reaches from split files freeze did not write are checked, never wrapped or saturated.
         let mut far = heldout_at(3000 + PURGE_GAP_MS);
         far.traces[0].source_start_ms = u64::MAX - 10;
         let overflow = split_separation(&tuning, &far).unwrap_err();
@@ -2802,6 +2861,7 @@ mod tests {
             overflow.contains("trace second reach overflows"),
             "{overflow}"
         );
+        // A reach of exactly u64::MAX is representable, but adding the purge hour is not.
         let mut edge = tuning_pair();
         edge.traces[1].source_start_ms = u64::MAX - 1000;
         let overflow = split_separation(&edge, &heldout_at(3000 + PURGE_GAP_MS)).unwrap_err();
@@ -2809,6 +2869,7 @@ mod tests {
             overflow.contains("plus the purge hour overflows"),
             "{overflow}"
         );
+        // Only one capture's own splits, in order.
         assert!(split_separation(&heldout_at(0), &tuning)
             .unwrap_err()
             .contains("one capture"));
@@ -2816,12 +2877,14 @@ mod tests {
     #[test]
     fn retained_reach_includes_seed_tails_for_counting_and_separation_alike() {
         const ORIGIN: u64 = SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS;
-        let mut tuning = super::super::engine::tests::fixture();
+        let mut tuning = super::super::engine::tests::fixture(); // trace `trace` at [0, 1000]
         let tail = seed(&tuning, "resident", 5000);
         tuning.traces[0].initial_running.push(tail);
+        // The seed outlives the member trace and sets the reach.
         assert_eq!(retained_reach(&tuning.traces[0]).unwrap(), (0, 5000));
         let spans = retained_spans(&tuning.traces, ORIGIN).unwrap();
         assert_eq!(spans, vec![(ORIGIN, ORIGIN + 5000)]);
+        // Counting and separation use the same interval.
         let separated = split_separation(&tuning, &heldout_at(5000 + PURGE_GAP_MS)).unwrap();
         assert_eq!(separated.tuning_reach_ms, Some(spans[0].1 - ORIGIN));
         assert!(
@@ -2829,6 +2892,8 @@ mod tests {
                 .unwrap_err()
                 .contains("last tuning reach 5000")
         );
+        // A gap after the members end but before the seed ends is inside and refuses freeze.
+        // One millisecond past the seed's end is outside, counted once for the capture.
         let rows = [
             RunnerRow {
                 at: ORIGIN + 3000,
@@ -2853,6 +2918,7 @@ mod tests {
             .validate(RunnerEventBoundary::OutsideRetainedSpansV1)
             .unwrap();
         outside.require_journal_integrity().unwrap_err();
+        // The conversion to journal time and the reach itself are checked, never wrapped.
         let shifted = retained_spans(&tuning.traces, u64::MAX - 10).unwrap_err();
         assert!(
             shifted.contains(
@@ -3059,6 +3125,7 @@ mod region_tests {
         let (tuning, heldout) = split_windows(&regions).unwrap();
         assert_eq!(tuning.len(), 1);
         assert_eq!(heldout.len(), 1);
+        // This entry's total lifetime exceeds 30s, but neither wait does.
         let short_waits = history(
             "short",
             &[
@@ -3101,6 +3168,7 @@ mod region_tests {
         assert!(exclusions.require_freeze_coverage().is_ok());
     }
     const HOUR: u64 = PURGE_GAP_MS;
+    /// A measured resident with no recorded arrival: claimed at 1, ended four hours later.
     fn initial_only(end: u64) -> Historical {
         let mut resident = history("resident", &[("claimed", 1), ("completed", end)], end);
         resident.known_arrival = false;
@@ -3130,6 +3198,8 @@ mod region_tests {
             kept,
             vec![(HOUR, HOUR + 35_000), (3 * HOUR, 3 * HOUR + 35_000)]
         );
+        // Without the seed term the purge passed and the resident seeded both splits.
+        // With it, the resident's end bounds both windows and no legal cut remains.
         assert_eq!(
             split_bounds(&pair, &kept),
             vec![(HOUR, 4 * HOUR), (3 * HOUR, 4 * HOUR)]
@@ -3137,6 +3207,8 @@ mod region_tests {
         assert!(split_windows(&split_bounds(&pair, &kept))
             .unwrap_err()
             .contains("no one-hour purge gap"));
+        // A later region a full purge hour after the resident's end takes the cut, and the
+        // resident seeds only tuning; one millisecond sooner refuses.
         for (third_start, legal) in [(5 * HOUR, true), (5 * HOUR - 1, false)] {
             let [resident, first, second] = pair.each_ref().map(history_clone);
             let third = waiting_region("third", third_start);
@@ -3170,6 +3242,7 @@ mod region_tests {
     }
     #[test]
     fn an_unknown_end_resident_neither_seeds_nor_bounds() {
+        // Claimed, never completed: no measured end, so the existing exclusion path owns it.
         let mut unknown = history("unknown", &[("claimed", 1)], 10 * HOUR);
         unknown.known_arrival = false;
         assert_eq!(unknown.arrival.observed_duration_ms, None);

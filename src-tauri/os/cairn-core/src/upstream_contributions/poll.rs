@@ -1,3 +1,7 @@
+//! Sequential reconciliation of upstream PR observations and local receipts,
+//! beside an independent worker that scans fork landings for upstreamed
+//! patches.
+
 use std::future::Future;
 use std::time::Duration;
 
@@ -11,9 +15,12 @@ use cairn_core_base::storage::LocalDb;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3 * 60);
 
-// WHY: a first scan of a long fork history can run for minutes, so it never shares a loop with the
-// activity poll; one scan worker takes every project in turn, so a pass that overruns delays the
-// next instead of overlapping it.
+/// Starts the contribution poll and the fork-landing scan as two workers.
+///
+/// A first scan of a long fork history can run for minutes, so it never
+/// shares a loop with the activity poll. One scan worker takes every
+/// database and project in turn, so at most one comparison is in flight per
+/// project, and a pass that overruns delays the next instead of overlapping it.
 pub fn spawn_poller(orch: &Orchestrator) {
     let boot = orch.clone();
     cairn_common::task::spawn(async move { super::cut::rearm_live_cuts(&boot).await });
@@ -56,6 +63,8 @@ pub fn spawn_poller(orch: &Orchestrator) {
     });
 }
 
+/// Runs `pass` on its own counted task, at once and then every `period`. A
+/// pass runs to its end before the next starts.
 #[track_caller]
 pub(super) fn every<F, Fut>(period: Duration, mut pass: F) -> JoinHandle<()>
 where
@@ -90,8 +99,8 @@ pub(crate) async fn poll_row(
             "observe state",
             refresh::observe(db, &row).await.map(|_| ()),
         );
-        // WHY: the committed state, not a GitHub observation that a newer filing might have
-        // superseded while the read was in flight.
+        // Use the committed state, not a GitHub observation that a newer
+        // filing might have superseded while the read was in flight.
         match store::get(db, &row.id).await {
             Ok(Some(latest)) => row = latest,
             Ok(None) => return,
@@ -141,8 +150,8 @@ async fn observe_activity(
             .await
             .map_err(|e| e.to_string())?
         {
-            // WHY: GitHub timestamps have second precision: comments in the closing second count,
-            // conversation after the PR settled does not.
+            // GitHub timestamps have second precision. Include comments in
+            // the closing second but not conversation after the PR settled.
             items.retain(|item| item.created_at_ms <= cutoff);
         }
     }

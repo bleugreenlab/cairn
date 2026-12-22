@@ -10,14 +10,6 @@ pub const RESUME_FLAG: &str = "--resume";
 // WHY: absent from the CLI's help; its behaviour was measured on the pinned release.
 pub const RESUME_AT_FLAG: &str = "--resume-session-at";
 
-const SWITCH_MODELS_ON_FLAG: &str = "switchModelsOnFlag";
-
-pub fn launch_settings(base: serde_json::Map<String, serde_json::Value>) -> String {
-    let mut settings = base;
-    settings.insert(SWITCH_MODELS_ON_FLAG.to_string(), false.into());
-    serde_json::Value::Object(settings).to_string()
-}
-
 #[derive(Debug, Clone)]
 pub struct ClaudeArgsConfig {
     pub mcp_config: String,
@@ -70,11 +62,10 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
         args.push(file_path.to_string_lossy().to_string());
     }
 
-    args.push("--settings".to_string());
-    args.push(match &config.settings_path {
-        Some(path) => path.to_string_lossy().to_string(),
-        None => launch_settings(serde_json::Map::new()),
-    });
+    if let Some(ref settings_path) = config.settings_path {
+        args.push("--settings".to_string());
+        args.push(settings_path.to_string_lossy().to_string());
+    }
 
     if config.skip_permissions {
         args.push("--dangerously-skip-permissions".to_string());
@@ -309,38 +300,6 @@ mod tests {
             .position(|x| x == "--setting-sources")
             .expect("--setting-sources flag missing");
         assert_eq!(args[idx + 1], "user");
-    }
-
-    #[test]
-    fn a_launch_without_a_settings_file_still_turns_model_switching_off() {
-        let args = build_claude_args(&base_config());
-        assert_eq!(
-            flag_value(&args, "--settings"),
-            Some(r#"{"switchModelsOnFlag":false}"#)
-        );
-        let args = build_claude_args(&ClaudeArgsConfig {
-            settings_path: Some(PathBuf::from("/home/hook-settings.json")),
-            ..base_config()
-        });
-        assert_eq!(
-            flag_value(&args, "--settings"),
-            Some("/home/hook-settings.json")
-        );
-        assert_eq!(args.iter().filter(|arg| *arg == "--settings").count(), 1);
-    }
-
-    #[test]
-    fn launch_settings_keep_the_hooks_and_override_model_switching() {
-        let serde_json::Value::Object(base) =
-            serde_json::json!({"hooks": {"PostToolUse": []}, "switchModelsOnFlag": true})
-        else {
-            unreachable!()
-        };
-        let settings: serde_json::Value = serde_json::from_str(&launch_settings(base)).unwrap();
-        assert_eq!(
-            settings,
-            serde_json::json!({"hooks": {"PostToolUse": []}, "switchModelsOnFlag": false})
-        );
     }
 
     #[test]

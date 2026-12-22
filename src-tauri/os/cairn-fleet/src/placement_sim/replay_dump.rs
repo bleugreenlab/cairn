@@ -1,3 +1,12 @@
+//! Test-only replay dump for comparing simulator semantics across revisions.
+//!
+//! `dump` replays every trace of both frozen split files, for every preregistered seed and each
+//! imputation multiplier the evaluation simulates, through a caller-supplied trace runner, with no
+//! baseline comparison. It writes each trace's reservation table as the exact bytes its
+//! `reservation_digest` hashes, the serialized trace runs, their absolute metrics, and every
+//! arrival's command class. This module compiles only under `cfg(test)`, so nothing in it is
+//! reachable from `run` or a release build; the runner is chosen by the calling test, never by
+//! input. Its inputs and outputs are named by environment because a Rust test takes no arguments.
 use super::corpus::{Corpus, Split, Trace};
 use super::engine::TraceRun;
 use super::service::ServiceModel;
@@ -6,8 +15,13 @@ use std::path::Path;
 pub(super) type TraceRunner =
     fn(&Corpus, &Trace, &ServiceModel, u64, f64) -> Result<TraceRun, String>;
 
+/// The multipliers `evaluate` simulates: the primary run and the two imputation sensitivities.
 const MULTIPLIERS: [(&str, f64); 3] = [("x1.25", 1.25), ("x1.0", 1.0), ("x2.0", 2.0)];
 
+/// Writes `<split>.classes.json` and, per seed and multiplier, `<split>-<seed>-<multiplier>/`
+/// holding `runs.json`, `metrics.json` and `tables/<trace index>.json` under `out`, which must be
+/// absent or empty. `dump.json` is written last, naming the runner kind, each split file's
+/// SHA-256, the seeds and the multipliers, so its presence marks one complete, fresh dump.
 pub(super) fn dump(
     fixtures: &Path,
     out: &Path,
@@ -29,6 +43,7 @@ pub(super) fn dump(
         seeds.insert(name.into(), serde_json::json!(baseline.policy.seeds));
         let model = ServiceModel::build(&corpus);
         let mut by_entry = serde_json::Map::new();
+        // Seeded occupants are arrivals too, and can be offered again, so their classes are kept.
         let arrivals = corpus.traces.iter().flat_map(|t| {
             t.arrivals
                 .iter()
@@ -90,12 +105,14 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The inputs and output root for a dump, or `None` when this diagnostic was not requested.
 pub(super) fn requested() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let fixtures = std::env::var_os("CAIRN_PLACEMENT_REPLAY_FIXTURES")?;
     let out = std::env::var_os("CAIRN_PLACEMENT_REPLAY_DUMP")?;
     Some((fixtures.into(), out.into()))
 }
 
+/// The production engine, into `<CAIRN_PLACEMENT_REPLAY_DUMP>/replayed`.
 #[test]
 fn dump_production_replay() {
     let Some((fixtures, out)) = requested() else {

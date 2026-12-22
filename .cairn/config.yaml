@@ -136,7 +136,6 @@ checks:
     - scripts/test-rust-nextest.ts
     - scripts/rust-cache-env.ts
     - scripts/lib/check-base.ts
-    - scripts/lib/check-only-sidecars.ts
     - scripts/lib/extra-inputs.ts
     - scripts/lib/adapters/clippy.ts
     - scripts/lib/findings.ts
@@ -220,7 +219,6 @@ checks:
     - scripts/test-rust-nextest.ts
     - scripts/rust-cache-env.ts
     - scripts/lib/check-base.ts
-    - scripts/lib/check-only-sidecars.ts
     - scripts/lib/extra-inputs.ts
     - scripts/lib/adapters/clippy.ts
     - scripts/lib/findings.ts
@@ -307,7 +305,6 @@ checks:
     - scripts/test-rust-nextest.ts
     - scripts/rust-cache-env.ts
     - scripts/lib/check-base.ts
-    - scripts/lib/check-only-sidecars.ts
     - scripts/lib/extra-inputs.ts
     - scripts/lib/adapters/clippy.ts
     - scripts/lib/findings.ts
@@ -1017,7 +1014,6 @@ checks:
     - scripts/lib/cache-home.ts
     - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
-    - scripts/lib/check-only-sidecars.ts
     - scripts/lib/extra-inputs.ts
     - scripts/lib/findings.ts
     - scripts/lib/lane-phases.ts
@@ -1091,7 +1087,6 @@ checks:
     - scripts/lib/cache-home.ts
     - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
-    - scripts/lib/check-only-sidecars.ts
     - scripts/lib/extra-inputs.ts
     - scripts/lib/findings.ts
     - scripts/lib/lane-phases.ts
@@ -1314,7 +1309,7 @@ checks:
   # tokio/macros into the app and hide a dependency the rebuild cannot compile.
   macos-app-compile:
     mergeQueue: { lane: heavy, platform: { os: macos, cfg: true } }
-    command: bun run scripts/ensure-sidecar.ts --without-workspace-sidecars && CAIRN_CHECK_WITHOUT_WORKSPACE_SIDECARS=1 cargo check --manifest-path src-tauri/Cargo.toml --locked -p cairn --lib --bins
+    command: bun run scripts/ensure-sidecar.ts && cargo check --manifest-path src-tauri/Cargo.toml --locked -p cairn --lib --bins
     executor:
       os: macos
       requiredToolchains:
@@ -1574,7 +1569,6 @@ checks:
     - scripts/lib/cache-home.ts
     - scripts/lib/cgroup-memory.ts
     - scripts/lib/check-base.ts
-    - scripts/lib/check-only-sidecars.ts
     - scripts/lib/deterministic-tar.ts
     - scripts/lib/executor-contract-side.ts
     - scripts/lib/executor-protocol-headings.ts

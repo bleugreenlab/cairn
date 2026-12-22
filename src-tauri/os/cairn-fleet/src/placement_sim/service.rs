@@ -1,3 +1,4 @@
+//! Split-local service estimates. No shared cache may cross the evaluation boundary.
 use super::corpus::{Arrival, Corpus};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,6 +72,8 @@ impl ServiceModel {
         let mut samples: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
         let mut classes: BTreeMap<String, Vec<u64>> = BTreeMap::new();
         let mut warmth: BTreeMap<(String, String), (Vec<u64>, Vec<u64>)> = BTreeMap::new();
+        // Every trace belongs to the header's split; ignore invalid foreign evidence
+        // defensively even though Corpus::load rejects it at the boundary.
         for trace in corpus
             .traces
             .iter()
@@ -191,6 +194,7 @@ impl ServiceModel {
             )
         };
         let factor = self.warmth.get(&class).copied().unwrap_or(1.0);
+        // Rebase the observed historical warmth onto the counterfactual warmth.
         if warm != arrival.historical_warm {
             duration *= if warm {
                 1.0 / factor.max(f64::MIN_POSITIVE)

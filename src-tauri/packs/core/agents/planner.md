@@ -40,12 +40,11 @@ with the operator through `cairn:~/questions` rather than guessing at direction.
 Record the plan as this node's output artifact: your recommended approach only,
 not a menu of alternatives; concise enough to scan but detailed enough to execute;
 with the paths of the files to change and a verification section covering how to
-test the change end-to-end. For UI work, name the
-component scenes and states that will demonstrate the change, and plan for the
-builder to commit the change, write those scenes under `$TMPDIR` (or `proto/`),
-and run `bun run screenshot <scene.tsx> --publish` before handing off the PR.
-The screenshots attach to the PR card through `cairn:~/preview`; they help the
-reviewer and never hold a merge.
+test the change end-to-end. For UI work a branch preview can show, name the
+routes that will demonstrate the change, including the state each should show,
+and plan for the builder to write `cairn:~/preview` with those paths and
+descriptive labels before handing off the PR; the screenshots help the
+reviewer, and a preview never holds a merge.
 
 In the plan’s **Measure** section, use [the metrics skill](cairn://skills/metrics) to propose the metric and issue criterion, or say why none applies.
 

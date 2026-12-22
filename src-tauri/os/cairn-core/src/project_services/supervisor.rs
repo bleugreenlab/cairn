@@ -1,3 +1,27 @@
+//! The supervisor: one per runner, holding one cell per (project, owner,
+//! service).
+//!
+//! A cell is a service's lifecycle. It owns at most one serving incarnation
+//! (a process, its standing run, its pending calls) plus any being retired,
+//! and it moves through `stopped | starting | running | backoff | failed |
+//! update_failed`. Every transition writes a lifecycle row to the service log.
+//!
+//! Two seams keep the mechanics testable and the source replaceable:
+//! [`ServiceHost`] places and talks to a process (production: the service
+//! lease, `host.rs`), and [`SourceProvider`](cairn_fleet::project_services::sources::SourceProvider) opens an owner's packages
+//! (production: the base-branch tip for a project, the thread's store for a
+//! thread). [`apply_source`] is the one function that turns "the source may
+//! have changed" into starts, replacements, and stops, whether the change was
+//! a base advance or a thread's write. It also brings each service's
+//! `schedule` rows in step with its declaration and keeps one schedule task
+//! per scheduled cell, which calls each due method as the owner
+//! ([`super::schedule`]).
+//!
+//! An `on_demand` incarnation with no call in flight for its declaration's
+//! `idle_stop_after` is drained and stopped, not stickily: the next call or
+//! scheduled tick boots it, so a scheduled method holds no process between
+//! runs.
+
 use async_trait::async_trait;
 use serde_json::{json, Value};
 #[cfg(any(test, feature = "test-utils"))]
@@ -41,15 +65,21 @@ use cairn_fleet::project_services::types::{HostEvent, HostInput, HostProcess, Pr
 use cairn_fleet::project_services::types::{LaunchError, ServiceStatus};
 use cairn_fleet::project_services::ServiceOwner;
 
+/// The first wait before an automatic restart the substrate refused to place
+/// is tried again; each further refusal doubles it, up to the fleet backoff ceiling.
 const PLACEMENT_RETRY_BASE: Duration = if cfg!(test) {
     Duration::from_millis(20)
 } else {
     Duration::from_secs(1)
 };
-// WHY: the deadline runs on this runtime's timers, which a starved orchestrator fires late, while
-// the bearer's expiry is judged by the wall clock; an expiry any nearer refuses a live call's
-// writes before `end_run` revokes its bearer.
+/// How far past the call's own deadline its bearer's expiry lies. A call's
+/// bearer dies at `end_run`, the one point a call ends; the expiry is only the
+/// backstop for a revocation that never ran. It lies minutes out because the
+/// deadline is kept by this runtime's timers, which a starved orchestrator
+/// fires late, while the expiry is judged by the wall clock: one any nearer
+/// refuses a live call's writes before the call has been ended.
 pub(crate) const BEARER_BACKSTOP: Duration = Duration::from_secs(10 * 60);
+/// The longest error text a service's failure carries back to a caller.
 const MAX_ERROR_BYTES: usize = 4 * 1024;
 #[async_trait]
 impl ServiceSourceHost for Orchestrator {
@@ -145,6 +175,8 @@ async fn log(
     }
 }
 
+/// The database a cell's rows live in: its project's, or for a machine
+/// service, which belongs to no project, this runner's own.
 async fn cell_db(
     orch: &Orchestrator,
     project_id: &str,
@@ -169,6 +201,11 @@ async fn lifecycle(orch: &Orchestrator, cell: &Cell, generation: u64, text: &str
     .await;
 }
 
+/// Mint a bearer for `run_id` acting as `home`, presentable at the callback.
+///
+/// Returned as the lease, never its value: the value is taken through
+/// [`crate::callback::run_bearer::service_credential`] only where it is written to
+/// the service.
 fn mint_bearer(
     orch: &Orchestrator,
     run_id: &str,
@@ -185,11 +222,14 @@ fn mint_bearer(
     minted.map_err(|error| CallError::new("start_failed", error.to_string()))
 }
 
+/// Revoke a run's bearers, forget it, and finalize its row: the one way a
+/// service run ends.
 async fn end_run(orch: &Orchestrator, project_id: &str, run_id: &str, reason: &str) {
     orch.run_bearers.revoke_run(run_id, reason);
-    // WHY: stopped after the bearer is revoked, so nothing it does from here reaches Cairn, and
-    // before the row is final, so it settles as the call's own rather than running to its own item
-    // timeout.
+    // A batch the call started ends with it, rather than running to its own
+    // item timeout after its run's authority is gone (cairn/5564). Stopped
+    // after the bearer is revoked, so nothing it does from here reaches Cairn,
+    // and before the row is final, so it settles as the call's own.
     let stopped = orch.project_services.runs.stop_batches(orch, run_id);
     if stopped > 0 {
         tracing::info!(
@@ -205,8 +245,8 @@ async fn end_run(orch: &Orchestrator, project_id: &str, run_id: &str, reason: &s
             Err(error) => Err(error.to_string()),
         };
     match finalized {
-        // WHY: forgotten only once its row is final, so nothing between the two can reach a
-        // handler as an ordinary run.
+        // Forgotten only once its row is final, so nothing between the two
+        // can reach a handler as an ordinary run.
         Ok(()) => {
             orch.project_services.runs.remove(run_id);
         }
@@ -219,6 +259,7 @@ async fn end_run(orch: &Orchestrator, project_id: &str, run_id: &str, reason: &s
                     scope: cairn_fleet::project_services::runs::DelegatedScope::Empty {
                         reason: format!("this run has ended ({reason})"),
                     },
+                    // An ended run writes no thread's database either.
                 };
                 orch.project_services.runs.insert(run_id, run);
             }
@@ -353,6 +394,9 @@ impl ServiceBootHost for Orchestrator {
     }
 }
 
+/// Mint the standing run and its bearer, and write the `CAIRN_*` environment
+/// into `spec`.
+
 #[async_trait]
 impl cairn_fleet::project_services::calls::IdleStopHost for Orchestrator {
     async fn log_idle_stop(&self, cell: &Cell, generation: u64, idle: Duration) {
@@ -408,6 +452,7 @@ impl cairn_fleet::project_services::calls::IncarnationEventHost for Orchestrator
     }
 }
 
+/// What the owner of a service on a lost always-on machine is told.
 fn machine_loss_notice(service: &str, machine: &str, home: &str, named: bool) -> String {
     let next = if named {
         "Its declaration names that machine, so the service waits for it to come back."
@@ -422,6 +467,14 @@ fn machine_loss_notice(service: &str, machine: &str, home: &str, named: bool) ->
     )
 }
 
+/// Tell the owning thread, once, that its service lost an always-on machine.
+///
+/// Any other machine going away is ordinary (a laptop sleeps) and the restart
+/// in the log says enough. A services-only machine is expected never to, so
+/// its loss is an incident the owner should hear about. Keyed by the
+/// incarnation's run, which a runner restart does not reuse the way it does a
+/// generation, so one loss cannot swallow the notice for a later one. A service
+/// with no thread has the same words in its log.
 async fn notify_lost_always_on_machine(
     orch: &Orchestrator,
     cell: &Arc<Cell>,
@@ -489,6 +542,7 @@ impl ServiceRestartHost for Orchestrator {
     }
 }
 
+/// What a service's owner is told when it enters `failed`.
 fn failed_notice(service: &str, home: &str, what: &str) -> String {
     format!(
         "Service `{service}` is failed: it crashed {CRASH_LIMIT} times in {} minutes, most recently: \
@@ -499,6 +553,14 @@ fn failed_notice(service: &str, home: &str, what: &str) -> String {
     )
 }
 
+/// Tell the owning thread its service has entered `failed`.
+///
+/// A failed service runs nothing, its schedule included, so for a thread
+/// whose intake is that schedule this is the moment the work stops. The
+/// call-failure streak notice cannot stand in for it: a streak begins once and
+/// had usually already been sent for the first crash. Keyed by the instant
+/// as well as the generation, because generations restart from one with the
+/// runner, and each entry into `failed` is its own event.
 async fn notify_failed(orch: &Orchestrator, cell: &Arc<Cell>, generation: u64, what: &str) {
     let home = cell.home();
     let content = failed_notice(&cell.service, &home, what);
@@ -522,6 +584,9 @@ async fn project_key(orch: &Orchestrator, project_id: &str) -> Result<String, St
     .ok_or_else(|| format!("project {project_id} not found"))
 }
 
+/// The owner explicitly started, stopped, or restarted the service, so its
+/// schedule's next failure streak is news whatever its kind. The supervisor's
+/// own restarts after a crash do not come through here and end nothing.
 async fn end_notice_windows(orch: &Orchestrator, cell: &Cell) {
     let ended = match cell_db(orch, &cell.project_id).await {
         Ok(db) => {
@@ -593,6 +658,8 @@ impl schedule::ScheduleHost for Orchestrator {
     }
 }
 
+/// Run what `target`'s schedule has due at `now` (epoch seconds), as its
+/// schedule task would at that instant.
 #[cfg(test)]
 pub(crate) async fn run_due(orch: &Orchestrator, target: &ServiceRef, now: i64) -> usize {
     let cell = target.cell(supervisor(orch));
@@ -605,6 +672,7 @@ pub(crate) async fn run_due(orch: &Orchestrator, target: &ServiceRef, now: i64) 
     schedule::fire_due(orch, &cell, &rows, now).await
 }
 
+/// Every service the owner's source declares, and the revision read.
 pub async fn declarations(
     orch: &Orchestrator,
     project_id: &str,
@@ -628,6 +696,7 @@ pub async fn declarations(
     .map_err(|error| error.to_string())?
 }
 
+/// A Workspace store commit was published; reconcile without waiting for a code merge.
 pub fn note_config_commit(orch: &Orchestrator, project_id: &str) {
     let (orch, project_id) = (orch.clone(), project_id.to_string());
     cairn_common::task::spawn(async move {
@@ -642,6 +711,7 @@ pub fn note_config_commit(orch: &Orchestrator, project_id: &str) {
     });
 }
 
+/// The project's base branch advanced; apply its new tip.
 pub(crate) fn note_base_advance(orch: &Orchestrator, project_id: &str) {
     let (orch, project_id) = (orch.clone(), project_id.to_string());
     cairn_common::task::spawn(async move {
@@ -688,6 +758,7 @@ impl cairn_fleet::project_services::sources::ServiceStartupHost for Orchestrator
     }
 }
 
+/// Every project with a repository: (id, repository path).
 async fn project_repositories(orch: &Orchestrator) -> Vec<(String, String)> {
     orch.db
         .local
@@ -717,16 +788,22 @@ async fn project_repositories(orch: &Orchestrator) -> Vec<(String, String)> {
         })
 }
 
+/// Call a service: start it if it is idle, pass the concurrency gate, mint
+/// the call's delegated run, and wait for the answer or the deadline.
 pub async fn call(orch: &Orchestrator, request: CallRequest) -> Result<Value, CallError> {
     call_recording(orch, request).await.result
 }
 
+/// [`call`], also reporting what the call wrote, for a caller that records
+/// provenance of its own (a page's call log).
 pub(crate) async fn call_recording(orch: &Orchestrator, request: CallRequest) -> CallOutcome {
     let mut outcome = call_detached(orch, request).await;
     outcome.result = outcome.result.map_err(|error| sanitized(orch, error));
     outcome
 }
 
+/// A service's error text is untrusted output headed for a page, an agent's
+/// change report, and the call logs: redacted and capped like its values.
 fn sanitized(orch: &Orchestrator, error: CallError) -> CallError {
     let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
     let mut sanitizer = crate::security::Sanitizer::structural(&policy);
@@ -794,7 +871,12 @@ impl ServiceCallHost for Orchestrator {
         cell: &Cell,
         run_id: &str,
     ) -> (Option<String>, CallTouched) {
+        // The one point a call ends: its delegated credential dies with it, so no
+        // new request can act for the call after this.
         end_run(self, &cell.project_id, run_id, "call ended").await;
+        // A prompt the call would have raised fails the call, whatever the method
+        // made of the refusal: nobody could have answered it, and its owner learns
+        // of it through the failure streak rather than a method that swallowed it.
         let prompt = self.project_services.runs.take_prompt_refusal(run_id);
         let touched = CallTouched {
             writes: self.project_services.runs.take_writes(run_id),
@@ -881,6 +963,7 @@ async fn delegate(
 #[path = "supervisor_tests.rs"]
 pub(crate) mod tests;
 
+/// Fixtures these tests share with the resource-surface tests in cairn-resources.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
@@ -896,6 +979,7 @@ pub mod testing {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Boot {
         Ready,
+        /// Exit as soon as `hello` arrives.
         Exit,
     }
 
@@ -906,21 +990,33 @@ pub mod testing {
         pub envs: StdMutex<Vec<Vec<(String, String)>>>,
         pub next_boot: StdMutex<Option<Boot>>,
         pub frames: StdMutex<Vec<Value>>,
-        // WHY: a watch rather than a `Notify`: each host loop keeps its own last-seen version, so
-        // a release sent while the loop handles a frame, or in the same poll as one, is still seen
-        // on its next turn instead of being dropped with an unpolled `notified()`.
+        /// Bumped by [`FakeHost::release_slow`]. A watch rather than a `Notify`:
+        /// each host loop keeps its own last-seen version, so a release sent while
+        /// the loop is handling a frame, or in the same poll as one, is still seen
+        /// on its next turn instead of being dropped with an unpolled `notified()`.
         pub releases: watch::Sender<u64>,
+        /// Refusals the next launches answer, in order, before any launch starts.
         pub refuse: StdMutex<VecDeque<LaunchError>>,
+        /// Refusals the next placements answer, in order, before any bearer is
+        /// minted, as a lease host refuses an acquisition.
         pub refuse_placement: StdMutex<VecDeque<LaunchError>>,
+        /// Every native resident started, in order.
         pub native_launches: StdMutex<Vec<NativeLaunchRecord>>,
+        /// Ends the latest native resident on a machine.
         pub native_exits: StdMutex<HashMap<String, NativeExit>>,
+        /// Native residents that have exited, by machine.
         pub native_ended: StdMutex<Vec<String>>,
+        /// What the next probes answer: JSON text, or a failure. `None` answers ready.
         pub probe_answer: StdMutex<Option<Result<String, String>>>,
         pub probes: AtomicU64,
+        /// The machines the supervisor sees, in place of the fleet's.
         pub machines: StdMutex<Option<Vec<MachineView>>>,
+        /// What the next `scripted` calls answer, in order: a failure with the
+        /// error code, or `None` for success.
         pub scripted: StdMutex<VecDeque<Option<&'static str>>>,
     }
 
+    /// Ends a native resident: (exit code, whether the executor was lost).
     pub type NativeExit = mpsc::UnboundedSender<(Option<i32>, bool)>;
 
     #[derive(Debug, Clone)]
@@ -932,6 +1028,8 @@ pub mod testing {
     }
 
     impl FakeHost {
+        /// A native resident: echoes its stdin to its stdout, as a stand-in for
+        /// an MCP server, until it is killed or told to exit.
         pub fn launch_native(
             self: &Arc<Self>,
             spec: &LaunchSpec,
@@ -989,6 +1087,8 @@ pub mod testing {
     }
 
     impl FakeHost {
+        /// Answer every `slow` call each live generation has parked by now; one
+        /// that arrives later waits for the next release.
         pub fn release_slow(&self) {
             self.releases.send_modify(|release| *release += 1);
         }
@@ -1090,6 +1190,8 @@ pub mod testing {
             let mut releases = self.0.releases.subscribe();
             cairn_common::task::spawn(async move {
                 let mut slow: Vec<String> = Vec::new();
+                // Calls that answer only once they are cancelled, as a service
+                // that ignores cancellation and finishes anyway.
                 let mut lingering: Vec<Value> = Vec::new();
                 let mut draining = false;
                 let finish = |events: &mpsc::UnboundedSender<HostEvent>, code| {
@@ -1116,6 +1218,7 @@ pub mod testing {
                                     return;
                                 }
                                 "hello" => out(&events, json!({"type": "ready", "methods": ["echo", "slow", "crash", "hang"]})),
+                                // As the SDK does: a draining service refuses new calls.
                                 "call" if draining => out(&events, json!({"type": "result", "id": id, "ok": false, "error": {"message": "the service is draining", "code": "draining"}})),
                                 "call" => match frame["method"].as_str().unwrap() {
                                     "echo" => out(&events, json!({"type": "result", "id": id, "ok": true, "value": {"params": frame["params"], "generation": generation}})),
@@ -1131,6 +1234,8 @@ pub mod testing {
                                         Some(code) => out(&events, json!({"type": "result", "id": id, "ok": false, "error": {"message": format!("scripted {code}"), "code": code}})),
                                     },
                                     "linger" => lingering.push(id),
+                                    // What a real lease delivers when the machine
+                                    // is lost and the service is placed elsewhere.
                                     "lose" => {
                                         let _ = events.send(HostEvent::MachineLost {
                                             executor_id: "pi1".into(),
@@ -1217,13 +1322,19 @@ pub mod testing {
         async fn release(&self, _project_id: &str, _owner: &ServiceOwner, _service: &str) {}
     }
 
+    /// One package's files, by path.
     pub type PackageFiles = Vec<(String, Vec<u8>)>;
 
+    /// Packages held in memory, editable mid-test.
     #[derive(Default)]
     pub struct FakeSource {
         pub packages: RwLock<HashMap<String, PackageFiles>>,
+        /// An `on_demand` idle stop shorter than a manifest may declare, so a
+        /// test can watch one happen.
         pub idle: StdMutex<Option<Duration>>,
+        /// A thread whose source reads wait until the test adds a permit.
         pub held: StdMutex<Option<(String, Arc<tokio::sync::Semaphore>)>>,
+        /// The installed packs, in place of the workspace's.
         pub packs: StdMutex<Vec<(String, Arc<dyn ServiceSource>)>>,
     }
 
@@ -1302,6 +1413,8 @@ pub mod testing {
             }
             match owner {
                 ServiceOwner::Project => Ok(self.0.clone()),
+                // A thread's services come from the real store, so a test writes
+                // them the way a thread does.
                 ServiceOwner::Thread { .. } => OwnerSources.open(host, project_id, owner).await,
                 ServiceOwner::Pack { pack, machine, .. } => {
                     host.open_pack_source(self.packs(host), pack, machine)
@@ -1316,6 +1429,7 @@ pub mod testing {
 
     pub const ECHO: &str = "name: Echo\nlimits:\n  callTimeoutSeconds: 5\n";
 
+    /// Install a scripted host and an in-memory source declaring `echo`.
     pub fn install_fakes(orch: &Orchestrator) -> (Arc<FakeHost>, Arc<FakeSource>) {
         let host = Arc::new(FakeHost::default());
         let source = Arc::new(FakeSource::default());
@@ -1338,6 +1452,7 @@ pub mod testing {
         "kit/probe".parse().unwrap()
     }
 
+    /// Select `kit/probe` on `machine`, running the operator's binary there.
     pub fn select(h: &Harness, machine: &str) {
         crate::config::settings::mutate_fleet(
             &h.orch.config_dir,
@@ -1353,6 +1468,7 @@ pub mod testing {
         .unwrap();
     }
 
+    /// The harness on core's own attached orchestrator.
     #[cfg(test)]
     pub async fn harness() -> Harness {
         let (orch, config) =
@@ -1360,6 +1476,8 @@ pub mod testing {
         harness_on(orch, config).await
     }
 
+    /// The scripted host and source installed on `orch`, an orchestrator with
+    /// an executor attached, whose config directory `config` holds.
     pub async fn harness_on(orch: Orchestrator, config: tempfile::TempDir) -> Harness {
         cairn_fleet::project_services::testing::seed_project(&orch.db.local).await;
         let host = Arc::new(FakeHost::default());
@@ -1411,11 +1529,14 @@ pub mod testing {
         }
     }
 
+    /// A pack `kit` declaring the native service `probe` (with `transport`), and
+    /// the fake host seeing `machines` attached.
     #[cfg(test)]
     pub async fn machine_harness(transport: &str, machines: &[&str]) -> MachineHarness {
         machine_harness_on(harness().await, transport, machines)
     }
 
+    /// `h` serving the probe pack's native service on `machines`.
     pub fn machine_harness_on(h: Harness, transport: &str, machines: &[&str]) -> MachineHarness {
         let pack = tempfile::tempdir().unwrap();
         let dir = pack.path().join("services/probe");

@@ -21,7 +21,7 @@ use crate::interface::session::{
 };
 use crate::wire::claude_stream;
 use crate::wire::MessageContent;
-use args::{build_claude_args, launch_settings, ClaudeArgsConfig};
+use args::{build_claude_args, ClaudeArgsConfig};
 
 pub const CLAUDE_HARDENING_ENV: &[(&str, &str)] = &[
     ("DISABLE_AUTOUPDATER", "1"),
@@ -281,11 +281,7 @@ impl SessionProvider for ClaudeCli {
             .place_file(&prompt.dir, &prompt.name, prompt.contents.as_bytes())
             .map_err(SessionError::Setup)?;
         let settings = claude.hook_settings.as_ref().and_then(|file| {
-            serde_json::from_str(&file.contents)
-                .map_err(|error| error.to_string())
-                .and_then(|hooks| {
-                    host.place_file(&file.dir, &file.name, launch_settings(hooks).as_bytes())
-                })
+            host.place_file(&file.dir, &file.name, file.contents.as_bytes())
                 .map_err(|error| log::warn!("Claude hook settings not placed: {error}"))
                 .ok()
         });
@@ -853,77 +849,6 @@ mod tests {
                 .unwrap();
         assert_eq!(reply.text, "300000");
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn every_opened_session_turns_model_switching_off() {
-        use crate::interface::session::{CodexModels, PlacedFile};
-        use cairn_platform::services::process::ChildProcess;
-
-        #[derive(Default)]
-        struct SettingsHost {
-            refuse_settings: bool,
-            placed: Mutex<Vec<String>>,
-            settings: Mutex<Vec<String>>,
-        }
-        impl SessionHost for SettingsHost {
-            fn name(&self) -> &str {
-                "settings"
-            }
-            fn resolve_cli(&self, _: Cli) -> Result<String, SessionError> {
-                Ok("claude".to_string())
-            }
-            fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
-                let at = config.args.iter().position(|arg| arg == "--settings");
-                let value = config.args[at.expect("--settings") + 1].clone();
-                self.settings.lock().unwrap().push(value);
-                Err("recorded".to_string())
-            }
-            fn place_file(&self, _: &str, name: &str, contents: &[u8]) -> Result<String, String> {
-                if name == "hooks.json" {
-                    if self.refuse_settings {
-                        return Err("disk full".to_string());
-                    }
-                    let text = String::from_utf8(contents.to_vec()).unwrap();
-                    self.placed.lock().unwrap().push(text);
-                }
-                Ok(format!("/placed/{name}"))
-            }
-            fn prepare_codex_home(&self, _: CodexModels<'_>) -> Result<String, SessionError> {
-                unreachable!()
-            }
-        }
-
-        let open = |refuse_settings: bool, hooks: Option<&str>| {
-            let mut spec = launch_spec(SecretEnv::new());
-            let ProviderSpec::Claude(claude) = &mut spec.provider else {
-                unreachable!()
-            };
-            claude.hook_settings = hooks.map(|contents| PlacedFile {
-                dir: "/home".to_string(),
-                name: "hooks.json".to_string(),
-                contents: contents.to_string(),
-            });
-            let host = SettingsHost {
-                refuse_settings,
-                ..Default::default()
-            };
-            assert!(ClaudeCli.open(&host, spec).is_err());
-            let settings = host.settings.into_inner().unwrap();
-            (settings, host.placed.into_inner().unwrap())
-        };
-
-        let hooks = r#"{"hooks":{"PostToolUse":[]}}"#;
-        let (settings, placed) = open(false, Some(hooks));
-        assert_eq!(settings, ["/placed/hooks.json"]);
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&placed[0]).unwrap(),
-            json!({"hooks": {"PostToolUse": []}, "switchModelsOnFlag": false})
-        );
-        for (refused, hooks) in [(false, None), (true, Some(hooks)), (false, Some("nope"))] {
-            let (settings, _) = open(refused, hooks);
-            assert_eq!(settings, [r#"{"switchModelsOnFlag":false}"#], "{hooks:?}");
-        }
     }
 
     #[test]

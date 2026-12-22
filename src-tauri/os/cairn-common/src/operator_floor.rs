@@ -1,3 +1,4 @@
+//! Operator verification requirements shared by native proxies and the runner.
 use serde_json::Value;
 
 use crate::authorization::AuthorityLifetimeKind;
@@ -14,6 +15,8 @@ pub enum FloorRule {
         classify: fn(&Value) -> VerificationLevel,
     },
     PerRequestKind,
+    /// The runner compares the in-force state with the proposed edit: an
+    /// agent's fence, or the saved storage settings.
     InForce,
 }
 
@@ -31,10 +34,18 @@ impl FloorRule {
     }
 }
 
+/// Which local verifications a command's floor admits. Whether a device-owner
+/// timestamp is admissible at all in a scope is decided separately by the
+/// runner's device-owner choke point: never while a Mac key is active, except
+/// its two named carve-outs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Evidence {
     Any,
+    /// The Mac itself: a device-owner check, or this Mac's enrolled key. A
+    /// security key never vouches for another key's management.
     DeviceOwner,
+    /// A runner-verified signature, by this Mac's key or an enrolled security
+    /// key; never a timestamp.
     Signature,
 }
 
@@ -1095,17 +1106,17 @@ pub fn floor_for(command: &str, args: &Value) -> Option<VerificationLevel> {
     Some(match rule {
         FloorRule::Fixed(level) => level,
         FloorRule::PerAct { classify, .. } => classify(args),
+        // The runner resolves the kind from the stored request, never the args.
         FloorRule::InForce
             if command == "operator_settings_save" && !is_agent_definition_save(args) =>
         {
             OperatorCredential
         }
-        // WHY: The runner resolves the request kind from the stored request, never
-        // from these arguments.
         FloorRule::PerRequestKind | FloorRule::InForce => rule.maximum(),
     })
 }
 
+/// Only these Settings saves reach the agent-definition guard.
 pub fn is_agent_definition_save(args: &Value) -> bool {
     match args["command"].as_str() {
         Some(
@@ -1178,6 +1189,7 @@ pub fn local_verification_refusal(command: &str) -> String {
     refusal
 }
 
+/// Shared vocabulary between the pure floor classifier and the invoke handler.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PermissionBehavior {
     Allow,
@@ -1365,6 +1377,7 @@ mod tests {
         assert!(Evidence::DeviceOwner.admits(VerificationMethod::MacSecureEnclaveUserPresence));
     }
 
+    /// Removing or keeping a Mac key needs a signature, never a timestamp.
     #[test]
     fn signature_evidence_admits_no_timestamp() {
         for (command, evidence) in [

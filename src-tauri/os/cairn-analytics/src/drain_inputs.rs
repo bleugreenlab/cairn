@@ -419,11 +419,7 @@ mod tests {
         assert_eq!(current.canonical, "claude-opus-5.5");
         assert_eq!(legacy.canonical, "claude-opus-4.1");
         assert_ne!(current.rates, legacy.rates);
-        assert_eq!(
-            list_price("opus").unwrap(),
-            list_price("claude-opus-5-6").unwrap()
-        );
-        assert_eq!(list_price("opus").unwrap().canonical, "claude-opus-5.6");
+        assert_eq!(list_price("opus").unwrap(), current);
         assert_eq!(list_price("gpt-6.1-sol").unwrap().canonical, "gpt-6.1-sol");
         assert!(list_price("claude-opus-99-7").is_none());
     }
