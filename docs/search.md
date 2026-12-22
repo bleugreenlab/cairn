@@ -21,7 +21,7 @@ The subsystem has these homes:
 | The search resource | `src-tauri/os/cairn-core/src/search/resource.rs` | Scopes, filters, the ranked `q=` rendering |
 | Search SQL | `src-tauri/os/cairn-core/src/search/sql.rs` | The `sql=` planner, views, `hits()`, lazy hydration |
 | Grant | `src-tauri/os/cairn-core/src/search/grant.rs` | Which kinds a caller's reads may see |
-| Coverage catalog | `src-tauri/os/cairn-core/src/search/catalog.rs` | Every table described in a sentence and classified as indexed, later or never, held to the schema, the triggers and this document |
+| Coverage catalog | `src-tauri/os/cairn-core/src/search/catalog.rs` | Every table described in a sentence and classified as indexed, within another kind or never indexed, held to the schema, the triggers and this document |
 | Backfills | `src-tauri/os/cairn-db/src/storage/search_index/backfill.rs` | Resumable re-queueing of rows indexed before a document's shape changed |
 
 The app navigation overlay consumes `search_content` for conversation matches;
@@ -96,10 +96,14 @@ Indexed content, by public kind:
 | Issues | `issue`, `cairn://p/P/N` | Title; body is the description and a `labels:` line. Issues keep no status history. |
 | Issue comments | `comment`, `cairn://p/P/N/comments/S` | The comment; title is its author class. Comments attached to a thread rather than an issue are not indexed yet. |
 | Posts and post comments | `post` and `comment`, `cairn://posts/ID` | The post or comment. |
-| Tenets | `tenet`, `cairn://p/P/tenets/N` | Statement and rationale in force, and once answered the verdict and its comment. Earlier revisions and evidence are below. |
+| Tenets | `tenet`, `cairn://p/P/tenets/N` | Statement and rationale in force, including errata folded into the rationale, and once answered the verdict and its comment. Earlier revisions and evidence are below. |
 | Artifacts | `artifact`, the node's or task's `/artifact` | Every stored version, each its own document at the artifact's one URI. The title is the artifact's string `title`, else its type. The body is `content`, else title and `body` together (PR bodies, reports), else `summary`, else the title. A ranked read shows one hit per artifact, labelled when the best match is in an earlier version. |
 | Chat transcripts | `chat_turn`, `.../chat/turn/T` | The `content` of `user`, `assistant`, `tool_result` and legacy `text` events, archived history included. Tool inputs, thinking, `user:seed`/`launch`/`continuation` briefings and read results are not indexed. |
 | Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. A channel message is placed in its channel's project; a direct takes its first recipient's project, issue and thread. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `default-branch watch`, `route:*`). Otherwise it comes from the sender's identity, never its display label: a message an agent run sent is `agent`; a message with a stored appearance is `operator` when the appearance's principal is a human or a machine (an enrolled remote device sends as the machine the desktop resolves to) and `agent` otherwise, where `agent` means only "not the operator" for an external principal such as a served-API client or an ingress correspondent. Counting every human principal as the operator holds while an install has one operator; senders who are other humans would need a check against the principal the desktop resolves to. A message with neither a run nor an appearance keeps the sender-name match: `operator` in-app, `operator via …` through a channel, and `external` on a thread's opening are `operator`, and anything else is `agent`. Rows indexed under the label-only rule are re-queued by the `messages-sender-identity-v1` backfill. A message is found from its sender's and every recipient's thread and issue. |
+| Resource notices | `notice`, the annotated executor or rebase page, else `cairn://p/P/notices` | Authored standing notice text. The address is always a page that renders it. |
+| Operator run requests | `request`, `cairn://requests/N` | Titled by the first line of its first rationale; the body is the kind, the command and every rationale, without command output. |
+| Questions to the operator and answers | `question`, `.../NODE/questions/SEG` | Question text, option labels and answers for answered or withdrawn questions. |
+| Threads | `thread`, `cairn://p/P/THREAD` | Name, jurisdiction and definition. |
 | Thread database rows | `thread_row`, `cairn://p/P/THREAD/db/TABLE/PK` | Every row of a thread table with a single-column primary key, text columns as `column: value` lines. A table without such a key has no row address and is not indexed. |
 | Project files | `file`, `file:PATH?branch=main` | Each project's default-branch tree, read from its object store at a commit: the files `read` shows (no symlinks, nothing git ignores), less any path under a read refusal or a sandbox deny entry, less binaries (a NUL byte in the first 8 KiB, or not UTF-8), less data and generated files (lockfiles, minified bundles, source maps, test snapshots, JSON/JSONL/CSV/TSV over 64 KiB, anything over 1 MiB) and whatever the project's own `.cairn/searchignore` (gitignore syntax, read from the indexed commit) lists. At most the first 512 KiB of a file; a cut file's title says so. The title is the path, so `in=title` finds a file by name. Found only by a caller whose run is in that project. |
 | Library definitions | `skill`, `agent`, `recipe`, `workflow`, `response`, `route`; `cairn://skills/ID` and the like | The definitions in force in each scope (every project, and the workspace as the empty scope): rows `LibraryRoots::list` marks Active, so an untrusted project layer, a shadowed definition, a pack collision and an item a pack offers but nobody installed never enter. The body is the definition file (`SKILL.md`, the agent, recipe, response or route file, a workflow's `workflow.yaml`), capped like a file. A search finds one scope's definitions: the project it names, else the caller's run project, else (for a caller with no run) the workspace's. A project's hit addresses `cairn://p/KEY/skills/ID` (and the like), which opens that project's definition whoever reads it; a workspace hit keeps the bare `cairn://skills/ID`, which means the workspace's for the run-less caller it is shown to. A project skill can be both a `file` hit (the default branch's text) and a `skill` hit (the text in force). |
@@ -259,30 +263,27 @@ says so in a note below its results. At query time each file hit is re-checked a
 read refusals and the current deny list; a refused path is dropped and an
 idempotent delete of its document is queued.
 
-Not indexed, in the application database. **Later** is a named follow-up;
+Not indexed as standalone documents in the application database.
 **never** is a decision, with its reason. Where to look instead is the
 address given.
 
 | Content | Where to look | Status |
 |---|---|---|
-| Questions to the operator and answers | `.../NODE/questions/SEG` | Later: a `question` kind (about 2.4k rows). |
-| Thread eras and compaction overviews | `.../NODE/eras/SEQ` | Later: an `era` kind (about 3k rows). |
-| Threads | `cairn://p/P/THREAD`, `cairn://p/P/threads` | Later: a `thread` kind for name and jurisdiction, the text that finds an owner. |
-| Buckets | `cairn://db?sql=` | Later: a `bucket` kind for bucket names. |
+| Thread eras and compaction overviews | `.../NODE/eras/SEQ` | Never: Generated summaries duplicate transcripts indexed as `chat_turn`. |
+| Buckets | `cairn://db?sql=` | Never: Bucket text is grepped at its own address; listings describe storage. |
 | Scoped tool definitions (`thread_tools`, `node_tools`) | `cairn:~/tools` | Never indexed. Owner-scoped executable definitions can contain sensitive commands and defaults. |
 | Thread records in the application database | `cairn://db?sql=` | Never indexed separately. The file-backed thread databases are the source for thread-row search. The shared starter tables, object registry and `thread_obj_` runtime table family belong to the application database's coverage catalog. |
-| Operator run requests | `cairn://requests/ID` | Later: the report is JSON and needs a rendering. |
-| Permission asks and decisions | `.../NODE/permissions/SEG` | Later, with chat tool inputs: both are tool-input JSON. |
-| Check observations and failures | `cairn://p/P/check-observations/N` | Later: one row per test per run, so it needs deduplication by failure signature first. |
-| Main-incident evidence | the incident's issue | Later: first check whether each body is already posted as an issue comment. |
-| Route decision feedback | the route's history | Later: a few hundred operator notes. |
-| Wake reasons | `.../NODE/wakes` | Later: a handful of rows. |
-| REPL exchanges | `.../NODE/repl/SLUG` | Later, with chat tool inputs. |
-| Inbound channel text | `cairn://channels/P/C` | Later: operator-typed, but an external channel's visibility is unsettled. |
-| Operator messages | `cairn://operator/messages/N` | Later: the table is unused. |
-| Inference draft rationale | `cairn://inference/...` | Later: tiny. |
-| Attachments and images | `cairn://p/P/N/images/K` | Later: file names alone are thin; captions or OCR need a design. |
-| Resource notices | the resource they annotate | Later: a small kind for authored standing notices. |
+| Run request report receipts | the request | Never: the report JSON holds command output. |
+| Permission asks and decisions | `.../NODE/permissions/SEG` | Never: The transcript records what was done with the tool-input JSON. |
+| Check observations and failures | `cairn://p/P/check-observations/N` | Never: Per-run rows repeat failures; cairn/10227 tracks search by deduplicated signature. |
+| Main-incident evidence | the incident's issue | Never: Filed bodies are indexed as comments, and unfiled rows are pending work. |
+| Route decision feedback | the route's history | Never: Verdicts and sparse notes have no rendering address. |
+| Wake reasons | `.../NODE/wakes` | Never: Wake records hold scheduling metadata and SQL conditions. |
+| REPL exchanges | `.../NODE/repl/SLUG` | Never: Exchanges hold code and output, while the transcript holds the prose. |
+| Inbound channel text | `cairn://channels/P/C` | Never: External sender text is excluded until channels has a visibility rule. |
+| Operator messages | `cairn://operator/messages/N` | Never: The table is unused. |
+| Inference draft rationale | `cairn://inference/...` | Never: Machine-generated rationale has no rendering address. |
+| Attachments and images | `cairn://p/P/N/images/K` | Never: Names and hashes do not describe the images, which are read at their issue address. |
 | Tenet revisions | `cairn://p/P/tenets/N?revision=R` | Never: the revision in force is the tenet's own indexed text, and earlier revisions are its history, read at the tenet. |
 | Tenet evidence | the quoted source documents | Never: evidence quotes documents that are indexed themselves. |
 | Tenet structure | `cairn://p/P/tenets/N` | Never: what a tenet governs and the tenets it balances are display and blast-radius metadata read at the tenet, not documents. |
@@ -336,7 +337,7 @@ per indexed transcript event), posts, tenets, thread-database rows, help
 pages and database tables (see "What search covers"). The `kind` vocabulary is those names in the
 order of `SearchContentType`, from which the resource derives both the
 accepted values and the `kind` help: `issue`, `comment`, `artifact`,
-`chat_turn`, `message`, `post`, `tenet`, `thread_row`, `help`, `file`,
+`chat_turn`, `message`, `post`, `tenet`, `thread_row`, `thread`, `question`, `request`, `notice`, `help`, `file`,
 `skill`, `agent`, `recipe`, `workflow`, `response`, `route`, `db_table`.
 
 A scope is a set of documents, not of rows: a message counts as inside a
@@ -834,6 +835,20 @@ take on the other two sets. The meaning lane holds transcript turns only, so
 `&semantic` does not change where a table ranks. The
 data stays under `bench/` because its queries and addresses belong to a private
 workspace.
+
+The stored-text ranking comparison (`scripts/search-measure.sh
+--stored-text-ranking FILE`) rebuilds two indexes over the same offline preview seed
+and the same external sources, both without remote packed transcripts. The
+baseline omits question, thread, request and notice documents before indexing,
+so the added documents cannot affect its term statistics. Preview seeds leave
+out operator requests, so an agent's batch exports their text to FILE
+(`--export-requests FILE`) and the comparison loads it into its disposable clone. It ranks the evaluation queries without
+kind filters and again as asked, and reports accuracy, each query's rank before
+and after, and the count of each added kind among its top 20. The added kinds
+compete whatever their date: the cutoff at the time a query was asked would hide
+most threads and requests. A further row applies that cutoff for comparison
+and does not gate. It fails when top-three accuracy drops or when
+questions, threads or requests are missing from the index.
 
 ## The filing receipt
 

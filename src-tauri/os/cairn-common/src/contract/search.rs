@@ -10,7 +10,7 @@ pub enum AuthoredSearch {
 }
 
 pub const SEARCH_KIND_VALUES: &str =
-    "comma list of issue, comment, artifact, chat_turn, message, post, tenet, thread_row, help, file, skill, agent, recipe, workflow, response, route, db_table";
+    "comma list of issue, comment, artifact, chat_turn, message, post, tenet, thread_row, thread, question, request, notice, help, file, skill, agent, recipe, workflow, response, route, db_table";
 
 macro_rules! search_description {
     ($scope:literal) => {
@@ -49,7 +49,7 @@ macro_rules! search_description {
              documents(key, uri, kind, project, issue, node, turn, thread, role, title, body, \
              created_at): key is the unique `type:id` source key; uri opens the document, and \
              several events of one turn share it, as do an artifact's versions; kind is \
-             issue|comment|artifact|chat_turn|message|post|tenet|thread_row|help|file|skill|agent|recipe|workflow|response|route|db_table; project and thread are today's names (NULL for a \
+             issue|comment|artifact|chat_turn|message|post|tenet|thread_row|thread|question|request|notice|help|file|skill|agent|recipe|workflow|response|route|db_table; project and thread are today's names (NULL for a \
              workspace post or a document outside any thread); issue is the issue number; node is \
              `exec/node[/task/T]`; turn is the transcript turn; created_at is epoch seconds.\n\
              thread_rows(key, uri, thread, table_name, row_key, row, created_at): one per row of a \

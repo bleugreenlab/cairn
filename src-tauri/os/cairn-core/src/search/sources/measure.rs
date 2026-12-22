@@ -375,6 +375,52 @@ async fn advance_row(
     );
 }
 
+// WHY: Preview seeds leave out operator requests as credential-bearing, so the script
+// exports the text search indexes from the running orchestrator.
+async fn supply_requests(db: &LocalDb) -> usize {
+    let export = std::fs::read_to_string(env_path("CAIRN_SEARCH_MEASURE_REQUESTS"))
+        .expect("the request export reads");
+    db.execute(
+        "INSERT INTO request_cohorts(id, workspace_id, kind, state, created_at, updated_at)
+         VALUES ('measure', 'default', 'rebuild', 'done', 0, 0)",
+        (),
+    )
+    .await
+    .unwrap();
+    let mut supplied = 0;
+    for line in export.lines().filter(|line| line.starts_with('{')) {
+        let line: serde_json::Value = serde_json::from_str(line).expect("the export is JSONL");
+        if line["type"] == "columns" {
+            assert_eq!(line["hasMore"], false, "the export holds every request");
+        }
+        if line["type"] != "row" {
+            continue;
+        }
+        let text = |at: usize| line["values"][at].as_str().map(str::to_string);
+        let int = |at: usize| line["values"][at].as_i64().expect("an integer column");
+        let id = text(0).expect("a request id");
+        db.execute(
+            "INSERT INTO requests(id, workspace_id, kind, target, target_identity, cohort_id,
+                                  state, created_at, updated_at, number)
+             VALUES (?1, 'default', ?2, ?3, ?1, 'measure', 'done', ?4, ?4, ?5)",
+            (id.clone(), text(2), text(4), int(3), int(1)),
+        )
+        .await
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_requesters(id, request_id, origin_uri, run_id, principal_json,
+                                            wake_destination, rationale, requirements_json,
+                                            normalized_target_json, filing_key, active, created_at)
+             VALUES (?1, ?1, '', '', 'null', '', ?2, '{}', 'null', '', 0, ?3)",
+            (id, text(5).unwrap_or_default(), int(3)),
+        )
+        .await
+        .unwrap();
+        supplied += 1;
+    }
+    supplied
+}
+
 async fn rebuild_with_every_source(db: &LocalDb, index_path: &Path, config_dir: &Path) {
     let index = index_at(index_path);
     super::register(&index);
@@ -393,6 +439,11 @@ async fn rebuild_with_every_source(db: &LocalDb, index_path: &Path, config_dir: 
                 .unwrap(),
             Err(why) => println!("| files at rebuild, {key} | skipped: {why} |"),
         }
+    }
+    if std::env::var_os("CAIRN_SEARCH_STORED_TEXT_RANKING").is_some() {
+        println!("| requests supplied | {} |", supply_requests(db).await);
+        crate::search::eval::stored_text_ranking_report(&index, db).await;
+        return;
     }
     rebuild_row(&index, db, "rebuild, every source (this change)").await;
     println!(

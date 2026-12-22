@@ -1115,6 +1115,140 @@ async fn live_ranking_report() {
     }
 }
 
+const STORED_TEXT_KINDS: [&str; 4] = ["question", "thread", "request", "notice"];
+
+// WHY: A thread is dated by its last update and most requests postdate the evaluation
+// queries, so the asked-at cutoff that keeps old kinds honest would hide the new ones.
+async fn rank_with_stored_text(
+    index: &SearchIndex,
+    names: &Names,
+    set: &[EvalQuery],
+    cutoff: bool,
+) -> (Vec<(Option<usize>, f64)>, Vec<[usize; 4]>) {
+    let mut ranks = Vec::with_capacity(set.len());
+    let mut composition = Vec::with_capacity(set.len());
+    for query in set {
+        let started = Instant::now();
+        let (places, _) = lexical(
+            index,
+            names,
+            &query.query,
+            filters(query),
+            &project_ids(names, &query.scope),
+        )
+        .await
+        .expect("lexical search")
+        .into_parts();
+        let millis = started.elapsed().as_secs_f64() * 1000.0;
+        let asked = query.asked_secs();
+        let new_kind = |place: &Place| {
+            STORED_TEXT_KINDS
+                .iter()
+                .position(|&kind| kind == place.kind())
+        };
+        let page: Vec<&Place> = places
+            .iter()
+            .filter(|place| {
+                (!cutoff && new_kind(place).is_some()) || secs(place.created_at()) <= asked
+            })
+            .take(PAGE)
+            .collect();
+        let rank = page
+            .iter()
+            .position(|place| query.wanted.iter().any(|wanted| wanted == place.uri()))
+            .map(|position| position + 1);
+        let mut counts = [0; 4];
+        for kind in page.iter().filter_map(|place| new_kind(place)) {
+            counts[kind] += 1;
+        }
+        ranks.push((rank, millis));
+        composition.push(counts);
+    }
+    (ranks, composition)
+}
+
+pub(super) async fn stored_text_ranking_report(index: &SearchIndex, db: &LocalDb) {
+    let names = Names::load(db).await.unwrap();
+    let as_asked = eval_set();
+    let unfiltered: Vec<_> = as_asked
+        .iter()
+        .cloned()
+        .map(|query| EvalQuery {
+            kind: None,
+            ..query
+        })
+        .collect();
+    let sets = [
+        ("unfiltered", &unfiltered, false),
+        ("as asked", &as_asked, false),
+        ("unfiltered, asked-at cutoff", &unfiltered, true),
+    ];
+    let kinds = [
+        SearchContentType::Question,
+        SearchContentType::Thread,
+        SearchContentType::Request,
+        SearchContentType::Notice,
+    ];
+    index
+        .rebuild_hot_history_for_test(db, &kinds)
+        .await
+        .unwrap();
+    let mut before = Vec::new();
+    for (_, set, cutoff) in &sets {
+        before.push(rank_with_stored_text(index, &names, set, *cutoff).await.0);
+    }
+    index.rebuild_hot_history_for_test(db, &[]).await.unwrap();
+
+    println!("Both indexes exclude packed transcripts from the remote archive.");
+    let metadata = index.metadata_db().await.unwrap();
+    let mut documents = [0; 4];
+    for (kind, count) in STORED_TEXT_KINDS.iter().zip(&mut documents) {
+        *count = metadata
+            .query_opt_i64(
+                format!("SELECT count(*) FROM search_documents WHERE kind = '{kind}'"),
+                (),
+            )
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        println!("| indexed, {kind} | {count} |");
+    }
+
+    let mut dropped = Vec::new();
+    println!("{REPORT_HEADER}");
+    let mut rows = Vec::new();
+    for ((label, set, cutoff), before) in sets.iter().zip(&before) {
+        let (after, composition) = rank_with_stored_text(index, &names, set, *cutoff).await;
+        println!("{}", report_row(&format!("{label}, before"), before));
+        println!("{}", report_row(&format!("{label}, after"), &after));
+        if !cutoff && accuracy(&after).top3 < accuracy(before).top3 {
+            dropped.push(*label);
+        }
+        let show = |rank: Option<usize>| rank.map_or_else(|| "-".to_string(), |r| r.to_string());
+        for (((query, (was, _)), (now, _)), counts) in
+            set.iter().zip(before).zip(&after).zip(composition)
+        {
+            rows.push(format!(
+                "{label}: rank {} -> {}; question/thread/request/notice {counts:?} :: {}",
+                show(*was),
+                show(*now),
+                query.query
+            ));
+        }
+    }
+    for row in rows {
+        println!("{row}");
+    }
+    assert!(
+        documents[..3].iter().all(|count| *count > 0),
+        "the comparison needs questions, threads and requests in the index: {documents:?}"
+    );
+    assert!(
+        dropped.is_empty(),
+        "top-three accuracy dropped: {dropped:?}"
+    );
+}
+
 async fn fixture_index() -> (tempfile::TempDir, SearchIndex, Names) {
     fixture_index_with(false, false).await
 }

@@ -529,6 +529,9 @@ pub(super) struct Locator {
     comment_seqs: HashMap<String, i64>,
     post_comment_parents: HashMap<String, i64>,
     tenet_numbers: HashMap<String, i64>,
+    question_segments: HashMap<String, String>,
+    request_numbers: HashMap<String, i64>,
+    notice_addresses: HashMap<String, String>,
     message_numbers: HashMap<String, i64>,
     turns: HashMap<String, (Option<String>, i64)>,
     authored_runs: HashMap<String, i64>,
@@ -544,6 +547,9 @@ impl Locator {
         let mut comments = BTreeSet::new();
         let mut post_comments = BTreeSet::new();
         let mut tenets = BTreeSet::new();
+        let mut questions = BTreeSet::new();
+        let mut requests = BTreeSet::new();
+        let mut notices = BTreeSet::new();
         let mut messages = BTreeSet::new();
         let mut turns = BTreeSet::new();
         let mut authored_runs = BTreeSet::new();
@@ -563,6 +569,15 @@ impl Locator {
                 }
                 SearchContentType::PostComment => {
                     post_comments.insert(id);
+                }
+                SearchContentType::Notice => {
+                    notices.insert(id);
+                }
+                SearchContentType::Request => {
+                    requests.insert(id);
+                }
+                SearchContentType::Question => {
+                    questions.insert(id);
                 }
                 SearchContentType::Tenet => {
                     tenets.insert(id);
@@ -611,6 +626,27 @@ impl Locator {
             )
             .await?,
             jobs,
+            notice_addresses: by_ids(
+                db,
+                notices,
+                |p| format!("SELECT id, resource_uri FROM resource_notices WHERE id IN ({p})"),
+                pair_text,
+            )
+            .await?,
+            request_numbers: by_ids(
+                db,
+                requests,
+                |p| format!("SELECT id, number FROM requests WHERE id IN ({p}) AND number IS NOT NULL"),
+                pair_int,
+            )
+            .await?,
+            question_segments: by_ids(
+                db,
+                questions,
+                |p| format!("SELECT id, uri_segment FROM prompts WHERE id IN ({p}) AND uri_segment IS NOT NULL"),
+                pair_text,
+            )
+            .await?,
             authored_runs: by_ids(
                 db,
                 authored_runs,
@@ -696,6 +732,70 @@ impl Locator {
             }
             ref content_type if content_type.is_external() => {
                 ("absolute", external_uri(content_type, &document.source_id)?)
+            }
+            SearchContentType::Notice => {
+                let address = self.notice_addresses.get(&document.source_id)?;
+                // WHY: Only executor, rebase and project notice pages render notice text.
+                match cairn_uri::parse_uri(address) {
+                    Some(cairn_uri::CairnResource::NodeRebase { .. }) if !address.contains('*') => {
+                        let (_, tail) = address.strip_prefix("cairn://p/")?.split_once('/')?;
+                        ("project", format!("/{tail}"))
+                    }
+                    Some(cairn_uri::CairnResource::Executor { .. }) => {
+                        ("absolute", address.clone())
+                    }
+                    _ if document.project_id.is_empty() => ("absolute", address.clone()),
+                    _ => {
+                        let project = self.project_keys.get(&document.project_id)?;
+                        let uri = cairn_uri::build_project_notices_uri(project);
+                        ("project", strip(&uri, &build_project_uri(project))?)
+                    }
+                }
+            }
+            SearchContentType::Request => {
+                let id = self
+                    .request_numbers
+                    .get(&document.source_id)
+                    .map_or_else(|| document.source_id.clone(), ToString::to_string);
+                (
+                    "absolute",
+                    cairn_uri::CairnResource::Request { id }.to_uri(),
+                )
+            }
+            SearchContentType::Question => {
+                let project = self.project_keys.get(&document.project_id)?;
+                let nav = self.jobs.get(document.job_id.as_ref()?)?;
+                let segment = self.question_segments.get(&document.source_id)?;
+                let question_uri = |number, exec, coordinate: &str| match &nav.task_segment {
+                    Some(task) => cairn_uri::build_task_question_uri(
+                        project, number, exec, coordinate, task, segment,
+                    ),
+                    None => cairn_uri::build_node_question_uri(
+                        project, number, exec, coordinate, segment,
+                    ),
+                };
+                if let Some(thread_id) = &nav.thread_id {
+                    let home = self.thread_home(thread_id)?;
+                    document.thread_id = Some(thread_id.clone());
+                    let uri = question_uri(0, 0, &home.session_coordinate());
+                    ("thread", strip(&uri, &build_thread_uri(project, home))?)
+                } else {
+                    let number = i32::try_from(issue?).ok()?;
+                    let exec = i32::try_from(nav.exec_seq?).ok()?;
+                    let coordinate = nav.node_segment.as_deref()?;
+                    node = Some(match &nav.task_segment {
+                        Some(task) => format!("{exec}/{coordinate}/task/{task}"),
+                        None => format!("{exec}/{coordinate}"),
+                    });
+                    let uri = question_uri(number, exec, coordinate);
+                    ("project", strip(&uri, &build_project_uri(project))?)
+                }
+            }
+            SearchContentType::Thread => {
+                self.project_keys.get(&document.project_id)?;
+                self.thread_home(&document.source_id)?;
+                document.thread_id = Some(document.source_id.clone());
+                ("thread", String::new())
             }
             SearchContentType::ThreadRow => {
                 let project = self.project_keys.get(&document.project_id)?;

@@ -130,6 +130,22 @@ async fn every_hit_address_parses_to_its_claimed_kind() {
     )
     .await
     .unwrap();
+    db.execute_script(
+        r#"INSERT INTO prompts(id, run_id, questions, response, uri_segment, created_at, answered_at)
+             VALUES ('prompt-1', 'run-1', '[{"question":"Questionword","options":[{"label":"Optionword"}]}]',
+                     '[{"index":0,"answer":"Answerword"}]', 'q-1', 10, 11);
+           INSERT INTO request_cohorts(id, workspace_id, kind, state, created_at, updated_at)
+             VALUES ('cohort-1', 'w', 'fenced_command', 'open', 10, 10);
+           INSERT INTO requests(id, workspace_id, kind, target, target_identity, cohort_id, state, created_at, updated_at)
+             VALUES ('request-1', 'w', 'fenced_command', '{"project_id":"p","command":"echo Commandword"}',
+                     'fixture', 'cohort-1', 'open', 10, 10);
+           INSERT INTO resource_notices(id, project_id, resource_uri, author, text, created_at)
+             VALUES ('notice-1', 'p', 'cairn://p/proj/*/*/*/rebase', 'operator', 'Noticeword', 10);
+           UPDATE tenets SET rationale = 'Erratumword', revision = 2 WHERE id = 'tenet-1';
+           UPDATE threads SET jurisdiction = 'Charterword' WHERE id = 'th-a';"#,
+    )
+    .await
+    .unwrap();
     let store_dir = tempfile::tempdir().unwrap();
     let store_path = store_dir.path().join("thread.db");
     cairn_core_base::threads::store::use_test_path("th-a", store_path.clone());
@@ -143,6 +159,30 @@ async fn every_hit_address_parses_to_its_claimed_kind() {
     crate::search::sources::register(&index);
     index.add_external_source(Arc::new(OneOfEachLibraryKind));
     index.rebuild(&db).await.unwrap();
+
+    for (word, expected) in [
+        ("Optionword", "cairn://p/proj/7/1/builder/questions/q-1"),
+        ("Answerword", "cairn://p/proj/7/1/builder/questions/q-1"),
+        ("Charterword", "cairn://p/proj/alpha"),
+        ("Commandword", "cairn://requests/1"),
+        ("Noticeword", "cairn://p/proj/notices"),
+        ("Erratumword", "cairn://p/proj/tenets/3"),
+    ] {
+        let names = Names::load(&db).await.unwrap();
+        let hits = crate::search::resource::lexical(
+            &index,
+            &names,
+            word,
+            Default::default(),
+            &["p".to_owned()],
+        )
+        .await
+        .unwrap();
+        assert!(
+            hits.uris().any(|uri| uri == expected),
+            "{word} finds {expected}"
+        );
+    }
 
     let keys = index
         .metadata_db()

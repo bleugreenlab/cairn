@@ -37,8 +37,7 @@ impl Source {
 
 const LISTING: &str = "A listing of items, each indexed at its own address.";
 const LIVE_STATE: &str = "Machine state read live; it has no authored text.";
-const REPO_VIEW: &str =
-    "A view computed from the repository (diff, log, blame, symbols); its files are indexed as `file`.";
+const REPO_VIEW: &str = "A view computed from the repository (diff, log, blame, symbols); its files are indexed as `file`.";
 const ACTION: &str = "An action or write endpoint; there is nothing to read.";
 const TRANSIENT_OUTPUT: &str =
     "Terminal, browser, batch and service output, pruned after the process exits.";
@@ -55,10 +54,8 @@ const BINARY: &str =
     "Binary content whose name and hash alone are too thin to index; it is read at its issue.";
 const LIVE_DB: &str =
     "Live application rows read with SQL; their authored text is indexed under its own kinds.";
-const STORED_TEXT_FOLLOWUP: &str =
-    "Stored text whose search kind is settled by the stored-text follow-up of cairn/9032.";
 const BUCKET: &str = "Bucket bytes and their listings: storage, not authored text; a bucket's text is grepped at its own address.";
-const CHECK_FAILURES: &str = "Check failure text, findable once the check-failure follow-up of cairn/9032 indexes it by failure signature.";
+const CHECK_FAILURES: &str = "Per-run check rows repeat failures; cairn/10227 tracks search by deduplicated failure signature.";
 
 pub fn coverage(kind: ResourceKind) -> Coverage {
     use Coverage::{Indexed, NotIndexed};
@@ -86,13 +83,13 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
 
         ResourceKind::ThreadBuckets | ResourceKind::ThreadBucket => NotIndexed(BUCKET),
 
-        ResourceKind::Thread
-        | ResourceKind::ThreadQuestion
+        ResourceKind::Thread => Indexed(T::Thread),
+        ResourceKind::ThreadQuestion
         | ResourceKind::NodeQuestion
-        | ResourceKind::TaskQuestion
-        | ResourceKind::Request
-        | ResourceKind::ProjectRequest
-        | ResourceKind::ProjectNotices => NotIndexed(STORED_TEXT_FOLLOWUP),
+        | ResourceKind::TaskQuestion => Indexed(T::Question),
+        ResourceKind::Request => Indexed(T::Request),
+        ResourceKind::ProjectRequest => NotIndexed(TRANSIENT_OUTPUT),
+        ResourceKind::ProjectNotices => Indexed(T::Notice),
         ResourceKind::ProjectCheckObservation => NotIndexed(CHECK_FAILURES),
 
         ResourceKind::ProjectSkill => Indexed(T::Skill),
@@ -250,7 +247,9 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::Settings
         | ResourceKind::SettingsSection
         | ResourceKind::ProjectSettings => NotIndexed(LIVE_STATE),
-        ResourceKind::MergeQueue => NotIndexed("A live projection of one project queue, not an authored record."),
+        ResourceKind::MergeQueue => {
+            NotIndexed("A live projection of one project queue, not an authored record.")
+        }
         ResourceKind::ProjectMetric => NotIndexed(
             "Readings are numbers read live; what a metric measures is written in its issue and thread, which are indexed.",
         ),
@@ -263,29 +262,29 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::ThreadDbSchema => {
             NotIndexed("A schema, not authored text; the rows are indexed as `thread_row`.")
         }
-        ResourceKind::JobTodos => NotIndexed(
-            "Working state whose substance lands in transcripts, artifacts and issues.",
-        ),
+        ResourceKind::JobTodos => {
+            NotIndexed("Working state whose substance lands in transcripts, artifacts and issues.")
+        }
         ResourceKind::Label | ResourceKind::Labels => {
             NotIndexed("A label's name; issues are indexed with their labels.")
         }
-        ResourceKind::ProjectReference => NotIndexed(
-            "A reference checkout outside the project, read by its absolute path.",
-        ),
-        ResourceKind::OperatorMessage => NotIndexed(
-            "Private to its sender, who reads it at cairn://operator.",
-        ),
-        ResourceKind::ModelsClientMessages => NotIndexed(
-            "An enrolled outside client's inbox, private to that client.",
-        ),
+        ResourceKind::ProjectReference => {
+            NotIndexed("A reference checkout outside the project, read by its absolute path.")
+        }
+        ResourceKind::OperatorMessage => {
+            NotIndexed("Private to its sender, who reads it at cairn://operator.")
+        }
+        ResourceKind::ModelsClientMessages => {
+            NotIndexed("An enrolled outside client's inbox, private to that client.")
+        }
         ResourceKind::ChannelsConversation => NotIndexed(
             "Text from external senders, held back until the channels thread settles a visibility rule.",
         ),
         ResourceKind::ProjectEvent
         | ResourceKind::ProjectEventDelivery
-        | ResourceKind::WorkspaceEvent => NotIndexed(
-            "An inbound payload from outside, fenced as untrusted content.",
-        ),
+        | ResourceKind::WorkspaceEvent => {
+            NotIndexed("An inbound payload from outside, fenced as untrusted content.")
+        }
         ResourceKind::Logs => NotIndexed("Machine noise that can carry secrets."),
         ResourceKind::SearchWeb => NotIndexed("The open web, searched live."),
 
@@ -326,9 +325,9 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::NodePageLog
         | ResourceKind::ProjectServiceLog
         | ResourceKind::ProjectPublicationLegLog => NotIndexed(TRANSIENT_OUTPUT),
-        ResourceKind::NodeRepl => NotIndexed(
-            "Code and its output; the prose around it is in the transcript.",
-        ),
+        ResourceKind::NodeRepl => {
+            NotIndexed("Code and its output; the prose around it is in the transcript.")
+        }
 
         ResourceKind::Grants
         | ResourceKind::Grant
@@ -359,9 +358,7 @@ pub fn source_coverage(source: Source) -> Coverage {
     use Coverage::NotIndexed;
     match source {
         Source::ProjectFiles => Coverage::Indexed(SearchContentType::File),
-        Source::Library(kind) => {
-            Coverage::Indexed(super::sources::library::content_type(kind))
-        }
+        Source::Library(kind) => Coverage::Indexed(super::sources::library::content_type(kind)),
         Source::HelpPages => Coverage::Indexed(SearchContentType::Help),
         Source::CommitMessages => NotIndexed(
             "Grep them exactly with `cairn:@/vcs/log?grep=`; ranked commit search needs a decision on which branches.",

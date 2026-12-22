@@ -22,6 +22,7 @@ fn source(name: &str) -> Option<Source> {
     };
     Some(match name {
         "issues-labels-v1" => upsert("issue_labels", "issue_id", None, "issues", "issue"),
+        "tenet-rationales-v1" => upsert("tenets", "id", Some("revision > 1"), "tenets", "tenet"),
         "tenets-v2" => upsert(
             "tenets",
             "id",
@@ -29,6 +30,16 @@ fn source(name: &str) -> Option<Source> {
             "tenets",
             "tenet",
         ),
+        "notices-v1" => upsert("resource_notices", "id", None, "resource_notices", "notice"),
+        "requests-v1" => upsert("requests", "id", None, "requests", "request"),
+        "questions-v1" => upsert(
+            "prompts",
+            "id",
+            Some("uri_segment IS NOT NULL AND (response IS NOT NULL OR withdrawn_at IS NOT NULL)"),
+            "prompts",
+            "question",
+        ),
+        "threads-v1" => upsert("threads", "id", None, "threads", "thread"),
         "thread-rows-seconds-v1" => Source {
             table: "threads",
             id_column: "id",

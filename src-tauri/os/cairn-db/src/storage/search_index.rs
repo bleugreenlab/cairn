@@ -1022,13 +1022,28 @@ impl SearchIndex {
     pub async fn rebuild(&self, db: &LocalDb) -> DbResult<usize> {
         let metadata = self.metadata_db().await?;
         let _operation = self.operation_gate.lock().await;
-        let part = self.rebuild_part(db).await?;
+        let part = self.rebuild_part(db, true).await?;
         let (indexed_count, mut pending) = self.write_rebuild(&metadata, vec![part]).await?;
         mark_applied(db, &pending.pop().unwrap_or_default()).await?;
         backfill::complete_all(db).await?;
         self.forget_unloaded_sources(db).await?;
         self.needs_rebuild.store(false, Ordering::SeqCst);
         Ok(indexed_count)
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub async fn rebuild_hot_history_for_test(
+        &self,
+        db: &LocalDb,
+        excluded: &[SearchContentType],
+    ) -> DbResult<()> {
+        let metadata = self.metadata_db().await?;
+        let _operation = self.operation_gate.lock().await;
+        let mut part = self.rebuild_part(db, false).await?;
+        part.documents
+            .retain(|doc| !excluded.contains(&doc.content_type));
+        self.write_rebuild(&metadata, vec![part]).await?;
+        Ok(())
     }
 
     pub async fn rebuild_shadow(self: &Arc<Self>, db: &LocalDb) -> DbResult<usize> {
@@ -1047,7 +1062,7 @@ impl SearchIndex {
             Box::pin(self.append_shadow_page(db, metadata, owners, batch, false, now))
         })
         .await?;
-        visit_event_documents(db, |batch, packed| {
+        visit_event_documents(db, true, |batch, packed| {
             Box::pin(self.append_shadow_page(db, metadata, owners, batch, packed, now))
         })
         .await?;
@@ -1181,7 +1196,7 @@ impl SearchIndex {
         let _operation = self.operation_gate.lock().await;
         let mut parts = Vec::with_capacity(dbs.len());
         for db in dbs {
-            parts.push(self.rebuild_part(db).await?);
+            parts.push(self.rebuild_part(db, true).await?);
         }
         let (indexed_count, pending) = self.write_rebuild(&metadata, parts).await?;
         for (db, outbox_ids) in dbs.iter().zip(pending) {
@@ -1193,9 +1208,11 @@ impl SearchIndex {
         Ok(indexed_count)
     }
 
-    async fn rebuild_part(&self, db: &LocalDb) -> DbResult<RebuildPart> {
+    async fn rebuild_part(&self, db: &LocalDb, include_packed: bool) -> DbResult<RebuildPart> {
         let mut snapshot = load_rebuild_snapshot(db).await?;
-        snapshot.documents.extend(load_event_documents(db).await?);
+        snapshot
+            .documents
+            .extend(load_event_documents(db, include_packed).await?);
         snapshot
             .documents
             .extend(self.load_thread_row_documents(db).await?);
@@ -2930,6 +2947,64 @@ macro_rules! artifacts_select {
     };
 }
 
+macro_rules! notices_select {
+    () => {
+        "SELECT n.id, 'notice', n.project_id, NULL, NULL, 'Standing notice', n.text, n.created_at
+         FROM resource_notices n"
+    };
+}
+
+macro_rules! requests_select {
+    () => {
+        "SELECT r.id, 'request',
+                COALESCE(CASE WHEN r.kind = 'fenced_command' AND json_valid(r.target)
+                              THEN json_extract(r.target, '$.project_id') END, ''),
+                NULL, NULL,
+                COALESCE((
+                    SELECT NULLIF(trim(substr(rr.rationale, 1, min(120, instr(rr.rationale || char(10), char(10)) - 1))), '')
+                    FROM request_requesters rr WHERE rr.request_id = r.id
+                    ORDER BY rr.created_at, rr.id LIMIT 1
+                ), 'Operator request'),
+                r.kind || char(10) || COALESCE(CASE WHEN r.kind = 'fenced_command' AND json_valid(r.target)
+                              THEN json_extract(r.target, '$.command') END, '')
+                    || char(10) || COALESCE((
+                        SELECT group_concat(rr.rationale, char(10) ORDER BY rr.created_at, rr.id)
+                        FROM request_requesters rr WHERE rr.request_id = r.id
+                    ), ''),
+                r.created_at
+         FROM requests r"
+    };
+}
+
+macro_rules! questions_select {
+    () => {
+        "SELECT p.id, 'question', COALESCE(j.project_id, r.project_id),
+                COALESCE(j.issue_id, r.issue_id), j.id,
+                COALESCE(json_extract(p.questions, '$[0].question'), 'Question'),
+                COALESCE((
+                    SELECT group_concat(json_extract(q.value, '$.question'), char(10))
+                    FROM json_each(p.questions) q
+                ), '') || char(10) || COALESCE((
+                    SELECT group_concat(json_extract(o.value, '$.label'), char(10))
+                    FROM json_each(p.questions) q, json_each(q.value, '$.options') o
+                ), '') || char(10) || COALESCE(p.response, ''),
+                COALESCE(p.answered_at, p.withdrawn_at, p.created_at)
+         FROM prompts p JOIN runs r ON r.id = p.run_id
+         JOIN jobs j ON j.id = COALESCE(p.job_id, r.job_id)
+         WHERE p.uri_segment IS NOT NULL AND (p.response IS NOT NULL OR p.withdrawn_at IS NOT NULL)"
+    };
+}
+
+macro_rules! threads_select {
+    () => {
+        "SELECT t.id, 'thread', t.project_id, NULL, NULL, t.name,
+                COALESCE(t.jurisdiction, '')
+                    || char(10) || COALESCE(t.definition, ''),
+                t.updated_at
+         FROM threads t"
+    };
+}
+
 macro_rules! tenets_select {
     () => {
         "SELECT t.id, 'tenet', t.project_id, NULL, NULL, t.statement,
@@ -3036,6 +3111,10 @@ fn source_query(source_table: &str) -> Option<&'static str> {
         ),
         "comments" => Some(concat!(comments_select!(), " WHERE c.id = ?1")),
         "artifacts" => Some(concat!(artifacts_select!(), " AND a.id = ?1")),
+        "resource_notices" => Some(concat!(notices_select!(), " WHERE n.id = ?1")),
+        "requests" => Some(concat!(requests_select!(), " WHERE r.id = ?1")),
+        "prompts" => Some(concat!(questions_select!(), " AND p.id = ?1")),
+        "threads" => Some(concat!(threads_select!(), " WHERE t.id = ?1")),
         "tenets" => Some(concat!(tenets_select!(), " WHERE t.id = ?1")),
         "messages" => Some(concat!(messages_select!(), " WHERE m.id = ?1")),
         _ => None,
@@ -3210,7 +3289,27 @@ struct RebuildSource {
     select: &'static str,
 }
 
-const REBUILD_SOURCES: [RebuildSource; 7] = [
+const REBUILD_SOURCES: [RebuildSource; 11] = [
+    RebuildSource {
+        table: "resource_notices",
+        bound: "WHERE n.rowid > ?1 AND n.rowid <= ?2",
+        select: notices_select!(),
+    },
+    RebuildSource {
+        table: "requests",
+        bound: "WHERE r.rowid > ?1 AND r.rowid <= ?2",
+        select: requests_select!(),
+    },
+    RebuildSource {
+        table: "prompts",
+        bound: "AND p.rowid > ?1 AND p.rowid <= ?2",
+        select: questions_select!(),
+    },
+    RebuildSource {
+        table: "threads",
+        bound: "WHERE t.rowid > ?1 AND t.rowid <= ?2",
+        select: threads_select!(),
+    },
     RebuildSource {
         table: "issues",
         bound: "WHERE i.rowid > ?1 AND i.rowid <= ?2",
@@ -3251,10 +3350,10 @@ const REBUILD_SOURCES: [RebuildSource; 7] = [
     },
 ];
 
-async fn load_event_documents(db: &LocalDb) -> DbResult<Vec<SearchDocument>> {
+async fn load_event_documents(db: &LocalDb, include_packed: bool) -> DbResult<Vec<SearchDocument>> {
     let mut documents = Vec::new();
     let mut packed = Vec::new();
-    visit_event_documents(db, |page, is_packed| {
+    visit_event_documents(db, include_packed, |page, is_packed| {
         if is_packed {
             packed.extend(page);
         } else {
@@ -3276,6 +3375,7 @@ type EventPageFuture<'a> =
 
 async fn visit_event_documents<'a>(
     db: &LocalDb,
+    include_packed: bool,
     mut visit: impl FnMut(Vec<SearchDocument>, bool) -> EventPageFuture<'a> + Send,
 ) -> DbResult<()> {
     use super::RECONSTRUCT_BATCH_ROWS;
@@ -3361,7 +3461,10 @@ async fn visit_event_documents<'a>(
             .await?;
         }
     }
-    visit_packed_event_documents(db, &deliveries, &mut visit).await
+    if include_packed {
+        visit_packed_event_documents(db, &deliveries, &mut visit).await?;
+    }
+    Ok(())
 }
 
 async fn visit_hot_event_pages<'a>(
@@ -4458,7 +4561,7 @@ mod tests {
             let db = &fixture.db;
             let event_id = &fixture.events.plain;
             let mut seen = Vec::new();
-            visit_event_documents(db, |page, is_packed| {
+            visit_event_documents(db, true, |page, is_packed| {
                 let contains_event = page.iter().any(|doc| &doc.source_id == event_id);
                 if contains_event {
                     seen.push(is_packed);

@@ -1876,6 +1876,8 @@ fn place_excerpt(place: &Place) -> Option<String> {
 }
 
 const NAMED_KINDS: &[&str] = &[
+    "question",
+    "request",
     "issue",
     "tenet",
     "post",
@@ -1935,6 +1937,10 @@ pub(super) fn address_names_kind(kind: &str, uri: &str) -> bool {
         "message" => at == R::ProjectMessage,
         "post" => at == R::Post,
         "tenet" => at == R::ProjectTenet,
+        "thread" => at == R::Thread,
+        "notice" => at == R::ProjectNotices,
+        "request" => at == R::Request,
+        "question" => matches!(at, R::NodeQuestion | R::TaskQuestion | R::ThreadQuestion),
         "thread_row" => matches!(at, R::ThreadDbRow | R::ThreadDbTable),
         "help" => at == R::Help,
         "skill" => matches!(at, R::Skill | R::ProjectSkill),
@@ -2702,6 +2708,10 @@ mod local_time_tests {
                 SearchContentType::Post => "cairn://posts/5",
                 SearchContentType::Tenet => "cairn://p/c/tenets/12",
                 SearchContentType::ThreadRow => "cairn://p/c/harness/db/notes/1",
+                SearchContentType::Notice => "cairn://p/c/notices",
+                SearchContentType::Request => "cairn://requests/12",
+                SearchContentType::Question => "cairn://p/c/40/1/builder/questions/q-1",
+                SearchContentType::Thread => "cairn://p/c/harness",
                 SearchContentType::Help => "cairn://help?kind=issue",
                 SearchContentType::File => "file:src/foo.rs?branch=main",
                 SearchContentType::Skill => "cairn://skills/testing",

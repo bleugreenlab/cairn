@@ -17,9 +17,6 @@ pub enum Coverage {
         kind: &'static str,
         parent: &'static str,
     },
-    Later {
-        why: &'static str,
-    },
     Never(Reason),
 }
 
@@ -163,15 +160,6 @@ const fn indexed(
     }
 }
 
-const fn later(class: &'static str, why: &'static str, tables: &'static [Table]) -> CatalogGroup {
-    CatalogGroup {
-        class,
-        coverage: Coverage::Later { why },
-        tables,
-        table_family: None,
-    }
-}
-
 const fn never(class: &'static str, reason: Reason, tables: &'static [Table]) -> CatalogGroup {
     CatalogGroup {
         class,
@@ -224,81 +212,37 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             ],
         )
     },
-    later(
-        "Questions to the operator and answers",
-        "a `question` kind",
-        &[t("prompts", "One row per question a thread or job asks the operator, with its questions, answer and any withdrawal; written by the authorization prompts code when a question is asked, answered or withdrawn.").secs()],
+    indexed("Questions to the operator and answers", "question", &[t("prompts", "One row per question a thread or job asks the operator, with its questions, answer and any withdrawal; written by the authorization prompts code when a question is asked, answered or withdrawn.").secs()],
     ),
-    later(
-        "Thread eras and compaction overviews",
-        "an `era` kind",
-        &[t("thread_eras", "One row per era of a thread's history, a span between compactions with its summary and summary status; written by thread compaction when a history is compacted and by the era worker when a summary is generated.").secs().units(&[("summarized_at", TimeUnit::Milliseconds)]), t("thread_compaction_entries", "One row per entry of a thread's compaction generation, a summarised block of its history with its source kind, overview and turn range; written by threads/compaction.rs persist_generation when a thread is compacted.")],
+    never("Thread eras and compaction overviews", Reason::Derived, &[t("thread_eras", "One row per era of a thread's history, a span between compactions with its summary and summary status; written by thread compaction when a history is compacted and by the era worker when a summary is generated.").secs().units(&[("summarized_at", TimeUnit::Milliseconds)]), t("thread_compaction_entries", "One row per entry of a thread's compaction generation, a summarised block of its history with its source kind, overview and turn range; written by threads/compaction.rs persist_generation when a thread is compacted.")],
     ),
-    later(
-        "Threads",
-        "a `thread` kind for name and jurisdiction",
-        &[t("threads", "One row per thread, a named durable agent home inside a project with its status, attention and parent; written when a thread is created or its status or attention changes.").secs().rows("cairn://p/PROJECT/NAME")],
+    indexed("Threads", "thread", &[t("threads", "One row per thread, a named durable agent home inside a project with its status, attention and parent; written when a thread is created or its status or attention changes.").secs().rows("cairn://p/PROJECT/NAME")],
     ),
-    later("Buckets", "a `bucket` kind for bucket names", &[t("buckets", "One row per thread-owned bucket, a named and size-capped store of files with its retention, sensitivity and owner; written by operator_requests create_bucket when a bucket request is approved and by buckets/delete.rs when a bucket is deleted.").ms().rows("cairn://p/PROJECT/THREAD/buckets/NAME")]),
-    later(
-        "Operator run requests",
-        "a rendering for the JSON report",
-        &[t("requests", "One row per operator request, an ask a thread files for the operator to act on such as a fenced command or setting change, with its kind, state and attempt; written by cairn-db requests storage when a request is filed or recomputed.").secs(), t("request_requesters", "One row per requester on an operator request, recording who asked, from which run and why; written by cairn-db requests storage when a requester files, joins or withdraws from a request.").secs(), t("request_report_receipts", "One row per report recorded against a request attempt, with the attempt, its claim and the report JSON; written by cairn-db requests storage when a consumer or pre-dispatch report is recorded.").secs()],
+    never("Buckets", Reason::Bookkeeping, &[t("buckets", "One row per thread-owned bucket, a named and size-capped store of files with its retention, sensitivity and owner; written by operator_requests create_bucket when a bucket request is approved and by buckets/delete.rs when a bucket is deleted.").ms().rows("cairn://p/PROJECT/THREAD/buckets/NAME")]),
+    indexed("Operator run requests", "request", &[t("requests", "One row per operator request, an ask a thread files for the operator to act on such as a fenced command or setting change, with its kind, state and attempt; written by cairn-db requests storage when a request is filed or recomputed.").secs(), t("request_requesters", "One row per requester on an operator request, recording who asked, from which run and why; written by cairn-db requests storage when a requester files, joins or withdraws from a request.").secs()],
     ),
-    later(
-        "Permission asks and decisions",
-        "a design for tool-input JSON, shared with chat tool inputs",
-        &[t("permission_requests", "One row per tool permission request a running agent raises for operator approval, with the tool name, input, status and response; written by the authorization permission code when a tool needs approval and when it is answered.").secs()],
+    never("Run request report receipts", Reason::Noise, &[t("request_report_receipts", "One row per report recorded against a request attempt, with the attempt, its claim and the report JSON; written by cairn-db requests storage when a consumer or pre-dispatch report is recorded.").secs()]),
+    never("Permission asks and decisions", Reason::Derived, &[t("permission_requests", "One row per tool permission request a running agent raises for operator approval, with the tool name, input, status and response; written by the authorization permission code when a tool needs approval and when it is answered.").secs()],
     ),
-    later(
-        "Check observations and failures",
-        "deduplication by failure signature; one row per test per run",
-        &[t("check_result_observations", "One row per recorded check result, a check run at a commit with its verdict, phase timings and executor facts; written when a check run settles and its verdict is recorded.").ms().rows("cairn://p/PROJECT/check-observations/N"), t("check_test_results", "One row per test within a recorded check observation, with its status, duration and failure excerpt; written with its observation when a check run settles.")],
+    never("Check observations and failures", Reason::Noise, &[t("check_result_observations", "One row per recorded check result, a check run at a commit with its verdict, phase timings and executor facts; written when a check run settles and its verdict is recorded.").ms().rows("cairn://p/PROJECT/check-observations/N"), t("check_test_results", "One row per test within a recorded check observation, with its status, duration and failure excerpt; written with its observation when a check run settles.")],
     ),
-    later(
-        "Main-incident evidence",
-        "checking whether each body is already an issue comment",
-        &[t("main_incident_evidence", "One row per piece of evidence from a failed main-branch check, with its fingerprint, draft and the issue it was filed to; written by execution/main_incidents_store.rs when main check failures are ingested and filed.").secs()],
+    never("Main-incident evidence", Reason::Derived, &[t("main_incident_evidence", "One row per piece of evidence from a failed main-branch check, with its fingerprint, draft and the issue it was filed to; written by execution/main_incidents_store.rs when main check failures are ingested and filed.").secs()],
     ),
-    later(
-        "Route decision feedback",
-        "a small kind for operator notes",
-        &[t("route_decision_feedback", "One row per routing decision that sent or refused a message or wake to a thread, with its outcome and any later operator label or engagement; written by cairn-db route_feedback as decisions are swept and labelled.").secs()],
+    never("Route decision feedback", Reason::Bookkeeping, &[t("route_decision_feedback", "One row per routing decision that sent or refused a message or wake to a thread, with its outcome and any later operator label or engagement; written by cairn-db route_feedback as decisions are swept and labelled.").secs()],
     ),
-    later(
-        "Wake reasons",
-        "a small kind; a handful of rows",
-        &[t("wake_measures", "One row per one-shot measure a thread schedules, a read-only query run at its due_at with the result woken to the thread, with its state and outcome; written by orchestrator/wakes/measures.rs when created and when fired.").secs(), t("wake_schedules", "One row per recurring wake schedule a thread owns, firing every every_ms after its anchor, with its active or muted state; written by cairn-attention wakes/schedules.rs when a schedule is created, muted or fired.").secs(), t("wake_conditions", "One row per wake condition a thread owns, a read-only query checked on changes with its last outcome and fire edge; written by cairn-attention wakes/conditions.rs when a condition is created, evaluated, fired or deleted.").secs()],
+    never("Wake reasons", Reason::Bookkeeping, &[t("wake_measures", "One row per one-shot measure a thread schedules, a read-only query run at its due_at with the result woken to the thread, with its state and outcome; written by orchestrator/wakes/measures.rs when created and when fired.").secs(), t("wake_schedules", "One row per recurring wake schedule a thread owns, firing every every_ms after its anchor, with its active or muted state; written by cairn-attention wakes/schedules.rs when a schedule is created, muted or fired.").secs(), t("wake_conditions", "One row per wake condition a thread owns, a read-only query checked on changes with its last outcome and fire edge; written by cairn-attention wakes/conditions.rs when a condition is created, evaluated, fired or deleted.").secs()],
     ),
-    later(
-        "REPL exchanges",
-        "a design shared with chat tool inputs",
-        &[t("repl_exchanges", "One row per send to a REPL session, with its code, status, value, output and duration; written pending by execution/repl/store.rs when a send is submitted and settled in place when it finishes.").ms()],
+    never("REPL exchanges", Reason::Noise, &[t("repl_exchanges", "One row per send to a REPL session, with its code, status, value, output and duration; written pending by execution/repl/store.rs when a send is submitted and settled in place when it finishes.").ms()],
     ),
-    later(
-        "Inbound channel text",
-        "a visibility rule for external channels",
-        &[t("channel_inbound", "One row per inbound message from an external channel such as iMessage, with its sender, text, rejection reason and acknowledgement; written by the channel ledger when a provider message is inserted and when a reply acknowledges it.").time(TimeUnit::Mixed)],
+    never("Inbound channel text", Reason::Secret, &[t("channel_inbound", "One row per inbound message from an external channel such as iMessage, with its sender, text, rejection reason and acknowledgement; written by the channel ledger when a provider message is inserted and when a reply acknowledges it.").time(TimeUnit::Mixed)],
     ),
-    later(
-        "Operator messages",
-        "rows; the table is unused",
-        &[t("operator_messages", "One row per message an agent or job sends to the operator, with its headline link and seen and answered state; written by cairn-core operator/messages.rs when a message is inserted, seen or answered.").secs()],
+    never("Operator messages", Reason::Bookkeeping, &[t("operator_messages", "One row per message an agent or job sends to the operator, with its headline link and seen and answered state; written by cairn-core operator/messages.rs when a message is inserted, seen or answered.").secs()],
     ),
-    later(
-        "Inference draft rationale",
-        "a small kind",
-        &[t("inference_draft_summaries", "One row per draft revision of an inference profile generation, the snapshot the operator is shown to approve, with the agent's one-line rationale; written by orchestrator/inference_generate/summary.rs when a revision is recorded.").ms()],
+    never("Inference draft rationale", Reason::Derived, &[t("inference_draft_summaries", "One row per draft revision of an inference profile generation, the snapshot the operator is shown to approve, with the agent's one-line rationale; written by orchestrator/inference_generate/summary.rs when a revision is recorded.").ms()],
     ),
-    later(
-        "Attachments and images",
-        "captions or OCR; file names alone are thin",
-        &[t("attachments", "One row per attachment, a file or image stored for an issue or thread with its media type, size and content hash and any retirement or removal; written by cairn-core-base attachments.rs when a file is stored, retired or removed.").secs(), t("image_refs", "One row per image reference on a project issue, keyed by ordinal and content hash; written by the project import in cairn-core-base projects/migrate.rs, the only writer found under src-tauri.").secs()],
+    never("Attachments and images", Reason::Derived, &[t("attachments", "One row per attachment, a file or image stored for an issue or thread with its media type, size and content hash and any retirement or removal; written by cairn-core-base attachments.rs when a file is stored, retired or removed.").secs(), t("image_refs", "One row per image reference on a project issue, keyed by ordinal and content hash; written by the project import in cairn-core-base projects/migrate.rs, the only writer found under src-tauri.").secs()],
     ),
-    later(
-        "Resource notices",
-        "a small kind for authored standing notices",
-        &[t("resource_notices", "One row per resource notice, a short note a project or thread leaves on a resource for readers, with its author, refs and shown count; written by cairn-core resource_notices set when a notice is posted or replaced.").secs().units(&[("expires", TimeUnit::Text)])],
+    indexed("Resource notices", "notice", &[t("resource_notices", "One row per resource notice, a short note a project or thread leaves on a resource for readers, with its author, refs and shown count; written by cairn-core resource_notices set when a notice is posted or replaced.").secs().units(&[("expires", TimeUnit::Text)])],
     ),
     never("Tenet revisions", Reason::Derived, &[t("tenet_revisions", "One row per revision of a tenet, holding its statement, rationale, state and any operator verdict on a proposed rewording; written by the tenets module when a thread proposes or amends a tenet and when the operator answers it.").secs().rows("cairn://p/PROJECT/tenets/N")]),
     never(

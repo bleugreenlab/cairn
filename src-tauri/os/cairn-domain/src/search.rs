@@ -16,6 +16,10 @@ pub enum SearchContentType {
     Tenet,
     #[serde(rename = "thread_row")]
     ThreadRow,
+    Thread,
+    Question,
+    Request,
+    Notice,
     Help,
     File,
     Skill,
@@ -29,7 +33,7 @@ pub enum SearchContentType {
 }
 
 impl SearchContentType {
-    pub const ALL: [SearchContentType; 18] = [
+    pub const ALL: [SearchContentType; 22] = [
         SearchContentType::Issue,
         SearchContentType::Comment,
         SearchContentType::Artifact,
@@ -39,6 +43,10 @@ impl SearchContentType {
         SearchContentType::PostComment,
         SearchContentType::Tenet,
         SearchContentType::ThreadRow,
+        SearchContentType::Thread,
+        SearchContentType::Question,
+        SearchContentType::Request,
+        SearchContentType::Notice,
         SearchContentType::Help,
         SearchContentType::File,
         SearchContentType::Skill,
@@ -80,6 +88,10 @@ impl SearchContentType {
             SearchContentType::Post => "post",
             SearchContentType::Tenet => "tenet",
             SearchContentType::ThreadRow => "thread_row",
+            SearchContentType::Thread => "thread",
+            SearchContentType::Question => "question",
+            SearchContentType::Request => "request",
+            SearchContentType::Notice => "notice",
             SearchContentType::Help => "help",
             SearchContentType::File => "file",
             SearchContentType::Skill => "skill",
@@ -112,6 +124,10 @@ impl std::fmt::Display for SearchContentType {
             SearchContentType::PostComment => write!(f, "post_comment"),
             SearchContentType::Tenet => write!(f, "tenet"),
             SearchContentType::ThreadRow => write!(f, "thread_row"),
+            SearchContentType::Thread => write!(f, "thread"),
+            SearchContentType::Question => write!(f, "question"),
+            SearchContentType::Request => write!(f, "request"),
+            SearchContentType::Notice => write!(f, "notice"),
             SearchContentType::Help => write!(f, "help"),
             SearchContentType::File => write!(f, "file"),
             SearchContentType::Skill => write!(f, "skill"),
@@ -139,6 +155,10 @@ impl std::str::FromStr for SearchContentType {
             "post_comment" => Ok(SearchContentType::PostComment),
             "tenet" => Ok(SearchContentType::Tenet),
             "thread_row" => Ok(SearchContentType::ThreadRow),
+            "thread" => Ok(SearchContentType::Thread),
+            "question" => Ok(SearchContentType::Question),
+            "request" => Ok(SearchContentType::Request),
+            "notice" => Ok(SearchContentType::Notice),
             "help" => Ok(SearchContentType::Help),
             "file" => Ok(SearchContentType::File),
             "skill" => Ok(SearchContentType::Skill),

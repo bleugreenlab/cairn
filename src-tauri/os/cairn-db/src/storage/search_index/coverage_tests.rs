@@ -430,7 +430,8 @@ async fn every_document_time_is_seconds_and_a_far_future_one_is_refused() {
                VALUES ('art', 'job-c', 'plan', '{\"content\":\"x\"}', 1796000000, 1796000000);
              INSERT INTO comments(id, issue_id, content, source, created_at, seq)
                VALUES ('c-1', 'issue-c', 'a comment', 'user', 1796000000, 1);
-             UPDATE issues SET created_at = 1796000000;",
+             UPDATE issues SET created_at = 1796000000;
+             UPDATE threads SET updated_at = 1796000000;",
         )
         .await
         .unwrap();

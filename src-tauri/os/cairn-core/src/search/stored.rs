@@ -367,7 +367,7 @@ async fn current_documents(
     let mut by_key: Vec<(String, String)> = Vec::new();
     let mut by_address: Vec<(String, Vec<DocumentAddress>)> = Vec::new();
     for row in rows.iter().filter(|row| row.kind != "web") {
-        match resolver.locate(&row.uri).await? {
+        match resolver.locate(&row.kind, &row.uri).await? {
             Located::Key(key) => by_key.push((row.uri.clone(), key)),
             Located::At(addresses) => by_address.push((row.uri.clone(), addresses)),
         }
@@ -412,9 +412,35 @@ struct Resolver<'a> {
 }
 
 impl Resolver<'_> {
-    async fn locate(&mut self, uri: &str) -> Result<Located, String> {
+    async fn locate(&mut self, kind: &str, uri: &str) -> Result<Located, String> {
         use crate::models::SearchContentType;
         let Some(rest) = uri.strip_prefix("cairn://p/") else {
+            if kind == "notice" {
+                return self
+                    .record(
+                        SearchContentType::Notice,
+                        "SELECT id FROM resource_notices WHERE resource_uri = ?1
+                          ORDER BY created_at DESC LIMIT 1",
+                        Value::Text(uri.to_string()),
+                    )
+                    .await;
+            }
+            if let Some(CairnResource::Request { id }) = cairn_uri::parse_uri(uri) {
+                return match id.parse::<i64>() {
+                    Ok(number) => {
+                        self.record(
+                            SearchContentType::Request,
+                            "SELECT id FROM requests WHERE number = ?1",
+                            Value::Integer(number),
+                        )
+                        .await
+                    }
+                    Err(_) => Ok(Located::Key(cairn_db::storage::source_key(
+                        &SearchContentType::Request,
+                        &id,
+                    ))),
+                };
+            }
             return Ok(match cairn_uri::parse_uri(uri) {
                 Some(CairnResource::Post { id }) => Located::Key(cairn_db::storage::source_key(
                     &SearchContentType::Post,
@@ -472,6 +498,23 @@ impl Resolver<'_> {
             uri_tail: tail.to_string(),
         });
         Ok(Located::At(out))
+    }
+
+    async fn record(
+        &self,
+        content_type: crate::models::SearchContentType,
+        sql: &'static str,
+        value: Value,
+    ) -> Result<Located, String> {
+        let id = self
+            .db
+            .query_opt(sql, vec![value], |row| row.text(0))
+            .await
+            .map_err(|error| format!("Failed to resolve a kept result: {error}"))?;
+        Ok(match id {
+            Some(id) => Located::Key(cairn_db::storage::source_key(&content_type, &id)),
+            None => Located::At(Vec::new()),
+        })
     }
 
     async fn project(&mut self, key: &str) -> Result<Option<String>, String> {
@@ -810,6 +853,71 @@ mod tests {
             *rank < 0,
             "a section place ranks apart from the records: {rank}"
         );
+    }
+
+    #[tokio::test]
+    async fn kept_requests_and_notices_are_still_found() {
+        let config = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(config.path().join("stored-text.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            r#"INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+               INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+                 VALUES ('pa', 'w', 'A', 'a', '/tmp/a', 1, 1);
+               INSERT INTO request_cohorts(id, workspace_id, kind, state, created_at, updated_at)
+                 VALUES ('cohort', 'w', 'fenced_command', 'open', 10, 10);
+               INSERT INTO requests(id, workspace_id, kind, target, target_identity, cohort_id, state,
+                                    created_at, updated_at, number)
+                 VALUES ('request', 'w', 'fenced_command', '{"project_id":"pa","command":"echo quill"}',
+                         'fixture', 'cohort', 'open', 10, 10, 41);
+               INSERT INTO resource_notices(id, project_id, resource_uri, author, text, created_at)
+                 VALUES ('n-machine', 'pa', 'cairn://executors/bench', 'operator', 'quill bench', 10),
+                        ('n-rebase', 'pa', 'cairn://p/a/7/1/builder/rebase', 'operator', 'quill one', 11),
+                        ('n-pattern', 'pa', 'cairn://p/a/*/*/*/rebase', 'operator', 'quill all', 12);"#,
+        )
+        .await
+        .unwrap();
+        let index = Arc::new(SearchIndex::open_or_create(config.path().join("index")).unwrap());
+        index.rebuild(&db).await.unwrap();
+        let db = Arc::new(db);
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(db.clone(), index.clone())),
+            Arc::new(TestServicesBuilder::new().build()),
+            config.path().to_path_buf(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        orch.search_records().reserved(&db).await;
+        super::super::resource::page(
+            &orch,
+            &request("run-1"),
+            &CairnResource::ProjectSearch {
+                project: "a".to_string(),
+            },
+            &params("q=quill"),
+        )
+        .await
+        .unwrap();
+        let id = eventually(&db, "SELECT id FROM search_reads", |row| row.i64(0)).await[0];
+        let kept = page(
+            &orch,
+            &request("run-1"),
+            &CairnResource::StoredSearch { id },
+            &params(""),
+        )
+        .await
+        .unwrap()
+        .body;
+        for uri in [
+            "cairn://requests/41",
+            "cairn://executors/bench",
+            "cairn://p/a/7/1/builder/rebase",
+            "cairn://p/a/notices",
+        ] {
+            assert!(kept.contains(uri), "{uri}: {kept}");
+        }
+        assert!(!kept.contains("(gone"), "{kept}");
     }
 
     #[tokio::test]

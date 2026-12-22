@@ -175,7 +175,12 @@ fn build_uri(
             },
             None => issue_or_project(),
         },
-        SearchContentType::Tenet | SearchContentType::ThreadRow => build_project_uri(project_key),
+        SearchContentType::Tenet | SearchContentType::ThreadRow | SearchContentType::Thread => {
+            build_project_uri(project_key)
+        }
+        SearchContentType::Notice => build_project_uri(project_key),
+        SearchContentType::Request => "cairn://requests".to_string(),
+        SearchContentType::Question => issue_or_project(),
         SearchContentType::Help => "cairn://help".to_string(),
         SearchContentType::DbTable => "cairn://db".to_string(),
         SearchContentType::File

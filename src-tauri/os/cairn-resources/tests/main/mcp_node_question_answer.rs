@@ -61,6 +61,105 @@ async fn insert_thread_question_fixture(db: &LocalDb) {
 }
 
 #[tokio::test]
+async fn stored_text_search_hits_open_their_resources() {
+    use crate::callback_fixtures::read_resource;
+
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    insert_thread_question_fixture(&db).await;
+    let orch = orchestrator(&temp, db.clone());
+    db.execute_script(
+        r#"UPDATE prompts SET response = '[{"index":0,"answer":"Resolventword"}]',
+                              answered_at = 2 WHERE id = 'prompt-t1';
+           UPDATE threads SET jurisdiction = 'Jurisdictionword' WHERE id = 'thread-1';
+           INSERT INTO request_cohorts(id, workspace_id, kind, state, created_at, updated_at)
+             VALUES ('search-cohort', 'default', 'rebuild', 'open', 2, 2);
+           INSERT INTO requests(id, workspace_id, kind, target_identity, cohort_id, state, created_at, updated_at, number)
+             VALUES ('search-request', 'default', 'rebuild', 'fixture', 'search-cohort', 'open', 2, 2, 701);
+           INSERT INTO request_cohort_members(cohort_id, request_id) VALUES ('search-cohort', 'search-request');
+           INSERT INTO request_requesters(id, request_id, origin_uri, run_id, principal_json, wake_destination,
+                                          rationale, requirements_json, normalized_target_json, filing_key, active,
+                                          created_at, owner_uri)
+             VALUES ('search-requester', 'search-request', 'cairn://p/tqt/design', 'run-t1',
+                     '{"kind":"agent","node":"cairn://p/tqt/design","run_id":"run-t1"}',
+                     'cairn://p/tqt/design', 'Rationaleword', '{"commits":[]}', 'null',
+                     'fixture', 1, 2, 'cairn://p/tqt/design');
+           INSERT INTO resource_notices(id, project_id, resource_uri, author, text, created_at)
+             SELECT 'search-notice', id, 'cairn://p/tqt/design', 'operator', 'Noticeword', 2
+               FROM projects WHERE key = 'tqt';
+           INSERT INTO resource_notices(id, project_id, resource_uri, author, text, created_at)
+             SELECT 'search-pattern', id, 'cairn://p/tqt/*/*/*/rebase', 'operator', 'Patternword', 2
+               FROM projects WHERE key = 'tqt';
+           INSERT INTO resource_notices(id, project_id, resource_uri, author, text, created_at)
+             SELECT 'search-machine', id, 'cairn://executors/local', 'operator', 'Machineword', 2
+               FROM projects WHERE key = 'tqt';"#,
+    )
+    .await
+    .unwrap();
+    orch.db.search_index().apply_pending(&db).await.unwrap();
+
+    for (word, kind, uri, readable_text) in [
+        (
+            "Resolventword",
+            "question",
+            "cairn://p/tqt/design/questions/q-1",
+            "Resolventword",
+        ),
+        (
+            "Jurisdictionword",
+            "thread",
+            "cairn://p/tqt/design",
+            "Jurisdictionword",
+        ),
+        (
+            "Rationaleword",
+            "request",
+            "cairn://requests/701",
+            "Rationaleword",
+        ),
+        (
+            "Noticeword",
+            "notice",
+            "cairn://p/tqt/notices",
+            "Noticeword",
+        ),
+        (
+            "Patternword",
+            "notice",
+            "cairn://p/tqt/notices",
+            "Patternword",
+        ),
+        (
+            "Machineword",
+            "notice",
+            "cairn://executors/local",
+            "Machineword",
+        ),
+    ] {
+        let result = read_resource(&orch, format!("cairn://search?q={word}&kind={kind}")).await;
+        assert!(result.contains(uri), "{kind} must link to {uri}: {result}");
+        let read = read_resource(&orch, uri).await;
+        assert!(
+            read.contains(readable_text),
+            "{uri} must render {readable_text}: {read}"
+        );
+    }
+
+    for (word, titled) in [("Rationaleword", true), ("rebuild", false)] {
+        let result = read_resource(
+            &orch,
+            format!("cairn://search?q={word}&kind=request&in=title"),
+        )
+        .await;
+        assert_eq!(
+            result.contains("cairn://requests/701"),
+            titled,
+            "a request is titled by its rationale, not its kind: {result}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_thread_answering_its_question_records_the_canonical_thread_actor() {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
