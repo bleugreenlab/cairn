@@ -176,6 +176,11 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("thread_headlines", "threads"),
     owned("thread_grant_writes", "threads"),
     owned("thread_objects", "threads"),
+    owned_by(
+        "thread_object_drops",
+        "projects::thread_objects::drop_retired",
+        "a row leaves when its object is dropped, right after the project sweep or at the next boot",
+    ),
     keep("merge_requests", SKELETON),
     keep(
         "executions",
@@ -840,6 +845,10 @@ pub fn retention_for(table: &str) -> Option<&'static TableRetention> {
         .iter()
         .find(|entry| entry.table == table)
         .or_else(|| is_thread_namespace(table).then_some(&THREAD_NAMESPACE_RETENTION))
+}
+
+pub fn thread_object_name(n: i64) -> String {
+    format!("thread_obj_{n}")
 }
 
 pub fn is_thread_namespace(name: &str) -> bool {

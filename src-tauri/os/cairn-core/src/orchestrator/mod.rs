@@ -2949,6 +2949,21 @@ impl Orchestrator {
         cairn_common::task::spawn(async move { integrity_sweep::run(&db, &fleet, shutdown).await });
     }
 
+    pub fn spawn_thread_object_drops(&self) {
+        let db = self.db.local.clone();
+        cairn_common::task::spawn(async move {
+            match cairn_core_base::projects::thread_objects::drop_retired(&db).await {
+                Ok(0) => {}
+                Ok(dropped) => {
+                    log::info!("dropped {dropped} thread objects of deleted projects");
+                }
+                Err(error) => {
+                    log::warn!("thread objects of deleted projects are still owed a drop: {error}")
+                }
+            }
+        });
+    }
+
     pub fn spawn_attention_retirement_backfill(&self) {
         let db = self.db.local.clone();
         cairn_common::task::spawn(async move {

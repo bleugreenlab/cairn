@@ -3,3 +3,4 @@ pub mod export;
 pub mod migrate;
 pub mod ownership;
 pub mod remote;
+pub mod thread_objects;

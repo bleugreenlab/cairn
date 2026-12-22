@@ -665,6 +665,39 @@ async fn refuse_unknown_schema(db: &LocalDb) -> Result<(), ReclaimError> {
     )))
 }
 
+pub struct RowAddress {
+    pub column: String,
+    pub alias: bool,
+}
+
+impl RowAddress {
+    pub fn of(columns: &[(String, String, i64)]) -> Option<Self> {
+        let keys: Vec<&(String, String, i64)> =
+            columns.iter().filter(|(_, _, pk)| *pk > 0).collect();
+        let key = keys
+            .first()
+            .filter(|key| keys.len() == 1 && key.1.eq_ignore_ascii_case("INTEGER"));
+        let column = ["rowid", "_rowid_", "oid"]
+            .into_iter()
+            .find(|candidate| {
+                !columns
+                    .iter()
+                    .any(|(name, _, _)| name.eq_ignore_ascii_case(candidate))
+            })
+            .map(str::to_owned)
+            .or_else(|| key.map(|key| quote(&key.0)))?;
+        Some(Self {
+            column,
+            alias: key.is_some(),
+        })
+    }
+}
+
+pub fn raise_sequence_sql(table: &str, seq: i64) -> String {
+    let name = format!("{AUTOINCREMENT_SEQUENCE_PREFIX}{table}").replace('\'', "''");
+    format!("SELECT setval('{name}', {seq})")
+}
+
 struct TableShape {
     name: String,
     columns: Vec<String>,
@@ -687,24 +720,13 @@ impl TableShape {
                 ))
             })
             .await?;
-        let keys: Vec<&(String, String, i64)> =
-            columns.iter().filter(|(_, _, pk)| *pk > 0).collect();
-        let key = keys
-            .first()
-            .filter(|key| keys.len() == 1 && key.1.eq_ignore_ascii_case("INTEGER"));
-        let rowid_alias = key.is_some();
         if columns.is_empty() {
             return Err(DbError::internal(format!("table {table} has no columns")));
         }
-        let rowid_column = ["rowid", "_rowid_", "oid"]
-            .into_iter()
-            .find(|candidate| {
-                !columns
-                    .iter()
-                    .any(|(name, _, _)| name.eq_ignore_ascii_case(candidate))
-            })
-            .map(str::to_owned)
-            .or_else(|| key.map(|key| quote(&key.0)))
+        let RowAddress {
+            column: rowid_column,
+            alias: rowid_alias,
+        } = RowAddress::of(&columns)
             .ok_or_else(|| DbError::internal(format!("table {table} has no addressable rowid")))?;
         Ok(Self {
             name: table.to_string(),
@@ -877,11 +899,8 @@ async fn raise_sequences(
         }
         // WHY: on the pinned engine sqlite_sequence only mirrors the implicit sequence
         // and would be overwritten, so the counter is raised with setval.
-        let name = format!("{AUTOINCREMENT_SEQUENCE_PREFIX}{table}").replace('\'', "''");
         let conn = writer.get(dest).await?;
-        let mut rows = conn
-            .query(format!("SELECT setval('{name}', {seq})"), ())
-            .await?;
+        let mut rows = conn.query(raise_sequence_sql(&table, seq), ()).await?;
         while rows.next().await?.is_some() {}
         drop(rows);
         raised.push((table, seq));

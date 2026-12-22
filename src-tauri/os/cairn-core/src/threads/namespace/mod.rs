@@ -5,6 +5,8 @@ mod catalog;
 #[cfg(test)]
 mod corpus;
 mod insert_expand;
+#[cfg(all(test, feature = "test-utils"))]
+mod replay;
 mod resolve;
 #[cfg(all(test, feature = "test-utils"))]
 mod tests;
@@ -49,7 +51,7 @@ struct Object {
 
 impl Object {
     fn physical_name(&self) -> String {
-        format!("thread_obj_{}", self.n)
+        cairn_db::storage::retention::thread_object_name(self.n)
     }
 }
 

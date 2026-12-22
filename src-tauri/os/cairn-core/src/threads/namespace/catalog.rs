@@ -96,7 +96,7 @@ fn project(columns: &[&str], rows: Rows) -> DbResult<Select> {
     })
 }
 
-fn parse_one(sql: &str) -> DbResult<Cmd> {
+pub(super) fn parse_one(sql: &str) -> DbResult<Cmd> {
     let mut parser = Parser::new(sql.as_bytes());
     let cmd = parser
         .next_cmd()
@@ -237,7 +237,7 @@ pub(super) async fn schema(
     project(SCHEMA, out)
 }
 
-fn check_rendered_header(cmd: &Cmd, object: &Object, table: &Object) -> DbResult<()> {
+pub(super) fn check_rendered_header(cmd: &Cmd, object: &Object, table: &Object) -> DbResult<()> {
     let (kind, name, attached_to) = match cmd {
         Cmd::Stmt(Stmt::CreateTable { tbl_name, .. }) => (ObjectKind::Table, tbl_name, None),
         Cmd::Stmt(Stmt::CreateView { view_name, .. }) => (ObjectKind::View, view_name, None),

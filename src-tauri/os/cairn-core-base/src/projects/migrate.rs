@@ -519,58 +519,69 @@ pub async fn sweep_project_with_route(
     let project_key = project_key.map(cairn_uri::canonical_project);
     let device_id = device_id.to_string();
     let now = chrono::Utc::now().timestamp();
-    db.write(|conn| {
-        let project_id = project_id.clone();
-        let project_key = project_key.clone();
-        let device_id = device_id.clone();
-        Box::pin(async move {
-            let mut rows = conn
-                .query(
-                    "SELECT id FROM issues WHERE project_id=?1",
-                    (project_id.as_str(),),
-                )
-                .await?;
-            let mut issues = Vec::new();
-            while let Some(row) = rows.next().await? {
-                issues.push(row.text(0)?);
-            }
-            drop(rows);
-            let mut released = 0;
-            for id in issues {
-                released += crate::issues::endorsement::release_for_issue(
-                    conn, &id, "deleted", now, &device_id,
-                )
-                .await?;
-            }
-            let mut rows = conn
-                .query(
-                    "SELECT id FROM threads WHERE project_id=?1",
-                    (project_id.as_str(),),
-                )
-                .await?;
-            let mut threads = Vec::new();
-            while let Some(row) = rows.next().await? {
-                threads.push(row.text(0)?);
-            }
-            drop(rows);
-            for id in threads {
-                released += crate::issues::endorsement::release_for_thread(
-                    conn,
-                    &id,
-                    "thread_deleted",
-                    now,
-                    &device_id,
-                )
-                .await?;
-            }
-            if let Some(project_key) = project_key.as_deref() {
-                sweep_channel_surfaces(conn, project_key).await?;
-            }
-            sweep_project_rows(conn, project_id.as_str()).await?;
-            Ok(released > 0)
+    let released = db
+        .write(|conn| {
+            let project_id = project_id.clone();
+            let project_key = project_key.clone();
+            let device_id = device_id.clone();
+            Box::pin(async move {
+                sweep_project(conn, &project_id, project_key.as_deref(), &device_id, now).await
+            })
         })
-    })
-    .await
+        .await?;
+    if let Err(error) = super::thread_objects::drop_retired(db).await {
+        log::warn!(
+            "project {project_id} is deleted, but its threads' tables could not be dropped yet; the next boot retries: {error}"
+        );
+    }
+    Ok(released)
+}
+
+async fn sweep_project(
+    conn: &cairn_db::storage::TrackedConnection,
+    project_id: &str,
+    project_key: Option<&str>,
+    device_id: &str,
+    now: i64,
+) -> Result<bool, DbError> {
+    let mut rows = conn
+        .query("SELECT id FROM issues WHERE project_id=?1", (project_id,))
+        .await?;
+    let mut issues = Vec::new();
+    while let Some(row) = rows.next().await? {
+        issues.push(row.text(0)?);
+    }
+    drop(rows);
+    let mut released = 0;
+    for id in issues {
+        released +=
+            crate::issues::endorsement::release_for_issue(conn, &id, "deleted", now, device_id)
+                .await?;
+    }
+    let mut rows = conn
+        .query("SELECT id FROM threads WHERE project_id=?1", (project_id,))
+        .await?;
+    let mut threads = Vec::new();
+    while let Some(row) = rows.next().await? {
+        threads.push(row.text(0)?);
+    }
+    drop(rows);
+    for id in threads {
+        released += crate::issues::endorsement::release_for_thread(
+            conn,
+            &id,
+            "thread_deleted",
+            now,
+            device_id,
+        )
+        .await?;
+    }
+    if let Some(project_key) = project_key {
+        sweep_channel_surfaces(conn, project_key).await?;
+    }
+    super::thread_objects::retire(conn, project_id).await?;
+    sweep_project_rows(conn, project_id).await?;
+    Ok(released > 0)
 }
 
 async fn sweep_project_rows(
@@ -1070,7 +1081,223 @@ pub(super) mod tests {
             .into_iter()
             .map(|key| (key.child, key.parent))
             .collect();
-        crate::projects::ownership::project_owned(&columns, &references)
+        let runtime: Vec<String> = columns
+            .keys()
+            .filter(|table| crate::storage::retention::is_thread_namespace(table))
+            .cloned()
+            .collect();
+        let mut owned = crate::projects::ownership::project_owned(&columns, &references);
+        owned.extend(runtime);
+        owned
+    }
+
+    pub(in crate::projects) async fn registered_thread_tables(db: &LocalDb) -> HashSet<String> {
+        db.read(|conn| {
+            Box::pin(async move {
+                let mut projects = Vec::new();
+                let mut rows = conn.query("SELECT id FROM projects", ()).await?;
+                while let Some(row) = rows.next().await? {
+                    projects.push(row.text(0)?);
+                }
+                drop(rows);
+                let mut tables = HashSet::new();
+                for project in projects {
+                    let objects =
+                        crate::projects::thread_objects::inventory(conn, &project).await?;
+                    tables.extend(
+                        objects
+                            .iter()
+                            .filter(|object| object.kind == "table")
+                            .map(|object| crate::storage::retention::thread_object_name(object.n)),
+                    );
+                }
+                Ok(tables)
+            })
+        })
+        .await
+        .unwrap()
+    }
+
+    pub(in crate::projects) async fn seed_thread_objects(db: &LocalDb) {
+        db.execute_batch(
+            "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('project-kept', 'ws-delete', 'Kept', 'KEPT', '/tmp/kept', 1, 1);
+             INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES ('thread-kept', 'project-kept', 'thread', 1, 1);
+             INSERT INTO thread_objects(n, thread_id, kind, name, of_table) VALUES
+               (1, 'thread-delete', 'table', 'notes', NULL),
+               (2, 'thread-kept', 'table', 'notes', NULL),
+               (3, 'thread-delete', 'table', 'tags', NULL),
+               (4, 'thread-delete', 'index', 'by_body', 1),
+               (5, 'thread-delete', 'view', 'bodies', NULL),
+               (6, 'thread-delete', 'trigger', 'stamp', 1),
+               (7, 'thread-delete', 'table', 'shadow', NULL),
+               (8, 'thread-kept', 'index', 'by_body', 2),
+               (10, 'thread-delete', 'table', 'categories', NULL);
+             CREATE TABLE thread_obj_1(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT, job_id TEXT);
+             CREATE TABLE thread_obj_2(id INTEGER PRIMARY KEY, body TEXT);
+             CREATE TABLE thread_obj_3(id INTEGER PRIMARY KEY, note INTEGER NOT NULL REFERENCES thread_obj_1(id) ON DELETE RESTRICT,
+               parent INTEGER REFERENCES thread_obj_3(id));
+             ALTER TABLE thread_obj_1 ADD COLUMN tag INTEGER REFERENCES thread_obj_3(id);
+             CREATE UNIQUE INDEX thread_obj_4 ON thread_obj_1(body);
+             CREATE VIEW thread_obj_5 AS SELECT body FROM thread_obj_1;
+             CREATE TABLE thread_obj_7(rowid TEXT, body);
+             CREATE INDEX thread_obj_8 ON thread_obj_2(body);
+             CREATE TABLE thread_obj_10(id INTEGER PRIMARY KEY,
+               parent INTEGER REFERENCES thread_obj_10(id) ON DELETE RESTRICT);
+             INSERT INTO thread_obj_10 VALUES (1, NULL), (2, 1), (3, 2);
+             INSERT INTO thread_obj_1(id, body) VALUES (1, 'ours'), (2, 'also ours');
+             INSERT INTO thread_obj_3 VALUES (1, 1, NULL), (2, 2, 1);
+             UPDATE thread_obj_1 SET tag = id;
+             INSERT INTO thread_obj_7(_rowid_, rowid, body) VALUES (11, 'same', X'00FF'), (29, 'same', 0.1);
+             INSERT INTO thread_obj_2 VALUES (1, 'theirs');
+             CREATE TRIGGER thread_obj_6 AFTER DELETE ON thread_obj_1 BEGIN
+               INSERT INTO thread_obj_7(body) VALUES (OLD.body);
+             END;",
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn thread_schema(db: &LocalDb) -> Vec<String> {
+        db.query_all(
+            "SELECT name FROM sqlite_schema WHERE name GLOB 'thread_obj_[0-9]*' ORDER BY name",
+            (),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn deleting_a_project_drops_its_threads_objects_and_no_others() {
+        let db = migrated_test_db("project-delete-thread-objects.db").await;
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
+
+        sweep_project_by_id(&db, "project-delete", "test-device")
+            .await
+            .unwrap();
+
+        assert_eq!(thread_schema(&db).await, ["thread_obj_2", "thread_obj_8"]);
+        assert_eq!(count_rows(&db, "thread_object_drops").await, 0);
+        assert_eq!(count_rows(&db, "thread_objects").await, 2);
+        assert_eq!(
+            db.query_all("SELECT body FROM thread_obj_2", (), |row| row.text(0))
+                .await
+                .unwrap(),
+            ["theirs"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_sweep_drops_and_records_nothing() {
+        let db = migrated_test_db("project-delete-thread-rollback.db").await;
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
+        db.execute_batch(
+            "CREATE TABLE sweep_blocker(project TEXT REFERENCES projects(id));
+             INSERT INTO sweep_blocker VALUES ('project-delete');",
+        )
+        .await
+        .unwrap();
+        let before = thread_schema(&db).await;
+
+        let error = sweep_project_by_id(&db, "project-delete", "test-device")
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("sweeping projects"), "{error}");
+        assert_eq!(thread_schema(&db).await, before);
+        assert_eq!(count_rows(&db, "thread_objects").await, 9);
+        assert_eq!(count_rows(&db, "thread_object_drops").await, 0);
+        assert_eq!(count_rows(&db, "thread_obj_1").await, 2);
+    }
+
+    async fn sweep_without_dropping(db: &LocalDb) {
+        db.write(|conn| {
+            Box::pin(sweep_project(
+                conn,
+                "project-delete",
+                Some("delete"),
+                "test-device",
+                1,
+            ))
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn drops_a_crash_left_owed_finish_later_and_a_mismatched_object_is_kept() {
+        let db = migrated_test_db("project-delete-thread-retry.db").await;
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
+        sweep_without_dropping(&db).await;
+        assert_eq!(count_rows(&db, "thread_object_drops").await, 7);
+        assert_eq!(count_rows(&db, "thread_obj_1").await, 2);
+        db.execute_batch(
+            "DROP VIEW thread_obj_5;
+             INSERT INTO thread_object_drops(n, kind, requested_at) VALUES (8, 'table', 1);",
+        )
+        .await
+        .unwrap();
+
+        let drain = || crate::projects::thread_objects::drop_retired(&db);
+        assert_eq!(drain().await.unwrap(), 7);
+        assert_eq!(drain().await.unwrap(), 0);
+        assert_eq!(thread_schema(&db).await, ["thread_obj_2", "thread_obj_8"]);
+        assert_eq!(count_rows(&db, "thread_object_drops").await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_table_created_while_the_sweep_runs_is_swept_too() {
+        let db = Arc::new(migrated_test_db("project-delete-thread-race.db").await);
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        db.write(|conn| {
+            let first = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            let creator = db.clone();
+            Box::pin(async move {
+                sweep_project(conn, "project-delete", Some("delete"), "test-device", 1).await?;
+                if first {
+                    tokio::spawn(async move {
+                        creator
+                            .schema_change(
+                                std::num::NonZeroUsize::MIN,
+                                |conn| {
+                                    Box::pin(async move {
+                                        conn.execute(
+                                            "INSERT INTO thread_objects(n, thread_id, kind, name)
+                                             VALUES (9, 'thread-delete', 'table', 'late')",
+                                            (),
+                                        )
+                                        .await?;
+                                        conn.execute("CREATE TABLE thread_obj_9(id INTEGER)", ())
+                                            .await?;
+                                        Ok(())
+                                    })
+                                },
+                                std::time::Duration::from_secs(2),
+                            )
+                            .await
+                    })
+                    .await
+                    .unwrap()?;
+                }
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) > 1);
+
+        crate::projects::thread_objects::drop_retired(&db)
+            .await
+            .unwrap();
+        assert_eq!(thread_schema(&db).await, ["thread_obj_2", "thread_obj_8"]);
+        assert_eq!(count_rows(&db, "thread_objects").await, 2);
     }
 
     fn swept_by_statement() -> HashSet<&'static str> {
@@ -1109,10 +1336,15 @@ pub(super) mod tests {
     async fn unswept_project_tables(db: &LocalDb) -> Vec<String> {
         let swept = swept_tables(&foreign_keys(db).await);
         let excluded: HashSet<&str> = SWEEP_EXCLUDED.iter().map(|(table, _)| *table).collect();
+        let registered = registered_thread_tables(db).await;
         project_owned_tables(db)
             .await
             .into_iter()
-            .filter(|table| !swept.contains(table) && !excluded.contains(table.as_str()))
+            .filter(|table| {
+                !swept.contains(table)
+                    && !excluded.contains(table.as_str())
+                    && !registered.contains(table)
+            })
             .collect()
     }
 
@@ -1153,13 +1385,16 @@ pub(super) mod tests {
         db.execute_batch(
             "CREATE TABLE sweep_canary_key(id TEXT PRIMARY KEY, project TEXT REFERENCES projects(id));
              CREATE TABLE sweep_canary_column(id TEXT PRIMARY KEY, run_id TEXT);
-             CREATE TABLE sweep_canary_cascade(id TEXT PRIMARY KEY, issue TEXT REFERENCES issues(id) ON DELETE CASCADE);",
+             CREATE TABLE sweep_canary_cascade(id TEXT PRIMARY KEY, issue TEXT REFERENCES issues(id) ON DELETE CASCADE);
+             CREATE TABLE thread_obj_99(id INTEGER);",
         )
         .await
         .unwrap();
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
         assert_eq!(
             unswept_project_tables(&db).await,
-            ["sweep_canary_column", "sweep_canary_key"]
+            ["sweep_canary_column", "sweep_canary_key", "thread_obj_99"]
         );
     }
 

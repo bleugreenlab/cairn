@@ -15,6 +15,7 @@ use futures_util::future::BoxFuture;
 use super::migrate::{
     owned, owner, spec, OwnerSet, TableCopySpec, CHANNEL_KEY_ADDRESSED, COPY_ORDER,
 };
+use super::thread_objects::{encode_cell, inventory, ThreadObject};
 use crate::storage::content_store::content_hash;
 use crate::storage::events::columns::event_from_row;
 use crate::storage::events::history::archived_run_sql;
@@ -24,13 +25,15 @@ use crate::storage::history_pack::encode::{
 use crate::storage::history_pack::write::event_column_order;
 use crate::storage::history_pack::{decode_event_row, HistoryPack, Section};
 use crate::storage::quarantine::withhold_pack_rows_reporting;
+use crate::storage::reclaim::RowAddress;
+use crate::storage::retention::thread_object_name;
 use crate::storage::{
     reconstruct_events_reporting, DbError, LocalDb, Reconstruction, RowExt, TrackedConnection,
     RECONSTRUCT_BATCH_BYTES, RECONSTRUCT_BATCH_ROWS,
 };
 use cairn_domain::Event;
 
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 
 const WRITE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
@@ -750,12 +753,15 @@ async fn export_project_paged(
         });
     }
 
+    after_page().await;
+    let (thread_objects, objects_open) = capture_thread_objects(db, &project.id).await?;
+
     let mut tables = Vec::new();
     let mut total_rows = 0u64;
     let mut total_bytes = 0u64;
     let mut events = EventTally::default();
     let mut vanished = Vec::new();
-    let mut longest = Duration::ZERO;
+    let mut longest = objects_open;
     let mut paging = Paging {
         rows: page_rows.max(1),
         after_page,
@@ -802,6 +808,58 @@ async fn export_project_paged(
         }));
     }
 
+    let mut objects = Vec::new();
+    if thread_objects.iter().any(|object| object.rows.is_some()) {
+        let dir = destination.join(THREAD_OBJECTS_DIR);
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+    for captured in &thread_objects {
+        let mut entry = json!({
+            "n": captured.object.n,
+            "thread_id": captured.object.thread_id,
+            "kind": captured.object.kind,
+            "name": captured.object.name,
+            "of_table": captured.object.of_table,
+            "sql": captured.object.sql,
+        });
+        if let Some(rows) = &captured.rows {
+            let written =
+                export_thread_table(db, &project.id, captured, rows, &destination, &mut paging)
+                    .await?;
+            if written.vanished > 0 {
+                vanished.push((thread_object_name(captured.object.n), written.vanished));
+            }
+            longest = longest.max(written.longest);
+            total_rows += written.rows;
+            total_bytes += written.bytes;
+            entry["file"] = json!(thread_object_file(captured.object.n));
+            entry["columns"] = json!(rows.columns);
+            entry["sequence"] = json!(rows.sequence);
+            entry["selected"] = json!(rows.rowids.len());
+            entry["rows"] = json!(written.rows);
+            entry["vanished"] = json!(written.vanished);
+            entry["bytes"] = json!(written.bytes);
+        }
+        objects.push(entry);
+    }
+    let project_id = project.id.clone();
+    let (current, _) = short_read(db, move |conn| {
+        Box::pin(async move { inventory(conn, &project_id).await.map_err(err) })
+    })
+    .await?;
+    if !current
+        .iter()
+        .eq(thread_objects.iter().map(|captured| &captured.object))
+    {
+        return Err(THREAD_SCHEMA_CHANGED.to_string());
+    }
+    // WHY: the registry and thread rows are selected before the objects are captured, so an object
+    // created in between shows only as a difference between the exported files.
+    if !registry_matches(&destination, &thread_objects)? {
+        return Err(THREAD_SCHEMA_CHANGED.to_string());
+    }
+
     let finished_ms = now_ms();
     let manifest = json!({
         "format": "cairn-project-export",
@@ -826,11 +884,12 @@ async fn export_project_paged(
              fetched. Rows are then read in rowid order, at most {} per short read transaction, \
              with the selection re-checked, so a row is exported as of its page and tables are \
              not mutually atomic. A selected row absent from its page (deleted, or no longer \
-             the project's) is counted in tables[].vanished.",
+             the project's) is counted in tables[].vanished. The threads' own tables (thread_objects) have their schema and membership read in one transaction and their rows paged the same way; a thread schema change during the export fails it.",
             paging.rows,
         ),
         "encoding": {
             "rows": "one JSON object per line, column names as keys, in rowid order; an archived execution's rows follow, in its history pack's order (tables[].from_history_packs counts them)",
+            "thread_objects": "one JSON object per line: `rowid`, and `values` in the entry's `columns` order; null, integer and text as JSON, a real as {\"real\": text}, a blob as {\"blob\": base64}",
             "blob": "base64 (standard alphabet, padded)",
             "timestamps": "as stored; `tables[].timestamps` labels the unit each timestamp-named column's values imply by magnitude (s, ms, us, ns), `mixed` when more than one occurs",
             "events": "`data` is reconstructed plain content; `reconstruction` names the reader's outcome; an `unresolved` row also carries its stored form under `stored`; a withheld row carries none",
@@ -838,12 +897,14 @@ async fn export_project_paged(
         "events": events.to_json(),
         "totals": {
             "tables": tables.len(),
+            "thread_objects": objects.len(),
             "rows": total_rows,
             "bytes": total_bytes,
             "vanished": vanished.iter().map(|(_, rows)| rows).sum::<u64>(),
             "longest_transaction_ms": longest.as_millis() as u64,
         },
         "tables": tables,
+        "thread_objects": objects,
         "excluded": EXPORT_EXCLUDED
             .iter()
             .map(|(table, reason)| json!({ "table": table, "reason": reason }))
@@ -857,7 +918,11 @@ async fn export_project_paged(
 
     Ok(ExportReport {
         path: destination.to_path_buf(),
-        tables: plan.len(),
+        tables: plan.len()
+            + thread_objects
+                .iter()
+                .filter(|object| object.rows.is_some())
+                .count(),
         rows: total_rows,
         bytes: total_bytes + manifest_bytes.len() as u64,
         events,
@@ -865,6 +930,193 @@ async fn export_project_paged(
         longest_transaction_ms: longest.as_millis(),
         elapsed_ms: started.elapsed().as_millis(),
     })
+}
+
+const THREAD_OBJECTS_DIR: &str = "thread_objects";
+
+const THREAD_SCHEMA_CHANGED: &str =
+    "a thread of the project changed its own schema while the export ran; run the export again \
+     into a new directory";
+
+fn thread_object_file(n: i64) -> String {
+    format!("{THREAD_OBJECTS_DIR}/{n}.jsonl")
+}
+
+struct CapturedObject {
+    object: ThreadObject,
+    rows: Option<CapturedRows>,
+}
+
+fn exported_rows(destination: &Path, table: &str) -> Result<Vec<Json>, String> {
+    std::fs::read_to_string(destination.join(format!("tables/{table}.jsonl")))
+        .map_err(|error| format!("cannot read back the exported {table}: {error}"))?
+        .lines()
+        .map(|line| serde_json::from_str(line).map_err(err))
+        .collect()
+}
+
+fn registry_matches(destination: &Path, captured: &[CapturedObject]) -> Result<bool, String> {
+    let threads = exported_rows(destination, "threads")?;
+    let mut registry = exported_rows(destination, "thread_objects")?;
+    registry.sort_by_key(|row| row["n"].as_i64());
+    Ok(registry.len() == captured.len()
+        && registry.iter().zip(captured).all(|(row, captured)| {
+            let object = &captured.object;
+            row["n"] == json!(object.n)
+                && row["thread_id"] == json!(object.thread_id)
+                && row["kind"] == json!(object.kind)
+                && row["name"] == json!(object.name)
+                && row["of_table"] == json!(object.of_table)
+                && threads
+                    .iter()
+                    .any(|thread| thread["id"] == row["thread_id"])
+        }))
+}
+
+struct CapturedRows {
+    address: String,
+    columns: Vec<String>,
+    rowids: Vec<i64>,
+    sequence: Option<i64>,
+}
+
+async fn capture_thread_objects(
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<(Vec<CapturedObject>, Duration), String> {
+    let project_id = project_id.to_string();
+    short_read(db, move |conn| {
+        Box::pin(async move {
+            let mut captured = Vec::new();
+            for object in inventory(conn, &project_id).await.map_err(err)? {
+                let rows = if object.kind == "table" {
+                    Some(capture_rows(conn, object.n).await?)
+                } else {
+                    None
+                };
+                captured.push(CapturedObject { object, rows });
+            }
+            Ok(captured)
+        })
+    })
+    .await
+}
+
+async fn capture_rows(conn: &TrackedConnection, n: i64) -> Result<CapturedRows, String> {
+    let table = thread_object_name(n);
+    let mut rows = conn
+        .query(&format!("PRAGMA table_info({table})"), ())
+        .await
+        .map_err(err)?;
+    let mut shape = Vec::new();
+    while let Some(row) = rows.next().await.map_err(err)? {
+        shape.push((
+            row.text(1).map_err(err)?,
+            row.opt_text(2).map_err(err)?.unwrap_or_default(),
+            row.i64(5).map_err(err)?,
+        ));
+    }
+    drop(rows);
+    let address = RowAddress::of(&shape)
+        .ok_or_else(|| format!("thread table {n} has no addressable rowid"))?
+        .column;
+    let mut rows = conn
+        .query(&format!("SELECT {address} FROM {table} ORDER BY 1"), ())
+        .await
+        .map_err(err)?;
+    let mut rowids = Vec::new();
+    while let Some(row) = rows.next().await.map_err(err)? {
+        rowids.push(row.i64(0).map_err(err)?);
+    }
+    drop(rows);
+    let mut rows = conn
+        .query("SELECT seq FROM sqlite_sequence WHERE name = ?1", (table,))
+        .await
+        .map_err(err)?;
+    let sequence = match rows.next().await.map_err(err)? {
+        Some(row) => row.opt_i64(0).map_err(err)?,
+        None => None,
+    };
+    Ok(CapturedRows {
+        address,
+        columns: shape.into_iter().map(|(name, _, _)| name).collect(),
+        rowids,
+        sequence,
+    })
+}
+
+struct ThreadRowsWritten {
+    rows: u64,
+    vanished: u64,
+    bytes: u64,
+    longest: Duration,
+}
+
+async fn export_thread_table(
+    db: &LocalDb,
+    project_id: &str,
+    captured: &CapturedObject,
+    rows: &CapturedRows,
+    destination: &Path,
+    paging: &mut Paging<'_>,
+) -> Result<ThreadRowsWritten, String> {
+    let table = thread_object_name(captured.object.n);
+    let mut sink = JsonlSink::create(&destination.join(thread_object_file(captured.object.n)))?;
+    let select = std::iter::once(rows.address.clone())
+        .chain(rows.columns.iter().map(|column| quoted(column)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut written = ThreadRowsWritten {
+        rows: 0,
+        vanished: 0,
+        bytes: 0,
+        longest: Duration::ZERO,
+    };
+    for page in rows.rowids.chunks(paging.rows) {
+        let list = page
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT {select} FROM {table} WHERE {} IN ({list})",
+            rows.address
+        );
+        let width = rows.columns.len();
+        let (project_id, object) = (project_id.to_string(), captured.object.clone());
+        let (fetched, open) = short_read(db, move |conn| {
+            Box::pin(async move {
+                if !inventory(conn, &project_id)
+                    .await
+                    .map_err(err)?
+                    .contains(&object)
+                {
+                    return Err(THREAD_SCHEMA_CHANGED.to_string());
+                }
+                let mut found = conn.query(&sql, ()).await.map_err(err)?;
+                let mut fetched = BTreeMap::new();
+                while let Some(row) = found.next().await.map_err(err)? {
+                    let mut values = Vec::with_capacity(width);
+                    for index in 1..=width {
+                        values.push(encode_cell(&row.get_value(index).map_err(err)?));
+                    }
+                    fetched.insert(row.i64(0).map_err(err)?, values);
+                }
+                Ok(fetched)
+            })
+        })
+        .await?;
+        written.longest = written.longest.max(open);
+        written.vanished += (page.len() - fetched.len()) as u64;
+        for (rowid, values) in fetched {
+            sink.push(&json!({ "rowid": rowid, "values": values }))
+                .await?;
+            written.rows += 1;
+        }
+        (paging.after_page)().await;
+    }
+    written.bytes = sink.finish().await?;
+    Ok(written)
 }
 
 fn table_predicates(
@@ -1488,7 +1740,9 @@ mod tests {
     use std::collections::{BTreeSet, HashSet};
 
     use super::*;
-    use crate::projects::migrate::tests::{project_owned_tables, schema_tables};
+    use crate::projects::migrate::tests::{
+        project_owned_tables, registered_thread_tables, schema_tables, seed_thread_objects,
+    };
 
     fn no_op_hook() -> impl FnMut() -> PageHookFuture + Send {
         || -> PageHookFuture { Box::pin(async {}) }
@@ -1959,7 +2213,7 @@ mod tests {
         assert_eq!(issues[0]["id"], "issue-delete");
     }
 
-    fn unclassified(owned: &BTreeSet<String>) -> Vec<String> {
+    fn unclassified(owned: &BTreeSet<String>, registered: &HashSet<String>) -> Vec<String> {
         let plan: HashSet<&str> = export_plan()
             .unwrap()
             .iter()
@@ -1968,7 +2222,11 @@ mod tests {
         let excluded: HashSet<&str> = EXPORT_EXCLUDED.iter().map(|(table, _)| *table).collect();
         owned
             .iter()
-            .filter(|table| !plan.contains(table.as_str()) && !excluded.contains(table.as_str()))
+            .filter(|table| {
+                !plan.contains(table.as_str())
+                    && !excluded.contains(table.as_str())
+                    && !registered.contains(*table)
+            })
             .cloned()
             .collect()
     }
@@ -1985,7 +2243,7 @@ mod tests {
             );
         }
 
-        let missing = unclassified(&owned);
+        let missing = unclassified(&owned, &registered_thread_tables(&db).await);
         assert!(
             missing.is_empty(),
             "project-owned tables neither exported nor excluded: {missing:?}. Add each to the \
@@ -2022,13 +2280,23 @@ mod tests {
 
         db.execute_batch(
             "CREATE TABLE coverage_canary_column(id TEXT PRIMARY KEY, project_id TEXT NOT NULL);
-             CREATE TABLE coverage_canary_chain(id TEXT PRIMARY KEY, parent TEXT REFERENCES issues(id));",
+             CREATE TABLE coverage_canary_chain(id TEXT PRIMARY KEY, parent TEXT REFERENCES issues(id));
+             CREATE TABLE thread_obj_99(id INTEGER);",
         )
         .await
         .unwrap();
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
         assert_eq!(
-            unclassified(&project_owned_tables(&db).await),
-            ["coverage_canary_chain", "coverage_canary_column"]
+            unclassified(
+                &project_owned_tables(&db).await,
+                &registered_thread_tables(&db).await
+            ),
+            [
+                "coverage_canary_chain",
+                "coverage_canary_column",
+                "thread_obj_99"
+            ]
         );
     }
 
@@ -2090,6 +2358,157 @@ mod tests {
             ids("token_forecast_labels", "issue_id"),
             [json!("issue-delete")]
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_projects_thread_objects_are_exported_with_exact_values() {
+        let db = Arc::new(migrated_test_db("export-thread-objects.db").await);
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
+        db.execute("INSERT INTO thread_obj_1(id, body) VALUES (40, 'gone')", ())
+            .await
+            .unwrap();
+        db.execute("DELETE FROM thread_obj_1 WHERE id = 40", ())
+            .await
+            .unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let destination = out.path().join("export");
+        export_project(db.clone(), "delete".to_string(), destination.clone())
+            .await
+            .unwrap();
+
+        let manifest: Json =
+            serde_json::from_slice(&std::fs::read(destination.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["format_version"], 3);
+        let objects = manifest["thread_objects"].as_array().unwrap();
+        let numbers: Vec<&Json> = objects.iter().map(|object| &object["n"]).collect();
+        assert_eq!(numbers, [1, 3, 4, 5, 6, 7, 10]);
+        assert_eq!(
+            objects[0]["columns"],
+            json!(["id", "body", "job_id", "tag"])
+        );
+        assert_eq!(objects[0]["sequence"], 40);
+        assert_eq!(objects[2]["of_table"], 1);
+        assert!(!destination.join("thread_objects/2.jsonl").exists());
+        for dir in ["", "tables", "thread_objects"] {
+            for entry in std::fs::read_dir(destination.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    let body = std::fs::read_to_string(&path).unwrap();
+                    for foreign in ["thread-kept", "project-kept"] {
+                        assert!(!body.contains(foreign), "{foreign} in {}", path.display());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            read_jsonl(&destination.join("tables/thread_objects.jsonl")).len(),
+            7
+        );
+        assert_eq!(
+            read_jsonl(&destination.join("thread_objects/7.jsonl"))[..2],
+            [
+                json!({"rowid": 11, "values": ["same", {"blob": "AP8="}]}),
+                json!({"rowid": 29, "values": ["same", {"real": "0.1"}]}),
+            ]
+        );
+    }
+
+    async fn export_with_change_at(
+        name: &str,
+        step: usize,
+        change: &'static str,
+    ) -> Result<(Json, Vec<Json>), String> {
+        let db = Arc::new(migrated_test_db(name).await);
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
+        let out = tempfile::tempdir().unwrap();
+        let destination = out.path().join("export");
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (writer, taken) = (db.clone(), steps.clone());
+        let mut hook = move || -> PageHookFuture {
+            let (db, taken) = (writer.clone(), taken.clone());
+            Box::pin(async move {
+                if taken.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == step {
+                    db.execute_batch(change).await.unwrap();
+                }
+            })
+        };
+        let exported =
+            export_project_paged(db, "delete".into(), destination.clone(), 1, &mut hook).await;
+        assert!(steps.load(std::sync::atomic::Ordering::SeqCst) > step);
+        let manifest = destination.join("manifest.json");
+        assert_eq!(manifest.exists(), exported.is_ok());
+        exported?;
+        Ok((
+            serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap(),
+            read_jsonl(&destination.join("tables/thread_objects.jsonl")),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_thread_schema_change_during_the_export_fails_it() {
+        let altered = "ALTER TABLE thread_obj_3 ADD COLUMN extra TEXT";
+        let exported = export_with_change_at("export-thread-altered.db", 1, altered).await;
+        assert_eq!(exported.unwrap_err(), THREAD_SCHEMA_CHANGED);
+    }
+
+    #[tokio::test]
+    async fn a_thread_object_created_after_its_registry_was_selected_fails_the_export() {
+        let created = "INSERT INTO thread_objects(n, thread_id, kind, name)
+                         VALUES (20, 'thread-delete', 'table', 'late');
+                       CREATE TABLE thread_obj_20(id INTEGER);";
+        let exported = export_with_change_at("export-thread-created.db", 0, created).await;
+        assert_eq!(exported.unwrap_err(), THREAD_SCHEMA_CHANGED);
+    }
+
+    #[tokio::test]
+    async fn a_thread_object_dropped_before_the_capture_is_absent_from_the_whole_export() {
+        let dropped = "DROP VIEW thread_obj_5; DELETE FROM thread_objects WHERE n = 5;";
+        let (manifest, registry) = export_with_change_at("export-thread-dropped.db", 0, dropped)
+            .await
+            .unwrap();
+        let numbers = |rows: &[Json]| -> Vec<i64> {
+            rows.iter().filter_map(|row| row["n"].as_i64()).collect()
+        };
+        let listed = numbers(manifest["thread_objects"].as_array().unwrap());
+        assert_eq!(listed, [1, 3, 4, 6, 7, 10]);
+        assert_eq!(numbers(&registry), listed);
+    }
+
+    #[test]
+    fn every_cell_type_survives_its_encoding() {
+        use crate::projects::thread_objects::decode_cell;
+        for value in [
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::Real(0.1),
+            Value::Real(3.0),
+            Value::Real(f64::MIN_POSITIVE),
+            Value::Real(f64::INFINITY),
+            Value::Real(f64::NEG_INFINITY),
+            Value::Text("AP8=".into()),
+            Value::Blob(vec![0, 255]),
+        ] {
+            let line = encode_cell(&value).to_string();
+            let cell: Json = serde_json::from_str(&line).unwrap();
+            assert_eq!(decode_cell(&cell), Some(value), "{line}");
+        }
+        assert_eq!(decode_cell(&json!({"other": "1"})), None);
+    }
+
+    #[tokio::test]
+    async fn a_registered_object_missing_from_the_schema_fails_the_export() {
+        let db = Arc::new(migrated_test_db("export-thread-missing.db").await);
+        seed_complete_project_graph(&db).await;
+        seed_thread_objects(&db).await;
+        db.execute_batch("DROP VIEW thread_obj_5").await.unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let error = export_project(db, "delete".into(), out.path().join("export"))
+            .await
+            .unwrap_err();
+        assert!(error.contains("thread object 5"), "{error}");
     }
 
     async fn insert_other_project(db: &LocalDb) {

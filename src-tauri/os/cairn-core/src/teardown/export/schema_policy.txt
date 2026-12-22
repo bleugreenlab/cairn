@@ -369,6 +369,7 @@ thread_headlines thread_id:0v id:0v ts:0v line:0v ref:0v until:0v
 thread_intent thread_id:0v id:0v current_intent:0v working:0v updated_at:0v
 thread_journal thread_id:0v id:0v ts:0v kind:0v note:0v refs:0j resolution:0v resolved_at:0v
 thread_moves id:0v thread_id:0v project_id:0v from_parent_id:0v to_parent_id:0v old_home:0v new_home:0v actor:0v at:0v handover_json:0j notices_delivered_at:0v
+thread_object_drops n:0o kind:0o requested_at:0o
 thread_objects n:0o thread_id:0o kind:0o name:0o of_table:0o
 thread_read_positions thread_id:0o acknowledged_event_rowid:0o updated_at:0o unread_count:0o latest_event_rowid:0o
 thread_services id:0o project_id:0o thread_id:0o name:0o version:0o data:0o source_hash:0o written_by_job_id:0o created_at:0o

@@ -187,20 +187,27 @@ pub(in crate::threads::namespace) async fn prepare<'a>(
         return Ok(None);
     }
 
-    {
-        let resolver = Resolver {
-            tenant,
-            objects: &snapshot,
-            catalog: None,
-            missing_catalog: None,
-            reverse: false,
-            persistent: true,
-        };
-        rewrite_body(&resolver, &mut stmt)?;
-    }
-    let sql = render_sql(&Cmd::Stmt(stmt))?;
-    verify::verify(&sql, Mode::Schema, tenant, &snapshot)?;
+    let sql = resolve_body(stmt, tenant, &snapshot)?;
     Ok(Some(PreparedDdl { sql, retired }))
+}
+
+pub(in crate::threads::namespace) fn resolve_body(
+    mut stmt: Stmt,
+    tenant: &str,
+    objects: &[Object],
+) -> DbResult<String> {
+    let resolver = Resolver {
+        tenant,
+        objects,
+        catalog: None,
+        missing_catalog: None,
+        reverse: false,
+        persistent: true,
+    };
+    rewrite_body(&resolver, &mut stmt)?;
+    let sql = render_sql(&Cmd::Stmt(stmt))?;
+    verify::verify(&sql, Mode::Schema, tenant, objects)?;
+    Ok(sql)
 }
 
 fn require_permanent(temporary: bool) -> DbResult<()> {

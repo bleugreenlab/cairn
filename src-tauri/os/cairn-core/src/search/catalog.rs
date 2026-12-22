@@ -208,6 +208,7 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
                 t("thread_headlines", "One row per headline a thread shows the operator, a short line with a canonical ref and an until time, at most ten live per thread; written through the thread db write path when the agent adds or retires one.").text(),
                 t("thread_intent", "One row per thread, its single current intent and working notes; written through the thread db write path when the thread's agent patches its intent.").text(),
                 t("thread_journal", "One row per journal entry a thread keeps (event, decision, lesson, watch, question or queue), with its note and resolution; written through the thread db write path when the agent appends or resolves an entry.").text(),
+                t("thread_object_drops", "One row per SQL object of a deleted project's threads that still has to be dropped, with its retired number and kind; written by the project deletion sweep and deleted when the object is dropped, right after the sweep or at the next boot.").secs(),
                 t("thread_objects", "One row per SQL object a thread has created in its own schema, a table, index, trigger or view; written by threads/namespace allocate, rename and retire when the thread's schema changes."),
             ],
         )
