@@ -193,6 +193,7 @@ pub enum InstallFailure {
     UnsupportedPlatform {
         os: &'static str,
         arch: &'static str,
+        musl: bool,
     },
     Download {
         route: Box<ManualRoute>,
@@ -252,13 +253,18 @@ impl ToolInstallError {
 
 impl ToolSpec {
     pub fn host_supported(&self) -> Result<&'static str, ToolInstallError> {
-        (self.host_target)().ok_or_else(|| ToolInstallError {
+        (self.host_target)().ok_or_else(|| self.unsupported())
+    }
+
+    fn unsupported(&self) -> ToolInstallError {
+        ToolInstallError {
             tool: self.label(),
             failure: InstallFailure::UnsupportedPlatform {
                 os: std::env::consts::OS,
                 arch: std::env::consts::ARCH,
+                musl: cfg!(target_os = "linux") && claude::host_is_musl(),
             },
-        })
+        }
     }
 }
 
@@ -280,10 +286,11 @@ impl fmt::Display for ToolInstallError {
         } = self.tool;
         let no_path = format!("Cairn does not fall back to a `{name}` found on your PATH.");
         let (route, failure) = match &self.failure {
-            InstallFailure::UnsupportedPlatform { os, arch } => {
+            InstallFailure::UnsupportedPlatform { os, arch, musl } => {
+                let libc = if *musl { " with musl libc" } else { "" };
                 return write!(
                     f,
-                    "Cairn runs its own pinned {display_name} CLI, and {publisher} publishes no {display_name} package for this platform ({os}/{arch}), so {display_name} sessions cannot run here. {no_path}"
+                    "Cairn runs its own pinned {display_name} CLI, and {publisher} publishes no {display_name} package for this platform ({os}/{arch}{libc}), so {display_name} sessions cannot run here. {no_path}"
                 );
             }
             InstallFailure::Cancelled { reason } => {
@@ -793,7 +800,7 @@ impl ManagedTool {
             };
         }
         if self.target.is_none() {
-            return ManagedToolStatus::Failed(self.unsupported().to_string());
+            return ManagedToolStatus::Failed(self.spec.unsupported().to_string());
         }
         match &self.state_guard().refused {
             Some(refusal) => ManagedToolStatus::Failed(refusal.error.to_string()),
@@ -819,17 +826,7 @@ impl ManagedTool {
     }
 
     fn require_target(&self) -> Result<&'static str, ToolInstallError> {
-        self.target.ok_or_else(|| self.unsupported())
-    }
-
-    fn unsupported(&self) -> ToolInstallError {
-        ToolInstallError {
-            tool: self.label(),
-            failure: InstallFailure::UnsupportedPlatform {
-                os: std::env::consts::OS,
-                arch: std::env::consts::ARCH,
-            },
-        }
+        self.target.ok_or_else(|| self.spec.unsupported())
     }
 
     fn install_lock(&self) -> MutexGuard<'_, ()> {
@@ -968,7 +965,7 @@ impl ManagedTool {
         retries: Option<usize>,
     ) -> Result<Resolved, ToolInstallError> {
         let Some(package) = pin.package(target) else {
-            return Err(self.unsupported());
+            return Err(self.spec.unsupported());
         };
         let route = self.route(pin, target, package);
         let extract = |reason: String| {

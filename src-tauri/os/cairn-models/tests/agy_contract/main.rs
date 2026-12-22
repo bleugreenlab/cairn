@@ -185,7 +185,9 @@ fn acp_native_file_write_produces_no_file_on_disk() {
 #[test]
 fn acp_turn_one_sees_cairn_mcp_on_new_resume_and_cold_fork() {
     run(|contract| {
-        let residence = contract.residence(INSTRUCTIONS, true)?;
+        let residence = contract.residence_with(INSTRUCTIONS, false, |dir| {
+            Ok(vec![driver::cairn_read_fixture(dir)?])
+        })?;
         let parent_secret = format!("PARENT_{}", nonce());
         let fork_secret = format!("FORK_ONLY_{}", nonce());
 

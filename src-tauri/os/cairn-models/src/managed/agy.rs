@@ -1,19 +1,13 @@
 use super::pin::ToolPin;
 use super::spec::{Artifact, ToolSpec};
 
-pub const AGY_INTEGRATION: u32 = 3;
+pub const AGY_INTEGRATION: u32 = 4;
 
 const AGY_RELEASES: &str =
     "https://github.com/google-antigravity/antigravity-cli/releases/download";
 
-pub const AGY_TARGETS: [&str; 6] = [
-    "mac_arm64",
-    "mac_x64",
-    "linux_arm64",
-    "linux_x64",
-    "linux_arm64_musl",
-    "linux_x64_musl",
-];
+// WHY: Google publishes no musl archive, and its glibc build does not run on a musl host.
+pub const AGY_TARGETS: [&str; 4] = ["mac_arm64", "mac_x64", "linux_arm64", "linux_x64"];
 
 const ARCHIVE_MEMBER: &str = "antigravity";
 
@@ -53,20 +47,19 @@ pub fn host_target() -> Option<&'static str> {
     } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         Some("mac_x64")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        Some(linux_target(true, super::claude::host_is_musl()))
+        linux_target(true, super::claude::host_is_musl())
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        Some(linux_target(false, super::claude::host_is_musl()))
+        linux_target(false, super::claude::host_is_musl())
     } else {
         None
     }
 }
 
-fn linux_target(arm64: bool, musl: bool) -> &'static str {
+fn linux_target(arm64: bool, musl: bool) -> Option<&'static str> {
     match (arm64, musl) {
-        (true, false) => "linux_arm64",
-        (false, false) => "linux_x64",
-        (true, true) => "linux_arm64_musl",
-        (false, true) => "linux_x64_musl",
+        (true, false) => Some("linux_arm64"),
+        (false, false) => Some("linux_x64"),
+        (_, true) => None,
     }
 }
 
@@ -110,8 +103,8 @@ mod tests {
             )
         );
         assert_eq!(
-            download_file_name("linux_x64_musl", "1.5.21"),
-            "agy_cli_linux_x64_musl-1.5.21.tar.gz"
+            download_file_name("linux_x64", "1.5.21"),
+            "agy_cli_linux_x64-1.5.21.tar.gz"
         );
     }
 
@@ -120,16 +113,16 @@ mod tests {
         std::env::remove_var("CAIRN_RELEASE_BASE_URL");
         assert_eq!(
             AGY.published_pin_url(),
-            "https://github.com/bleugreenlab/cairn/releases/download/agy-integration-v3/agy-pin.json"
+            "https://github.com/bleugreenlab/cairn/releases/download/agy-integration-v4/agy-pin.json"
         );
     }
 
     #[test]
-    fn linux_picks_the_archive_for_its_c_library() {
-        assert_eq!(linux_target(false, false), "linux_x64");
-        assert_eq!(linux_target(true, false), "linux_arm64");
-        assert_eq!(linux_target(false, true), "linux_x64_musl");
-        assert_eq!(linux_target(true, true), "linux_arm64_musl");
+    fn linux_is_supported_only_on_glibc() {
+        assert_eq!(linux_target(false, false), Some("linux_x64"));
+        assert_eq!(linux_target(true, false), Some("linux_arm64"));
+        assert_eq!(linux_target(false, true), None);
+        assert_eq!(linux_target(true, true), None);
     }
 
     #[test]

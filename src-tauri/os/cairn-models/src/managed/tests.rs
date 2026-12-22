@@ -533,6 +533,11 @@ fn a_failed_download_is_refused_with_the_manual_route() {
 
 #[test]
 fn an_unsupported_platform_is_refused() {
+    let libc = if cfg!(target_os = "linux") && claude::host_is_musl() {
+        " with musl libc"
+    } else {
+        ""
+    };
     for (spec, text) in [
         (
             &CODEX,
@@ -554,7 +559,7 @@ fn an_unsupported_platform_is_refused() {
         assert_eq!(
             error.to_string(),
             format!(
-                "{text} ({}/{}), so {} sessions cannot run here. Cairn does not fall back to a `{}` found on your PATH.",
+                "{text} ({}/{}{libc}), so {} sessions cannot run here. Cairn does not fall back to a `{}` found on your PATH.",
                 std::env::consts::OS,
                 std::env::consts::ARCH,
                 spec.display_name,
@@ -563,6 +568,22 @@ fn an_unsupported_platform_is_refused() {
         );
         assert_eq!(fixture.served.count(), 0);
     }
+}
+
+#[test]
+fn a_musl_host_is_told_its_c_library_is_what_is_unsupported() {
+    let error = ToolInstallError {
+        tool: AGY.label(),
+        failure: InstallFailure::UnsupportedPlatform {
+            os: "linux",
+            arch: "x86_64",
+            musl: true,
+        },
+    };
+    assert_eq!(
+        error.to_string(),
+        "Cairn runs its own pinned Antigravity CLI, and Google publishes no Antigravity package for this platform (linux/x86_64 with musl libc), so Antigravity sessions cannot run here. Cairn does not fall back to a `agy` found on your PATH."
+    );
 }
 
 #[cfg(unix)]

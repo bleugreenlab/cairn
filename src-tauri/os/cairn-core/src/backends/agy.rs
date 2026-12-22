@@ -65,11 +65,10 @@ impl AgentBackend for AgyBackend {
     }
 
     fn is_available(&self) -> Result<(), String> {
-        if cfg!(windows) {
-            Err("Antigravity's CLI runs only on macOS and Linux".to_string())
-        } else {
-            Ok(())
-        }
+        cairn_models::managed::agy::AGY
+            .host_supported()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     // WHY: Catalog refresh must not start the CLI.

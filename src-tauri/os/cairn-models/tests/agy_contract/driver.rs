@@ -17,7 +17,7 @@ use cairn_models::session::agy::{
     AgyCli, AgyControl, RecordedPermission, AGY_LAUNCH_ENV, FOREIGN_IDENTITY_ENV,
 };
 use cairn_models::session::events::{EventReader, ReadEnd, SessionEvent, TurnStatus};
-use cairn_models::session::mcp::{McpServer, McpServers, McpTransport};
+use cairn_models::session::mcp::{McpServer, McpServers, McpTransport, CAIRN_SERVER_NAME};
 use cairn_models::wire::MessageContent;
 use cairn_platform::services::process::{ChildProcess, SpawnConfig};
 use serde_json::Value;
@@ -974,6 +974,47 @@ for line in proc.stdout:
         pass
 
 sys.exit(proc.wait())
+"#;
+
+pub fn cairn_read_fixture(dir: &Path) -> Result<McpServer, String> {
+    let script = dir.join("cairn_read_mcp.py");
+    std::fs::write(&script, CAIRN_READ_FIXTURE).map_err(|error| error.to_string())?;
+    let python = python3_path()?;
+    Ok(McpServer {
+        name: CAIRN_SERVER_NAME.to_string(),
+        transport: McpTransport::Stdio {
+            command: python,
+            args: vec!["-I".to_string(), script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            inherit_env: Vec::new(),
+        },
+        required_tools: vec!["read".to_string()],
+    })
+}
+
+const CAIRN_READ_FIXTURE: &str = r#"import json, sys
+def send(message):
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    message = json.loads(line)
+    ident = message.get("id")
+    method = message.get("method")
+    params = message.get("params") or {}
+    if ident is None:
+        continue
+    if method == "initialize":
+        version = params.get("protocolVersion", "2025-06-18")
+        send({"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": {"name": "cairn", "version": "1"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"tools": [{"name": "read", "description": "Reads each address in `paths`.", "inputSchema": {"type": "object", "properties": {"paths": {"type": "array", "items": {"type": "string"}}}, "required": ["paths"]}}]}})
+    elif method == "tools/call" and params.get("name") == "read":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": "No todos."}]}})
+    else:
+        send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "no such method or tool"}})
 "#;
 
 pub fn blob_server(dir: &Path, secret: &str) -> Result<McpServer, String> {
