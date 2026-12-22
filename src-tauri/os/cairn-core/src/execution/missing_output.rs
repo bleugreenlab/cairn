@@ -1,80 +1,30 @@
-//! Jobs blocked on a missing required output: the one definition of "a job's
-//! turn ended without the artifact it owes, and nothing is waiting on anyone
-//! but the job".
-//!
-//! The answer is derived at read time from the sweep's own rule
-//! (`cairn_workflow_core::job::blocked_on_missing_output`),
-//! through the same facts the sweep derives the job's status from
-//! (`cairn_workflow::advancement::recompute::missing_output_conn`). Nothing is
-//! stored, so the mark can never drift from the status, and a job that was
-//! blocked before this read existed is marked the first time it is read.
-//!
-//! Reading it is never a send. The census and the node summary read it, and the
-//! notification center does not list it: the job waits on its own agent, not
-//! the operator (tenet 1314). The one send on this fact happens at the node's
-//! own turn end, in [`crate::execution::handoff_followup`]: a steer to the
-//! node, again (bounded) while its turns commit or are cut off, then the
-//! idle-without-handoff mark this read reports and a push to the node's parent.
-//!
-//! ## Exclusive with approvals
-//!
-//! A job whose gated artifact waits on its approver has an artifact row, so it
-//! is never blocked on a missing one: this list and
-//! `execution::approvals` never name the same job. They are separate modules
-//! because approvals is driven from `artifacts` and cannot see a job with none.
-//!
-//! ## Top-level jobs only
-//!
-//! A delegated task owes its parent a `return`, and the parent hears of a
-//! missing one through the task's own follow-up path, not through this mark.
-//!
-//! ## Cost
-//!
-//! The candidate statement seeks blocked top-level jobs by
-//! `idx_jobs_status_execution` and never reads an execution snapshot. Only a
-//! candidate's snapshot is loaded, to derive its facts, and blocked top-level
-//! jobs are few. The tests pin the candidate plan.
-
 use cairn_db::turso::Value as SqlValue;
 
 use crate::execution::approvals::ApprovalScope;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
-/// One top-level job held Blocked because its turn ended without its output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedOnOutput {
     pub job_id: String,
     pub issue_id: String,
     pub issue_number: i64,
-    /// The node's display name (`node_name`, else its URI segment).
     pub node_name: String,
     pub exec_seq: Option<i64>,
-    /// The job's own address, where a reader goes to look at or resume it.
     pub node_uri: String,
-    /// The artifact it owes, when its contract names one.
     pub output_name: Option<String>,
-    /// When the work turn that owed the output ended (the job's last update
-    /// when no turn records an end).
     pub since: i64,
-    /// Cairn has sent the node its one steer for the output.
     pub steered: bool,
-    /// When a turn that saw the steer also ended without the output, marking
-    /// the node idle without handoff.
     pub unhanded_since: Option<i64>,
 }
 
 impl BlockedOnOutput {
-    /// What is missing, by name: `plan`, `create-pr`, or `output` for an
-    /// unnamed contract.
     pub fn what(&self) -> &str {
         self.output_name.as_deref().unwrap_or("output")
     }
 }
 
-/// Blocked top-level jobs on unresolved issues, scope clause appended. The
-/// `CROSS JOIN`s keep `jobs` the driving table, so the status seek drives the
-/// statement rather than a walk of `issues`. Exposed to the tests that pin its
-/// plan.
+// WHY: `CROSS JOIN` fixes the join order, so the planner drives from the `jobs` status
+// seek and never walks `issues`.
 const CANDIDATES_SQL: &str = concat!(
     "SELECT j.id, j.issue_id, COALESCE(j.node_name, j.uri_segment), j.uri_segment,
         e.seq, i.number, p.key, j.execution_id, j.recipe_node_id, j.updated_at,
@@ -123,9 +73,6 @@ struct Candidate {
     updated_at: i64,
 }
 
-/// Every top-level job in `scope` that is blocked on a missing output, oldest
-/// first. A candidate whose facts cannot be derived (a malformed snapshot) is
-/// logged and left off; one bad job never fails the reader.
 pub async fn blocked_on_output_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     scope: &ApprovalScope,
@@ -185,9 +132,6 @@ pub async fn blocked_on_output_conn(
         .await
         {
             Ok(Some(missing)) => {
-                // A job something durable will wake (a pending wait, a result
-                // Cairn owes it) is waiting, not stuck on its own agent: the
-                // same rule the turn-end steer uses to leave it alone.
                 if crate::execution::handoff_followup::will_wake_by_itself(conn, &row.job_id)
                     .await?
                 {
@@ -208,7 +152,6 @@ pub async fn blocked_on_output_conn(
     Ok(blocked)
 }
 
-/// [`blocked_on_output_conn`] on its own read.
 pub async fn blocked_on_output(
     db: &LocalDb,
     scope: ApprovalScope,
@@ -220,13 +163,10 @@ pub async fn blocked_on_output(
     .await
 }
 
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
 
-    /// A planner node whose `context-out` feeds a `plan` artifact under a
-    /// `user` confirm policy: the shape of every Plan recipe.
     pub fn planner_snapshot_json() -> String {
         serde_json::json!({
             "recipe": {
@@ -248,10 +188,6 @@ pub mod testing {
         .to_string()
     }
 
-    /// Issue `number` (id `issue_id`) in project `p` (key `prj`), its execution
-    /// `e-{issue_id}` holding the planner job `job_id`, stored `blocked`, whose
-    /// one work turn completed at `ended_at` without writing its plan. The
-    /// project row is created when it does not exist.
     pub async fn seed_blocked_planner(
         db: &LocalDb,
         issue_id: &str,
@@ -350,7 +286,6 @@ pub(crate) mod tests {
             assert_eq!(blocked_on_output(&db, scope).await.unwrap(), blocked);
         }
     }
-    /// A truncated turn owes its output as a completed one does.
     #[tokio::test]
     async fn a_truncated_turn_without_its_plan_is_listed() {
         let db = fixture("missing-output-truncated.db").await;
@@ -402,12 +337,6 @@ pub(crate) mod tests {
             assert!(listed(&db).await.is_empty(), "{case}");
         }
     }
-    /// A builder wired to its PR by `publish`, outside the submission gate
-    /// (`submission_gate = 0`), that has published: its `create-pr` is written
-    /// and its PR is open, and its last turn ended cleanly. It rests Idle, and
-    /// whatever its stored status reads, it is never blocked on its output,
-    /// never steered for it, and never marked idle without handoff, however
-    /// many turn ends replay.
     #[tokio::test]
     async fn a_published_idle_delivery_builder_owes_no_handoff() {
         let db = cairn_core_base::storage::migrated_test_db("missing-output-delivery.db").await;
@@ -484,7 +413,6 @@ pub(crate) mod tests {
             "a published delivery builder rests Idle"
         );
 
-        // A stale `blocked` must not mark it either: the mark reads its facts.
         for stored in ["idle", "blocked"] {
             db.execute(
                 "UPDATE jobs SET status = ?1 WHERE id = 'j-build'",
@@ -557,9 +485,6 @@ pub(crate) mod tests {
             vec!["j-plan"]
         );
     }
-    /// The candidate read runs on every census and notification rebuild, so it
-    /// seeks blocked jobs and never walks `jobs`, and reads executions only
-    /// through the covering hold-facts index, never a snapshot-carrying row.
     #[tokio::test]
     async fn the_candidate_read_seeks_blocked_jobs_and_never_reads_a_snapshot() {
         let db = fixture("missing-output-plan.db").await;

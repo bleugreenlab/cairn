@@ -1,59 +1,22 @@
-//! The executor protocol version, read from the paragraphs that describe it.
-//!
-//! Every executor protocol version is a published release, and the doc block
-//! above `EXECUTOR_PROTOCOL_VERSION` is its ledger: one `/// Version N (cairn/X)
-//! …` paragraph per version, beside `cairn/X does not move the number`
-//! paragraphs for changes that argue they need none. The constant is derived
-//! from that ledger, never authored: it is the highest bound heading in the
-//! block, plus one when the block carries a `/// Version NEXT` heading. A
-//! branch that changes the protocol writes `/// Version NEXT (cairn/N) …`, and
-//! the store binds the number when the branch lands on the default branch,
-//! rewriting that one heading to the tip's next version in the landed commit.
-//! Two branches both writing NEXT land as consecutive versions in landing order.
-//!
-//! A heading is a top-level doc line (`///` at column 0) whose text begins
-//! `Version N` or `Version NEXT`. Mid-sentence mentions, indented field docs,
-//! and the ledger's own `Versions 101–111 …` record are not headings, and a
-//! version's digits are read whole, so `Version 13` never matches inside
-//! `Version 135`.
-//!
-//! This file is compiled twice: into the crate, for the landing binder and the
-//! structural merge, and into `build.rs` by `#[path]`, which derives the
-//! constant. It therefore depends on `std` alone.
-//! `scripts/lib/executor-protocol-headings.ts` states the same grammar and the
-//! same landing rule for the TypeScript side, and
-//! `fixtures/executor-protocol-ledger-cases.json` holds the two to one table.
-//!
-//! The same ledger also derives the oldest executor a runner accepts. Every
-//! version paragraph above that minimum says how a runner handles an executor
-//! older than it, in exactly one line beginning `Older executors:`: either
-//! `gated by [`PeerFeature::…`]` (the runner does not rely on that version's
-//! change when the peer predates it), or `raises the minimum to this version,
-//! because …`. The minimum is the highest version whose paragraph raises it
-//! ([`derive_min_version`]); a `NEXT` paragraph that raises it raises it to
-//! the version it binds to, so the landing binder needs no second rule.
-
+// WHY: build.rs also compiles this file by `#[path]`, so it may use only std outside
+// tests. scripts/lib/executor-protocol-headings.ts implements the same grammar and
+// landing rule, and fixtures/executor-protocol-ledger-cases.json holds the two to one
+// table.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-/// The constant the ledger describes.
 pub const ANCHOR: &str = "EXECUTOR_PROTOCOL_VERSION";
 
-/// The word a heading's version follows.
 const HEADING_WORD: &str = "Version ";
 
-/// The provisional spelling of a version the landing has not bound yet.
 pub const PROVISIONAL: &str = "NEXT";
 
-/// What a heading declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HeadingVersion {
     Bound(u64),
     Next,
 }
 
-/// The version a heading line declares, and the byte range of its version
-/// token (the digits, or `NEXT`).
 pub fn heading(line: &str) -> Option<(HeadingVersion, Range<usize>)> {
     let doc = line.strip_prefix("///")?;
     let rest = doc
@@ -75,9 +38,6 @@ pub fn heading(line: &str) -> Option<(HeadingVersion, Range<usize>)> {
     Some((HeadingVersion::Bound(value), start..start + digits))
 }
 
-/// The lines of the doc block directly above `pub const {anchor}`, as indices
-/// into `text.lines()`: the contiguous `///` lines ending at the declaration.
-/// `None` when the file declares no such constant.
 pub fn doc_block(text: &str, anchor: &str) -> Option<Range<usize>> {
     let lines: Vec<&str> = text.lines().collect();
     let declaration = lines.iter().position(|line| declares(line, anchor))?;
@@ -95,19 +55,14 @@ fn declares(line: &str, anchor: &str) -> bool {
         .is_some_and(|rest| rest.trim_start().starts_with(':'))
 }
 
-/// One heading of the anchor's doc block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockHeading<'a> {
-    /// Index into `text.lines()`.
     pub line_index: usize,
     pub line: &'a str,
     pub version: HeadingVersion,
-    /// The version token's byte range within `line`.
     pub token: Range<usize>,
 }
 
-/// Every heading in the anchor's doc block, in source order; `None` when the
-/// file declares no such constant.
 pub fn block_headings<'a>(text: &'a str, anchor: &str) -> Option<Vec<BlockHeading<'a>>> {
     let block = doc_block(text, anchor)?;
     Some(
@@ -127,10 +82,6 @@ pub fn block_headings<'a>(text: &'a str, anchor: &str) -> Option<Vec<BlockHeadin
     )
 }
 
-/// The paragraphs of the anchor's doc block, each as its lines joined by `\n`:
-/// runs of `///` lines separated by blank `///` lines. `None` when the file
-/// declares no such constant. The version-paragraphs structural merge settles
-/// a conflict inside the block element-wise over these.
 pub fn doc_paragraphs(text: &str, anchor: &str) -> Option<Vec<String>> {
     let block = doc_block(text, anchor)?;
     let mut paragraphs = Vec::new();
@@ -155,12 +106,6 @@ pub fn doc_paragraphs(text: &str, anchor: &str) -> Option<Vec<String>> {
     Some(paragraphs)
 }
 
-/// The literal a `pub const {anchor}: u32 = N;` declaration carries, and its
-/// byte range in `text`. `None` when the declaration is not a literal (the
-/// derived form, `= derived::{anchor};`) or is absent.
-///
-/// While a literal is written, it must read what the ledger derives (the
-/// build asserts it), and a landing that binds a heading moves it too.
 pub fn literal(text: &str, anchor: &str) -> Option<(Range<usize>, u64)> {
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
@@ -182,12 +127,6 @@ pub fn literal(text: &str, anchor: &str) -> Option<(Range<usize>, u64)> {
     None
 }
 
-/// The version the ledger describes: the highest bound heading in the anchor's
-/// doc block, plus one when the block carries a `Version NEXT` heading.
-///
-/// Refuses a file with no such constant, a block with no bound heading, and a
-/// block with more than one NEXT heading: one change takes one version, and two
-/// provisional headings would claim the same one.
 pub fn derive_version(text: &str, anchor: &str) -> Result<u64, String> {
     let headings = block_headings(text, anchor)
         .ok_or_else(|| format!("no `pub const {anchor}` declaration to derive"))?;
@@ -206,7 +145,6 @@ pub fn derive_version(text: &str, anchor: &str) -> Result<u64, String> {
     }
 }
 
-/// The highest bound heading among `headings`, with any NEXT set aside.
 fn highest_bound(headings: &[BlockHeading<'_>], anchor: &str) -> Result<u64, String> {
     headings
         .iter()
@@ -222,28 +160,18 @@ fn highest_bound(headings: &[BlockHeading<'_>], anchor: &str) -> Result<u64, Str
         })
 }
 
-/// What opens the one line of a version paragraph that says how a runner
-/// handles an executor older than that version.
 pub const OLDER_EXECUTORS: &str = "Older executors:";
 
-/// The phrase of an [`OLDER_EXECUTORS`] line that raises the minimum.
 pub const RAISES_THE_MINIMUM: &str = "raises the minimum to this version, because";
 
 const GATED_BY: &str = "gated by [`PeerFeature::";
 
-/// How a version paragraph says a runner handles an executor older than it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OlderExecutors {
-    /// The runner does not rely on this version's change with an older peer;
-    /// the named `PeerFeature` variant is the gate.
     Gate(String),
-    /// An older peer is refused: this version is the minimum.
     Raise,
 }
 
-/// The [`OLDER_EXECUTORS`] line of one paragraph (its `///` lines joined by
-/// `\n`), or `None` when it has none. Refused: more than one such line, and a
-/// line that is neither a gate nor a raise.
 pub fn older_executor_line(paragraph: &str) -> Result<Option<OlderExecutors>, String> {
     let mut found = Vec::new();
     for line in paragraph.lines() {
@@ -282,8 +210,6 @@ pub fn older_executor_line(paragraph: &str) -> Result<Option<OlderExecutors>, St
     ))
 }
 
-/// The refusal for a version paragraph that says what a runner gets wrong
-/// but not how it handles that older executor.
 pub fn missing_older_executor_line(version: &str) -> String {
     format!(
         "Version {version} says what a runner gets wrong but not how it handles that older \
@@ -293,9 +219,6 @@ pub fn missing_older_executor_line(version: &str) -> String {
     )
 }
 
-/// The version paragraphs of the anchor's doc block: the version each heads
-/// (`NEXT` read as the version the block derives), its heading's spelling,
-/// and its text.
 pub fn version_paragraphs(text: &str, anchor: &str) -> Result<Vec<(u64, String, String)>, String> {
     let derived = derive_version(text, anchor)?;
     let paragraphs = doc_paragraphs(text, anchor)
@@ -313,15 +236,6 @@ pub fn version_paragraphs(text: &str, anchor: &str) -> Result<Vec<(u64, String, 
         .collect())
 }
 
-/// The oldest executor protocol a runner built from this ledger accepts: the
-/// highest version whose paragraph carries `Older executors: raises the
-/// minimum to this version, because …`.
-///
-/// Refused, beyond what [`derive_version`] refuses: a ledger that raises no
-/// minimum; a paragraph above the minimum with no `Older executors:` line (it
-/// would leave a version the runner accepts with no rule for it); and a gate
-/// line at or below the minimum (a runner never meets that executor, so the
-/// gate and its `PeerFeature` variant are dead and go with the raise).
 pub fn derive_min_version(text: &str, anchor: &str) -> Result<u64, String> {
     let mut read = Vec::new();
     for (version, label, paragraph) in version_paragraphs(text, anchor)? {
@@ -356,9 +270,6 @@ pub fn derive_min_version(text: &str, anchor: &str) -> Result<u64, String> {
     Ok(min)
 }
 
-/// The lines of the paragraph that the heading at `line_index` opens, joined
-/// by `\n`: that line and the `///` lines after it, up to a blank `///` line
-/// or the end of the doc lines.
 fn paragraph_at(text: &str, line_index: usize) -> String {
     text.lines()
         .skip(line_index)
@@ -371,11 +282,6 @@ fn paragraph_at(text: &str, line_index: usize) -> String {
         .join("\n")
 }
 
-/// How the paragraph the branch authors (the one [`plan_binding`] binds) says
-/// a runner handles an executor older than it; `None` when the branch
-/// authors no version. Refused: a landing [`plan_binding`] refuses, and an
-/// authored paragraph with no `Older executors:` line, a malformed one, or
-/// more than one.
 pub fn authored_older_executors(
     branch: &str,
     destination: &str,
@@ -392,26 +298,19 @@ pub fn authored_older_executors(
     }
 }
 
-/// The heading a landing must bind, and the number it takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadingBinding {
-    /// Index into the branch text's `lines()`.
     pub line_index: usize,
-    /// What the branch wrote: `NEXT`, or the number it chose by hand.
     pub authored: HeadingVersion,
-    /// The destination's version plus one.
     pub bound: u64,
 }
 
 impl HeadingBinding {
-    /// Whether binding changes the text at all: a hand-numbered heading that
-    /// already reads the next version stays as written.
     pub fn rewrites(&self) -> bool {
         self.authored != HeadingVersion::Bound(self.bound)
     }
 }
 
-/// The heading lines of a block, by the version they declare.
 fn lines_by_version<'a>(
     headings: &[BlockHeading<'a>],
 ) -> BTreeMap<HeadingVersion, BTreeSet<&'a str>> {
@@ -425,25 +324,6 @@ fn lines_by_version<'a>(
     grouped
 }
 
-/// The landing rule: which heading, if any, the branch authored against the
-/// destination it lands on, and the version that heading takes there.
-///
-/// `branch` must already contain `destination` (the landing replays it there
-/// first), so every heading the destination carries is on the branch
-/// byte-for-byte unless the branch reworded it. A heading is authored when the
-/// branch carries a heading line the destination does not, beyond one
-/// replacing each of the destination's lines it no longer carries under that
-/// version (a reworded heading line mints nothing). A NEXT heading is always
-/// authored. The authored heading, if there is one, takes the destination's
-/// version plus one, whatever number the branch chose: a hand-numbered heading
-/// that collided with one the destination landed first is rebound, exactly as
-/// NEXT is bound.
-///
-/// Refused: a destination that carries NEXT (nothing unbound may reach the
-/// default branch), more than one authored heading (one change takes one
-/// version), and a version the branch both reworded and added to (which line
-/// is new cannot be told apart). Either side failing to declare the constant
-/// fails closed.
 pub fn plan_binding(
     branch: &str,
     destination: &str,
@@ -463,7 +343,6 @@ pub fn plan_binding(
         ));
     }
     let destination_version = derive_version(destination, anchor)?;
-    // Refuses two NEXT headings on the branch before the per-version count does.
     derive_version(branch, anchor)?;
 
     let dest_lines = lines_by_version(&dest_headings);
@@ -517,9 +396,6 @@ fn render(version: HeadingVersion) -> String {
     }
 }
 
-/// The branch text with `binding`'s heading rewritten to its bound version,
-/// and the constant's literal with it while the constant is written as one.
-/// Every other byte is unchanged.
 pub fn apply_binding(
     branch: &str,
     binding: &HeadingBinding,
@@ -568,16 +444,6 @@ fn rewrite_heading(branch: &str, binding: &HeadingBinding) -> Result<String, Str
     Ok(out)
 }
 
-/// The landed commit's invariant, against the destination it landed on: no
-/// NEXT heading; no version number the destination does not head except the
-/// one after its own; and the derived version equal to the destination's (the
-/// branch changes no protocol) or one above it (it changes one). A reworded
-/// historical heading keeps its number, so it is not a new version.
-///
-/// The destination is measured by its bound headings. One that still carries a
-/// NEXT heading (a merge that skipped the binder put it there) is therefore at
-/// its highest bound version, and the landing that binds that heading to the
-/// version above it holds the invariant.
 pub fn landed_invariant(landed: &str, destination: &str, anchor: &str) -> Result<(), String> {
     let headings = block_headings(landed, anchor)
         .ok_or_else(|| format!("the landing declares no `pub const {anchor}`"))?;
@@ -591,6 +457,8 @@ pub fn landed_invariant(landed: &str, destination: &str, anchor: &str) -> Result
     }
     let dest_headings = block_headings(destination, anchor)
         .ok_or_else(|| format!("the destination declares no `pub const {anchor}`"))?;
+    // WHY: Not derive_version: a merge outside Cairn can leave the destination
+    // carrying NEXT, and the landing that binds that heading must still pass.
     let dest = highest_bound(&dest_headings, anchor)?;
     let landed_version = derive_version(landed, anchor)?;
     if let Some((_, written)) = literal(landed, anchor) {
@@ -651,8 +519,6 @@ mod tests {
         dest: String,
         ok: bool,
         binds_to: Option<u64>,
-        /// `"gate"`, `"raise"`, `"refused"`, or null when the branch
-        /// authors no version (or the landing refuses it).
         older_executor: Option<String>,
     }
 
@@ -744,13 +610,10 @@ mod tests {
             landed_invariant(branch, dest, ANCHOR).is_err(),
             "NEXT never lands"
         );
-        // Binding again against the same destination changes nothing.
         let again = plan_binding(&bound, dest, ANCHOR).unwrap().unwrap();
         assert!(!again.rewrites());
     }
 
-    /// While the constant is written as a literal, it moves with the heading
-    /// it is bound to, and a landing whose literal disagrees is refused.
     #[test]
     fn a_written_literal_moves_with_its_heading_and_must_agree() {
         let dest = "/// Version 141 adds y.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = 141;\n";
@@ -776,9 +639,6 @@ mod tests {
         landed_invariant(&disagreeing, dest, ANCHOR).unwrap_err();
     }
 
-    /// A destination a merge left carrying NEXT is at its highest bound
-    /// version: binding that heading to the next one lands, and leaving it or
-    /// skipping a version does not.
     #[test]
     fn a_destination_left_carrying_next_is_repaired_by_binding_it() {
         let tail =

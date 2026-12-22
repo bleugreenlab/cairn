@@ -1,13 +1,3 @@
-//! The closed peer-protocol era a corpus replays under.
-//!
-//! A corpus stores what its capture saw: each machine's recorded protocol version, and each
-//! arrival's required peer features as the names the journal recorded. Both mean what they meant
-//! to the journal-writing runner. Extraction records its own build's `EXECUTOR_PROTOCOL_VERSION`
-//! as `peer_protocol_basis`, not a measured journal-writer version. Replay uses that declared
-//! basis; no preflight binds the two builds. The replaying runner's `PeerFeature` vocabulary and
-//! minimum supported protocol have since moved. [`PeerProtocolEra`] is the one translation
-//! between the two: candidate filtering, the independent audit (and through both, every
-//! capacity-replacement event's machine) and extraction read nothing else.
 use super::corpus::{Arrival, Corpus, Machine};
 use cairn_common::executor_protocol::{
     PeerFeature, PeerProtocol, EXECUTOR_PROTOCOL_VERSION, MIN_SUPPORTED_EXECUTOR_PROTOCOL,
@@ -17,36 +7,19 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A `PeerFeature` gate deleted when the minimum supported protocol rose past it. A corpus
-/// captured before the deletion can still require it by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RetiredPeerFeature {
-    /// The variant's name, as the journal recorded it.
     pub name: &'static str,
-    /// The version whose ledger paragraph gated it.
     pub since: u32,
-    /// The first runner protocol whose `PeerFeature` no longer has it.
     pub retired_in: u32,
-    /// A `main` commit from before the retirement whose ledger still gated the feature: the
-    /// immutable source the row's other fields are read from.
     pub gated_at: &'static str,
-    /// The provenance of the change that deleted the gate and raised the minimum. A row added by
-    /// the retiring PR itself names the retiring issue (`"cairn://p/cairn/<N>"`), never a commit
-    /// SHA: the issue exists from filing, so the row does not change when the branch is carried
-    /// or squash-merged, and it resolves to both the PR and the landing commit. A branch SHA
-    /// changes on every carry and is never the commit that lands on `main`. Rows written after
-    /// their retirement had already landed may name that `main` commit instead.
+    // WHY: A row added by the retiring change names its issue, because a branch SHA
+    // changes on every carry and never lands on `main`.
     pub retired_by: &'static str,
-    /// The minimum established by that retiring revision.
     pub minimum_raised_to: u32,
 }
 
-/// Closed: a recorded name that is neither here nor in `PeerFeature::ALL` is refused, never
-/// dropped. Each entry is historical source, read at the last commit that still had the variant.
 pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
-    // `Older executors: gated by [`PeerFeature::WholeMemoryCharge`]` under `Version 185` in
-    // `executor_protocol.rs` at 1c70cbb9c7a8 (protocol 192). 2350a07c8702 (protocol 193)
-    // replaced that line with a raise of the minimum to 185 and deleted the variant.
     RetiredPeerFeature {
         name: "WholeMemoryCharge",
         since: 185,
@@ -55,9 +28,6 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
         retired_by: "2350a07c8702",
         minimum_raised_to: 185,
     },
-    // `Older executors: gated by [`PeerFeature::ItemSandboxMode`]` under `Version 186` at
-    // 190e0e511728 (protocol 193). 245dd9c332ee (protocol 194) replaced it with a raise of the
-    // minimum to 186 and deleted the variant.
     RetiredPeerFeature {
         name: "ItemSandboxMode",
         since: 186,
@@ -260,13 +230,9 @@ pub const RETIRED_PEER_FEATURES: [RetiredPeerFeature; 26] = [
     },
 ];
 
-/// What a recorded requirement means under an era.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequiredPeerFeature {
-    /// A live gate: the machine's replayed protocol must support it.
     Gated(PeerFeature),
-    /// A retired gate. Every protocol replay accepts is at or above the minimum, which is at or
-    /// above its `since`, so its satisfaction is derived rather than checked.
     ImpliedByMinimum(RetiredPeerFeature),
 }
 
@@ -279,15 +245,12 @@ impl RequiredPeerFeature {
     }
 }
 
-/// The declared extraction protocol, against which recorded versions and feature names are read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerProtocolEra {
     basis: u32,
 }
 
 impl PeerProtocolEra {
-    /// The declared extraction era. A basis newer than this runner, or older than the oldest
-    /// executor it accepts, cannot be replayed faithfully.
     pub fn of(basis: u32) -> Result<Self, String> {
         if basis > EXECUTOR_PROTOCOL_VERSION {
             return Err(format!(
@@ -306,12 +269,6 @@ impl PeerProtocolEra {
         self.basis
     }
 
-    /// The protocol replay holds a machine recorded at `recorded` to: exactly that version, with
-    /// exactly its own features, the basis included. No feature newer than the basis can be
-    /// required of a machine (see [`Self::requirement`]), so feature admission needs no
-    /// promotion, and a peer-dependent judgement such as [`Self::judged_kind`] sees the recorded
-    /// peer. A machine above the basis or below this runner's minimum cannot be replayed
-    /// faithfully.
     pub fn machine(self, recorded: u32) -> Result<PeerProtocol, String> {
         let basis = self.basis;
         if recorded > basis {
@@ -327,9 +284,6 @@ impl PeerProtocolEra {
         }
     }
 
-    /// What the recorded requirement `name` means under this era. A live feature newer than the
-    /// basis cannot have been required by its capture. A name `PeerFeature` no longer has resolves
-    /// only through [`RETIRED_PEER_FEATURES`]; any other name is refused.
     pub fn requirement(self, name: &str) -> Result<RequiredPeerFeature, String> {
         let basis = self.basis;
         if let Some(feature) = PeerFeature::ALL.into_iter().find(|f| f.name() == name) {
@@ -348,8 +302,6 @@ impl PeerProtocolEra {
         Ok(RequiredPeerFeature::ImpliedByMinimum(retired))
     }
 
-    /// A retired name's satisfaction is derived from the minimum, so it needs the minimum to cover
-    /// its `since` and a basis that predates its retirement.
     fn implied_by_minimum(self, retired: RetiredPeerFeature) -> Result<(), String> {
         let basis = self.basis;
         let name = retired.name;
@@ -372,8 +324,6 @@ impl PeerProtocolEra {
         names.iter().map(|name| self.requirement(name)).collect()
     }
 
-    /// Whether replay may place `entry` on `machine` as far as peer protocol goes. It fails closed
-    /// on anything the era refuses, although corpus validation refuses that before replay starts.
     pub fn admits(self, entry: &Arrival, machine: &Machine) -> bool {
         let Ok(peer) = self.machine(machine.peer_protocol_version) else {
             return false;
@@ -384,10 +334,6 @@ impl PeerProtocolEra {
             .all(|name| self.requirement(name).is_ok_and(|r| r.satisfied_by(peer)))
     }
 
-    /// The admission kind a runner judges for recorded `kind` on `machine`: production's one
-    /// judgement, applied to the machine's recorded peer. Corpus validation reads every machine
-    /// through [`Self::machine`] first, so a refusal here is a harness fault, returned rather
-    /// than defaulted.
     pub fn judged_kind(
         self,
         kind: CellAdmissionKind,
@@ -396,13 +342,10 @@ impl PeerProtocolEra {
         let peer = self
             .machine(machine.peer_protocol_version)
             .map_err(|error| format!("machine {}: {error}", machine.id))?;
-        // Every peer replay accepts is at or above the minimum, past the retired
-        // `ResidencyBesideAlone` gate, so it judges each kind as itself.
         let _ = peer;
         Ok(kind)
     }
 
-    /// The distinct retired names `arrival` requires.
     fn retired_names(self, arrival: &Arrival) -> Result<BTreeSet<&'static str>, String> {
         let mut names = BTreeSet::new();
         for required in self.requirements(&arrival.required_peer_features)? {
@@ -414,16 +357,11 @@ impl PeerProtocolEra {
     }
 }
 
-/// What freeze discloses about one split's peer-protocol era, counted from the stored bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerProtocolInventory {
     pub basis: u32,
-    /// Snapshot machines by recorded protocol version.
     pub machine_versions: BTreeMap<u32, u64>,
-    /// Capacity-replacement events' machines by recorded protocol version, counted apart from
-    /// the snapshot.
     pub capacity_event_versions: BTreeMap<u32, u64>,
-    /// Every retired-table name, with the arrivals and seeded occupants that require it.
     pub retired_requirements: BTreeMap<&'static str, RetiredRequirementCounts>,
 }
 
@@ -434,8 +372,6 @@ pub struct RetiredRequirementCounts {
 }
 
 impl PeerProtocolInventory {
-    /// Whether any requirement was satisfied only by derivation through the retired table, rather
-    /// than checked against a recorded version.
     pub fn derived_satisfaction(&self) -> bool {
         self.retired_requirements
             .values()
@@ -453,8 +389,6 @@ impl PeerProtocolInventory {
     }
 }
 
-/// Freeze's `peer_protocol_era` disclosure: the constants replay read, the retired table, and each
-/// split's inventory. Both splits come from one capture, so they must share one basis.
 pub fn disclosure(
     tuning: &PeerProtocolInventory,
     heldout: &PeerProtocolInventory,
@@ -472,9 +406,6 @@ pub fn disclosure(
 }
 
 impl Corpus {
-    /// The era every replay consumer reads, once every recorded version and requirement has been
-    /// read through it: the snapshot machines, every capacity-replacement event's machine, and
-    /// every arrival and seeded occupant.
     pub fn peer_protocol_era(&self) -> Result<PeerProtocolEra, String> {
         let era = PeerProtocolEra::of(self.header.peer_protocol_basis)?;
         for machine in &self.machines {
@@ -505,7 +436,6 @@ impl Corpus {
         Ok(era)
     }
 
-    /// Counts, from the stored bytes, what freeze discloses about the split's peer-protocol era.
     pub fn peer_protocol_inventory(&self) -> Result<PeerProtocolInventory, String> {
         let era = self.peer_protocol_era()?;
         let mut inventory = PeerProtocolInventory {
@@ -579,7 +509,6 @@ mod tests {
                 assert_eq!(replayed.version(), version);
             }
         }
-        // A machine at the basis is not promoted: it lacks every gate newer than the basis.
         let at_basis = PeerProtocolEra::of(HISTORICAL)
             .unwrap()
             .machine(HISTORICAL)
@@ -614,8 +543,6 @@ mod tests {
                 "{context}"
             );
         }
-        // A v195 peer judged an acquisition as a command. That era is below the minimum, so a
-        // capture from it is refused rather than read with today's judgement.
         let command_era = 195;
         assert!(command_era < MIN_SUPPORTED_EXECUTOR_PROTOCOL);
         let error = PeerProtocolEra::of(command_era).unwrap_err();
@@ -1003,7 +930,6 @@ mod tests {
                     "WithheldLogins": {"arrivals": 0, "seeded_occupants": 0}},
                 "derived_satisfaction": true})
         );
-        // The basis is required and must be one this runner can replay.
         let basis_field = format!("\"peer_protocol_basis\":{HISTORICAL}");
         let unbased = text.replacen(&format!("{basis_field},"), "", 1);
         assert_ne!(unbased, text);
@@ -1011,7 +937,6 @@ mod tests {
         let zero = text.replacen(&basis_field, "\"peer_protocol_basis\":0", 1);
         let error = Corpus::parse_jsonl(zero.as_bytes(), Split::Tuning).unwrap_err();
         assert!(error.contains("peer_protocol_basis 0"), "{error}");
-        // At its retirement a retired name is refused, and an unknown name is never dropped.
         let mut retired = corpus.clone();
         retired.header.peer_protocol_basis = 212;
         retired.machines[0].peer_protocol_version = 212;

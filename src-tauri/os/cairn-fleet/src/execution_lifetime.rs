@@ -121,15 +121,9 @@ impl ClaimedAttemptSilence {
     }
 }
 
-/// What one connection's latest posted state says about a claimed attempt.
-///
-/// `executingRequests` is checked first because it is the strongest statement,
-/// then the executor's own queue, then `grantedAttempts`, which covers the
-/// phases with no process: acquiring a cell, materializing a checkout, and the
-/// gap between batch items. `recentCompletions` is not progress: the executor
-/// writes a result ahead of any snapshot that drops the attempt from its
-/// grants, so a completion the runner still has no result for is a result that
-/// was lost.
+// WHY: The executor writes a result ahead of any snapshot that drops the attempt from
+// its grants, so a listed completion with no result here is a lost result, not
+// progress.
 pub fn account_of_claimed_attempt(
     snapshot: &FleetSnapshot,
     link_silent: bool,
@@ -168,8 +162,6 @@ pub fn account_of_claimed_attempt(
     }
 }
 
-/// A batch's level-triggered stop, shared with preparation and placement.
-/// Waiting after a stop observes it immediately; no wakeup can be missed.
 pub struct PlacementStop {
     stopped: tokio::sync::watch::Sender<bool>,
 }
@@ -197,9 +189,6 @@ impl PlacementStop {
         })
     }
 
-    /// Only for waits whose drop guards can end them. Dropping a residency
-    /// acquisition releases its own queue and route guards, not another caller's.
-    /// A granted command batch must instead await its machine's terminal report.
     pub async fn until<T>(&self, work: impl std::future::Future<Output = T>) -> Option<T> {
         tokio::select! {
             biased;
@@ -209,10 +198,6 @@ impl PlacementStop {
     }
 }
 
-/// The moment this runner began shutting down, published once.
-///
-/// Level-triggered on purpose: a request that starts waiting after the stop
-/// must see it at once, not wait for a wakeup that already happened.
 pub struct RunnerStop {
     pub stopped_at: tokio::sync::watch::Sender<Option<u64>>,
 }
@@ -225,7 +210,6 @@ impl Default for RunnerStop {
 }
 
 impl RunnerStop {
-    /// Record the stop. The first record stands; a second call changes nothing.
     pub fn begin(&self, at_unix_ms: u64) {
         self.stopped_at.send_if_modified(|stopped_at| {
             if stopped_at.is_some() {
@@ -240,7 +224,6 @@ impl RunnerStop {
         *self.stopped_at.borrow()
     }
 
-    /// Resolves with the stop's instant once the runner has begun stopping.
     pub async fn stopped(&self) -> u64 {
         let mut observed = self.stopped_at.subscribe();
         let stopped_at = observed
@@ -250,35 +233,21 @@ impl RunnerStop {
             .and_then(|at| *at);
         match stopped_at {
             Some(at) => at,
-            // The sender lives as long as the fleet that owns it, so this is
-            // unreachable while anything can still be waiting on it.
             None => std::future::pending().await,
         }
     }
 }
 
-/// Run batches a durable row of this runner claims, and those an orderly stop
-/// left running because of it. One lock covers both, so a stop deciding to
-/// keep a batch and an owner withdrawing a hold whose row was never written
-/// cannot interleave: whichever comes second sees what the first did.
+// WHY: One lock covers both maps, so a stop keeping a batch and an owner withdrawing an
+// unrecorded hold cannot interleave.
 #[derive(Default)]
 pub struct RunBatchHolds {
-    /// How many holds name each request.
     pub counts: HashMap<String, usize>,
-    /// The attempt each kept batch runs as, and the link it was granted on.
     pub left_running: HashMap<String, (String, String, u64)>,
 }
 
-/// A durable row's claim on a run batch, for as long as its owner holds it.
-///
-/// The row (a held or parked wait, or a detached row) is what the next runner
-/// adopts the batch's result through, so while one is held an orderly stop
-/// leaves the batch's remote work running rather than cancelling it. Its owner
-/// takes it before writing the row, so no stop can land between a committed
-/// row and its hold, and withdraws it ([`Self::withdraw_unrecorded`]) when the
-/// write does not land. Dropping it after the stop began changes nothing: the
-/// stop has read the holds, and the order shutdown drops things in cannot
-/// undo that.
+// WHY: The next runner adopts the batch's result through its durable row. Take the hold
+// before writing that row, so no stop can land between a committed row and its hold.
 pub struct RunBatchHold<const START_OPEN: bool, H> {
     fleet: Arc<FleetRuntime<START_OPEN, H>>,
     request_id: String,
@@ -286,9 +255,6 @@ pub struct RunBatchHold<const START_OPEN: bool, H> {
 }
 
 impl<const START_OPEN: bool, H> RunBatchHold<START_OPEN, H> {
-    /// Give the hold back because its row was never written: with no claim
-    /// for the next runner to adopt the result through, a batch the stop
-    /// already left running is cancelled now, as the stop would have.
     pub fn withdraw_unrecorded(mut self) {
         self.released = true;
         let kept = {
@@ -340,8 +306,6 @@ impl<const START_OPEN: bool, H> Drop for RunBatchHold<START_OPEN, H> {
 }
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    /// Name `request_id` as a run batch a durable row of this runner claims,
-    /// until the returned hold drops.
     pub fn hold_run_batch(self: &Arc<Self>, request_id: &str) -> RunBatchHold<START_OPEN, H> {
         *self
             .run_batch_holds
@@ -357,11 +321,8 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         }
     }
 
-    /// Whether an orderly stop leaves a granted run batch running on
-    /// `executor_id` instead of cancelling it: a durable row claims it, so the
-    /// next runner adopts the result the machine resends. The colocated
-    /// executor is told to shut down with this runner and its work dies with
-    /// it, so a batch there is cancelled and settled as before.
+    // WHY: The colocated executor shuts down with this runner, so no later runner can
+    // adopt a batch there.
     pub fn run_batch_shutdown(
         &self,
         identity: &RequestIdentity,
@@ -389,8 +350,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         true
     }
 
-    /// Whether this runner's stop left run batch `request_id` running on its
-    /// machine, so its durable row belongs to the next runner to settle.
     pub fn left_running_at_stop(&self, request_id: &str) -> bool {
         self.run_batch_holds
             .lock()
@@ -404,8 +363,6 @@ pub fn residency_queue_entry_id(holder: &ResidencyHolder) -> String {
     format!("residency-acquire:{}", holder.storage_key())
 }
 
-/// What a reattached connection still owes an accounting for: the generation
-/// that owes it, and the executions carried across the gap into it.
 pub type HeldExecutions = (u64, HashMap<RequestIdentity, queue::HeldClaim>);
 
 pub struct WitnessedAccount<'a> {
@@ -416,12 +373,6 @@ pub struct WitnessedAccount<'a> {
 }
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    /// What the machine holding `key`'s claim says about it now.
-    ///
-    /// `None` once the entry has left the queue: its outcome is on its way to
-    /// the waiter, and that says nothing about the machine. A claim that went
-    /// back to the queue after its grant has no machine answering for it, which
-    /// reads the same as a link that is down.
     pub fn claimed_attempt_account(
         &self,
         key: &RequestIdentity,
@@ -454,9 +405,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         ))
     }
 
-    /// An ordered account after a witnessed grant can prove loss without a
-    /// reconnect. The grant hold spans every start phase and retained result;
-    /// serialized publication prevents a pre-start account overtaking it.
     pub fn reconcile_witnessed_attempts<P>(
         &self,
         account: WitnessedAccount<'_>,
@@ -521,13 +469,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         }
     }
 
-    /// Settle work held across a gap against what the machine says it has.
-    ///
-    /// The first snapshot of the new connection is the machine's own account of
-    /// what it is running. Anything held that does not appear in it did not
-    /// survive — the process behind the link was replaced while the link was
-    /// down — and is resolved now rather than left waiting for a result nobody
-    /// is going to send.
     pub fn reconcile_held_executions(
         &self,
         executor_id: &str,
@@ -623,8 +564,6 @@ pub struct PendingLifetimeResult {
     pub executor_id: String,
     pub generation: u64,
     pub waiter: oneshot::Sender<ResidencyResult>,
-    /// Runner queue claim whose response survives a link gap and follows its
-    /// rebound generation. Plain RPCs carry no claim.
     pub granted_entry_id: Option<String>,
 }
 pub type PendingResidencyResults = HashMap<String, PendingLifetimeResult>;
@@ -655,8 +594,6 @@ pub struct PendingDrainResult {
     pub waiter: oneshot::Sender<Result<bool, String>>,
 }
 
-// Constructed only by the macOS adoption API; the response arm that answers it
-// is platform-neutral, so the type exists everywhere.
 pub struct PendingTreeAdoptionResult {
     pub generation: u64,
     pub waiter: oneshot::Sender<
@@ -678,24 +615,6 @@ pub fn residency_core_failure(
 }
 
 impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    /// Hold this executor's running work across a link gap.
-    ///
-    /// A link going away is a fact about a socket, not about the machine behind
-    /// it. A `cairn-executor` keeps its cells running through a gap and dials
-    /// back on its own, so the commands it is running are still running and
-    /// their results are still coming. Resolving them the instant a transport
-    /// blip lands is what made every blip cost whatever the machine was doing:
-    /// one check lane died sixteen minutes into its run that way, and another
-    /// died part-way through writing objects that a different node was then
-    /// wedged without.
-    ///
-    /// Held work is bounded from three directions: the reattached connection
-    /// accounts for it against its first snapshot
-    /// ([`Self::reconcile_held_executions`]), the runner abandons it as soon as
-    /// the machine's enrollment is gone (`abandon_held_executions`),
-    /// and each submitter's own silence watchdog remains underneath. Only the
-    /// first two are evidence; the watchdog ends a submitter's wait, and the
-    /// purpose debt behind it stays until evidence arrives.
     pub fn hold_executions_across_link_gap(
         &self,
         executor_id: &str,
@@ -714,11 +633,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         held
     }
 
-    /// Re-bind work held across a gap to the connection that came back.
-    ///
-    /// What identifies an execution is what it is on the machine, not the link
-    /// that carried the order, so a result computed during the gap arrives on
-    /// the new generation and has to be accepted there.
     pub fn rebind_held_executions(
         &self,
         executor_id: &str,
@@ -734,11 +648,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         rebound
     }
 
-    /// Resolve the calls whose answers were in flight when the link went.
-    ///
-    /// A call has nothing running behind it worth preserving: it is a question
-    /// that is cheap to ask again, and the answer it was waiting for described
-    /// a moment that has already passed. These fail on any link loss.
     pub fn fail_calls_for_executor(&self, executor_id: &str, diagnostic: &str) {
         self.fail_residency_calls(executor_id, diagnostic, false);
     }
@@ -1181,9 +1090,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 {
                     continue;
                 }
-                // A job's own environment answers before an environment merely
-                // serving the same project, and a workflow's before a dev
-                // instance's, so the read lands on the most specific holder.
                 let holder_rank = match residency.holder {
                     ResidencyHolder::Job { .. } => 0u8,
                     ResidencyHolder::ProjectTerminals { .. } => 1,
@@ -1209,8 +1115,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                     continue;
                 }
                 let specificity = if owner_ref_matches { 0u8 } else { 1u8 };
-                // Ranked on the first element; the connection generation and
-                // the holder ride along to build the fence.
                 candidates.push((
                     (
                         specificity,
@@ -2569,8 +2473,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 .filter(|entry| !reported(entry))
                 .map(executor_public_name),
         );
-        // No machine attached at all is not every machine having reported;
-        // it names no one because none has said anything.
         if awaiting.is_empty() && !connections.is_empty() {
             RequestReport::Gone { inventoried: true }
         } else {
@@ -2797,8 +2699,8 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 false
             }
 
-            // The local room forgets a released hold immediately, but a shared
-            // lifetime charge waits for the matching release acknowledgment.
+            // WHY: The local room forgets a released hold at once, but a shared
+            // lifetime charge waits for this acknowledgment.
             ExecutorMessage::HeadroomReleased { entry_id } => {
                 self.shared_headroom_released(&entry_id, executor_id, generation);
                 false
@@ -2811,9 +2713,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 self.offer_answered(executor_id, generation, machine_facts_posted);
                 false
             }
-            // A truthful refusal. The entry returns to the queue and routes to
-            // the next candidate rather than waiting here for room that this
-            // machine has just said it does not have.
             ExecutorMessage::Decline {
                 entry_id,
                 reason,
@@ -2821,9 +2720,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 disk,
             } => {
                 self.counters.refusal();
-                // The id alone is not what an operator searches for: the
-                // colocated machine's id is `colocated`, while every surface
-                // calls it `local`. Both are named so either finds the line.
                 let executor = self
                     .executor_public_name(executor_id)
                     .unwrap_or_else(|| executor_id.to_string());
@@ -2834,12 +2730,9 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                         .map(|disk| format!("; {}", queue::disk_decline_summary(disk)))
                         .unwrap_or_default()
                 );
-                // A parked request is re-asked when the machine announces newer
-                // room, so the same answer can come back for as long as a hold
-                // lasts. The first answer of a kind is the news;
-                // its repeats are folded into the entry's recorded decline and
-                // logged quietly.
-                // A refusal after a grant is not proof that nothing ran.
+                // WHY: A parked request is re-asked whenever the machine announces
+                // newer room, so the same answer can repeat for as long as a hold
+                // lasts. A refusal after a grant is not proof that nothing ran.
                 let was_offered = matches!(self.queue.state_of(&entry_id),
                     Some(queue::EntryState::Offered { executor_id: ref on, generation: link, .. })
                         if on == executor_id && link == generation);
@@ -2875,8 +2768,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                     }
                     self.dispatcher_declined(&entry_id, executor_id, refused);
                 }
-                // Even a decline the entry has moved past proves the machine
-                // answers offers.
                 self.offer_answered(executor_id, generation, machine_facts_posted);
                 false
             }
@@ -3068,8 +2959,6 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     ) {
         match verdict {
             queue::ClaimVerdict::Granted => self.dispatcher_claimed(entry_id, executor_id, refused),
-            // The machine needs to release its ticket. No grant reached it,
-            // so there is no attempt to cancel.
             queue::ClaimVerdict::Lost => {
                 let _ = self.send_to(
                     executor_id,

@@ -1,16 +1,3 @@
-//! Copy-on-write cloning of directory trees, and the measures that make its
-//! sharing visible.
-//!
-//! A clone shares every data extent with its source until one side writes.
-//! Neither the logical size nor the allocated blocks (`st_blocks`) a file
-//! reports says anything about that sharing: on APFS, XFS and btrfs alike each
-//! clone reports its full allocation. [`exclusive_bytes`] is the honest
-//! per-file figure, the bytes a deletion would actually free.
-//!
-//! Whether a volume can clone at all is decided by [`probe`] actually cloning a
-//! small file there, never by the platform: APFS, XFS with `reflink=1` and
-//! btrfs clone; ext4 and tmpfs do not.
-
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -22,7 +9,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Whether a volume clones files by copy-on-write, and which filesystem it is.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "kind",
@@ -45,9 +31,6 @@ impl CowSupport {
         }
     }
 
-    /// The operator-facing reason a volume cannot clone, naming the filesystem
-    /// so the line says what to fix: `build volume does not support
-    /// copy-on-write clones (ext4)`. `None` when the volume clones.
     pub fn ineligible_reason(&self) -> Option<String> {
         match self {
             Self::Supported { .. } => None,
@@ -64,12 +47,6 @@ fn probe_cache() -> &'static Mutex<HashMap<u64, CowSupport>> {
     CACHE.get_or_init(Default::default)
 }
 
-/// Whether the volume holding `dir` clones files. `dir` need not exist yet:
-/// its nearest existing ancestor is probed, which is where it would be created.
-///
-/// The probe writes a small file there, clones it, and removes both. The answer
-/// is cached per device for the process lifetime; a probe that could not even
-/// write its file is not cached, since that says nothing about the volume.
 pub fn probe(dir: &Path) -> CowSupport {
     let existing = match nearest_existing_dir(dir) {
         Ok(existing) => existing,
@@ -89,6 +66,8 @@ pub fn probe(dir: &Path) -> CowSupport {
     let filesystem = filesystem_name(&existing);
     let verdict = match probe_clone(&existing) {
         Ok(()) => CowSupport::Supported { filesystem },
+        // WHY: Not cached: failing to write the probe file says nothing about whether
+        // the volume clones.
         Err(ProbeFailure::CannotWrite(error)) => {
             return CowSupport::Unsupported {
                 filesystem,
@@ -117,8 +96,6 @@ pub fn probe(dir: &Path) -> CowSupport {
     verdict
 }
 
-/// Whether `src` can be cloned to `dst`: both must be on one volume (a clone
-/// across volumes fails with `EXDEV`), and that volume must clone.
 pub fn probe_pair(src: &Path, dst: &Path) -> CowSupport {
     let devices = nearest_existing_dir(src)
         .and_then(|src| device_id(&src))
@@ -185,9 +162,8 @@ fn device_id(path: &Path) -> io::Result<u64> {
     Ok(fs::metadata(path)?.dev())
 }
 
-/// Windows has no stable device id in `std`; the volume prefix (`C:`, a UNC
-/// share) names the volume well enough to keep a cross-volume clone from being
-/// attempted.
+// WHY: std exposes no stable device id on Windows; the volume prefix is enough to
+// refuse a cross-volume clone.
 #[cfg(not(unix))]
 fn device_id(path: &Path) -> io::Result<u64> {
     use std::hash::{Hash, Hasher};
@@ -222,7 +198,8 @@ fn filesystem_name(path: &Path) -> String {
     if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
         return "unknown".into();
     }
-    // `f_type` is signed on some targets; the magic numbers are 32-bit.
+    // WHY: f_type is signed on some targets, so widening can sign-extend the 32-bit
+    // magic.
     let magic = (stat.f_type as u64) & 0xffff_ffff;
     match magic {
         0xEF53 => "ext4".into(),
@@ -244,22 +221,14 @@ fn filesystem_name(_path: &Path) -> String {
     "unknown".into()
 }
 
-/// What [`clone_tree`] should leave out and how long it may take.
 #[derive(Debug, Clone, Default)]
 pub struct CloneOptions {
-    /// Paths relative to the source root that are not cloned. An excluded
-    /// directory is skipped with everything beneath it.
     pub exclude: Vec<PathBuf>,
-    /// The walk stops between files once this passes, removes what it staged,
-    /// and fails with [`CloneError::DeadlineExceeded`]. A clone that has
-    /// already completed is published regardless.
     pub deadline: Option<Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneReport {
-    /// Entries the per-file walk cloned. `None` for a single whole-directory
-    /// clone (macOS), which does not enumerate.
     pub entries: Option<u64>,
     pub elapsed: Duration,
 }
@@ -289,19 +258,8 @@ impl CloneError {
     }
 }
 
-/// Clone the tree at `src` to `dst` by copy-on-write, strictly: there is no
-/// byte-copy fallback, so a volume that cannot clone fails here instead of
-/// silently deep-copying a multi-gigabyte build tree.
-///
-/// `dst` must not exist. The tree is cloned into a sibling staging name and
-/// published by a no-replace rename, so `dst` is either absent or complete;
-/// staging is removed on every error.
-///
-/// On macOS this is one `clonefile(2)` of the directory. Elsewhere it is a
-/// parallel walk that clones each regular file (FICLONE), recreates
-/// directories and symlinks, and copies permission bits and nanosecond
-/// modification times. Preserving mtimes is load-bearing: Cargo decides
-/// freshness by comparing them, and a file clone copies data, not metadata.
+// WHY: There is no byte-copy fallback: a volume that cannot clone must fail here
+// rather than silently deep-copy a multi-gigabyte build tree.
 pub fn clone_tree(
     src: &Path,
     dst: &Path,
@@ -310,10 +268,6 @@ pub fn clone_tree(
     clone_tree_until(src, dst, options, &|| false)
 }
 
-/// [`clone_tree`] that also ends, removing what it staged, once `stopped`
-/// answers true. It is asked where the deadline is: before a whole-tree clone
-/// (which, once begun, is one uninterruptible call) and between entries of a
-/// per-file walk.
 pub fn clone_tree_until(
     src: &Path,
     dst: &Path,
@@ -363,10 +317,6 @@ pub fn copy_tree_until(
     })
 }
 
-/// Clone one regular file by copy-on-write, strictly: `clonefile(2)` on
-/// macOS, a reflink (FICLONE, ReFS block cloning) elsewhere, and never a byte
-/// copy. `dst` must not exist. The clone carries the source's bytes as they
-/// stood at the instant of the call; on failure nothing is left at `dst`.
 pub fn clone_file(src: &Path, dst: &Path) -> Result<(), CloneError> {
     if dst.symlink_metadata().is_ok() {
         return Err(CloneError::DestinationExists(dst.to_path_buf()));
@@ -431,9 +381,8 @@ fn clone_tree_staged(
         let _ = remove_any(&staging);
         error
     };
-    // A clone that completed is published even if it finished past the
-    // deadline: deleting a whole cloned tree here would cost far more than the
-    // clone did, and the caller decides what a late clone is worth.
+    // WHY: A clone that finished past the deadline is still published: deleting a
+    // whole cloned tree costs far more than the clone did.
     let entries = clone_into(src, &staging, options).map_err(discard)?;
     rename_noreplace(&staging, dst).map_err(|error| {
         discard(if error.kind() == io::ErrorKind::AlreadyExists {
@@ -456,6 +405,8 @@ fn native_clone_into(
     stopped: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<u64>, CloneError> {
     use std::os::unix::ffi::OsStrExt;
+    // WHY: clonefile(2) of a directory is one uninterruptible call, so the stop and
+    // the deadline can only be checked before it.
     if stopped() {
         return Err(CloneError::Stopped { cloned: 0 });
     }
@@ -522,8 +473,6 @@ struct WalkEntry {
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const WALK_THREADS: usize = 8;
 
-/// Clone `src` into a new directory `root` one file at a time with
-/// `clone_file`, which must create its destination (it never exists yet).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn walk_clone(
     src: &Path,
@@ -614,7 +563,7 @@ fn walk_clone(
         return Err(error);
     }
 
-    // Directory metadata last and deepest first: creating entries moves a
+    // WHY: Directory metadata goes last and deepest first: creating entries moves a
     // directory's mtime, and a read-only directory admits no new entries.
     let cloned = cloned.into_inner();
     for entry in entries.iter().rev() {
@@ -633,8 +582,6 @@ fn walk_clone(
     Ok(entries.len() as u64)
 }
 
-/// Every entry beneath `src` (not following symlinks), parents before
-/// children. Sockets and FIFOs are skipped: a clone cannot carry them.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 fn collect_entries(
     src: &Path,
@@ -698,8 +645,8 @@ fn make_symlink(target: &Path, link: &Path, original: &Path) -> io::Result<()> {
     }
 }
 
-/// Stamp `path` with `metadata`'s permission bits and access and modification
-/// times, to the nanosecond.
+// WHY: Cargo decides freshness by comparing mtimes, and a file clone copies data but
+// not metadata.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 #[cfg(unix)]
 fn copy_metadata(path: &Path, metadata: &fs::Metadata, symlink: bool) -> io::Result<()> {
@@ -759,8 +706,8 @@ fn remove_any(path: &Path) -> io::Result<()> {
     }
 }
 
-/// A clone carries its source's permission bits, including read-only
-/// directories that would refuse the removal of their entries.
+// WHY: A clone carries its source's read-only directories, which refuse the removal of
+// their entries.
 #[cfg(unix)]
 fn make_tree_writable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -821,7 +768,7 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
     let error = io::Error::last_os_error();
     match error.raw_os_error() {
-        // A kernel or filesystem without RENAME_NOREPLACE.
+        // WHY: The kernel or the filesystem lacks RENAME_NOREPLACE.
         Some(libc::ENOSYS) | Some(libc::EINVAL) => rename_checked(from, to),
         _ => Err(error),
     }
@@ -840,8 +787,8 @@ fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
-/// The blocks a file has allocated: `st_blocks` on Unix, which counts a
-/// clone's shared extents in full; the logical length elsewhere.
+// WHY: APFS, XFS and btrfs all count a clone's shared extents in full in st_blocks, so
+// this overstates what deleting a clone frees.
 pub fn allocated_bytes(metadata: &fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
@@ -854,30 +801,19 @@ pub fn allocated_bytes(metadata: &fs::Metadata) -> u64 {
     }
 }
 
-/// The bytes of the regular file at `path` that no other file shares: what
-/// deleting it alone would free.
-///
-/// Linux reads the FIEMAP extent map and sums the extents not flagged shared
-/// (XFS and btrfs both flag them). macOS reads APFS's private-size attribute.
-/// Anywhere the measure is unavailable, and on any error, this is
-/// [`allocated_bytes`], which overcounts a clone but is never below the truth
-/// for an unshared file.
 pub fn exclusive_bytes(path: &Path, metadata: &fs::Metadata) -> u64 {
     let allocated = allocated_bytes(metadata);
     if !metadata.is_file() {
         return allocated;
     }
     match platform_exclusive_bytes(path, false) {
-        // Compressed extents report their uncompressed length; the allocation
+        // WHY: Compressed extents report their uncompressed length; the allocation
         // bounds what the file can free.
         Ok(Some(exclusive)) => exclusive.min(allocated),
         Ok(None) | Err(_) => allocated,
     }
 }
 
-/// A conservative exclusive physical byte count, without an allocation fallback.
-/// Unsupported queries return `None`; failures remain errors. Hard-linked
-/// files receive no credit because another tree may retain the same inode.
 pub fn try_exclusive_bytes(path: &Path, metadata: &fs::Metadata) -> io::Result<Option<u64>> {
     if !metadata.is_file() {
         return Ok(Some(0));
@@ -885,6 +821,8 @@ pub fn try_exclusive_bytes(path: &Path, metadata: &fs::Metadata) -> io::Result<O
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        // WHY: Another tree may hold a link to the same inode, so deleting this one is
+        // not known to free anything.
         if metadata.nlink() > 1 {
             return Ok(Some(0));
         }
@@ -898,8 +836,8 @@ pub fn try_exclusive_bytes(path: &Path, metadata: &fs::Metadata) -> io::Result<O
 
 #[cfg(target_os = "linux")]
 fn fiemap_extent_is_private(flags: u32) -> bool {
-    // LAST describes pagination only. Every other flag (including UNKNOWN,
-    // DELALLOC, ENCODED and SHARED) makes the physical ownership uncertain.
+    // WHY: FIEMAP_EXTENT_LAST describes pagination only. Every other flag, including
+    // UNKNOWN, DELALLOC, ENCODED and SHARED, leaves physical ownership uncertain.
     flags & !0x0000_0001 == 0
 }
 
@@ -928,7 +866,7 @@ fn platform_exclusive_bytes(path: &Path, _strict: bool) -> io::Result<Option<u64
         fm_reserved: u32,
         fm_extents: [FiemapExtent; EXTENTS],
     }
-    // _IOWR('f', 11, struct fiemap), where the header is 32 bytes.
+    // WHY: _IOWR('f', 11, struct fiemap), whose header is 32 bytes.
     const FS_IOC_FIEMAP: u64 = 0xC020_660B;
     const FIEMAP_EXTENT_LAST: u32 = 0x0000_0001;
     const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
@@ -987,7 +925,8 @@ fn platform_exclusive_bytes(path: &Path, _strict: bool) -> io::Result<Option<u64
         volattr: 0,
         dirattr: 0,
         fileattr: 0,
-        // Extended common attributes ride in the fork field.
+        // WHY: FSOPT_ATTR_CMN_EXTENDED makes the kernel read extended common
+        // attributes from the fork field.
         forkattr: libc::ATTR_CMNEXT_PRIVATESIZE,
     };
     let mut reply = PrivateSize {
@@ -1006,7 +945,7 @@ fn platform_exclusive_bytes(path: &Path, _strict: bool) -> io::Result<Option<u64
     if result != 0 {
         return Err(io::Error::last_os_error());
     }
-    // A volume without the attribute (HFS+) returns only the length word.
+    // WHY: A volume without the attribute (HFS+) returns only the length word.
     if (reply.length as usize) < std::mem::size_of::<PrivateSize>() {
         return Ok(None);
     }
@@ -1019,12 +958,8 @@ fn platform_exclusive_bytes(_path: &Path, _strict: bool) -> io::Result<Option<u6
     Ok(None)
 }
 
-/// A digest of the tree's metadata: relative path, type, length, and
-/// nanosecond modification and change times of every entry beneath `root`,
-/// except the `exclude`d relative paths and everything beneath them.
-///
-/// Two equal fingerprints taken around a clone prove no writer touched the
-/// tree in between: any write moves ctime, including a metadata-only one.
+// WHY: Equal fingerprints around a clone show no writer touched the tree only because
+// ctime is included: even a metadata-only write moves it.
 pub fn tree_fingerprint(root: &Path, exclude: &[PathBuf]) -> io::Result<String> {
     tree_fingerprint_until(root, exclude, &|| Ok(()))
 }
@@ -1306,7 +1241,6 @@ mod tests {
         assert_eq!(names(temp.path()), vec!["src"]);
     }
 
-    /// A stop raised mid-walk ends it between files, as the deadline does.
     #[test]
     fn aborts_on_a_stop_and_leaves_no_staging() {
         static STOP: AtomicBool = AtomicBool::new(false);

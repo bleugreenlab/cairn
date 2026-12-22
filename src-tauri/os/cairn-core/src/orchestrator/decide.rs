@@ -1,29 +1,3 @@
-//! The orchestrator's side of the cairn-models facet's `decide` verb.
-//!
-//! The facet measures; this module decides where. It reports what each
-//! logprobs offer was seen unable to do into the catalog, resolves an authored
-//! model or tier to an offer serving `decide` through the facet's one selector
-//! ([`cairn_models::interface::Catalog::offer_for`]), confirms that offer can
-//! measure the node's questions, and runs the facet's blocking `decide` off the
-//! async runtime. Which providers serve `decide` at all, and over which wire,
-//! is each backend's own declaration (`AgentBackend::serves`).
-//!
-//! Where an offer is reached is its backend's answer
-//! (`AgentBackend::decision_route`), from the wire the offer declares: a
-//! custom provider's Decisions or OpenAI-chat endpoint, TypeSafe's System One
-//! endpoint on its own key, or OpenRouter's for the decision models its
-//! listing reports. The
-//! subscriptions and OpenCode serve no `decide`, so a workspace with only
-//! those refuses with the fixes rather than asking a chat model to report its
-//! own probabilities.
-//!
-//! A chat provider's protocol says only that logprobs *might* be served. So a
-//! logprobs offer is admitted (at save, import, validation, and launch) only
-//! once it has been seen to answer: [`DecisionObservations`] holds what each
-//! one did, from a one-question probe or a real decision. One seen unable
-//! leaves the catalog's decision offers, so selection moves past it and every
-//! surface stops offering it.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -49,36 +23,27 @@ use super::decide_adapters::{
 };
 use super::Orchestrator;
 
-/// Bounds each provider request. A native decision answers in under a second
-/// and a single logprobs token barely longer; this leaves room for a cold
-/// local model without letting a hung server hold the node.
+// WHY: A cold local model must load before it can answer, so this is far above a warm
+// decision's sub-second time.
 const DECISION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bounds the capability probe, which can run inside a save or a launch.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How many offers a refusal names as the ones that do serve `decide`.
 const ALTERNATIVES_NAMED: usize = 3;
 
-/// How long an observation stands. A server reconfigured to serve logprobs,
-/// or a model swapped behind an id, is seen afresh after this.
 const OBSERVATION_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// What each logprobs offer, by provider and model, was seen to do.
 #[derive(Default)]
 pub(crate) struct DecisionObservations {
     seen: Mutex<HashMap<(String, String), Observation>>,
 }
 
 struct Observation {
-    /// `None` when it answered; otherwise why it cannot.
     unable: Option<String>,
     at: Instant,
 }
 
 impl DecisionObservations {
-    /// What `offer` was last seen to do, while that still stands: `Some(None)`
-    /// when it answered, `Some(Some(why))` when it could not.
     fn get(&self, offer: &SelectedOffer) -> Option<Option<String>> {
         let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         seen.get(&(offer.provider.clone(), offer.model.clone()))
@@ -97,8 +62,6 @@ impl DecisionObservations {
         );
     }
 
-    /// The models on `provider` seen unable to decide, each with why, in
-    /// model order.
     pub(crate) fn unable(&self, provider: &str) -> Vec<Unable> {
         let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut unable: Vec<Unable> = seen
@@ -119,31 +82,18 @@ impl DecisionObservations {
     }
 }
 
-/// One decision node's standing, as a recipe read reports it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecisionDiagnostic {
     pub node_id: String,
     pub node_name: String,
-    /// Whether saving or launching the recipe refuses it as it stands. A
-    /// non-blocking diagnostic is a note: an offer not yet seen to answer.
     pub blocking: bool,
     pub message: String,
 }
 
-/// Why a decision produced no answers, split by what a caller should do
-/// about it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecisionFailure {
-    /// Nothing in scope can answer these questions as asked: no offer serves
-    /// `decide`, the one selected cannot measure them, none could be
-    /// confirmed, or the request itself cannot be asked (no model named,
-    /// malformed questions, longer than the model's context). Only a configuration or request change fixes it,
-    /// so retrying is pointless. The text names the fixes.
     Unanswerable(String),
-    /// An offer that can answer was found and something went wrong reaching
-    /// it: the catalog read, the route, a probe that could not tell, or the
-    /// provider call itself.
     Failed(String),
 }
 
@@ -155,8 +105,6 @@ impl std::fmt::Display for DecisionFailure {
     }
 }
 
-/// One decision node as its diagnostics name it, whichever consumer holds
-/// it: a recipe node or a route node.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NamedDecision<'a> {
     pub id: &'a str,
@@ -177,8 +125,6 @@ fn recipe_decisions(nodes: &[RecipeNode]) -> Vec<NamedDecision<'_>> {
         .collect()
 }
 
-/// What a decision node asks the catalog for: the `provider/model` selection
-/// chose for it, or, when it has no allotment, the best offer.
 fn decision_query(target: Option<&str>) -> OfferQuery<'_> {
     OfferQuery {
         requested: target,
@@ -186,7 +132,6 @@ fn decision_query(target: Option<&str>) -> OfferQuery<'_> {
     }
 }
 
-/// Why `offer` cannot ask `questions`, when it cannot.
 fn unmeasurable_by(offer: &SelectedOffer, questions: &[DecisionQuestion]) -> Option<String> {
     if offer.measured_by().is_none() {
         return Some(format!(
@@ -206,8 +151,6 @@ fn unmeasurable_by(offer: &SelectedOffer, questions: &[DecisionQuestion]) -> Opt
     })
 }
 
-/// Why `offer` cannot take a call that `needs` these optional inputs, when
-/// it cannot: the catalog flags its offer does not declare.
 fn unsupported_by(offer: &SelectedOffer, needs: &DecideNeeds) -> Option<String> {
     let unmet = offer.served.verb.decide()?.needs_unmet(needs);
     (!unmet.is_empty()).then(|| {
@@ -221,11 +164,6 @@ fn unsupported_by(offer: &SelectedOffer, needs: &DecideNeeds) -> Option<String> 
     })
 }
 
-/// The offers that could answer `questions` instead, named `provider/model`:
-/// at most [`ALTERNATIVES_NAMED`], then how many more. Every offer serving
-/// `decide` in scope, whatever provider the request narrowed to, less any
-/// that cannot measure these questions or take the inputs `needs` names.
-/// Empty when there are none.
 fn alternatives(catalog: &Catalog, questions: &[DecisionQuestion], needs: &DecideNeeds) -> String {
     let able: Vec<String> = catalog
         .offers_serving(VerbKind::Decide)
@@ -247,11 +185,6 @@ fn alternatives(catalog: &Catalog, questions: &[DecisionQuestion], needs: &Decid
     named
 }
 
-/// The one offer of the ambiguous name `query` asks for that can take the
-/// inputs `needs` names, each provider's offer of it resolved as that
-/// provider alone would: `Some` when exactly one can, `None` when several
-/// can (the name stays ambiguous), and the refusal naming each offer and the
-/// flags it lacks when none can.
 fn by_inputs(
     catalog: &Catalog,
     query: OfferQuery<'_>,
@@ -289,13 +222,6 @@ fn by_inputs(
     }
 }
 
-/// The offer `query` selects for `questions` from `catalog`, or the refusal.
-///
-/// The one gate every decision passes, before anything is probed: the
-/// catalog's selector, then whether the offer can measure these questions
-/// and take the optional inputs `needs` names. When a model was named and
-/// refused, the refusal ends by naming the offers that do serve `decide`,
-/// so the fix is in the text.
 fn select(
     catalog: &Catalog,
     query: OfferQuery<'_>,
@@ -306,8 +232,6 @@ fn select(
         .requested
         .is_some_and(|requested| !requested.trim().is_empty());
     let offer = match catalog.offer_for(query) {
-        // A name several providers offer is not ambiguous for a call only
-        // one of them can take.
         Err(refusal) if refusal.ambiguous && needs.any() && query.provider.is_none() => {
             match by_inputs(catalog, query, needs)? {
                 Some(offer) => Ok(offer),
@@ -340,41 +264,25 @@ fn select(
     }
 }
 
-/// A decision asked through `run cairn://models/decide`: the questions, the
-/// state they judge, and the model that must answer them. Nothing here is
-/// chosen for the caller: no workspace default, no best offer.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DecideRequest {
-    /// A catalog id, native id, alias, or `provider/model`, as any verb's
-    /// selector reads it. Optional only so its absence is refused by name.
     #[serde(default)]
     pub model: Option<String>,
-    /// Only this provider's offers of `model`.
     #[serde(default)]
     pub provider: Option<String>,
     pub input: String,
     pub questions: Vec<DecisionQuestion>,
-    /// What the deployment that answers must keep to (zero data retention).
     #[serde(default)]
     pub requirements: Requirements,
-    /// Context read before `input`, cached on the server by content. Only an
-    /// offer declaring `supportsSegments` takes it.
     #[serde(default)]
     pub segments: Vec<SegmentSource>,
-    /// `data:image/...;base64,` URIs every question sees, in order. Only an
-    /// offer declaring `supportsImages` takes them.
     #[serde(default)]
     pub images: Vec<String>,
-    /// The post-context adapter every question is answered under unless it
-    /// names its own. Only an offer declaring `supportsPostContextAdapters`
-    /// takes it.
     #[serde(default)]
     pub adapter: Option<String>,
 }
 
-/// What one decision asks: its questions about its input, the optional
-/// System One inputs beside them, and when its caller stops waiting.
 #[derive(Debug, Clone, Copy, Default)]
 struct DecideAsk<'a> {
     questions: &'a [DecisionQuestion],
@@ -392,13 +300,10 @@ impl DecideAsk<'_> {
     }
 }
 
-/// What questions alone need of an offer: only their own adapters.
 fn question_needs(questions: &[DecisionQuestion]) -> DecideNeeds {
     decide_needs(&[], &[], None, questions)
 }
 
-/// What is wrong with a named decision's segments, images and adapter as
-/// written, each as a clause.
 fn input_problems(request: &DecideRequest) -> Vec<String> {
     let mut problems = Vec::new();
     for (index, segment) in request.segments.iter().enumerate() {
@@ -424,26 +329,18 @@ fn input_problems(request: &DecideRequest) -> Vec<String> {
     problems
 }
 
-/// The offer that answered a named decision.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfferView {
     pub provider: String,
-    /// The id the provider was sent.
     pub model: String,
     pub measured_by: MeasuredBy,
     pub wire: Wire,
 }
 
-/// What the decide door returns: the facet's [`Decision`] (its answers,
-/// refusals, and usage), with the offer that answered, how long the whole
-/// call took (a first-time probe included), where its `cost` came from, and
-/// how a zero-data-retention requirement was met when one applied.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DecideOutcome {
-    /// Its `cost` is the provider's figure, or the catalog's list price for
-    /// what it reported when it gave none (`cost_source` says which).
     #[serde(flatten)]
     pub decision: Decision,
     pub offer: OfferView,
@@ -457,17 +354,6 @@ pub struct DecideOutcome {
 }
 
 impl Orchestrator {
-    /// The offer `query` selects for `questions` in `project_id`'s scope,
-    /// confirmed able to measure them, or the refusal naming the fixes. Only
-    /// offers of what `query` asked for are walked: one recorded unable is
-    /// refused, never replaced by another model.
-    ///
-    /// May ask an unconfirmed chat logprobs offer one probe question, so it
-    /// blocks for up to [`PROBE_TIMEOUT`]; the probe runs on its own thread,
-    /// so this is safe to call from an async worker.
-    ///
-    /// `requirements` are admitted on the selected offer before it is probed,
-    /// so an offer that cannot keep them is refused before any request.
     pub(crate) fn decision_offer(
         &self,
         project_id: Option<&str>,
@@ -496,9 +382,6 @@ impl Orchestrator {
         let scope = ModelScope {
             project_id: project_id.map(str::to_string),
         };
-        // Each pass either returns or records one more offer as unable, which
-        // the next catalog read no longer offers, so the walk ends; the bound
-        // only guards against an observation expiring mid-walk.
         for _ in 0..32 {
             let catalog = self.catalog(&scope).map_err(DecisionFailure::Failed)?;
             let offer =
@@ -517,10 +400,6 @@ impl Orchestrator {
         ))
     }
 
-    /// The model a decision node is answered by, as `provider/model`: chosen
-    /// within its allotment, else within the workspace's `decisionModel` (a
-    /// pool or `provider/model`), on the Decide verb. `None` when neither is
-    /// set, which leaves the choice to the catalog's best decision offer.
     pub(crate) fn decision_target(
         &self,
         project_id: Option<&str>,
@@ -545,10 +424,6 @@ impl Orchestrator {
         Ok(Some(cairn_config::allotment::model_ref(&record.chosen)))
     }
 
-    /// What a decision with no allotment of its own is refused or answered
-    /// under in `project_id`'s scope: the workspace's `decisionModel` and
-    /// every offer serving `decide`. Equal fingerprints refuse alike, so a
-    /// consumer that parked a refusal re-asks only once this changes.
     pub(crate) fn decision_inputs(&self, project_id: Option<&str>) -> Result<String, String> {
         let catalog = self.catalog(&ModelScope {
             project_id: project_id.map(str::to_string),
@@ -566,8 +441,6 @@ impl Orchestrator {
         ))
     }
 
-    /// The offer a recipe's decision node would be answered by
-    /// ([`Self::decision_target`]).
     pub(crate) fn node_decision_offer(
         &self,
         project_id: Option<&str>,
@@ -585,10 +458,6 @@ impl Orchestrator {
         .map(|(offer, _)| offer)
     }
 
-    /// Whether `offer` can answer decisions: an offer over a decision wire by
-    /// its protocol, whatever it measures, and one over chat by what it was
-    /// seen to do, probing it if nothing stands. `Ok(false)` means it was seen unable (and is now recorded so);
-    /// an error means the probe could not tell.
     fn confirm_offer(
         &self,
         project_id: Option<&str>,
@@ -640,8 +509,6 @@ impl Orchestrator {
         }
     }
 
-    /// The deployment `offer` is measured on, as its backend reaches it, and
-    /// the id it is sent there.
     fn decision_route(
         &self,
         project_id: Option<&str>,
@@ -652,10 +519,6 @@ impl Orchestrator {
             .decision_route(self, project_id, offer, admitted)
     }
 
-    /// Where each decision node in `nodes` stands in `project_id`'s scope,
-    /// from what is already known. Nothing is asked of any provider, so this
-    /// is cheap enough for every read: it is the load-time report, while save
-    /// and launch ([`Self::refuse_unanswerable_decisions`]) are the gates.
     pub fn decision_diagnostics(
         &self,
         nodes: &[RecipeNode],
@@ -668,8 +531,6 @@ impl Orchestrator {
         )
     }
 
-    /// [`Self::decision_diagnostics`] over any consumer's decision nodes.
-    /// `gate` names what will probe an offer not yet seen to answer.
     pub(crate) fn diagnose_decisions(
         &self,
         nodes: &[NamedDecision<'_>],
@@ -724,8 +585,6 @@ impl Orchestrator {
             .collect()
     }
 
-    /// Every decision node in `nodes` that nothing in `project_id`'s scope can
-    /// answer, each as a sentence naming the node and the fixes.
     pub(crate) fn decision_problems(
         &self,
         nodes: &[RecipeNode],
@@ -734,9 +593,6 @@ impl Orchestrator {
         self.named_decision_problems(&recipe_decisions(nodes), project_id)
     }
 
-    /// [`Self::decision_problems`] over any consumer's decision nodes. May
-    /// probe an unconfirmed chat logprobs offer, so it blocks for up to
-    /// [`PROBE_TIMEOUT`].
     pub(crate) fn named_decision_problems(
         &self,
         nodes: &[NamedDecision<'_>],
@@ -754,10 +610,6 @@ impl Orchestrator {
             .collect()
     }
 
-    /// Refuse a recipe whose decision nodes nothing can answer. Called where a
-    /// recipe is saved, imported, validated, and launched, so the gap is
-    /// reported before an execution exists rather than discovered as a
-    /// blocked node.
     pub(crate) fn refuse_unanswerable_decisions(
         &self,
         nodes: &[RecipeNode],
@@ -769,9 +621,6 @@ impl Orchestrator {
         }
     }
 
-    /// Answer `decision`'s questions about `input`, one answer per question in
-    /// order. A refused question is an answer; an error means nothing
-    /// answered.
     pub(crate) async fn decide(
         &self,
         project_id: Option<&str>,
@@ -814,15 +663,6 @@ impl Orchestrator {
         .map_err(|error| DecisionFailure::Failed(format!("the decision task failed: {error}")))?
     }
 
-    /// Answer `request`'s questions with the model it names, and only that
-    /// model: the door behind `run cairn://models/decide`. Selection, the
-    /// one-time probe, and what the call reveals about the offer are the
-    /// recipe path's own; the answers come back raw, with no thresholds.
-    ///
-    /// The facet's decide is one whole request per provider call and takes no
-    /// cancel token. Dropping this future releases the caller at once; the
-    /// blocking worker then detaches and ends within its own bounds, a
-    /// [`PROBE_TIMEOUT`] probe and a [`DECISION_TIMEOUT`] per provider request.
     pub async fn decide_named(
         &self,
         project_id: Option<&str>,
@@ -832,9 +672,6 @@ impl Orchestrator {
             .await
     }
 
-    /// [`Self::decide_named`] for a caller that stops waiting at `deadline`:
-    /// the blocking worker it leaves starts no request after it, so an
-    /// abandoned call uploads no further segments and sends no decision.
     pub async fn decide_named_until(
         &self,
         project_id: Option<&str>,
@@ -924,7 +761,6 @@ impl Orchestrator {
         let (cost, cost_source) =
             self.call_cost(project_id, &offer.provider, &offer.model, &decision.usage);
         decision.usage.cost_usd = cost;
-        // `select` admits only an offer that measures, so this always holds.
         let measured_by = offer.measured_by().ok_or_else(|| {
             DecisionFailure::Failed(format!(
                 "{} on {} answered over {}, which measures nothing",
@@ -1044,8 +880,6 @@ impl Orchestrator {
         )
     }
 
-    /// The refusal for a named decision that names no model, with the offers
-    /// it could have named.
     fn unnamed_model_refusal(
         &self,
         project_id: Option<&str>,
@@ -1071,8 +905,6 @@ impl Orchestrator {
         })
     }
 
-    /// Select, confirm, and ask: the one path every decision takes, so what a
-    /// call reveals about its offer is recorded whoever asked.
     fn decide_blocking(
         &self,
         project_id: Option<&str>,
@@ -1187,8 +1019,6 @@ impl Orchestrator {
             .restage(&mut adapter_uses, &restage)?;
             result = send();
         }
-        // What a real decision reveals about the model is kept, so the next
-        // save or launch does not admit an offer this one just found unable.
         match &result {
             Ok(_) if read_from_chat(offer.served.wire) => {
                 self.decision_observations.record(&offer, None)
@@ -1212,9 +1042,6 @@ impl Orchestrator {
     }
 }
 
-/// The scripted provider these tests ask, shared with the run handler's tests
-/// of the decide door.
-/// Fixtures this module's tests share with other modules' and crates' tests.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::DecideRequest;
@@ -1233,12 +1060,10 @@ pub mod testing {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    /// A server that answers from a script and counts what it was asked.
     #[derive(Default)]
     pub struct Scripted {
         pub replies: Mutex<VecDeque<Value>>,
         pub calls: Mutex<usize>,
-        /// How long each reply takes, when it should not be at once.
         pub delay: Mutex<Option<Duration>>,
     }
 
@@ -1261,7 +1086,6 @@ pub mod testing {
                 .unwrap()
                 .pop_front()
                 .expect("a request the script did not expect");
-            // `{"upstreamError": text}` scripts the provider call itself failing.
             if let Some(error) = reply.get("upstreamError").and_then(Value::as_str) {
                 return Err(CompletionError::Upstream(error.to_string()));
             }
@@ -1274,7 +1098,6 @@ pub mod testing {
         }
     }
 
-    /// What a chat server that serves logprobs answers.
     pub fn with_logprobs() -> Value {
         json!({"model": "qwen3", "choices": [{
             "message": {"role": "assistant", "content": "Yes"},
@@ -1284,9 +1107,6 @@ pub mod testing {
         }]})
     }
 
-    /// A bare workspace whose one provider is a custom server speaking
-    /// `protocol` and serving `model`, answering from `replies`, with that
-    /// provider's backend key.
     pub async fn workspace_with_server(
         protocol: CustomProtocol,
         api_key: Option<&str>,
@@ -1325,8 +1145,6 @@ pub mod testing {
         (orch, scripted, key)
     }
 
-    /// What a chat server that serves logprobs answers to a two-option
-    /// choice, offered as `A` and `B`: mostly the second.
     pub fn choosing_b() -> Value {
         json!({"model": "qwen3", "choices": [{
             "message": {"role": "assistant", "content": "B"},
@@ -1345,14 +1163,10 @@ pub mod testing {
         .unwrap()
     }
 
-    /// Records where each System One request went and answers OpenRouter's
-    /// documented reply.
     #[derive(Default)]
     pub struct OpenRouterDecisions {
         pub sent: Mutex<Vec<SentRequest>>,
-        /// Answer without `usage.cost`, as a provider that reports no cost.
         pub omit_cost: std::sync::atomic::AtomicBool,
-        /// Report this many of the input tokens as read from cache.
         pub cached_tokens: Mutex<Option<i64>>,
     }
 
@@ -1394,13 +1208,6 @@ pub mod testing {
         }
     }
 
-    /// OpenRouter's decision models reach `decide` through what discovery
-    /// declared: selected by id, sent over System One to the Decisions API on
-    /// the workspace key, answered with typed answers, and listed with their
-    /// price on every surface that shows decision offers.
-    /// A workspace with OpenRouter's decision models listed, its System One
-    /// requests recorded.
-    /// Catalog, credential and retention fixtures with a caller-owned transport.
     pub async fn with_openrouter_complete(complete: Arc<dyn Complete>) -> Orchestrator {
         let (mut orch, _) = openrouter_decisions().await;
         orch.models_runtime.complete = complete;
@@ -1428,7 +1235,6 @@ pub mod testing {
         (orch, recorder)
     }
 
-    /// The three questions the scripted System One reply answers.
     pub fn triage() -> Value {
         json!([
             {"name": "is_bug", "type": "predicate", "instructions": "Is this a defect?"},
@@ -1439,7 +1245,6 @@ pub mod testing {
         ])
     }
 
-    /// Jev on OpenRouter asked [`triage`], held to `requirements`.
     pub fn jev(requirements: Requirements) -> DecideRequest {
         DecideRequest {
             requirements,
@@ -1447,7 +1252,6 @@ pub mod testing {
         }
     }
 
-    /// One System One request as it left: its URL, headers, and body.
     pub type SentRequest = (String, Vec<(String, String)>, Value);
 }
 
@@ -1471,12 +1275,9 @@ pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// What a chat server that serves no logprobs answers.
     fn without_logprobs() -> Value {
         json!({"model": "qwen3", "choices": [{"message": {"role": "assistant", "content": "Yes"}}]})
     }
-    /// A bare workspace whose one provider is a custom chat server serving
-    /// `qwen3`, answering from `replies`.
     async fn workspace_with_chat_server(replies: Vec<Value>) -> (Orchestrator, Arc<Scripted>) {
         let (orch, scripted, _) = workspace_with_server(
             CustomProtocol::OpenAiChatCompletions,
@@ -1678,9 +1479,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A name two providers offer stays ambiguous for a plain decision, but
-    /// a call carrying an optional input takes the one offer that declares
-    /// it, and is refused naming each offer's missing flag when none does.
     #[test]
     fn optional_inputs_choose_among_an_ambiguous_names_offers() {
         use cairn_models::interface::{Catalog, OfferQuery};
@@ -1729,9 +1527,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// An offer that does not declare an optional System One input is
-    /// refused at selection, naming the flag it lacks, before anything is
-    /// sent; so is an image that is not a data URI.
     #[tokio::test(flavor = "multi_thread")]
     async fn inputs_an_offer_does_not_declare_are_refused_before_any_request() {
         let (orch, recorder) = openrouter_decisions().await;
@@ -1779,7 +1574,6 @@ pub(crate) mod tests {
             "{refused}"
         );
         assert!(recorder.sent.lock().unwrap().is_empty(), "nothing was sent");
-        // The keys are camelCase and still deny anything unknown.
         let parsed: DecideRequest = serde_json::from_value(json!({
             "model": "m", "input": "i", "questions": [],
             "segments": [{"content": "c", "path": "p"}],
@@ -1797,7 +1591,6 @@ pub(crate) mod tests {
     async fn a_model_without_a_zero_retention_endpoint_is_refused_before_any_request() {
         use crate::backends::retention::fixtures::{unreadable_zdr_list, zdr_list};
         let (mut orch, recorder) = openrouter_decisions().await;
-        // Only a Safety Retention endpoint, which may keep prompts.
         zdr_list(
             &mut orch,
             &[("typesafe/jev-1.14", "Vertex", "google-vertex/global", true)],
@@ -1818,7 +1611,6 @@ pub(crate) mod tests {
         assert!(refused.contains("Nothing was sent"), "{refused}");
         assert!(refused.contains("zeroDataRetentionProviders"), "{refused}");
 
-        // An unreadable list is a refusal too, never a pass.
         unreadable_zdr_list(&mut orch);
         let refused = unanswerable(
             orch.decide_named(None, jev(Requirements::zero_data_retention()))
@@ -1889,17 +1681,12 @@ pub(crate) mod tests {
         assert_eq!(records[0].cost_usd, outcome.decision.cost_usd());
         assert_eq!(records[0].cost_source, outcome.cost_source);
         let body = serde_json::to_value(&outcome).unwrap();
-        // 476 input tokens at Jev's listed $0.042 per million.
         let cost = body["cost"].as_f64().expect("priced");
         assert!((cost - 476.0 * 0.042e-6).abs() < 1e-12, "{cost}");
         assert_eq!(body["costSource"], "catalog");
         assert_eq!(body["cachedInputTokens"], json!(null));
     }
 
-    /// Cached input reaches the reply and each request's record, and is
-    /// priced at the catalog's cache-read rate. An offer that lists no
-    /// cache-read price leaves the decision unpriced rather than charging
-    /// cached tokens as input: the catalog never estimates.
     #[tokio::test(flavor = "multi_thread")]
     async fn cached_input_is_priced_at_the_cache_read_rate_or_left_unpriced() {
         let (orch, recorder) = openrouter_decisions().await;
@@ -1930,7 +1717,6 @@ pub(crate) mod tests {
             serde_json::to_value(&outcome).unwrap()
         };
 
-        // Luna lists $0.10 per million input and nothing for a cache read.
         let luna = decide("openrouter/openai/gpt-6-luna-decisions").await;
         assert_eq!(luna["inputTokens"], 476);
         assert_eq!(luna["cachedInputTokens"], 400);
@@ -1938,7 +1724,6 @@ pub(crate) mod tests {
         assert!((cost - 76.0 * 0.1e-6).abs() < 1e-12, "{cost}");
         assert_eq!(luna["costSource"], "catalog");
 
-        // Jev lists no cache-read price.
         let jev = decide("openrouter/typesafe/jev-1.14").await;
         assert_eq!(jev["cachedInputTokens"], 400);
         assert!(jev.get("cost").is_none(), "{jev}");
@@ -2015,7 +1800,6 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_door_never_chooses_a_model() {
         let (orch, server, key) = workspace_with_chat_server_keyed().await;
-        // A workspace default exists, and the door still does not use it.
         orch.update_settings(UpdateSettings {
             decision_model: Some(Some(format!("{key}/qwen3"))),
             ..Default::default()
@@ -2055,8 +1839,6 @@ pub(crate) mod tests {
         );
         assert_eq!(server.calls(), 0);
 
-        // Narrowing to a provider that does not offer the model is the same
-        // refusal, not a fallback to the one that does.
         let mut request = named_request(Some("qwen3"), scale());
         request.provider = Some("claude".into());
         let refused = unanswerable(orch.decide_named(None, request).await.unwrap_err());
@@ -2122,7 +1904,6 @@ pub(crate) mod tests {
         decision_recipe_naming(options, None)
     }
 
-    /// A one-decision recipe whose node's allotment is `model` alone, or none.
     fn decision_recipe_naming(options: &[String], model: Option<&str>) -> Recipe {
         let options = options
             .iter()
@@ -2181,13 +1962,11 @@ edges:
         };
         let options = ["yes".to_string(), "no".to_string()];
         let naming_qwen = decision_recipe_naming(&options, Some(&format!("{key}/qwen3")));
-        // A default saving would refuse, as one stranded since it was saved.
         orch.store_settings_unchecked_for_test(UpdateSettings {
             decision_model: Some(Some("not-served".into())),
             ..Default::default()
         });
 
-        // A node naming no model asks for the workspace default.
         let [report] = orch
             .decision_diagnostics(&yes_no().nodes, None)
             .try_into()
@@ -2203,7 +1982,6 @@ edges:
             .unwrap_err();
         assert!(refused.contains("'not-served'"), "{refused}");
 
-        // A node naming its own model ignores it.
         let [note] = orch
             .decision_diagnostics(&naming_qwen.nodes, None)
             .try_into()
@@ -2211,7 +1989,6 @@ edges:
         assert!(!note.blocking, "{}", note.message);
         assert!(note.message.contains("qwen3 on"), "{}", note.message);
 
-        // Cleared, the catalog chooses again.
         set_default(None);
         let [note] = orch
             .decision_diagnostics(&yes_no().nodes, None)
@@ -2243,7 +2020,6 @@ edges:
         let (orch, server) = workspace_with_chat_server(vec![without_logprobs()]).await;
         let recipe = yes_no();
 
-        // The launch gate: one probe finds the server cannot measure.
         let refusal = orch
             .refuse_unanswerable_decisions(&recipe.nodes, None)
             .unwrap_err();
@@ -2254,16 +2030,13 @@ edges:
         );
         assert_eq!(server.calls(), 1);
 
-        // What was seen stands: saving asks nothing more, and refuses.
         let refused = create(&orch, yes_no()).unwrap_err();
         assert!(refused.contains("can't be answered"), "{refused}");
         assert_eq!(server.calls(), 1);
 
-        // And the catalog stops offering it for decisions.
         let catalog = orch.catalog(&ModelScope::default()).unwrap();
         assert!(catalog.offers_serving(VerbKind::Decide).is_empty());
 
-        // A read reports it as blocking, naming why, without asking again.
         let [report] = orch
             .decision_diagnostics(&recipe.nodes, None)
             .try_into()
@@ -2281,8 +2054,6 @@ edges:
     async fn a_chat_server_seen_to_answer_is_admitted_for_what_logprobs_can_ask() {
         let (orch, server) = workspace_with_chat_server(vec![with_logprobs()]).await;
 
-        // Before anything has been asked, a read notes the offer is
-        // unconfirmed, without asking it.
         let [note] = orch
             .decision_diagnostics(&yes_no().nodes, None)
             .try_into()
@@ -2301,8 +2072,6 @@ edges:
             .unwrap();
         assert_eq!(server.calls(), 1, "the probe's answer stands");
 
-        // Twenty-one options are more than logprobs can see: refused at save,
-        // before anything is asked.
         let wide: Vec<String> = (0..21).map(|index| format!("o{index}")).collect();
         let wide = decision_recipe(&wide);
         let refused = orch
@@ -2326,8 +2095,6 @@ edges:
         assert!(refused.contains("at most 20"), "{refused}");
         assert_eq!(server.calls(), 1);
 
-        // Once seen to answer, a read has nothing to say; the wide recipe is
-        // reported as blocking, still without asking anything.
         assert!(orch.decision_diagnostics(&saved.nodes, None).is_empty());
         let wide: Vec<String> = (0..21).map(|index| format!("o{index}")).collect();
         let [wide] = orch
@@ -2341,7 +2108,6 @@ edges:
         );
         assert_eq!(server.calls(), 1);
 
-        // The saved recipe still loads, so it stays editable.
         assert!(orch.get_recipe(&saved.id, None).unwrap().is_some());
     }
 
@@ -2380,15 +2146,12 @@ edges:
     }
 }
 
-/// Accounting is held by the blocking worker, not the caller future.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct DecisionCallRecord {
     pub category: String,
     pub provider: String,
     pub model: String,
-    /// The whole prompt, cached or not.
     pub input_tokens: Option<i64>,
-    /// The part of `input_tokens` read from the provider's prompt cache.
     #[serde(default)]
     pub cached_input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
@@ -2418,9 +2181,6 @@ impl DecisionAccounting {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-    /// True once every worker has finished. A worker records its call before
-    /// it settles, so a `true` read before [`Self::snapshot`] means that
-    /// snapshot is final; a read after it proves nothing about the snapshot.
     pub fn is_settled(&self) -> bool {
         self.0.active.load(std::sync::atomic::Ordering::SeqCst) == 0
     }
@@ -2602,10 +2362,6 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
                 .unwrap_or_default(),
             _ => (None, None),
         };
-        // Price the request even when answer parsing later refuses it or the
-        // async caller has already returned, reading its usage the one way
-        // the facet does and pricing it with the door's function.
-        // An eviction carries what its call's earlier requests reported.
         let usage = match &result {
             Ok(reply) => cairn_models::decide::reply_usage(reply),
             Err(CompletionError::SegmentsMissing {
@@ -2619,8 +2375,6 @@ impl cairn_models::interface::complete::Complete for BudgetedComplete<'_> {
             .quantity(Charge::CacheRead, BillingUnit::Tokens)
             .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX));
         let usage = usage.metered;
-        // The caller prices the selected offer, not a dated model alias in
-        // the reply or a backend-specific sent id.
         let (priced_provider, priced_model) = self
             .budget
             .offer_identity
@@ -2768,7 +2522,6 @@ mod bounded_tests {
         });
         started.await.unwrap();
         assert!(!accounting.is_settled());
-        // Dropping the caller's handle cannot release the underlying permit or accounting.
         drop(handle);
         accounting.wait_settled().await;
         let records = accounting.snapshot();

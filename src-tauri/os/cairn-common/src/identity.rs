@@ -1,5 +1,3 @@
-//! Validated identity references and immutable evidence of an actor's appearance.
-
 pub mod display;
 
 use cairn_uri::{parse_uri, CairnResource};
@@ -282,8 +280,6 @@ fn is_canonical_agent_home(node: &str) -> bool {
     let Some(resource) = parse_uri(node) else {
         return false;
     };
-    // The thread itself (top-level or a child), one of its tasks, or a
-    // service it owns.
     if let Some((_, _, path)) = cairn_uri::thread_home_path(&resource) {
         return path.is_empty()
             || matches!(path.as_slice(), [task, name] if task == "task" && !name.is_empty())
@@ -355,11 +351,7 @@ pub enum AppearanceTransport {
     AuthenticatedOperator,
     AuthenticatedDesktop,
     RemoteClient,
-    /// An event an external system delivered through an ingress endpoint,
-    /// authenticated by that endpoint's credential.
     Ingress,
-    /// A request to an API Cairn serves to outside clients (the models API),
-    /// authenticated by the calling client's own credential.
     ServedApi,
     StandingServiceRelay,
 }
@@ -395,12 +387,9 @@ pub enum Address {
     Invoke {
         origin: Option<String>,
     },
-    /// The ingress endpoint (`src_…`) an event arrived through.
     Ingress {
         source_id: String,
     },
-    /// The served API a request arrived through (`models`). The client is the
-    /// appearance's principal, so it is not repeated here.
     ServedApi {
         service: String,
     },
@@ -453,35 +442,23 @@ impl Address {
     }
 }
 
-/// The only scheme a [`VerificationMethod::DeviceOwnerAuthentication`] record
-/// names today.
 pub const DEVICE_OWNER_AUTHENTICATION_ISSUER: &str = "macos_local_authentication";
 
-/// The only scheme a [`VerificationMethod::Fido2SecurityKeyUserPresence`]
-/// record names: a CTAP2 assertion obtained natively over USB HID.
 pub const FIDO2_SECURITY_KEY_ISSUER: &str = "native_ctap2_security_key";
 
-/// The descriptive strength of a security-key record. Not a rank.
 pub const SECURITY_KEY_USER_PRESENCE_STRENGTH: &str = "security_key_user_presence";
 
-/// What every security-key credential reference starts with. The rest is the
-/// enrolment registry's record id, `sk_` and 32 lowercase hex digits, never
-/// the FIDO credential id: for a non-resident credential that id is the
-/// authenticator-wrapped private key.
+// WHY: The rest of the reference is the registry's record id, never the FIDO
+// credential id: for a non-resident credential that id is the authenticator-wrapped
+// private key.
 pub const SECURITY_KEY_CREDENTIAL_REF_PREFIX: &str = "security-key:";
 
 const SECURITY_KEY_RECORD_PREFIX: &str = "sk";
 
-/// The only scheme a [`VerificationMethod::MacSecureEnclaveUserPresence`]
-/// record names: a P-256 and ML-DSA-65 key pair the desktop generated in this
-/// Mac's Secure Enclave and enrolled with the runner.
 pub const MAC_KEY_ISSUER: &str = "macos_secure_enclave";
 
-/// The descriptive strength of a Mac key record. Not a rank.
 pub const MAC_KEY_STRENGTH: &str = "mac_secure_enclave_user_presence";
 
-/// What every Mac key credential reference starts with. The rest is the
-/// enrolment registry's record id, `mk_` and 32 lowercase hex digits.
 pub const MAC_KEY_CREDENTIAL_REF_PREFIX: &str = "mac-key:";
 
 const MAC_KEY_RECORD_PREFIX: &str = "mk";
@@ -561,93 +538,13 @@ pub enum VerificationMethod {
     SecureEnclaveUserPresence,
     ChannelAllowlist,
     NodeSession,
-    /// A source's credential checked the delivery: a provider signature, an
-    /// HMAC, or a bearer token. `issuer` names the scheme, `subject` the
-    /// endpoint, and `credential_ref` where its secret is kept. What every
-    /// scheme authenticates is the delivery boundary: the sender held the
-    /// endpoint's credential when it submitted. A provider signature or an
-    /// HMAC additionally binds the payload bytes; a bearer token does not.
-    /// None of them vouches for the person behind the account.
     SourceCredential,
-    /// A served-API client's own credential authenticated the request: the
-    /// presented key matched the client record it was issued or imported for.
-    /// `issuer` names the API (`cairn-api`), `subject` the immutable client id,
-    /// and `credential_ref` the client record (`served-api-client:<id>`),
-    /// never the key or its hash. Unlike [`Self::SourceCredential`], it
-    /// authenticates the mapped client principal, not a delivery boundary.
     ApiClientCredential,
-    /// The desktop ran macOS LocalAuthentication's device-owner policy (Touch
-    /// ID or the Mac password; the API does not say which) for this one act,
-    /// on a fresh context with no reuse window, before forwarding it with the
-    /// desktop operator credential. `issuer` names the scheme and
-    /// `credential_ref` the operator credential that carried it.
-    ///
-    /// It shows that someone who can unlock this Mac was present at that
-    /// moment, not which person, and it is only as strong as the desktop
-    /// process asserting it: no artifact exists that the runner can verify. It
-    /// never stands in for [`Self::SecureEnclaveUserPresence`] or satisfies a
-    /// provably-human gate.
     DeviceOwnerAuthentication,
-    /// The desktop asked an enrolled USB security key, natively over CTAP2,
-    /// to sign one runner-issued challenge with user presence, and the runner
-    /// verified the assertion. `issuer` names the scheme
-    /// ([`FIDO2_SECURITY_KEY_ISSUER`]), `session` the single-use ceremony,
-    /// `credential_ref` the enrolment registry record
-    /// (`security-key:sk_<32 hex>`, never the FIDO credential id), and
-    /// `signed` the named, versioned act encoding the signature covers and its
-    /// digest ([`SignedDigest`]). `subject` is absent: the key is evidence on the desktop
-    /// operator's appearance, never a principal, and no key-derived person is
-    /// produced.
-    ///
-    /// The runner writes `Verified` only after it has checked that the
-    /// client-data hash is the SHA-256 of the act encoding it issued (the
-    /// material projection for an operator request, the typed,
-    /// domain-separated, salted secret-act encoding for a secret act), carrying
-    /// its one-time challenge id and nothing the webview supplied; that the authenticator data's rpIdHash is the hash
-    /// of Cairn's fixed relying-party id (native CTAP enforces no origin, so
-    /// this is all the rp id proves); that the user-presence flag is set; that
-    /// the signature verifies against the enrolled public key with the
-    /// enrolled algorithm; and that a nonzero signature counter is above the
-    /// stored one (zero means the key keeps no counter, and the single-use
-    /// challenge is the replay defence). User verification is recorded but not
-    /// required.
-    ///
-    /// It shows that someone touched an enrolled key for the act encoding the
-    /// runner issued. It does not show who, that they read the act, that the
-    /// card was displayed faithfully (it is rendered on a Mac an agent may be
-    /// driving), or that the key is genuine hardware: enrolment captures
-    /// attestation without verifying it. Exactly one algorithm stands behind
-    /// it, `P256EcdsaSha256` or `Ed25519`, and CTAP offers no post-quantum
-    /// one. It never stands in for [`Self::SecureEnclaveUserPresence`] or
-    /// satisfies a provably-human gate.
     Fido2SecurityKeyUserPresence,
-    /// The desktop signed one runner-issued challenge with this Mac's enrolled
-    /// key pair, P-256 and ML-DSA-65 under one macOS `.userPresence` prompt,
-    /// and the runner verified both signatures. `issuer` names the scheme
-    /// ([`MAC_KEY_ISSUER`]), `session` the single-use ceremony,
-    /// `credential_ref` the enrolment registry record (`mac-key:mk_<32 hex>`),
-    /// `algorithms` exactly `[ml_dsa_65_p256]`, and `signed` the act encoding
-    /// covered and its digest. `subject` is absent: the key is evidence on the
-    /// installation's appearance, never a principal.
-    ///
-    /// What the runner observed: possession of the enrolled key pair and a
-    /// fresh signature by both halves over the act encoding it issued. What it
-    /// did not observe: that the private keys live in the Secure Enclave and
-    /// that `.userPresence` gates them. macOS offers no attestation of Enclave
-    /// origin, so those are the enrolment contract, accepted on trust on first
-    /// use when the desktop enrolled the key.
-    ///
-    /// The prompt's reason text is drawn by the host, and any process running
-    /// as this user can load the key blob and raise the same prompt with any
-    /// text, so the display is not independent. `.userPresence` does not say
-    /// whether Touch ID or the password answered, and the record does not
-    /// either. It never stands in for [`Self::SecureEnclaveUserPresence`] or
-    /// satisfies a provably-human gate.
     MacSecureEnclaveUserPresence,
 }
 
-/// The minimum verification an operator act requires, in increasing order.
-/// A verification level describes evidence, not the principal's identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationLevel {
@@ -662,8 +559,7 @@ impl VerificationLevel {
     }
 }
 
-/// Per-act desktop evidence is good for 60 seconds, with 5 seconds of
-/// tolerated clock disagreement when the desktop is ahead of the runner.
+// WHY: The 5 seconds ahead tolerate a desktop clock that runs ahead of the runner's.
 pub fn local_verification_is_fresh(verified_at_ms: i64, now_ms: i64) -> bool {
     let age_ms = now_ms.saturating_sub(verified_at_ms);
     verified_at_ms >= 0 && (-5_000..=60_000).contains(&age_ms)
@@ -687,21 +583,6 @@ pub struct MethodProperties {
 }
 
 impl VerificationMethod {
-    /// | Method | Per act | Runner checks act signature | Independent display | User check | Enrolled Human |
-    /// | --- | --- | --- | --- | --- | --- |
-    /// | JWT or desktop credential | no | no | no | none | no |
-    /// | Device-owner authentication | yes | no | no | verified | no |
-    /// | FIDO2 security key | yes | yes | no | presence | no |
-    /// | Enrolled Mac Secure Enclave key | yes | yes | no | verified | no |
-    /// | Enrolled phone | yes | yes | yes | verified | yes |
-    ///
-    /// Device-owner authentication is trusted because the credential carries it.
-    ///
-    /// The Mac key's signature is runner-verified but its prompt is drawn by
-    /// the host, so it stays local verification. A Sigpad signature
-    /// with an independent display could reach the top rung if it also
-    /// verifies the user and binds an enrolled Human. Post-quantum strength
-    /// depends on the recorded proof algorithms and does not affect rank.
     pub fn properties(self) -> Option<MethodProperties> {
         let mut properties = MethodProperties {
             per_act: false,
@@ -723,6 +604,9 @@ impl VerificationMethod {
                 properties.runner_verifies_signature = true;
                 properties.user_verification = UserVerification::PresenceOnly;
             }
+            // WHY: independent_display stays false: the host draws the prompt's text,
+            // and any process running as this user can raise the same prompt with
+            // other text.
             Self::MacSecureEnclaveUserPresence => {
                 properties.per_act = true;
                 properties.runner_verifies_signature = true;
@@ -759,27 +643,18 @@ impl VerificationMethod {
     }
 }
 
-/// The cryptography behind one proof a [`VerificationRecord`] rests on.
-///
-/// The method names the ceremony and this names the signature algorithm, so a
-/// ceremony can move to a post-quantum or hybrid algorithm without becoming a
-/// different method. A hybrid value means both halves were required and both
-/// verified. Every value is spelled out on the wire, because serde's
-/// `snake_case` would write `MlDsa65Ed25519` as `ml_dsa65_ed25519`.
+// WHY: Every wire name is explicit because serde's snake_case would write
+// MlDsa65Ed25519 as `ml_dsa65_ed25519`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProofAlgorithm {
     #[serde(rename = "ed25519")]
     Ed25519,
-    /// ECDSA on P-256 with SHA-256, including the Secure Enclave's
-    /// digest-form signature over the SHA-256 of the canonical bytes.
     #[serde(rename = "p256_ecdsa_sha256")]
     P256EcdsaSha256,
     #[serde(rename = "ml_dsa_65")]
     MlDsa65,
-    /// ML-DSA-65 and Ed25519, both required.
     #[serde(rename = "ml_dsa_65_ed25519")]
     MlDsa65Ed25519,
-    /// ML-DSA-65 and P-256 ECDSA, both required.
     #[serde(rename = "ml_dsa_65_p256")]
     MlDsa65P256,
 }
@@ -791,14 +666,6 @@ pub enum VerificationStatus {
     None,
 }
 
-/// Descriptive evidence, deliberately not an ordered privilege scale.
-///
-/// ```compile_fail
-/// use cairn_common::identity::VerificationStrength;
-/// let weak = VerificationStrength::new("weak").unwrap();
-/// let strong = VerificationStrength::new("strong").unwrap();
-/// let _ = weak < strong;
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct VerificationStrength(String);
@@ -866,16 +733,12 @@ impl CredentialRef {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-    /// Whether this names a security-key enrolment record, exactly
-    /// `security-key:sk_<32 lowercase hex>`.
     pub fn is_security_key(&self) -> bool {
         self.names_record(
             SECURITY_KEY_CREDENTIAL_REF_PREFIX,
             SECURITY_KEY_RECORD_PREFIX,
         )
     }
-    /// Whether this names a Mac key enrolment record, exactly
-    /// `mac-key:mk_<32 lowercase hex>`.
     pub fn is_mac_key(&self) -> bool {
         self.names_record(MAC_KEY_CREDENTIAL_REF_PREFIX, MAC_KEY_RECORD_PREFIX)
     }
@@ -887,14 +750,9 @@ impl CredentialRef {
     }
 }
 
-/// Whether one `/`- or `:`-delimited segment of a credential reference is a
-/// Cairn record id: a type prefix of 2 to 8 lowercase ASCII letters, `_`, and
-/// exactly 32 lowercase hex digits (`cae_33c0dabe7ef94071a321966b3819b3e5`).
-///
-/// Its hex is a random record key, not key or digest material. The type prefix
-/// labels it as a reference to a row, and only a whole segment qualifies, so a
-/// hex run embedded in other text (`key-cae_…`, `cae_….pem`) or any longer or
-/// unlabeled run is still refused as possible secret or oracle material.
+// WHY: This exempts a segment from the long-hex refusal, so only a whole labelled
+// segment qualifies: its hex is a random row key, while any other long run may be
+// secret or digest material.
 fn is_record_id_segment(segment: &str) -> bool {
     let Some((prefix, id)) = segment.split_once('_') else {
         return false;
@@ -946,34 +804,25 @@ impl TryFrom<DurableSequenceWire> for DurableSequence {
     }
 }
 
-/// Which secret act a secret-act encoding names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecretActPurpose {
-    /// Storing a value into a secret slot.
     Slot,
-    /// Issuing a secret-store recovery code.
     Issue,
-    /// Resetting the secret store.
     Reset,
-    /// Restoring the secret store from a backup.
     Restore,
 }
 
-/// The named, versioned act encoding a signature covers. Each encoding has its
-/// own version space, so a reader learns what was signed from the name, never
-/// from a version number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "encoding", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SignedCoverage {
-    /// A native operator act's canonical signer envelope.
     OperatorAct {
         act_type: crate::operator_act::OperatorActType,
         version: u32,
     },
-    /// An operator request's material projection (`requests::materiality`).
-    MaterialProjection { version: u32 },
-    /// A secret act's typed, domain-separated, salted encoding.
+    MaterialProjection {
+        version: u32,
+    },
     SecretAct {
         purpose: SecretActPurpose,
         version: u32,
@@ -990,11 +839,6 @@ impl SignedCoverage {
     }
 }
 
-/// What a signature covered: the named act encoding and the SHA-256 of its
-/// bytes, in lowercase hex. The bytes include a single-use challenge id, so
-/// the digest commits to no fact that could be guessed back from it alone.
-/// On the wire it is flat and tagged by `encoding`, for example
-/// `{"encoding":"secret_act","purpose":"restore","version":1,"digest_sha256":"…"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "SignedDigestWire", into = "SignedDigestWire")]
 pub struct SignedDigest {
@@ -1020,7 +864,6 @@ struct SignedDigestWire {
     digest_sha256: String,
 }
 impl SignedDigest {
-    /// The one constructor. A version of 0 is refused in every encoding.
     pub fn new(
         coverage: SignedCoverage,
         digest: [u8; 32],
@@ -1096,31 +939,13 @@ impl From<SignedDigest> for SignedDigestWire {
     }
 }
 
-/// What a verified signature binds an acceptance to, read from its record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignedAct<'a> {
-    /// The method signs nothing about the act, so the acceptance binds to
-    /// current facts under the materiality ruling.
     Unsigned,
-    /// The signature covers this named act encoding and digest. An operator
-    /// request carries to current facts only when the coverage is its
-    /// material projection and they project to the same digest.
     Covers(&'a SignedDigest),
-    /// A signing method whose record names nothing it covered: a phone
-    /// approval written before coverage was recorded. Nothing shows what it
-    /// signed, so any difference is asked again.
     Unrecorded,
 }
 
-/// How one appearance was verified.
-///
-/// `algorithms` lists the cryptography each proof rests on, ordered from the
-/// human-facing proof outward: `[token]` for [`VerificationMethod::JwtOperator`],
-/// `[phone signature, service assertion]` for
-/// [`VerificationMethod::SecureEnclaveUserPresence`]. Methods that are not
-/// signature-backed carry none. Every record written now states its
-/// algorithms; a record written before the field existed decodes with an empty
-/// list, which means "classical, unrecorded" and never post-quantum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "VerificationRecordWire")]
 pub struct VerificationRecord {
@@ -1132,13 +957,8 @@ pub struct VerificationRecord {
     credential_ref: Option<CredentialRef>,
     strength: VerificationStrength,
     verified_at: i64,
-    /// Omitted when empty, so a record with no signature behind it keeps the
-    /// exact shape it had before the field existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     algorithms: Vec<ProofAlgorithm>,
-    /// What the signature covers, beside the algorithm that signed it.
-    /// Required on a verified security-key record, optional on a phone
-    /// approval, and absent everywhere else. Omitted when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signed: Option<SignedDigest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1162,18 +982,14 @@ struct VerificationRecordWire {
     key_backing: Option<KeyBackingEvidence>,
 }
 
-/// Whether a decoded record may be a legacy one: a signature-backed record
-/// stored before `algorithms` existed, which keeps its empty list forever.
+// WHY: Records stored before `algorithms` existed keep an empty list forever, so
+// decoding admits one. Empty means classical, never post-quantum.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AlgorithmsRule {
-    /// A record being written now must state what it verified.
     Written,
-    /// A stored or received record may predate the field.
     Decoded,
 }
 
-/// How many proofs a verified record of `method` rests on, or `None` for a
-/// method with no signature behind it.
 fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
     match method {
         VerificationMethod::JwtOperator | VerificationMethod::EnrolledDeviceCredential => Some(1),
@@ -1189,9 +1005,6 @@ fn signature_proof_count(method: VerificationMethod) -> Option<usize> {
     }
 }
 
-/// Whether `method` can sign with these algorithms. A security key signs with
-/// what CTAP offers: ES256 or EdDSA, matching its enrolled key. A Mac key is
-/// hybrid only: both halves were required and both verified.
 fn admits_algorithms(method: VerificationMethod, algorithms: &[ProofAlgorithm]) -> bool {
     match method {
         VerificationMethod::EnrolledDeviceCredential => algorithms
@@ -1207,8 +1020,8 @@ fn admits_algorithms(method: VerificationMethod, algorithms: &[ProofAlgorithm]) 
     }
 }
 
-/// Whether records of `method` were stored before `algorithms` existed, and so
-/// may decode with none. A method added after it never may.
+// WHY: Every method added after `algorithms` existed must be listed here; an unlisted
+// one may decode with no algorithms.
 fn predates_algorithms(method: VerificationMethod) -> bool {
     !matches!(
         method,
@@ -1218,10 +1031,6 @@ fn predates_algorithms(method: VerificationMethod) -> bool {
     )
 }
 
-/// A signed digest belongs only on a verified record of a method that signs
-/// one: required for a security key or a Mac key, which sign every encoding, and optional
-/// for a phone approval, which may predate it and signs only material
-/// projections.
 fn validate_signed(
     method: VerificationMethod,
     status: VerificationStatus,
@@ -1292,11 +1101,6 @@ fn validate_algorithms(
 }
 
 impl VerificationRecord {
-    /// A record being written now. A verified `JwtOperator` record names its
-    /// one token algorithm and a verified `SecureEnclaveUserPresence` record its
-    /// phone and service-assertion algorithms; every other record names none.
-    /// It names no signed digest, so a security-key record, which must, is
-    /// written through [`Self::security_key_user_presence`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         method: VerificationMethod,
@@ -1348,10 +1152,6 @@ impl VerificationRecord {
         )
     }
 
-    /// A verified security-key record, written by the runner after it has
-    /// verified the assertion: `session` is the single-use ceremony,
-    /// `credential_ref` the enrolment record, `algorithm` the enrolled key's,
-    /// and `signed` what the signature covered.
     pub fn security_key_user_presence(
         session: String,
         credential_ref: CredentialRef,
@@ -1375,9 +1175,6 @@ impl VerificationRecord {
         )
     }
 
-    /// A verified Mac key record, written by the runner after it has verified
-    /// both signatures: `session` is the single-use ceremony, `credential_ref`
-    /// the enrolment record and `signed` what the signatures covered.
     pub fn mac_key_user_presence(
         session: String,
         credential_ref: CredentialRef,
@@ -1400,8 +1197,6 @@ impl VerificationRecord {
         )
     }
 
-    /// This record with the material projection its signature covered, for a
-    /// phone approval that signs one.
     pub fn with_signed(self, signed: SignedDigest) -> Result<Self, IdentityValidationError> {
         validate_signed(self.method, self.status, Some(&signed))?;
         Ok(Self {
@@ -1410,8 +1205,6 @@ impl VerificationRecord {
         })
     }
 
-    /// This record with its proof algorithms stated, under the rule for a
-    /// record being written now.
     pub fn with_algorithms(
         self,
         algorithms: Vec<ProofAlgorithm>,
@@ -1566,13 +1359,9 @@ impl VerificationRecord {
     pub fn verified_at(&self) -> i64 {
         self.verified_at
     }
-    /// The proof algorithms, human-facing proof first. Empty on a record that
-    /// predates the field, which trust code must read as classical.
     pub fn algorithms(&self) -> &[ProofAlgorithm] {
         &self.algorithms
     }
-    /// Properties of this verified appearance. The method provides the
-    /// ceremony properties; the recorded algorithms establish its strength.
     pub fn method_properties(&self) -> Option<MethodProperties> {
         if self.status != VerificationStatus::Verified {
             return None;
@@ -1590,17 +1379,12 @@ impl VerificationRecord {
         Some(properties)
     }
 
-    /// What the signature covers, when the record names it.
     pub fn signed(&self) -> Option<&SignedDigest> {
         self.signed.as_ref()
     }
     pub fn key_backing(&self) -> Option<KeyBackingEvidence> {
         self.key_backing
     }
-    /// What the signature behind this record binds the acceptance to.
-    /// Exhaustive over methods, so a new method has no answer until one is
-    /// written. A signing method answers by its method, whatever its status,
-    /// so a record that names no coverage is never mistaken for an unsigned one.
     pub fn signed_act(&self) -> SignedAct<'_> {
         match self.method {
             VerificationMethod::SecureEnclaveUserPresence
@@ -1825,6 +1609,15 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    const _VERIFICATION_STRENGTH_IS_UNORDERED: fn() = || {
+        trait AmbiguousIfPartialOrd<Marker> {
+            fn check() {}
+        }
+        impl<T> AmbiguousIfPartialOrd<()> for T {}
+        impl<T: PartialOrd> AmbiguousIfPartialOrd<u8> for T {}
+        let _ = <VerificationStrength as AmbiguousIfPartialOrd<_>>::check;
+    };
+
     fn node(run: Option<&str>) -> PrincipalRef {
         PrincipalRef::Agent {
             node: "cairn://p/demo/1/1/builder".into(),
@@ -1933,8 +1726,6 @@ mod tests {
         }
     }
 
-    /// A served-API client's appearance: the External principal, through the
-    /// models API, verified by its own credential with an opaque record ref.
     #[test]
     fn a_served_api_client_appearance_validates_and_its_ref_never_holds_a_hash() {
         let verification = VerificationRecord::new(
@@ -1972,7 +1763,6 @@ mod tests {
         let decoded: AppearanceSnapshot =
             serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
         assert_eq!(decoded, snapshot);
-        // A session is not part of a client-key verification.
         assert!(VerificationRecord::new(
             VerificationMethod::ApiClientCredential,
             VerificationStatus::Verified,
@@ -2088,8 +1878,6 @@ mod tests {
         }
     }
 
-    /// A device-owner record keeps the desktop operator credential it rode on
-    /// and names the LocalAuthentication scheme; it claims no subject.
     #[test]
     fn a_device_owner_authentication_record_names_its_scheme_and_carrying_credential() {
         let record = |issuer: Option<&str>, subject: Option<&str>, credential: Option<&str>| {
@@ -2160,9 +1948,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A security-key record names the CTAP2 scheme, its ceremony, its registry
-    /// record, one ES256 or EdDSA algorithm and the projection it signed, and
-    /// no subject; every malformed variant of its wire form is refused.
     #[test]
     fn a_security_key_record_round_trips_and_refuses_every_malformed_field() {
         let record = security_key(ProofAlgorithm::P256EcdsaSha256);
@@ -2181,7 +1966,6 @@ mod tests {
         assert_eq!(record.signed_act(), SignedAct::Covers(&signed_projection()));
         let eddsa = security_key(ProofAlgorithm::Ed25519);
         assert_eq!(eddsa.algorithms(), [ProofAlgorithm::Ed25519]);
-        // A key also signs secret acts, each named with its purpose.
         for (purpose, wire_purpose) in [
             (SecretActPurpose::Slot, "slot"),
             (SecretActPurpose::Issue, "issue"),
@@ -2306,7 +2090,6 @@ mod tests {
                 "a security-key record without {missing} decoded"
             );
         }
-        // The generic constructor names no coverage, so it cannot write one.
         assert_eq!(
             VerificationRecord::new(
                 VerificationMethod::Fido2SecurityKeyUserPresence,
@@ -2326,9 +2109,6 @@ mod tests {
 
     const MAC_KEY_REF: &str = "mac-key:mk_33c0dabe7ef94071a321966b3819b3e5";
 
-    /// A Mac key record names its scheme, ceremony, registry record, the one
-    /// hybrid algorithm and what it signed; it is runner-verified local
-    /// verification and never post-quantum-less or provably human.
     #[test]
     fn a_mac_key_record_round_trips_and_refuses_every_malformed_field() {
         let record = VerificationRecord::mac_key_user_presence(
@@ -2409,14 +2189,11 @@ mod tests {
         assert!(!CredentialRef::new(SECURITY_KEY_REF).unwrap().is_mac_key());
     }
 
-    /// The registry form is admitted by the shared `CredentialRef` rule as a
-    /// record id; a raw credential id never is a security-key reference.
     #[test]
     fn a_security_key_ref_is_the_registry_record_never_the_credential_id() {
         assert!(CredentialRef::new(SECURITY_KEY_REF)
             .unwrap()
             .is_security_key());
-        // A credential id rendered as hex is refused outright, labelled or not.
         for raw in [
             "ab".repeat(48),
             format!("security-key:{}", "ab".repeat(16)),
@@ -2442,8 +2219,6 @@ mod tests {
         }
     }
 
-    /// Only a signing method's verified record names what it signed. Every
-    /// other record, or a record that verified nothing, cannot claim one.
     #[test]
     fn only_a_verified_signing_record_may_name_what_it_signed() {
         let device_owner = VerificationRecord::new(
@@ -2471,7 +2246,6 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        // A signing method with nothing to show is never read as unsigned.
         assert_eq!(unverified.signed_act(), SignedAct::Unrecorded);
         for record in [device_owner, verification(), unverified] {
             for signed in [signed_projection(), signed_secret(SecretActPurpose::Slot)] {
@@ -2485,9 +2259,6 @@ mod tests {
             }
         }
 
-        // A phone approval written before coverage was recorded names none and
-        // never carries; one that names its material projection round-trips
-        // with it. A phone never signs a secret act.
         let phone: VerificationRecord = serde_json::from_value(json!({"method":"secure_enclave_user_presence","status":"verified","issuer":"iss","subject":"sub","session":"ceremony-1","credential_ref":"companion-enrollment/e-1","strength":"service-verified-phone-approval","verified_at":1})).unwrap();
         assert_eq!(phone.signed_act(), SignedAct::Unrecorded);
         assert_eq!(
@@ -2748,12 +2519,10 @@ mod tests {
             IdentityValidationError::InvalidProofAlgorithms
         );
 
-        // A record stored before the field existed decodes with no algorithms.
         let legacy: VerificationRecord = serde_json::from_value(json!({"method":"jwt_operator","status":"verified","issuer":"iss","subject":"sub","session":null,"credential_ref":null,"strength":"signed_jwt","verified_at":1})).unwrap();
         assert!(legacy.algorithms().is_empty());
         let legacy_phone: VerificationRecord = serde_json::from_value(json!({"method":"secure_enclave_user_presence","status":"verified","issuer":"iss","subject":"sub","session":"ceremony-1","credential_ref":"companion-enrollment/e-1","strength":"service-verified-phone-approval","verified_at":1})).unwrap();
         assert!(legacy_phone.algorithms().is_empty());
-        // Stating it now is held to the rule for a written record.
         assert!(legacy_phone.clone().with_algorithms(Vec::new()).is_err());
         let stated = legacy_phone
             .with_algorithms(vec![
@@ -2766,8 +2535,6 @@ mod tests {
             json!(["p256_ecdsa_sha256", "ed25519"])
         );
 
-        // No signature stands behind these, so no algorithm may be claimed,
-        // whether written or decoded, and an empty list is not serialized.
         let session = |algorithms: Vec<ProofAlgorithm>| {
             VerificationRecord::new(
                 VerificationMethod::NodeSession,
@@ -2998,9 +2765,6 @@ mod key_backing_tests {
 mod service_home_tests {
     use super::*;
 
-    /// A project service acts under its own home, accepted as a canonical
-    /// agent home (identity thread ruling on cairn/5518); its status and log
-    /// are resources, not homes.
     #[test]
     fn a_project_service_is_a_canonical_agent_home() {
         assert!(is_canonical_agent_home("cairn://p/cairn/services/echo"));
@@ -3016,8 +2780,6 @@ mod service_home_tests {
         .is_ok());
     }
 
-    /// A thread-owned service is its own Agent home beneath its thread, the
-    /// same ruling as for a project service.
     #[test]
     fn a_thread_owned_service_is_a_canonical_agent_home() {
         assert!(is_canonical_agent_home(
@@ -3035,8 +2797,6 @@ mod service_home_tests {
         .is_ok());
     }
 
-    /// A child thread (tenet 1510), its tasks and its services are agent homes
-    /// as a top-level thread's are; nothing deeper is.
     #[test]
     fn a_child_thread_is_a_canonical_agent_home() {
         for home in [

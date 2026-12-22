@@ -1,21 +1,14 @@
 use super::*;
 use serde_json::json;
 
-/// The frozen fixtures' capture era: their runner and every machine use protocol 209. A
-/// literal, never derived from the current protocol constants, so the era moves only by an edit.
-/// Replay refuses an era below the supported minimum ([`PeerProtocolEra::of`]): it cannot read an
-/// older capture faithfully once the gates that era needed are deleted. A raise of the minimum past
-/// this era therefore carries the fixtures forward to the new minimum, and the assertion below
-/// stops the build at that raise rather than leaving every replay test to fail at run time.
+// WHY: A literal, never derived from the protocol constants, so the fixtures' era moves
+// only by an edit.
 pub(in crate::placement_sim) const HISTORICAL_FIXTURE_PEER_PROTOCOL: u32 = 210;
 const _: () = assert!(
     HISTORICAL_FIXTURE_PEER_PROTOCOL >= MIN_SUPPORTED_EXECUTOR_PROTOCOL,
     "the placement-sim fixtures' era is below the supported executor minimum, which replay refuses: raise HISTORICAL_FIXTURE_PEER_PROTOCOL to the new minimum"
 );
 
-/// The fixture carried forward to the era of the oldest live gate, with that gate. Once the
-/// supported minimum reaches the frozen era, no machine older than it is accepted and no gate
-/// it knows is still live, so a test of a gate an older machine lacks replays in this era.
 pub(in crate::placement_sim) fn fixture_at_oldest_live_gate() -> (Corpus, PeerFeature) {
     let feature = PeerFeature::ALL
         .into_iter()
@@ -37,7 +30,6 @@ pub(in crate::placement_sim) fn fixture() -> Corpus {
             "evidence_coverage":{"arrivals":2,"absent_arrivals":2,"machine_pairs":2,"absent_machine_pairs":2},
             "hard_key_input_coverage":{"arrivals":2,"absent_arrivals":2,"machine_pairs":2,"absent_machine_pairs":2},
             "release_policy":{"new_base_first_journal_unix_ms":null,"arrivals":{"before":2,"after":0}},
-            // Hand-built: no runner_events rows were read, so every kind is observed at zero.
             "runner_events":RunnerEventCoverage::from_rows([]).unwrap()},
         "host_memory_groups":{},
         "machines":[{
@@ -1238,8 +1230,6 @@ fn recorded_class_prior_reservations_pass_through_engine_and_audit() {
         arch: "x86_64".into(),
         toolchain_fingerprint: String::new(),
     };
-    // This tests pass-through, not reconstruction of captured resolution:
-    // the journal does not contain the per-machine own-evidence rationale.
     for bound in [None, Some(8 * GIB)] {
         let caps: ExecutorCapabilities = serde_json::from_value(json!({
             "os":"linux", "arch":"x86_64", "logicalCores":8,
@@ -1320,8 +1310,6 @@ fn recorded_class_prior_reservations_pass_through_engine_and_audit() {
             } else {
                 assert_eq!(resolved.reservation, recorded);
             }
-            // Replaying an already-resolved charge is pass-through too;
-            // this does not exercise serial batch profile resolution.
             for reservation in [recorded, resolved.reservation] {
                 let mut corpus = fixture();
                 corpus.traces[0].arrivals.truncate(1);
@@ -1477,15 +1465,12 @@ fn counterfactual_seam_covers_all_admission_need_construction_sites() {
     );
     let engine = include_str!("engine.rs");
     let audit = include_str!("audit.rs");
-    // Three audit reconstructions: shared blockage, seeded occupants, and a handed candidate's
-    // authoritative need. An assignment outside the handed set reconstructs nothing.
     assert_eq!(
         engine.matches("audit::executor_need_with_options(").count(),
         3
     );
     assert!(!engine.contains("audit::executor_need("));
     assert!(!engine.contains("unwrap_or_else(|| {\n                    audit::"));
-    // The audit constructor reads source inputs only; each path takes one era judgement.
     assert!(audit.contains(
         "pub(super) fn executor_need_with_options(\n    era: PeerProtocolEra,\n    entry: &Arrival,\n    machine: &Machine,\n    slots: cairn_common::executor_protocol::CompileSlots,\n    _options: super::engine::EngineOptions,\n) -> Result<Need, String> {"
     ));
@@ -1504,7 +1489,6 @@ fn counterfactual_seam_covers_all_admission_need_construction_sites() {
     assert!(engine.contains(
         "admission_kind: source\n                .era\n                .judged_kind(entry.admission_kind, &source.machine)?,"
     ));
-    // The adapter's need is read once, for parity; charges, holds and deliveries use the audit's.
     assert_eq!(engine.matches("handed.candidate").count(), 1);
     assert!(engine.contains("let adapter = &handed.candidate.need;\n        if *adapter != need {"));
     assert!(!engine.contains("candidate.need.clone()"));
@@ -1514,15 +1498,12 @@ fn counterfactual_seam_covers_all_admission_need_construction_sites() {
     assert!(engine.contains(
         "let Some(handed) = handed else {\n                self.refuse_outside_candidate_set(a);\n                continue;\n            };\n            let need = self.authoritative_need(&a.entry_id, &a.executor_id, handed)?;"
     ));
-    // The decision timer spans the policy alone: capture precedes it, and reconstruction,
-    // parity and effects follow it.
     assert_eq!(engine.matches("Instant::now()").count(), 1);
     assert_eq!(engine.matches("self.policy.apply(").count(), 1);
     assert_eq!(engine.matches(".dispatcher_cpu_us\n").count(), 1);
     assert!(engine.contains(
         "let start = Instant::now();\n        let effects = self.policy.apply(command, self.now);\n        self.result\n            .dispatcher_cpu_us\n            .push(start.elapsed().as_secs_f64() * 1_000_000.0);\n        self.effects(effects)?;"
     ));
-    // Test-only seams: the classification counterfactual reaches both paths; faults reach one.
     assert!(engine.contains("#[cfg(test)]\n    fault: Option<IntegrityFault>,"));
     assert!(engine.contains(
         "#[cfg(test)]\n        let candidate = self.options.corrupt_adapter(candidate);"
@@ -1542,8 +1523,6 @@ fn counterfactual_seam_covers_all_admission_need_construction_sites() {
     assert!(!audit.contains("need.unclassified ="));
 }
 
-/// The `unclassified = false` counterfactual, into `<CAIRN_PLACEMENT_REPLAY_DUMP>/counterfactual`;
-/// see `replay_dump`.
 #[test]
 fn dump_counterfactual_replay() {
     let Some((fixtures, out)) = super::super::replay_dump::requested() else {
@@ -1667,8 +1646,6 @@ struct ObserveYieldingRelease {
 impl PlacementPolicy for ObserveYieldingRelease {
     fn apply(&mut self, mut command: PolicyCommand, now: u64) -> Effects {
         if let PolicyCommand::Enqueue(waiting) = &mut command {
-            // Synthetic seats exercise transport of real dispatcher effects;
-            // production replay constructs seats only through its era adapter.
             waiting.seat = if waiting.entry_id == "e1" {
                 super::super::super::seat::Seat::Deferred
             } else {
@@ -1791,7 +1768,6 @@ fn one_peer_protocol_era_feeds_candidate_filtering_audit_and_capacity_events() {
     assert!(run.placements.is_empty() && run.violations.is_empty());
 }
 
-/// Records what the engine tells a policy about offers, around any inner policy.
 struct Observed<P> {
     policy: P,
     log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
@@ -1860,7 +1836,6 @@ fn adapter_or_snapshot_corruption_stops_the_harness_before_any_charge() {
             "{fault:?}: {error}"
         );
         assert!(error.contains(" on m01"), "{error}");
-        // The first offer stops the run: no delivery, start or refusal reaches the policy.
         let log = log.borrow();
         assert_eq!(log.len(), 1, "{fault:?}: {log:?}");
         assert!(
@@ -1890,8 +1865,6 @@ fn adapter_or_snapshot_corruption_stops_the_harness_before_any_charge() {
     );
 }
 
-/// Offers every entry on one machine it was never handed, then expires it at its horizon once
-/// the executor refuses.
 struct OutsideCandidateSet {
     target: &'static str,
     horizons: BTreeMap<String, u64>,
@@ -1974,8 +1947,6 @@ fn assigning_outside_the_handed_set_is_a_measured_gate_with_no_charge_or_pending
     let model = ServiceModel::build(&corpus);
     let baseline = run_trace(&corpus, &corpus.traces[0], &model, 0, 1.25).unwrap();
     assert!(baseline.violations.is_empty(), "{:?}", baseline.violations);
-    // A host ceiling below either entry's charge: any audit charge or shared check would record
-    // shared_memory, so its absence shows the invalid offer reached neither.
     corpus.host_memory_groups.insert(
         "host".into(),
         HostMemoryGroup {
@@ -2045,12 +2016,10 @@ fn capacity_change_between_offer_and_delivery_refuses_on_current_room_without_fa
     let original = &corpus.machines[0];
     let offered = audit::executor_need(era, entry, original, compile_slots(original)).unwrap();
     let current = audit::executor_need(era, entry, &shrunk, compile_slots(&shrunk)).unwrap();
-    // Reconstructing from delivery-time capacity would disagree with the offer's adapter need.
     assert_ne!(offered, current);
     let model = ServiceModel::build(&corpus);
     let (policy, log) = observed(Overcommit::default());
     let run = run_with_policy(&corpus, &corpus.traces[0], &model, 0, 1.25, policy).unwrap();
-    // The offer was audited against its own snapshot and the room it was made in.
     assert!(run.violations.is_empty(), "{:?}", run.violations);
     assert_eq!(run.offers_refused_at_delivery, 1);
     assert!(run.placements.is_empty());
@@ -2061,8 +2030,6 @@ fn capacity_change_between_offer_and_delivery_refuses_on_current_room_without_fa
 #[test]
 fn adapter_and_audit_agree_for_both_admission_kinds_across_supported_peer_eras() {
     use cairn_common::wire_vocabulary::CellAdmissionKind;
-    // Every replayable peer is at or above v196, which judges an acquisition as a residency. An
-    // older peer's command-era judgement is below the minimum, so replay refuses that era.
     let (historical, current) = (HISTORICAL_FIXTURE_PEER_PROTOCOL, EXECUTOR_PROTOCOL_VERSION);
     for (basis, recorded) in [
         (historical, historical),
@@ -2095,7 +2062,6 @@ fn adapter_and_audit_agree_for_both_admission_kinds_across_supported_peer_eras()
                     class == CellCommandClass::Other && !survives,
                     "{context}"
                 );
-                // Every offer passes the runtime parity stop under both option sets.
                 let model = ServiceModel::build(&corpus);
                 let trace = &corpus.traces[0];
                 for run in [
@@ -2111,8 +2077,6 @@ fn adapter_and_audit_agree_for_both_admission_kinds_across_supported_peer_eras()
     }
 }
 
-/// Production placement, plus offers for an entry the corpus lacks and for one that has not
-/// arrived yet, both sent once with the first enqueue.
 #[derive(Default)]
 struct PhantomAssignments {
     policy: DispatcherPolicy,
@@ -2169,7 +2133,6 @@ fn assigning_an_unknown_or_unarrived_entry_is_a_gate_without_outcome_charge_or_r
         run.violations,
         BTreeMap::from([("admission_violation:candidate_set".to_owned(), 2)])
     );
-    // No outcome is invented for the phantom, and both real entries still run once each.
     assert_eq!(
         run.entries
             .iter()
@@ -2193,8 +2156,6 @@ fn assigning_an_unknown_or_unarrived_entry_is_a_gate_without_outcome_charge_or_r
         .any(|f| f.id == "admission_violation:candidate_set" && f.scope == "aggregate"));
 }
 
-/// Production placement, plus an expiry for an entry the corpus lacks and a release on a machine
-/// it lacks, both sent once with the first enqueue.
 #[derive(Default)]
 struct PhantomEffects {
     policy: DispatcherPolicy,
@@ -2256,7 +2217,6 @@ fn expiring_or_releasing_unknown_ids_is_the_candidate_set_gate_without_effect() 
     );
 }
 
-/// Production placement, except that a requeued seeded occupant is withheld until its horizon.
 #[derive(Default)]
 struct WithholdRequeuedSeed {
     production: DispatcherPolicy,
@@ -2325,15 +2285,12 @@ fn a_seed_is_outside_fit_and_waits_but_its_policy_shaped_expiry_counts_once() {
     resident.observed_duration_ms = Some(100_000);
     let mut probe = resident.clone();
     probe.observed_duration_ms = None;
-    // The fitted model reads arrivals only: an extreme seeded duration would move the class
-    // p75 an unobserved probe is imputed from, and it does not.
     let unseeded = ServiceModel::build(&corpus).estimate(&probe, "m01", false, 1.25);
     corpus.traces[0].initial_running.push(InitialRunning {
         arrival: resident,
         machine: "m01".into(),
         remaining_ms: 100,
     });
-    // Detaching the seed's machine requeues it inside its horizon; placement is then policy's.
     corpus.traces[0].events = vec![
         MachineEvent {
             at_ms: 20,
@@ -2377,13 +2334,11 @@ fn a_seed_is_outside_fit_and_waits_but_its_policy_shaped_expiry_counts_once() {
     let seed = &withheld.seeded_entries[0];
     assert!(seed.expired && !seed.completed);
     assert_eq!(seed.exit_ms, 1000);
-    // The raw per-trace result already carries the seeded outcome; no schema is added.
     let raw = serde_json::to_value(&withheld).unwrap();
     assert_eq!(raw["seeded_entries"][0]["entry_id"], "resident");
     assert_eq!(raw["seeded_entries"][0]["expired"], true);
     let base = measure(std::slice::from_ref(&production));
     let policy = measure(std::slice::from_ref(&withheld));
-    // Primary and class waits read arrivals only.
     let e1 = &withheld.entries[0];
     assert_eq!(
         policy.priority_weighted_queue_wait_ms,
@@ -2395,7 +2350,6 @@ fn a_seed_is_outside_fit_and_waits_but_its_policy_shaped_expiry_counts_once() {
     );
     assert_eq!(policy.wait_p95_by_class, base.wait_p95_by_class);
     assert_eq!(policy.completed_entries, base.completed_entries);
-    // The policy-shaped seed expiry enters the existing horizon total exactly once.
     assert_eq!(
         (base.horizon_expirations, policy.horizon_expirations),
         (0, 1)
