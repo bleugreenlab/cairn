@@ -541,6 +541,7 @@ checks:
     - src-tauri/os/cairn-db/src/storage/migrations.rs
     - src-tauri/os/cairn-db/src/storage/migration_files.rs
     - src-tauri/os/cairn-db/src/storage/retention.rs
+    - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
     - src-tauri/os/cairn-core/src/previews/seed.rs
     - src-tauri/os/cairn-core/src/search/catalog.rs
     - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
@@ -1972,6 +1973,7 @@ extraInputs:
   - src-tauri/os/cairn-db/src/storage/migration_files.rs
   - src-tauri/os/cairn-db/src/storage/migrations.rs
   - src-tauri/os/cairn-db/src/storage/retention.rs
+  - src-tauri/os/cairn-db/src/storage/plan_audit/registry.rs
   - src-tauri/os/cairn-core/src/previews/seed.rs
   - src-tauri/os/cairn-core/src/search/catalog.rs
   - src-tauri/os/cairn-core/src/teardown/export/schema_policy.txt
