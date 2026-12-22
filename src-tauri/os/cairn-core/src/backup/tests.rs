@@ -111,21 +111,37 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-async fn seed(db: &LocalDb) {
+// WHY: must exceed MockS3::small_part_options' 5 MiB part size after compression, or
+// no upload is multipart and the multipart faults never fire.
+async fn seed_multipart(db: &LocalDb) {
+    seed(db, 6, 1024 * 1024).await;
+}
+
+async fn seed_small(db: &LocalDb) {
+    seed(db, 4, 16 * 1024).await;
+}
+
+async fn seed(db: &LocalDb, rows: u64, row_bytes: usize) {
     db.execute_script(cairn_core_base::storage::TEST_PROJECT_SQL)
         .await
         .unwrap();
     db.execute_batch("CREATE TABLE backup_fill(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
         .await
         .unwrap();
-    for n in 0..12u64 {
-        db.execute(
-            "INSERT INTO backup_fill(id, payload) VALUES (?1, ?2)",
-            (n as i64, noise(1024 * 1024, n + 1)),
-        )
-        .await
-        .unwrap();
-    }
+    db.write(|conn| {
+        Box::pin(async move {
+            for n in 0..rows {
+                conn.execute(
+                    "INSERT INTO backup_fill(id, payload) VALUES (?1, ?2)",
+                    (n as i64, noise(row_bytes, 2 * n + 1)),
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+    .unwrap();
 }
 
 fn db_subject() -> Subject {
@@ -154,11 +170,11 @@ fn cow_supported(dir: &Path) -> bool {
     supported
 }
 
-async fn table_rows(db: &LocalDb) -> Vec<(i64, String)> {
+async fn row_digests(db: &LocalDb) -> Vec<(i64, String)> {
     db.query_all(
-        "SELECT id, hex(payload) FROM backup_fill ORDER BY id",
+        "SELECT id, payload FROM backup_fill ORDER BY id",
         (),
-        |row| Ok((row.i64(0)?, row.text(1)?)),
+        |row| Ok((row.i64(0)?, sha256_hex(&row.blob(1)?))),
     )
     .await
     .unwrap()
@@ -170,7 +186,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     if !cow_supported(&root) {
         return;
     }
-    seed(&orch.db.local).await;
+    seed_multipart(&orch.db.local).await;
     let s3 = MockS3::start().await;
     let (ctx, _cancel) = context(&orch, &s3).await;
 
@@ -197,7 +213,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     assert!(manifest.files.contains(&"cairn.db".to_string()));
     assert!(!root.join(STAGING_DIR).exists(), "staging is wiped");
 
-    let rows_at_first = table_rows(&orch.db.local).await;
+    let rows_at_first = row_digests(&orch.db.local).await;
 
     let unchanged = run_pass(
         &ctx,
@@ -264,7 +280,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     let restored = LocalDb::open_unsynced_for_test(into.join("cairn.db"))
         .await
         .unwrap();
-    assert_eq!(table_rows(&restored).await, rows_at_first);
+    assert_eq!(row_digests(&restored).await, rows_at_first);
     drop(restored);
     let leftovers: Vec<_> = std::fs::read_dir(&parent)
         .unwrap()
@@ -326,7 +342,7 @@ async fn a_database_snapshot_restores_exactly_and_a_corrupt_one_fails_closed() {
     let restored = LocalDb::open_unsynced_for_test(recovered.join("cairn.db"))
         .await
         .unwrap();
-    assert_eq!(table_rows(&restored).await, rows_at_first);
+    assert_eq!(row_digests(&restored).await, rows_at_first);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -381,7 +397,7 @@ async fn failed_passes_commit_and_prune_nothing_and_a_committed_pass_prunes_to_t
     if !cow_supported(&root) {
         return;
     }
-    seed(&orch.db.local).await;
+    seed_multipart(&orch.db.local).await;
     let s3 = MockS3::start().await;
     let (cancel, cancelled) = watch::channel(false);
     let mut floor_destination = destination();
@@ -1168,7 +1184,7 @@ async fn each_folder_destination_backs_up_on_its_own_and_a_missing_one_fails_alo
     if !cow_supported(&root) {
         return;
     }
-    seed(&orch.db.local).await;
+    seed_small(&orch.db.local).await;
     let a = folder_destination("a", &tempfile::tempdir().unwrap().keep());
     let b = folder_destination("b", &tempfile::tempdir().unwrap().keep());
     for destination in [&a, &b] {

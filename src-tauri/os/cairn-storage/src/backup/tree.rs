@@ -517,8 +517,9 @@ fn write_verified(target: &Path, content: &[u8], sha256: &str) -> Result<(), Bac
         .write(true)
         .create_new(true)
         .open(target)?;
+    // WHY: no fsync per file; a restore extracts into a work directory that is
+    // published only once the whole of it verifies.
     file.write_all(content)?;
-    file.sync_all()?;
     Ok(())
 }
 

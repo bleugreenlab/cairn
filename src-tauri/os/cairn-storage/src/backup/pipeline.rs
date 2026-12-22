@@ -354,8 +354,9 @@ pub fn unpack_tar(input: &mut dyn Read, into: &Path) -> io::Result<Vec<PathBuf>>
                     .write(true)
                     .create_new(true)
                     .open(&target)?;
+                // WHY: no fsync per file; a restore extracts into a work directory
+                // that is published only once the whole of it verifies.
                 io::copy(&mut entry, &mut file)?;
-                file.sync_all()?;
                 written.push(relative);
             }
             other => {
