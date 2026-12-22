@@ -4,6 +4,16 @@ use serde::{Deserialize, Serialize};
 
 pub mod materiality;
 
+const FENCED_COMMAND_CELL_PREFIX: &str = "fenced_command:";
+
+pub fn fenced_command_cell_request_id(attempt_id: &str) -> String {
+    format!("{FENCED_COMMAND_CELL_PREFIX}{attempt_id}")
+}
+
+pub fn fenced_command_attempt(cell_request_id: &str) -> Option<&str> {
+    cell_request_id.strip_prefix(FENCED_COMMAND_CELL_PREFIX)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestKind {
@@ -1001,6 +1011,16 @@ pub struct FencedCommandReport {
     pub teardown: Option<crate::wire_vocabulary::CommandTeardown>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<u64>,
+}
+
+impl FencedCommandReport {
+    pub fn end_is_unknown(&self) -> bool {
+        self.ran
+            && !self.timed_out
+            && self.exit_code.is_none()
+            && self.duration_ms.is_none()
+            && self.stopped.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

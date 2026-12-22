@@ -57,7 +57,7 @@ pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
 }
 
 fn receipt_id(attempt_id: &str) -> String {
-    format!("{KIND}:{attempt_id}")
+    cairn_common::requests::fenced_command_cell_request_id(attempt_id)
 }
 
 fn accepted(acceptance: &RequestAcceptance) -> Result<&FencedCommandAcceptance, String> {
@@ -288,6 +288,11 @@ pub enum Observed {
     },
     NotRun(String),
     InputRefused(cairn_common::requests::HeldRunInputFailure, String),
+    Started {
+        detail: String,
+        started_at_ms: u64,
+        output: String,
+    },
     Unknown(String),
 }
 
@@ -366,6 +371,15 @@ fn observe(outcome: &CellOutcome) -> Observed {
             }
         }
         CellOutcome::Unavailable { reason, diagnostic } => unavailable(reason, diagnostic),
+        CellOutcome::FailedAfterExecution {
+            diagnostic,
+            started_at_unix_ms: Some(started_at_ms),
+            ..
+        } => Observed::Started {
+            detail: diagnostic.clone(),
+            started_at_ms: *started_at_ms,
+            output: String::new(),
+        },
         CellOutcome::FailedAfterExecution { diagnostic, .. } => Observed::Unknown(format!(
             "the executor failed after the command started: {diagnostic}"
         )),
@@ -451,6 +465,16 @@ fn observe_with_held_inputs(outcome: &CellOutcome, held: bool) -> Observed {
         }
     }
     observe(outcome)
+}
+
+fn with_relayed_output(orch: &Orchestrator, attempt_id: &str, mut observed: Observed) -> Observed {
+    if let Observed::Started { output, .. } = &mut observed {
+        *output = orch
+            .fleet
+            .operator_act_output(attempt_id)
+            .unwrap_or_default();
+    }
+    observed
 }
 
 pub(crate) const STORED_OUTPUT_BYTES: usize = 256 * 1024;
@@ -593,6 +617,19 @@ fn apply_observed(
         Observed::NotRun(detail) => {
             notes.push(format!("nothing ran: {detail}"));
             RequestAttemptOutcome::Failed
+        }
+        Observed::Started {
+            detail,
+            started_at_ms,
+            output,
+        } => {
+            report.ran = true;
+            report.started_at_ms = Some(started_at_ms);
+            report.sandbox = Some(sandbox);
+            report.output = stored_output(&output);
+            report.output_bytes = Some(output.len() as u64);
+            notes.push(detail);
+            RequestAttemptOutcome::Inconclusive
         }
         Observed::Unknown(detail) => {
             notes.push(detail);
@@ -737,6 +774,10 @@ async fn settle_scratch(
     executor_id: &str,
 ) -> Option<String> {
     let settled = crate::node_scratch::report::settle(orch, scratch, report, executor_id).await;
+    after_unsynced_note(report, settled)
+}
+
+fn after_unsynced_note(report: &ScratchSyncReport, settled: Option<String>) -> Option<String> {
     let notes: Vec<String> = unsynced_note(report).into_iter().chain(settled).collect();
     (!notes.is_empty()).then(|| notes.join("\n"))
 }
@@ -777,21 +818,36 @@ async fn recovered_run(
             node_scratch: Some(report),
             metadata,
             ..
+        } if crate::node_scratch::report::is_unconfirmed(report) => after_unsynced_note(
+            report,
+            Some(crate::node_scratch::report::unconfirmed_note(
+                orch,
+                &metadata.executor_id,
+            )),
+        ),
+        CellOutcome::Completed {
+            node_scratch: Some(report),
+            metadata,
+            ..
         } => match scratch_origin.await {
             Ok(Some(scratch)) => {
                 settle_scratch(orch, &scratch, report, &metadata.executor_id).await
             }
-            Ok(None) => {
-                Some("the recovered scratch report has no remaining node scratch owner".into())
-            }
-            Err(error) => Some(format!(
-                "the recovered scratch report could not be reconciled: {error}"
-            )),
+            Ok(None) => after_unsynced_note(
+                report,
+                Some("the recovered scratch report has no remaining node scratch owner".into()),
+            ),
+            Err(error) => after_unsynced_note(
+                report,
+                Some(format!(
+                    "the recovered scratch report could not be reconciled: {error}"
+                )),
+            ),
         },
         _ => None,
     };
     ActRun {
-        observed: observe_with_held_inputs(outcome, held),
+        observed: with_relayed_output(orch, attempt_id, observe_with_held_inputs(outcome, held)),
         scratch_note,
         scratch_after: Ok(None),
     }
@@ -966,7 +1022,9 @@ fn unclean(observed: &Observed, accepted_device: &str) -> Option<LandsEnd> {
         Observed::NotRun(detail) | Observed::InputRefused(_, detail) => {
             Some(LandsEnd::Failed(format!("nothing ran: {detail}")))
         }
-        Observed::Unknown(detail) => Some(LandsEnd::Inconclusive(detail.clone())),
+        Observed::Unknown(detail) | Observed::Started { detail, .. } => {
+            Some(LandsEnd::Inconclusive(detail.clone()))
+        }
     }
 }
 
@@ -1396,6 +1454,7 @@ fn raw_report(
     let refused = refused_attempt(&first, attempt_id);
     let first_started = match &first.observed {
         Observed::Ran { started_at_ms, .. } => *started_at_ms,
+        Observed::Started { started_at_ms, .. } => Some(*started_at_ms),
         _ => None,
     };
     let result = match rerun {
@@ -1442,7 +1501,7 @@ fn raw_report(
                 ));
                 result
             }
-            Observed::Unknown(detail) => {
+            Observed::Unknown(detail) | Observed::Started { detail, .. } => {
                 apply_observed(
                     &mut report,
                     first.observed,
@@ -1549,7 +1608,11 @@ impl ActRunner for FleetAct {
             (None, _) => (None, Ok(None)),
         };
         ActRun {
-            observed: observe_with_held_inputs(&outcome, self.held_inputs),
+            observed: with_relayed_output(
+                orch,
+                &self.attempt_id,
+                observe_with_held_inputs(&outcome, self.held_inputs),
+            ),
             scratch_note,
             scratch_after,
         }

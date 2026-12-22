@@ -265,7 +265,7 @@ pub(crate) enum OperatorActRecovery {
 }
 
 fn request_id(attempt: &str) -> String {
-    format!("fenced_command:{attempt}")
+    cairn_common::requests::fenced_command_cell_request_id(attempt)
 }
 
 impl OperatorClaim {
@@ -283,7 +283,7 @@ impl OperatorClaim {
 
 impl OperatorAdoptions {
     fn claim_for(&self, key: &RequestIdentity) -> Option<&OperatorClaim> {
-        let attempt = key.0.strip_prefix("fenced_command:")?;
+        let attempt = cairn_common::requests::fenced_command_attempt(&key.0)?;
         let claim = self.acts.get(attempt)?;
         claim.cells(attempt).contains(key).then_some(claim)
     }
@@ -378,7 +378,8 @@ impl Fleet {
         &self,
         act: &crate::operator_requests::fenced_command::OperatorAct,
     ) {
-        let Some(attempt) = act.cell_request_id().strip_prefix("fenced_command:") else {
+        let Some(attempt) = cairn_common::requests::fenced_command_attempt(act.cell_request_id())
+        else {
             return;
         };
         let cell = act.cell_attempt_id();
@@ -406,7 +407,7 @@ impl Fleet {
     }
 
     pub(crate) fn operator_act_granted(&self, key: &RequestIdentity, generation: u64) {
-        let Some(attempt) = key.0.strip_prefix("fenced_command:") else {
+        let Some(attempt) = cairn_common::requests::fenced_command_attempt(&key.0) else {
             return;
         };
         if let Some(claim) = self
@@ -433,7 +434,7 @@ impl Fleet {
         {
             return false;
         }
-        let attempt = key.0.strip_prefix("fenced_command:").unwrap();
+        let attempt = cairn_common::requests::fenced_command_attempt(&key.0).unwrap();
         let claim = state.acts.get_mut(attempt).unwrap();
         if key.1 == attempt {
             claim.first = Some(outcome.clone());
@@ -452,8 +453,7 @@ impl Fleet {
     }
 
     pub(super) fn note_operator_output(&self, stream_id: &str, payload: &str) {
-        let Some(attempt) = stream_id
-            .strip_prefix("fenced_command:")
+        let Some(attempt) = cairn_common::requests::fenced_command_attempt(stream_id)
             .and_then(|id| id.strip_suffix(":item-0"))
         else {
             return;
@@ -555,7 +555,7 @@ impl Fleet {
                 let Some(claim) = state.claim_for(key) else {
                     return fallback;
                 };
-                let attempt = key.0.strip_prefix("fenced_command:").unwrap();
+                let attempt = cairn_common::requests::fenced_command_attempt(&key.0).unwrap();
                 let outcome = if key.1 == attempt {
                     &claim.first
                 } else {
@@ -569,6 +569,7 @@ impl Fleet {
                         request_id: key.0.clone(),
                         attempt_id: key.1.clone(),
                         diagnostic: detail.clone(),
+                        started_at_unix_ms: None,
                     };
                 }
                 if claim.generation.is_none() {
@@ -915,7 +916,7 @@ impl Fleet {
     }
 
     pub(super) fn operator_witnessed_absence(&self, executor_id: &str, key: &RequestIdentity) {
-        let Some(attempt) = key.0.strip_prefix("fenced_command:") else {
+        let Some(attempt) = cairn_common::requests::fenced_command_attempt(&key.0) else {
             return;
         };
         let mut state = self.operator_adoptions.lock().unwrap();

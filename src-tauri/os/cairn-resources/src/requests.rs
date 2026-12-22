@@ -232,6 +232,9 @@ fn render_run_output(request: &OperatorRequest, live: Option<&ActLive>) -> Strin
     match latest {
         Some(report) if !report.ran => "The command did not run.".into(),
         Some(report) if !report.output.is_empty() => report.output,
+        Some(report) if report.end_is_unknown() => {
+            "None of the command's output was recovered.".into()
+        }
         Some(_) => "The command printed no output.".into(),
         None => format!("{} has no reported output.", request.uri),
     }

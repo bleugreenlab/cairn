@@ -801,6 +801,12 @@ pub fn render_fenced_command(
                 other.describe()
             ),
         }
+    } else if report.end_is_unknown() {
+        let at = report
+            .started_at_ms
+            .map(|ms| format!(" at {}", utc_clock(ms)))
+            .unwrap_or_default();
+        format!("the command started{at}, and how it ended is unknown")
     } else if report.timed_out {
         "the act ran and the command timed out".to_string()
     } else {
@@ -936,6 +942,8 @@ pub fn render_fenced_command(
         {
             lines.push(STORED_OUTPUT_OMISSION_NOTICE.to_string());
         }
+    } else if report.end_is_unknown() {
+        lines.push("None of the command's output was recovered.".to_string());
     } else if report.ran {
         lines.push("The command printed no output.".to_string());
     }

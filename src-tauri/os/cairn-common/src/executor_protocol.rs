@@ -451,9 +451,24 @@ pub struct CommandBatchOwnership {
     pub items: Vec<CommandItemOwnership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_call_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_spawned_at_unix_ms: Option<u64>,
 }
 
 impl CommandBatchOwnership {
+    // WHY: a retired process takes its item out of the envelope, so only the recorded spawn time
+    // still proves a launch; an envelope written before that field existed proves one by its processes.
+    pub fn spawned_at_unix_ms(&self) -> Option<u64> {
+        self.first_spawned_at_unix_ms.or_else(|| {
+            self.items
+                .iter()
+                .flat_map(|item| &item.attempts)
+                .filter(|attempt| !attempt.processes.is_empty())
+                .map(|attempt| attempt.launched_at_unix_ms)
+                .min()
+        })
+    }
+
     pub fn per_call_dir_name(&self) -> Option<String> {
         self.per_call_owner
             .as_ref()
@@ -11783,6 +11798,17 @@ pub struct LearnedResourceEstimate {
 /// in its existing list. An older executor omits both fields, still refuses
 /// such a scratch as a temporary failure and answers only live holders, so its
 /// request reopens as it did before; an older runner ignores the fields.
+///
+/// cairn/10611 does not move the number. An executor keeps an accepted
+/// command's result durably from the moment the command exits, and sends that
+/// early result only when no final one follows. Its scratch report then carries
+/// a failed write-back at the stage [`SCRATCH_STAGE_UNCONFIRMED`].
+/// [`CommandBatchOwnership::first_spawned_at_unix_ms`] keeps the first spawn
+/// time after the process is retired, and a successor that finds an accepted
+/// command launched with no result sends [`CellOutcome::FailedAfterExecution`]
+/// with `started_at_unix_ms`. Both fields are optional. What a runner gets
+/// wrong talking to an older executor: nothing new; it omits such an attempt
+/// from its account, and the request reads as unknown whether it ran.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
@@ -18202,6 +18228,8 @@ pub enum CellOutcome {
         request_id: String,
         attempt_id: String,
         diagnostic: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at_unix_ms: Option<u64>,
     },
     StorageFailure {
         request_id: String,
@@ -26698,6 +26726,8 @@ pub enum ScratchWriteBackOutcome {
 pub const SCRATCH_STAGE_NO_CREDENTIAL: &str = "channel";
 
 pub const SCRATCH_STAGE_CREDENTIAL_REFUSED: &str = "credential";
+
+pub const SCRATCH_STAGE_UNCONFIRMED: &str = "unconfirmed";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -35233,6 +35263,7 @@ mod tests {
                 }],
             }],
             per_call_owner: Some("page-calls-p".into()),
+            first_spawned_at_unix_ms: Some(13),
         };
         let value = serde_json::to_value(&ownership).unwrap();
         assert_eq!(value["perCallOwner"], "page-calls-p");

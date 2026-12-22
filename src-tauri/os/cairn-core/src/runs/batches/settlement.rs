@@ -966,6 +966,7 @@ mod refusal_under_default_tests {
             request_id: "r".into(),
             attempt_id: "a".into(),
             diagnostic: "killed".into(),
+            started_at_unix_ms: None,
         };
         assert_eq!(refusal_under_default(&ran, Some(&default), "x".into()), "x");
     }
@@ -2350,6 +2351,7 @@ mod failure_contract_tests {
                 request_id: "r".into(),
                 attempt_id: "a".into(),
                 diagnostic: "executor process was killed".into(),
+                started_at_unix_ms: None,
             },
             None,
             false,

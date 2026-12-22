@@ -5160,6 +5160,7 @@ async fn merge_gate_classifies_all_substrate_failures_as_infrastructure() {
         request_id: "request".to_string(),
         attempt_id: "attempt".to_string(),
         diagnostic: "publication failed".to_string(),
+        started_at_unix_ms: None,
     });
     failures.push(CellOutcome::StorageFailure {
         request_id: "request".to_string(),

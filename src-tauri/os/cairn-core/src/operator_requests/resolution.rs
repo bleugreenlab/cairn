@@ -76,7 +76,9 @@ async fn settle_deleted(orch: &Orchestrator, issue_uri: &str) -> Result<(), Stri
             .map_err(|error| error.to_string())?;
     for attempt in cancelled {
         orch.fleet
-            .cancel_request(&format!("fenced_command:{attempt}"));
+            .cancel_request(&cairn_common::requests::fenced_command_cell_request_id(
+                &attempt,
+            ));
     }
     super::delivery::kick();
     Ok(())
@@ -141,7 +143,9 @@ pub(crate) async fn reconcile(
         .map_err(|error| error.to_string())?;
         for attempt in cancelled {
             orch.fleet
-                .cancel_request(&format!("fenced_command:{attempt}"));
+                .cancel_request(&cairn_common::requests::fenced_command_cell_request_id(
+                    &attempt,
+                ));
         }
         super::delivery::kick();
     }
@@ -332,7 +336,8 @@ async fn reconcile_candidate(
             .await
             .map_err(|error| error.to_string())?;
         }
-        orch.fleet.cancel_request(&format!("fenced_command:{id}"));
+        orch.fleet
+            .cancel_request(&cairn_common::requests::fenced_command_cell_request_id(id));
         super::delivery::kick();
     }
     Ok(())

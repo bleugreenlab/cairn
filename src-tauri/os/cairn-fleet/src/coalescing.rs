@@ -538,10 +538,15 @@ pub fn restamp_outcome(outcome: &CellOutcome, identity: &RequestIdentity) -> Cel
             tracked_modifications: tracked_modifications.clone(),
             node_scratch: None,
         },
-        CellOutcome::FailedAfterExecution { diagnostic, .. } => CellOutcome::FailedAfterExecution {
+        CellOutcome::FailedAfterExecution {
+            diagnostic,
+            started_at_unix_ms,
+            ..
+        } => CellOutcome::FailedAfterExecution {
             request_id: identity.0.clone(),
             attempt_id: identity.1.clone(),
             diagnostic: diagnostic.clone(),
+            started_at_unix_ms: *started_at_unix_ms,
         },
         CellOutcome::StorageFailure {
             stage,

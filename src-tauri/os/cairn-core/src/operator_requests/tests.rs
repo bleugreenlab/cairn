@@ -5390,6 +5390,116 @@ mod raw_act_recovery {
     }
 
     #[tokio::test]
+    async fn an_act_known_only_to_have_started_says_so_and_is_never_sent_again() {
+        let (orch, card, attempt) = started().await;
+        let (orch, consumer) = restart(orch).await;
+        let mut executor = orch.fleet.attach_unreported_machine_for_test("exec-1");
+        let request_id = format!("fenced_command:{attempt}");
+        orch.fleet.handle_executor_message(
+            "exec-1",
+            orch.fleet.link_generation("exec-1").unwrap(),
+            ExecutorMessage::Result {
+                request_id: request_id.clone(),
+                attempt_id: attempt.clone(),
+                outcome: CellOutcome::FailedAfterExecution {
+                    request_id,
+                    attempt_id: attempt.clone(),
+                    diagnostic: "the executor running it ended before it recorded a result".into(),
+                    started_at_unix_ms: Some(1_797_966_164_340),
+                },
+            },
+        );
+        account(&orch, None);
+        consumer.recover(&orch).await.unwrap();
+        consumer.recover(&orch).await.unwrap();
+        let settled = get(&orch, &card.id).await.unwrap().unwrap();
+        assert_eq!(settled.attempts.len(), 1);
+        assert_eq!(
+            settled.attempts[0].outcome,
+            Some(RequestAttemptOutcome::Inconclusive)
+        );
+        let told = wait::render_outcome(&settled);
+        for said in [
+            "the command started at 19:02:44Z, and how it ended is unknown",
+            "never retried automatically",
+            "ended before it recorded a result",
+            "None of the command's output was recovered",
+        ] {
+            assert!(told.contains(said), "{told}");
+        }
+        assert!(!told.contains("whether the command ran"), "{told}");
+        assert!(!told.contains("printed no output"), "{told}");
+        let frames: Vec<_> = std::iter::from_fn(|| executor.try_recv().ok()).collect();
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| matches!(frame, ExecutorMessage::ResultAck { .. }))
+                .count(),
+            1
+        );
+        assert!(!frames
+            .iter()
+            .any(|frame| matches!(frame, ExecutorMessage::Granted { .. })));
+    }
+
+    #[tokio::test]
+    async fn an_early_record_reports_its_real_exit_and_an_unconfirmed_scratch() {
+        use cairn_common::executor_protocol::{
+            ScratchSyncReport, ScratchWriteBackOutcome, ScratchWriteBackReport,
+            SCRATCH_STAGE_UNCONFIRMED,
+        };
+        let (orch, card, attempt) = started().await;
+        let (orch, consumer) = restart(orch).await;
+        let _executor = orch.fleet.attach_unreported_machine_for_test("exec-1");
+        let request_id = format!("fenced_command:{attempt}");
+        orch.fleet.handle_executor_message(
+            "exec-1",
+            orch.fleet.link_generation("exec-1").unwrap(),
+            ExecutorMessage::Result {
+                request_id: request_id.clone(),
+                attempt_id: attempt.clone(),
+                outcome: CellOutcome::Completed {
+                    request_id,
+                    attempt_id: attempt.clone(),
+                    exit_code: Some(7),
+                    output: "finished just before the restart\n".into(),
+                    timed_out: false,
+                    metadata: orch.fleet.execution_meta_for_test(),
+                    mutation_delta: None,
+                    sandbox_denials: Vec::new(),
+                    tracked_modifications: None,
+                    node_scratch: Some(Box::new(ScratchSyncReport {
+                        dirty: true,
+                        unsynced_at_start: vec!["clone/".into()],
+                        write_back: Some(ScratchWriteBackReport {
+                            bytes: 0,
+                            ms: 0,
+                            outcome: ScratchWriteBackOutcome::Failed {
+                                stage: SCRATCH_STAGE_UNCONFIRMED.into(),
+                                detail: String::new(),
+                            },
+                        }),
+                        ..Default::default()
+                    })),
+                },
+            },
+        );
+        account(&orch, None);
+        consumer.recover(&orch).await.unwrap();
+        let settled = get(&orch, &card.id).await.unwrap().unwrap();
+        let told = wait::render_outcome(&settled);
+        for said in [
+            "the act ran and the command exited 7",
+            "finished just before the restart",
+            "was not yet confirmed saved when Cairn stopped work on it",
+            "entries Cairn never syncs when the command started",
+            "`clone/`",
+        ] {
+            assert!(told.contains(said), "{told}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_build_volume_lost_under_the_command_is_inconclusive_not_nothing_ran() {
         let (orch, card, attempt) = started().await;
         let (orch, consumer) = restart(orch).await;

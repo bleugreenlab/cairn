@@ -1435,6 +1435,7 @@ impl Fleet {
                                     results.len(),
                                     keys.len()
                                 ),
+                                started_at_unix_ms: None,
                             };
                             for key in &keys {
                                 settle_at_end(key, settled(failure.clone()));
@@ -1445,6 +1446,7 @@ impl Fleet {
                                 request_id: leader.0.clone(),
                                 attempt_id: leader.1.clone(),
                                 diagnostic: format!("decode typed check batch outcomes: {error}"),
+                                started_at_unix_ms: None,
                             };
                             for key in &keys {
                                 settle_at_end(key, settled(failure.clone()));
@@ -1461,6 +1463,7 @@ impl Fleet {
                             diagnostic:
                                 "executor returned unattributed batch-level mutation evidence"
                                     .into(),
+                            started_at_unix_ms: None,
                         };
                         for key in &keys {
                             settle_at_end(key, settled(failure.clone()));

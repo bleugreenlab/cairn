@@ -1,6 +1,6 @@
 use cairn_common::executor_protocol::{
     ScratchEntrySize, ScratchRefusal, ScratchSyncReport, ScratchWriteBackOutcome,
-    SCRATCH_STAGE_CREDENTIAL_REFUSED, SCRATCH_STAGE_NO_CREDENTIAL,
+    SCRATCH_STAGE_CREDENTIAL_REFUSED, SCRATCH_STAGE_NO_CREDENTIAL, SCRATCH_STAGE_UNCONFIRMED,
 };
 
 use super::owner::{self, NodeScratch, Replica};
@@ -243,12 +243,34 @@ pub fn compose(
     Some(lines.join("\n"))
 }
 
+pub fn is_unconfirmed(report: &ScratchSyncReport) -> bool {
+    matches!(
+        report.write_back.as_ref().map(|write| &write.outcome),
+        Some(ScratchWriteBackOutcome::Failed { stage, .. }) if stage == SCRATCH_STAGE_UNCONFIRMED
+    )
+}
+
+pub fn unconfirmed_note(orch: &Orchestrator, executor_id: &str) -> String {
+    let machine = orch
+        .fleet
+        .executor_display_name(executor_id)
+        .unwrap_or_else(|| executor_id.to_owned());
+    format!(
+        "what the command wrote to `$TMPDIR` was not yet confirmed saved when Cairn stopped work on it; {machine} keeps those changes and retries saving them"
+    )
+}
+
 pub async fn settle(
     orch: &Orchestrator,
     scratch: &NodeScratch,
     report: &ScratchSyncReport,
     executor_id: &str,
 ) -> Option<String> {
+    // WHY: a retried write-back can land before this report settles, so an unconfirmed one must not
+    // overwrite the replica's recorded state.
+    if is_unconfirmed(report) {
+        return Some(unconfirmed_note(orch, executor_id));
+    }
     let local = &orch.db.local;
     let current = owner::load(local, &scratch.id)
         .await

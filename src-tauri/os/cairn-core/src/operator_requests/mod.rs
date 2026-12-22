@@ -1276,7 +1276,9 @@ async fn withdraw_as(
     .map_err(|error| error.to_string())?;
     if let Some(attempt_id) = retained_withdrawn {
         orch.fleet
-            .cancel_request(&format!("fenced_command:{attempt_id}"));
+            .cancel_request(&cairn_common::requests::fenced_command_cell_request_id(
+                &attempt_id,
+            ));
     } else if let Some(attempt_id) = interrupted_id {
         orch.fleet.finish_operator_act(&attempt_id);
     }

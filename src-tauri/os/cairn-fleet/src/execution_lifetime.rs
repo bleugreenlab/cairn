@@ -4667,7 +4667,9 @@ impl<'a, const START_OPEN: bool, H> EntryDropGuard<'a, START_OPEN, H> {
         let entry_id = self.entry_id.clone();
         let mut grant_mark = None;
         let grant_record = observer.operator_grant_record(key);
-        if grant_record.is_none() && key.0.starts_with("fenced_command:") {
+        if grant_record.is_none()
+            && cairn_common::requests::fenced_command_attempt(&key.0).is_some()
+        {
             withdraw_claim(selected, &entry_id);
             runtime
                 .queue
