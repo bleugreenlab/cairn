@@ -91,6 +91,8 @@ pub struct BatchControl {
     pub backgrounded: tokio::sync::Notify,
     steered_by: std::sync::Mutex<Option<super::open_calls::SetAside>>,
     pub steered: tokio::sync::Notify,
+    #[cfg(any(test, feature = "test-utils"))]
+    pub pending_steer_window: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     pub nested: std::sync::OnceLock<NestedAnswer>,
     pub inline_child: std::sync::OnceLock<crate::runs::inline_child::InlineChildMark>,
     pub answered_detached: std::sync::atomic::AtomicBool,
@@ -344,6 +346,8 @@ impl BatchControl {
             backgrounded: tokio::sync::Notify::new(),
             steered_by: std::sync::Mutex::new(None),
             steered: tokio::sync::Notify::new(),
+            #[cfg(any(test, feature = "test-utils"))]
+            pending_steer_window: tokio::sync::watch::Sender::new(None),
             nested: std::sync::OnceLock::new(),
             inline_child: std::sync::OnceLock::new(),
             answered_detached: std::sync::atomic::AtomicBool::new(false),
@@ -390,14 +394,30 @@ impl BatchControl {
     }
 
     pub fn steer(&self, cause: &super::open_calls::SetAside) -> Result<(), &'static str> {
+        self.admits_steer(cause)?;
+        *self.steered_by.lock().unwrap_or_else(|p| p.into_inner()) = Some(cause.clone());
+        self.steered.notify_one();
+        Ok(())
+    }
+
+    pub fn steer_unless_set_aside(&self, cause: &super::open_calls::SetAside) {
+        if self.admits_steer(cause).is_err() {
+            return;
+        }
+        let mut steered_by = self.steered_by.lock().unwrap_or_else(|p| p.into_inner());
+        if steered_by.is_none() {
+            *steered_by = Some(cause.clone());
+            self.steered.notify_one();
+        }
+    }
+
+    fn admits_steer(&self, cause: &super::open_calls::SetAside) -> Result<(), &'static str> {
         if matches!(cause, super::open_calls::SetAside::Notice) {
             return Err(UNSTEERED_FOR_NOTICE);
         }
         if !self.steerable() && matches!(cause, super::open_calls::SetAside::Message(_)) {
             return Err(UNSTEERED_CAPPED_HOST_BATCH);
         }
-        *self.steered_by.lock().unwrap_or_else(|p| p.into_inner()) = Some(cause.clone());
-        self.steered.notify_one();
         Ok(())
     }
 

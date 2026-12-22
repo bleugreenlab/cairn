@@ -6353,6 +6353,8 @@ impl Drop for CallAnswer {
     }
 }
 
+const PENDING_STEER_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 pub async fn answer_call(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -6396,11 +6398,16 @@ pub async fn answer_call(
             batch_label(control.runs(&request.payload)),
             &control,
         );
-        if !request.is_model_facing() {
+        let window_ends = tokio::time::Instant::now() + PENDING_STEER_WINDOW;
+        if !request.is_model_facing() || pending_steer_at_open(orch, run_id).await.is_none() {
             return;
         }
+        #[cfg(test)]
+        control.pending_steer_window.send_replace(Some(window_ends));
+        tokio::time::sleep_until(window_ends).await;
+        // WHY: a sibling call's tool boundary may have delivered the message during the window.
         if let Some(message) = pending_steer_at_open(orch, run_id).await {
-            let _ = control.steer(&SetAside::Message(message));
+            control.steer_unless_set_aside(&SetAside::Message(message));
         }
     };
     let mut answer = std::pin::pin!(serve_batch_call(&mut call, orch, request, deadlines));
@@ -12282,8 +12289,68 @@ pub(crate) mod host_batch_tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_pending_steer_answers_the_next_claude_batch_before_placement() {
+    fn steers_at_tool_boundary(orch: &Orchestrator) -> usize {
+        let mut budget = cairn_core::internal::callback::dispatch_types::ReminderBudget::UNBOUNDED;
+        cairn_core::internal::callback::reminders::deliver_at_tool_boundary(
+            orch,
+            "run-1",
+            "job-1",
+            &mut budget,
+        )
+        .iter()
+        .filter(|body| body.contains("stop waiting, the plan changed"))
+        .count()
+    }
+
+    async fn pause_just_inside_the_pending_steer_window(control: &BatchControl) {
+        let mut window = control.pending_steer_window.subscribe();
+        let ends = tokio::time::timeout(
+            Duration::from_secs(10),
+            window.wait_for(|ends| ends.is_some()),
+        )
+        .await
+        .expect("the opening lookup sees the waiting steer")
+        .unwrap()
+        .unwrap();
+        tokio::time::pause();
+        let left = ends.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::advance(left.saturating_sub(ms(5))).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_finishes_inside_the_pending_steer_window_answers_with_its_result() {
+        let orch = env().await;
+        as_claude_session(&orch);
+        cairn_core::internal::runs::durable_suspend::testing::seed_direct(&orch, "steer").await;
+        seed_open_run_call(&orch).await;
+        let control = BatchControl::new(false);
+        control.prepared_for_steering.notify_one();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let call = spawn_claude_call(&orch, &control, rx);
+
+        pause_just_inside_the_pending_steer_window(&control).await;
+        assert!(control.steered_by().is_none());
+        assert!(!call.is_finished());
+        tx.send(batch_answer("the suite passed")).ok().unwrap();
+        tokio::time::resume();
+
+        let reply = tokio::time::timeout(Duration::from_secs(10), call)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(envelope_text(&reply), "the suite passed");
+        assert_eq!(steers_at_tool_boundary(&orch), 1);
+        assert_eq!(steers_at_tool_boundary(&orch), 0);
+        assert_eq!(detached_state(&orch, &control.request_id).await, None);
+        assert_eq!(run_batch_notices(&orch).await, 0);
+        assert!(orch.steerable_calls().is_empty_for_run("run-1"));
+    }
+
+    #[tokio::test]
+    async fn a_pending_steer_sets_aside_a_queued_claude_batch_once_its_window_ends() {
         use cairn_common::executor_protocol::ExecutorMessage;
         use cairn_core::messages::delivery::{nudge_job_for_urgency, NudgeOutcome};
         use cairn_core::messages::queued::DeliveryUrgency;
@@ -12346,6 +12413,15 @@ pub(crate) mod host_batch_tests {
         seed_open_run_call(&orch).await;
         let call = spawn_claude_call(&orch, &control, rx);
 
+        pause_just_inside_the_pending_steer_window(&control).await;
+        assert!(control.steered_by().is_none());
+        assert!(
+            !call.is_finished(),
+            "the call is open until the window ends"
+        );
+        tokio::time::advance(ms(10)).await;
+        tokio::time::resume();
+
         let reply = tokio::time::timeout(Duration::from_secs(10), call)
             .await
             .expect("the earlier message sets aside the call without a second nudge")
@@ -12363,21 +12439,8 @@ pub(crate) mod host_batch_tests {
         }
         assert!(!batch_task.is_finished());
         assert_eq!(run_batch_notices(&orch).await, 0);
-        let mut budget = cairn_core::internal::callback::dispatch_types::ReminderBudget::UNBOUNDED;
-        let reminders = cairn_core::internal::callback::reminders::deliver_at_tool_boundary(
-            &orch,
-            "run-1",
-            "job-1",
-            &mut budget,
-        );
-        assert_eq!(
-            reminders
-                .iter()
-                .filter(|body| body.contains("stop waiting, the plan changed"))
-                .count(),
-            1,
-            "{reminders:?}"
-        );
+        assert_eq!(steers_at_tool_boundary(&orch), 1);
+        assert_eq!(steers_at_tool_boundary(&orch), 0);
         assert!(!control.stop_placement.is_stopped());
         assert!(!batch_task.is_finished());
 
@@ -12506,6 +12569,11 @@ pub(crate) mod host_batch_tests {
             drop(record_guard);
             if may_park {
                 assert_eq!(steering.detached, vec![control.handle()]);
+                control.steer_unless_set_aside(&SetAside::TurnEnded);
+                assert!(matches!(
+                    control.steered_by(),
+                    Some(SetAside::Message(cause)) if cause.message_id == message.message_id
+                ));
                 let reply = tokio::time::timeout(Duration::from_secs(10), call)
                     .await
                     .unwrap();
