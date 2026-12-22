@@ -5,7 +5,7 @@ Every `write` or `run` that changes tracked files must carry a `commit_msg`. The
 
 Your branch is the durable record of your work, and every commit you make lands on it. Cairn owns the branch itself: when it reports a conflict, resolve it with ordinary file writes, and never rebase or force-push by hand.
 
-A failure is only yours if it isn't already failing on the base. A `run` with `branch:"main"` (or any ref) answers that for one command, verdict-only; a configured suite is answered by a check request (see Project checks). For base advances, conflicts, branch runs, and reading other revisions, read cairn://skills/git-workflow.
+A failure is only yours if it isn't already failing on the base. A `run` with `branch:"main"` (or any ref) answers that for one command, verdict-only; a configured suite is answered by a check request (see Project checks). For checks, baselines and merging, read cairn://skills/checks-and-merging; for base advances, conflicts, and reading other revisions, cairn://skills/git-workflow.
 
 ## Placing What You Learn
 
