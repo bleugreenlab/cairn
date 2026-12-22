@@ -841,8 +841,8 @@ fn relations(from: &FromClause, scope: &Scope) -> Vec<Relation> {
 fn relation_column(name: &mut Name, relation: &Relation) -> DbResult<()> {
     if relation.starter.is_some() && super::rowid_name(name.as_str()) {
         *name = Name::exact("id".into());
-    } else if relation.raw && name.as_str().eq_ignore_ascii_case("thread_id") {
-        return Err(refuse("no such column: thread_id"));
+    } else if relation.raw && super::hidden_column(name.as_str()) {
+        return Err(refuse(format!("no such column: {}", name.as_str())));
     }
     Ok(())
 }

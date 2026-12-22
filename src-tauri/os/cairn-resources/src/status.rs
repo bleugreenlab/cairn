@@ -9,7 +9,9 @@ use cairn_core::internal::resource_support::home::{
 use cairn_db::storage::address_lookup::{lookup, KeyStep, Lookup, PROJECT_BY_KEY};
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::Value;
-use cairn_uri::{CairnResource, ResourceKind as K};
+use cairn_uri::{CairnResource, ResourceKind as K, ThreadHome};
+
+use super::thread_row_status::ThreadRowKey;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum StatusProvider {
@@ -19,13 +21,14 @@ enum StatusProvider {
     CheckRequest,
     Tenet,
     Metric,
+    ThreadRow,
 }
 
 #[derive(Clone, Copy)]
-enum UnavailableReason {
+pub(super) enum UnavailableReason {
     Live,
     NotImplemented,
-    ThreadRowCutover,
+    RecordNotMoved,
 }
 
 impl UnavailableReason {
@@ -33,7 +36,7 @@ impl UnavailableReason {
         match self {
             Self::Live => "no stored status",
             Self::NotImplemented => "not implemented for this address kind",
-            Self::ThreadRowCutover => "thread rows carry no status yet; read the row",
+            Self::RecordNotMoved => "this thread's record has not been moved into the database yet",
         }
     }
 }
@@ -52,7 +55,7 @@ fn status_source(kind: K) -> StatusSource {
         K::ProjectCheckRequest => StatusSource::Provider(StatusProvider::CheckRequest),
         K::ProjectTenet => StatusSource::Provider(StatusProvider::Tenet),
         K::ProjectMetric => StatusSource::Provider(StatusProvider::Metric),
-        K::ThreadDbRow => StatusSource::Unavailable(UnavailableReason::ThreadRowCutover),
+        K::ThreadDbRow => StatusSource::Provider(StatusProvider::ThreadRow),
         K::ProjectCheckObservation
         | K::ProjectMessage
         | K::OperatorMessage
@@ -307,7 +310,7 @@ fn status_source(kind: K) -> StatusSource {
     }
 }
 
-fn normalize(uri: &str, home: &Result<String, String>) -> Result<CairnResource, String> {
+pub(super) fn normalize(uri: &str, home: &Result<String, String>) -> Result<CairnResource, String> {
     let redirect = cairn_uri::legacy::translate(uri);
     let target = redirect.as_ref().map_or(uri, |r| r.uri.as_str());
     let resolved;
@@ -383,10 +386,10 @@ pub(super) async fn pointer_suffix(
     }
     let lines = resolved
         .into_iter()
-        .filter_map(|(spelling, status)| {
+        .filter_map(|(_, spelling, status)| {
             let fact = match status {
                 Ok(Status::Fixed) => return None,
-                Ok(Status::Fact(fact)) => fact,
+                Ok(Status::Fact(fact) | Status::Undated(fact)) => fact,
                 _ => "Status unavailable.".to_owned(),
             };
             Some(pointer_line(&spelling, &fact))
@@ -426,10 +429,11 @@ pub(super) async fn seed_pointer_section(
     .await;
     let lines = resolved
         .into_iter()
-        .filter_map(|(spelling, status)| {
+        .filter_map(|(index, spelling, status)| {
             let fact = match status.ok()? {
                 Status::Fixed => return None,
-                Status::Fact(fact) => fact,
+                Status::Undated(_) | Status::Unsupported(_) if index >= tracked => return None,
+                Status::Fact(fact) | Status::Undated(fact) => fact,
                 Status::Unsupported(reason) => {
                     format!("Status unavailable: {}.", reason.message())
                 }
@@ -456,7 +460,7 @@ async fn resolve_pointers(
     pointers: super::db_rows::RowPointers,
     limit: usize,
     keeps_undated: impl Fn(usize, Option<UnavailableReason>) -> bool,
-) -> (Vec<(String, Result<Status, String>)>, bool) {
+) -> (Vec<(usize, String, Result<Status, String>)>, bool) {
     let home = source_home
         .map(str::to_owned)
         .ok_or_else(|| "Relative pointer has no source home.".to_owned());
@@ -499,13 +503,18 @@ async fn resolve_pointers(
             break;
         }
         resources.push(resource);
-        spellings.push(spelling);
+        spellings.push((index, spelling));
     }
     if resources.is_empty() {
         return (Vec::new(), omitted);
     }
     let statuses = lookup_statuses(caller, db, resources).await;
-    (spellings.into_iter().zip(statuses).collect(), omitted)
+    let resolved = spellings
+        .into_iter()
+        .zip(statuses)
+        .map(|((index, spelling), status)| (index, spelling, status))
+        .collect();
+    (resolved, omitted)
 }
 
 fn pointer_line(spelling: &str, fact: &str) -> String {
@@ -537,28 +546,29 @@ fn render_pointers(head: &str, lines: Vec<String>, omitted: bool, budget: u32) -
 }
 
 #[derive(Clone)]
-enum Status {
+pub(super) enum Status {
     Fixed,
     Unsupported(UnavailableReason),
     Fact(String),
+    Undated(String),
     Missing,
     Failed,
     Denied,
 }
 
 impl Status {
-    fn explicit(self, observed: &str) -> String {
+    pub(super) fn explicit(self, observed: &str) -> String {
         match self {
             Self::Fixed => "No status: this address has no independent state.".into(),
             Self::Unsupported(reason) => format!("Status unavailable: {}.", reason.message()),
-            Self::Fact(value) => format!("{value} · read {observed}"),
+            Self::Fact(value) | Self::Undated(value) => format!("{value} · read {observed}"),
             Self::Missing | Self::Denied => format!("No record at this address. · read {observed}"),
             Self::Failed => format!("Status unavailable: store lookup failed. · read {observed}"),
         }
     }
 }
 
-async fn lookup_statuses(
+pub(super) async fn lookup_statuses(
     caller: Option<&McpCallbackRequest>,
     db: &LocalDb,
     resources: Vec<Result<CairnResource, String>>,
@@ -603,6 +613,7 @@ enum Key {
     Number(i64),
     Text(String),
     Artifact(ArtifactKey),
+    ThreadRow(ThreadRowKey),
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -620,6 +631,7 @@ impl Key {
             Self::Number(number) => Value::Integer(*number),
             Self::Text(text) => Value::Text(text.clone()),
             Self::Artifact(_) => unreachable!("artifact coordinates are resolved in stages"),
+            Self::ThreadRow(_) => unreachable!("thread rows have their own reader"),
         }
     }
 }
@@ -642,6 +654,18 @@ fn scoped_address(resource: CairnResource, provider: StatusProvider) -> (String,
         (StatusProvider::Request, CairnResource::Request { id }) => {
             (String::new(), numbered_key(id))
         }
+        (
+            StatusProvider::ThreadRow,
+            CairnResource::ThreadDbRow {
+                project,
+                home,
+                table,
+                pk,
+            },
+        ) => (
+            project,
+            Key::ThreadRow(ThreadRowKey::new(&home, &table, pk)),
+        ),
         (StatusProvider::CheckRequest, CairnResource::ProjectCheckRequest { project, id }) => {
             (project, numbered_key(id))
         }
@@ -765,6 +789,20 @@ async fn read_project_groups(
         }
     }
     for (provider, inputs) in groups {
+        if provider == StatusProvider::ThreadRow {
+            let (rows, indices): (Vec<_>, Vec<_>) = inputs
+                .into_iter()
+                .map(|(project, key, indices)| match key {
+                    Key::ThreadRow(row) => ((project, row), indices),
+                    _ => unreachable!("key does not belong to its status provider"),
+                })
+                .unzip();
+            let statuses = super::thread_row_status::read(db, rows).await;
+            for (indices, status) in indices.into_iter().zip(statuses) {
+                write_replies(replies, indices, status);
+            }
+            continue;
+        }
         let keys = inputs
             .iter()
             .map(|(project, key, _)| (project.clone(), key.clone()))
@@ -803,6 +841,7 @@ async fn read_scoped(
         StatusProvider::Request => K::Request,
         StatusProvider::CheckRequest => K::ProjectCheckRequest,
         StatusProvider::Artifact => unreachable!("artifact uses a job lookup chain"),
+        StatusProvider::ThreadRow => unreachable!("thread rows have their own reader"),
     };
     use cairn_db::storage::address_lookup::{
         CHECK_REQUEST_BY_ID, CHECK_REQUEST_BY_NUMBER, ISSUE_BY_NUMBER, METRIC_BY_NAME,
@@ -921,7 +960,7 @@ async fn read_scoped(
                 .keys()
                 .filter_map(|id| match id {
                     Key::Number(id) => Some(*id),
-                    Key::Text(_) | Key::Artifact(_) => None,
+                    Key::Text(_) | Key::Artifact(_) | Key::ThreadRow(_) => None,
                 })
                 .collect();
             crate::metrics::dated_reading_rows(conn, ids)
@@ -945,6 +984,7 @@ async fn read_scoped(
                 .collect()
         }
         StatusProvider::Artifact => unreachable!("artifact uses a job lookup chain"),
+        StatusProvider::ThreadRow => unreachable!("thread rows have their own reader"),
     };
     for (id, fact) in projected {
         for index in by_id.remove(&id).into_iter().flatten() {
@@ -976,7 +1016,7 @@ async fn advance(
         let id = match rows.as_slice() {
             [row] => row.opt_text(1)?,
             [] => None,
-            _ => return Err(DbError::Row("ambiguous artifact address".into())),
+            _ => return Err(DbError::Row("ambiguous address".into())),
         };
         for index in indices {
             current[index] = id.clone();
@@ -1006,6 +1046,46 @@ async fn advance_thread_segment(
         }
     }
     Ok(())
+}
+
+pub(super) async fn resolve_threads(
+    conn: &TrackedConnection,
+    mut current: Vec<Option<String>>,
+    homes: &[Option<ThreadHome>],
+) -> DbResult<Vec<Option<String>>> {
+    use cairn_db::lineage::{
+        THREAD_CHILD_ALIAS, THREAD_CHILD_BY_NAME, THREAD_TOP_LEVEL_ALIAS, THREAD_TOP_LEVEL_BY_NAME,
+    };
+    for (project, home) in current.iter_mut().zip(homes) {
+        if home.is_none() {
+            *project = None;
+        }
+    }
+    let key = |id: &str, name: &str| vec![Key::Text(id.to_owned()), Key::Text(name.to_owned())];
+    let top = |i: usize, id: &str| homes[i].as_ref().map(|home| key(id, home.parts().0));
+    advance_thread_segment(
+        conn,
+        &THREAD_TOP_LEVEL_BY_NAME,
+        &THREAD_TOP_LEVEL_ALIAS,
+        &mut current,
+        top,
+    )
+    .await?;
+    let child = |i: usize, id: &str| {
+        homes[i]
+            .as_ref()
+            .and_then(|home| home.child())
+            .map(|name| key(id, name))
+    };
+    advance_thread_segment(
+        conn,
+        &THREAD_CHILD_BY_NAME,
+        &THREAD_CHILD_ALIAS,
+        &mut current,
+        child,
+    )
+    .await?;
+    Ok(current)
 }
 
 async fn read_artifacts(
@@ -1050,11 +1130,7 @@ async fn read_artifacts(
             }
         })
         .collect();
-    let mut threads: Vec<_> = current
-        .iter()
-        .zip(&homes)
-        .map(|(id, home)| if home.is_some() { id.clone() } else { None })
-        .collect();
+    let projects = current.clone();
     advance(conn, issue, &mut current, |i, id| {
         homes[i]
             .is_none()
@@ -1074,37 +1150,7 @@ async fn read_artifacts(
     })
     .await?;
     if homes.iter().any(Option::is_some) {
-        use cairn_db::lineage::{
-            THREAD_CHILD_ALIAS, THREAD_CHILD_BY_NAME, THREAD_TOP_LEVEL_ALIAS,
-            THREAD_TOP_LEVEL_BY_NAME,
-        };
-        let top = |i: usize, id: &str| {
-            homes[i]
-                .as_ref()
-                .map(|home| vec![id_key(id), id_key(home.parts().0)])
-        };
-        advance_thread_segment(
-            conn,
-            &THREAD_TOP_LEVEL_BY_NAME,
-            &THREAD_TOP_LEVEL_ALIAS,
-            &mut threads,
-            top,
-        )
-        .await?;
-        let child = |i: usize, id: &str| {
-            homes[i]
-                .as_ref()
-                .and_then(|home| home.parts().1)
-                .map(|name| vec![id_key(id), id_key(name)])
-        };
-        advance_thread_segment(
-            conn,
-            &THREAD_CHILD_BY_NAME,
-            &THREAD_CHILD_ALIAS,
-            &mut threads,
-            child,
-        )
-        .await?;
+        let mut threads = resolve_threads(conn, projects, &homes).await?;
         advance(
             conn,
             &cairn_db::storage::address_lookup::THREAD_SESSION_JOB,
@@ -1161,7 +1207,7 @@ async fn read_artifacts(
 fn text_ids<'a>(ids: impl Iterator<Item = &'a Key>) -> Vec<String> {
     ids.filter_map(|id| match id {
         Key::Text(id) => Some(id.clone()),
-        Key::Number(_) | Key::Artifact(_) => None,
+        Key::Number(_) | Key::Artifact(_) | Key::ThreadRow(_) => None,
     })
     .collect()
 }
@@ -1234,6 +1280,23 @@ mod tests {
         let suffix = pointer_suffix(&orch, &viewer, None, project, row).await;
         assert!(suffix.contains("`cairn:@/2` · Private fact"), "{suffix}");
         let targets = ["cairn://db/projects/p", "cairn://p/prj/3"];
+        let thread = cairn_core::threads::testing::seed_record(&orch.db.local, "secret").await;
+        thread
+            .execute(
+                "INSERT INTO journal(kind, note) VALUES ('watch', 'Private')",
+                (),
+            )
+            .await
+            .unwrap();
+        let rows = [1, 9].map(|id| {
+            normalize(
+                &format!("cairn://p/records/secret/db/journal/{id}"),
+                &Ok(String::new()),
+            )
+        });
+        for status in lookup_statuses(Some(&viewer), &orch.db.local, rows.into()).await {
+            assert!(matches!(status, Ok(Status::Denied)));
+        }
         assert!(target_refusal(&viewer, targets[0]).is_some());
         assert!(target_refusal(&viewer, targets[1]).is_none());
         let statuses = lookup_statuses(
@@ -1340,7 +1403,21 @@ mod tests {
         let samples = cairn_uri::samples::every_resource_variant();
         for &kind in K::ALL {
             if let StatusSource::Provider(provider) = status_source(kind) {
-                assert!(matches!(lookup(kind), Lookup::Record { .. }), "{kind:?}");
+                if provider == StatusProvider::ThreadRow {
+                    use cairn_db::storage::address_lookup::{
+                        EDGE_STEPS, THREAD_HEADLINE_BY_ID, THREAD_INTENT_BY_ID,
+                        THREAD_JOURNAL_BY_ID,
+                    };
+                    for step in [
+                        &THREAD_INTENT_BY_ID,
+                        &THREAD_JOURNAL_BY_ID,
+                        &THREAD_HEADLINE_BY_ID,
+                    ] {
+                        assert!(EDGE_STEPS.iter().any(|edge| std::ptr::eq(*edge, step)));
+                    }
+                } else {
+                    assert!(matches!(lookup(kind), Lookup::Record { .. }), "{kind:?}");
+                }
                 let sample = samples
                     .iter()
                     .find(|sample| sample.resource.kind() == kind)

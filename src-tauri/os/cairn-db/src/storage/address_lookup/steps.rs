@@ -52,6 +52,33 @@ pub static THREAD_SESSION_JOB: KeyStep = KeyStep::point(
     "SELECT session_job_id FROM threads WHERE id = ?1",
 );
 
+pub static THREAD_INTENT_BY_ID: KeyStep = KeyStep::point(
+    "thread intent by id",
+    "thread_intent",
+    &["thread_id", "id"],
+    "SELECT current_intent, updated_at, text_written_at \
+     FROM thread_intent INDEXED BY sqlite_autoindex_thread_intent_1 \
+     WHERE thread_id = ?1 AND id = ?2",
+);
+
+pub static THREAD_JOURNAL_BY_ID: KeyStep = KeyStep::point(
+    "thread journal row by id",
+    "thread_journal",
+    &["thread_id", "id"],
+    "SELECT note, kind, ts, resolved_at, text_written_at \
+     FROM thread_journal INDEXED BY sqlite_autoindex_thread_journal_1 \
+     WHERE thread_id = ?1 AND id = ?2",
+);
+
+pub static THREAD_HEADLINE_BY_ID: KeyStep = KeyStep::point(
+    "thread headline by id",
+    "thread_headlines",
+    &["thread_id", "id"],
+    "SELECT line, ts, until, text_written_at \
+     FROM thread_headlines INDEXED BY sqlite_autoindex_thread_headlines_1 \
+     WHERE thread_id = ?1 AND id = ?2",
+);
+
 pub static THREAD_SERVICE_HEAD: KeyStep = KeyStep {
     name: "thread service by name",
     table: "thread_services",

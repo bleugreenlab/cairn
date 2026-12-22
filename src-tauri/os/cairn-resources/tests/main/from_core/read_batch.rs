@@ -18,9 +18,18 @@ async fn row_pointer_status_replay_keeps_the_captured_provider_prefix() {
     .await;
     exec(
         &orch,
-        "INSERT INTO pointer_replay VALUES (1, 'cairn://p/RB/2')",
+        "INSERT INTO pointer_replay VALUES (1, 'cairn://p/RB/2 cairn://p/RB/holder/db/journal/1')",
     )
     .await;
+    for sql in [
+        "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+             VALUES ('holder-rb', 'proj-rb', 'holder', 1, 1)",
+        "INSERT INTO thread_intent(thread_id, id) VALUES ('holder-rb', 1)",
+        "INSERT INTO thread_journal(thread_id, id, kind, note)
+             VALUES ('holder-rb', 1, 'watch', 'Fleet hold')",
+    ] {
+        exec(&orch, sql).await;
+    }
     exec(
         &orch,
         "INSERT INTO issues(id, project_id, number, title, description, status, created_at, updated_at, closed_at)
@@ -43,6 +52,10 @@ async fn row_pointer_status_replay_keeps_the_captured_provider_prefix() {
     let read = || read_batch_envelope_for_run(&orch, json!([path]), Some("run-rb"));
     let first = read().await.text;
     assert!(first.contains("Status target · closed"), "{first}");
+    assert!(
+        first.contains("“Fleet hold” · open watch · recorded "),
+        "{first}"
+    );
     assert!(!first.contains("cairn://p/RB/3"), "{first}");
     let tool = json!({
         "eventType": "assistant",
@@ -76,12 +89,34 @@ async fn row_pointer_status_replay_keeps_the_captured_provider_prefix() {
     assert!(before.contains("Status target · closed"), "{before}");
     exec(
         &orch,
+        "UPDATE thread_journal SET resolution = 'lifted' WHERE thread_id = 'holder-rb'",
+    )
+    .await;
+    exec(
+        &orch,
         "UPDATE issues SET status = 'done', done_at = 1735689600 WHERE id = 'pointer-replay'",
     )
     .await;
     let fresh = read().await.text;
     assert!(fresh.contains("Status target · done"), "{fresh}");
+    assert!(fresh.contains("“Fleet hold” · watch resolved "), "{fresh}");
     assert_eq!(replay(), before);
+    let mixed = read_batch_envelope_for_run(
+        &orch,
+        json!([
+            "cairn://p/RB/holder/db/intent/1?status",
+            "cairn://p/RB/2?status",
+            "cairn://p/RB/holder/db/journal/1?status"
+        ]),
+        Some("run-rb"),
+    )
+    .await
+    .text;
+    let order: Vec<_> = ["no intent written", "Status target", "watch resolved"]
+        .iter()
+        .map(|line| mixed.find(line).unwrap_or_else(|| panic!("{mixed}")))
+        .collect();
+    assert!(order.is_sorted(), "{mixed}");
     exec(&orch, "DELETE FROM issues WHERE id = 'pointer-replay'").await;
     assert_eq!(replay(), before);
     let stored = orch

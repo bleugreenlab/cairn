@@ -2,7 +2,9 @@ use cairn_db::storage::{DbError, DbResult};
 use turso_ast::*;
 use turso_parser::parser::Parser;
 
-use super::{pure_function, rowid_name, sql_text, Mode, Object, ObjectKind, Starter};
+use super::{
+    hidden_column, pure_function, rowid_name, sql_text, Mode, Object, ObjectKind, Starter,
+};
 
 pub(super) struct VerifiedSql<'a>(&'a str);
 
@@ -330,7 +332,8 @@ impl Proof<'_> {
 
     fn column(&self, name: &Name, scope: &Lexical<'_>) -> DbResult<()> {
         require(
-            scope.raw_starter.is_none() || !(eq(name, "thread_id") || rowid_name(name.as_str())),
+            scope.raw_starter.is_none()
+                || !(hidden_column(name.as_str()) || rowid_name(name.as_str())),
         )
     }
 
@@ -1017,6 +1020,8 @@ mod tests {
             guarded.replace("SET note='x'", "SET thread_id='other'"),
             guarded.replace("RETURNING id", "RETURNING *"),
             guarded.replace("RETURNING id", "RETURNING rowid"),
+            guarded.replace("RETURNING id", "RETURNING text_written_at"),
+            guarded.replace("(id=1)", "(journal.text_written_at IS NULL)"),
             guarded.replace(
                 "RETURNING id",
                 "RETURNING (SELECT id FROM main.thread_journal)",

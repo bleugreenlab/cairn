@@ -22,6 +22,9 @@ pub use turn_numbers::{
 pub const EDGE_STEPS: &[&KeyStep] = &[
     &ARTIFACT_LATEST_FOR_JOB,
     &crate::lineage::THREAD_MIGRATED_NUMBER_ALIAS,
+    &THREAD_INTENT_BY_ID,
+    &THREAD_JOURNAL_BY_ID,
+    &THREAD_HEADLINE_BY_ID,
 ];
 
 #[derive(Debug, Clone, Copy)]

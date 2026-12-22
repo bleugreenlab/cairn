@@ -1085,6 +1085,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_change_to_the_quoted_text_dates_it_and_the_date_stays_hidden() {
+        const OLD: &str = "2020-01-01T00:00:00Z";
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("text-written.db").await);
+        let store = crate::threads::testing::seed_record(&db, "owner").await;
+        store
+            .execute_script(
+                "INSERT INTO journal(kind, note) VALUES ('watch', 'first');
+                 INSERT INTO headlines(line, ref) VALUES ('first', 'https://example.org');",
+            )
+            .await
+            .unwrap();
+        let stamps = |table: &'static str| {
+            let db = db.clone();
+            async move {
+                db.query_one(
+                    format!(
+                        "SELECT text_written_at FROM {table} WHERE thread_id = 'owner' AND id = 1"
+                    ),
+                    (),
+                    |row| row.opt_text(0),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        for (table, sql, dates_text) in [
+            (
+                "thread_intent",
+                "UPDATE intent SET working = 'busy' WHERE id = 1",
+                false,
+            ),
+            (
+                "thread_intent",
+                "UPDATE intent SET current_intent = current_intent WHERE id = 1",
+                false,
+            ),
+            (
+                "thread_intent",
+                "UPDATE intent SET current_intent = 'Go' WHERE id = 1",
+                true,
+            ),
+            (
+                "thread_journal",
+                "UPDATE journal SET note = 'first', refs = '[\"x\"]' WHERE id = 1",
+                false,
+            ),
+            (
+                "thread_journal",
+                "UPDATE journal SET resolution = 'done' WHERE id = 1",
+                false,
+            ),
+            (
+                "thread_journal",
+                "UPDATE journal SET note = 'second' WHERE id = 1",
+                true,
+            ),
+            (
+                "thread_journal",
+                "UPDATE journal SET kind = 'queue' WHERE id = 1",
+                true,
+            ),
+            (
+                "thread_journal",
+                "INSERT INTO journal(id, kind, note) VALUES (1, 'queue', 'third')
+                 ON CONFLICT(id) DO UPDATE SET note = excluded.note",
+                true,
+            ),
+            (
+                "thread_headlines",
+                "UPDATE headlines SET until = '2099-01-01T00:00:00Z' WHERE id = 1",
+                false,
+            ),
+            (
+                "thread_headlines",
+                "UPDATE headlines SET line = 'second' WHERE id = 1",
+                true,
+            ),
+        ] {
+            db.execute(
+                format!("UPDATE {table} SET text_written_at = '{OLD}' WHERE thread_id = 'owner'"),
+                (),
+            )
+            .await
+            .unwrap();
+            assert_eq!(store.execute(sql, ()).await.unwrap(), 1, "{sql}");
+            assert_eq!(
+                stamps(table).await.as_deref() != Some(OLD),
+                dates_text,
+                "{sql}"
+            );
+        }
+
+        store
+            .execute(
+                "UPDATE intent SET current_intent = 'Stay', updated_at = '2021-01-01T00:00:00Z' WHERE id = 1",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .query_opt_text("SELECT updated_at FROM intent", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2021-01-01T00:00:00Z"),
+            "dating the text keeps a row time the writer set"
+        );
+        store
+            .execute("UPDATE intent SET working = 'later' WHERE id = 1", ())
+            .await
+            .unwrap();
+        assert_ne!(
+            store
+                .query_opt_text("SELECT updated_at FROM intent", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2021-01-01T00:00:00Z")
+        );
+        for (table, columns) in [("intent", 4), ("journal", 7), ("headlines", 5)] {
+            let width = store
+                .query_all(format!("SELECT * FROM {table}"), (), |row| {
+                    Ok(row.column_count())
+                })
+                .await
+                .unwrap();
+            assert_eq!(width, [columns], "{table}");
+            let shape = crate::resource_support::sql_rows::load_shape(&store, table)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(shape.column("text_written_at").is_none(), "{table}");
+        }
+    }
+
+    #[tokio::test]
     async fn explain_and_schema_references_name_only_the_threads_own_objects() {
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("explain-thread.db").await);
         let store = crate::threads::testing::seed_record(&db, "owner").await;

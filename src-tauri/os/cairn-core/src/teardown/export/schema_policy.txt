@@ -365,9 +365,9 @@ thread_db_grants id:0v project_id:0v thread_id:0v issue_id:0v tables_json:0j gra
 thread_era_children job_id:0v era_seq:0v child_issue_id:0v child_issue_uri:0v child_title:0v final_status:0v
 thread_eras job_id:0v seq:0v start_block:0v end_block:0v started_at:0v ended_at:0v summary:0v summary_status:0v summary_model:0v minted_generation:0v created_at:0v summarized_at:0v history_revision:0v
 thread_grant_writes thread_id:0o id:0o ts:0o grant_id:0o issue:0o node:0o run_id:0o table_name:0o action:0o row_key:0o changed:0o
-thread_headlines thread_id:0o id:0o ts:0o line:0o ref:0o until:0o
-thread_intent thread_id:0o id:0o current_intent:0o working:0o updated_at:0o
-thread_journal thread_id:0o id:0o ts:0o kind:0o note:0o refs:0o resolution:0o resolved_at:0o
+thread_headlines thread_id:0o id:0o ts:0o line:0o ref:0o until:0o text_written_at:0o
+thread_intent thread_id:0o id:0o current_intent:0o working:0o updated_at:0o text_written_at:0o
+thread_journal thread_id:0o id:0o ts:0o kind:0o note:0o refs:0o resolution:0o resolved_at:0o text_written_at:0o
 thread_moves id:0v thread_id:0v project_id:0v from_parent_id:0v to_parent_id:0v old_home:0v new_home:0v actor:0v at:0v handover_json:0j notices_delivered_at:0v
 thread_object_drops n:0o kind:0o requested_at:0o
 thread_objects n:0o thread_id:0o kind:0o name:0o of_table:0o

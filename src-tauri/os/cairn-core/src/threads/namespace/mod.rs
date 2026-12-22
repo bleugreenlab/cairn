@@ -375,6 +375,14 @@ fn pure_function(name: &str) -> bool {
     )
 }
 
+// WHY: a write runs against the physical starter table, not a projection of its logical columns,
+// so both the resolver and the verifier refuse these by name.
+fn hidden_column(name: &str) -> bool {
+    ["thread_id", "text_written_at"]
+        .iter()
+        .any(|hidden| hidden.eq_ignore_ascii_case(name))
+}
+
 fn rowid_name(name: &str) -> bool {
     ["rowid", "_rowid_", "oid"]
         .iter()

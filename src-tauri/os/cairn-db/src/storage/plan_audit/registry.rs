@@ -133,6 +133,12 @@ const TOOL_ANALYTICS: &str = "upserts the invocation's hour bucket by its id and
 pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("_cairn_intent_touch", "thread_intent",
         "stamps the changed row by its (thread_id,id) primary key"),
+    trigger("_cairn_intent_text_written", "thread_intent",
+        "stamps the changed row by its (thread_id,id) primary key"),
+    trigger("_cairn_journal_text_written", "thread_journal",
+        "stamps the changed row by its (thread_id,id) primary key"),
+    trigger("_cairn_headlines_text_written", "thread_headlines",
+        "stamps the changed row by its (thread_id,id) primary key"),
     trigger("_cairn_intent_singleton", "thread_intent",
         "probes the parent thread by its id primary key before protecting the singleton"),
     trigger("_cairn_journal_resolve", "thread_journal",

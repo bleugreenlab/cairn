@@ -165,6 +165,17 @@ async fn every_store_moves_whole_once_and_an_interrupted_rename_finishes_at_the_
         "a store may hold more live lines than an insert allows"
     );
     assert_eq!(
+        count(
+            &db,
+            "SELECT (SELECT count(text_written_at) FROM thread_intent)
+                  + (SELECT count(text_written_at) FROM thread_journal)
+                  + (SELECT count(text_written_at) FROM thread_headlines)"
+        )
+        .await,
+        0,
+        "an import knows no time its text was written"
+    );
+    assert_eq!(
         number("SELECT max(id) FROM _cairn_grant_writes").await,
         Some(3)
     );

@@ -96,7 +96,7 @@ fn fit_headline_line(
     }
 }
 
-fn closed_journal_kind(kind: &str) -> bool {
+pub(crate) fn closed_journal_kind(kind: &str) -> bool {
     matches!(
         kind,
         "event" | "decision" | "lesson" | "practice" | "reference"

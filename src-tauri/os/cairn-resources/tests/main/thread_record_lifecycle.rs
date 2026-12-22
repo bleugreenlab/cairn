@@ -93,6 +93,17 @@ async fn a_thread_keeps_its_intent_and_journal_through_the_row_grammar() {
         .unwrap();
     assert_eq!(row.0, r#"["cairn://p/rec/4"]"#);
     assert!(row.1.is_some(), "patching a resolution stamps resolved_at");
+    let written = db
+        .query_one(
+            "SELECT i.text_written_at IS NOT NULL, j.text_written_at IS NULL
+               FROM thread_intent i JOIN thread_journal j ON j.thread_id = i.thread_id
+              WHERE i.thread_id = ?1",
+            (thread_id(run),),
+            |row| Ok((row.i64(0)?, row.i64(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, (1, 1), "only a change to the text dates the text");
 }
 
 #[tokio::test]

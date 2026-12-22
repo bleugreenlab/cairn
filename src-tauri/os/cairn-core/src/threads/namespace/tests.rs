@@ -136,7 +136,32 @@ async fn thread_sql_and_page_calls_are_confined_but_app_joins_cross_threads() {
     ] {
         assert!(page.read(read).await.is_err(), "{read}");
     }
+    for starter in Starter::ALL {
+        let physical = db
+            .query_all(
+                format!("PRAGMA table_info({})", starter.physical()),
+                (),
+                |row| row.text(1),
+            )
+            .await
+            .unwrap();
+        for column in physical {
+            assert_ne!(
+                starter.columns().contains(&column.as_str()),
+                hidden_column(&column),
+                "{}.{column} is either a thread's to see or hidden from its writes",
+                starter.physical()
+            );
+        }
+    }
     for write in [
+        "UPDATE journal SET note = text_written_at",
+        "UPDATE journal SET note = 'x' WHERE journal.TEXT_WRITTEN_AT IS NULL",
+        "UPDATE journal SET note = 'x' RETURNING text_written_at",
+        "DELETE FROM journal WHERE text_written_at IS NULL",
+        "INSERT INTO journal(kind,note) VALUES ('watch','x') RETURNING text_written_at",
+        "INSERT INTO journal(id,kind,note) VALUES (1,'watch','x')
+         ON CONFLICT(id) DO UPDATE SET note = excluded.text_written_at",
         "UPDATE journal SET thread_id='b'",
         "INSERT INTO journal(kind,note) SELECT 'event', title FROM issues",
         "CREATE VIEW forbidden AS SELECT * FROM main.issues",

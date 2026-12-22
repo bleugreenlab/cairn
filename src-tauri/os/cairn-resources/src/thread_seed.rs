@@ -4276,9 +4276,11 @@ mod tests {
             .filter(|line| line.starts_with("- "))
             .collect();
         assert_eq!(lines.len(), 4, "{section}");
-        assert_eq!(
-            lines[0],
-            "- `cairn:~/db/intent/1` · Status unavailable: thread rows carry no status yet; read the row."
+        assert!(
+            lines[0].starts_with(
+                "- `cairn:~/db/intent/1` · “Posture: `cairn:~/db/intent/1`; via cairn://mcp/consult/ask.” · written "
+            ),
+            "{section}"
         );
         assert!(
             lines[1].starts_with("- `cairn:@/20` · ") && lines[1].contains("merged 20"),
@@ -4321,6 +4323,80 @@ mod tests {
         let record = render_record(&db, THREAD_JOB, NOW).await;
         assert!(seed.content.starts_with(record.text.trim()));
         assert_eq!(seed.record_bytes, record.text.len() as i64);
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_session_sees_what_the_other_threads_rows_say_now() {
+        let db = thread_fixture("thread-seed-thread-rows.db").await;
+        db.execute_script(
+            "INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES ('other-id', 'p', 'other', 1, 1);
+             INSERT INTO thread_intent(thread_id, id) VALUES ('other-id', 1);",
+        )
+        .await
+        .unwrap();
+        let other = cairn_core::threads::db_store::ThreadStore::open(&db.db, "other-id")
+            .await
+            .unwrap();
+        other
+            .execute_script(
+                "UPDATE intent SET current_intent = 'Fleet hold in force.' WHERE id = 1;
+                 CREATE TABLE board(id INTEGER PRIMARY KEY);
+                 INSERT INTO board VALUES (1), (2);",
+            )
+            .await
+            .unwrap();
+        write_intent(
+            &db,
+            "Waiting on cairn://p/prj/other/db/intent/1 and cairn://p/prj/other/db/board/1.",
+        )
+        .await;
+        append_journal(&db, "watch", "See cairn://p/prj/other/db/board/2 later.").await;
+
+        let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        let section = pointer_section(&seed.content).unwrap();
+        assert!(
+            section.contains("“Fleet hold in force.” · written "),
+            "{section}"
+        );
+        assert!(
+            section.contains("/db/board/1` · `board` row 1 · no recorded date"),
+            "{section}"
+        );
+        assert!(!section.contains("/db/board/2"), "{section}");
+
+        other
+            .execute(
+                "UPDATE intent SET current_intent = 'Fleet hold lifted.' WHERE id = 1",
+                (),
+            )
+            .await
+            .unwrap();
+        let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        let section = pointer_section(&seed.content).unwrap();
+        assert!(section.contains("“Fleet hold lifted.”"), "{section}");
+        assert!(!section.contains("in force"), "{section}");
+
+        let mut working = String::new();
+        for id in 1..=40 {
+            other
+                .execute(
+                    "INSERT INTO journal(kind, note) VALUES ('watch', ?1)",
+                    params![format!("{id} {}", "lease renewal ".repeat(30))],
+                )
+                .await
+                .unwrap();
+            working.push_str(&format!("cairn://p/prj/other/db/journal/{id} "));
+        }
+        write_working(&db, &working).await;
+        let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
+        let section = pointer_section(&seed.content).unwrap();
+        assert!(seed_tokens(section) <= super::super::status::SEED_POINTER_BUDGET_TOKENS as usize);
+        assert!(section.contains("/db/journal/5` · “5 lease"), "{section}");
+        assert!(
+            section.ends_with("- More pointers omitted by scan or output limits."),
+            "{section}"
+        );
     }
 
     async fn append_journal(fixture: &ThreadFixture, kind: &str, note: &str) {
