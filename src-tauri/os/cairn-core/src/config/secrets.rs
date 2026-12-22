@@ -24,6 +24,10 @@ pub fn credential_key(server: &str, project_path: Option<&Path>) -> String {
     }
 }
 
+pub(crate) fn server_of_credential_key(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
+}
+
 pub fn pack_credential_key(pack: &str, credential: &str) -> String {
     format!("pack:{pack}/{credential}")
 }
@@ -644,6 +648,12 @@ mod tests {
             credential_key("linear", Some(Path::new("/repo/a"))),
             "project//repo/a/linear"
         );
+        for path in [None, Some(Path::new("/repo/a"))] {
+            assert_eq!(
+                server_of_credential_key(&credential_key("linear", path)),
+                "linear"
+            );
+        }
         assert_ne!(
             credential_key("linear", Some(Path::new("/repo/a"))),
             credential_key("linear", Some(Path::new("/repo/b")))

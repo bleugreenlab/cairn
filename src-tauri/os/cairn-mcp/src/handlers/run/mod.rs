@@ -8834,6 +8834,22 @@ pub(crate) mod host_batch_tests {
             [format!("T:AX tree\n{cite}{REMINDER}"), format!("I:{png}")]
         );
     }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resumed_batch_reports_only_the_images_it_could_not_store() {
+        let resumed = |envelope: &cairn_common::read::RunBatchEnvelope| {
+            BatchAnswer::from_envelope(serde_json::to_string(envelope).unwrap()).resume_text
+        };
+        let (mut envelope, _) = delivered(image_then_text(), false).await;
+        assert!(envelope.text.contains(&citation(&envelope)));
+        assert_eq!(resumed(&envelope), envelope.text);
+
+        envelope.images[0].uri = None;
+        let text = resumed(&envelope);
+        assert!(
+            text.contains("1 image block(s) from this batch could not be carried"),
+            "{text}"
+        );
+    }
     fn asks_after_park() -> (&'static str, Duration, FirstAnswer) {
         (
             "ask",

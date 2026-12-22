@@ -394,18 +394,23 @@ pub struct BatchAnswer {
 impl BatchAnswer {
     pub fn from_envelope(envelope: String) -> Self {
         let parsed = serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&envelope).ok();
-        let (text, images, is_error) = match parsed {
+        let (text, unstored, is_error) = match parsed {
             Some(parsed) => {
                 let is_error = parsed.is_error();
-                (parsed.text, parsed.images.len(), is_error)
+                let unstored = parsed
+                    .images
+                    .iter()
+                    .filter(|image| image.uri.is_none())
+                    .count();
+                (parsed.text, unstored, is_error)
             }
             None => (envelope.clone(), 0, false),
         };
         let item_suspended = text == RUN_ITEM_SUSPENDED_MARKER;
         let mut resume_text = text;
-        if images > 0 {
+        if unstored > 0 {
             resume_text.push_str(&format!(
-                "\n\n{images} image block(s) from this batch could not be carried across its suspension; run the MCP item that produced them in a batch of its own to see them."
+                "\n\n{unstored} image block(s) from this batch could not be carried across its suspension; run the MCP item that produced them in a batch of its own to see them."
             ));
         }
         Self {

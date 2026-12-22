@@ -2167,6 +2167,8 @@ async fn resolve_inner(
     if matches!(r.condition, Condition::OperatorRequest { .. }) && is_abandonment(Some(result)) {
         return Ok(());
     }
+    let readable = readable_resolution(&r.condition, result);
+    let result = readable.as_ref();
     if is_set_aside(db, &r.id).await? {
         return notify_job_of_result(orch, db, r, result, true).await;
     }
@@ -2301,6 +2303,17 @@ async fn resolve_inner(
     .await
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+fn readable_resolution<'a>(
+    condition: &Condition,
+    resolution: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    match condition {
+        Condition::McpContinuation { .. } => mcp_continuation::completed_text(resolution)
+            .map_or(resolution.into(), std::borrow::Cow::Owned),
+        _ => resolution.into(),
+    }
 }
 
 async fn turn_moved_past(db: &LocalDb, r: &Record) -> bool {
@@ -2670,7 +2683,10 @@ async fn deliver_stranded_resolutions(orch: &Orchestrator, db: &LocalDb) -> usiz
         };
         let batch_failed = batch_wait_failed(orch, &condition).await;
         let label = condition.label();
-        let notice = moved_past_notice(&label, resolution.as_deref().unwrap_or_default());
+        let notice = moved_past_notice(
+            &label,
+            &readable_resolution(&condition, resolution.as_deref().unwrap_or_default()),
+        );
         let written = db
             .write(|c| {
                 let (job_id, wait_id, notice) = (job_id.clone(), wait_id.clone(), notice.clone());
@@ -2854,7 +2870,10 @@ fn compose_resume_prompt(calls: &[ParkedCall], driver_result: &str) -> String {
                 "--- {} ({}) ---\n{}",
                 call.condition.label(),
                 call.tool_use_id,
-                call.resolution.as_deref().unwrap_or_default()
+                readable_resolution(
+                    &call.condition,
+                    call.resolution.as_deref().unwrap_or_default()
+                )
             )
         })
         .collect();
@@ -7370,6 +7389,191 @@ mod tests {
         );
         assert_eq!(tool_result_count(&orch).await, 1);
         assert_eq!(wait_resolved_turns(&orch).await.len(), 1);
+    }
+    const FIRST_SHOT: &[u8] = b"\x89PNG\r\n\x1a\nfirst";
+    const SECOND_SHOT: &[u8] = b"\x89PNG\r\n\x1a\nsecond";
+    fn encoded(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+    fn screenshots_and_a_link() -> McpToolCallResult {
+        use cairn_common::read::ImageBlock;
+        let text = "voilà\n[linked resource] res://report\ndone";
+        McpToolCallResult {
+            text: text.into(),
+            images: vec![
+                ImageBlock::inline("image/png", encoded(FIRST_SHOT)).placed_at("voilà\n".len()),
+                ImageBlock::inline("image/png", encoded(SECOND_SHOT))
+                    .placed_at(text.find("done").unwrap()),
+            ],
+            links: vec![McpResourceDef {
+                uri: "res://report".into(),
+                ..McpResourceDef::default()
+            }],
+        }
+    }
+    fn completing_task(orch: &Orchestrator, result: McpToolCallResult) -> Arc<FakeMcpGateway> {
+        let gateway = Arc::new(FakeMcpGateway::default());
+        gateway
+            .task_outcomes
+            .lock()
+            .unwrap()
+            .push_back(Ok(McpTaskOutcome::Complete(result)));
+        assert!(orch.set_mcp_gateway(gateway.clone()).is_ok());
+        gateway
+    }
+    fn polling_condition() -> Condition {
+        let mut state = mcp_state();
+        mcp_continuation::set_task(
+            &mut state,
+            "task-1".into(),
+            1,
+            chrono::Utc::now().timestamp_millis() - 1_000,
+            Some(30_000),
+        );
+        Condition::McpContinuation { state }
+    }
+    async fn stored_answer(orch: &Orchestrator, tool_use_id: &str) -> String {
+        tool_results(orch)
+            .await
+            .iter()
+            .map(|(_, data)| serde_json::from_str::<serde_json::Value>(data).unwrap())
+            .find(|event| event["toolUseId"] == tool_use_id)
+            .expect("the call was answered")["toolResult"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    fn assert_screenshots_and_link_in_order(answer: &str) {
+        let uris: Vec<String> = cairn_uri::scan_markdown_stored_images(answer)
+            .into_iter()
+            .map(|found| found.uri)
+            .collect();
+        let [first, second] = uris.as_slice() else {
+            panic!("two citations: {answer}");
+        };
+        assert_eq!(
+            answer,
+            format!(
+                "voilà\n![image]({first})\n[linked resource] res://report\n![image]({second})\ndone\n\n\
+                 Linked resources (references only — nothing was fetched):\n  \
+                 - read: cairn://mcp/fake/res://report"
+            )
+        );
+    }
+    fn sent_images(requests: &OwnedGoalRequests) -> Vec<String> {
+        let requests = requests.lock().unwrap();
+        let turn = requests
+            .iter()
+            .find(|request| request["method"] == "turn/start")
+            .expect("the call resumed");
+        turn["params"]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|part| part["type"] == "image")
+            .map(|part| {
+                let url = part["url"].as_str().unwrap();
+                url.split_once(',').unwrap().1.to_string()
+            })
+            .collect()
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_continuation_delivers_its_screenshots_and_links_in_order() {
+        let (orch, base, requests, _) = owned_goal_env().await;
+        let gateway = completing_task(&orch, screenshots_and_a_link());
+        let record = Record {
+            condition: polling_condition(),
+            ..base
+        };
+        assert!(
+            suspend(&orch, &orch.db.local, &record)
+                .await
+                .unwrap()
+                .parked()
+                .await
+        );
+        let db = orch.db.local.clone();
+
+        let before_restart =
+            drive_mcp_until_terminal(orch.clone(), db.clone(), record.clone()).await;
+        assert_screenshots_and_link_in_order(
+            &mcp_continuation::completed_text(&before_restart).unwrap(),
+        );
+        let result = drive_mcp_until_terminal(orch.clone(), db.clone(), record.clone()).await;
+        assert_eq!(
+            gateway.task_polls.lock().unwrap().len(),
+            1,
+            "a persisted completion is not fetched again"
+        );
+        for shot in [FIRST_SHOT, SECOND_SHOT] {
+            assert!(!result.contains(&encoded(shot)), "{result}");
+        }
+
+        resolve(&orch, &db, &record, &result, false).await.unwrap();
+        let answer = stored_answer(&orch, "tool-1").await;
+        assert_screenshots_and_link_in_order(&answer);
+        let prompts = owned_prompts(&requests);
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].ends_with(&answer), "{}", prompts[0]);
+        assert_eq!(
+            sent_images(&requests),
+            [encoded(FIRST_SHOT), encoded(SECOND_SHOT)]
+        );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sibling_that_answers_last_carries_the_continuations_screenshots() {
+        let (orch, base, requests, _) = owned_goal_env().await;
+        completing_task(&orch, screenshots_and_a_link());
+        let mcp = Record {
+            condition: polling_condition(),
+            ..base.clone()
+        };
+        let timer = Record {
+            id: cairn_common::ids::mint_child(&base.run_id),
+            tool_use_id: "tool-2".into(),
+            condition: Condition::Duration,
+            ..base
+        };
+        let db = orch.db.local.clone();
+        for record in [&mcp, &timer] {
+            assert!(suspend(&orch, &db, record).await.unwrap().parked().await);
+        }
+        let result = drive_mcp_until_terminal(orch.clone(), db.clone(), mcp.clone()).await;
+        resolve(&orch, &db, &mcp, &result, false).await.unwrap();
+        assert!(owned_prompts(&requests).is_empty());
+        resolve(&orch, &db, &timer, ELAPSED, false).await.unwrap();
+
+        let prompts = owned_prompts(&requests);
+        assert_eq!(prompts.len(), 1);
+        let answer = stored_answer(&orch, "tool-1").await;
+        assert!(prompts[0].contains(&answer), "{}", prompts[0]);
+        assert!(prompts[0].contains(ELAPSED), "{}", prompts[0]);
+        assert_eq!(
+            sent_images(&requests),
+            [encoded(FIRST_SHOT), encoded(SECOND_SHOT)]
+        );
+    }
+    #[tokio::test]
+    async fn a_continuation_names_an_image_it_could_not_store() {
+        let (orch, mut record, _) = durable_env().await;
+        completing_task(
+            &orch,
+            McpToolCallResult {
+                text: "the rest".into(),
+                images: vec![cairn_common::read::ImageBlock::inline("image/png", "%%%")],
+                links: Vec::new(),
+            },
+        );
+        record.condition = polling_condition();
+        insert(&orch.db.local, &record).await.unwrap();
+        let db = orch.db.local.clone();
+        let result = drive_mcp_until_terminal(orch, db, record).await;
+        let text = mcp_continuation::completed_text(&result).unwrap();
+        assert!(
+            text.starts_with("the rest\n[image not stored: malformed base64"),
+            "{text}"
+        );
     }
     #[tokio::test]
     async fn one_shot_drive_returns_while_prompt_or_future_poll_is_pending() {

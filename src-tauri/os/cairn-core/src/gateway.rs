@@ -229,6 +229,44 @@ impl McpResourceDef {
     }
 }
 
+const MAX_LINK_ADDRESSES: usize = 20;
+
+pub fn append_link_affordance(mut body: String, links: &[McpResourceDef], server: &str) -> String {
+    if links.is_empty() {
+        return body;
+    }
+    let addressable: Vec<&McpResourceDef> =
+        links.iter().filter(|link| link.is_retrievable()).collect();
+    let withheld = links.len() - addressable.len();
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    body.push_str("\nLinked resources (references only — nothing was fetched):");
+    for link in addressable.iter().take(MAX_LINK_ADDRESSES) {
+        let uri = cairn_uri::CairnResource::Mcp {
+            server: Some(server.to_string()),
+            resource: Some(link.uri.clone()),
+        }
+        .to_uri();
+        body.push_str(&format!("\n  - read: {uri}"));
+    }
+    if let Some(rest) = addressable
+        .len()
+        .checked_sub(MAX_LINK_ADDRESSES)
+        .filter(|n| *n > 0)
+    {
+        body.push_str(&format!(
+            "\n  … and {rest} more named above, addressed the same way under cairn://mcp/{server}/"
+        ));
+    }
+    if withheld > 0 {
+        body.push_str(&format!(
+            "\n  {withheld} named above had an address too long to carry and cannot be retrieved."
+        ));
+    }
+    body
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpConnectionStatus {
     pub state: McpConnectionState,
@@ -417,6 +455,44 @@ pub trait McpGateway: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn link(uri: &str) -> McpResourceDef {
+        McpResourceDef {
+            uri: uri.to_string(),
+            ..McpResourceDef::default()
+        }
+    }
+
+    #[test]
+    fn a_reference_with_no_usable_address_is_never_advertised_as_readable() {
+        let withheld = McpResourceDef {
+            uri: "data:application/pdf;base64,QUJD".to_string(),
+            uri_truncated: true,
+            ..McpResourceDef::default()
+        };
+        let body = append_link_affordance(
+            "one of each".to_string(),
+            &[link("https://files.example/ok.pdf"), withheld],
+            "bmd",
+        );
+        assert!(
+            body.contains("  - read: cairn://mcp/bmd/https://files.example/ok.pdf"),
+            "{body}"
+        );
+        assert!(!body.contains("data:application/pdf"), "{body}");
+    }
+
+    #[test]
+    fn link_affordance_is_a_fixed_size_footer_and_absent_without_links() {
+        let untouched = append_link_affordance("plain text".to_string(), &[], "bmd");
+        assert_eq!(untouched, "plain text");
+
+        let many: Vec<McpResourceDef> = (0..500)
+            .map(|n| link(&format!("https://files.example/{n}.bin")))
+            .collect();
+        let body = append_link_affordance(String::new(), &many, "bmd");
+        assert_eq!(body.matches("  - read: ").count(), MAX_LINK_ADDRESSES);
+    }
 
     #[test]
     fn a_persisted_outcome_without_image_anchors_still_decodes() {

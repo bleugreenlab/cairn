@@ -186,6 +186,23 @@ fn an_array_tool_result_joins_its_text_parts_and_carries_the_error_flag() {
 }
 
 #[test]
+fn a_tool_result_image_leaves_its_stored_citation_in_the_transcript() {
+    let content = MessageContentInner::Blocks(vec![ContentBlock::ToolResult {
+        tool_use_id: "t3".to_string(),
+        content: serde_json::json!([
+            {"type": "text", "text": "before\n![image](cairn://p/x/1/images/1)"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "b64"}},
+            {"type": "text", "text": "after"},
+        ]),
+        is_error: None,
+    }]);
+    assert_eq!(
+        extract_user_content(&content).tool_result.as_deref(),
+        Some("before\n![image](cairn://p/x/1/images/1)\nafter")
+    );
+}
+
+#[test]
 fn assistant_content_separates_text_tools_and_thinking() {
     let json = r#"{"type":"assistant","uuid":"a1","session_id":"s1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Let me analyze this problem..."},{"type":"text","text":"Analyzing..."},{"type":"tool_use","id":"t1","name":"read_file","input":{"path":"a.rs"}},{"type":"tool_use","id":"t2","name":"read_file","input":{"path":"b.rs"}}]}}"#;
     let (ClaudeEvent::Assistant { message, .. }, _) = parse_event(json).unwrap() else {

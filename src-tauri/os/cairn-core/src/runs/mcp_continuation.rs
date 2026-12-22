@@ -388,22 +388,72 @@ pub(crate) async fn drive(
 ) -> DriveOutcome {
     let lock = drive_lock(&record.id).await;
     let _guard = lock.lock().await;
-    let notes = load(&db, &record.id)
+    let (server_key, notes) = load(&db, &record.id)
         .await
         .ok()
         .flatten()
-        .map(|state| state.notes)
+        .map(|state| (state.server, state.notes))
         .unwrap_or_default();
     match drive_inner(&orch, &db, &record).await {
-        Ok(Some(result)) => DriveOutcome::Terminal(
-            serde_json::json!({"outcome":"completed","result":with_call_notes(result.text, &notes)})
-                .to_string(),
-        ),
+        Ok(Some(result)) => {
+            let text = render_completion(&orch, &record, &server_key, result).await;
+            DriveOutcome::Terminal(
+                serde_json::json!({"outcome":"completed","result":with_call_notes(text, &notes)})
+                    .to_string(),
+            )
+        }
         Ok(None) => DriveOutcome::Pending,
         Err(error) => DriveOutcome::Terminal(
             serde_json::json!({"outcome":"error","error":with_call_notes(error, &notes)})
                 .to_string(),
         ),
+    }
+}
+
+async fn render_completion(
+    orch: &crate::orchestrator::Orchestrator,
+    record: &super::durable_suspend::Record,
+    server_key: &str,
+    result: crate::gateway::McpToolCallResult,
+) -> String {
+    let text = crate::gateway::append_link_affordance(
+        result.text,
+        &result.links,
+        crate::config::secrets::server_of_credential_key(server_key),
+    );
+    let mut body = cairn_common::read::AnchoredText::new(text, result.images);
+    cairn_core_base::durable_content::images::promote_images(
+        &orch.db,
+        &request_of(record),
+        &mut body,
+    )
+    .await;
+    body.into_parts().0
+}
+
+pub(super) fn completed_text(resolution: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Completion {
+        outcome: String,
+        result: String,
+    }
+    serde_json::from_str::<Completion>(resolution)
+        .ok()
+        .filter(|completion| completion.outcome == "completed")
+        .map(|completion| completion.result)
+}
+
+fn request_of(record: &super::durable_suspend::Record) -> cairn_common::protocol::CallbackRequest {
+    cairn_common::protocol::CallbackRequest {
+        answer_bound_ms: None,
+        cwd: ".".into(),
+        run_id: Some(record.run_id.clone()),
+        tool: "run".into(),
+        payload: serde_json::Value::Null,
+        tool_use_id: None,
+        thread_id: None,
+        origin: None,
+        callback_id: None,
     }
 }
 
@@ -460,17 +510,7 @@ async fn drive_inner(
     }
     if let Some(requests) = state.pending_input_requests.clone() {
         let payload = input_prompt(requests);
-        let request = cairn_common::protocol::CallbackRequest {
-            answer_bound_ms: None,
-            cwd: ".".into(),
-            run_id: Some(record.run_id.clone()),
-            tool: "run".into(),
-            payload: serde_json::Value::Null,
-            tool_use_id: None,
-            thread_id: None,
-            origin: None,
-            callback_id: None,
-        };
+        let request = request_of(record);
         let _ =
             crate::authorization::prompts::ask_mcp_questions(orch, &request, payload, &record.id)
                 .await;
