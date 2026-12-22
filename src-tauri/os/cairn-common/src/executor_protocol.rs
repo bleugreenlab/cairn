@@ -11757,6 +11757,11 @@ pub struct LearnedResourceEstimate {
 /// check is local to the executor, and no frame or field changes. An older
 /// executor on an SELinux host still refuses those trees, which a runner already
 /// handles.
+///
+/// No protocol bump: the runner's fleet module imports its resource profiles
+/// only for tests and `test-utils` builds, on macOS as elsewhere. The import is
+/// compile-time only and no production code used it, so an older executor
+/// receives the same messages.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
