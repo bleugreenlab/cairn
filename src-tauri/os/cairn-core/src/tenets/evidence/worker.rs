@@ -791,7 +791,11 @@ pub async fn judgement(
         db,
         project_id,
         &TenetFilter {
-            statuses: vec![TenetStatus::Approved, TenetStatus::Superseded],
+            statuses: vec![
+                TenetStatus::Approved,
+                TenetStatus::Superseded,
+                TenetStatus::Retired,
+            ],
             ..Default::default()
         },
     )

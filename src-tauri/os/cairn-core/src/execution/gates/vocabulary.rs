@@ -1335,7 +1335,9 @@ impl GateFact for TenetVerdictFact {
             };
             let answered = field_matches(clause, "outcome", "answered").unwrap_or(false);
             Ok(match tenet.status {
-                TenetStatus::Approved | TenetStatus::Superseded if answered => {
+                TenetStatus::Approved | TenetStatus::Superseded | TenetStatus::Retired
+                    if answered =>
+                {
                     GateOutcome::Satisfied
                 }
                 TenetStatus::Declined => GateOutcome::Refuted,

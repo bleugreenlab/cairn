@@ -117,9 +117,41 @@ pub(super) async fn on_reworded_conn(
     })
 }
 
+pub(super) async fn on_retired_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    parent: &TenetRow,
+    now: i64,
+) -> DbResult<Vec<Cascade>> {
+    let children = direct_children_conn(conn, &parent.id, "").await?;
+    for (id, _) in &children {
+        conn.execute(
+            "UPDATE tenets SET needs_subtree_review_at = ?1, subtree_review_cause_tenet_id = ?2
+              WHERE id = ?3",
+            params![now, parent.id.as_str(), id.as_str()],
+        )
+        .await?;
+    }
+    conn.execute(
+        "UPDATE tenets SET parent_tenet_id = NULL, placed_at = NULL, placed_by_thread_id = NULL,
+                updated_at = ?1
+          WHERE parent_tenet_id = ?2 AND status IN ('approved', 'proposed')",
+        params![now, parent.id.as_str()],
+    )
+    .await?;
+    Ok(if children.is_empty() {
+        Vec::new()
+    } else {
+        vec![Cascade {
+            cause: parent.number,
+            flagged: children.into_iter().map(|(_, flagged)| flagged).collect(),
+        }]
+    })
+}
+
 pub(super) enum Trigger<'a> {
     Superseded { successor: &'a TenetRow },
     Reworded { revision: i64 },
+    Retired,
 }
 
 pub(super) async fn wake_conn(
@@ -182,13 +214,26 @@ pub(super) async fn wake_conn(
             format!("tenet-cascade:{}:r{revision}", cascades[0].cause),
             tenet_uri(&key, cascades[0].cause),
         ),
+        Trigger::Retired => (
+            format!(
+                "The operator retired tenet {}. Your approved tenets filed directly under it are now unfiled and need review:",
+                causes.join(", ")
+            ),
+            format!("tenet-cascade:{}:retired", cascades[0].cause),
+            tenet_uri(&key, cascades[0].cause),
+        ),
+    };
+    let was = if matches!(trigger, Trigger::Retired) {
+        "was "
+    } else {
+        ""
     };
     let mut sessions = Vec::new();
     for (thread_id, children) in by_thread {
         let mut lines = vec![headline.clone(), String::new()];
         for (cause, child) in &children {
             lines.push(format!(
-                "- #{} ({}), under #{cause}: {}",
+                "- #{} ({}), {was}under #{cause}: {}",
                 child.number,
                 tenet_uri(&key, child.number),
                 child.statement

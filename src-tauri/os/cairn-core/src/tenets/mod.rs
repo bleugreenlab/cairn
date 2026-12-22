@@ -2,6 +2,7 @@ mod cascade;
 pub mod evidence;
 mod policy;
 mod read;
+mod retire;
 mod revisions;
 mod ruling_import;
 mod structure;
@@ -9,6 +10,8 @@ mod tree;
 mod verdict;
 mod write;
 
+#[cfg(test)]
+mod retire_tests;
 #[cfg(test)]
 mod structure_tests;
 #[cfg(test)]
@@ -277,6 +280,7 @@ pub use read::{
     TenetEvidence, TenetFilter, TenetGate, TenetView,
 };
 pub(crate) use read::{lookup_conn, TenetLookup};
+pub use retire::{propose_retirement, retired_at_conn};
 pub use revisions::{
     amend, non_proposer_refusal as amend_non_proposer_refusal, revision_diff, Amended, Amendment,
     RevisionState, TenetRevision, AMEND_KEYS, MAX_REASON_CHARS,
@@ -345,7 +349,7 @@ pub fn filing_tenet_keys_refusal(
 
 pub fn unknown_keys_refusal(keys: &[String]) -> String {
     format!(
-        "a tenet patch takes no {}: amend a tenet with {}, or send {{withdraw:true}} or {{dismiss:{{source, reason}}}}",
+        "a tenet patch takes no {}: amend a tenet with {}, or send {{withdraw:true}}, {{retire:true, reason}} or {{dismiss:{{source, reason}}}}",
         keys.iter()
             .map(|key| format!("`{key}`"))
             .collect::<Vec<_>>()
@@ -356,7 +360,7 @@ pub fn unknown_keys_refusal(keys: &[String]) -> String {
 
 pub const ERRATUM_REFUSAL: &str = "errata are amendments now: append the correction to the rationale with `{addition: \"...\", reason: \"...\"}`, which keeps every earlier revision readable";
 
-pub const WHOLE_TENET_REFUSAL: &str = "a tenet is not replaced or deleted: amend it with a patch carrying `reason` and any of `statement`, `rationale` or `addition`, withdraw a pending proposal with `{withdraw:true}`, or propose a successor with `supersedes` when a different rule replaces it";
+pub const WHOLE_TENET_REFUSAL: &str = "a tenet is not replaced or deleted: amend it with a patch carrying `reason` and any of `statement`, `rationale` or `addition`, withdraw a pending proposal with `{withdraw:true}`, propose a successor with `supersedes` when a different rule replaces it, or ask the operator to end an approved one that nothing replaces with `{retire:true, reason}`";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -366,15 +370,17 @@ pub enum TenetStatus {
     Declined,
     Withdrawn,
     Superseded,
+    Retired,
 }
 
 impl TenetStatus {
-    pub const ALL: [TenetStatus; 5] = [
+    pub const ALL: [TenetStatus; 6] = [
         TenetStatus::Proposed,
         TenetStatus::Approved,
         TenetStatus::Declined,
         TenetStatus::Withdrawn,
         TenetStatus::Superseded,
+        TenetStatus::Retired,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -384,6 +390,7 @@ impl TenetStatus {
             TenetStatus::Declined => "declined",
             TenetStatus::Withdrawn => "withdrawn",
             TenetStatus::Superseded => "superseded",
+            TenetStatus::Retired => "retired",
         }
     }
 
@@ -396,7 +403,10 @@ impl TenetStatus {
     pub fn has_verdict(self) -> bool {
         matches!(
             self,
-            TenetStatus::Approved | TenetStatus::Declined | TenetStatus::Superseded
+            TenetStatus::Approved
+                | TenetStatus::Declined
+                | TenetStatus::Superseded
+                | TenetStatus::Retired
         )
     }
 }
@@ -577,6 +587,7 @@ pub async fn answer_and_wake(
             tracing::warn!(%error, "tenet #{number}'s verdict is queued, but rousing its thread failed");
         }
     }
+    rouse(orch, answered.requester_wake.as_slice());
     rouse(orch, &answered.cascade_wakes);
     Ok(answered)
 }

@@ -1181,6 +1181,10 @@ struct SessionDbContext {
 
 const PROJECT_ROOTS_SHOWN: usize = 30;
 
+pub(crate) const PROJECT_ROOTS_SQL: &str = "SELECT number, statement FROM tenets
+      WHERE project_id = ?1 AND is_root = 1 AND status = 'approved'
+      ORDER BY number LIMIT ?2";
+
 pub(crate) fn build_project_roots_section(
     project_key: &str,
     roots: &[(i64, String)],
@@ -1308,9 +1312,7 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                 if let Some(project_id) = project_id.as_deref() {
                     let mut root_rows = conn
                         .query(
-                            "SELECT number, statement FROM tenets
-                              WHERE project_id = ?1 AND is_root = 1 AND status = 'approved'
-                              ORDER BY number LIMIT ?2",
+                            PROJECT_ROOTS_SQL,
                             (project_id, (PROJECT_ROOTS_SHOWN + 1) as i64),
                         )
                         .await?;

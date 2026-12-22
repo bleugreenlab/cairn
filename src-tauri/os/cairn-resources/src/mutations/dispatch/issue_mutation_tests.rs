@@ -4524,6 +4524,149 @@ async fn a_thread_dismisses_evidence_on_its_tenet_through_a_patch() {
 }
 
 #[tokio::test]
+async fn any_thread_asks_to_retire_an_approved_tenet_and_reads_say_so() {
+    let orch = seeded_orch().await;
+    let (issue_id, _) = seed_issue(&orch).await;
+    let project_id = project_id_of(&orch, &issue_id).await;
+    let (_, _, design) = seed_thread_session_run(&orch, &project_id, "design").await;
+    let (_, _, other) = seed_thread_session_run(&orch, &project_id, "other").await;
+    let patch = |payload: serde_json::Value| {
+        tenet_item("cairn://p/cairn/tenets/1", ChangeMode::Patch, payload)
+    };
+    let answer = |revision: i64| cairn_core::tenets::Answer {
+        appearance: None,
+        verdict: cairn_core::tenets::Verdict::Yes,
+        comment: None,
+        principal: cairn_common::identity::PrincipalRef::Machine {
+            device_id: "dev".into(),
+        },
+        revision,
+    };
+    apply_as_run(
+        &orch,
+        &tenet_item(
+            "cairn://p/cairn/tenets",
+            ChangeMode::Append,
+            serde_json::json!({"statement": "The November run took 40 s."}),
+        ),
+        &design,
+    )
+    .await
+    .unwrap();
+    let retire = patch(serde_json::json!({"retire": true, "reason": "a finished measurement"}));
+    apply_as_run(&orch, &retire, &other).await.unwrap_err();
+    cairn_core::tenets::answer(
+        &orch.db.local,
+        orch.services.emitter.as_ref(),
+        5,
+        &project_id,
+        1,
+        answer(1),
+    )
+    .await
+    .unwrap();
+
+    for (key, value) in [
+        ("statement", serde_json::json!("Other.")),
+        ("rationale", serde_json::json!("Other.")),
+        ("addition", serde_json::json!("Other.")),
+        ("parent", serde_json::json!(2)),
+        ("root", serde_json::json!(true)),
+        ("governs", serde_json::json!([])),
+        ("boundary_with", serde_json::json!([])),
+        ("reviewed", serde_json::json!(true)),
+        ("withdraw", serde_json::json!(true)),
+        (
+            "dismiss",
+            serde_json::json!({"source": "cairn://p/cairn/1", "reason": "x"}),
+        ),
+    ] {
+        let mut payload = serde_json::json!({"retire": true, "reason": "r"});
+        payload[key] = value;
+        let refused = apply_as_run(&orch, &patch(payload), &design)
+            .await
+            .unwrap_err();
+        assert!(refused.error.contains("retire"), "{key}: {}", refused.error);
+    }
+    for (payload, expected) in [
+        (serde_json::json!({"retire": true}), "reason"),
+        (serde_json::json!({"retire": true, "reason": " "}), "reason"),
+        (
+            serde_json::json!({"retire": false, "reason": "r"}),
+            "payload.retire must be true",
+        ),
+    ] {
+        let refused = apply_as_run(&orch, &patch(payload), &design)
+            .await
+            .unwrap_err();
+        assert!(refused.error.contains(expected), "{}", refused.error);
+    }
+
+    let summary = apply_as_run(&orch, &retire, &other).await.unwrap();
+    assert!(
+        summary.contains("stays in force until he answers"),
+        "{summary}"
+    );
+    let read = || async {
+        crate::tenets::read_entity(&orch.db.local, "cairn", "1", &[])
+            .await
+            .unwrap()
+    };
+    let waiting = read().await;
+    for expected in [
+        "# Tenet #1 · approved · retirement awaits verdict",
+        "## Retirement awaiting the operator\n\nRevision 2 by cairn/other",
+        "- Reason: a finished measurement",
+    ] {
+        assert!(waiting.contains(expected), "{expected}: {waiting}");
+    }
+    let withdrawn = apply_as_run(&orch, &patch(serde_json::json!({"withdraw": true})), &other)
+        .await
+        .unwrap();
+    assert!(withdrawn.contains("Withdrew the retirement"), "{withdrawn}");
+
+    apply_as_run(&orch, &retire, &other).await.unwrap();
+    cairn_core::tenets::answer(
+        &orch.db.local,
+        orch.services.emitter.as_ref(),
+        1_796_083_200,
+        &project_id,
+        1,
+        answer(3),
+    )
+    .await
+    .unwrap();
+    let retired = read().await;
+    for expected in [
+        "# Tenet #1 · retired\n",
+        "; since retired",
+        "Retirement at revision 3 approved: yes",
+        "Asked by cairn/other: a finished measurement",
+        "Retirement at revision 2 withdrawn",
+    ] {
+        assert!(retired.contains(expected), "{expected}: {retired}");
+    }
+    let dated = orch
+        .db
+        .local
+        .read(|conn| {
+            Box::pin(async move {
+                let id = cairn_core_base::storage::query_opt_text_conn(
+                    conn,
+                    "SELECT id FROM tenets WHERE number = 1",
+                    (),
+                )
+                .await?
+                .unwrap();
+                crate::tenets::dated_verdict_rows(conn, vec![id]).await
+            })
+        })
+        .await
+        .unwrap();
+    assert!(dated[0].1.contains("· retired 2026-"), "{}", dated[0].1);
+}
+
+#[tokio::test]
 async fn a_terminal_wake_subscribes_to_the_scope_its_ref_names() {
     let orch = seeded_orch().await;
     let (issue_id, number) = seed_issue(&orch).await;

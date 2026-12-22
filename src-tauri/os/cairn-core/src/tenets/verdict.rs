@@ -47,7 +47,7 @@ pub(crate) async fn ensure_decision_comment_conn(
 ) -> DbResult<bool> {
     if !matches!(
         tenet.status,
-        TenetStatus::Approved | TenetStatus::Superseded
+        TenetStatus::Approved | TenetStatus::Superseded | TenetStatus::Retired
     ) {
         return Ok(false);
     }
@@ -323,6 +323,73 @@ pub(super) async fn message_thread_conn(
     )
     .await?;
     Ok(Some(session))
+}
+
+pub(super) async fn deliver_retirement_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    tenet: &TenetRow,
+    asked: &super::retire::AwaitingRetirement,
+    answer: &super::write::RewordingAnswer<'_>,
+) -> DbResult<(Option<String>, Option<String>)> {
+    let Some(project_key) = cairn_core_base::storage::query_opt_text_conn(
+        conn,
+        "SELECT key FROM projects WHERE id = ?1",
+        params![tenet.project_id.as_str()],
+    )
+    .await?
+    else {
+        return Ok((None, None));
+    };
+    let uri = tenet_uri(&project_key, tenet.number);
+    let principal = serde_json::from_str(answer.answered_by).ok();
+    let label = answerer_label(Some(answer.source), principal.as_ref())
+        .unwrap_or_else(|| "unattributed".to_string());
+    let number = tenet.number;
+    let (decided, effect) = match answer.verdict {
+        Verdict::No => ("declined", "no. The tenet stays in force."),
+        Verdict::Yes => ("approved", "yes. It is retired and no longer in force."),
+        Verdict::YourCall => (
+            "approved",
+            "your call, trusting your judgment. It is retired and no longer in force.",
+        ),
+    };
+    let requester = asked
+        .thread_id
+        .as_deref()
+        .filter(|thread| *thread != tenet.proposing_thread_id);
+    let body = |request: &str| {
+        [
+            format!("The operator ({label}) {decided} {request} tenet #{number} ({uri}, revision {}): {effect}", asked.revision),
+            format!("Statement: {}", tenet.statement),
+            format!("Reason given: {}", asked.reason.as_deref().unwrap_or("none")),
+            format!("Comment: {}", answer.comment.unwrap_or("none")),
+        ]
+        .join("\n")
+    };
+    let key = rewording_key(&tenet.id, asked.revision);
+    let Some(requester) = requester else {
+        let wake =
+            message_proposer_conn(conn, tenet, &uri, &body("your request to retire"), &key).await?;
+        return Ok((wake, None));
+    };
+    let from = super::evidence::dismissal::thread_label_conn(conn, requester).await?;
+    let wake = message_proposer_conn(
+        conn,
+        tenet,
+        &uri,
+        &body(&format!("the request from {from} to retire your")),
+        &key,
+    )
+    .await?;
+    let requester_wake = message_thread_conn(
+        conn,
+        requester,
+        &uri,
+        &body("your request to retire"),
+        &format!("{key}:{requester}"),
+    )
+    .await?;
+    Ok((wake, requester_wake))
 }
 
 pub(super) struct Rewording<'a> {

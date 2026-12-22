@@ -310,6 +310,10 @@ pub fn approved_as_of(tenets: &[TenetView], at: i64) -> Vec<TenetView> {
                 .superseded_by
                 .and_then(answered)
                 .is_some_and(|successor| successor > at),
+            TenetStatus::Retired => view
+                .retirement()
+                .and_then(|retirement| retirement.answered_at)
+                .is_some_and(|retired| retired > at),
             _ => false,
         })
         .map(|view| as_of(view, at))

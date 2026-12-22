@@ -217,6 +217,14 @@ pub struct TenetView {
     pub tree: super::TenetTreeFields,
 }
 
+impl TenetView {
+    pub fn retirement(&self) -> Option<&super::TenetRevision> {
+        self.revisions.iter().find(|revision| {
+            revision.proposed_retire && revision.state == super::RevisionState::Approved
+        })
+    }
+}
+
 pub fn answerer_label(
     source: Option<AnswerSource>,
     principal: Option<&PrincipalRef>,
@@ -245,6 +253,7 @@ pub fn status_filter(value: Option<&str>) -> Result<TenetFilter, String> {
                 TenetStatus::Approved,
                 TenetStatus::Declined,
                 TenetStatus::Superseded,
+                TenetStatus::Retired,
             ],
             false,
             false,
@@ -253,7 +262,7 @@ pub fn status_filter(value: Option<&str>) -> Result<TenetFilter, String> {
             .map(|status| selecting(vec![status], status == TenetStatus::Proposed, false))
             .ok_or_else(|| {
                 format!(
-                    "unknown tenet status `{other}`: expected proposed, approved, declined, withdrawn, superseded, pending, or log"
+                    "unknown tenet status `{other}`: expected proposed, approved, declined, withdrawn, superseded, retired, pending, or log"
                 )
             }),
     }
@@ -437,12 +446,7 @@ async fn project_views(
                 .iter()
                 .find(|revision| revision.state == super::RevisionState::Awaiting)
                 .cloned();
-            let tree = forest.fields(
-                &row,
-                rewording
-                    .as_ref()
-                    .map(|revision| revision.statement.as_str()),
-            );
+            let tree = forest.fields(&row, rewording.as_ref());
             TenetView {
                 tree,
                 uri: uri.clone(),

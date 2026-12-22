@@ -3,9 +3,9 @@ use cairn_db::turso::params;
 
 use super::read::row_conn;
 use super::revisions::{
-    awaiting_conn, close_rewording_conn, insert_revision_conn, next_revision_conn, revision_id,
-    statement_unchanged_since_conn, withdraw_rewording_of_number_conn, NewRevision, RevisionState,
-    AMEND_KEYS,
+    awaiting_author_conn, awaiting_conn, close_rewording_conn, insert_revision_conn,
+    next_revision_conn, revision_id, statement_unchanged_since_conn,
+    withdraw_rewording_of_number_conn, NewRevision, RevisionState, AMEND_KEYS,
 };
 use super::structure::Structure;
 use super::{
@@ -156,6 +156,7 @@ pub async fn insert_conn(
             now: tenet.now,
             adopted_revision: None,
             proposed_root: None,
+            proposed_retire: false,
         },
     )
     .await?;
@@ -387,6 +388,7 @@ pub async fn propose_structured(
 pub struct Withdrawal {
     pub tenet: TenetRow,
     pub rewording: Option<i64>,
+    pub retirement: bool,
 }
 
 pub async fn withdraw(
@@ -407,9 +409,14 @@ pub async fn withdraw(
                 let Some(row) = row_conn(conn, &project_id, number).await? else {
                     return Ok(Err(not_found(number)));
                 };
-                if !super::proposer_may_act(&row.proposing_thread_id, &withdrawing_thread_id) {
+                let asked = row.status == TenetStatus::Approved
+                    && awaiting_author_conn(conn, &row.id).await?.as_deref()
+                        == Some(withdrawing_thread_id.as_str());
+                if !asked
+                    && !super::proposer_may_act(&row.proposing_thread_id, &withdrawing_thread_id)
+                {
                     return Ok(Err(format!(
-                        "only the thread that proposed tenet #{number} can withdraw it"
+                        "only the thread that proposed tenet #{number} can withdraw it, or the thread that asked for the change waiting on it"
                     )));
                 }
                 match row.status {
@@ -420,9 +427,12 @@ pub async fn withdraw(
                     TenetStatus::Approved => {
                         let Some((revision, _)) = awaiting_conn(conn, &row.id).await? else {
                             return Ok(Err(format!(
-                                "tenet #{number} is approved and no rewording of it awaits the operator, so there is nothing to withdraw; amend it with {AMEND_KEYS}"
+                                "tenet #{number} is approved and no change to it awaits the operator, so there is nothing to withdraw; amend it with {AMEND_KEYS}, or retire it with `{{retire:true, reason}}`"
                             )));
                         };
+                        let retirement = super::retire::awaiting_retirement_conn(conn, &row.id)
+                            .await?
+                            .is_some();
                         close_rewording_conn(
                             conn,
                             &row.id,
@@ -439,6 +449,7 @@ pub async fn withdraw(
                         return Ok(Ok(Withdrawal {
                             tenet: row,
                             rewording: Some(revision),
+                            retirement,
                         }));
                     }
                     status => {
@@ -460,6 +471,7 @@ pub async fn withdraw(
                     .map(|tenet| Withdrawal {
                         tenet,
                         rewording: None,
+                        retirement: false,
                     })
                     .ok_or_else(|| not_found(number)))
             })
@@ -487,6 +499,7 @@ pub struct Answered {
     pub wake: Option<String>,
     pub rewording: Option<i64>,
     pub cascade_wakes: Vec<String>,
+    pub requester_wake: Option<String>,
 }
 
 pub async fn answer(
@@ -630,6 +643,7 @@ pub async fn answer(
                         wake: delivered.wake,
                         rewording: None,
                         cascade_wakes,
+                        requester_wake: None,
                     },
                     delivered.comments,
                 )))
@@ -672,14 +686,14 @@ async fn cascade_superseded_conn(
     .await
 }
 
-struct RewordingAnswer<'a> {
-    verdict: Verdict,
+pub(super) struct RewordingAnswer<'a> {
+    pub verdict: Verdict,
     revision: i64,
-    comment: Option<&'a str>,
-    answered_by: &'a str,
+    pub comment: Option<&'a str>,
+    pub answered_by: &'a str,
     appearance: Option<&'a str>,
-    source: AnswerSource,
-    now: i64,
+    pub source: AnswerSource,
+    pub now: i64,
 }
 
 async fn answer_rewording_conn(
@@ -693,6 +707,13 @@ async fn answer_rewording_conn(
             "tenet #{number} is already approved; a verdict is given once"
         )));
     };
+    let retirement = super::retire::awaiting_retirement_conn(conn, &row.id).await?;
+    if answer.revision != awaiting && retirement.is_some() {
+        return Ok(Err(format!(
+            "a retirement of tenet #{number} now awaits your answer (revision {awaiting}), not the revision {} you read; read it and answer again",
+            answer.revision
+        )));
+    }
     if answer.revision != awaiting {
         return Ok(Err(format!(
             "tenet #{number} was reworded again while you read it (revision {} is now revision {awaiting}); read the new wording and answer again",
@@ -724,6 +745,11 @@ async fn answer_rewording_conn(
     )
     .await?;
     let _ = cairn_db::stored_status::notifications::tenet_closed(conn, &id, answer.now).await?;
+    if let Some(retirement) = retirement {
+        return super::retire::settle_conn(conn, row, &retirement, answer)
+            .await
+            .map(Ok);
+    }
     let previous = row.statement.clone();
     if approved {
         let mut rows = conn
@@ -767,6 +793,7 @@ async fn answer_rewording_conn(
                 now: answer.now,
                 adopted_revision: Some(awaiting),
                 proposed_root: None,
+                proposed_retire: false,
             },
         )
         .await?;
@@ -834,6 +861,7 @@ async fn answer_rewording_conn(
         wake: delivered.wake,
         rewording: Some(awaiting),
         cascade_wakes,
+        requester_wake: None,
     }))
 }
 

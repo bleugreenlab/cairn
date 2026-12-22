@@ -8,6 +8,7 @@ use cairn_uri::{build_project_tenets_uri, CairnResource};
 
 const PATCH_KEYS: &[&str] = &[
     "withdraw",
+    "retire",
     "dismiss",
     "statement",
     "rationale",
@@ -153,6 +154,61 @@ async fn place(
         ));
     }
     Ok(format!("{}.", parts.join(". ")))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn retire(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    index: usize,
+    item: &ChangeItem,
+    dry_run: bool,
+    project: &str,
+    key: &str,
+    payload: &serde_json::Value,
+) -> ResourceMutationResult<String> {
+    if payload.get("retire").and_then(|value| value.as_bool()) != Some(true) {
+        return Err(build_failure(
+            index,
+            item,
+            "payload.retire must be true: it asks the operator to end the tenet",
+        ));
+    }
+    let reason = match payload.get("reason") {
+        None | Some(serde_json::Value::Null) => "",
+        Some(serde_json::Value::String(reason)) => reason.as_str(),
+        Some(_) => {
+            return Err(build_failure(
+                index,
+                item,
+                "payload.reason must be a string",
+            ))
+        }
+    };
+    if dry_run {
+        return Ok(format!(
+            "Would ask the operator to retire tenet {}/{key}",
+            build_project_tenets_uri(project)
+        ));
+    }
+    let (proposer, db, project_id) = proposer(orch, request, project, index, item).await?;
+    let number = tenet_number(&db, &project_id, key, index, item).await?;
+    let revision = cairn_core::tenets::propose_retirement(
+        &db,
+        orch.services.emitter.as_ref(),
+        orch.services.clock.now(),
+        &project_id,
+        number,
+        &proposer.thread_id,
+        &proposer.principal,
+        reason,
+    )
+    .await
+    .map_err(|error| build_failure(index, item, error))?;
+    Ok(format!(
+        "Asked the operator to retire tenet {} (revision {revision}); it stays in force until he answers.",
+        cairn_core::tenets::tenet_uri(project, number)
+    ))
 }
 
 async fn proposer(
@@ -607,9 +663,10 @@ pub(super) async fn dispatch(
             }
             let places = cairn_core::tenets::has_structure_keys(payload)
                 || payload.get("reviewed").is_some();
+            let retires = payload.get("retire").is_some();
             let amends = AMEND_KEYS.iter().any(|key| payload.get(*key).is_some())
-                || (!places && payload.get("reason").is_some());
-            let acts = ["withdraw", "dismiss"]
+                || (!places && !retires && payload.get("reason").is_some());
+            let acts = ["withdraw", "dismiss", "retire"]
                 .into_iter()
                 .filter(|act| payload.get(*act).is_some())
                 .count()
@@ -619,8 +676,13 @@ pub(super) async fn dispatch(
                 return Err(build_failure(
                     index,
                     item,
-                    "withdraw, dismiss, an amendment, and placement (`parent`, `root`, `governs`, `boundary_with`, `reviewed`) are separate acts; send each in its own patch",
+                    "withdraw, dismiss, retire, an amendment, and placement (`parent`, `root`, `governs`, `boundary_with`, `reviewed`) are separate acts; send each in its own patch",
                 ));
+            }
+            if retires {
+                let summary =
+                    retire(orch, request, index, item, dry_run, project, key, payload).await?;
+                return Ok(Some(summary));
             }
             if places {
                 let summary =
@@ -642,7 +704,7 @@ pub(super) async fn dispatch(
                     index,
                     item,
                     format!(
-                        "payload.withdraw must be true, payload.dismiss {{source, reason}} names an evidence row that misreads the work, or the patch amends the tenet with {}",
+                        "payload.withdraw must be true, payload.dismiss {{source, reason}} names an evidence row that misreads the work, payload.retire with a reason asks the operator to end the tenet, or the patch amends the tenet with {}",
                         cairn_core::tenets::AMEND_KEYS
                     ),
                 ));
@@ -668,6 +730,9 @@ pub(super) async fn dispatch(
                 .map_err(|error| build_failure(index, item, error))?;
                 let uri = cairn_core::tenets::tenet_uri(project, withdrawal.tenet.number);
                 match withdrawal.rewording {
+                    Some(revision) if withdrawal.retirement => format!(
+                        "Withdrew the retirement of tenet {uri} (revision {revision}); the tenet stays in force."
+                    ),
                     Some(revision) => format!(
                         "Withdrew the rewording of tenet {uri} (revision {revision}); the approved wording stands."
                     ),

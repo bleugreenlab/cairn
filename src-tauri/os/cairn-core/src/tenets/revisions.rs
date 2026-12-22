@@ -76,6 +76,7 @@ pub struct TenetRevision {
     pub closed_at: Option<i64>,
     pub adopted_revision: Option<i64>,
     pub proposed_root: Option<bool>,
+    pub proposed_retire: bool,
 }
 
 impl TenetRevision {
@@ -120,6 +121,7 @@ pub(super) struct NewRevision<'a> {
     pub now: i64,
     pub adopted_revision: Option<i64>,
     pub proposed_root: Option<bool>,
+    pub proposed_retire: bool,
 }
 
 pub(super) async fn insert_revision_conn(
@@ -130,8 +132,8 @@ pub(super) async fn insert_revision_conn(
     conn.execute(
         "INSERT INTO tenet_revisions (id, tenet_id, project_id, revision, statement, rationale,
              reason, state, thread_id, author_principal_json, created_at, adopted_revision,
-             proposed_root)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+             proposed_root, proposed_retire)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             id.as_str(),
             new.tenet_id,
@@ -145,7 +147,8 @@ pub(super) async fn insert_revision_conn(
             new.author,
             new.now,
             new.adopted_revision,
-            new.proposed_root.map(i64::from)
+            new.proposed_root.map(i64::from),
+            i64::from(new.proposed_retire)
         ],
     )
     .await?;
@@ -232,6 +235,19 @@ pub(super) async fn awaiting_conn(
         Some(row) => Some((row.i64(0)?, row.text(1)?)),
         None => None,
     })
+}
+
+pub(super) async fn awaiting_author_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    tenet_id: &str,
+) -> DbResult<Option<String>> {
+    cairn_core_base::storage::query_opt_text_conn(
+        conn,
+        "SELECT thread_id FROM tenet_revisions
+          WHERE tenet_id = ?1 AND state = 'awaiting' AND thread_id IS NOT NULL",
+        params![tenet_id],
+    )
+    .await
 }
 
 pub(super) async fn statement_at_conn(
@@ -487,7 +503,22 @@ pub async fn amend(
                                 "tenet #{number} is superseded, so its statement is not reworded; {next}. Its rationale may still be amended with `rationale` or `addition`"
                             )));
                         }
-                        _ => {}
+                        TenetStatus::Retired => {
+                            return Ok(Err(format!(
+                                "tenet #{number} is retired, so its statement is not reworded; propose the rule as a new tenet if it holds again. Its rationale may still be amended with `rationale` or `addition`"
+                            )))
+                        }
+                        TenetStatus::Approved => {
+                            if let Some(waiting) =
+                                super::retire::awaiting_retirement_conn(conn, &row.id).await?
+                            {
+                                return Ok(Err(super::retire::retirement_waits_refusal(
+                                    number,
+                                    waiting.revision,
+                                )));
+                            }
+                        }
+                        TenetStatus::Proposed | TenetStatus::Withdrawn => {}
                     }
                 }
                 let reason = valid.reason.as_str();
@@ -524,6 +555,7 @@ pub async fn amend(
                             now,
                             adopted_revision: None,
                             proposed_root: None,
+                            proposed_retire: false,
                         },
                     )
                     .await?;
@@ -569,6 +601,7 @@ pub async fn amend(
                             now,
                             adopted_revision: None,
                             proposed_root: carried_root,
+                            proposed_retire: false,
                         },
                     )
                     .await?;
@@ -621,7 +654,7 @@ pub(super) async fn revisions_by_tenet(
             "SELECT tenet_id, revision, state, statement, rationale, reason, thread_id,
                     created_at, verdict, comment, answered_by_json, answer_source,
                     answered_at, closed_at, adopted_revision, answer_appearance_json,
-                    proposed_root
+                    proposed_root, proposed_retire
                FROM tenet_revisions WHERE tenet_id IN ({})
               ORDER BY tenet_id, revision",
             cairn_db::sql::placeholders(chunk.len())
@@ -664,6 +697,7 @@ pub(super) async fn revisions_by_tenet(
                         closed_at: row.opt_i64(13)?,
                         adopted_revision: row.opt_i64(14)?,
                         proposed_root: row.opt_i64(16)?.map(|root| root != 0),
+                        proposed_retire: row.i64(17)? != 0,
                     },
                 ))
             })

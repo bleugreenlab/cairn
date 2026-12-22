@@ -366,16 +366,18 @@ pub(super) fn tenet_rewording_entry(
     number: i64,
     revision: i64,
     statement: &str,
+    retire: bool,
     created_at: i64,
     resolved_at: Option<i64>,
 ) -> OperatorNotification {
     let tenet_uri = crate::tenets::tenet_uri(&project.key, number);
+    let change = if retire { "retirement" } else { "rewording" };
     entry(
         project,
         format!("tenet:{}:{number}:r{revision}", project.id),
         NotificationKind::Tenet,
         created_at,
-        format!("Tenet {number}: a rewording awaits your verdict: {statement}"),
+        format!("Tenet {number}: a {change} awaits your verdict: {statement}"),
         tenet_uri.clone(),
         resolved_at,
         Some(NotificationAction::Tenet { number, tenet_uri }),
@@ -716,6 +718,7 @@ fn render(
             row.detail.get("number")?.as_i64()?,
             row.detail.get("revision")?.as_i64()?,
             row.detail.get("statement")?.as_str()?,
+            row.detail.get("retire").and_then(|retire| retire.as_bool()) == Some(true),
             row.at,
             resolved_at,
         )),

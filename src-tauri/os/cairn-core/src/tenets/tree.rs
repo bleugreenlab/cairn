@@ -457,7 +457,7 @@ impl Forest {
     pub(crate) fn cascade_impact(
         &self,
         row: &TenetRow,
-        rewording: Option<&str>,
+        rewording: Option<&super::TenetRevision>,
     ) -> Option<CascadeImpact> {
         let affected: Vec<i64> = match row.status {
             TenetStatus::Proposed => {
@@ -473,10 +473,10 @@ impl Forest {
             }
             TenetStatus::Approved => {
                 let proposed = rewording?;
-                if proposed == row.statement {
-                    Vec::new()
-                } else {
+                if proposed.proposed_retire || proposed.statement != row.statement {
                     self.child_numbers(&row.id, "")
+                } else {
+                    Vec::new()
                 }
             }
             _ => return None,
@@ -492,7 +492,11 @@ impl Forest {
         })
     }
 
-    pub(crate) fn fields(&self, row: &TenetRow, rewording: Option<&str>) -> TenetTreeFields {
+    pub(crate) fn fields(
+        &self,
+        row: &TenetRow,
+        rewording: Option<&super::TenetRevision>,
+    ) -> TenetTreeFields {
         TenetTreeFields {
             place: self.place(&row.id),
             children: self.children(&row.id),

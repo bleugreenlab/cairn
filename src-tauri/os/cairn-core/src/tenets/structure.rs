@@ -803,6 +803,13 @@ async fn restructure_conn(
                 "no longer proposed as a Root".into()
             });
         } else {
+            if let Some(retirement) = super::retire::awaiting_retirement_conn(conn, &row.id).await?
+            {
+                return Ok(Err(super::retire::retirement_waits_refusal(
+                    number,
+                    retirement.revision,
+                )));
+            }
             let waiting = awaiting_root_conn(conn, &row.id).await?;
             if row.structure.is_root == root && waiting.is_none() {
                 return Ok(Err(format!(
@@ -870,6 +877,7 @@ async fn restructure_conn(
                             now,
                             adopted_revision: None,
                             proposed_root: Some(root),
+                            proposed_retire: false,
                         },
                     )
                     .await?;

@@ -250,7 +250,7 @@ async fn tenet_rewordings(
 ) -> Result<Vec<OperatorNotification>, String> {
     let rows = open_and_recent(
         db,
-        "SELECT t.number, r.revision, r.statement, r.created_at, r.closed_at
+        "SELECT t.number, r.revision, r.statement, r.created_at, r.closed_at, r.proposed_retire
            FROM tenet_revisions r JOIN tenets t ON t.id = r.tenet_id
           WHERE r.project_id = ?1",
         "r.state = 'awaiting'",
@@ -264,17 +264,20 @@ async fn tenet_rewordings(
                 row.text(2)?,
                 row.i64(3)?,
                 row.opt_i64(4)?,
+                row.i64(5)? != 0,
             ))
         },
     )
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(number, revision, statement, created_at, closed_at)| {
-            super::derive::tenet_rewording_entry(
-                project, number, revision, &statement, created_at, closed_at,
-            )
-        })
+        .map(
+            |(number, revision, statement, created_at, closed_at, retire)| {
+                super::derive::tenet_rewording_entry(
+                    project, number, revision, &statement, retire, created_at, closed_at,
+                )
+            },
+        )
         .collect())
 }
 

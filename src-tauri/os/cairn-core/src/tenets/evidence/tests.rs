@@ -1448,16 +1448,21 @@ async fn old_contradictions_decay_below_the_threshold() {
 }
 
 #[tokio::test]
-async fn a_superseded_tenet_never_wakes() {
-    let db = fixture("evidence-superseded.db").await;
-    let tenet = approve(&db, 1, "t-design", "Rule").await;
-    contradiction(&db, &tenet, "cairn://p/prj/1", 0.9, T0, A).await;
-    contradiction(&db, &tenet, "cairn://p/prj/2", 0.9, T0, A).await;
-    db.execute("UPDATE tenets SET status = 'superseded'", ())
+async fn a_superseded_or_retired_tenet_never_wakes() {
+    for status in ["superseded", "retired"] {
+        let db = fixture(&format!("evidence-{status}.db")).await;
+        let tenet = approve(&db, 1, "t-design", "Rule").await;
+        contradiction(&db, &tenet, "cairn://p/prj/1", 0.9, T0, A).await;
+        contradiction(&db, &tenet, "cairn://p/prj/2", 0.9, T0, A).await;
+        db.execute(
+            "UPDATE tenets SET status = ?1",
+            cairn_db::turso::params![status],
+        )
         .await
         .unwrap();
-    let fake = Fake::new(A, T0 + DAY, &db);
-    assert_eq!(wake::recheck_contradictions(&fake).await, 0);
+        let fake = Fake::new(A, T0 + DAY, &db);
+        assert_eq!(wake::recheck_contradictions(&fake).await, 0, "{status}");
+    }
 }
 
 #[tokio::test]
@@ -2153,6 +2158,7 @@ async fn one_retirement_wakes_the_proposing_thread_once_after_it_settles() {
         "{sent}"
     );
     assert!(sent.contains("supersedes:[1]"), "{sent}");
+    assert!(sent.contains("{retire:true, reason}"), "{sent}");
     assert!(sent.contains("dismiss:{source, reason}"), "{sent}");
     assert!(consumed_by(&db, "cairn://p/prj/60").await.is_some());
     assert_eq!(*fake.nudges.lock().unwrap(), ["j-design".to_string()]);

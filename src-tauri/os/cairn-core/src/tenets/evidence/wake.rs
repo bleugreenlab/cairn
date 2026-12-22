@@ -421,7 +421,7 @@ fn message(
     if !retirements.is_empty() {
         out.push_str(&format!("\n#{number} \u{2014} {text}\n\n"));
         out.push_str(&format!(
-            "If so, propose its successor: append to cairn:@/tenets with `{{statement, rationale, supersedes:[{number}]}}`; the verdict stays the operator's. "
+            "If so, propose its successor: append to cairn:@/tenets with `{{statement, rationale, supersedes:[{number}]}}`, or, when no rule replaces it, patch {uri} with `{{retire:true, reason}}`; the verdict stays the operator's. "
         ));
         if closed_proposer.is_some() {
             out.push_str("If the tenet still holds, say so to the operator: only the proposing thread can dismiss the row.\n");

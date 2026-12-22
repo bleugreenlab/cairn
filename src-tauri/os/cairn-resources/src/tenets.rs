@@ -52,6 +52,7 @@ pub(crate) fn verdict_line(view: &TenetView) -> Option<String> {
     let superseded = match (row.status, view.superseded_by) {
         (TenetStatus::Superseded, Some(successor)) => format!("; since superseded by #{successor}"),
         (TenetStatus::Superseded, None) => "; since superseded".to_string(),
+        (TenetStatus::Retired, _) => "; since retired".to_string(),
         _ => String::new(),
     };
     Some(format!("{decided} — {by}, {at}{superseded}"))
@@ -74,6 +75,22 @@ fn amendments(view: &TenetView) -> impl Iterator<Item = &TenetRevision> + '_ {
         .filter(|revision| revision.revision > 1 && revision.state.was_in_force())
 }
 
+fn change_noun(revision: &TenetRevision) -> &'static str {
+    if revision.proposed_retire {
+        "retirement"
+    } else {
+        "rewording"
+    }
+}
+
+fn capitalized_change(revision: &TenetRevision) -> &'static str {
+    if revision.proposed_retire {
+        "Retirement"
+    } else {
+        "Rewording"
+    }
+}
+
 fn rewording_verdict(revision: &TenetRevision) -> Option<String> {
     let verdict = match revision.verdict? {
         Verdict::Yes => "approved: yes",
@@ -81,7 +98,8 @@ fn rewording_verdict(revision: &TenetRevision) -> Option<String> {
         Verdict::No => "declined: no",
     };
     Some(format!(
-        "Rewording at revision {} {verdict} — {}, {}",
+        "{} at revision {} {verdict} — {}, {}",
+        capitalized_change(revision),
         revision.revision,
         revision.answerer_label.as_deref().unwrap_or("unattributed"),
         revision
@@ -115,9 +133,22 @@ fn summary(view: &TenetView) -> String {
     }
     if let Some(rewording) = &view.rewording {
         out.push_str(&format!(
-            "- Rewording awaits the operator (revision {}): {}\n",
-            rewording.revision, rewording.statement
+            "- {} awaits the operator (revision {}): {}\n",
+            capitalized_change(rewording),
+            rewording.revision,
+            if rewording.proposed_retire {
+                rewording
+                    .reason
+                    .as_deref()
+                    .map(one_line)
+                    .unwrap_or_default()
+            } else {
+                rewording.statement.clone()
+            }
         ));
+    }
+    if let Some(reason) = view.retirement().and_then(|asked| asked.reason.as_deref()) {
+        out.push_str(&format!("- Retired: {}\n", one_line(reason)));
     }
     for line in place_lines(view) {
         out.push_str(&format!("- {line}\n"));
@@ -235,6 +266,13 @@ fn cascade_line(view: &TenetView) -> Option<String> {
             }
             (TenetStatus::Proposed, n) => {
                 format!("{n} child tenets move under this one and will need review ({children})")
+            }
+            _ if view
+                .rewording
+                .as_ref()
+                .is_some_and(|change| change.proposed_retire) =>
+            {
+                format!("its direct children become unfiled and will need review ({children})")
             }
             (_, 1) => format!("1 child tenet will need review ({children})"),
             (_, n) => format!("{n} child tenets will need review ({children})"),
@@ -539,26 +577,25 @@ pub(super) async fn dated_verdict_rows(
 ) -> cairn_db::storage::DbResult<Vec<(String, String)>> {
     use cairn_core::internal::clock::stamp;
     use cairn_core::tenets::TenetStatus;
-    Ok(cairn_core::tenets::rows_by_ids(conn, ids)
-        .await?
-        .into_iter()
-        .map(|row| {
-            let at = match row.status {
-                TenetStatus::Proposed => Some(row.created_at),
-                TenetStatus::Approved | TenetStatus::Declined => row.answered_at,
-                TenetStatus::Withdrawn | TenetStatus::Superseded => None,
-            };
-            let fact = match at.and_then(stamp) {
-                Some(at) => format!(
-                    "{} · {} {at}",
-                    crate::status::label(&row.statement),
-                    row.status.as_str()
-                ),
-                None => "Status unavailable: no persisted date for the current tenet state.".into(),
-            };
-            (row.id, fact)
-        })
-        .collect())
+    let mut facts = Vec::new();
+    for row in cairn_core::tenets::rows_by_ids(conn, ids).await? {
+        let at = match row.status {
+            TenetStatus::Proposed => Some(row.created_at),
+            TenetStatus::Approved | TenetStatus::Declined => row.answered_at,
+            TenetStatus::Retired => cairn_core::tenets::retired_at_conn(conn, &row.id).await?,
+            TenetStatus::Withdrawn | TenetStatus::Superseded => None,
+        };
+        let fact = match at.and_then(stamp) {
+            Some(at) => format!(
+                "{} · {} {at}",
+                crate::status::label(&row.statement),
+                row.status.as_str()
+            ),
+            None => "Status unavailable: no persisted date for the current tenet state.".into(),
+        };
+        facts.push((row.id, fact));
+    }
+    Ok(facts)
 }
 
 async fn entity(
@@ -621,9 +658,13 @@ fn render_revision(view: &TenetView, revision: &TenetRevision) -> String {
         RevisionState::Current => "the revision in force".to_string(),
         RevisionState::Past => format!("was in force; revision {} is now", row.revision),
         RevisionState::Awaiting => format!(
-            "a rewording awaiting the operator; revision {} is in force",
+            "a {} awaiting the operator; revision {} is in force",
+            change_noun(revision),
             row.revision
         ),
+        RevisionState::Approved if revision.proposed_retire => {
+            "the retirement the operator approved; the tenet is no longer in force".to_string()
+        }
         RevisionState::Approved => match view
             .revisions
             .iter()
@@ -636,11 +677,13 @@ fn render_revision(view: &TenetView, revision: &TenetRevision) -> String {
             None => "a rewording the operator approved".to_string(),
         },
         RevisionState::Declined => format!(
-            "a rewording the operator declined; revision {} is in force",
+            "a {} the operator declined; the tenet reads as revision {}",
+            change_noun(revision),
             row.revision
         ),
         RevisionState::Withdrawn => format!(
-            "a rewording withdrawn by its thread; revision {} is in force",
+            "a {} withdrawn before an answer; the tenet reads as revision {}",
+            change_noun(revision),
             row.revision
         ),
     };
@@ -745,11 +788,11 @@ fn render_amendments(view: &TenetView, out: &mut String) {
     }
     for revision in unadopted {
         let fate = match revision.state {
-            RevisionState::Declined => {
-                rewording_verdict(revision).unwrap_or_else(|| "Rewording declined".to_string())
-            }
+            RevisionState::Declined => rewording_verdict(revision)
+                .unwrap_or_else(|| format!("{} declined", capitalized_change(revision))),
             _ => format!(
-                "Rewording at revision {} withdrawn by its thread",
+                "{} at revision {} withdrawn",
+                capitalized_change(revision),
                 revision.revision
             ),
         };
@@ -815,7 +858,9 @@ pub async fn read_judgement(
 
 fn supersedes_line(status: TenetStatus, previous: &str) -> String {
     match status {
-        TenetStatus::Approved | TenetStatus::Superseded => format!("Supersedes: {previous}"),
+        TenetStatus::Approved | TenetStatus::Superseded | TenetStatus::Retired => {
+            format!("Supersedes: {previous}")
+        }
         TenetStatus::Proposed => {
             format!("Would supersede {previous} (takes effect only if this tenet is approved)")
         }
@@ -838,17 +883,28 @@ fn render_entity(view: &TenetView) -> String {
         "# Tenet #{} · {}{}\n\n{}\n\n",
         row.number,
         row.status.as_str(),
-        if view.rewording.is_some() {
-            " · rewording awaits verdict"
-        } else {
-            ""
+        match &view.rewording {
+            Some(change) => format!(" · {} awaits verdict", change_noun(change)),
+            None => String::new(),
         },
         row.statement,
     );
     if let Some(rationale) = &row.rationale {
         out.push_str(&format!("## Rationale\n\n{rationale}\n\n"));
     }
-    if let Some(rewording) = &view.rewording {
+    if let Some(asked) = view
+        .rewording
+        .as_ref()
+        .filter(|change| change.proposed_retire)
+    {
+        out.push_str(&format!(
+            "## Retirement awaiting the operator\n\nRevision {} by {}, {}. The tenet stays in force until the operator answers.\n\n- Reason: {}\n\n",
+            asked.revision,
+            asked.by,
+            cairn_core::internal::clock::age(asked.at),
+            asked.reason.as_deref().map(one_line).unwrap_or_default()
+        ));
+    } else if let Some(rewording) = &view.rewording {
         let root = match rewording.proposed_root {
             Some(true) => "- Root: it would become a Root\n",
             Some(false) => "- Root: it would no longer be a Root, and would be unfiled\n",
@@ -883,6 +939,17 @@ fn render_entity(view: &TenetView) -> String {
     {
         if let Some(line) = rewording_verdict(revision) {
             out.push_str(&format!("- {line}\n"));
+        }
+        if let Some(reason) = revision
+            .reason
+            .as_deref()
+            .filter(|_| revision.proposed_retire)
+        {
+            out.push_str(&format!(
+                "  Asked by {}: {}\n",
+                revision.by,
+                one_line(reason)
+            ));
         }
         if let Some(comment) = &revision.comment {
             out.push_str(&format!("  Comment: {comment}\n"));

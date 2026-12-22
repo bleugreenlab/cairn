@@ -31,6 +31,8 @@ mod runtime_admission;
 mod search_index;
 mod statement_cache;
 #[cfg(test)]
+mod tenet_retirement_migration_tests;
+#[cfg(test)]
 mod tenet_revisions_migration_tests;
 #[cfg(test)]
 mod turso_null_safe_tests;

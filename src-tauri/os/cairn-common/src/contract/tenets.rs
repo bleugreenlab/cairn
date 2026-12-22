@@ -50,7 +50,17 @@ const TENET_PLACE_REASON: KeySpec = KeySpec::new(
 const TENET_WITHDRAW: KeySpec = KeySpec::new(
     "withdraw",
     KeyType::Bool,
-    "true; the proposing thread only, while the tenet awaits a verdict, or while a rewording of the approved tenet awaits one (which withdraws only the rewording)",
+    "true; the proposing thread only, while the tenet awaits a verdict, or while a rewording, Root change or retirement of the approved tenet awaits one (which withdraws only that change); the thread that asked for the waiting change may withdraw it too",
+);
+const TENET_RETIRE: KeySpec = KeySpec::new(
+    "retire",
+    KeyType::Bool,
+    "true asks the operator to end an approved tenet that nothing replaces: an obsolete rule, or a finished report, measurement or diagnosis that was never a rule. Any thread in the project; needs reason, and goes alone in its patch. The tenet stays in force until he answers; a yes retires it and unfiles its direct children for review. When a different rule replaces it, propose that one with supersedes instead",
+);
+const TENET_RETIRE_REASON: KeySpec = KeySpec::new(
+    "reason",
+    KeyType::Str,
+    "one line on why it no longer belongs among the rules in force (at most 300 characters); the operator reads it before answering",
 );
 const TENET_DISMISS: KeySpec = KeySpec::new(
     "dismiss",
@@ -96,7 +106,7 @@ pub(crate) const PROJECT_TENETS_CONTRACT: ResourceContract = ResourceContract {
     read_projections: &[
         ProjectionSpec {
             key: "status",
-            values: "proposed|approved|declined|withdrawn|superseded, pending (proposals and rewordings awaiting a verdict, oldest first), or log (approved, declined, and superseded)",
+            values: "proposed|approved|declined|withdrawn|superseded|retired, pending (proposals, rewordings and retirements awaiting a verdict, oldest first), or log (approved, declined, superseded, and retired)",
         },
         ProjectionSpec { key: "thread", values: "a thread name: only the tenets that thread proposed" },
         ProjectionSpec { key: "slug", values: "a migrated ruling's slug" },
@@ -132,7 +142,7 @@ pub(crate) const PROJECT_TENET_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::ProjectTenet,
     uri_template: "cairn://p/{project}/tenets/{number}",
     name: "Tenet",
-    description: "One tenet by number (a migrated ruling's slug is an alias): its place in the tree (Root, or its parent breadcrumb, children and subtree health), what it governs and balances, any review its parent's change asks of it, its statement and rationale in force, the revision the verdict answered and the amendments since as diffs, any rewording awaiting the operator, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. The proposing thread amends it in place: a rationale change applies at once, a statement change applies at once while pending and goes to the operator as a rewording once approved; a different rule replacing it is a successor with supersedes. The proposing thread may also dismiss an evidence row that misreads the work. A rule an approved tenet ended but did not name is added to it by the operator in the desktop app's Tenets tab, never by an agent",
+    description: "One tenet by number (a migrated ruling's slug is an alias): its place in the tree (Root, or its parent breadcrumb, children and subtree health), what it governs and balances, any review its parent's change asks of it, its statement and rationale in force, the revision the verdict answered and the amendments since as diffs, any rewording awaiting the operator, the verdict and who gave it, what it supersedes or was superseded by, what it gates, and the evidence judged against it. The proposing thread amends it in place: a rationale change applies at once, a statement change applies at once while pending and goes to the operator as a rewording once approved; a different rule replacing it is a successor with supersedes. Any thread may ask the operator to retire an approved tenet that nothing replaces. The proposing thread may also dismiss an evidence row that misreads the work. A rule an approved tenet ended but did not name is added to it by the operator in the desktop app's Tenets tab, never by an agent",
     read_projections: &[
         ProjectionSpec { key: "format", values: "json for the full projection" },
         ProjectionSpec {
@@ -185,6 +195,14 @@ pub(crate) const PROJECT_TENET_CONTRACT: ResourceContract = ResourceContract {
             label: "place or annotate the tenet: file it under a parent, ask for a Root, set what it governs and balances, or record its review",
             authority: Authority::Anyone,
             example: "write({changes:[{target:\"cairn:@/tenets/1561\",mode:\"patch\",payload:{parent:1557,governs:[{kind:\"crate\",target:\"cairn-fleet\"}]}}]})",
+        },
+        MutationSpec {
+            mode: ChangeMode::Patch,
+            required: &[TENET_RETIRE, TENET_RETIRE_REASON],
+            optional: &[],
+            label: "ask the operator to retire an approved tenet that nothing replaces",
+            authority: Authority::Anyone,
+            example: "write({changes:[{target:\"cairn:@/tenets/562\",mode:\"patch\",payload:{retire:true,reason:\"a finished measurement from November, not a rule\"}}]})",
         },
         MutationSpec {
             mode: ChangeMode::Patch,

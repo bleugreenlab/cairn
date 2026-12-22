@@ -1945,7 +1945,12 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> RenderedT
     let visible: Vec<&TenetView> = projection
         .tenets
         .iter()
-        .filter(|view| view.row.status != TenetStatus::Withdrawn)
+        .filter(|view| {
+            !matches!(
+                view.row.status,
+                TenetStatus::Withdrawn | TenetStatus::Retired
+            )
+        })
         .collect();
     let mut awaiting: Vec<&TenetView> = visible
         .iter()
@@ -2047,8 +2052,13 @@ fn render_awaiting_tenet(view: &TenetView) -> String {
         .filter(|_| view.row.status != TenetStatus::Proposed)
     {
         return format!(
-            "- **#{}** rewording (proposed {}) — {}\n",
+            "- **#{}** {} (proposed {}) — {}\n",
             view.row.number,
+            if rewording.proposed_retire {
+                "retirement"
+            } else {
+                "rewording"
+            },
             tenet_date(rewording.at),
             rewording.statement
         );
@@ -3864,12 +3874,14 @@ mod tests {
     }
 
     #[test]
-    fn declined_and_superseded_tenets_always_land_in_the_index_and_withdrawn_never_render() {
+    fn declined_and_superseded_tenets_always_land_in_the_index_and_ended_records_never_render() {
         let rendered = render_tenets(vec![
             tenet(1, TenetStatus::Superseded, "Old rule"),
             tenet(2, TenetStatus::Declined, "Rejected idea"),
             tenet(3, TenetStatus::Withdrawn, "Withdrawn idea"),
+            tenet(4, TenetStatus::Retired, "Finished report"),
         ]);
+        assert!(!rendered.contains("Finished report"), "{rendered}");
         assert!(
             rendered.contains("- #2 · declined · Rejected idea\n"),
             "{rendered}"
