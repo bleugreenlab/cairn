@@ -11751,6 +11751,12 @@ pub struct LearnedResourceEstimate {
 /// frame or field changes. An older executor still reports a phrase quoted
 /// inside a longer line, so the runner checks the reported line again before it
 /// reruns an operator act with no sandbox.
+///
+/// No protocol bump: a Linux executor accepts project cache trees whose only
+/// extended attribute is the `security.selinux` label its kernel stamps. The
+/// check is local to the executor, and no frame or field changes. An older
+/// executor on an SELinux host still refuses those trees, which a runner already
+/// handles.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
