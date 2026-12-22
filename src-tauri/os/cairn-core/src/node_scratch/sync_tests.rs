@@ -112,7 +112,9 @@ async fn held_scratch_checks_empty_cold_and_cached_heads_at_the_authority() {
         "exact",
     )
     .await;
-    assert_eq!(refusal(dirty), HeldScratchFailure::Temporary);
+    let dirty = dirty.err().expect("an unsynced edit refuses");
+    assert_eq!(dirty.failure, HeldScratchFailure::Temporary);
+    assert!(dirty.blockers[0].contains("`approved`"), "{dirty}");
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "unapproved local edit"
@@ -143,6 +145,137 @@ async fn held_scratch_checks_empty_cold_and_cached_heads_at_the_authority() {
     assert_eq!(refusal(b), HeldScratchFailure::Missing);
     let b = replica::prepare(&world.b.replicas, None, &accepted, "wb").await;
     assert_eq!(refusal(b), HeldScratchFailure::Temporary);
+}
+
+async fn exact(
+    machine: &Machine,
+    grant: &cairn_common::executor_protocol::NodeScratchGrant,
+) -> Result<replica::Prepared, replica::PrepareError> {
+    replica::prepare(&machine.replicas, Some(&machine.transport), grant, "exact").await
+}
+
+fn plant_unsynced(tree: &std::path::Path) {
+    std::fs::create_dir_all(tree.join("clone/.git")).unwrap();
+    std::fs::write(tree.join("clone/README"), "theirs").unwrap();
+    std::fs::create_dir_all(tree.join("app/node_modules/dep")).unwrap();
+    std::fs::write(tree.join("app/node_modules/dep/index.js"), "x").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_work_runs_beside_unsynced_directories_and_reports_them() {
+    let world = world(None).await;
+    let seed = world.b.prepare(&world.grant().await).await;
+    std::fs::write(seed.tree.join("approved"), "one").unwrap();
+    plant_unsynced(&seed.tree);
+    world.b.finish(seed).await;
+
+    for round in ["already current", "brought current"] {
+        if round == "brought current" {
+            let on_a = world.a.prepare(&world.grant().await).await;
+            std::fs::write(on_a.tree.join("approved"), "two").unwrap();
+            world.a.finish(on_a).await;
+        }
+        let mut accepted = world.grant().await;
+        accepted.require_exact_head = true;
+        assert!(
+            replica::exact_blockers(&world.b.replicas, &world.scratch_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{round}"
+        );
+        let prepared = exact(&world.b, &accepted).await.expect(round);
+        assert_eq!(
+            read(&prepared.tree, "approved").as_deref(),
+            Some(if round == "already current" {
+                "one"
+            } else {
+                "two"
+            })
+        );
+        assert_eq!(
+            read(&prepared.tree, "clone/README").as_deref(),
+            Some("theirs")
+        );
+        let report = world.b.finish(prepared).await;
+        assert_eq!(
+            report.unsynced_at_start,
+            ["app/node_modules/", "clone/"],
+            "{round}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exact_work_refuses_real_changes_by_name_until_a_batch_syncs_them() {
+    let world = world(None).await;
+    assert!(
+        replica::exact_blockers(&world.b.replicas, &world.scratch_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a machine with no replica has nothing to clear"
+    );
+    assert!(!world
+        .b
+        .replicas
+        .replica_root(&world.scratch_id)
+        .unwrap()
+        .exists());
+    let seed = world.b.prepare(&world.grant().await).await;
+    std::fs::write(seed.tree.join("approved"), "one").unwrap();
+    plant_unsynced(&seed.tree);
+    let tree = seed.tree.clone();
+    world.b.finish(seed).await;
+    let mut accepted = world.grant().await;
+    accepted.require_exact_head = true;
+    std::fs::write(tree.join("stray"), "unsynced").unwrap();
+
+    let probed = replica::exact_blockers(&world.b.replicas, &world.scratch_id)
+        .await
+        .unwrap();
+    let refused = exact(&world.b, &accepted)
+        .await
+        .err()
+        .expect("a real change");
+    assert_eq!(refused.blockers, probed);
+    assert!(
+        probed[0].contains("`stray`") && !probed[0].contains("clone"),
+        "{probed:?}"
+    );
+    assert_eq!(read(&tree, "stray").as_deref(), Some("unsynced"));
+
+    let batch = world.b.prepare(&world.grant().await).await;
+    world.b.finish(batch).await;
+    let mut accepted = world.grant().await;
+    accepted.require_exact_head = true;
+    let prepared = exact(&world.b, &accepted).await.expect("synced now");
+    world.b.finish(prepared).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_path_inside_a_local_unsynced_directory_is_refused_by_name() {
+    let world = world(None).await;
+    let seed = world.b.prepare(&world.grant().await).await;
+    std::fs::create_dir_all(seed.tree.join("out")).unwrap();
+    std::fs::write(seed.tree.join("out/CACHEDIR.TAG"), "Signature: x").unwrap();
+    std::fs::write(seed.tree.join("out/rows"), "local").unwrap();
+    let tree = seed.tree.clone();
+    world.b.finish(seed).await;
+    let on_a = world.a.prepare(&world.grant().await).await;
+    std::fs::create_dir_all(on_a.tree.join("out")).unwrap();
+    std::fs::write(on_a.tree.join("out/rows"), "accepted").unwrap();
+    world.a.finish(on_a).await;
+
+    let mut accepted = world.grant().await;
+    accepted.require_exact_head = true;
+    let refused = exact(&world.b, &accepted).await.err().expect("obstructed");
+    assert_eq!(refused.blockers.len(), 1);
+    assert!(
+        refused.blockers[0].contains("move `out`") && refused.blockers[0].contains("`out/rows`"),
+        "{refused}"
+    );
+    assert_eq!(read(&tree, "out/rows").as_deref(), Some("local"));
 }
 
 impl World {

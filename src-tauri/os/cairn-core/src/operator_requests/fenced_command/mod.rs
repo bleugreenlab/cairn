@@ -625,7 +625,7 @@ pub(super) async fn check_filing_scratch(
         return Err("the filing node's scratch is outside the command's project scope".into());
     }
     let name = crate::fleet::management::public_name(orch, &act.executor_id);
-    let conflicts = orch
+    let blockers = orch
         .fleet
         .probe_exact_scratch(&act.executor_id, &act.device_id, &scratch.id)
         .await
@@ -635,11 +635,11 @@ pub(super) async fn check_filing_scratch(
                 name
             )
         })?;
-    if !conflicts.is_empty() {
+    if !blockers.is_empty() {
         return Err(format!(
-            "The node scratch is in use on {}. No approval was filed. Before filing again: {}.",
+            "The node scratch on {} cannot be supplied to this command yet. No approval was filed. Before filing again: {}.",
             name,
-            conflicts.join("; ")
+            blockers.join("; ")
         ));
     }
     Ok(())

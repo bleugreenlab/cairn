@@ -11773,6 +11773,16 @@ pub struct LearnedResourceEstimate {
 /// sent one; an older runner that asks this executor for a preview is told why
 /// it has none. The variants leave when the minimum passes the last version
 /// whose runner sends them.
+///
+/// cairn/10610 does not move the number. An executor supplies an exact scratch
+/// that also holds directories the sync never carries, and refuses only synced
+/// content that differs. [`CellUnavailableReason::HeldScratchInput`] gains an
+/// optional, defaulted `blockers` list (what the agent must clear before that
+/// refusal can change), [`ScratchSyncReport`] an optional, defaulted
+/// `unsynced_at_start`, and the exact scratch probe also answers local changes
+/// in its existing list. An older executor omits both fields, still refuses
+/// such a scratch as a temporary failure and answers only live holders, so its
+/// request reopens as it did before; an older runner ignores the fields.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
@@ -18048,6 +18058,8 @@ pub enum CellUnavailableReason {
     Preparation,
     HeldScratchInput {
         failure: HeldScratchFailure,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blockers: Vec<String>,
     },
     // WHY: Exit 127 (POSIX) or 9009 (cmd.exe) counts only when the bare host program does not
     // resolve on the executor PATH; a 127 from a branch script stays Preparation, so it is not
@@ -26637,6 +26649,8 @@ pub struct ScratchSyncReport {
     pub not_synced: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_synced_bytes: Vec<ScratchEntrySize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsynced_at_start: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
 }

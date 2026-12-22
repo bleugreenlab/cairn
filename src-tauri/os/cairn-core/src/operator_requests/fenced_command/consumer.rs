@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use cairn_common::executor_protocol::{
     CellOutcome, CellRequest, CellUnavailableReason, CommandStop, CommandTeardown, MutationPolicy,
     NodeScratchGrant, OperatorEnvironment, ProcessBatchItemOutcome, ProcessSandboxMode,
-    ProfileRefusal, SandboxDenialEvidence, ScratchWriteBackOutcome,
+    ProfileRefusal, SandboxDenialEvidence, ScratchSyncReport, ScratchWriteBackOutcome,
 };
 use cairn_common::requests::{
     DeclaredPublish, FencedCommandAcceptance, FencedCommandAct, FencedCommandExecutorReport,
@@ -406,13 +406,14 @@ fn unavailable(reason: &CellUnavailableReason, diagnostic: &str) -> Observed {
             quiet_ms / 1000
         )),
         // WHY: A runner-side deadline or disconnect after grant is not evidence of no start; the fleet waits for the executor's result or loss.
-        Reason::HeldScratchInput { failure } => {
+        Reason::HeldScratchInput { failure, blockers } => {
             use cairn_common::executor_protocol::HeldScratchFailure;
             use cairn_common::requests::HeldRunInputFailure as Input;
             let failure = match failure {
                 HeldScratchFailure::InUse => Input::ScratchInUse,
                 HeldScratchFailure::Missing => Input::ScratchMissing,
                 HeldScratchFailure::Changed => Input::ScratchChanged,
+                HeldScratchFailure::Temporary if !blockers.is_empty() => Input::ScratchBlocked,
                 HeldScratchFailure::Temporary => Input::TemporarySyncFailure,
             };
             Observed::InputRefused(failure, diagnostic.into())
@@ -581,11 +582,12 @@ fn apply_observed(
         }
         Observed::InputRefused(reason, detail) => {
             report.not_run_reason = Some(reason);
-            if reason == cairn_common::requests::HeldRunInputFailure::ScratchInUse {
-                notes.push(format!("scratch contention on {name}: {detail}"));
-            } else {
-                notes.push(format!("nothing ran: {detail}"));
-            }
+            use cairn_common::requests::HeldRunInputFailure as Failure;
+            notes.push(match reason {
+                Failure::ScratchInUse => format!("scratch contention on {name}: {detail}"),
+                Failure::ScratchBlocked => format!("nothing ran on {name}: {detail}"),
+                _ => format!("nothing ran: {detail}"),
+            });
             RequestAttemptOutcome::Failed
         }
         Observed::NotRun(detail) => {
@@ -707,6 +709,38 @@ fn inconclusive_report(
     report
 }
 
+const UNSYNCED_NAMED: usize = 8;
+
+fn unsynced_note(report: &ScratchSyncReport) -> Option<String> {
+    let present = &report.unsynced_at_start;
+    if present.is_empty() {
+        return None;
+    }
+    let mut named = present
+        .iter()
+        .take(UNSYNCED_NAMED)
+        .map(|path| format!("`{path}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if present.len() > UNSYNCED_NAMED {
+        named.push_str(&format!(" and {} more", present.len() - UNSYNCED_NAMED));
+    }
+    Some(format!(
+        "$TMPDIR also held entries Cairn never syncs when the command started, which it could read and the accepted scratch head does not cover: {named}"
+    ))
+}
+
+async fn settle_scratch(
+    orch: &Orchestrator,
+    scratch: &NodeScratch,
+    report: &ScratchSyncReport,
+    executor_id: &str,
+) -> Option<String> {
+    let settled = crate::node_scratch::report::settle(orch, scratch, report, executor_id).await;
+    let notes: Vec<String> = unsynced_note(report).into_iter().chain(settled).collect();
+    (!notes.is_empty()).then(|| notes.join("\n"))
+}
+
 async fn recovered_run(
     orch: &Orchestrator,
     accepted: &FencedCommandAcceptance,
@@ -745,8 +779,7 @@ async fn recovered_run(
             ..
         } => match scratch_origin.await {
             Ok(Some(scratch)) => {
-                crate::node_scratch::report::settle(orch, &scratch, report, &metadata.executor_id)
-                    .await
+                settle_scratch(orch, &scratch, report, &metadata.executor_id).await
             }
             Ok(None) => {
                 Some("the recovered scratch report has no remaining node scratch owner".into())
@@ -1504,13 +1537,7 @@ impl ActRunner for FleetAct {
                     ..
                 },
             ) => {
-                let note = crate::node_scratch::report::settle(
-                    orch,
-                    scratch,
-                    report,
-                    &metadata.executor_id,
-                )
-                .await;
+                let note = settle_scratch(orch, scratch, report, &metadata.executor_id).await;
                 let after = match report.write_back.as_ref().map(|write| &write.outcome) {
                     None => Ok(scratch.head_commit.clone()),
                     Some(ScratchWriteBackOutcome::Applied { head, .. }) => Ok(Some(head.clone())),
@@ -2878,6 +2905,7 @@ mod tests {
         let observed = observe(&CellOutcome::Unavailable {
             reason: CellUnavailableReason::HeldScratchInput {
                 failure: HeldScratchFailure::InUse,
+                blockers: Vec::new(),
             },
             diagnostic: diagnostic.into(),
         });
@@ -2901,6 +2929,50 @@ mod tests {
             let detail = body.detail.unwrap();
             assert!(detail.contains("studio") && detail.contains(diagnostic));
         }
+    }
+
+    #[test]
+    fn only_a_scratch_refusal_with_blockers_waits_on_the_agent() {
+        use cairn_common::executor_protocol::CellUnavailableReason;
+        use cairn_common::requests::HeldRunInputFailure;
+
+        let refused = |wire: serde_json::Value| {
+            let reason: CellUnavailableReason = serde_json::from_value(wire).unwrap();
+            let observed = observe(&CellOutcome::Unavailable {
+                reason,
+                diagnostic: "sync or undo the changes to `notes.md`".into(),
+            });
+            read(&report_for(observed, &accepted(), "studio", "att", None))
+        };
+        let blocked = refused(json!({"heldScratchInput": {
+            "failure": "temporary", "blockers": ["sync or undo the changes to `notes.md`"]
+        }}));
+        assert_eq!(
+            blocked.not_run_reason,
+            Some(HeldRunInputFailure::ScratchBlocked)
+        );
+        let detail = blocked.detail.unwrap();
+        assert!(detail.contains("studio") && detail.contains("`notes.md`"));
+        let older = refused(json!({"heldScratchInput": {"failure": "temporary"}}));
+        assert_eq!(
+            older.not_run_reason,
+            Some(HeldRunInputFailure::TemporarySyncFailure)
+        );
+    }
+
+    #[test]
+    fn a_result_names_the_unsynced_entries_the_command_could_read() {
+        let older: ScratchSyncReport = serde_json::from_value(json!({"bytes": 0})).unwrap();
+        assert_eq!(unsynced_note(&older), None);
+        let report = ScratchSyncReport {
+            unsynced_at_start: (0..10).map(|index| format!("clone-{index}/")).collect(),
+            ..ScratchSyncReport::default()
+        };
+        let note = unsynced_note(&report).unwrap();
+        assert!(
+            note.contains("`clone-0/`") && note.ends_with("`clone-7/` and 2 more"),
+            "{note}"
+        );
     }
 
     #[test]

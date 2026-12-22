@@ -584,6 +584,42 @@ async fn a_kept_act_whose_scratch_is_lost_is_refused_as_missing_before_any_comma
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_scratch_settles_without_asking_the_operator_again() {
+    let q = queued().await;
+    q.consumer
+        .context()
+        .report(
+            &q.orch,
+            "scratch-blocked",
+            ConsumerReport {
+                outcome: RequestAttemptOutcome::Failed,
+                document: json!({
+                    "verified": true,
+                    "ran": false,
+                    "notRunReason": HeldRunInputFailure::ScratchBlocked,
+                    "output": "",
+                    "cellRequestId": "request",
+                    "cellAttemptId": &q.attempt.id,
+                    "detail": "sync or undo the changes to `stray.txt`",
+                }),
+                settled: true,
+                built_commit: None,
+            },
+        )
+        .await
+        .unwrap();
+    let settled = get(&q.orch, &q.request.id).await.unwrap().unwrap();
+    assert_eq!(settled.state, RequestState::Failed);
+    assert!(settled.requesters.iter().all(|filer| !filer.active));
+    let text = wait::render_outcome(&settled);
+    assert!(
+        text.contains("`stray.txt`") && text.contains("Clear what is listed above"),
+        "{text}"
+    );
+    assert!(!text.contains("reopened"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval() {
     use cairn_common::executor_protocol::ExecutorMessage;
     let q = queued().await;
@@ -642,12 +678,13 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
             .unwrap()
         {
             assert_eq!(scratch_id, q.scratch_id);
+            let result = replica::exact_blockers(&q.executor.replicas, &scratch_id).await;
             q.orch.fleet.handle_executor_message(
                 &executor_id,
                 generation,
                 ExecutorMessage::ExactScratchProbeResult {
                     correlation_id,
-                    result: q.executor.replicas.exact_conflicts(&scratch_id),
+                    result,
                     scratch_id,
                 },
             );
@@ -779,7 +816,18 @@ async fn exact_scratch_contention_settles_and_refiling_requires_a_fresh_approval
         std::fs::read_to_string(supplied.tree.join(INPUT)).unwrap(),
         VECTORS
     );
+    let tree = supplied.tree.clone();
     drop(supplied);
+
+    std::fs::write(tree.join("stray.txt"), "never synced back").unwrap();
+    let (dirty, ()) = tokio::join!(file(&q.orch, &callback, filing()), answer_probe());
+    let dirty = dirty.unwrap_err();
+    assert!(
+        dirty.contains("No approval was filed") && dirty.contains("`stray.txt`"),
+        "{dirty}"
+    );
+    std::fs::remove_file(tree.join("stray.txt")).unwrap();
+    std::fs::create_dir_all(tree.join("clone/.git")).unwrap();
 
     let (refiled, ()) = tokio::join!(file(&q.orch, &callback, filing()), answer_probe());
     let publicly_filed = refiled.unwrap();

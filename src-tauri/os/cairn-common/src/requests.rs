@@ -947,10 +947,17 @@ pub struct FencedCommandExecutorReport {
 #[serde(rename_all = "camelCase")]
 pub enum HeldRunInputFailure {
     ScratchInUse,
+    ScratchBlocked,
     ScratchMissing,
     ScratchChanged,
     CommitUnavailable,
     TemporarySyncFailure,
+}
+
+impl HeldRunInputFailure {
+    pub const fn waits_on_the_agent(self) -> bool {
+        matches!(self, Self::ScratchInUse | Self::ScratchBlocked)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

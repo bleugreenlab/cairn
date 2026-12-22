@@ -1203,7 +1203,9 @@ impl Fleet {
             scratch_id: scratch_id.into(),
         });
         let result = if sent.is_ok() {
-            tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            // WHY: the executor compares the scratch with its synced head, which reads every file
+            // changed since its last snapshot.
+            tokio::time::timeout(std::time::Duration::from_secs(30), rx)
                 .await
                 .ok()
                 .and_then(Result::ok)

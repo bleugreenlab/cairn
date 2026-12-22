@@ -4461,7 +4461,7 @@ pub async fn report_request_conn(
             record_fulfillment(conn, attempt, m, &open).await?;
         }
     }
-    let scratch_contention = settled
+    let waits_on_the_agent = settled
         && outcome == RequestAttemptOutcome::Failed
         && a.acceptance.kind == RequestKind::FencedCommand
         && report
@@ -4474,10 +4474,11 @@ pub async fn report_request_conn(
             })
             .is_some_and(|evidence| {
                 !evidence.ran
-                    && evidence.not_run_reason
-                        == Some(cairn_common::requests::HeldRunInputFailure::ScratchInUse)
+                    && evidence
+                        .not_run_reason
+                        .is_some_and(|reason| reason.waits_on_the_agent())
             });
-    if settled && outcome != RequestAttemptOutcome::Done && !scratch_contention {
+    if settled && outcome != RequestAttemptOutcome::Done && !waits_on_the_agent {
         reopen(conn, &a, now).await?;
     } else {
         conn.execute(
@@ -4505,7 +4506,7 @@ pub async fn report_request_conn(
         Told::Settled
     };
     changed_many(conn, &a.acceptance.request_ids, told, now).await?;
-    if scratch_contention {
+    if waits_on_the_agent {
         // WHY: Settlement delivery selects active contributors, so retire them after queuing it.
         for member in &a.acceptance.request_ids {
             conn.execute(
