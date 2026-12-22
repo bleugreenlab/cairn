@@ -17,7 +17,7 @@ use cairn_core::approvals_client::{
     ReportOutcome,
 };
 use cairn_core::execution::checks_status::{
-    lane_existence, LaneExistence, NodeCheckState, NodeCheckStatus, WaveCadence,
+    is_gate_policy, lane_existence, LaneExistence, NodeCheckState, NodeCheckStatus, WaveCadence,
 };
 use cairn_core_base::storage::LocalDb;
 
@@ -65,7 +65,7 @@ pub(super) fn gate_checks(statuses: Option<&[NodeCheckStatus]>, source_tip: &str
             (None, NodeCheckState::Running | NodeCheckState::Pending) => counts.pending += 1,
             _ => {}
         }
-        if lane.policy != "gate" || blocking.is_some() || (green == Some(true) && on_tip) {
+        if !is_gate_policy(&lane.policy) || blocking.is_some() || (green == Some(true) && on_tip) {
             continue;
         }
         let why = match (green, &existence) {

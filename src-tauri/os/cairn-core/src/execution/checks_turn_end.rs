@@ -1314,18 +1314,61 @@ pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot
     slot.finish(state, &reason).await;
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct GateLanes(std::collections::BTreeSet<usize>);
+
+impl GateLanes {
+    pub(crate) fn of(
+        plans: &[(CheckPlan, String)],
+        checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
+    ) -> Self {
+        Self(
+            plans
+                .iter()
+                .enumerate()
+                .filter(|(_, (plan, _))| {
+                    checks.get(&plan.name).is_none_or(|check| {
+                        crate::execution::checks_status::is_gate_policy(check.policy.as_str())
+                    })
+                })
+                .map(|(index, _)| index)
+                .collect(),
+        )
+    }
+
+    pub(crate) fn any_of(&self, indices: &[usize]) -> bool {
+        indices.iter().any(|index| self.0.contains(index))
+    }
+}
+
 pub(crate) fn review_wave_board(
     orch: &Orchestrator,
     job_id: &str,
     plans: &[(CheckPlan, String)],
+    gates: &GateLanes,
 ) -> CheckStatusBoard {
     let orch = orch.clone();
     let job_id = job_id.to_string();
-    CheckStatusBoard::for_review_wave(plans, move || {
+    let gates = gates.clone();
+    let announced = std::sync::Mutex::new(None);
+    CheckStatusBoard::for_review_wave(plans, move |entries| {
         orch.invalidate_node_check_status(&job_id, "turn-end-wave-progress");
+        let standing: Vec<_> = entries
+            .iter()
+            .filter(|entry| gates.0.contains(&entry.index))
+            .map(|entry| (entry.index, entry.state.clone(), entry.annotation.clone()))
+            .collect();
+        let gates_moved = {
+            let mut announced = announced
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let moved = announced.as_ref() != Some(&standing);
+            *announced = Some(standing);
+            moved
+        };
         let _ = orch.services.emitter.emit(
             "db-change",
-            crate::notify::check_result_cache_db_change("update", Some(&job_id), None),
+            crate::notify::check_result_cache_db_change("update", Some(&job_id), None, gates_moved),
         );
     })
 }
@@ -2741,11 +2784,12 @@ async fn run_turn_end_checks_inner(
     let log_dir = turn_end_log_dir(orch, job_id);
     prepare_log_dir(&log_dir);
 
-    let board = review_wave_board(orch, job_id, &to_run);
+    let gates = GateLanes::of(&to_run, &checks);
+    let board = review_wave_board(orch, job_id, &to_run, &gates);
     cancel.set_wave_board(board.clone());
     let _ = orch.services.emitter.emit(
         "db-change",
-        crate::notify::check_result_cache_db_change("update", Some(job_id), None),
+        crate::notify::check_result_cache_db_change("update", Some(job_id), None, true),
     );
 
     let mut extra_env = crate::execution::checks::check_transport_env(&changed, None);
@@ -2801,6 +2845,7 @@ async fn run_turn_end_checks_inner(
         governing_revision: governing_revision.clone(),
         tree_hash: tree_hash.clone(),
         plans: to_run.clone(),
+        gates,
         sealed_coordinates,
         infra_scopes: infra_scopes.clone(),
         tool_use_id: checks_tool_id.clone(),
@@ -3046,7 +3091,7 @@ async fn run_turn_end_checks_inner(
 
     let _ = orch.services.emitter.emit(
         "db-change",
-        crate::notify::check_result_cache_db_change("update", Some(job_id), None),
+        crate::notify::check_result_cache_db_change("update", Some(job_id), None, true),
     );
 
     let checks_uri = checks_uri_for_job(&coords);
@@ -4395,6 +4440,7 @@ struct ReviewGroupRecorder {
     governing_revision: cairn_config::project_source::ConfigRevision,
     tree_hash: String,
     plans: Vec<(CheckPlan, String)>,
+    gates: GateLanes,
     sealed_coordinates: Vec<crate::execution::cache::SealedCheckCoordinate>,
     infra_scopes: Vec<crate::execution::cache::InfraScopes>,
     tool_use_id: String,
@@ -4701,7 +4747,12 @@ impl ReviewGroupRecorder {
         self.orch.invalidate_project_check_results(&self.project_id);
         let _ = self.orch.services.emitter.emit(
             "db-change",
-            crate::notify::check_result_cache_db_change("update", None, Some(&self.project_id)),
+            crate::notify::check_result_cache_db_change(
+                "update",
+                None,
+                Some(&self.project_id),
+                self.gates.any_of(&indices),
+            ),
         );
     }
 }
@@ -6648,9 +6699,10 @@ pinBumps:
                 (plan, input)
             })
             .collect();
-        let board = CheckStatusBoard::for_review_wave(&plans, || {});
+        let board = CheckStatusBoard::for_review_wave(&plans, |_| {});
         let log_dir = tempfile::tempdir().unwrap();
         let recorder = ReviewGroupRecorder {
+            gates: GateLanes::of(&plans, &std::collections::HashMap::new()),
             orch,
             db,
             project_id: "p".into(),

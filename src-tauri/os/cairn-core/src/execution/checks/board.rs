@@ -135,9 +135,12 @@ impl CheckStatusBoard {
 
     pub(crate) fn for_review_wave(
         plans: &[(CheckPlan, String)],
-        on_change: impl Fn() + Send + Sync + 'static,
+        on_change: impl Fn(&[CheckStatusEntry]) + Send + Sync + 'static,
     ) -> Self {
-        let mut board = Self::new(plans, Arc::new(move |_, _| on_change()));
+        let mut board = Self::new(
+            plans,
+            Arc::new(move |entries: Vec<CheckStatusEntry>, _| on_change(&entries)),
+        );
         board.engine_owned = true;
         board
     }

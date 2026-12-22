@@ -1315,6 +1315,94 @@ async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
 }
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
+async fn overlapping_reads_of_an_undelivered_conflict_announce_nothing() {
+    use crate::orchestrator::conflict_wake as wake;
+    use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
+    let h = harness_or_skip!("episode_overlapping_reads");
+    let emitter = Arc::new(CapturingEmitter::new());
+    let orch = Orchestrator::builder(
+        h.orch.db.clone(),
+        Arc::new(
+            TestServicesBuilder::new()
+                .with_emitter(emitter.clone())
+                .build(),
+        ),
+        h.orch.config_dir.clone(),
+        crate::surface_testing::surface_ports(),
+    )
+    .fixture_compute_budgets()
+    .jj_binary_path(&h.orch.jj_binary_path)
+    .build();
+    fn observation() -> wake::Observation<'static> {
+        wake::Observation {
+            project_id: "proj-1",
+            branch: BRANCH,
+            source_head: "source",
+            base_head: "base",
+            paths: &[],
+            detail: None,
+        }
+    }
+    h.db.execute_script(format!(
+        "UPDATE runs SET status='exited' WHERE job_id='{JOB}';"
+    ))
+    .await
+    .unwrap();
+    wake::observe(&orch, &h.db, observation()).await.unwrap();
+    let settled = wake::owner_notice(&h.db, "proj-1", BRANCH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        settled.reason.is_some(),
+        "the owner could not be woken, and the row says why: {settled:?}"
+    );
+
+    h.db.execute_script(
+        "CREATE TABLE episode_writes(delivery TEXT, reason TEXT);
+         CREATE TRIGGER record_episode_writes AFTER UPDATE ON branch_conflict_episodes
+         WHEN NEW.delivery IS NOT OLD.delivery OR NEW.reason IS NOT OLD.reason
+         BEGIN INSERT INTO episode_writes VALUES (NEW.delivery, NEW.reason); END;",
+    )
+    .await
+    .unwrap();
+    let announced = || {
+        emitter
+            .events_named("db-change")
+            .into_iter()
+            .filter(|event| event["table"] == "branch_conflict_episodes")
+            .count()
+    };
+    let before = announced();
+    for _ in 0..5 {
+        let reads: Vec<_> = (0..4)
+            .map(|_| {
+                let (orch, db) = (orch.clone(), h.db.clone());
+                cairn_common::task::spawn(
+                    async move { wake::observe(&orch, &db, observation()).await },
+                )
+            })
+            .collect();
+        for read in reads {
+            read.await.unwrap().unwrap();
+        }
+    }
+    let transient =
+        h.db.query_opt_i64("SELECT COUNT(*) FROM episode_writes", ())
+            .await
+            .unwrap();
+    assert_eq!(
+        (transient, announced() - before),
+        (Some(0), 0),
+        "(in-between writes, announcements) from repeated reads of one unchanged episode"
+    );
+    assert_eq!(
+        wake::owner_notice(&h.db, "proj-1", BRANCH).await.unwrap(),
+        Some(settled)
+    );
+}
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
 async fn conflict_episode_close_retires_queued_notice_and_rejects_late_enqueue() {
     use crate::orchestrator::attention_push::{pending_deliverable_live, Boundary};
     use crate::orchestrator::conflict_wake as wake;

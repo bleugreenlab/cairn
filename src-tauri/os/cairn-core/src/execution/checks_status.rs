@@ -909,6 +909,10 @@ pub enum GateLane {
     NoVerdict(String),
 }
 
+pub fn is_gate_policy(policy: &str) -> bool {
+    policy == CheckPolicy::Gate.as_str()
+}
+
 pub fn gate_lane(lane: &NodeCheckStatus) -> GateLane {
     match lane_existence(lane, WaveCadence::default()) {
         None => GateLane::Clear,
@@ -923,7 +927,7 @@ pub fn submitted_gate_refusals(lanes: &[NodeCheckStatus], head: &str) -> Vec<Str
     let head = &head[..head.len().min(12)];
     lanes
         .iter()
-        .filter(|lane| lane.policy == "gate")
+        .filter(|lane| is_gate_policy(&lane.policy))
         .filter_map(|lane| {
             let name = &lane.name;
             match gate_lane(lane) {
@@ -6069,7 +6073,7 @@ pub(crate) mod complete_input_projection_tests {
                 )
             })
             .collect();
-        let board = CheckStatusBoard::for_review_wave(&plans, || {});
+        let board = CheckStatusBoard::for_review_wave(&plans, |_| {});
         let published = f.orch.write_wave_boards.publish("job-a", &board);
         let fmt = board.for_lane(0);
         let lint = board.for_lane(1);

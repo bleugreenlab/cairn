@@ -3,7 +3,7 @@ use super::merge::{
     unsettled_approval_refusal, BaseMergeGate,
 };
 use cairn_core::execution::checks_status::{
-    gate_lane, landing_check_read, GateLane, LandingCheckRead, NodeCheckStatus,
+    gate_lane, is_gate_policy, landing_check_read, GateLane, LandingCheckRead, NodeCheckStatus,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::context::resolve_merge_mr_context_for_job;
@@ -19,7 +19,7 @@ pub struct LandingReadiness {
     pub mergeable: bool,
     pub refusals: Vec<String>,
     pub notes: Vec<String>,
-    pub settling: bool,
+    pub recheck_in_ms: Option<i64>,
     pub scope: Option<ReadinessScope>,
 }
 
@@ -40,6 +40,8 @@ enum RefusalSource {
     Conflicts,
     GateChecks,
 }
+
+const SOONEST_RECHECK_MS: i64 = 1_000;
 
 const SOURCES: [RefusalSource; 6] = [
     RefusalSource::PullRequest,
@@ -62,6 +64,7 @@ struct PullRequestFacts {
     is_draft: bool,
     mergeable: MergeableState,
     unknown_reason: Option<String>,
+    snapshot_expires_in_ms: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -96,8 +99,16 @@ fn assess(inputs: &ReadinessInputs) -> LandingReadiness {
         mergeable: refusals.is_empty(),
         refusals,
         notes,
-        settling: inputs.landing.is_some()
-            && inputs.pull_request.mergeable == MergeableState::Unknown,
+        // WHY: nothing announces GitHub settling mergeability; a read past the snapshot's expiry
+        // finds it, and an earlier one is answered from the same snapshot.
+        recheck_in_ms: (inputs.landing.is_some()
+            && inputs.pull_request.mergeable == MergeableState::Unknown)
+            .then(|| {
+                inputs
+                    .pull_request
+                    .snapshot_expires_in_ms
+                    .max(SOONEST_RECHECK_MS)
+            }),
         scope: None,
     }
 }
@@ -207,7 +218,7 @@ fn gate_check_findings(
             "The check ledger could not be read; landing runs the gate checks at merge".to_string(),
         )),
         Some(lanes) => {
-            for lane in lanes.iter().filter(|lane| lane.policy == "gate") {
+            for lane in lanes.iter().filter(|lane| is_gate_policy(&lane.policy)) {
                 let name = &lane.name;
                 findings.extend(match gate_lane(lane) {
                     GateLane::Clear => None,
@@ -274,6 +285,9 @@ pub async fn landing_readiness(
         is_draft: snapshot.cache.is_draft,
         mergeable: snapshot.cache.mergeable.clone(),
         unknown_reason: snapshot.mergeability_unknown_reason(),
+        snapshot_expires_in_ms: snapshot.expires_at.map_or(0, |expires_at| {
+            expires_at * 1_000 - chrono::Utc::now().timestamp_millis()
+        }),
     };
     if pull_request.state != PrState::Open {
         return Ok(LandingReadiness {
@@ -374,6 +388,7 @@ mod tests {
                 is_draft: false,
                 mergeable: MergeableState::Mergeable,
                 unknown_reason: None,
+                snapshot_expires_in_ms: 15_000,
             },
             landing: Some(LandingFacts {
                 held: Ok(()),
@@ -400,24 +415,26 @@ mod tests {
                 mergeable: true,
                 refusals: Vec::new(),
                 notes: Vec::new(),
-                settling: false,
+                recheck_in_ms: None,
                 scope: None,
             }
         );
     }
 
     #[test]
-    fn unknown_mergeability_refuses_and_is_settling() {
+    fn unknown_mergeability_refuses_and_is_read_again_when_its_snapshot_expires() {
         let mut inputs = open_with(Vec::new());
         inputs.pull_request.mergeable = MergeableState::Unknown;
         let readiness = assess(&inputs);
         assert!(!readiness.mergeable);
-        assert!(readiness.settling);
+        assert_eq!(readiness.recheck_in_ms, Some(15_000));
         assert_eq!(
             readiness.refusals,
             vec!["Whether this branch merges cleanly is not known yet".to_string()]
         );
-        assert!(!assess(&open_with(Vec::new())).settling);
+        assert_eq!(assess(&open_with(Vec::new())).recheck_in_ms, None);
+        inputs.pull_request.snapshot_expires_in_ms = -4;
+        assert_eq!(assess(&inputs).recheck_in_ms, Some(SOONEST_RECHECK_MS));
         inputs.pull_request.unknown_reason = Some("provider heads differ: x".into());
         assert_eq!(
             assess(&inputs).refusals,
@@ -603,6 +620,7 @@ mod tests {
                 is_draft: false,
                 mergeable: MergeableState::Unknown,
                 unknown_reason: None,
+                snapshot_expires_in_ms: 15_000,
             },
             landing: None,
         });

@@ -207,15 +207,14 @@ async fn observe_inner(
                 DeliveryUrgency::Steer,
             ) {
                 Ok(crate::messages::delivery::NudgeOutcome::Refused(refusal)) => {
-                    mark(db, &id, "undeliverable", Some(refusal.describe())).await?
+                    mark(db, &id, "undeliverable", Some(refusal.describe())).await
                 }
                 Ok(crate::messages::delivery::NudgeOutcome::Declined(reason)) => {
-                    mark(db, &id, "queued", Some(&reason)).await?
+                    mark(db, &id, "queued", Some(&reason)).await
                 }
-                Err(error) => mark(db, &id, "queued", Some(&error)).await?,
-                _ => {}
+                Err(error) => mark(db, &id, "queued", Some(&error)).await,
+                Ok(_) => mark(db, &id, "queued", None).await,
             }
-            Ok(())
         }
         Err(error) => mark(db, &id, "pending", Some(&error)).await,
     }
@@ -455,30 +454,68 @@ pub(super) async fn enqueue_episode(
 ) -> Result<Option<bool>, String> {
     let run = crate::messages::delivery::latest_run_for_job_async(db, owner).await?;
     db.write({
-        let (id, owner, note, key) = (episode_id.to_string(), owner.to_string(), note.to_string(), key.to_string());
+        let (id, owner, note, key) = (
+            episode_id.to_string(),
+            owner.to_string(),
+            note.to_string(),
+            key.to_string(),
+        );
         move |conn| {
-            let (id, owner, note, key, run) = (id.clone(), owner.clone(), note.clone(), key.clone(), run.clone());
+            let (id, owner, note, key, run) = (
+                id.clone(),
+                owner.clone(),
+                note.clone(),
+                key.clone(),
+                run.clone(),
+            );
             Box::pin(async move {
-                let mut rows = conn.query(
-                    "SELECT id FROM branch_conflict_episodes WHERE id=?1 AND owner_job_id=?2
+                let mut rows = conn
+                    .query(
+                        "SELECT id FROM branch_conflict_episodes WHERE id=?1 AND owner_job_id=?2
                      AND message_key=?3 AND closed_at IS NULL",
-                    params![id.as_str(), owner.as_str(), key.as_str()],
-                ).await?;
-                if rows.next().await?.is_none() { return Ok(None) }
+                        params![id.as_str(), owner.as_str(), key.as_str()],
+                    )
+                    .await?;
+                if rows.next().await?.is_none() {
+                    return Ok(None);
+                }
                 drop(rows);
-                let (_, _, inserted) = crate::messages::delivery::insert_system_direct_push_once_conn(
-                    conn, &owner, run.as_deref(), &note, DeliveryUrgency::Steer, &key,
-                ).await?;
-                conn.execute(
-                    "UPDATE branch_conflict_episodes SET delivery=CASE WHEN EXISTS
-                     (SELECT 1 FROM attention_pushes WHERE key=?2 AND delivered_event_id IS NOT NULL)
-                     THEN 'delivered' ELSE 'queued' END, reason=NULL WHERE id=?1",
-                    params![id.as_str(), system_direct_once_push_key(&key)],
-                ).await?;
+                let (_, _, inserted) =
+                    crate::messages::delivery::insert_system_direct_push_once_conn(
+                        conn,
+                        &owner,
+                        run.as_deref(),
+                        &note,
+                        DeliveryUrgency::Steer,
+                        &key,
+                    )
+                    .await?;
+                let push = system_direct_once_push_key(&key);
+                let consumed = conn
+                    .execute(
+                        "UPDATE branch_conflict_episodes SET delivery='delivered', reason=NULL
+                     WHERE id=?1 AND EXISTS (SELECT 1 FROM attention_pushes
+                       WHERE key=?2 AND delivered_event_id IS NOT NULL)",
+                        params![id.as_str(), push],
+                    )
+                    .await?;
+                // WHY: every read of a conflicted pull request lands here, and an overlapping read
+                // announces any difference it sees, so a notice already queued or refused keeps its
+                // recorded outcome until the nudge settles the next one.
+                if consumed == 0 {
+                    conn.execute(
+                        "UPDATE branch_conflict_episodes SET delivery='queued', reason=NULL
+                         WHERE id=?1 AND delivery='pending'",
+                        params![id.as_str()],
+                    )
+                    .await?;
+                }
                 Ok(Some(inserted))
             })
         }
-    }).await.map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 async fn close_episode_conn(

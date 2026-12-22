@@ -879,12 +879,14 @@ pub fn check_result_cache_db_change(
     action: &str,
     job_id: Option<&str>,
     project_id: Option<&str>,
+    gates_moved: bool,
 ) -> Value {
     json!({
         "table": "check_result_cache",
         "action": action,
         "jobId": job_id,
         "projectId": project_id,
+        "gatesMoved": gates_moved,
     })
 }
 
@@ -1296,13 +1298,15 @@ mod tests {
 
     #[test]
     fn check_result_cache_builder_names_whose_results_moved() {
-        let job = check_result_cache_db_change("update", Some("job-1"), None);
+        let job = check_result_cache_db_change("update", Some("job-1"), None, false);
         assert_eq!(job["table"], "check_result_cache");
         assert_eq!(job["action"], "update");
         assert_eq!(job["jobId"], "job-1");
         assert!(job["projectId"].is_null());
+        assert_eq!(job["gatesMoved"], false);
 
-        let project = check_result_cache_db_change("update", None, Some("project-1"));
+        let project = check_result_cache_db_change("update", None, Some("project-1"), true);
+        assert_eq!(project["gatesMoved"], true);
         assert!(project["jobId"].is_null());
         assert_eq!(project["projectId"], "project-1");
     }

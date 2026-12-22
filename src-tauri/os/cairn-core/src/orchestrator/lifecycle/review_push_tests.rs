@@ -2448,11 +2448,31 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
         config_error: None,
         memory_class: Default::default(),
     };
-    let board = crate::execution::checks_turn_end::review_wave_board(
-        &orch,
-        "j-prod",
-        &[(plan, "input".to_string())],
+    let checks: std::collections::HashMap<
+        String,
+        crate::config::project_settings::CheckCommand,
+    > = serde_yaml::from_str(
+        "{rust-tests: {command: 'true', policy: advisory}, api: {command: 'true', policy: gate}}",
+    )
+    .unwrap();
+    let plans: Vec<_> = ["rust-tests", "api", "undeclared"]
+        .into_iter()
+        .map(|name| {
+            let plan = crate::execution::selection::CheckPlan {
+                name: name.into(),
+                ..plan.clone()
+            };
+            (plan, "input".to_string())
+        })
+        .collect();
+    let gates = crate::execution::checks_turn_end::GateLanes::of(&plans, &checks);
+    assert_eq!(
+        [&[][..], &[0], &[1], &[2], &[0, 1]].map(|recorded| gates.any_of(recorded)),
+        [false, false, true, true, true],
+        "a recorded group moves a gate by its members; a lane no contract declares counts as one"
     );
+    let board =
+        crate::execution::checks_turn_end::review_wave_board(&orch, "j-prod", &plans, &gates);
     let check_changes = || {
         sink.events
             .lock()
@@ -2461,18 +2481,29 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
             .filter(|(event, payload)| {
                 event == "db-change" && payload["table"] == "check_result_cache"
             })
-            .map(|(_, payload)| payload["jobId"].clone())
+            .map(|(_, payload)| {
+                assert_eq!(payload["jobId"], "j-prod");
+                payload["gatesMoved"].as_bool().unwrap()
+            })
             .collect::<Vec<_>>()
     };
 
     board.transition(0, "running", None);
-    assert_eq!(check_changes().len(), 1, "a member starting is announced");
+    assert_eq!(
+        check_changes(),
+        [true],
+        "a wave's first frame has no announced standing to compare with"
+    );
     board.transition(0, "finished", Some("finished in 2s (exit 0)".into()));
     assert_eq!(
         check_changes(),
-        vec![serde_json::json!("j-prod"); 2],
-        "a member finishing is announced, for its own job"
+        [true, false],
+        "an advisory member finishing is announced, and moves no gate"
     );
+    board.transition(1, "running", None);
+    board.transition(0, "passed", None);
+    board.transition(1, "passed", None);
+    assert_eq!(check_changes(), [true, false, true, false, true]);
 }
 
 #[tokio::test]

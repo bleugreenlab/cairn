@@ -874,7 +874,7 @@ fn lane_status_board_keeps_each_requests_runner_and_recording_its_own() {
         .into_iter()
         .map(|name| (plan(name, "true"), "input".into()))
         .collect::<Vec<_>>();
-    let board = CheckStatusBoard::for_review_wave(&plans, || {});
+    let board = CheckStatusBoard::for_review_wave(&plans, |_| {});
     let linux = board.for_lane(0);
     let mac = board.for_lane(1);
     board.for_lane(2);
@@ -920,7 +920,7 @@ fn a_queued_lane_renders_its_own_requests_hold_cause() {
         .into_iter()
         .map(|name| (plan(name, "true"), "input".into()))
         .collect::<Vec<_>>();
-    let board = CheckStatusBoard::for_review_wave(&plans, || {});
+    let board = CheckStatusBoard::for_review_wave(&plans, |_| {});
     let busy = board.for_lane(0);
     let held = board.for_lane(1);
     busy.show_phase(CheckPhaseStatus {
@@ -4364,7 +4364,7 @@ fn write_checks_pinned_to_different_machines_are_separate_requests() {
         sealed_workspace_check: None,
         cell_env: Vec::new(),
         tool_use_id: "tool".into(),
-        board: CheckStatusBoard::for_review_wave(&keyed, || {}),
+        board: CheckStatusBoard::for_review_wave(&keyed, |_| {}),
         seat: cairn_fleet::seat::CheckSeat::Ordinary,
     };
     let at = LaneAt {

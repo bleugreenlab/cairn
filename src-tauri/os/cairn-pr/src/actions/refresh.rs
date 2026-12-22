@@ -972,7 +972,8 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
 
     let cache = PrCache {
         id: mr_id.clone(),
-        job_id: None,
+        job_id: Some(mr_context.job_id.clone()),
+        project_id: Some(mr_context.project_id.clone()),
         pr_number: Some(pr_number),
         pr_url: pr_url.clone(),
         title: pr_details.title.clone(),
@@ -1299,6 +1300,7 @@ async fn refresh_unbound_pr_for_job(
         cache: PrCache {
             id: mr_id,
             job_id: Some(job_id.to_string()),
+            project_id: Some(mr_context.project_id.clone()),
             pr_number: None,
             pr_url: String::new(),
             title,
@@ -3538,6 +3540,7 @@ mod tests {
         let settled = PrCache {
             id: "mr".into(),
             job_id: None,
+            project_id: None,
             pr_number: Some(1),
             pr_url: String::new(),
             title: None,

@@ -230,7 +230,7 @@ mod publication_requirement_tests {
 
 const PR_COLUMNS: &str = "id, job_id, github_pr_number, github_pr_url, title, body, github_state,
     status, github_review, github_mergeable, additions, deletions, checks_status, checks_json,
-    github_fetched_at, updated_at, source_branch, target_branch, is_local";
+    github_fetched_at, updated_at, source_branch, target_branch, is_local, project_id";
 
 fn pr_cache_from_row(row: &cairn_db::turso::Row) -> DbResult<PrCache> {
     let checks: Vec<Check> = row
@@ -245,6 +245,7 @@ fn pr_cache_from_row(row: &cairn_db::turso::Row) -> DbResult<PrCache> {
     Ok(PrCache {
         id: row.text(0)?,
         job_id: row.opt_text(1)?,
+        project_id: Some(row.text(19)?),
         pr_number,
         pr_url: row.opt_text(3)?.unwrap_or_default(),
         title: row.opt_text(4)?,
@@ -322,21 +323,21 @@ async fn pr_cache_for_job(db: &LocalDb, job_id: &str) -> Result<Option<PrCache>,
     let job_id = job_id.to_string();
     let row = db
         .query_opt(
-            format!(
-                "SELECT {PR_COLUMNS}, project_id FROM merge_requests WHERE job_id = ?1 LIMIT 1"
-            ),
+            format!("SELECT {PR_COLUMNS} FROM merge_requests WHERE job_id = ?1 LIMIT 1"),
             params![job_id.as_str()],
-            |row| Ok((pr_cache_from_row(row)?, row.text(19)?)),
+            pr_cache_from_row,
         )
         .await
         .map_err(|e| format!("Failed to load PR details: {e}"))?;
-    let Some((mut cache, project_id)) = row else {
+    let Some(mut cache) = row else {
         return Ok(None);
     };
     if matches!(cache.state, PrState::Open | PrState::Unpublished) {
-        if let Some(branch) = cache.source_branch.as_deref() {
+        if let (Some(project_id), Some(branch)) =
+            (cache.project_id.as_deref(), cache.source_branch.as_deref())
+        {
             cache.conflict_wake =
-                crate::orchestrator::conflict_wake::status(db, &project_id, branch).await?;
+                crate::orchestrator::conflict_wake::status(db, project_id, branch).await?;
         }
     }
     Ok(Some(cache))

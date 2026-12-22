@@ -1097,7 +1097,7 @@ impl WriteChecksInFlightGuard {
         orch.begin_write_checks(job_id);
         let _ = orch.services.emitter.emit(
             "db-change",
-            crate::notify::check_result_cache_db_change("update", Some(job_id), None),
+            crate::notify::check_result_cache_db_change("update", Some(job_id), None, true),
         );
         Self {
             orch: orch.clone(),
@@ -1111,7 +1111,7 @@ impl Drop for WriteChecksInFlightGuard {
         self.orch.end_write_checks(&self.job_id);
         let _ = self.orch.services.emitter.emit(
             "db-change",
-            crate::notify::check_result_cache_db_change("update", Some(&self.job_id), None),
+            crate::notify::check_result_cache_db_change("update", Some(&self.job_id), None, true),
         );
     }
 }
@@ -2154,6 +2154,7 @@ pub(super) async fn drive_write_wave(
             "update",
             Some(run_context.job_id.as_str()),
             Some(run_context.project_id.as_str()),
+            true,
         ),
     );
 
@@ -2566,6 +2567,7 @@ async fn fold_fixer_delta(
             "invalidate",
             Some(fold.run_context.job_id.as_str()),
             None,
+            true,
         ),
     );
     Ok(published)

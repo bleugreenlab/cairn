@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub struct PrCache {
     pub id: String,
     pub job_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub pr_number: Option<i32>,
     pub pr_url: String,
     pub title: Option<String>,

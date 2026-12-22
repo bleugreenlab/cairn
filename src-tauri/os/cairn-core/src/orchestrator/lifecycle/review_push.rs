@@ -76,7 +76,7 @@ pub(crate) async fn record_bounded_rearm_lookup_failure(
     .map_err(|error| error.to_string())?;
     let _ = orch.services.emitter.emit(
         "db-change",
-        crate::notify::check_result_cache_db_change("update", Some(job_id), None),
+        crate::notify::check_result_cache_db_change("update", Some(job_id), None, true),
     );
     Ok(())
 }
