@@ -148,6 +148,8 @@ fn atomic_stop_report(
     commit: Option<CommitReport>,
 ) -> String {
     let stopped_at = failure.index;
+    let mut applied = applied;
+    let unsettled = withdraw_uncommitted(changes, &[], &mut applied, &failure);
     let mut failures = vec![failure];
     report_unreported_items(
         changes,
@@ -157,7 +159,71 @@ fn atomic_stop_report(
             "Not attempted: item {stopped_at} failed and this write is atomic, so it stopped there."
         ),
     );
-    change_report_json(applied, failures, commit, true)
+    failures.retain(|failure| {
+        failure.index == stopped_at || !unsettled.iter().any(|item| item.index == failure.index)
+    });
+    let partial_success = !applied.is_empty();
+    let mut report = empty_change_report(applied, failures, commit, partial_success, true);
+    report.unsettled = unsettled;
+    serde_json::to_string(&report)
+        .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"))
+}
+
+fn withdraw_uncommitted(
+    changes: &[cairn_core::internal::callback::types::ChangeItem],
+    scratch_indices: &[usize],
+    applied: &mut Vec<AppliedChange>,
+    failure: &ChangeFailure,
+) -> Vec<types::UnsettledChange> {
+    use cairn_core::internal::callback::delivery::ItemState;
+    // WHY: an absolute-path target is written to disk as it is interpreted, so it outlives a
+    // commit that never lands.
+    let on_branch = |index: usize, target: &str| {
+        matches!(
+            target_family(&changes[index].target),
+            Ok(TargetFamily::File)
+        ) && !scratch_indices.contains(&index)
+            && !target
+                .strip_prefix("file:")
+                .is_some_and(|path| std::path::Path::new(path).is_absolute())
+    };
+    let mut withdrawn: std::collections::BTreeSet<usize> = (0..failure.index)
+        .filter(|index| on_branch(*index, &changes[*index].target))
+        .filter(|index| !applied.iter().any(|change| change.index == *index))
+        .collect();
+    applied.retain(|change| {
+        let discarded = on_branch(change.index, &change.target);
+        if discarded {
+            withdrawn.insert(change.index);
+        }
+        !discarded
+    });
+    withdrawn.remove(&failure.index);
+
+    if let Some(delivery) = cairn_core::internal::callback::delivery::current_delivery() {
+        for &index in &withdrawn {
+            delivery.note_item(index, ItemState::NotApplied);
+        }
+        delivery.note_item(failure.index, ItemState::Failed);
+    }
+    withdrawn
+        .into_iter()
+        .map(|index| {
+            let item = &changes[index];
+            let (target, mode) = types::resource_origin(item)
+                .unwrap_or((item.target.as_str(), mode_name(item.mode)));
+            types::UnsettledChange {
+                index,
+                target: target.to_string(),
+                mode: mode.to_string(),
+                state: ItemState::NotApplied,
+                note: format!(
+                    "not applied: item {} failed before this write's file changes were committed, so this edit was discarded",
+                    failure.index
+                ),
+            }
+        })
+        .collect()
 }
 
 fn validation_failure_report(
@@ -2490,6 +2556,7 @@ async fn handle_write_attempt(
         }
         let mut applied: Vec<AppliedChange> = Vec::new();
         let mut failures: Vec<ChangeFailure> = Vec::new();
+        let mut uncommitted: Vec<types::UnsettledChange> = Vec::new();
         let mut commit: Option<CommitReport> = None;
         let mut affected_paths: Vec<String> = Vec::new();
         let mut recorded_changes = Vec::new();
@@ -3171,9 +3238,6 @@ async fn handle_write_attempt(
                         failure,
                         commit: failure_commit,
                     } = *failure;
-                    if revert_commit.is_some() {
-                        applied.retain(|change| change.index != failure.index);
-                    }
                     if atomic {
                         return settle_claim(
                             &mut resource_progress,
@@ -3181,10 +3245,18 @@ async fn handle_write_attempt(
                         )
                         .await;
                     }
-                    if revert_commit.is_some() {
-                        applied.clear();
-                    } else if let Some(failure_commit) = failure_commit {
-                        commit = Some(failure_commit);
+                    uncommitted = withdraw_uncommitted(
+                        &payload.changes,
+                        &scratch_indices,
+                        &mut applied,
+                        &failure,
+                    );
+                    uncommitted
+                        .retain(|item| !failures.iter().any(|failure| failure.index == item.index));
+                    if revert_commit.is_none() {
+                        if let Some(failure_commit) = failure_commit {
+                            commit = Some(failure_commit);
+                        }
                     }
                     failures.push(failure);
                 }
@@ -3449,6 +3521,7 @@ async fn handle_write_attempt(
             };
 
             let mut report = empty_change_report(applied, failures, commit, false, atomic);
+            report.unsettled = uncommitted;
             report.partial_success = !report.applied.is_empty() && !report.failures.is_empty();
             if report.commit.is_some() {
                 report.advance_pending = prepared_write
@@ -4296,6 +4369,36 @@ mod change_preview_tests {
         assert!(!errors.is_empty());
         let invalid = parse(&validation_failure_report(&request, &errors));
         assert_eq!(indices(&invalid), [0, 1]);
+    }
+
+    #[test]
+    fn a_failed_write_withdraws_branch_edits_and_keeps_what_reached_disk() {
+        let changes = vec![
+            content_item("file:/abs/kept.txt", ChangeMode::Create, "kept"),
+            content_item("file:dropped.txt", ChangeMode::Create, "dropped"),
+            content_item("file:scratch.txt", ChangeMode::Create, "scratch"),
+            create_item("cairn://mcp", serde_json::json!({ "name": "a" })),
+        ];
+        let mut applied: Vec<AppliedChange> = changes[..3]
+            .iter()
+            .enumerate()
+            .map(|(index, item)| AppliedChange {
+                index,
+                target: item.target.clone(),
+                mode: "create".to_string(),
+                kind: "file".to_string(),
+                summary: String::new(),
+                data: None,
+            })
+            .collect();
+        let IndexedFailure { failure, .. } = *build_failure(3, &changes[3], "boom");
+
+        let withdrawn = withdraw_uncommitted(&changes, &[2], &mut applied, &failure);
+        let kept: Vec<usize> = applied.iter().map(|change| change.index).collect();
+        assert_eq!(kept, [0, 2]);
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].index, 1);
+        assert_eq!(withdrawn[0].target, "file:dropped.txt");
     }
 
     #[test]

@@ -2739,6 +2739,136 @@ async fn change_atomic_true_preserves_file_group_fail_fast() {
     assert_eq!(repo.read("good.rs"), "old good\n");
 }
 
+fn assert_discarded(report: &serde_json::Value, index: u64, failed: u64) {
+    assert!(
+        !indices(report, "applied").contains(&index),
+        "a discarded edit is never applied: {report}"
+    );
+    assert_eq!(
+        unsettled_note(report, index),
+        format!(
+            "not_applied: not applied: item {failed} failed before this write's file changes were committed, so this edit was discarded"
+        ),
+        "{report}"
+    );
+}
+
+#[tokio::test]
+async fn an_atomic_mixed_write_reports_its_discarded_file_edit_as_not_applied() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    let payload = json!({
+        "atomic": true,
+        "commit_msg": "never committed",
+        "changes": [
+            { "target": "file:discarded.txt", "mode": "create", "payload": { "content": "gone\n" } },
+            { "target": "cairn://p/chg/messages", "mode": "append", "payload": { "content": "item-0" } },
+            { "target": "cairn://p/missing/messages", "mode": "append", "payload": { "content": "item-1" } },
+            { "target": "file:unreached.txt", "mode": "create", "payload": { "content": "never\n" } }
+        ]
+    });
+    let request = guarded_request(&repo, "tool-atomic-discard", &payload).await;
+    let head = repo.branch_head();
+
+    let raw = handle_write(&repo.orch, &request).await;
+    let report = parse_report(&raw);
+    assert_eq!(indices(&report, "applied"), vec![1], "{report}");
+    assert_eq!(indices(&report, "failures"), vec![2, 3], "{report}");
+    assert_discarded(&report, 0, 2);
+    assert!(
+        report["failures"][1]["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("Not attempted: item 2 failed")),
+        "{report}"
+    );
+    assert_eq!(report["partial_success"], true, "{report}");
+    assert!(report.get("commit").is_none(), "{report}");
+    let shown = cairn_common::delivery::change_result_text(&raw);
+    assert!(
+        shown
+            .text
+            .contains("[0] file:discarded.txt create (prepared but not applied)"),
+        "{}",
+        shown.text
+    );
+
+    assert_eq!(repo.branch_head(), head, "nothing was committed");
+    assert!(!repo.logical_exists("discarded.txt"));
+    assert_eq!(item_counts(&repo).await, vec![1, 0, 0]);
+
+    let replayed = replay_within(&repo, &request).await;
+    assert!(replayed.get("replayed").is_some(), "{replayed}");
+    assert_eq!(indices(&replayed, "applied"), vec![1], "{replayed}");
+    assert_discarded(&replayed, 0, 2);
+}
+
+#[tokio::test]
+async fn an_atomic_file_write_reports_every_edit_before_the_failure_as_discarded() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    seed_bad_good_files(&repo);
+    let good = json!({
+        "target": "file:good.rs", "mode": "patch",
+        "payload": { "old_string": "old good", "new_string": "new good" }
+    });
+    let failing = [
+        json!({
+            "target": "file:bad.rs", "mode": "patch",
+            "payload": { "old_string": "no such anchor", "new_string": "never" }
+        }),
+        json!({
+            "target": "file:", "mode": "rename",
+            "payload": { "old_name": "no_such_symbol", "new_name": "renamed" }
+        }),
+    ];
+    for failing in failing {
+        let report = repo
+            .change_report(json!({
+                "atomic": true,
+                "preview": false,
+                "commit_msg": "never committed",
+                "changes": [good, failing]
+            }))
+            .await;
+        assert!(indices(&report, "applied").is_empty(), "{report}");
+        assert_eq!(indices(&report, "failures"), vec![1], "{report}");
+        assert_discarded(&report, 0, 1);
+        assert!(report.get("commit").is_none(), "{report}");
+        assert_eq!(repo.read("good.rs"), "old good\n");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_commit_reports_every_file_edit_as_not_applied() {
+    let Some(repo) = ChangeTestRepo::try_new().await else {
+        eprintln!("skipping: jj not resolvable");
+        return;
+    };
+    for (n, atomic) in [false, true].into_iter().enumerate() {
+        let report = repo
+            .change_report(json!({
+                "atomic": atomic,
+                "commit_msg": "resolve conflict",
+                "changes": [
+                    { "target": "file:marked.rs", "mode": "create", "payload": { "content": MARKER_BODY } },
+                    { "target": "file:sibling.rs", "mode": "create", "payload": { "content": "fn sibling() {}\n" } },
+                    { "target": "cairn://p/chg/messages", "mode": "append", "payload": { "content": format!("item-{n}") } }
+                ]
+            }))
+            .await;
+        assert_eq!(indices(&report, "applied"), vec![2], "{report}");
+        assert_eq!(indices(&report, "failures"), vec![0], "{report}");
+        assert_discarded(&report, 1, 0);
+        assert_eq!(report["commit"]["status"], "failed", "{report}");
+        assert!(!repo.logical_exists("sibling.rs"));
+    }
+    assert_eq!(item_counts(&repo).await, vec![1, 1, 0]);
+}
+
 #[tokio::test]
 async fn change_patches_file_with_codex_patch_envelope() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
