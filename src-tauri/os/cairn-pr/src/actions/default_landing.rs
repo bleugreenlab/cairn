@@ -352,7 +352,7 @@ impl LandingWorld for GatedLanding<'_> {
             return Execution::BoundStateChanged {
                 observed: serde_json::json!({
                     "sourceOid": cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, source),
-                    "targetOid": cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target),
+                    "targetOid": landing_base_commit(store, &self.merge_context).ok().flatten(),
                     "moved": moved,
                 }),
             };

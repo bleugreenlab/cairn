@@ -1738,6 +1738,21 @@ async fn a_handed_off_wave_declines_a_carry_that_leaves_its_patch_unchanged() {
         .is_none(),
         "an unrelated integration branch is ineligible even when it points at the same tip"
     );
+
+    h.db.execute("UPDATE jobs SET base_branch=NULL WHERE id=?1", (JOB,))
+        .await
+        .unwrap();
+    h.set_bookmark("main", &judged.base_commit);
+    super::testing::git(&h.repo, &["remote", "add", "origin", "/fixture/origin"]);
+    super::testing::git(&h.repo, &["update-ref", "refs/remotes/origin/main", &onto]);
+    cairn_core_base::jj::import_git_with_remote_authority(&h.jj, &h.store, "main").unwrap();
+    assert_eq!(h.tip("main"), judged.base_commit, "the local default lags");
+    let behind = crate::orchestrator::session::capture_launch_branch(
+        &h.orch, &h.db, "proj-1", &h.repo, JOB, BRANCH, None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(behind.base, onto, "the launch forks from main@origin");
 }
 
 #[tokio::test(flavor = "multi_thread")]

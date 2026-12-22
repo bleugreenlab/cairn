@@ -11695,10 +11695,44 @@ mod tests {
             .unwrap();
         assert_eq!(checked().await.as_deref(), Some(moved.as_str()));
         assert_eq!(
-            resume(winner_turn).await,
+            resume(winner_turn.clone()).await,
             None,
             "the next continuation after delivery hears nothing"
         );
+
+        set_written(Some(moved.clone())).await;
+        let older = compose(written.clone()).await;
+        assert!(!older.contains(WARNING), "the base is older: {older}");
+        line_naming(&older, &written);
+
+        git(
+            project.path(),
+            &["remote", "add", "origin", "/fixture/origin"],
+        );
+        git(
+            project.path(),
+            &["update-ref", "refs/remotes/origin/main", &moved],
+        );
+        git(project.path(), &["update-ref", "refs/heads/main", &written]);
+        cairn_core_base::jj::import_git_with_remote_authority(&jj, &store, "main").unwrap();
+        assert_eq!(
+            cairn_core_base::jj::bookmark_commit(&jj, &store, "main").as_deref(),
+            Some(written.as_str()),
+            "the premise: the local default lags origin"
+        );
+        assert_eq!(
+            super::super::stale_plan::live_fork_point(&db, "j", &store, OWN_BRANCH)
+                .await
+                .as_deref(),
+            Ok(moved.as_str()),
+            "the launch note measures from main@origin"
+        );
+        set_checked(None).await;
+        let note = resume(winner_turn.clone())
+            .await
+            .expect("an undelivered base gets its evidence");
+        assert!(!note.contains(WARNING), "{note}");
+        assert_eq!(pending(winner_turn).await.as_deref(), Some(moved.as_str()));
     }
     async fn builder_under_a_plan_the_base_moved_under(
         project: &TempDir,

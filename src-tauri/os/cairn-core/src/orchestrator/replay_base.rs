@@ -184,10 +184,12 @@ pub(crate) async fn load_base_candidates_for_job(
 // WHY: `jj log -r <name>` errors on a name that is not there, so the exact-bookmark
 // form is asked first to tell a deleted base from a broken store.
 fn resolve_one(jj: &JjEnv, store: &Path, name: &str) -> Result<Option<String>, String> {
-    match cairn_core_base::jj::bookmark_commit_checked(jj, store, name) {
-        Ok(Some(commit)) => return Ok(Some(commit)),
-        Ok(None) => {}
-        Err(error) => return Err(error),
+    if let Some(commit) = cairn_core_base::jj::base_commit_checked(jj, store, name)? {
+        return Ok(Some(commit));
+    }
+    // WHY: as a revset the bare name is the local bookmark, which may lag origin.
+    if cairn_core_base::jj::declared_origin_authority(store).contains(name) {
+        return Ok(None);
     }
     match cairn_core_base::jj::revset_commit_checked(jj, store, name) {
         Ok(commit) => Ok(commit),
@@ -696,6 +698,32 @@ mod tests {
 
         assert_eq!(resolved.branch, "main");
         assert_eq!(resolved.source, BaseSource::ProjectDefault);
+
+        let project = fx._project.path();
+        git(project, &["remote", "add", "origin", "/fixture/origin"]);
+        cairn_core_base::jj::declare_origin_authority(&fx.store, "main").unwrap();
+        let on_main = BaseCandidates {
+            recorded: Some("main".into()),
+            ..BaseCandidates::default()
+        };
+        resolve_base(&fx.jj, &fx.store, "agent/child", &on_main)
+            .expect_err("the local default never stands in for an unread origin");
+
+        git(
+            project,
+            &["update-ref", "refs/remotes/origin/main", &fx.parent],
+        );
+        cairn_core_base::jj::import_git_with_remote_authority(&fx.jj, &fx.store, "main").unwrap();
+        assert_eq!(
+            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+            Some(fx.main.as_str()),
+            "the premise: the local default lags origin"
+        );
+        let resolved = resolve_base(&fx.jj, &fx.store, "agent/child", &on_main).unwrap();
+        assert_eq!(
+            (resolved.branch.as_str(), resolved.commit),
+            ("main", fx.parent)
+        );
     }
 
     #[test]

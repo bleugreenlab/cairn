@@ -1415,7 +1415,7 @@ pub(crate) async fn capture_launch_branch(
         Some(head) => head.to_string(),
         None => cairn_core_base::jj::bookmark_commit_checked(&jj, &store, branch).ok()??,
     };
-    let tip = cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &base_ref).ok()??;
+    let tip = cairn_core_base::jj::base_commit_checked(&jj, &store, &base_ref).ok()??;
     let fork = cairn_vcs::merge_base(&store, &head, &tip).await.ok()?;
     Some(cairn_core_base::storage::PreparedLaunchBranch {
         branch: branch.to_string(),

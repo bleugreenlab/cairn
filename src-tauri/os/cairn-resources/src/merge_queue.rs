@@ -166,7 +166,9 @@ pub(super) async fn read(orch: &Orchestrator, project: &str, json: bool) -> Resu
         };
         let repo = Path::new(&repo);
         let store = cairn_core_base::jj::project_store_dir(&config_dir, repo);
-        let tip = cairn_core_base::jj::bookmark_commit(&jj, &store, &branch);
+        let tip = cairn_core_base::jj::base_commit_checked(&jj, &store, &branch)
+            .ok()
+            .flatten();
         let enabled = tip.as_deref().is_some_and(|tip| {
             cairn_core::internal::orchestrator::merge_queue::scope::queue_enabled_at(
                 &repo.join(".git"),

@@ -133,6 +133,19 @@ fn render_notice(version: i64, report: &PlannedPathChanges, now: i64) -> String 
     if report.changed_files.is_empty() {
         return format!("Plan v{version} was written against `{commit}`; none of the {named} named files changed since.");
     }
+    if report.range_commit_count == 0 {
+        let files: Vec<String> = report
+            .changed_files
+            .iter()
+            .map(|file| format!("`{}`", file.path))
+            .collect();
+        return format!(
+            "Plan v{version} was written against `{commit}`, which already contains the prepared base `{}`, so nothing landed since the plan. {} of the {named} files it names differ there from what the plan read: {}. Read those files on your branch before building.",
+            short(&report.prepared_start_commit),
+            files.len(),
+            files.join(", "),
+        );
+    }
     let timestamp = report.written_commit.committer_time;
     let date = chrono::DateTime::from_timestamp(timestamp, 0)
         .map(|date| date.format("%Y-%m-%d").to_string())

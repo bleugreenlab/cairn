@@ -93,12 +93,7 @@ pub fn bookmark_landed_in(jj: &JjEnv, store: &Path, src: &str, dst: &str) -> boo
     if src.is_empty() || dst.is_empty() {
         return false;
     }
-    let dst_revset = if declared_origin_authority(store).contains(dst) {
-        format!("remote_bookmarks(exact:{dst:?}, exact:\"origin\")")
-    } else {
-        format!("bookmarks(exact:{dst:?})")
-    };
-    let revset = format!("bookmarks(exact:{src:?}) & ::({dst_revset})");
+    let revset = format!("bookmarks(exact:{src:?}) & ::({})", base_revset(store, dst));
     revset_commit(jj, store, &revset).is_some()
 }
 
@@ -180,6 +175,22 @@ pub fn store_base_revision<'a>(store: &Path, branch: &'a str) -> std::borrow::Co
     } else {
         branch.into()
     }
+}
+
+pub fn base_revset(store: &Path, branch: &str) -> String {
+    if declared_origin_authority(store).contains(branch) {
+        format!("remote_bookmarks(exact:{branch:?}, exact:\"origin\")")
+    } else {
+        format!("bookmarks(exact:{branch:?})")
+    }
+}
+
+pub fn base_commit_checked(
+    jj: &JjEnv,
+    store: &Path,
+    branch: &str,
+) -> Result<Option<String>, String> {
+    revset_commit_checked(jj, store, &base_revset(store, branch))
 }
 
 pub fn default_base_commit(

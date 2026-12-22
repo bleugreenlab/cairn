@@ -2344,7 +2344,7 @@ pub async fn judge_origin_target(
     })
 }
 
-pub(super) fn landing_base_commit(
+pub fn landing_base_commit(
     store: &Store,
     subject: &LandingSubject,
 ) -> Result<Option<String>, String> {

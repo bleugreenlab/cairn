@@ -626,12 +626,7 @@ fn base_branch_commit(
 ) -> Result<String, String> {
     let commit = cairn_core_base::jj::revset_commit_checked(jj, store, revision)?
         .ok_or_else(|| format!("`{revision}` does not name one commit in the store"))?;
-    let base = cairn_core_base::jj::store_base_revision(store, base_branch);
-    let base_revset = if base.as_ref() == base_branch {
-        format!("bookmarks(exact:{base_branch:?})")
-    } else {
-        base.into_owned()
-    };
+    let base_revset = cairn_core_base::jj::base_revset(store, base_branch);
     if !cairn_core_base::jj::revset_descends_from(jj, store, &base_revset, &commit) {
         return Err(format!(
             "{commit} is not in the history of `{base_branch}`; a review mark is a commit of \
@@ -1974,6 +1969,71 @@ mod tests {
         assert_eq!(s.permission_requests().await, 0);
         assert!(s.mode().await.is_none());
         approve_catch_up(&s, &parent_tip).await;
+    }
+
+    #[tokio::test]
+    async fn a_branch_carrying_only_a_lagging_local_default_is_behind_origin() {
+        let Some(bin) = cairn_vcs::jj::testing::jj_bin() else {
+            return;
+        };
+        let s = catch_up_store(&bin, "rebase-lagging-default.db").await;
+        let repo = s._dirs[1].path();
+        let jj = cairn_core_base::jj::environment(&s.orch.jj_binary_path, &s.orch.config_dir);
+        jj.run(
+            &s.store,
+            &[
+                "bookmark",
+                "set",
+                "main",
+                "-r",
+                &s.base,
+                "--allow-backwards",
+                "--ignore-working-copy",
+            ],
+            "leave local main behind",
+        )
+        .unwrap();
+        cairn_core_base::jj::create_bookmark_at(&jj, &s.store, "agent/parent", &s.base).unwrap();
+        cairn_vcs::jj::testing::git(repo, &["remote", "add", "origin", "/fixture/origin"]);
+        cairn_vcs::jj::testing::git(
+            repo,
+            &["update-ref", "refs/remotes/origin/main", &s.main_ahead],
+        );
+        cairn_core_base::jj::import_git_with_remote_authority(&jj, &s.store, "main").unwrap();
+        assert_eq!(
+            cairn_core_base::jj::bookmark_commit(&jj, &s.store, "main").as_deref(),
+            Some(s.base.as_str()),
+            "the premise: the local default lags origin"
+        );
+        let page = || {
+            crate::read_node_rebase(
+                &s.orch,
+                "proj",
+                1,
+                1,
+                "builder",
+                &[],
+                cairn_core::internal::resource_support::paging::ReadLimits::Paged,
+            )
+        };
+
+        let behind = page().await.unwrap();
+        assert!(behind.contains(&s.main_ahead), "{behind}");
+        assert!(!behind.contains("already carries"), "{behind}");
+
+        let queue = crate::merge_queue::read(&s.orch, "proj", true)
+            .await
+            .unwrap();
+        assert!(queue.contains(&s.main_ahead), "{queue}");
+
+        s.db.execute_script("UPDATE jobs SET base_branch='agent/parent' WHERE id='job-1';")
+            .await
+            .unwrap();
+        let stacked = page().await.unwrap();
+        assert!(
+            stacked.contains("already carries `agent/parent`") && stacked.contains(&s.base),
+            "{stacked}"
+        );
     }
 
     #[tokio::test]

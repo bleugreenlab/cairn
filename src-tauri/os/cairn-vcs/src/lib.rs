@@ -1405,6 +1405,18 @@ pub async fn resolve_coordinate(
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
 }
 
+fn authoritative_coordinate<'a>(
+    cached: &repo_cache::CachedStore,
+    repository_path: &Path,
+    coordinate: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if cached.is_origin_authoritative(repository_path, coordinate) {
+        format!("{coordinate}@origin").into()
+    } else {
+        coordinate.into()
+    }
+}
+
 async fn resolve_coordinate_inner(
     cached: &repo_cache::CachedStore,
     repository_path: &Path,
@@ -1427,11 +1439,7 @@ async fn resolve_coordinate_inner(
                 });
         }
     }
-    let coordinate = if cached.is_origin_authoritative(repository_path, coordinate) {
-        std::borrow::Cow::Owned(format!("{coordinate}@origin"))
-    } else {
-        std::borrow::Cow::Borrowed(coordinate)
-    };
+    let coordinate = authoritative_coordinate(cached, repository_path, coordinate);
     let settled = cached.settled_view(repository_path).await?;
     if let Some(answer) = resolve_from_view(&settled.view, &coordinate) {
         return answer.map(|id| id.hex());
@@ -2063,8 +2071,14 @@ async fn merge_base_inner(
     right: &str,
 ) -> Result<MergeBase, CoordinateResolutionError> {
     let repo = store.settled_repo(repository_path).await?;
-    let left_id = resolve_symbol_at(&repo, left)?;
-    let right_id = resolve_symbol_at(&repo, right)?;
+    let resolve = |coordinate| {
+        resolve_symbol_at(
+            &repo,
+            &authoritative_coordinate(store, repository_path, coordinate),
+        )
+    };
+    let left_id = resolve(left)?;
+    let right_id = resolve(right)?;
     let base = best_common_ancestor(repo.as_ref(), &left_id, &right_id)
         .map_err(CoordinateResolutionError::Repository)?
         .ok_or_else(|| CoordinateResolutionError::Absent {

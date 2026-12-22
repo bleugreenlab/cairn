@@ -2461,6 +2461,10 @@ fn unreconciled_origin_store_uses_origin_base_and_protects_local_master() {
             .base,
         remote
     );
+    let bare = rt
+        .block_on(crate::merge_base(&store, "agent/work", "master"))
+        .unwrap();
+    assert_eq!((&bare.base, &bare.right), (&remote, &remote));
     export_git_preserving_checkout(&jj, &store, true, "global export").unwrap();
     assert_eq!(
         git_stdout(proj.path(), &["rev-parse", "refs/heads/agent/work"]),
@@ -2485,6 +2489,10 @@ fn unreconciled_origin_store_uses_origin_base_and_protects_local_master() {
             .unwrap(),
         local
     );
+    let bare = rt
+        .block_on(crate::merge_base(&store, "agent/work", "master"))
+        .unwrap();
+    assert_eq!((bare.base, bare.right), (base, local));
 }
 
 #[test]
