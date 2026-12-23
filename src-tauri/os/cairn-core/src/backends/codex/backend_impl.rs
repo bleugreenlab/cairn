@@ -2224,6 +2224,11 @@ mod tests {
                 change_account
             );
 
+            let old_server = orch
+                .process_state
+                .pooled_attachment("run-pool")
+                .map(|attachment| attachment.server().clone());
+
             let now = chrono::Utc::now().timestamp_millis();
             let wait = Record {
                 id: "writer-wait".into(),
@@ -2238,7 +2243,7 @@ mod tests {
             };
             assert!(durable_suspend::park_for_test(db, &wait).await.unwrap());
             assert!(orch.process_state.transition_to_warm("run-pool"));
-            if change_account {
+            let successor_key = if change_account {
                 let account = orch
                     .add_account(
                         crate::credentials::ApiProvider::OpenAI,
@@ -2251,11 +2256,29 @@ mod tests {
                     .unwrap();
                 db.execute(
                     "UPDATE sessions SET account_id = ?1 WHERE id = 'session-pool'",
-                    (account.id,),
+                    (account.id.clone(),),
                 )
                 .await
                 .unwrap();
                 orch.run_bearers.mark_callback_socket_live();
+                let identity = orch
+                    .resolve_available_routed_account(
+                        RoutedProvider::Codex,
+                        Some("project-pool"),
+                        &account.id,
+                        Some("gpt-5.4"),
+                    )
+                    .unwrap();
+                Some(
+                    crate::backends::AgentBackend::ordinary_placement(
+                        &CodexBackend,
+                        &orch,
+                        Some(&identity),
+                    )
+                    .unwrap()
+                    .server_instance_key
+                    .unwrap(),
+                )
             } else {
                 db.execute(
                     "UPDATE jobs SET model = 'gpt-5.6-sol' WHERE id = 'job-pool'",
@@ -2263,7 +2286,8 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            }
+                None
+            };
 
             let pending_input = "pending-writer-input";
             if change_account {
@@ -2287,47 +2311,111 @@ mod tests {
                 );
                 orch.resolution_responses.lock().unwrap().remove("run-pool");
             }
-            let (refused, observed) = tokio::sync::oneshot::channel();
-            *scripted.writer_refused.lock().unwrap() = Some(refused);
-            scripted
-                .writer_held
-                .store(true, std::sync::atomic::Ordering::Release);
-            let host = orch.clone();
-            let resolved = cairn_common::task::spawn(async move {
-                durable_suspend::resolve(
-                    &host,
-                    &host.db.local,
-                    &wait,
-                    pending_input,
-                    change_account,
-                )
+            if let Some(key) = successor_key.as_deref() {
+                use crate::orchestrator::wakes::{
+                    active_provider_hold, release_holds_on_supply_change,
+                };
+                let owner = old_server.unwrap();
+                assert_ne!(owner.key(), key);
+                durable_suspend::resolve(&orch, db, &wait, pending_input, true)
+                    .await
+                    .expect("account change should settle the wait into an ownership hold");
+                let hold = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(hold) = active_provider_hold(db, "job-pool").await.unwrap() {
+                            let settled = db
+                                .query_opt_i64(
+                                    "SELECT 1 FROM agent_waits w JOIN turns t ON t.id = w.successor_turn_id
+                                     WHERE w.id = 'writer-wait' AND w.state = 'resolved'
+                                       AND w.result_stored_at IS NOT NULL AND t.state = 'cancelled'
+                                       AND t.end_reason = 'launch_refused'",
+                                    (),
+                                )
+                                .await
+                                .unwrap();
+                            if settled == Some(1) {
+                                break hold;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
                 .await
-            });
-            match tokio::time::timeout(Duration::from_secs(10), observed).await {
-                Ok(observed) => observed.unwrap(),
-                Err(_) if resolved.is_finished() => {
-                    panic!(
-                        "wait settled before the writer refusal: {:?}",
-                        resolved.await
-                    );
+                .expect("admission should record a Codex ownership hold");
+                assert_eq!(
+                    hold.subject.as_deref(),
+                    Some(
+                        format!(
+                            "{}thread-fresh/{key}",
+                            super::super::THREAD_OWNERSHIP_HOLD_PREFIX
+                        )
+                        .as_str()
+                    )
+                );
+                assert_ne!(
+                    db.query_opt_text("SELECT status FROM jobs WHERE id = 'job-pool'", ())
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("failed")
+                );
+                assert!(owner.settle_releases(Duration::from_secs(5)));
+                assert!(!owner.is_closed());
+                assert!(!orch.codex_pool.can_place_resume(key, "thread-fresh"));
+                assert_eq!(scripted.servers_started(), 1);
+                let old_requests = scripted.sent_to(0);
+                assert!(old_requests.iter().all(|r| r["method"] != "thread/resume"));
+                assert_eq!(
+                    old_requests
+                        .iter()
+                        .filter(|r| r["method"] == "turn/start")
+                        .count(),
+                    1
+                );
+
+                owner.lose_channel_for_test();
+                assert!(orch.codex_pool.can_place_resume(key, "thread-fresh"));
+                assert_eq!(
+                    release_holds_on_supply_change(&orch, orch.services.clock.now()).await,
+                    1
+                );
+            } else {
+                let (refused, observed) = tokio::sync::oneshot::channel();
+                *scripted.writer_refused.lock().unwrap() = Some(refused);
+                scripted
+                    .writer_held
+                    .store(true, std::sync::atomic::Ordering::Release);
+                let host = orch.clone();
+                let resolved = cairn_common::task::spawn(async move {
+                    durable_suspend::resolve(&host, &host.db.local, &wait, pending_input, false)
+                        .await
+                });
+                match tokio::time::timeout(Duration::from_secs(10), observed).await {
+                    Ok(observed) => observed.unwrap(),
+                    Err(_) if resolved.is_finished() => {
+                        panic!(
+                            "model change settled before the writer refusal: {:?}",
+                            resolved.await
+                        );
+                    }
+                    Err(_) => panic!("replacement should attempt to resume"),
                 }
-                Err(_) => panic!("replacement should attempt to resume"),
+                if let Some(client) = scripted.first_client.lock().unwrap().as_ref() {
+                    assert!(client
+                        .child_handle()
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .try_wait()
+                        .unwrap()
+                        .is_some());
+                }
+                scripted
+                    .writer_held
+                    .store(false, std::sync::atomic::Ordering::Release);
+                resolved.await.unwrap().unwrap();
             }
-            if let Some(client) = scripted.first_client.lock().unwrap().as_ref() {
-                assert!(client
-                    .child_handle()
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .unwrap()
-                    .try_wait()
-                    .unwrap()
-                    .is_some());
-            }
-            scripted
-                .writer_held
-                .store(false, std::sync::atomic::Ordering::Release);
-            resolved.await.unwrap().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
                 let running = db
@@ -2350,12 +2438,30 @@ mod tests {
             }
             assert_eq!(orch.process_state.has_process("run-pool"), Some(false));
             let sent = requests.lock().unwrap().clone();
-            assert!(
-                sent.iter()
-                    .filter(|r| r["method"] == "thread/resume")
-                    .count()
-                    >= 2
-            );
+            let resumes = sent
+                .iter()
+                .filter(|r| r["method"] == "thread/resume")
+                .count();
+            if let Some(key) = successor_key {
+                assert_eq!(resumes, 1);
+                assert_eq!(scripted.servers_started(), 2);
+                let binding = orch.codex_pool.binding_for_thread("thread-fresh").unwrap();
+                let attachment = orch
+                    .process_state
+                    .pooled_attachment(&binding.run_id)
+                    .unwrap();
+                assert_eq!(attachment.server().key(), key);
+                let successor = scripted.sent_to(1);
+                assert_eq!(
+                    successor
+                        .iter()
+                        .filter(|r| r["method"] == "turn/start")
+                        .count(),
+                    1
+                );
+            } else {
+                assert!(resumes >= 2);
+            }
             assert!(sent
                 .iter()
                 .filter(|r| r["method"] == "thread/resume")
@@ -2371,9 +2477,13 @@ mod tests {
             let turn = turns.next().unwrap();
             assert!(turns.next().is_none());
             assert_eq!(turn["params"]["threadId"], "thread-fresh");
-            assert!(turn["params"]["input"]
-                .to_string()
-                .contains("pending-writer-input"));
+            assert_eq!(
+                turn["params"]["input"]
+                    .to_string()
+                    .matches(pending_input)
+                    .count(),
+                1
+            );
             assert_eq!(
                 db.query_opt_text("SELECT status FROM jobs WHERE id = 'job-pool'", ())
                     .await
