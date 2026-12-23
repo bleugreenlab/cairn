@@ -4003,11 +4003,50 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_http_activation_returns_queued_input_for_one_successor_delivery() {
-        use crate::backends::http_loop_scripted::{chat_text, ScriptedComplete};
+        assert_http_input_replay(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_stateless_http_attach_returns_queued_input_for_one_successor_delivery() {
+        assert_http_input_replay(false).await;
+    }
+
+    async fn assert_http_input_replay(leased: bool) {
+        use crate::backends::http_loop_scripted::chat_text;
         use crate::credentials::{ApiProvider, ProviderAuth};
+        use cairn_models::interface::complete::{
+            Complete, CompletionCall, CompletionError, CompletionReply,
+        };
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct GatedComplete {
+            requests: mpsc::Sender<serde_json::Value>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Complete for GatedComplete {
+            fn complete(
+                &self,
+                call: CompletionCall<'_>,
+            ) -> Result<CompletionReply, CompletionError> {
+                self.requests.send(call.body).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv()
+                    .map_err(|error| CompletionError::Stream(error.to_string()))?;
+                Ok(chat_text("successor answer"))
+            }
+        }
 
         let (mut orch, lease, mut snapshot) = lifecycle_fixture("http-activation-replay.db").await;
-        let (complete, bodies) = ScriptedComplete::new(vec![chat_text("successor answer")]);
+        let (requests, bodies) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let complete = GatedComplete {
+            requests,
+            release: Mutex::new(resume),
+        };
         let mut runtime = orch.models_runtime().clone();
         runtime.complete = Arc::new(complete);
         orch.set_models_runtime_for_test(runtime);
@@ -4026,7 +4065,11 @@ mod tests {
             r#"
             UPDATE jobs SET model='openrouter/auto', current_turn_id='t' WHERE id='j';
             UPDATE sessions SET backend='openrouter' WHERE id='s';
-            UPDATE turns SET start_reason='follow_up' WHERE id='t';
+            INSERT INTO runs(id, project_id, issue_id, job_id, session_id, status, start_mode, started_at, created_at, updated_at)
+              VALUES('prior','p','i','j','s','exited','fresh',1,1,1);
+            INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, started_at, created_at, updated_at)
+              VALUES('prior-turn','s','prior','j',0,'complete','initial',1,1,1);
+            UPDATE turns SET start_reason='follow_up', predecessor_id='prior-turn' WHERE id='t';
             INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at, operator_author_provenance)
               VALUES('http-input','j','operator replay marker','queue',1,2,
                      '{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}');
@@ -4034,58 +4077,127 @@ mod tests {
                                      "raw":{"continuation_queue_claim":true}}' WHERE id='ev';
             "#,
         ).await.unwrap();
-        let push = brief(&orch, "cold", "t", "j").await;
-        exclusive_ddl(
-            &orch,
-            "CREATE TRIGGER refuse_http_activation BEFORE UPDATE ON runtime_admission_requests
-             WHEN OLD.request_id='req' AND OLD.state='starting' AND NEW.state='active'
-             BEGIN SELECT RAISE(ABORT, 'fixture refused HTTP activation'); END",
-        )
-        .await;
-        snapshot.prompt = "operator replay marker".into();
-
-        let launching = orch.clone();
-        let error = tokio::task::spawn_blocking(move || {
-            super::start_leased_for_test(&launching, lease, snapshot, None)
-        })
-        .await
-        .unwrap()
-        .unwrap_err();
-        assert!(error.contains("fixture refused HTTP activation"), "{error}");
-        assert!(bodies.lock().unwrap().is_empty());
+        let continue_job = || {
+            let launching = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                super::super::lifecycle::continue_job_impl(
+                    super::super::WakeCause::Operator,
+                    &launching,
+                    "j",
+                    None,
+                    None,
+                    None,
+                )
+            })
+        };
+        let push = if leased {
+            let push = brief(&orch, "cold", "t", "j").await;
+            exclusive_ddl(
+                &orch,
+                "CREATE TRIGGER refuse_http_activation BEFORE UPDATE ON runtime_admission_requests
+                 WHEN OLD.request_id='req' AND OLD.state='starting' AND NEW.state='active'
+                 BEGIN SELECT RAISE(ABORT, 'fixture refused HTTP activation'); END",
+            )
+            .await;
+            snapshot.prompt = "operator replay marker".into();
+            let launching = orch.clone();
+            let error = tokio::task::spawn_blocking(move || {
+                super::start_leased_for_test(&launching, lease, snapshot, None)
+            })
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(error.contains("fixture refused HTTP activation"), "{error}");
+            assert!(delivery_returned(&orch, "j", "t").await);
+            orch.mark_startup_recovery_ready();
+            push
+        } else {
+            use crate::orchestrator::attention_push as attention;
+            orch.db
+                .local
+                .execute_script(
+                    "UPDATE jobs SET current_turn_id='prior-turn' WHERE id='j';
+                 UPDATE runtime_admission_requests SET state='released' WHERE request_id='req';
+                 UPDATE runs SET status='exited' WHERE id='cold';
+                 UPDATE turns SET state='cancelled', predecessor_id=NULL WHERE id='t';
+                 DELETE FROM events WHERE id='ev';
+                 UPDATE queued_messages SET delivered_at=NULL WHERE id='http-input';",
+                )
+                .await
+                .unwrap();
+            let (push, _) = attention::push(
+                &orch.db.local,
+                "j",
+                "cairn://p/P/1",
+                attention::Wake::Wake,
+                attention::Boundary::Event,
+                "direct:http-attach",
+            )
+            .await
+            .unwrap();
+            exclusive_ddl(
+                &orch,
+                "CREATE TRIGGER refuse_http_attach BEFORE UPDATE ON turns
+                 WHEN OLD.job_id='j' AND NEW.state='running'
+                 BEGIN SELECT RAISE(ABORT, 'fixture refused HTTP attachment'); END",
+            )
+            .await;
+            orch.mark_startup_recovery_ready();
+            let error = continue_job().await.unwrap().unwrap_err();
+            assert!(error.contains("fixture refused HTTP attachment"), "{error}");
+            exclusive_ddl(&orch, "DROP TRIGGER refuse_http_attach").await;
+            push
+        };
+        assert!(
+            crate::orchestrator::attention_push::list_pending(&orch.db.local, "j")
+                .await
+                .unwrap()
+                .iter()
+                .any(|pending| pending.id == push)
+        );
+        assert!(matches!(bodies.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert!(delivery_returned(&orch, "j", "t").await);
         assert_eq!(
             text(&orch, "SELECT CASE WHEN delivered_at IS NULL THEN 'pending' ELSE 'delivered' END FROM queued_messages WHERE id='http-input'").await,
             "pending"
         );
 
-        orch.mark_startup_recovery_ready();
-        let launching = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            super::super::lifecycle::continue_job_impl(
-                super::super::WakeCause::Operator,
-                &launching,
-                "j",
-                None,
-                None,
-                None,
+        assert_eq!(text(&orch, "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE event_type='attention:briefing' OR data LIKE '%operator replay marker%'").await, "0");
+
+        continue_job().await.unwrap().unwrap();
+        let successor = text(&orch, "SELECT current_turn_id FROM jobs WHERE id='j'").await;
+        assert_ne!(successor, "t");
+        let (body, bodies) = tokio::task::spawn_blocking(move || {
+            (
+                bodies
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the successor reaches the HTTP completion boundary"),
+                bodies,
             )
         })
         .await
-        .unwrap()
         .unwrap();
-        let successor = text(&orch, "SELECT current_turn_id FROM jobs WHERE id='j'").await;
-        assert_ne!(successor, "t");
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while bodies.lock().unwrap().is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the successor reaches the HTTP completion boundary");
-        let requests = serde_json::to_string(&*bodies.lock().unwrap()).unwrap();
+        let requests = serde_json::to_string(&body).unwrap();
+        assert_eq!(
+            text(
+                &orch,
+                "SELECT r.status || ':' || t.state FROM jobs j
+                 JOIN turns t ON t.id=j.current_turn_id
+                 JOIN runs r ON r.id=t.run_id WHERE j.id='j'",
+            )
+            .await,
+            "live:running"
+        );
+        assert_eq!(text(&orch, "SELECT CASE WHEN delivered_at IS NULL THEN 'pending' ELSE 'delivered' END FROM queued_messages WHERE id='http-input'").await, "delivered");
+        assert!(matches!(bodies.try_recv(), Err(mpsc::TryRecvError::Empty)));
         assert_eq!(requests.matches("operator replay marker").count(), 1);
-        assert_eq!(requests.matches("cairn://p/P/1").count(), 1);
+        assert_eq!(
+            requests
+                .matches("Attention update (wake): cairn://p/p/1")
+                .count(),
+            1,
+            "{requests}"
+        );
         assert_eq!(
             orch.db.local.query_opt_text(
                 "SELECT e.turn_id FROM attention_pushes p JOIN events e ON e.id=p.delivered_event_id
@@ -4094,6 +4206,7 @@ mod tests {
             ).await.unwrap(),
             Some(successor)
         );
+        release.send(()).unwrap();
     }
 
     async fn brief(orch: &Orchestrator, run: &str, turn: &str, recipient: &str) -> String {
