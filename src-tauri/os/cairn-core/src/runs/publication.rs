@@ -22,6 +22,7 @@ pub(crate) struct PublishedSlotDelta {
     pub paths: Vec<String>,
     pub landed_on_tested_base: bool,
     pub withheld: Vec<String>,
+    pub unpublished: Option<String>,
 }
 
 #[derive(Debug)]
@@ -181,6 +182,7 @@ async fn publish_and_seal_slot_delta_inner(
                     paths: Vec::new(),
                     landed_on_tested_base: true,
                     withheld: paths,
+                    unpublished: None,
                 }));
             }
             Ok(cairn_core_base::jj::WithheldDelta::Narrowed { commit, paths }) => {
@@ -310,6 +312,7 @@ async fn publish_and_seal_slot_delta_inner(
         paths,
         landed_on_tested_base,
         withheld: withheld_paths,
+        unpublished: None,
     }))
 }
 

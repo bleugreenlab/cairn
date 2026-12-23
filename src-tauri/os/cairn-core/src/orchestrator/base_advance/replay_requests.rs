@@ -1264,20 +1264,22 @@ async fn release_hold(orch: &Orchestrator, job_id: &str) {
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT j.branch, p.repo_path FROM jobs j
+                        "SELECT j.branch, p.repo_path, j.project_id FROM jobs j
                          JOIN projects p ON p.id = j.project_id WHERE j.id = ?1",
                         params![job],
                     )
                     .await?;
                 match rows.next().await? {
-                    Some(row) => Ok(Some((row.opt_text(0)?, row.opt_text(1)?))),
+                    Some(row) => Ok(Some((row.opt_text(0)?, row.opt_text(1)?, row.text(2)?))),
                     None => Ok(None),
                 }
             })
         })
         .await;
-    let (branch, repo) = match found {
-        Ok(Some((Some(branch), Some(repo)))) if !branch.is_empty() => (branch, repo),
+    let (branch, repo, project_id) = match found {
+        Ok(Some((Some(branch), Some(repo), project))) if !branch.is_empty() => {
+            (branch, repo, project)
+        }
         Ok(_) => return,
         Err(error) => {
             log::warn!("hold release of job {job_id}: {error}");
@@ -1293,6 +1295,15 @@ async fn release_hold(orch: &Orchestrator, job_id: &str) {
         }
     }
     let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo));
+    // WHY: A served replay carries the review submission only from the head it is recorded at,
+    // so the withheld head is published and submitted first.
+    if let Err(error) = cairn_platform::stack::off_frame(|| {
+        super::publish_released_branch(orch, &db, &project_id, job_id, &store, &branch)
+    })
+    .await
+    {
+        log::warn!("hold release of `{branch}` did not publish its head: {error}");
+    }
     let (served, closed, held) =
         serve_in(orch, &db, Some((&store, &branch)), EXPLICIT_REPLAY_BUDGET).await;
     if served + closed + held > 0 {

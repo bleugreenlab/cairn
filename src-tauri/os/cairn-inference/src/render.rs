@@ -8,7 +8,8 @@ use crate::machine::MachineName;
 use crate::model::ModelFacts;
 use crate::profile::{
     is_folder_name, placeholders, secret_references, AcceleratorFamily, AcceleratorRuntime,
-    Container, Engine, InferenceProfile, MountSource, Native, Packaging, Server, WeightFile,
+    Container, DraftModel, Engine, InferenceProfile, MountSource, Native, Packaging, Server,
+    WeightFile,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,12 +132,16 @@ pub fn cache_dir(repo: &str) -> String {
     format!("hub/models--{}", repo.replace('/', "--"))
 }
 
-fn cached_path(cache: &str, repo: &str, revision: &str, path: &str) -> String {
+fn cached_snapshot(cache: &str, repo: &str, revision: &str) -> String {
     format!(
-        "{}/{}/snapshots/{revision}/{path}",
+        "{}/{}/snapshots/{revision}",
         cache.trim_end_matches('/'),
         cache_dir(repo)
     )
+}
+
+fn cached_path(cache: &str, repo: &str, revision: &str, path: &str) -> String {
+    format!("{}/{path}", cached_snapshot(cache, repo, revision))
 }
 
 pub fn cached_weight_path(cache: &str, weight: &WeightFile) -> String {
@@ -276,6 +281,15 @@ fn validate_weight_pins(profile: &InferenceProfile) -> Result<(), Refusal> {
                 profile.id
             )));
         }
+    }
+    if let Some(problem) = profile.draft_problems().into_iter().next() {
+        return Err(Refusal(
+            ValidationError::BadDraft {
+                profile: profile.id.clone(),
+                problem,
+            }
+            .to_string(),
+        ));
     }
     Ok(())
 }
@@ -418,14 +432,8 @@ fn values(
     let (model, revision) = profile.model.weights_source();
     let first = cache.zip(profile.model.weights.first());
     let weights = first.map(|(cache, weight)| cached_weight_path(cache, weight));
-    let snapshot = first.map(|(cache, weight)| {
-        format!(
-            "{}/{}/snapshots/{}",
-            cache.trim_end_matches('/'),
-            cache_dir(&weight.repo),
-            weight.revision
-        )
-    });
+    let snapshot =
+        first.map(|(cache, weight)| cached_snapshot(cache, &weight.repo, &weight.revision));
     BTreeMap::from([
         ("host", ranks.machines[rank].listen.clone()),
         ("cache", cache.map(str::to_string)),
@@ -790,10 +798,9 @@ fn file_id(
 fn fetch_plan(out: &mut String, profile: &InferenceProfile, rank: usize) {
     let sizes: Vec<Option<u64>> = profile
         .model
-        .config_files
-        .iter()
+        .pinned_config_files()
         .map(|file| file.size)
-        .chain(profile.model.weights.iter().map(|weight| weight.size))
+        .chain(profile.model.pinned_weights().map(|weight| weight.size))
         .collect();
     let bytes = sizes
         .iter()
@@ -827,7 +834,7 @@ fn fetch_pinned(out: &mut String, profile: &InferenceProfile, rank: usize) -> Re
         );
         Ok(())
     };
-    for file in &profile.model.config_files {
+    for file in profile.model.pinned_config_files() {
         let (kind, pin) = match (&file.sha256, &file.git_blob) {
             (Some(sha256), _) => ("sha256", sha256),
             (None, Some(blob)) => ("blob", blob),
@@ -835,7 +842,7 @@ fn fetch_pinned(out: &mut String, profile: &InferenceProfile, rank: usize) -> Re
         };
         fetch(&file.repo, &file.revision, &file.path, file.size, kind, pin)?;
     }
-    for weight in &profile.model.weights {
+    for weight in profile.model.pinned_weights() {
         fetch(
             &weight.repo,
             &weight.revision,
@@ -1428,6 +1435,7 @@ fn native_start_script(
             &profile.served_name,
             &fill("{snapshot}")?,
             native.context,
+            profile.model.draft.as_ref(),
             profile.decide_supports_post_context_adapters == Some(true),
         );
         let disk_cache = crate::fit::omlx_disk_cache_bytes(native, facts);
@@ -1489,27 +1497,63 @@ fn regex_literal(text: &str) -> String {
     out
 }
 
+const HF_JSON: &str = r#"hf_json="$(printf '%s' "$hf" | sed 's/[\\"]/\\&/g')""#;
+
 const ERROR_LINES: &str = r#"grep -E 'Error|error|ERROR|Exception' "$run/$name.log" | tail -n 6 || tail -n 10 "$run/$name.log""#;
+
+// WHY: the draft is named by its path, never linked into `--model-dir`: oMLX lists every
+// model there in `/v1/models/status`, hidden or not.
+fn dflash_settings(draft: &DraftModel) -> String {
+    let mut settings = String::from(r#","dflash_enabled":true"#);
+    if let Some((repo, revision)) = draft.source() {
+        let _ = write!(
+            settings,
+            r#","dflash_draft_model":"{}""#,
+            cached_snapshot(CACHE_MARK, repo, revision)
+        );
+    }
+    if let Some(enabled) = draft.draft_quant_enabled {
+        let _ = write!(settings, r#","dflash_draft_quant_enabled":{enabled}"#);
+    }
+    if let Some(tokens) = draft.block_size {
+        let _ = write!(settings, r#","dflash_block_size":{tokens}"#);
+    }
+    if let Some(mode) = draft.verify_mode {
+        let _ = write!(settings, r#","dflash_verify_mode":"{}""#, mode.as_str());
+    }
+    if let Some(tokens) = draft.draft_window_size {
+        let _ = write!(settings, r#","dflash_draft_window_size":{tokens}"#);
+    }
+    settings
+}
 
 fn omlx_setup(
     out: &mut String,
     served: &str,
     snapshot: &str,
     context: Option<u64>,
+    draft: Option<&DraftModel>,
     adapters: bool,
 ) {
     let context = context
         .map(|tokens| format!(r#","max_context_window":{tokens}"#))
         .unwrap_or_default();
+    let dflash = draft.map(dflash_settings).unwrap_or_default();
+    if draft.is_some() {
+        out.push_str(HF_JSON);
+        out.push('\n');
+    }
+    // WHY: oMLX drops dflash_draft_quant_enabled: false and the other DFlash values from a
+    // settings file older than version 4.
     let settings = format!(
-        r#"{{"version":3,"models":{{"{served}":{{"is_pinned":true,"is_default":true{context}}}}}}}"#
+        r#"{{"version":4,"models":{{"{served}":{{"is_pinned":true,"is_default":true{context}{dflash}}}}}}}"#
     );
     let _ = writeln!(
         out,
         "models=\"$run/$name.models\"\nbase=\"$run/$name.omlx\"\nrm -rf \"$models\"\nrm -f \"$base/settings.json\"\nmkdir -p \"$models\" \"$base\"\nln -s {} \"$models\"/{}\nprintf '%s\\n' {} >\"$base/model_settings.json\"",
         native_word(snapshot),
         quote(served),
-        quote(&settings),
+        quote(&settings).replace(CACHE_MARK, "'\"$hf_json\"'"),
     );
     if adapters {
         let _ = writeln!(
@@ -1564,8 +1608,8 @@ fn stop_script(ranks: &Ranks<'_>, deployment: &Deployment) -> String {
 mod tests {
     use super::*;
     use crate::profile::{
-        Accelerator, Artifact, ConfigFile, HostOptions, ModelRef, Mount, ProfileOrigin,
-        Requirements, SourcePin, MLX_PROGRAM, OMLX_PROGRAM,
+        Accelerator, Artifact, ConfigFile, DflashVerifyMode, HostOptions, ModelRef, Mount,
+        ProfileOrigin, Requirements, SourcePin, MLX_PROGRAM, OMLX_PROGRAM,
     };
     use crate::record::RecordSource;
 
@@ -1664,6 +1708,7 @@ mod tests {
             id: "deepseek-v4-flash-vision-exp-dspark-x2".into(),
             source: RecordSource::Cairn,
             model: ModelRef {
+                draft: None,
                 name: "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp".into(),
                 weights: vec![weight(
                     "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp",
@@ -1750,6 +1795,7 @@ mod tests {
         let mut profile = dspark();
         profile.id = "qwen3-embedding-4b-q8_0-llamacpp-x1".into();
         profile.model = ModelRef {
+            draft: None,
             name: "Qwen/Qwen3-Embedding-4B".into(),
             weights: vec![weight(
                 "Qwen/Qwen3-Embedding-4B-GGUF",
@@ -2571,6 +2617,7 @@ exit 2
         profile.id = "qwen3.6-35b-a3b-4bit-mlxlm-metal-x1".into();
         let repo = "mlx-community/Qwen3.6-35B-A3B-4bit";
         profile.model = ModelRef {
+            draft: None,
             name: "Qwen/Qwen3.6-35B-A3B".into(),
             weights: vec![
                 weight(repo, "model-00001-of-00004.safetensors"),
@@ -2793,7 +2840,7 @@ exit 2
             "the served name is the model folder oMLX serves: {start}"
         );
         assert!(
-            start.contains(r#"'{"version":3,"models":{"DeepSeek-V4.1-Flash-1017":{"is_pinned":true,"is_default":true}}}' >"$base/model_settings.json""#),
+            start.contains(r#"'{"version":4,"models":{"DeepSeek-V4.1-Flash-1017":{"is_pinned":true,"is_default":true}}}' >"$base/model_settings.json""#),
             "the model is pinned, so oMLX loads it before /health answers: {start}"
         );
         assert!(
@@ -2872,10 +2919,145 @@ exit 2
             .unwrap()
             .start;
         assert!(
-            start.contains(r#"'{"version":3,"models":{"DeepSeek-V4.1-Flash-1017":{"is_pinned":true,"is_default":true,"max_context_window":131072}}}' >"$base/model_settings.json""#),
+            start.contains(r#"'{"version":4,"models":{"DeepSeek-V4.1-Flash-1017":{"is_pinned":true,"is_default":true,"max_context_window":131072}}}' >"$base/model_settings.json""#),
             "{start}"
         );
         assert!(!start.contains("131072'"), "no flag carries it: {start}");
+    }
+
+    const DRAFT_REPO: &str = "seudonym/Muse-Glimmer-1.5-30B-QAT-INT4-DFlash2-MLX-4bit";
+    const DRAFT_REVISION: &str = "dc2988fdaf882d71c08d2e9e3ec186c68cf1a207";
+
+    fn drafted_chat() -> InferenceProfile {
+        let mut profile = omlx_chat();
+        profile.model.draft = Some(DraftModel {
+            weights: vec![WeightFile {
+                revision: DRAFT_REVISION.into(),
+                sha256: SHA.into(),
+                ..weight(DRAFT_REPO, "model.safetensors")
+            }],
+            config_files: vec![ConfigFile {
+                repo: DRAFT_REPO.into(),
+                revision: DRAFT_REVISION.into(),
+                path: "config.json".into(),
+                sha256: None,
+                git_blob: Some("8b4b87fc69023e7a224eb6563753aaf3223d8b98".into()),
+                size: Some(9),
+            }],
+            draft_quant_enabled: Some(false),
+            block_size: Some(8),
+            verify_mode: Some(DflashVerifyMode::Adaptive),
+            draft_window_size: None,
+        });
+        profile
+    }
+
+    #[test]
+    fn an_omlx_draft_is_fetched_with_its_target_and_named_by_its_pinned_snapshot() {
+        let plain = render(&omlx_chat(), &omlx_deployment(), &studio())
+            .unwrap()
+            .start;
+        assert!(
+            !plain.contains("dflash") && !plain.contains("hf_json"),
+            "{plain}"
+        );
+        let start = render(&drafted_chat(), &omlx_deployment(), &studio())
+            .unwrap()
+            .start;
+        #[cfg(unix)]
+        parses(&[&start]);
+        let bytes = 2 * (1u64 << 30) + 23_591 + 9;
+        assert!(
+            start.contains(&format!(
+                r#"{{"event":"fetchPlan","rank":0,"files":4,"bytes":{bytes}}}'"#
+            )),
+            "{start}"
+        );
+        let dir = format!(
+            "hub/models--{}/snapshots/{DRAFT_REVISION}",
+            DRAFT_REPO.replace('/', "--")
+        );
+        for (file, size, pin) in [
+            (
+                "config.json",
+                "9",
+                "blob '8b4b87fc69023e7a224eb6563753aaf3223d8b98'".to_string(),
+            ),
+            ("model.safetensors", "1073741824", format!("sha256 '{SHA}'")),
+        ] {
+            let fetch = format!(
+                "cairn_fetch 0 '{DRAFT_REPO}@{DRAFT_REVISION}/{file}' {size} 'https://huggingface.co/{DRAFT_REPO}/resolve/{DRAFT_REVISION}/{file}' \"$hf\"/'{dir}/{file}' {pin}\n"
+            );
+            assert!(start.contains(&fetch), "{fetch}\n{start}");
+        }
+        assert!(
+            start.contains(&format!(
+                r#"'{{"version":4,"models":{{"DeepSeek-V4.1-Flash-1017":{{"is_pinned":true,"is_default":true,"dflash_enabled":true,"dflash_draft_model":"'"$hf_json"'/{dir}","dflash_draft_quant_enabled":false,"dflash_block_size":8,"dflash_verify_mode":"adaptive"}}}}}}' >"$base/model_settings.json""#
+            )),
+            "{start}"
+        );
+        assert_eq!(
+            start.matches("ln -s ").count(),
+            plain.matches("ln -s ").count(),
+            "the draft is not a model oMLX serves"
+        );
+        assert!(start.contains("'HF_HUB_OFFLINE=1'") && start.contains("'--no-hf-cache'"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_omlx_draft_s_settings_are_json_wherever_the_cache_is() {
+        let mut profile = drafted_chat();
+        let draft = profile.model.draft.as_mut().unwrap();
+        draft.draft_quant_enabled = None;
+        draft.verify_mode = None;
+        draft.draft_window_size = Some(4096);
+        let start = render(&profile, &omlx_deployment(), &studio())
+            .unwrap()
+            .start;
+        let (_, launch) = start.split_once("cd \"$run\"\n").unwrap();
+        let (setup, _) = launch.split_once("cairn_event engineStart 0\n").unwrap();
+        let home = std::env::temp_dir().join(format!("cairn-omlx-draft-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let cache = r#"/v/it's a "big" \ disk"#;
+        let output = std::process::Command::new("bash")
+            .args(["-c", &format!("set -euo pipefail\nname=chat\n{setup}")])
+            .env("run", &home)
+            .env("hf", cache)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let written = std::fs::read_to_string(home.join("chat.omlx/model_settings.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let settings: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(
+            settings["models"]["DeepSeek-V4.1-Flash-1017"],
+            serde_json::json!({
+                "is_pinned": true,
+                "is_default": true,
+                "dflash_enabled": true,
+                "dflash_draft_model": cached_snapshot(cache, DRAFT_REPO, DRAFT_REVISION),
+                "dflash_block_size": 8,
+                "dflash_draft_window_size": 4096,
+            })
+        );
+    }
+
+    #[test]
+    fn a_stored_draft_that_validation_would_refuse_does_not_render() {
+        let mut unpinned = drafted_chat();
+        unpinned.model.draft.as_mut().unwrap().weights.clear();
+        let refusal = render(&unpinned, &omlx_deployment(), &studio()).unwrap_err();
+        assert!(refusal.0.contains("draft model: it pins no weight file"));
+        let mut elsewhere = mlx_chat();
+        elsewhere.model.draft = drafted_chat().model.draft;
+        let refusal = render(
+            &elsewhere,
+            &deployment("chat", &["studio"], 8080),
+            &studio(),
+        )
+        .unwrap_err();
+        assert!(refusal.0.contains("only a native omlx engine"));
     }
 
     #[test]

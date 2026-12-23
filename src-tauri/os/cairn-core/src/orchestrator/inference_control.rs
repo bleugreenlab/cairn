@@ -2104,6 +2104,7 @@ pub mod testing {
                 name: id.into(),
                 weights: Vec::new(),
                 config_files: Vec::new(),
+                draft: None,
             },
             served_name: id.into(),
             upstream_id: None,

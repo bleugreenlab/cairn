@@ -27,9 +27,10 @@ pub use machine::{
 pub use model::{Model, ModelFacts};
 pub use profile::{
     Accelerator, AcceleratorFamily, AcceleratorRuntime, Artifact, CitedSource, ConfigFile,
-    Container, Engine, HostOptions, InferenceProfile, InferenceProfileId, Interconnect,
-    MemoryPerMachine, ModelRef, Mount, MountSource, Native, OperatorAnswer, Packaging,
-    ProfileOrigin, Requirements, Server, SourcePin, SystemRamBytes, VramBytes, WeightFile,
+    Container, DflashVerifyMode, DraftModel, Engine, HostOptions, InferenceProfile,
+    InferenceProfileId, Interconnect, MemoryPerMachine, ModelRef, Mount, MountSource, Native,
+    OperatorAnswer, Packaging, ProfileOrigin, Requirements, Server, SourcePin, SystemRamBytes,
+    VramBytes, WeightFile,
 };
 pub use record::RecordSource;
 pub use served::{

@@ -102,6 +102,30 @@ pub(super) fn format_withheld_fixes(withheld: &[(String, Vec<String>)]) -> Optio
     Some(lines.join("\n"))
 }
 
+fn format_unpublished_fixes(
+    folds: &[crate::runs::publication::PublishedSlotDelta],
+) -> Option<String> {
+    // WHY: A push carries every commit beneath it, so only fixes after the last push are missing.
+    let mut missing: Vec<_> = folds
+        .iter()
+        .rev()
+        .filter(|fold| !fold.paths.is_empty())
+        .map_while(|fold| Some((fold, fold.unpublished.as_deref()?)))
+        .collect();
+    missing.reverse();
+    let lines = missing
+        .into_iter()
+        .map(|(fold, error)| {
+            format!(
+                "\u{26a0}\u{fe0f} fix {} is committed on the branch, but the open pull request \
+                 does not have it: {error}. The branch's next push carries it.",
+                fold.commit.get(..12).unwrap_or(&fold.commit)
+            )
+        })
+        .collect::<Vec<_>>();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 pub(super) fn delta_patch_excerpt(repo: &Path, delta: &crate::fleet::MutationDelta) -> String {
     cairn_common::spawn::command("git")
         .args(["diff", "--binary", &delta.base_commit, &delta.delta_commit])
@@ -2217,6 +2241,10 @@ pub(super) async fn drive_write_wave(
     if folds.is_empty() {
         return Some(summary);
     }
+    let summary = match format_unpublished_fixes(&folds) {
+        Some(lines) => format!("{summary}\n{lines}"),
+        None => summary,
+    };
     let commits: Vec<String> = folds.iter().map(|fold| fold.commit.clone()).collect();
     let paths: Vec<String> = folds
         .iter()
@@ -2507,7 +2535,7 @@ async fn fold_fixer_delta(
         )
     })
     .await;
-    let published = match published {
+    let mut published = match published {
         Ok(Some(published)) => published,
         Ok(None) => {
             return Err(FixerFoldFailure::Refused(
@@ -2570,6 +2598,27 @@ async fn fold_fixer_delta(
             true,
         ),
     );
+    if !published.paths.is_empty() {
+        published.unpublished = off_frame(|| {
+            crate::orchestrator::base_advance::publish_carried_branch(
+                orch,
+                &fold.run_context.project_id,
+                &fold.run_context.job_id,
+                fold.store_dir,
+                &branch,
+                crate::orchestrator::BatchAdmission::None,
+            )
+        })
+        .await
+        .err();
+        if let Some(error) = &published.unpublished {
+            log::warn!(
+                "{}'s fix commit {} on `{branch}` did not reach its open pull request: {error}",
+                fold.fixer,
+                published.commit
+            );
+        }
+    }
     Ok(published)
 }
 
@@ -2875,6 +2924,9 @@ pub(super) async fn rekey_wave_onto_fix(
         process_env: write_check_transport_env(fold.cell_env, transport),
     })
 }
+
+#[cfg(test)]
+mod fold_publication_tests;
 
 #[cfg(test)]
 mod withheld_fix_tests {

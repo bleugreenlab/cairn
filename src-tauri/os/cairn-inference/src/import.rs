@@ -1091,6 +1091,7 @@ mod tests {
                     size: None,
                 }],
                 config_files: vec![],
+                draft: None,
             },
             served_name: "deepseek-ai/DeepSeek-V4-Flash-Vision-Exp".into(),
             upstream_id: None,

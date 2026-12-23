@@ -325,15 +325,17 @@ fn origin_line(out: &mut String, origin: &cairn_inference::ProfileOrigin) {
     }
 }
 
-fn profile_section(out: &mut String, view: &InferenceView, profile: &InferenceProfile) {
-    let _ = writeln!(out, "## {}\n", profile.id);
-    let _ = writeln!(out, "- source: {}", source_label(profile.source));
-    let _ = writeln!(out, "- model: {}", profile.model.name);
-    if profile.model.weights.is_empty() {
-        out.push_str("- weights: none pinned\n");
+fn pinned_lines(
+    out: &mut String,
+    whose: &str,
+    weights: &[cairn_inference::WeightFile],
+    config_files: &[cairn_inference::ConfigFile],
+) {
+    if weights.is_empty() {
+        let _ = writeln!(out, "- {whose}weights: none pinned");
     } else {
-        out.push_str("- weights:\n");
-        for weight in &profile.model.weights {
+        let _ = writeln!(out, "- {whose}weights:");
+        for weight in weights {
             let _ = writeln!(
                 out,
                 "  - {}@{} {} (sha256 {})",
@@ -341,9 +343,9 @@ fn profile_section(out: &mut String, view: &InferenceView, profile: &InferencePr
             );
         }
     }
-    if !profile.model.config_files.is_empty() {
-        out.push_str("- config files:\n");
-        for file in &profile.model.config_files {
+    if !config_files.is_empty() {
+        let _ = writeln!(out, "- {whose}config files:");
+        for file in config_files {
             let pin = match (&file.sha256, &file.git_blob) {
                 (Some(sha256), _) => format!("sha256 {sha256}"),
                 (None, Some(blob)) => format!("git blob {blob}"),
@@ -355,6 +357,39 @@ fn profile_section(out: &mut String, view: &InferenceView, profile: &InferencePr
                 file.repo, file.revision, file.path
             );
         }
+    }
+}
+
+fn draft_lines(out: &mut String, draft: &cairn_inference::DraftModel) {
+    pinned_lines(out, "draft model ", &draft.weights, &draft.config_files);
+    let tokens = |set: Option<u32>| {
+        set.map_or("the checkpoint's".to_string(), |tokens| {
+            format!("{tokens} tokens")
+        })
+    };
+    let _ = writeln!(
+        out,
+        "- DFlash: quantize the draft at load {}, block size {}, verify mode {}, draft window {}",
+        match draft.draft_quant_enabled {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "yes (oMLX's default)",
+        },
+        tokens(draft.block_size),
+        draft
+            .verify_mode
+            .map_or("adaptive (oMLX's default)", |mode| mode.as_str()),
+        tokens(draft.draft_window_size)
+    );
+}
+
+fn profile_section(out: &mut String, view: &InferenceView, profile: &InferenceProfile) {
+    let _ = writeln!(out, "## {}\n", profile.id);
+    let _ = writeln!(out, "- source: {}", source_label(profile.source));
+    let _ = writeln!(out, "- model: {}", profile.model.name);
+    pinned_lines(out, "", &profile.model.weights, &profile.model.config_files);
+    if let Some(draft) = &profile.model.draft {
+        draft_lines(out, draft);
     }
     let _ = writeln!(
         out,
@@ -1551,6 +1586,36 @@ machines:
                 "- head address: 192.0.2.43 (record)\n- API base: http://192.0.2.43:8090/v1"
             ),
             "{deployments}"
+        );
+    }
+
+    #[test]
+    fn a_profile_shows_its_draft_model_s_files_and_settings() {
+        let mut view = view();
+        assert!(!render_profiles(&view, &[]).unwrap().contains("DFlash"));
+        view.inventory
+            .profiles
+            .get_mut(&"qwen36-fast".into())
+            .unwrap()
+            .model
+            .draft = Some(cairn_inference::DraftModel {
+            weights: vec![cairn_inference::WeightFile {
+                repo: "org/draft".into(),
+                revision: "abc".into(),
+                path: "model.safetensors".into(),
+                sha256: "f00".into(),
+                size: None,
+            }],
+            draft_quant_enabled: Some(false),
+            block_size: Some(8),
+            ..Default::default()
+        });
+        let shown = render_profiles(&view, &[]).unwrap();
+        assert!(
+            shown.contains(
+                "- draft model weights:\n  - org/draft@abc model.safetensors (sha256 f00)\n- DFlash: quantize the draft at load no, block size 8 tokens, verify mode adaptive (oMLX's default), draft window the checkpoint's\n"
+            ),
+            "{shown}"
         );
     }
 

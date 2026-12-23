@@ -692,6 +692,9 @@ pub fn runnable_surface(profile: &InferenceProfile) -> Option<Value> {
             if let Some(context) = native.context {
                 surface["context"] = serde_json::json!(context);
             }
+            if let Some(draft) = &profile.model.draft {
+                surface["draft"] = serde_json::json!(draft);
+            }
             return Some(surface);
         }
         Engine::Command { .. } => return None,
@@ -1175,7 +1178,7 @@ mod tests {
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
-    fn a_native_surface_names_context_only_when_the_profile_sets_one() {
+    fn a_native_surface_names_context_and_a_draft_only_when_the_profile_sets_them() {
         let mut profile: InferenceProfile = serde_json::from_value(serde_json::json!({
             "id": "inkling-2-mini-4bit-omlx-metal-x1",
             "model": {
@@ -1223,6 +1226,15 @@ mod tests {
         let set = runnable_surface(&profile).unwrap();
         assert_eq!(set["context"], 131_072);
         assert_ne!(surface_digest(&set), surface_digest(&before));
+        assert!(set.get("draft").is_none());
+        profile.model.draft = Some(cairn_inference::DraftModel {
+            weights: profile.model.weights.clone(),
+            block_size: Some(8),
+            ..Default::default()
+        });
+        let drafted = runnable_surface(&profile).unwrap();
+        assert_eq!(drafted["draft"]["blockSize"], 8);
+        assert_ne!(surface_digest(&drafted), surface_digest(&set));
     }
 
     async fn registered(db: &LocalDb) {

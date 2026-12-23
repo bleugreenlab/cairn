@@ -21,7 +21,7 @@ pub(crate) struct Wanted {
 }
 
 pub(crate) fn wanted(profile: &InferenceProfile) -> Vec<Wanted> {
-    let configs = profile.model.config_files.iter().filter_map(|file| {
+    let configs = profile.model.pinned_config_files().filter_map(|file| {
         Some(Wanted {
             sha256: file.sha256.clone()?,
             repo: file.repo.clone(),
@@ -30,7 +30,7 @@ pub(crate) fn wanted(profile: &InferenceProfile) -> Vec<Wanted> {
             size: file.size?,
         })
     });
-    let weights = profile.model.weights.iter().filter_map(|file| {
+    let weights = profile.model.pinned_weights().filter_map(|file| {
         Some(Wanted {
             sha256: file.sha256.clone(),
             repo: file.repo.clone(),
@@ -252,6 +252,39 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_draft_model_s_files_are_wanted_beside_its_target_s() {
+        let sha = "0".repeat(64);
+        let pin = |repo: &str, path: &str| serde_json::json!({"repo": repo, "revision": "r", "path": path, "sha256": sha, "size": 1});
+        let profile: InferenceProfile = serde_json::from_value(serde_json::json!({
+            "id": "p",
+            "model": {
+                "name": "org/model",
+                "weights": [pin("org/model", "a")],
+                "draft": {
+                    "weights": [pin("org/draft", "b")],
+                    "configFiles": [pin("org/draft", "config.json")],
+                },
+            },
+            "servedName": "m",
+            "engine": {"kind": "command", "start": "./start.sh"},
+            "requirements": {"machines": 1},
+        }))
+        .unwrap();
+        let files: Vec<(String, String)> = wanted(&profile)
+            .into_iter()
+            .map(|file| (file.repo, file.path))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("org/draft".into(), "config.json".into()),
+                ("org/model".into(), "a".into()),
+                ("org/draft".into(), "b".into()),
+            ]
+        );
     }
 
     #[test]

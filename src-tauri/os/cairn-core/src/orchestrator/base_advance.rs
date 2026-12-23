@@ -319,6 +319,74 @@ pub(crate) async fn publish_carried_branch(
     }
 }
 
+// WHY: A hold refuses origin pushes as well as branch moves, so a head installed under one is
+// owed to its open pull request when the last hold ends, whatever ended it.
+pub(crate) async fn publish_released_branch(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+    job_id: &str,
+    store: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    use crate::runs::branch::PublicationAuthority;
+    if !cairn_core_base::jj::is_jj_dir(store)
+        || regenerate::holding(db, project_id, branch).await?.is_some()
+    {
+        return Ok(());
+    }
+    // WHY: A queue fix or a successor execution shares the branch with the finished job before it,
+    // whose authority reads frozen or retired; the newest owner is the one the carry served.
+    let owner = preparation::live_branch_owner(db, project_id, branch).await?;
+    let owner = owner.as_deref().unwrap_or(job_id);
+    match crate::runs::branch::publication_authority(&orch.db, owner, None, Some(branch)).await {
+        PublicationAuthority::Authorized => {}
+        PublicationAuthority::Retired(reason) => {
+            log::info!("hold release of `{branch}` publishes nothing: {reason}");
+            return Ok(());
+        }
+        PublicationAuthority::Frozen(reason) => {
+            log::info!("hold release of `{branch}` publishes nothing: {reason}");
+            return Ok(());
+        }
+        PublicationAuthority::Unknown(error) => return Err(error),
+    }
+    let state = local_branch_state(store, branch).await?;
+    let Some(head) = state.bookmark else {
+        return Ok(());
+    };
+    let on_origin = state.origin.as_deref() == Some(head.as_str());
+    let published = on_origin
+        || publish_carried_branch(
+            orch,
+            project_id,
+            owner,
+            store,
+            branch,
+            crate::orchestrator::BatchAdmission::None,
+        )
+        .await?;
+    if !on_origin && local_branch_state(store, branch).await?.bookmark.as_ref() != Some(&head) {
+        return Ok(());
+    }
+    crate::merge_requests::submission::follow_automatic_commits(
+        orch, db, project_id, owner, store, branch, &head, published,
+    )
+    .await
+}
+
+async fn local_branch_state(
+    store: &Path,
+    branch: &str,
+) -> Result<cairn_core_base::jj::LocalBranchState, String> {
+    let (store, branch) = (store.to_path_buf(), branch.to_string());
+    tokio::task::spawn_blocking(move || {
+        cairn_core_base::jj::read_local_branch_state(&store, &branch)
+    })
+    .await
+    .map_err(|error| format!("the branch read worker failed: {error}"))?
+}
+
 pub async fn recovery_fence_db(orch: &Orchestrator, store: &Path) -> Arc<LocalDb> {
     let path = store.to_string_lossy().into_owned();
     for db in orch.db.all_dbs().await {

@@ -65,6 +65,10 @@ pub enum ValidationError {
         index: usize,
         problem: &'static str,
     },
+    BadDraft {
+        profile: InferenceProfileId,
+        problem: String,
+    },
     DecideSegmentFormatWithoutSegments {
         profile: InferenceProfileId,
         feature: &'static str,
@@ -210,6 +214,9 @@ impl fmt::Display for ValidationError {
                 index,
                 problem,
             } => write!(f, "profile {profile} config file {index}: {problem}"),
+            Self::BadDraft { profile, problem } => {
+                write!(f, "profile {profile} draft model: {problem}")
+            }
             Self::BadImageDigest { profile, image } => write!(
                 f,
                 "profile {profile} image {image} is not pinned by digest (@sha256:<64 hex>)"

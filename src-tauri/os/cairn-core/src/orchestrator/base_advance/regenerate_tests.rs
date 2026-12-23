@@ -716,6 +716,322 @@ async fn every_rule_of_one_install_regenerates_one_after_another() {
     );
 }
 
+fn with_origin(h: &Harness) -> tempfile::TempDir {
+    let origin = tempfile::tempdir().unwrap();
+    git(origin.path(), &["init", "-q", "--bare", "-b", "main"]);
+    git(
+        &h.repo,
+        &["remote", "add", "origin", &origin.path().to_string_lossy()],
+    );
+    cairn_core_base::jj::tests::push_bookmark_to_origin(&h.jj, &h.store, "main");
+    origin
+}
+
+fn origin_tip(origin: &tempfile::TempDir) -> String {
+    git(
+        origin.path(),
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            &format!("refs/heads/{BRANCH}"),
+        ],
+    )
+}
+
+async fn open_pull_request(h: &Harness) {
+    use super::preparation::tests::JOB;
+    h.db.execute_script(format!(
+        "INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch,
+                                     target_branch, status, is_local, opened_at, updated_at)
+           VALUES ('mr-1', '{JOB}', 'proj-1', 'issue-1', 'PR', '{BRANCH}', 'main', 'open', 0, 1, 1);"
+    ))
+    .await
+    .unwrap();
+}
+
+async fn reaches_origin(h: &Harness, origin: &tempfile::TempDir) {
+    let deadline = std::time::Instant::now() + SETTLE;
+    while origin_tip(origin) != h.tip(BRANCH) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "origin holds {:?}, the branch {}",
+            origin_tip(origin),
+            h.tip(BRANCH)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn release(h: &Harness) -> Result<(), String> {
+    use super::preparation::tests::JOB;
+    super::publish_released_branch(&h.orch, &h.db, PROJECT, JOB, &h.store, BRANCH).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn every_ending_of_a_regeneration_publishes_the_withheld_carry() {
+    for (name, plan, state, sealed) in [
+        (
+            "publish-sealed.db",
+            Plan::Pass("fresh\n"),
+            regenerate::SUCCEEDED,
+            true,
+        ),
+        (
+            "publish-fresh.db",
+            Plan::Fresh,
+            regenerate::SUCCEEDED,
+            false,
+        ),
+        (
+            "publish-failed.db",
+            Plan::Fail(3),
+            regenerate::FAILED,
+            false,
+        ),
+    ] {
+        let h = harness_or_skip!(name);
+        diverge(&h, false);
+        let origin = with_origin(&h);
+        open_pull_request(&h).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        Fake::install(&h, Some(gate.clone()), vec![plan]);
+
+        let prepared = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+        assert_eq!(origin_tip(&origin), "", "{name}: the hold withholds it");
+        gate.add_permits(1);
+        let row = settled(&h).await;
+        assert_eq!(row.state, state, "{name}: {row:?}");
+        assert_eq!(row.commit.is_some(), sealed, "{name}: {row:?}");
+        reaches_origin(&h, &origin).await;
+        assert_eq!(origin_tip(&origin) != prepared.head_after, sealed, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn an_install_publishes_once_its_last_rule_settles() {
+    let h = harness_or_skip!("publish-two-rules.db");
+    std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
+    h.advance_main(
+        ".cairn/config.yaml",
+        "landing:\n  regenerate:\n  - paths: ['a-*.gen']\n    regenerate: derive-a\n    \
+         check: derive-a --check\n  - paths: ['b-*.gen']\n    regenerate: derive-b\n    \
+         check: derive-b --check\n",
+    );
+    for rule in ["a", "b"] {
+        let file = format!("{rule}-out.gen");
+        h.advance_main(&file, "main's\n");
+        h.commit(&h.branch_ws, BRANCH, &file, "branch's\n");
+    }
+    let origin = with_origin(&h);
+    open_pull_request(&h).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let fake = Fake::install(
+        &h,
+        Some(gate.clone()),
+        vec![Plan::Pass("fresh a\n"), Plan::Fresh],
+    );
+
+    let carried = h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+    let deadline = std::time::Instant::now() + SETTLE;
+    while h.tip(BRANCH) == carried.head_after {
+        assert!(std::time::Instant::now() < deadline, "the first rule seals");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    release(&h).await.unwrap();
+    assert_eq!(fake.runs(), 1);
+    assert_eq!(origin_tip(&origin), "", "the second rule still holds it");
+
+    gate.add_permits(1);
+    reaches_origin(&h, &origin).await;
+    assert_eq!(fake.runs(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_released_branch_stays_local_without_a_pull_request_and_while_queued() {
+    let h = harness_or_skip!("publish-local.db");
+    h.commit(&h.branch_ws, BRANCH, "work.txt", "work\n");
+    let origin = with_origin(&h);
+    release(&h).await.unwrap();
+    assert_eq!(origin_tip(&origin), "", "no pull request needs it");
+
+    open_pull_request(&h).await;
+    h.db.execute_script(
+        "INSERT INTO merge_queue_entries
+           (id, project_id, issue_id, branch, head_sha, authorization_ref, priority, risk_tier,
+            checked_in_at_ms, first_checked_in_at_ms, state, state_since_ms, updated_ms)
+         VALUES ('entry', 'proj-1', 'issue-1', 'agent/prep', 'h', 'auth', 'normal', 'low',
+                 1, 1, 'queued', 1, 1);"
+            .to_string(),
+    )
+    .await
+    .unwrap();
+    release(&h).await.unwrap();
+    assert_eq!(origin_tip(&origin), "", "the merge queue froze it");
+
+    h.db.execute(
+        "UPDATE merge_queue_entries SET state = 'withdrawn' WHERE id = 'entry'",
+        (),
+    )
+    .await
+    .unwrap();
+    release(&h).await.unwrap();
+    assert_eq!(origin_tip(&origin), h.tip(BRANCH));
+}
+
+async fn submit_head(h: &Harness, job: &str, execution: &str, head: &str) {
+    h.db.execute_script(format!(
+        "UPDATE jobs SET submission_gate = 1 WHERE id = '{job}';
+         UPDATE merge_requests SET job_id = '{job}' WHERE id = 'mr-1';
+         INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version,
+                                output_name, created_at, updated_at, written_at_commit)
+           VALUES ('a1', '{job}', 'create-pr', 1, '{{\"title\":\"T\"}}', 1, 'create-pr', 1, 1,
+                   '{head}');
+         INSERT INTO pr_submissions (id, project_id, issue_id, execution_id, job_id, node_id,
+                                     merge_request_id, branch, head_oid, generation,
+                                     artifact_id, artifact_version, submitted_at_ms)
+           VALUES ('s1', 'proj-1', 'issue-1', '{execution}', '{job}', 'node', 'mr-1', '{BRANCH}',
+                   '{head}', 1, 'a1', 1, 1);"
+    ))
+    .await
+    .unwrap();
+}
+
+async fn submitted_head(h: &Harness, job: &str) -> String {
+    cairn_db::storage::pr_submissions::current_for_job(&h.db, job)
+        .await
+        .unwrap()
+        .unwrap()
+        .head
+        .head_oid
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_regeneration_publishes_for_the_newest_job_on_a_shared_branch() {
+    use super::preparation::tests::JOB;
+    use super::preparation::{prepare_branch, PreparationRequest};
+    let cancelled = format!("UPDATE jobs SET status = 'cancelled' WHERE id = '{JOB}';");
+    let fixed = "INSERT INTO merge_queue_fixes
+           (entry_id, project_id, issue_id, ejection, landed_sha, original_head, diagnostics,
+            fix_round, execution_id, opened_at_ms, deadline_ms, state)
+         VALUES ('entry', 'proj-1', 'issue-1', '{}', 'l', 'o', '{}', 1, 'exec-2', 1, 2, 'open');"
+        .to_string();
+    for (name, older) in [
+        ("shared-cancelled.db", cancelled),
+        ("shared-queue-fix.db", fixed),
+    ] {
+        let h = harness_or_skip!(name);
+        diverge(&h, false);
+        let origin = with_origin(&h);
+        open_pull_request(&h).await;
+        h.db.execute_script(format!(
+            "UPDATE executions SET lifecycle = 'superseded' WHERE id = 'exec-1';
+             INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq)
+               VALUES ('exec-2', 'recipe-default', 'issue-1', 'proj-1', 'running', 2, 2);
+             INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status,
+                               branch, base_branch, created_at, updated_at)
+               VALUES ('job-next', 'exec-2', 'node', 'issue-1', 'proj-1', 'running', '{BRANCH}',
+                       NULL, 2, 2);
+             {older}"
+        ))
+        .await
+        .unwrap();
+        submit_head(&h, "job-next", "exec-2", &h.tip(BRANCH)).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        Fake::install(&h, Some(gate.clone()), vec![Plan::Pass("fresh\n")]);
+
+        let request =
+            PreparationRequest::new(PROJECT, BRANCH, None, PreparationPurpose::OwnerCommit);
+        prepare_branch(&h.orch, request).await.unwrap();
+        assert_eq!(origin_tip(&origin), "", "{name}: the hold withholds it");
+        gate.add_permits(1);
+        let row = settled(&h).await;
+        assert_eq!(row.state, regenerate::SUCCEEDED, "{name}: {row:?}");
+        reaches_origin(&h, &origin).await;
+        release(&h).await.unwrap();
+        assert_eq!(
+            submitted_head(&h, "job-next").await,
+            h.tip(BRANCH),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_push_an_owners_batch_refused_is_sent_when_the_batch_ends() {
+    use super::preparation::tests::{JOB, RUN};
+    let h = harness_or_skip!("publish-after-batch.db");
+    h.commit(&h.branch_ws, BRANCH, "work.txt", "work\n");
+    let origin = with_origin(&h);
+    open_pull_request(&h).await;
+    h.db.execute_script(format!(
+        "INSERT INTO sessions (id, job_id, status, backend_id, created_at, updated_at)
+           VALUES ('session-batch', '{JOB}', 'open', 'backend', 1, 1);
+         INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason,
+                            created_at, updated_at)
+           VALUES ('turn-batch', 'session-batch', '{RUN}', '{JOB}', 1, 'running', 'initial', 1, 1);
+         INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id,
+                                  tool_use_id, condition_json, state, created_at)
+           VALUES ('wait-batch', '{JOB}', '{RUN}', 'session-batch', 'turn-batch', 'tool-batch',
+                   '{{\"kind\":\"run_batch\",\"request_id\":\"req-owner\",\"commits\":true}}',
+                   'pending', 1);"
+    ))
+    .await
+    .unwrap();
+    release(&h).await.expect_err("the batch holds the branch");
+    assert_eq!(origin_tip(&origin), "");
+
+    h.db.execute(
+        "UPDATE agent_waits SET state = 'resolved' WHERE id = 'wait-batch'",
+        (),
+    )
+    .await
+    .unwrap();
+    super::on_branch_hold_released(&h.orch, JOB);
+    reaches_origin(&h, &origin).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(jj)]
+async fn a_submission_follows_a_regenerated_carry_but_not_an_agents_commit() {
+    use super::preparation::tests::JOB;
+    for unsubmitted in [false, true] {
+        let h = harness_or_skip!(if unsubmitted {
+            "submission-stays.db"
+        } else {
+            "submission-follows.db"
+        });
+        diverge(&h, false);
+        let submitted = h.tip(BRANCH);
+        let origin = with_origin(&h);
+        open_pull_request(&h).await;
+        submit_head(&h, JOB, "exec-1", &submitted).await;
+        if unsubmitted {
+            h.commit(&h.branch_ws, BRANCH, "more.txt", "not submitted\n");
+        }
+        Fake::install(&h, None, vec![Plan::Pass("fresh\n")]);
+        h.prepare(PreparationPurpose::OwnerCommit).await.unwrap();
+        settled(&h).await;
+        reaches_origin(&h, &origin).await;
+        release(&h).await.unwrap();
+
+        let expected = if unsubmitted {
+            submitted
+        } else {
+            h.tip(BRANCH)
+        };
+        assert_eq!(
+            submitted_head(&h, JOB).await,
+            expected,
+            "unsubmitted={unsubmitted}"
+        );
+    }
+}
+
 fn orphan_rule() -> crate::config::project_settings::LandingRegenerateRule {
     crate::config::project_settings::LandingRegenerateRule {
         paths: vec!["*.gen".into()],

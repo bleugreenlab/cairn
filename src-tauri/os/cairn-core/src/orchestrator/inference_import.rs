@@ -339,6 +339,7 @@ pub async fn resolve(
                 Server::Vllm | Server::MlxLm | Server::Omlx => read.config_files.clone(),
                 Server::LlamaCpp => Vec::new(),
             },
+            draft: None,
         },
         served_name: model.name.clone(),
         upstream_id: None,

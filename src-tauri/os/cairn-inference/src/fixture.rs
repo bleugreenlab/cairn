@@ -20,6 +20,7 @@ pub(crate) fn command_profile(id: &str, machines: u32) -> InferenceProfile {
             name: id.into(),
             weights: Vec::new(),
             config_files: Vec::new(),
+            draft: None,
         },
         served_name: id.into(),
         upstream_id: None,

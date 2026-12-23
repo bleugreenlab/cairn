@@ -1617,6 +1617,7 @@ fn problem_field(
         V::ProfileZeroMachines { profile }
         | V::UnpinnedWeights { profile }
         | V::BadWeightFile { profile, .. }
+        | V::BadDraft { profile, .. }
         | V::BadImageDigest { profile, .. }
         | V::BadArtifact { profile, .. }
         | V::NativeSpansMachines { profile, .. }

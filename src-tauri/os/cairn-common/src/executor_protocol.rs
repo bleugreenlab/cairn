@@ -11809,6 +11809,12 @@ pub struct LearnedResourceEstimate {
 /// with `started_at_unix_ms`. Both fields are optional. What a runner gets
 /// wrong talking to an older executor: nothing new; it omits such an attempt
 /// from its account, and the request reads as unknown whether it ran.
+///
+/// No protocol bump: an executor no longer seals a check batch's change bracket
+/// again at the batch's end when the last item's own seal found nothing changed.
+/// The outcome it reports is the one the second seal would have produced, with
+/// evidence on the item that made a change and none on the batch. An older
+/// executor reports the same outcome after sealing twice.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]

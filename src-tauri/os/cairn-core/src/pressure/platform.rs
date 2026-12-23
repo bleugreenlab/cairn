@@ -126,7 +126,11 @@ pub(crate) fn read_process_resources() -> ResourceReading {
             // WHY: Unlike RSS, the macOS physical footprint accounts for compressed memory.
             phys_footprint_bytes: Some(info.ri_phys_footprint),
             rss_bytes: info.ri_resident_size,
-            cpu_time_nanos: info.ri_user_time.saturating_add(info.ri_system_time),
+            // WHY: The kernel reports these times in Mach ticks, which are not nanoseconds on Apple Silicon.
+            cpu_time_nanos: cairn_procmem::platform::mach_ticks_to_nanos(
+                info.ri_user_time.saturating_add(info.ri_system_time),
+                cairn_procmem::platform::mach_timebase(),
+            ),
             energy_nanojoules: (info.ri_billed_energy > 0).then_some(info.ri_billed_energy),
         }
     }
@@ -197,6 +201,39 @@ mod tests {
         assert!(
             reading.phys_footprint_bytes.unwrap_or(0) > 0,
             "phys_footprint should be nonzero on macOS"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cpu_time_agrees_with_getrusage() {
+        const GRANULARITY_NANOS: u64 = 20_000_000;
+        let getrusage_nanos = || {
+            // SAFETY: getrusage fills a zeroed rusage for the calling process.
+            let usage = unsafe {
+                let mut usage: libc::rusage = std::mem::zeroed();
+                assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+                usage
+            };
+            [usage.ru_utime, usage.ru_stime]
+                .iter()
+                .map(|time| time.tv_sec as u64 * 1_000_000_000 + time.tv_usec as u64 * 1_000)
+                .sum::<u64>()
+        };
+        let wall_cap = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let spin_from = getrusage_nanos();
+        while getrusage_nanos() - spin_from < 200_000_000 {
+            assert!(
+                std::time::Instant::now() < wall_cap,
+                "200 ms of CPU not reached within 10 s of wall time"
+            );
+        }
+        let before = getrusage_nanos();
+        let read = read_process_resources().cpu_time_nanos;
+        let after = getrusage_nanos();
+        assert!(
+            read + GRANULARITY_NANOS >= before && read <= after + GRANULARITY_NANOS,
+            "read {read} ns, getrusage {before}..{after} ns"
         );
     }
 

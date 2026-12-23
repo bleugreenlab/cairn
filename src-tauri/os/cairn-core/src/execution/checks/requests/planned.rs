@@ -316,6 +316,8 @@ struct Fold {
     landed_on_tested_base: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     withheld: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpublished: Option<String>,
 }
 
 pub(crate) const SETTLED_CONTEXT: &str = "CASE WHEN consumer='write' \
@@ -564,6 +566,7 @@ pub(crate) async fn load_planned_fold(
                 paths: f.paths,
                 landed_on_tested_base: f.landed_on_tested_base,
                 withheld: f.withheld,
+                unpublished: f.unpublished,
             })
         }))
 }
@@ -592,6 +595,7 @@ pub(crate) async fn record_planned_fold(
         paths: f.paths,
         landed_on_tested_base: f.landed_on_tested_base,
         withheld: f.withheld,
+        unpublished: f.unpublished,
     });
     checkpoint(&db, &id, "fold", &fold).await
 }

@@ -118,10 +118,16 @@ pub fn mach_timebase() -> (u32, u32) {
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn mach_ticks_to_ms(ticks: u64, (numer, denom): (u32, u32)) -> u64 {
-    let nanos = u128::from(ticks) * u128::from(numer) / u128::from(denom.max(1));
-    u64::try_from(nanos / 1_000_000).unwrap_or(u64::MAX)
+fn mach_ticks_to_wide_nanos(ticks: u64, (numer, denom): (u32, u32)) -> u128 {
+    u128::from(ticks) * u128::from(numer) / u128::from(denom.max(1))
+}
+
+pub fn mach_ticks_to_nanos(ticks: u64, timebase: (u32, u32)) -> u64 {
+    u64::try_from(mach_ticks_to_wide_nanos(ticks, timebase)).unwrap_or(u64::MAX)
+}
+
+fn mach_ticks_to_ms(ticks: u64, timebase: (u32, u32)) -> u64 {
+    u64::try_from(mach_ticks_to_wide_nanos(ticks, timebase) / 1_000_000).unwrap_or(u64::MAX)
 }
 
 #[cfg(target_os = "macos")]
@@ -675,6 +681,13 @@ mod tests {
         assert_eq!(mach_ticks_to_ms(24_000_000, (125, 3)), 1000);
         assert_eq!(mach_ticks_to_ms(1_000_000_000, (1, 1)), 1000);
         assert_eq!(mach_ticks_to_ms(u64::MAX, (u32::MAX, 1)), u64::MAX);
+    }
+
+    #[test]
+    fn mach_ticks_become_nanoseconds_under_each_timebase() {
+        assert_eq!(mach_ticks_to_nanos(24_000_000, (125, 3)), 1_000_000_000);
+        assert_eq!(mach_ticks_to_nanos(1_000_000_000, (1, 1)), 1_000_000_000);
+        assert_eq!(mach_ticks_to_nanos(u64::MAX, (125, 3)), u64::MAX);
     }
 
     #[test]

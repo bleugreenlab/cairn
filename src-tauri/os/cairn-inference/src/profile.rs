@@ -126,14 +126,29 @@ pub struct ModelRef {
     pub weights: Vec<WeightFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_files: Vec<ConfigFile>,
+    // WHY: skipped when unset so profiles written before the field keep their canonical
+    // form, and the digests taken of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<DraftModel>,
 }
 
 impl ModelRef {
-    pub fn repos(&self) -> BTreeSet<&str> {
+    pub fn pinned_weights(&self) -> impl Iterator<Item = &WeightFile> {
         self.weights
             .iter()
+            .chain(self.draft.iter().flat_map(|draft| &draft.weights))
+    }
+
+    pub fn pinned_config_files(&self) -> impl Iterator<Item = &ConfigFile> {
+        self.config_files
+            .iter()
+            .chain(self.draft.iter().flat_map(|draft| &draft.config_files))
+    }
+
+    pub fn repos(&self) -> BTreeSet<&str> {
+        self.pinned_weights()
             .map(|weight| weight.repo.as_str())
-            .chain(self.config_files.iter().map(|file| file.repo.as_str()))
+            .chain(self.pinned_config_files().map(|file| file.repo.as_str()))
             .collect()
     }
 
@@ -142,6 +157,99 @@ impl ModelRef {
             Some(weight) => (weight.repo.as_str(), Some(weight.revision.as_str())),
             None => (self.name.as_str(), None),
         }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftModel {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weights: Vec<WeightFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_files: Vec<ConfigFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_quant_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_mode: Option<DflashVerifyMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_window_size: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DflashVerifyMode {
+    Adaptive,
+    Dflash,
+    Off,
+}
+
+impl DflashVerifyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::Dflash => "dflash",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl DraftModel {
+    pub(crate) fn source(&self) -> Option<(&str, &str)> {
+        self.weights
+            .first()
+            .map(|weight| (weight.repo.as_str(), weight.revision.as_str()))
+    }
+
+    fn problems(&self) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.weights.is_empty() {
+            problems.push("it pins no weight file".to_string());
+        }
+        if !self
+            .config_files
+            .iter()
+            .any(|file| file.path == "config.json")
+        {
+            problems.push(
+                "it does not pin its repository's config.json (configFiles), which oMLX reads to load it"
+                    .to_string(),
+            );
+        }
+        for (index, weight) in self.weights.iter().enumerate() {
+            if let Some(problem) = weight.problem() {
+                problems.push(format!("weight file {index}: {problem}"));
+            }
+        }
+        for (index, file) in self.config_files.iter().enumerate() {
+            if let Some(problem) = file.problem() {
+                problems.push(format!("config file {index}: {problem}"));
+            }
+        }
+        let sources: BTreeSet<(&str, &str)> = self
+            .weights
+            .iter()
+            .map(|file| (file.repo.as_str(), file.revision.as_str()))
+            .chain(
+                self.config_files
+                    .iter()
+                    .map(|file| (file.repo.as_str(), file.revision.as_str())),
+            )
+            .collect();
+        if sources.len() > 1 {
+            problems.push(
+                "its files come from more than one repository and revision, but oMLX loads one snapshot directory"
+                    .to_string(),
+            );
+        }
+        if self.block_size == Some(0) {
+            problems.push("blockSize is a positive number of tokens".to_string());
+        }
+        if self.draft_window_size == Some(0) {
+            problems.push("draftWindowSize is a positive number of tokens".to_string());
+        }
+        problems
     }
 }
 
@@ -1011,6 +1119,12 @@ impl InferenceProfile {
                 });
             }
         }
+        problems.extend(self.draft_problems().into_iter().map(|problem| {
+            ValidationError::BadDraft {
+                profile: profile(),
+                problem,
+            }
+        }));
         match &self.engine {
             Engine::Container(container) => {
                 problems.extend(self.container_problems(container));
@@ -1029,6 +1143,19 @@ impl InferenceProfile {
             && self.requirements.memory.is_none()
         {
             problems.push(ValidationError::GeneratedWithoutMemory { profile: profile() });
+        }
+        problems
+    }
+
+    pub(crate) fn draft_problems(&self) -> Vec<String> {
+        let Some(draft) = &self.model.draft else {
+            return Vec::new();
+        };
+        let mut problems = draft.problems();
+        let runs_omlx =
+            matches!(&self.engine, Engine::Native(native) if native.server == Server::Omlx);
+        if !runs_omlx {
+            problems.insert(0, "only a native omlx engine runs one".to_string());
         }
         problems
     }
@@ -1165,6 +1292,7 @@ mod tests {
                 name: "m".into(),
                 weights,
                 config_files: vec![],
+                draft: None,
             },
             served_name: "m".into(),
             upstream_id: None,
@@ -1696,6 +1824,129 @@ mod tests {
             serde_json::from_str::<InferenceProfile>(&json).unwrap(),
             set
         );
+    }
+
+    fn draft() -> DraftModel {
+        DraftModel {
+            weights: vec![weight(SHA)],
+            config_files: vec![ConfigFile {
+                repo: "org/model".into(),
+                revision: "abc123".into(),
+                path: "config.json".into(),
+                sha256: None,
+                git_blob: Some(COMMIT.into()),
+                size: None,
+            }],
+            draft_quant_enabled: Some(false),
+            block_size: Some(8),
+            verify_mode: Some(DflashVerifyMode::Adaptive),
+            draft_window_size: None,
+        }
+    }
+
+    fn drafted(engine: Engine, draft: DraftModel) -> InferenceProfile {
+        let mut profile = profile(engine, vec![weight(SHA)]);
+        profile.model.draft = Some(draft);
+        profile
+    }
+
+    #[test]
+    fn a_draft_round_trips_and_a_profile_without_one_serializes_as_before_the_field() {
+        let plain = profile(Engine::Native(omlx()), vec![weight(SHA)]);
+        assert_eq!(
+            serde_json::to_string(&plain.model).unwrap(),
+            format!(
+                r#"{{"name":"m","weights":[{{"repo":"org/model","revision":"abc123","path":"model.gguf","sha256":"{SHA}"}}]}}"#
+            )
+        );
+        let drafted = drafted(Engine::Native(omlx()), draft());
+        assert_eq!(drafted.problems(), vec![]);
+        let yaml = serde_yaml::to_string(&drafted).unwrap();
+        for line in [
+            "draftQuantEnabled: false",
+            "blockSize: 8",
+            "verifyMode: adaptive",
+        ] {
+            assert!(yaml.contains(line), "{yaml}");
+        }
+        assert!(!yaml.contains("draftWindowSize"), "{yaml}");
+        assert_eq!(
+            serde_yaml::from_str::<InferenceProfile>(&yaml).unwrap(),
+            drafted
+        );
+        let off = yaml.replace("verifyMode: adaptive", "verifyMode: off");
+        assert_eq!(
+            serde_yaml::from_str::<InferenceProfile>(&off)
+                .unwrap()
+                .model
+                .draft
+                .unwrap()
+                .verify_mode,
+            Some(DflashVerifyMode::Off)
+        );
+        let unknown = yaml.replace("verifyMode: adaptive", "verifyMode: ddtree");
+        let error = serde_yaml::from_str::<InferenceProfile>(&unknown).unwrap_err();
+        assert!(error.to_string().contains("ddtree"), "{error}");
+    }
+
+    #[test]
+    fn a_draft_is_refused_off_omlx_and_when_it_is_not_one_pinned_snapshot() {
+        let refused = |engine: Engine, draft: DraftModel, why: &str| {
+            let said: Vec<String> = drafted(engine, draft)
+                .problems()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(
+                matches!(said.as_slice(), [only] if only.contains("draft model") && only.contains(why)),
+                "{why}: {said:?}"
+            );
+        };
+        let image = format!("ghcr.io/org/server@sha256:{SHA}");
+        for engine in [
+            Engine::Native(mlx()),
+            Engine::Native(llama_metal()),
+            Engine::Container(container(image)),
+            Engine::Command {
+                start: "./start.sh".into(),
+                stop: None,
+                description: None,
+            },
+        ] {
+            refused(engine, draft(), "only a native omlx engine");
+        }
+        type Change = fn(&mut DraftModel);
+        let cases: [(Change, &str); 9] = [
+            (|draft| draft.weights.clear(), "pins no weight file"),
+            (|draft| draft.config_files.clear(), "config.json"),
+            (
+                |draft| draft.config_files[0].path = "tokenizer.json".into(),
+                "config.json",
+            ),
+            (
+                |draft| draft.weights[0].sha256 = "short".into(),
+                "weight file 0: sha256",
+            ),
+            (
+                |draft| draft.config_files[0].git_blob = Some("short".into()),
+                "config file 0: gitBlob",
+            ),
+            (
+                |draft| draft.config_files[0].repo = "org/other".into(),
+                "more than one repository",
+            ),
+            (
+                |draft| draft.weights[0].revision = "def456".into(),
+                "more than one repository",
+            ),
+            (|draft| draft.block_size = Some(0), "blockSize"),
+            (|draft| draft.draft_window_size = Some(0), "draftWindowSize"),
+        ];
+        for (change, why) in cases {
+            let mut changed = draft();
+            change(&mut changed);
+            refused(Engine::Native(omlx()), changed, why);
+        }
     }
 
     #[test]

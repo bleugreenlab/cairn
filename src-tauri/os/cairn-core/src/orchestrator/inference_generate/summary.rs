@@ -117,7 +117,7 @@ pub fn derive(
         },
     };
     let mut weights: Vec<WeightRepo> = Vec::new();
-    for file in &profile.model.weights {
+    for file in profile.model.pinned_weights() {
         let repo = WeightRepo {
             repo: file.repo.clone(),
             revision: file.revision.clone(),
@@ -126,7 +126,11 @@ pub fn derive(
             weights.push(repo);
         }
     }
-    let sizes: Vec<Option<u64>> = profile.model.weights.iter().map(|file| file.size).collect();
+    let sizes: Vec<Option<u64>> = profile
+        .model
+        .pinned_weights()
+        .map(|file| file.size)
+        .collect();
     let download_bytes = if sizes.is_empty() {
         unknown.push("download size: the draft pins no weight files".to_string());
         None
@@ -513,6 +517,20 @@ requirements:
         assert!(text.contains("- download: unknown"), "{text}");
         assert!(text.contains("the pool's memory is unknown"), "{text}");
         assert!(!text.contains("reason"), "no reason is invented: {text}");
+    }
+
+    #[test]
+    fn a_draft_model_is_named_and_counted_in_the_download() {
+        let mut profile = profile(", size: 1073741824", "");
+        let mut file = profile.model.weights[0].clone();
+        file.repo = "org/Draft".into();
+        profile.model.draft = Some(cairn_inference::DraftModel {
+            weights: vec![file],
+            ..Default::default()
+        });
+        let summary = derive(&profile, None, Err("unread"));
+        assert_eq!(summary.download_bytes, Some(3 << 30));
+        assert!(render(&summary).contains("- weights: org/Model-GGUF, org/Draft"));
     }
 
     #[test]

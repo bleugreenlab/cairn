@@ -345,6 +345,103 @@ pub(crate) async fn carry(
     }
 }
 
+const AUTOMATIC_COMMIT_WALK: usize = 32;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn follow_automatic_commits(
+    orch: &crate::orchestrator::Orchestrator,
+    db: &cairn_db::storage::LocalDb,
+    project_id: &str,
+    job_id: &str,
+    store: &std::path::Path,
+    branch: &str,
+    head: &str,
+    published: bool,
+) -> Result<(), String> {
+    let Some(current) = pr_submissions::current_for_job(db, job_id)
+        .await
+        .map_err(|error| format!("read the current submission of `{branch}`: {error}"))?
+    else {
+        return Ok(());
+    };
+    let submitted = current.head.head_oid.as_str();
+    if submitted == head {
+        return Ok(());
+    }
+    if let Some(base) =
+        base_of_automatic_commits(db, project_id, store, branch, submitted, head).await?
+    {
+        carry(orch, db, job_id, submitted, head, &base, published).await;
+    }
+    Ok(())
+}
+
+// WHY: Any commit that is neither an accepted base carry nor a recorded regeneration ends the
+// walk, so a head holding work its author has not submitted is never submitted for them.
+async fn base_of_automatic_commits(
+    db: &cairn_db::storage::LocalDb,
+    project_id: &str,
+    store: &std::path::Path,
+    branch: &str,
+    submitted: &str,
+    head: &str,
+) -> Result<Option<String>, String> {
+    let mut cursor = head.to_string();
+    let mut base = None;
+    for _ in 0..AUTOMATIC_COMMIT_WALK {
+        if cursor == submitted {
+            return Ok(base);
+        }
+        let carried = db
+            .query_opt(
+                "SELECT head_before, base_commit FROM branch_advance_acceptances
+                  WHERE head_after = ?1 AND project_id = ?2 AND branch = ?3
+                    AND status = 'accepted'
+                  ORDER BY created_at DESC LIMIT 1",
+                (cursor.clone(), project_id.to_string(), branch.to_string()),
+                |row| Ok((row.text(0)?, row.text(1)?)),
+            )
+            .await
+            .map_err(|error| format!("read the base carries of `{branch}`: {error}"))?;
+        if let Some((before, onto)) = carried {
+            base.get_or_insert(onto);
+            cursor = before;
+            continue;
+        }
+        let regenerated = db
+            .query_opt(
+                "SELECT base_commit FROM branch_regenerations
+                  WHERE project_id = ?1 AND bookmark = ?2 AND commit_id = ?3
+                  ORDER BY id DESC LIMIT 1",
+                (project_id.to_string(), branch.to_string(), cursor.clone()),
+                |row| row.text(0),
+            )
+            .await
+            .map_err(|error| format!("read the regenerations of `{branch}`: {error}"))?;
+        let Some(onto) = regenerated else {
+            return Ok(None);
+        };
+        base.get_or_insert(onto);
+        cursor = first_parent(store, &cursor).await?;
+    }
+    Ok(None)
+}
+
+async fn first_parent(store: &std::path::Path, commit: &str) -> Result<String, String> {
+    let git_dir = cairn_core_base::jj::store_git_dir(store)
+        .ok_or_else(|| format!("resolve the backing repository of {}", store.display()))?;
+    let revision = format!("{commit}^1");
+    tokio::task::spawn_blocking(move || {
+        crate::runs::publication::git_output(
+            &git_dir,
+            &["--git-dir=.", "rev-parse", "--verify", &revision],
+            "read a regeneration's parent",
+        )
+    })
+    .await
+    .map_err(|error| format!("the parent lookup worker failed: {error}"))?
+}
+
 pub async fn after_recorded(orch: &crate::orchestrator::Orchestrator, submission: &Submission) {
     let head = &submission.head;
     log::info!(

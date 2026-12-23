@@ -315,6 +315,7 @@ mod tests {
                 name: "m".into(),
                 weights: vec![],
                 config_files: vec![],
+                draft: None,
             },
             served_name: "m".into(),
             upstream_id: None,

@@ -602,6 +602,7 @@ pub fn starting_profile(
                 Server::Vllm | Server::MlxLm | Server::Omlx => source.config_files.clone(),
                 Server::LlamaCpp => Vec::new(),
             },
+            draft: None,
         },
         served_name: match template.server {
             Server::Omlx => model
@@ -925,11 +926,21 @@ fn engine_words(profile: &InferenceProfile) -> (Vec<&str>, Option<&str>) {
 }
 
 fn weight_size(profile: &InferenceProfile, model: Option<&Model>) -> Option<(u64, String)> {
-    let listed = &profile.model.weights;
-    if !listed.is_empty() && listed.iter().all(|file| file.size.is_some()) {
-        let bytes = listed.iter().filter_map(|file| file.size).sum();
-        return Some((bytes, "its listed weight files".into()));
+    let pinned = &profile.model;
+    let with_draft = pinned
+        .draft
+        .as_ref()
+        .map_or("", |_| " and its draft model's");
+    if !pinned.weights.is_empty() && pinned.pinned_weights().all(|file| file.size.is_some()) {
+        let bytes = pinned.pinned_weights().filter_map(|file| file.size).sum();
+        return Some((bytes, format!("its listed weight files{with_draft}")));
     }
+    let draft_bytes: u64 = pinned
+        .draft
+        .iter()
+        .flat_map(|draft| &draft.weights)
+        .map(|file| file.size)
+        .sum::<Option<u64>>()?;
     let facts = &model?.facts;
     let parameters = facts.parameters?;
     let label = profile
@@ -943,8 +954,11 @@ fn weight_size(profile: &InferenceProfile, model: Option<&Model>) -> Option<(u64
         bits => bits,
     };
     Some((
-        parameters * u64::from(bits) / 8,
-        format!("{:.1}B parameters at {label}", parameters as f64 / 1e9),
+        parameters * u64::from(bits) / 8 + draft_bytes,
+        format!(
+            "{:.1}B parameters at {label}{with_draft}",
+            parameters as f64 / 1e9
+        ),
     ))
 }
 
@@ -2067,6 +2081,39 @@ mod tests {
             panic!("an MLX profile is sized");
         };
         assert_eq!(kv, Some((131_072, 4 * GIB)));
+    }
+
+    #[test]
+    fn a_draft_model_s_weights_count_toward_the_memory_a_profile_needs() {
+        let file = |size: Option<u64>| WeightFile {
+            repo: "org/model".into(),
+            revision: "abc".into(),
+            path: "model.safetensors".into(),
+            sha256: "0".repeat(64),
+            size,
+        };
+        let mut profile = command("unused", None);
+        profile.quantization = Some("4bit".into());
+        profile.engine = Engine::Native(omlx_native(None, None));
+        profile.model.draft = Some(crate::profile::DraftModel {
+            weights: vec![file(Some(GIB))],
+            ..Default::default()
+        });
+        let mut model = Model::named("m");
+        model.facts.parameters = Some(2 * 16 * GIB);
+        let sized = |profile: &InferenceProfile| match predict_need(
+            profile,
+            Some(&model),
+            EnginePins::embedded(),
+        ) {
+            Ok(PredictedNeed::Sized { weight_bytes, .. }) => Some(weight_bytes),
+            _ => None,
+        };
+        assert_eq!(sized(&profile), Some(17 * GIB), "beside the parameters");
+        profile.model.weights = vec![file(Some(20 * GIB))];
+        assert_eq!(sized(&profile), Some(21 * GIB), "beside the listed files");
+        profile.model.draft.as_mut().unwrap().weights[0].size = None;
+        assert_eq!(sized(&profile), None, "an unsized draft is not left out");
     }
 
     #[test]

@@ -44,7 +44,7 @@ pub(super) fn before_conflict_notice(store: &Path) {
 }
 
 macro_rules! harness_or_skip {
-    ($name:literal) => {{
+    ($name:expr) => {{
         let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
             return;
         };
