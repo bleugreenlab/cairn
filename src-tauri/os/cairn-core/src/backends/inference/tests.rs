@@ -516,6 +516,7 @@ fn catalog_availability_tracks_residents_stops_and_loading_without_discovery_ref
             Some(Phase::Starting {
                 since_ms: 3_000,
                 requested_ms: 2_000,
+                leftover: Default::default(),
             }),
             json!({"state":"loading", "pool":"sparks", "expectedLoadMs":1211000, "elapsedMs":60000}),
         ),

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +29,8 @@ pub enum Phase {
     Starting {
         since_ms: i64,
         requested_ms: i64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        leftover: Leftover,
     },
     Healthy {
         since_ms: i64,
@@ -179,7 +181,7 @@ pub enum Report {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Observation {
-    StartSent,
+    StartSent { leftover: Leftover },
     NotSent { reason: String },
     Report(Report),
     Probed { healthy: bool },
@@ -191,9 +193,10 @@ pub enum Observation {
 pub fn observe(current: &Phase, observation: Observation, now_ms: i64) -> Option<Phase> {
     use Observation as O;
     match (current, observation) {
-        (Phase::Reserving { since_ms, .. }, O::StartSent) => Some(Phase::Starting {
+        (Phase::Reserving { since_ms, .. }, O::StartSent { leftover }) => Some(Phase::Starting {
             since_ms: now_ms,
             requested_ms: *since_ms,
+            leftover,
         }),
         (
             Phase::Reserving {
@@ -284,20 +287,74 @@ pub fn late_start_failure<'a>(current: &Phase, report: &'a Report) -> Option<&'a
 pub const LOADED_SHARE: (u64, u64) = (1, 2);
 pub const GONE_SHARE: (u64, u64) = (1, 10);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineIdentity {
+    pub pid: u32,
+    pub launched: String,
+}
+
+pub type Leftover = BTreeMap<MachineName, Option<EngineIdentity>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allocation {
     pub held_bytes: Option<u64>,
     pub footprint_bytes: Option<u64>,
+    pub engine: Option<EngineIdentity>,
+    pub engine_unlisted: bool,
+}
+
+impl Allocation {
+    fn unloaded(&self) -> bool {
+        self.engine_unlisted
+            || matches!(
+                (self.held_bytes, self.footprint_bytes),
+                (Some(held), Some(footprint)) if held < share(footprint, LOADED_SHARE)
+            )
+    }
+
+    fn replaces(&self, previous: &Option<EngineIdentity>) -> bool {
+        matches!((&self.engine, previous), (Some(engine), Some(previous)) if engine != previous)
+    }
+}
+
+pub fn leftover(allocations: &BTreeMap<MachineName, Allocation>) -> Leftover {
+    allocations
+        .iter()
+        .filter(|(_, allocation)| !allocation.unloaded())
+        .map(|(machine, allocation)| (machine.clone(), allocation.engine.clone()))
+        .collect()
+}
+
+fn share(bytes: u64, (num, den): (u64, u64)) -> u64 {
+    bytes / den * num
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AllocationWatch {
     peaks: BTreeMap<MachineName, u64>,
+    replaced: BTreeSet<MachineName>,
 }
 
 impl AllocationWatch {
+    pub fn observe_start(
+        &mut self,
+        allocations: &BTreeMap<MachineName, Allocation>,
+        leftover: &Leftover,
+    ) -> Option<String> {
+        let mut own = allocations.clone();
+        own.retain(|machine, allocation| {
+            let Some(previous) = leftover.get(machine) else {
+                return true;
+            };
+            if allocation.unloaded() || allocation.replaces(previous) {
+                self.replaced.insert(machine.clone());
+            }
+            self.replaced.contains(machine)
+        });
+        self.observe(&own)
+    }
+
     pub fn observe(&mut self, allocations: &BTreeMap<MachineName, Allocation>) -> Option<String> {
-        let share = |bytes: u64, (num, den): (u64, u64)| bytes / den * num;
         for (machine, allocation) in allocations {
             let (Some(held), Some(footprint)) = (allocation.held_bytes, allocation.footprint_bytes)
             else {
@@ -415,6 +472,7 @@ mod tests {
         Phase::Starting {
             since_ms: T0 + 5_000,
             requested_ms: T0,
+            leftover: Leftover::new(),
         }
     }
 
@@ -423,7 +481,14 @@ mod tests {
         let phase = request(None, Request::Start, T0).unwrap();
         assert_eq!(phase, reserving());
         assert!(phase.reserves());
-        let phase = observe(&phase, Observation::StartSent, T0 + 5_000).unwrap();
+        let phase = observe(
+            &phase,
+            Observation::StartSent {
+                leftover: Leftover::new(),
+            },
+            T0 + 5_000,
+        )
+        .unwrap();
         assert_eq!(phase, starting());
         assert_eq!(
             observe(&phase, Observation::Report(Report::Starting), T0 + 6_000),
@@ -697,6 +762,8 @@ mod tests {
                     Allocation {
                         held_bytes: held.map(|gib| gib << 30),
                         footprint_bytes: footprint.map(|gib| gib << 30),
+                        engine: None,
+                        engine_unlisted: false,
                     },
                 )
             })
@@ -729,6 +796,56 @@ mod tests {
         watch
             .observe(&allocations(&[("sp1", Some(0), fp), ("sp2", Some(82), fp)]))
             .expect("sp1 fell from 82 GiB to nothing");
+    }
+
+    #[test]
+    fn a_start_counts_loaded_memory_unless_it_may_be_the_previous_engines() {
+        let gpu = |held| allocations(&[("sp1", Some(held), Some(100))]);
+        let run = |held, pid| {
+            let mut engine = gpu(held);
+            engine.values_mut().for_each(|allocation| {
+                allocation.engine = Some(EngineIdentity {
+                    pid,
+                    launched: "Tue Dec 1 10:44:27 2026".into(),
+                })
+            });
+            engine
+        };
+        let mut unlisted = allocations(&[("sp1", None, Some(100))]);
+        unlisted
+            .values_mut()
+            .for_each(|allocation| allocation.engine_unlisted = true);
+
+        for (name, at_launch, samples, lost) in [
+            ("cold", gpu(0), vec![gpu(82), gpu(0)], true),
+            ("unlisted", unlisted, vec![run(82, 2), run(0, 2)], true),
+            ("old gpu", gpu(82), vec![gpu(82), gpu(0), gpu(0)], false),
+            (
+                "old gpu, then new",
+                gpu(82),
+                vec![gpu(82), gpu(0), gpu(82), gpu(0)],
+                true,
+            ),
+            ("old engine", run(82, 1), vec![run(82, 1), run(0, 1)], false),
+            (
+                "new engine at once",
+                run(82, 1),
+                vec![run(82, 2), run(0, 2)],
+                true,
+            ),
+        ] {
+            let leftover = leftover(&at_launch);
+            let mut watch = AllocationWatch::default();
+            let (last, earlier) = samples.split_last().unwrap();
+            for sample in earlier {
+                assert_eq!(watch.observe_start(sample, &leftover), None, "{name}");
+            }
+            assert_eq!(
+                watch.observe_start(last, &leftover).is_some(),
+                lost,
+                "{name}"
+            );
+        }
     }
 
     #[test]

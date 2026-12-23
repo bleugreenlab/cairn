@@ -79,6 +79,7 @@ pub fn starting(since_ms: Ms) -> Phase {
     Phase::Starting {
         since_ms,
         requested_ms: since_ms,
+        leftover: Default::default(),
     }
 }
 

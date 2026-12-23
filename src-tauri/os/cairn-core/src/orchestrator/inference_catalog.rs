@@ -300,7 +300,8 @@ machines:
                             deployment.as_str(),
                             serde_json::to_string(&Phase::Starting {
                                 since_ms: now,
-                                requested_ms: now
+                                requested_ms: now,
+                                leftover: Default::default()
                             })
                             .unwrap(),
                             now,

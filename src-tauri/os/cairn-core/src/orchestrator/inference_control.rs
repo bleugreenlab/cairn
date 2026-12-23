@@ -11,8 +11,8 @@ use cairn_common::executor_protocol::{
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
 use cairn_db::turso::params;
 use cairn_inference::control::{
-    self, Allocation, AllocationWatch, FailureCause, LoadOutcome, Observation, Phase, Report,
-    Request, START_TIMEOUT_SECS, STOPPED_HEALTH_WAIT_SECS, STOP_TIMEOUT_SECS,
+    self, Allocation, AllocationWatch, EngineIdentity, FailureCause, LoadOutcome, Observation,
+    Phase, Report, Request, START_TIMEOUT_SECS, STOPPED_HEALTH_WAIT_SECS, STOP_TIMEOUT_SECS,
 };
 use cairn_inference::fit::{predict_need, DeploymentNeed, DeploymentNeedBasis};
 use cairn_inference::render::{
@@ -105,6 +105,28 @@ impl MachineReading {
 
     pub fn held(&self, deployment: &DeploymentId) -> Attributed {
         deployment_held(&self.engines, deployment.as_str())
+    }
+
+    fn engine_of(&self, deployment: &DeploymentId) -> Option<&EngineMemoryReading> {
+        let name = cairn_inference::render::container_name(deployment.as_str(), 0);
+        self.engines
+            .value()?
+            .iter()
+            .find(|engine| engine.name == name)
+    }
+
+    fn engine_identity(&self, deployment: &DeploymentId) -> Option<EngineIdentity> {
+        let engine = self.engine_of(deployment)?;
+        Some(EngineIdentity {
+            pid: engine.root_pid?,
+            launched: engine.root_start.clone()?,
+        })
+    }
+
+    fn engine_unlisted(&self, deployment: &DeploymentId) -> bool {
+        self.gpu_allocated_bytes.is_none()
+            && self.engines.value().is_some()
+            && self.engine_of(deployment).is_none()
     }
 
     pub fn deployment_bytes(&self, deployment: &DeploymentId) -> Option<(u64, FootprintSource)> {
@@ -552,6 +574,7 @@ async fn record_load(
         Phase::Starting {
             since_ms,
             requested_ms,
+            ..
         } => (*requested_ms, Some(*since_ms)),
         other => (other.since_ms(), None),
     };
@@ -1247,11 +1270,27 @@ async fn note_late_start_failure(
 #[derive(Debug, Default)]
 pub(crate) struct Probes {
     last: HashMap<DeploymentId, i64>,
-    allocations: HashMap<DeploymentId, AllocationWatch>,
+    allocations: HashMap<DeploymentId, (String, AllocationWatch)>,
     unknown_probed: HashSet<DeploymentId>,
 }
 
+fn allocation_generation(row: &StateRow) -> String {
+    match &row.command_id {
+        Some(command_id) => format!("start:{command_id}"),
+        None => format!("adopted:{}", row.phase.since_ms()),
+    }
+}
+
 impl Probes {
+    fn watch(&mut self, id: &DeploymentId, generation: String) -> &mut AllocationWatch {
+        let (current, watch) = self.allocations.entry(id.clone()).or_default();
+        if *current != generation {
+            *current = generation;
+            *watch = AllocationWatch::default();
+        }
+        watch
+    }
+
     fn due(&mut self, id: &DeploymentId, now_ms: i64) -> bool {
         match self.last.get(id) {
             Some(last) if now_ms - last < PROBE_INTERVAL_MS => false,
@@ -1337,6 +1376,12 @@ fn allocations_of(
                         .and_then(|reading| reading.deployment_bytes(&deployment.id))
                         .map(|(bytes, _)| bytes),
                     footprint_bytes: need.get(machine.as_str()).copied(),
+                    engine: readings
+                        .get(machine.as_str())
+                        .and_then(|reading| reading.engine_identity(&deployment.id)),
+                    engine_unlisted: readings
+                        .get(machine.as_str())
+                        .is_some_and(|reading| reading.engine_unlisted(&deployment.id)),
                 },
             )
         })
@@ -1426,11 +1471,11 @@ pub(crate) async fn tick(
                     &history,
                     Some(&row.phase),
                 );
-                let lost = probes
-                    .allocations
-                    .entry(id.clone())
-                    .or_default()
-                    .observe(&allocations);
+                let watch = probes.watch(id, allocation_generation(row));
+                let lost = match &row.phase {
+                    Phase::Starting { leftover, .. } => watch.observe_start(&allocations, leftover),
+                    _ => watch.observe(&allocations),
+                };
                 if let Some(reason) = lost {
                     probes.allocations.remove(id);
                     apply(
@@ -1645,12 +1690,20 @@ pub(crate) async fn launch(
             return Ok(());
         }
     }
+    let history = load_history(db).await?;
     let command = new_command_id("start");
+    let leftover = control::leftover(&allocations_of(
+        &inventory,
+        deployment,
+        &heads.readings(),
+        &history,
+        None,
+    ));
     let sent = apply(
         db,
         &inventory,
         id,
-        Observation::StartSent,
+        Observation::StartSent { leftover },
         Matching::Any,
         Some(command.clone()),
         now_ms,
@@ -1978,10 +2031,18 @@ pub mod testing {
             self.readings.lock().unwrap().remove(name);
         }
         pub fn apple(&self, name: &str, engines: Vec<EngineMemoryReading>) {
+            self.apple_at(name, 1, engines);
+        }
+        pub fn apple_at(
+            &self,
+            name: &str,
+            measured_at_unix_ms: u64,
+            engines: Vec<EngineMemoryReading>,
+        ) {
             let mut readings = self.readings.lock().unwrap();
             let reading = readings.get_mut(name).expect("attached first");
             reading.gpu_allocated_bytes = None;
-            reading.engines = Measurement::measured(1, engines);
+            reading.engines = Measurement::measured(measured_at_unix_ms, engines);
         }
         pub fn run(&self, name: &str, request_id: &str, restartable: bool, resident_gib: u64) {
             self.running
@@ -2482,6 +2543,7 @@ pub(crate) mod tests {
             Phase::Starting {
                 since_ms: 0,
                 requested_ms: 0,
+                leftover: Default::default(),
             },
             Phase::Healthy {
                 since_ms: 1,
@@ -3055,6 +3117,157 @@ pub(crate) mod tests {
             reason.contains("the memory it held on bginf-sp2 fell to 1.0 GiB"),
             "{reason}"
         );
+    }
+    #[tokio::test]
+    async fn a_rapid_restart_does_not_carry_the_previous_starts_peak_into_the_new_start() {
+        let db = sparks_db("inference-control-rapid-restart").await;
+        let heads = FakeHeads::default();
+        insert_footprint(&db, 100).await;
+        heads.attach(SP1, 110, 0);
+        heads.attach(SP2, 110, 0);
+        let mut probes = Probes::default();
+        let start_id = started(&db, &heads).await;
+        on_report(
+            &db,
+            report(
+                &start_id,
+                DeploymentPhaseReport::Healthy {
+                    ran_start: true,
+                    timing: None,
+                },
+            ),
+            10_000,
+        )
+        .await
+        .unwrap();
+        heads.attach(SP1, 28, 82);
+        heads.attach(SP2, 28, 82);
+        tick(&db, &heads, &mut probes, 11_000).await.unwrap();
+        assert_eq!(phase(&db, DSV4F).await.label(), "healthy");
+
+        request(&db, &heads, DSV4F, Request::Stop, 12_000)
+            .await
+            .unwrap();
+        let (_, stop_id, _, operation) = heads.last_sent();
+        assert!(matches!(operation, DeploymentOperation::Stop { .. }));
+        on_report(
+            &db,
+            report(&stop_id, DeploymentPhaseReport::Stopped),
+            13_000,
+        )
+        .await
+        .unwrap();
+        request(&db, &heads, DSV4F, Request::Start, 14_000)
+            .await
+            .unwrap();
+        launch(&db, &heads, &DSV4F.into(), 15_000).await.unwrap();
+
+        heads.attach(SP1, 110, 0);
+        heads.attach(SP2, 110, 0);
+        tick(&db, &heads, &mut probes, 16_000).await.unwrap();
+        assert!(matches!(
+            phase(&db, DSV4F).await,
+            Phase::Starting {
+                since_ms: 15_000,
+                requested_ms: 14_000,
+                ..
+            }
+        ));
+    }
+    #[tokio::test]
+    async fn a_start_ignores_pre_start_gpu_samples_but_still_fails_on_a_post_start_crash() {
+        let db = sparks_db("inference-control-stale-gpu-sample").await;
+        let heads = FakeHeads::default();
+        insert_footprint(&db, 100).await;
+        heads.attach(SP1, 28, 82);
+        heads.attach(SP2, 110, 0);
+        let mut probes = Probes::default();
+        started(&db, &heads).await;
+
+        tick(&db, &heads, &mut probes, 10_000).await.unwrap();
+        heads.attach(SP1, 110, 0);
+        tick(&db, &heads, &mut probes, 11_000).await.unwrap();
+        assert_eq!(phase(&db, DSV4F).await.label(), "starting");
+
+        heads.attach(SP1, 28, 82);
+        tick(&db, &heads, &mut probes, 12_000).await.unwrap();
+        assert_eq!(phase(&db, DSV4F).await.label(), "starting");
+        heads.attach(SP1, 110, 0);
+        tick(&db, &heads, &mut probes, 13_000).await.unwrap();
+        assert_eq!(phase(&db, DSV4F).await.label(), "failed");
+    }
+    #[tokio::test]
+    async fn a_start_ignores_the_previous_engine_but_fails_when_its_own_crashes() {
+        use cairn_common::executor_protocol::EngineMemoryState;
+        let run = |pid, held: Option<u64>| EngineMemoryReading {
+            root_pid: Some(pid),
+            ..engine(
+                QWEN,
+                held.map_or(EngineMemoryState::Gone, |_| EngineMemoryState::Complete),
+                held,
+            )
+        };
+        let old = |held| run(1, held);
+        let new = |held| run(2, held);
+        for (clock, executor_clock_ms) in [("ahead", 60_000), ("level", 0), ("behind", -60_000)] {
+            for (case, samples) in [
+                (
+                    "old engine seen going",
+                    vec![old(Some(ENGINE)), old(None), new(Some(ENGINE)), new(None)],
+                ),
+                ("new engine at once", vec![new(Some(ENGINE)), new(None)]),
+            ] {
+                let name = format!("{case}, clock {clock}");
+                let db = sparks_db(&format!(
+                    "inference-control-previous-engine-{clock}-{}",
+                    samples.len()
+                ))
+                .await;
+                db.execute(
+                    "UPDATE inference_profiles SET body_json = ?2 WHERE id = ?1",
+                    params![QWEN, serde_json::to_string(&apple(QWEN)).unwrap()],
+                )
+                .await
+                .unwrap();
+                let heads = FakeHeads::default();
+                let sample = |sampled_ms: i64, engine| {
+                    let at = (sampled_ms + executor_clock_ms) as u64;
+                    heads.apple_at(SP1, at, vec![engine]);
+                };
+                heads.attach(SP1, 100, 0);
+                sample(100_500, old(Some(ENGINE)));
+                let mut probes = Probes::default();
+                request(&db, &heads, QWEN, Request::Start, 100_000)
+                    .await
+                    .unwrap();
+                launch(&db, &heads, &QWEN.into(), 101_000).await.unwrap();
+
+                let mut now_ms = 101_000;
+                for engine in samples {
+                    assert_eq!(phase(&db, QWEN).await.label(), "starting", "{name}");
+                    now_ms += 1_000;
+                    sample(now_ms - 500, engine);
+                    tick(&db, &heads, &mut probes, now_ms).await.unwrap();
+                }
+                let Phase::Failed {
+                    at_ms,
+                    reason,
+                    was_healthy,
+                    ..
+                } = phase(&db, QWEN).await
+                else {
+                    panic!("the new engine's crash failed the start: {name}");
+                };
+                assert_eq!(at_ms, now_ms);
+                assert!(!was_healthy);
+                assert!(
+                    reason.contains(
+                        "the memory it held on bginf-sp1 fell to 0.0 GiB after reaching 15.8 GiB"
+                    ),
+                    "{reason}"
+                );
+            }
+        }
     }
     #[tokio::test]
     async fn a_reserving_start_records_what_it_waits_on_and_gives_up_at_its_bound() {

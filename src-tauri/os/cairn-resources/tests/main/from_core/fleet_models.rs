@@ -161,6 +161,7 @@ mod host {
                 Phase::Starting {
                     since_ms: now - 5_000,
                     requested_ms: requested,
+                    leftover: Default::default(),
                 },
                 "loading",
             ),

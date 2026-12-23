@@ -1295,6 +1295,7 @@ mod tests {
         let starting = Some(Phase::Starting {
             since_ms: 1,
             requested_ms: 1,
+            leftover: Default::default(),
         });
         let mut bare = run();
         bare.generation_id = None;
@@ -1590,6 +1591,7 @@ mod tests {
         let starting = Some(Phase::Starting {
             since_ms: 1,
             requested_ms: 1,
+            leftover: Default::default(),
         });
         let arms = || {
             [

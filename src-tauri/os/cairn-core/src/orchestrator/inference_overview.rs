@@ -2078,6 +2078,7 @@ deployments:
             Phase::Starting {
                 since_ms: 400_000,
                 requested_ms: 420_000,
+                leftover: Default::default(),
             },
         );
         world.loads.insert(
@@ -2117,6 +2118,7 @@ deployments:
             Phase::Starting {
                 since_ms: 400_000,
                 requested_ms: 420_000,
+                leftover: Default::default(),
             },
         );
         let mut first = healthy_load(524_000, &[]);

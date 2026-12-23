@@ -2316,6 +2316,7 @@ machines:
                         Phase::Starting {
                             since_ms: now,
                             requested_ms: now,
+                            leftover: Default::default(),
                         },
                     )
                     .await;
@@ -3477,6 +3478,7 @@ machines:
             Phase::Starting {
                 since_ms: 2,
                 requested_ms: 1,
+                leftover: Default::default(),
             },
         )
         .await;
