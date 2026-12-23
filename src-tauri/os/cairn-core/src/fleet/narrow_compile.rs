@@ -72,27 +72,12 @@ enum Selection {
     Workspace,
 }
 
-fn selection(command: &str) -> Option<Selection> {
-    let command = command.trim();
-    let workspace_command = command.strip_prefix("cd src-tauri &&");
-    let command = workspace_command.unwrap_or(command).trim_start();
-    let command = match command.strip_prefix("CARGO_BUILD_JOBS=") {
-        Some(assignment) => {
-            let (count, rest) = assignment.split_once([' ', '\t'])?;
-            if !count.bytes().all(|byte| byte.is_ascii_digit()) || count.parse::<u32>().ok()? == 0 {
-                return None;
-            }
-            rest.trim_start()
-        }
-        None => command,
-    };
-    let argv = cairn_common::shell_words::literal_argv(command)?;
-    if workspace_command.is_some() && argv.first()?.as_str() != "cargo" {
-        return None;
+fn select_argv(words: &[&str]) -> Option<Selection> {
+    if words == ["bun", "run", "check:rust"] {
+        return Some(Selection::Workspace);
     }
-    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
     let build = words.starts_with(&["cargo", "build"]);
-    let flags: &[&str] = match words.as_slice() {
+    let flags: &[&str] = match words {
         ["cargo", "build" | "test" | "check" | "clippy", rest @ ..] => rest,
         ["bun", "run", "test:rust", "suite", rest @ ..] => rest,
         ["bun", "run", "test:rust" | "test:rust:full", rest @ ..] => rest,
@@ -117,7 +102,12 @@ fn selection(command: &str) -> Option<Selection> {
         let (flag, attached) = match word.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
             _ => match word {
-                short if short.len() > 2 && !short.starts_with("--") && short != "-vv" => {
+                short
+                    if short.len() > 2
+                        && short.is_char_boundary(2)
+                        && !short.starts_with("--")
+                        && short != "-vv" =>
+                {
                     (&short[..2], Some(&short[2..]))
                 }
                 _ => (word, None),
@@ -156,16 +146,104 @@ fn selection(command: &str) -> Option<Selection> {
     }
 }
 
-fn selections(items: &[ProcessBatchItem]) -> Vec<Option<Selection>> {
+#[derive(Default)]
+struct CommandSelections {
+    compiles: Vec<Selection>,
+    unknown: bool,
+}
+
+fn selection(command: &str) -> CommandSelections {
+    use cairn_common::shell_words::{
+        command_line_without_redirects, is_assignment, Element, Operator, Piece,
+    };
+
+    let Some(elements) = command_line_without_redirects(command) else {
+        return CommandSelections {
+            unknown: true,
+            ..Default::default()
+        };
+    };
+    let mut result = CommandSelections::default();
+    let mut in_workspace_dir = false;
+    for (index, element) in elements.iter().enumerate() {
+        let Element::Piece(Piece::Command(words)) = element else {
+            result.unknown |= !matches!(
+                element,
+                Element::Operator(Operator::And | Operator::Or | Operator::Sequence)
+            );
+            continue;
+        };
+        let assignments = words.iter().take_while(|word| is_assignment(word)).count();
+        let argv = &words[assignments..];
+        let args: Vec<_> = argv.iter().map(|word| word.text.as_str()).collect();
+        if words.iter().any(|word| word.substituted) {
+            result.unknown = true;
+            continue;
+        }
+        if let ["cd", "src-tauri"] = args.as_slice() {
+            if assignments == 0
+                && !in_workspace_dir
+                && matches!(
+                    elements.get(index + 1),
+                    Some(Element::Operator(Operator::And))
+                )
+            {
+                in_workspace_dir = true;
+                continue;
+            }
+        }
+        result.unknown |= words[..assignments].iter().any(|word| {
+            !(word.literal
+                && (word.text == "CAIRN_CHECK_RAW=1"
+                    || word
+                        .text
+                        .strip_prefix("CARGO_BUILD_JOBS=")
+                        .is_some_and(|count| count.parse::<u32>().is_ok_and(|count| count > 0))))
+        });
+        if assignments == 0
+            && matches!(argv, [program, format, ..] if program.literal && program.text == "printf"
+                && format.literal && matches!(format.text.as_str(), "%s" | r"%s\n"))
+        {
+            continue;
+        }
+        if in_workspace_dir && args.first() != Some(&"cargo") {
+            result.unknown = true;
+        }
+        match argv
+            .iter()
+            .all(|word| word.literal)
+            .then(|| select_argv(&args))
+            .flatten()
+        {
+            Some(selection) => result.compiles.push(selection),
+            None => result.unknown = true,
+        }
+    }
+    result
+}
+
+fn selections(items: &[ProcessBatchItem]) -> Vec<CommandSelections> {
     items
         .iter()
         .map(|item| {
-            let shown = !matches!(item.execution, ProcessBatchExecution::NativeShell)
-                || item.args.len() == 1;
-            if item.command_resource_identity.is_some() || !shown {
-                return None;
+            if item.command_resource_identity.is_some() {
+                return CommandSelections::default();
             }
-            selection(&item_command(item))
+            match item.execution {
+                ProcessBatchExecution::NativeShell if item.args.len() == 1 => {
+                    selection(&item_command(item))
+                }
+                ProcessBatchExecution::NativeShell => CommandSelections::default(),
+                ProcessBatchExecution::Direct => {
+                    let argv: Vec<_> = std::iter::once(item.program.as_str())
+                        .chain(item.args.iter().map(String::as_str))
+                        .collect();
+                    CommandSelections {
+                        compiles: select_argv(&argv).into_iter().collect(),
+                        unknown: false,
+                    }
+                }
+            }
         })
         .collect()
 }
@@ -177,14 +255,24 @@ pub(super) fn classify(
 ) -> Vec<CompileClosure> {
     selections(items)
         .into_iter()
-        .map(|selection| match selection {
-            Some(Selection::Packages(packages)) => {
-                crate::execution::inputs::selection_closure(snapshot, declaration, Some(&packages))
+        .map(|selections| {
+            let mut narrow = !selections.unknown && !selections.compiles.is_empty();
+            for selection in selections.compiles {
+                let packages = match &selection {
+                    Selection::Packages(packages) => Some(packages),
+                    Selection::Workspace => None,
+                };
+                match crate::execution::inputs::selection_closure(snapshot, declaration, packages) {
+                    reaches @ CompileClosure::Reaches(_) => return reaches,
+                    CompileClosure::Narrow => {}
+                    CompileClosure::Unprovable => narrow = false,
+                }
             }
-            Some(Selection::Workspace) => {
-                crate::execution::inputs::selection_closure(snapshot, declaration, None)
+            if narrow {
+                CompileClosure::Narrow
+            } else {
+                CompileClosure::Unprovable
             }
-            None => CompileClosure::Unprovable,
         })
         .collect()
 }
@@ -200,7 +288,10 @@ pub(super) async fn batch_compile_closures(
     let Some(store) = store else {
         return unprovable();
     };
-    if selections(items).iter().all(Option::is_none) {
+    if selections(items)
+        .iter()
+        .all(|selection| selection.compiles.is_empty())
+    {
         return unprovable();
     }
     let (store, commit) = (store.to_path_buf(), commit.to_string());
@@ -236,8 +327,15 @@ pub(super) async fn batch_compile_closures(
 mod tests {
     use super::*;
 
+    fn sole_selection(command: &str) -> Option<Selection> {
+        let result = selection(command);
+        (!result.unknown && result.compiles.len() == 1)
+            .then(|| result.compiles.into_iter().next())
+            .flatten()
+    }
+
     fn packages(command: &str) -> Option<Vec<String>> {
-        match selection(command) {
+        match sole_selection(command) {
             Some(Selection::Packages(set)) => Some(set.into_iter().collect()),
             _ => None,
         }
@@ -287,7 +385,11 @@ mod tests {
             "cargo test -p a --workspace",
             "cargo test --all -p a",
         ] {
-            assert_eq!(selection(command), Some(Selection::Workspace), "{command}");
+            assert_eq!(
+                sole_selection(command),
+                Some(Selection::Workspace),
+                "{command}"
+            );
         }
         for command in [
             "cargo test",
@@ -322,7 +424,7 @@ mod tests {
             "bun run check:rust -p a",
             "bun run test:rust -p a --unknown-flag",
         ] {
-            assert_eq!(selection(command), None, "{command}");
+            assert_eq!(sole_selection(command), None, "{command}");
         }
     }
 
@@ -367,6 +469,8 @@ mod tests {
             "cargo test -p cairn-common",
             "cargo check -p cairn-common -p cairn-uri",
             "cargo build -p cairn-common",
+            r#"printf '%s' 'compiling; && ||' > "$CAIRN_BATCH_PROGRESS"; cargo test -p cairn-common"#,
+            "cargo check -p cairn-common\ncargo test -p cairn-common",
         ] {
             assert_eq!(class_of(narrow), CompileClosure::Narrow, "{narrow}");
         }
@@ -377,6 +481,13 @@ mod tests {
             "cargo test --workspace",
             "cargo build -p cairn-core",
             "cargo build -p cairn-common -p cairn-core",
+            r#"printf '%s\n' compiling > "$CAIRN_BATCH_PROGRESS"; cargo test -p cairn-core"#,
+            r#"cargo test -p cairn-core > "$TMPDIR/out.log" 2>&1; code=$?; grep failure "$TMPDIR/out.log"; exit "$code""#,
+            r#"bun run check:rust > "$TMPDIR/out.log""#,
+            "CAIRN_CHECK_RAW=1 bun run check:rust",
+            "cargo clippy -p cairn-common && cargo clippy -p cairn-core",
+            "cargo test -p no-such-crate || cargo test -p cairn-core",
+            "bun run fmt:check && bun run test:rust -p cairn-core",
         ] {
             assert_eq!(
                 class_of(heavy),
@@ -388,7 +499,9 @@ mod tests {
             "cargo test -p cairn-vcs",
             "cargo test -p cairn-workspace-hack",
             "cargo test -p no-such-crate",
-            "cargo test -p cairn-common && cargo test -p cairn-core",
+            "cargo test -p cairn-common || cargo nextest run -p cairn-core",
+            "printf '%s' \"$(cargo test -p cairn-core)\"; cargo test -p cairn-common",
+            "cargo test -p cairn-common > \"$(cargo test -p cairn-core)\"",
             "cargo build -p cairn-common --release",
             "cargo build -p cairn-common --profile custom",
             "cargo build -p cairn-common && bun run build",

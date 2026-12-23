@@ -208,6 +208,10 @@ fn command_pieces(elements: Vec<Element>) -> Vec<Piece> {
         .collect()
 }
 
+pub fn command_line_without_redirects(command: &str) -> Option<Vec<Element>> {
+    Some(read_command_line(command, Heredocs::StripRedirects)?.elements)
+}
+
 pub fn command_line(command: &str) -> Option<Vec<Element>> {
     Some(read_command_line(command, Heredocs::Reject)?.elements)
 }
@@ -238,6 +242,7 @@ enum Heredocs {
     Reject,
     Skip,
     Capture,
+    StripRedirects,
 }
 
 fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLine> {
@@ -249,7 +254,15 @@ fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLin
     let mut depth = 0usize;
     let mut chars = command.chars().peekable();
 
-    let end_word = |words: &mut Vec<Word>, word: &mut Option<Word>| words.extend(word.take());
+    let strip_redirects = matches!(heredoc_mode, Heredocs::StripRedirects);
+    let mut redirect = false;
+    let end_word = |words: &mut Vec<Word>, word: &mut Option<Word>, redirect: &mut bool| {
+        if let Some(word) = word.take() {
+            if !std::mem::take(redirect) || word.substituted {
+                words.push(word);
+            }
+        }
+    };
     let end_command = |pieces: &mut Vec<Element>, words: &mut Vec<Word>| {
         if !words.is_empty() {
             pieces.push(Element::Piece(Piece::Command(std::mem::take(words))));
@@ -288,7 +301,7 @@ fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLin
             }
             '<' | '>' if chars.peek() == Some(&'(') => return None,
             '<' if chars.peek() == Some(&'<') => {
-                if matches!(heredoc_mode, Heredocs::Reject) {
+                if matches!(heredoc_mode, Heredocs::Reject | Heredocs::StripRedirects) {
                     return None;
                 }
                 let mut reads_stdin = true;
@@ -297,7 +310,7 @@ fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLin
                 }) {
                     reads_stdin = word.take()?.text.bytes().all(|byte| byte == b'0');
                 }
-                end_word(&mut words, &mut word);
+                end_word(&mut words, &mut word, &mut redirect);
                 chars.next();
                 heredocs.push((
                     read_heredoc(&mut chars)?,
@@ -305,22 +318,51 @@ fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLin
                         .then_some(pieces.len()),
                 ));
             }
+            '<' | '>' if strip_redirects => {
+                if redirect && word.is_none() {
+                    return None;
+                }
+                let descriptor = !redirect
+                    && word.as_ref().is_some_and(|word| {
+                        word.plain && word.text.bytes().all(|byte| byte.is_ascii_digit())
+                    });
+                if descriptor {
+                    word = None;
+                } else {
+                    end_word(&mut words, &mut word, &mut redirect);
+                }
+                if chars.peek().is_some_and(|next| {
+                    matches!((c, *next), ('>', '>' | '&' | '|') | ('<', '&' | '>'))
+                }) {
+                    chars.next();
+                }
+                redirect = true;
+            }
+            '&' if strip_redirects && chars.peek() == Some(&'>') => {
+                end_word(&mut words, &mut word, &mut redirect);
+                chars.next();
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                }
+                redirect = true;
+            }
             '#' if word.is_none() => {
                 while chars.peek().is_some_and(|&next| next != '\n') {
                     chars.next();
                 }
             }
-            '&' if word
-                .as_ref()
-                .is_some_and(|word| word.text.ends_with(['>', '<']))
-                || chars.peek() == Some(&'>') =>
+            '&' if !strip_redirects
+                && (word
+                    .as_ref()
+                    .is_some_and(|word| word.text.ends_with(['>', '<']))
+                    || chars.peek() == Some(&'>')) =>
             {
                 let word = word_at(&mut word);
                 word.literal = false;
                 word.text.push(c);
             }
             '(' => {
-                if word.is_some() || !words.iter().all(is_reserved_prefix) {
+                if redirect || word.is_some() || !words.iter().all(is_reserved_prefix) {
                     return None;
                 }
                 end_command(&mut pieces, &mut words);
@@ -328,13 +370,16 @@ fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLin
                 depth += 1;
             }
             ')' => {
-                end_word(&mut words, &mut word);
+                end_word(&mut words, &mut word, &mut redirect);
                 end_command(&mut pieces, &mut words);
                 depth = depth.checked_sub(1)?;
                 pieces.push(Element::Piece(Piece::Close));
             }
             ';' | '&' | '|' | '\n' => {
-                end_word(&mut words, &mut word);
+                end_word(&mut words, &mut word, &mut redirect);
+                if redirect {
+                    return None;
+                }
                 end_command(&mut pieces, &mut words);
                 let operator = match (c, chars.peek()) {
                     ('&', Some('&')) => {
@@ -363,7 +408,7 @@ fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLin
                     }
                 }
             }
-            c if c.is_whitespace() => end_word(&mut words, &mut word),
+            c if c.is_whitespace() => end_word(&mut words, &mut word, &mut redirect),
             c => {
                 let word = word_at(&mut word);
                 if c == '=' && word.plain && !word.text.is_empty() {
@@ -380,9 +425,9 @@ fn read_command_line(command: &str, heredoc_mode: Heredocs) -> Option<CommandLin
             }
         }
     }
-    end_word(&mut words, &mut word);
+    end_word(&mut words, &mut word, &mut redirect);
     end_command(&mut pieces, &mut words);
-    (depth == 0 && heredocs.is_empty()).then_some(CommandLine {
+    (depth == 0 && heredocs.is_empty() && !redirect).then_some(CommandLine {
         elements: pieces,
         stdin,
     })

@@ -4229,7 +4229,11 @@ async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
     };
     let mut batch = batch;
     for (command, expected_suite, peak) in [
-        ("cargo build -p cairn-common", "rust-tests:narrow", 4 * GIB),
+        (
+            r#"printf '%s' compiling > "$CAIRN_BATCH_PROGRESS"; cargo build -p cairn-common"#,
+            "rust-tests:narrow",
+            4 * GIB,
+        ),
         ("cargo build -p cairn-core", "class:cargoTest", 24 * GIB),
         (
             "cargo build -p cairn-common && bun run build",
@@ -4312,6 +4316,14 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
     let resources = "bun run test:rust -p cairn-resources --lib";
     let core = "cargo test -p cairn-core";
     let compound = "cargo test -p cairn-common && cargo test -p cairn-core";
+    let opaque = "cargo test -p cairn-common && cargo nextest run -p cairn-core";
+    let fixture = crate::execution::inputs::fixtures::real_workspace();
+    let entries = fixture.entries();
+    let snapshot = crate::execution::inputs::TreeSnapshot::new(Some(&entries), &fixture);
+    let declaration = crate::config::project_settings::NarrowMemoryClass {
+        excludes_crates: vec!["cairn-core".into(), "cairn".into()],
+        excludes_selected: vec!["cairn-sandbox".into(), "cairn-vcs".into()],
+    };
     type Case<'a> = (&'a [&'a str], &'a [CompileClosure], bool, bool, bool);
     let cases: [Case<'_>; 7] = [
         (
@@ -4329,17 +4341,23 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
             false,
             false,
         ),
-        (&[compound], &[Unprovable], true, false, true),
+        (
+            &[compound],
+            &[Reaches("cairn-core".into())],
+            true,
+            true,
+            false,
+        ),
         (&[core], &[], true, false, true),
         (
-            &[compound, core],
+            &[opaque, core],
             &[Unprovable, Reaches("cairn-core".into())],
             true,
             true,
             false,
         ),
         (
-            &[compound, core],
+            &[opaque, core],
             &[Unprovable, Reaches("cairn-core".into())],
             false,
             true,
@@ -4374,6 +4392,13 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
             containment: None,
             node_scratch: None,
         };
+        if !closures.is_empty() {
+            assert_eq!(
+                super::narrow_compile::classify(&batch.items, &declaration, &snapshot),
+                closures,
+                "{commands:?}"
+            );
+        }
         let plan = Arc::new(ReservationPlan::with_compile_closures(
             db.clone(),
             &request,
@@ -4427,7 +4452,6 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
                 matches!(large_status, CheckCandidateStatus::NoRoomFits { .. }),
                 "{large_status:?}"
             );
-            pool.announce_room_with_memory_for_test(LARGE, 1, Some((60 * GIB, 62 * GIB)));
         } else if deferred {
             assert!(
                 !matches!(
@@ -4436,6 +4460,9 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
                 ),
                 "{commands:?}: {small_status:?}"
             );
+        }
+        if refused || deferred {
+            pool.announce_room_with_memory_for_test(LARGE, 1, Some((60 * GIB, 62 * GIB)));
         }
 
         let placement = tokio::time::timeout(
@@ -4453,7 +4480,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
         .expect("assigned");
         assert_eq!(
             placement.selected.executor_id,
-            if refused { LARGE } else { SMALL },
+            if refused || deferred { LARGE } else { SMALL },
             "{commands:?}"
         );
     }

@@ -11863,6 +11863,11 @@ pub struct LearnedResourceEstimate {
 /// report a host verdict. An older runner ignores the additive advertisement;
 /// native grants remain unchanged.
 /// Older executors: gated by [`PeerFeature::CrossLinuxVerdictTargets`].
+///
+/// Compound compile analysis and deferred placement change the runner's choice
+/// of executor, not the messages or field semantics. The redirection-stripping
+/// lexer entry point is used only by the runner. Older peers continue to
+/// receive and execute the same shell commands and existing admission fields.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]

@@ -575,6 +575,12 @@ impl Dispatcher {
         let by = self.blocker(entry, executor_id, now_unix_ms)?;
         let here = entry.waiting.candidates.get(executor_id)?;
         let preferred = entry.waiting.candidates.get(by)?;
+        if here.key.deferred
+            && !preferred.key.deferred
+            && self.machines.get(by).is_some_and(|m| m.room.is_some())
+        {
+            return None;
+        }
         let reason = if here.key.order() != preferred.key.order() {
             "memory capacity"
         } else if here.preference.restart_demoted != preferred.preference.restart_demoted {
@@ -610,7 +616,8 @@ impl Dispatcher {
             .and_then(|m| m.room.as_ref())
             .is_some_and(|a| self.fits_left(entry, executor_id, &a.left, &here.need, now_unix_ms));
         // WHY: The opening-frame grace is fixed; later frames or refusals cannot renew it.
-        if fits_here && now_unix_ms >= entry.prefer_until_unix_ms {
+        let preference_expired = fits_here && now_unix_ms >= entry.prefer_until_unix_ms;
+        if preference_expired && !here.key.deferred {
             return None;
         }
         waiting
@@ -623,7 +630,8 @@ impl Dispatcher {
                         .get(*id)
                         .is_some_and(|machine| match &machine.room {
                             None => {
-                                disfavoured
+                                !preference_expired
+                                    && disfavoured
                                     && early
                                     && (!fits_here || !better.away)
                                     && self.next_for_opening_room(entry, id, now_unix_ms)
@@ -631,8 +639,20 @@ impl Dispatcher {
                             Some(announced) => {
                                 let silent = better.away
                                     || entry.turned_away_under(id, announced.figures_seq);
-                                if fits_here {
+                                if here.key.deferred && !better.key.deferred {
                                     return !silent
+                                        && !announced
+                                            .room
+                                            .closures
+                                            .iter()
+                                            .any(|closure| closure.scope.covers(&better.need))
+                                        && !entry.refused_under(id, announced.figures_seq)
+                                        && fits(&announced.capacity, &better.need).is_ok()
+                                        && hosts(&announced.capacity, better).is_ok();
+                                }
+                                if fits_here {
+                                    return !preference_expired
+                                        && !silent
                                         && !entry.refused_under(id, announced.figures_seq)
                                         && self.fits_left(
                                             entry,
@@ -1095,10 +1115,16 @@ impl Dispatcher {
             .machines
             .get_mut(executor_id)
             .expect("the machine announcing");
-        let capacity_moved = machine
-            .room
-            .as_ref()
-            .is_none_or(|held| held.capacity != announced.capacity);
+        let spill_may_change = machine.room.as_ref().is_none_or(|held| {
+            held.capacity != announced.capacity
+                || announced.room.closures.iter().any(|closure| {
+                    !held
+                        .room
+                        .closures
+                        .iter()
+                        .any(|previous| previous.scope == closure.scope)
+                })
+        });
         if let Some(previous) = machine
             .room
             .as_mut()
@@ -1115,7 +1141,7 @@ impl Dispatcher {
         }
         effects.absorb(self.walk(executor_id, now_unix_ms, admit));
         effects.absorb(self.ask_for_headroom(executor_id, now_unix_ms, admit));
-        if capacity_moved {
+        if spill_may_change {
             effects.absorb(self.place_behind(executor_id, now_unix_ms, admit));
         }
         effects
@@ -5294,24 +5320,101 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_disfavoured_machine_takes_fitting_room_while_the_better_machine_is_busy() {
-        for key in [CLAMPED, DEFERRED] {
-            let mut dispatcher = Dispatcher::default();
-            dispatcher.attach("big", 1);
-            dispatcher.attach("small", 1);
-            dispatcher.set_room("big", 1, 1, busy(32, 128), 0, &mut yes());
-            let entry = keyed(waiting(0, &["big", "small"], &need(8, 8)), "small", key);
-            let joined = dispatcher.enqueue(entry, 0, &mut yes());
-            let announced = dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
-            assert_eq!(
-                (assigned_to(&joined), assigned_to(&announced)),
-                (vec![], vec![("e0", "small")]),
-                "{key:?}: fitting room wins over full capacity"
-            );
-            assert!(dispatcher.stranded(0).is_empty());
-            let freed = dispatcher.set_room("big", 1, 2, room(32, 128), 0, &mut yes());
-            assert!(freed.assigned.is_empty());
-        }
+    fn a_clamped_machine_takes_fitting_room_while_the_better_machine_is_busy() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.attach("big", 1);
+        dispatcher.attach("small", 1);
+        dispatcher.set_room("big", 1, 1, busy(32, 128), 0, &mut yes());
+        let entry = keyed(waiting(0, &["big", "small"], &need(8, 8)), "small", CLAMPED);
+        let joined = dispatcher.enqueue(entry, 0, &mut yes());
+        let announced = dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
+        assert_eq!(
+            (assigned_to(&joined), assigned_to(&announced)),
+            (vec![], vec![("e0", "small")]),
+            "fitting room wins over full capacity"
+        );
+        assert!(dispatcher.stranded(0).is_empty());
+        let freed = dispatcher.set_room("big", 1, 2, room(32, 128), 0, &mut yes());
+        assert!(freed.assigned.is_empty());
+    }
+
+    #[test]
+    fn a_deferred_machine_waits_for_busy_capable_room_beyond_opening_grace() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.attach("big", 1);
+        dispatcher.attach("small", 1);
+        dispatcher.set_room("big", 1, 1, busy(32, 128), 0, &mut yes());
+        dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
+        let entry = keyed(
+            waiting(0, &["big", "small"], &need(8, 8)),
+            "small",
+            DEFERRED,
+        );
+        assert!(dispatcher.enqueue(entry, 0, &mut yes()).assigned.is_empty());
+        assert!(dispatcher
+            .deadline_reached(FIRST_ROOM_PREFERENCE_MS, &mut yes())
+            .assigned
+            .is_empty());
+        assert_eq!(
+            dispatcher.held_off_by("e0", "small", FIRST_ROOM_PREFERENCE_MS),
+            Some("big")
+        );
+        assert!(dispatcher.stranded(FIRST_ROOM_PREFERENCE_MS).is_empty());
+        let freed = dispatcher.set_room(
+            "big",
+            1,
+            2,
+            room(32, 128),
+            FIRST_ROOM_PREFERENCE_MS + 1,
+            &mut yes(),
+        );
+        assert_eq!(assigned_to(&freed), vec![("e0", "big")]);
+    }
+
+    #[test]
+    fn a_new_brake_releases_waiting_work_to_deferred_room_without_a_capacity_change() {
+        use cairn_common::executor_protocol::{DeclineReason, RoomClosure, RoomScope};
+
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.attach("big", 1);
+        dispatcher.attach("small", 1);
+        let mut big = busy(32, 128);
+        dispatcher.set_room("big", 1, 1, big.clone(), 0, &mut yes());
+        dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
+        let entry = keyed(
+            waiting(0, &["big", "small"], &need(8, 8)),
+            "small",
+            DEFERRED,
+        );
+        assert!(dispatcher.enqueue(entry, 0, &mut yes()).assigned.is_empty());
+        let now = FIRST_ROOM_PREFERENCE_MS + 1;
+        assert_eq!(dispatcher.held_off_by("e0", "small", now), Some("big"));
+        big.closures.push(RoomClosure {
+            scope: RoomScope::NonInteractive,
+            reason: DeclineReason::Pressure,
+            detail: None,
+            disk: None,
+            conditions: Vec::new(),
+        });
+        let released = dispatcher.set_room("big", 1, 2, big, now, &mut yes());
+        assert_eq!(assigned_to(&released), vec![("e0", "small")]);
+        assert!(dispatcher.stranded(now).is_empty());
+    }
+
+    #[test]
+    fn deferred_room_is_a_fallback_when_the_capable_machine_is_absent() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.attach("small", 1);
+        dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
+        let entry = keyed(
+            waiting(0, &["big", "small"], &need(8, 8)),
+            "small",
+            DEFERRED,
+        );
+        assert_eq!(
+            assigned_to(&dispatcher.enqueue(entry, 0, &mut yes())),
+            vec![("e0", "small")]
+        );
     }
 
     #[test]
@@ -5333,13 +5436,11 @@ pub(crate) mod tests {
         dispatcher.attach("big", 1);
         dispatcher.attach("small", 1);
         dispatcher.set_room("big", 1, 1, busy(32, 128), 0, &mut yes());
-        let mut half = room(32, 128);
-        half.cores.committed = 16;
-        dispatcher.set_room("small", 1, 1, half, 0, &mut yes());
+        dispatcher.set_room("small", 1, 1, room(32, 128), 0, &mut yes());
         let mut entry = keyed(
             waiting(0, &["big", "small"], &need(24, 8)),
             "small",
-            CLAMPED,
+            DEFERRED,
         );
         entry.seat = STOOD;
         entry.reserve_from_unix_ms = 0;
@@ -5376,25 +5477,18 @@ pub(crate) mod tests {
             disk: None,
             conditions: Vec::new(),
         });
-        for (big, held_off) in [(braked, false), (room(32, 16), false)] {
-            let mut dispatcher = Dispatcher::default();
-            dispatcher.attach("big", 1);
-            dispatcher.attach("small", 1);
-            dispatcher.set_room("big", 1, 1, big, 0, &mut yes());
-            dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
-            let entry = keyed(
-                waiting(0, &["big", "small"], &need(8, 40)),
-                "small",
-                CLAMPED,
-            );
-            let joined = dispatcher.enqueue(entry, 0, &mut yes());
-            let expected = if held_off {
-                vec![]
-            } else {
-                vec![("e0", "small")]
-            };
-            assert_eq!(assigned_to(&joined), expected, "held off: {held_off}");
-            assert!(dispatcher.stranded(0).is_empty());
+        for big in [braked, room(32, 16)] {
+            for key in [CLAMPED, DEFERRED] {
+                let mut dispatcher = Dispatcher::default();
+                dispatcher.attach("big", 1);
+                dispatcher.attach("small", 1);
+                dispatcher.set_room("big", 1, 1, big.clone(), 0, &mut yes());
+                dispatcher.set_room("small", 1, 1, room(32, 64), 0, &mut yes());
+                let entry = keyed(waiting(0, &["big", "small"], &need(8, 40)), "small", key);
+                let joined = dispatcher.enqueue(entry, 0, &mut yes());
+                assert_eq!(assigned_to(&joined), vec![("e0", "small")], "{key:?}");
+                assert!(dispatcher.stranded(0).is_empty());
+            }
         }
     }
 
