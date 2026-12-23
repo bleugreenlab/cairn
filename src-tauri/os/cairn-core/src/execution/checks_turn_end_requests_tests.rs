@@ -568,6 +568,11 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
         return;
     };
     let h = harness(&bin, "turn_end_pin_bump_requests").await;
+    let (sender, _colocated) = mpsc::unbounded_channel();
+    h.orch.fleet.attach_announced_executor(sender);
+    h.orch
+        .fleet
+        .set_update_hold_for_test(crate::fleet::COLOCATED_EXECUTOR_ID, true);
     crate::projects::library_trust::trust_for_test(&h.db, "proj-1").await;
     std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
     h.advance_main(
