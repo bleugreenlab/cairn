@@ -78,6 +78,8 @@ pub struct ParsedCheckResult {
     pub accounting: Option<EvidenceAccounting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingestion: Option<Ingestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_triple: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compile_diagnostics: Vec<RustcDiagnostic>,
 }
@@ -570,6 +572,7 @@ pub fn parse_check_output(command: &str, output: &str) -> Option<ParsedCheckResu
             phases: None,
             unverified: Some(reason),
             lint_findings: None,
+            target_triple: None,
             compile_diagnostics: Vec::new(),
             plan_audit: None,
             accounting: None,
@@ -835,6 +838,7 @@ fn parse_test_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
         failures,
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: compile_diagnostics_from_artifact(value),
     })
 }
@@ -903,6 +907,10 @@ fn parse_lint_artifact(value: &serde_json::Value, parser: &str) -> Option<Parsed
         plan_audit: None,
         accounting: None,
         ingestion: None,
+        target_triple: value
+            .get("targetTriple")
+            .and_then(|target| target.as_str())
+            .map(str::to_owned),
         compile_diagnostics: compile_diagnostics_from_artifact(value),
     })
 }
@@ -938,6 +946,7 @@ fn parse_tsc(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -1069,6 +1078,7 @@ fn parse_vitest_json(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -1163,6 +1173,7 @@ fn parse_vitest_summary(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -1301,6 +1312,7 @@ fn parse_bun_test(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -1606,6 +1618,7 @@ fn parse_nextest(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -1765,6 +1778,7 @@ fn parse_cargo_test(clean: &str) -> Option<ParsedCheckResult> {
         failures,
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -2129,6 +2143,7 @@ pub fn parsed_passing_result_for_test(
         failures: vec![],
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -3048,14 +3063,28 @@ real work
 
     #[test]
     fn a_rust_lint_result_may_carry_its_target_triple() {
-        let value: serde_json::Value = serde_json::from_str(RUST_LINT_FIXTURE).unwrap();
-        let mut value = value;
+        let mut value: serde_json::Value = serde_json::from_str(RUST_LINT_FIXTURE).unwrap();
+        let native =
+            parse_check_output("bun run check:rust", &result_line(RUST_LINT_FIXTURE)).unwrap();
+        assert_eq!(native.target_triple, None);
+        assert!(!serde_json::to_string(&native)
+            .unwrap()
+            .contains(r#""targetTriple""#));
+
         value["targetTriple"] = serde_json::json!("x86_64-unknown-linux-gnu");
         let parsed =
             parse_check_output("bun run check:rust", &result_line(&value.to_string())).unwrap();
         assert_eq!(parsed.parser, RUST_LINT_PARSER);
         assert!(parsed.complete);
         assert_eq!(parsed.failures.len(), 1);
+        assert_eq!(
+            parsed.target_triple.as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(serialized.contains(r#""targetTriple":"x86_64-unknown-linux-gnu""#));
+        let restored: ParsedCheckResult = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored.target_triple, parsed.target_triple);
     }
 
     #[test]
@@ -3618,6 +3647,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             }],
             unverified: None,
             lint_findings: None,
+            target_triple: None,
             compile_diagnostics: Vec::new(),
             plan_audit: None,
             accounting: None,
@@ -3646,6 +3676,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out";
             }],
             unverified: None,
             lint_findings: None,
+            target_triple: None,
             compile_diagnostics: Vec::new(),
             plan_audit: None,
             accounting: None,

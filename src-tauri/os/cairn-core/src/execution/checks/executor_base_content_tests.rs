@@ -226,6 +226,7 @@ fn assert_only_a_clean_tree_is_reusable(parser: &str, command: &str) {
         plan_audit: None,
         accounting: None,
         ingestion: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
     };
     assert!(

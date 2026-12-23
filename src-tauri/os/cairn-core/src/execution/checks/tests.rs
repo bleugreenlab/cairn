@@ -4107,6 +4107,7 @@ fn runner_parse(parser: &str, passed: usize, failed: usize) -> ParsedCheckResult
             })
             .collect(),
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -10463,6 +10464,7 @@ fn parsed(parser: &str, passed: usize, failed: usize) -> ParsedCheckResult {
         failures: Vec::new(),
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,
@@ -11353,6 +11355,7 @@ fn reusable_test_result() -> ParsedCheckResult {
         failures: Vec::new(),
         unverified: None,
         lint_findings: None,
+        target_triple: None,
         compile_diagnostics: Vec::new(),
         plan_audit: None,
         accounting: None,

@@ -4044,6 +4044,7 @@ pub mod testing {
             phases: None,
             unverified: None,
             lint_findings: None,
+            target_triple: None,
             compile_diagnostics: Vec::new(),
             plan_audit: None,
             accounting: None,
