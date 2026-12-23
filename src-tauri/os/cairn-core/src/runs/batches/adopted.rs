@@ -842,16 +842,22 @@ async fn settle_captures(
 }
 
 // WHY: Nothing here is copied into the object plane. The row stays the only authority, so a
-// cancel or loss written to it ends the upload's permission without a second revocation.
-pub(crate) async fn authorize_upload_from_grant(
+// cancel or loss written to it ends the transfer's permission without a second revocation.
+pub(crate) async fn authorize_transfer_from_grant(
     orch: &Orchestrator,
     coordinate: &ObjectTransferCoordinate,
     base_commit: &str,
+    uploading: bool,
 ) -> Result<(), String> {
     let unreadable = |error: String| {
-        format!(
-            "Cairn could not read the batch's durable record to confirm its grant ({error}); its commit was discarded"
-        )
+        let why = format!(
+            "Cairn could not read the batch's durable record to confirm its grant ({error})"
+        );
+        if uploading {
+            format!("{why}; its commit was discarded")
+        } else {
+            why
+        }
     };
     let request_id = coordinate.request_id.as_str();
     for db in orch.db.all_dbs().await {
@@ -869,10 +875,11 @@ pub(crate) async fn authorize_upload_from_grant(
             Some(attempt) => Some(format!(
                 "the result of attempt {attempt} had already reached Cairn"
             )),
-            None => grant_refusal(orch, &batch, coordinate, base_commit),
+            None => grant_refusal(orch, &batch, coordinate, base_commit, uploading),
         };
         return match refusal {
-            Some(why) => Err(format!("{why}; its commit was discarded")),
+            Some(why) if uploading => Err(format!("{why}; its commit was discarded")),
+            Some(why) => Err(why),
             None => {
                 log::info!(
                     "object authority for request {request_id} attempt {} on executor_id={} generation {} comes from its durable grant: an earlier runner placed it",
@@ -884,7 +891,11 @@ pub(crate) async fn authorize_upload_from_grant(
             }
         };
     }
-    Err(orch.object_plane.request_refusal_reason(coordinate))
+    Err(if uploading {
+        orch.object_plane.request_refusal_reason(coordinate)
+    } else {
+        "no durable grant matches this fetch request".into()
+    })
 }
 
 fn grant_refusal(
@@ -892,6 +903,7 @@ fn grant_refusal(
     batch: &detached::DetachedBatch,
     coordinate: &ObjectTransferCoordinate,
     base_commit: &str,
+    uploading: bool,
 ) -> Option<String> {
     let settlement = batch.settlement.as_ref();
     if let Some(cancel) = settlement.and_then(|settlement| settlement.cancelled.as_ref()) {
@@ -921,7 +933,7 @@ fn grant_refusal(
     if batch.published_ms.is_some() {
         return Some("its batch had already published its result".into());
     }
-    if !batch.commits {
+    if uploading && !batch.commits {
         return Some("its batch carries no commit_msg, so it publishes nothing".into());
     }
     let Some((settlement, grant)) =
@@ -946,7 +958,7 @@ fn grant_refusal(
     }
     if grant.base_commit != base_commit {
         return Some(format!(
-            "its attempt was granted on {}, and this delta is based on {base_commit}",
+            "its attempt was granted on {}, not {base_commit}",
             grant.base_commit
         ));
     }
@@ -954,7 +966,7 @@ fn grant_refusal(
         .routed_request()
         .is_none_or(|request| request.repository.identity() != coordinate.repository)
     {
-        return Some("its upload names a repository its attempt was not granted".into());
+        return Some("its transfer names a repository its attempt was not granted".into());
     }
     None
 }
@@ -1872,7 +1884,7 @@ mod upload_grant_tests {
         let orch = detached::testing::orch_with_job().await;
         let (batch, coordinate) = granted("row");
         let refusal = |batch: &detached::DetachedBatch, coordinate: &_, base: &str| {
-            grant_refusal(&orch, batch, coordinate, base)
+            grant_refusal(&orch, batch, coordinate, base, true)
         };
         assert_eq!(refusal(&batch, &coordinate, "base"), None);
         assert!(refusal(&batch, &coordinate, "other").is_some());
@@ -1904,6 +1916,10 @@ mod upload_grant_tests {
         let mut commitless = batch.clone();
         commitless.commits = false;
         assert!(refusal(&commitless, &coordinate, "base").is_some());
+        assert_eq!(
+            grant_refusal(&orch, &commitless, &coordinate, "base", false),
+            None
+        );
         let mut ungranted = batch.clone();
         ungranted.settlement.as_mut().unwrap().grant = None;
         assert!(refusal(&ungranted, &coordinate, "base").is_some());

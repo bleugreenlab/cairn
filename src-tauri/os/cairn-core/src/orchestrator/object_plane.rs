@@ -91,16 +91,48 @@ impl super::Orchestrator {
         {
             return Err("a replication transfer only fetches; it uploads no delta".into());
         }
+        self.authorize_batch_object_transfer(coordinate, base_commit, true)
+            .await
+    }
+
+    pub async fn authorizes_object_fetch(
+        &self,
+        coordinate: &ObjectTransferCoordinate,
+        want_commit: &str,
+    ) -> Result<(), String> {
+        self.authorize_batch_object_transfer(coordinate, want_commit, false)
+            .await
+    }
+
+    async fn authorize_batch_object_transfer(
+        &self,
+        coordinate: &ObjectTransferCoordinate,
+        base_commit: &str,
+        uploading: bool,
+    ) -> Result<(), String> {
         if self.authorizes_object_transfer(coordinate, base_commit) {
             return Ok(());
         }
         // WHY: This runner retires its own attempts in memory, sometimes before their rows settle,
         // so a row may authorize only a batch an earlier runner placed.
-        if crate::runs::batches::detached::placed_here(&coordinate.request_id) {
-            return Err(self.object_plane.request_refusal_reason(coordinate));
+        if coordinate
+            .request_id
+            .starts_with(REPLICATION_REQUEST_PREFIX)
+            || crate::runs::batches::detached::placed_here(&coordinate.request_id)
+        {
+            return Err(if uploading {
+                self.object_plane.request_refusal_reason(coordinate)
+            } else {
+                "no active grant on this link matches the requested repository and commit".into()
+            });
         }
-        crate::runs::batches::adopted::authorize_upload_from_grant(self, coordinate, base_commit)
-            .await
+        crate::runs::batches::adopted::authorize_transfer_from_grant(
+            self,
+            coordinate,
+            base_commit,
+            uploading,
+        )
+        .await
     }
 
     pub fn authorizes_object_transfer(

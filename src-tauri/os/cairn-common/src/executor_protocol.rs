@@ -11848,6 +11848,11 @@ pub struct LearnedResourceEstimate {
 /// notification instead of a fixed 25 ms sleep. The wait is local to the
 /// executor and no frame, field or outcome changes; an older executor returns
 /// the same results, each short child up to 25 ms later.
+///
+/// Retrying an unanswered sealed delta upload does not move the number.
+/// The executor resends existing upload fields on its current authenticated
+/// link and still requires a matching receipt before completing. Older runners
+/// already accept that request; older executors retain their single send.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
