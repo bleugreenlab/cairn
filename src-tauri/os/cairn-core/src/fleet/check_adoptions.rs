@@ -795,6 +795,7 @@ impl Fleet {
         };
         let mut executed: ExecutedRequest = outcome.into();
         executed.account.placement = Some(CellPlacement {
+            verdict_target: None,
             executor_id: executor_id.into(),
             generation: self.link_generation(executor_id).unwrap_or(0),
             name: self.executor_name_for_text(executor_id),
@@ -3190,6 +3191,7 @@ mod tests {
                 input_hash: "original-input".into(),
             },
             process: ProcessBatchItem {
+                verdict_target: None,
                 files: Vec::new(),
                 stop_grace_ms: None,
                 stated_admission: None,

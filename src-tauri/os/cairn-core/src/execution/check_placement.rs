@@ -105,6 +105,7 @@ pub(crate) fn resolve_check_placement_with_roles(
         check_name,
         configured_selector.unwrap_or_default(),
         configured_platforms,
+        &check.cross_targets,
         request.selector(),
         &machine_os,
     ) {
@@ -210,10 +211,23 @@ fn narrow(
     check_name: &str,
     mut selector: ExecutorSelector,
     mut platforms: Vec<String>,
+    cross_targets: &[cairn_domain::CrossTarget],
     pin: &ExecutorSelector,
     machine_os: &dyn Fn(&str) -> Option<String>,
 ) -> Result<EffectiveCheckPlacement, String> {
     let mut executor_name = None;
+    let cross_on = |os: &str| {
+        cross_targets
+            .iter()
+            .any(|target| target.host_os.eq_ignore_ascii_case(os))
+    };
+    let narrow_platforms = |platforms: &mut Vec<String>, os: &str| {
+        if !cairn_fleet::eligibility::native_verdict_platform(platforms, os) && cross_on(os) {
+            platforms.retain(|platform| platform.eq_ignore_ascii_case("linux"));
+        } else {
+            platforms.retain(|platform| platform.eq_ignore_ascii_case(os));
+        }
+    };
     if let Some(os) = &pin.os {
         if let Some(configured) = &selector.name {
             return Err(format!(
@@ -227,18 +241,19 @@ fn narrow(
                 ));
             }
         }
-        if !platforms.is_empty()
-            && !platforms
-                .iter()
-                .any(|platform| platform.eq_ignore_ascii_case(os))
-        {
+        let original = platforms.clone();
+        if platforms.is_empty() {
+            platforms = vec![os.clone()];
+        } else {
+            narrow_platforms(&mut platforms, os);
+        }
+        if platforms.is_empty() {
             return Err(format!(
                 "{check_name} counts its verdict only from verdictPlatforms [{}], so a lane on os {os} cannot produce it",
-                platforms.join(", ")
+                original.join(", ")
             ));
         }
         selector.os = Some(os.clone());
-        platforms = vec![os.clone()];
     }
     if let Some(name) = &pin.name {
         if let Some(configured) = &selector.name {
@@ -252,7 +267,12 @@ fn narrow(
             if platforms.is_empty() {
                 platforms = vec![configured_os];
             } else {
-                platforms.retain(|platform| platform.eq_ignore_ascii_case(&configured_os));
+                let native =
+                    cairn_fleet::eligibility::native_verdict_platform(&platforms, &configured_os);
+                narrow_platforms(&mut platforms, &configured_os);
+                if !native && !platforms.is_empty() {
+                    selector.os = Some(configured_os.clone());
+                }
                 if platforms.is_empty() {
                     return Err(format!(
                         "{check_name} is configured to run on os {configured_os}, which none of its verdictPlatforms counts"
@@ -261,15 +281,15 @@ fn narrow(
             }
         }
         if let Some(os) = machine_os(name) {
-            if !platforms.is_empty()
-                && !platforms
-                    .iter()
-                    .any(|platform| platform.eq_ignore_ascii_case(&os))
-            {
-                return Err(format!(
-                    "{check_name} counts its verdict only from verdictPlatforms [{}], and executor {name} runs {os}, so it cannot produce it",
-                    platforms.join(", ")
-                ));
+            if !cairn_fleet::eligibility::native_verdict_platform(&platforms, &os) {
+                let original = platforms.clone();
+                narrow_platforms(&mut platforms, &os);
+                if platforms.is_empty() {
+                    return Err(format!(
+                        "{check_name} counts its verdict only from verdictPlatforms [{}], and executor {name} runs {os}, so it cannot produce it",
+                        original.join(", ")
+                    ));
+                }
             }
         }
         selector.name = Some(name.clone());
@@ -290,6 +310,15 @@ mod tests {
 
     fn check(yaml: &str) -> CheckCommand {
         serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn cross_verdict_pin_keeps_the_host_selector_and_linux_verdict() {
+        let check = check("command: bun run check:rust\nverdictPlatforms: [linux]\ncrossTargets:\n  - hostOs: macos\n    triple: aarch64-unknown-linux-gnu\n    sysrootDigest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        let pin = os("macos", CheckSelectorSource::Explicit);
+        let resolved = resolve_check_placement("rust-lint", &check, Some(&pin), |_| None).unwrap();
+        assert_eq!(resolved.selector.unwrap().os.as_deref(), Some("macos"));
+        assert_eq!(resolved.verdict_platforms, ["linux"]);
     }
 
     fn rust_tests() -> CheckCommand {

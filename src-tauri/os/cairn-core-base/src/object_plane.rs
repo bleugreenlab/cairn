@@ -1142,6 +1142,7 @@ mod tests {
         use cairn_common::wire_vocabulary::CellPriority;
         let state = ObjectPlaneState::default();
         let request = CellRequest {
+            cross_verdict_targets: Vec::new(),
             request_id: "request".into(),
             attempt_id: "attempt".into(),
             project_id: "project".into(),

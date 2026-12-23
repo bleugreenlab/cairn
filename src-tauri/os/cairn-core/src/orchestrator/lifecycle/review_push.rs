@@ -992,6 +992,7 @@ pub(super) async fn bounded_candidate_is_due(
                 .unplaceable_reason(
                     check.executor.as_ref(),
                     &crate::execution::check_identity::verdict_platforms(check),
+                    &crate::execution::wire::declared_cross_verdict_targets(check),
                 )
                 .is_none()
         }));

@@ -97,6 +97,7 @@ pub(super) fn fleet_entry_at(
             advertisement: Arc::new(ExecutorAdvertisement {
                 identity,
                 capabilities: ExecutorCapabilities {
+                    cross_linux_targets: Vec::new(),
                     os: os.into(),
                     arch: "x86_64".into(),
                     logical_cores: 8,

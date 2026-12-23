@@ -181,6 +181,7 @@ mod tests {
                 advertisement: ExecutorAdvertisement {
                     identity,
                     capabilities: ExecutorCapabilities {
+                        cross_linux_targets: Vec::new(),
                         os: "macos".into(),
                         arch: "aarch64".into(),
                         logical_cores: 8,

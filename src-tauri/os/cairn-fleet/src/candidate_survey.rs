@@ -5,8 +5,9 @@ use crate::{
         ExecutorConnectionState,
     },
     eligibility::{
-        containment_deficiency, nested_sandbox_summary, repository_is_transferable,
-        repository_locator_name, SelectorShortfall, ENVIRONMENT_LEASE_GRACE_MS,
+        admits_verdict_platform, containment_deficiency, native_verdict_platform,
+        nested_sandbox_summary, repository_is_transferable, repository_locator_name,
+        SelectorShortfall, ENVIRONMENT_LEASE_GRACE_MS,
     },
     placement_record::describe_drain_blockers,
     unix_time_ms,
@@ -431,12 +432,7 @@ pub fn detached_candidate_rejection(
                 .unwrap_or_default(),
         };
     }
-    if !scope.verdict_platforms.is_empty()
-        && !scope
-            .verdict_platforms
-            .iter()
-            .any(|os| os.eq_ignore_ascii_case(&machine.os))
-    {
+    if !native_verdict_platform(scope.verdict_platforms, &machine.os) {
         return PlacementRejectionReason::UntrustedVerdictPlatform {
             os: machine.os.clone(),
             trusted: scope.verdict_platforms.to_vec(),
@@ -562,11 +558,7 @@ pub fn absent_enrolled_inventory(
             }
             let selector_os = selector.and_then(|selector| selector.os.as_deref());
             selector_os.is_none_or(|os| os.eq_ignore_ascii_case(&machine.os))
-                && (request.verdict_platforms.is_empty()
-                    || request
-                        .verdict_platforms
-                        .iter()
-                        .any(|os| os.eq_ignore_ascii_case(&machine.os)))
+                && native_verdict_platform(&request.verdict_platforms, &machine.os)
         })
         .map(|machine| {
             let reason = detached_candidate_rejection(machine, request, unix_time_ms());
@@ -601,7 +593,19 @@ pub fn absent_enrolled_inventory(
         ) {
             let attached_on_os = connections.values().any(|entry| {
                 !entry.sender.is_closed()
-                    && entry.advertisement.capabilities.os.eq_ignore_ascii_case(os)
+                    && if selector
+                        .and_then(|selector| selector.os.as_deref())
+                        .is_some()
+                    {
+                        entry.advertisement.capabilities.os.eq_ignore_ascii_case(os)
+                    } else {
+                        admits_verdict_platform(
+                            &request.verdict_platforms,
+                            &request.cross_verdict_targets,
+                            &entry.advertisement.capabilities,
+                            entry.peer_protocol,
+                        )
+                    }
             });
             if !attached_on_os {
                 return format!("No enrolled machine on {os} exists.");

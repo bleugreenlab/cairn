@@ -728,6 +728,7 @@ impl HomePrices {
 
 pub fn residency_placement_request(acquisition: &ResidencyAcquireRequest) -> CellRequest {
     CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: residency_queue_entry_id(&acquisition.holder),
         attempt_id: RESIDENCY_ACQUIRE_ATTEMPT_ID.into(),
         project_id: acquisition.repository.project_id().to_string(),

@@ -220,6 +220,7 @@ impl Fleet {
                 display_name: "Local executor".into(),
             },
             capabilities: ExecutorCapabilities {
+                cross_linux_targets: Vec::new(),
                 os: std::env::consts::OS.into(),
                 arch: std::env::consts::ARCH.into(),
                 logical_cores: 1,

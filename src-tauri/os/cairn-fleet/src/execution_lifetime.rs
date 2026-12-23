@@ -776,6 +776,8 @@ pub struct CellPlacement {
     pub generation: u64,
     pub name: String,
     pub platform: Option<ExecutorPlatform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_target: Option<cairn_common::executor_protocol::VerdictTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3724,8 +3726,43 @@ impl<const START_OPEN: bool, H> EntryDropGuard<'_, START_OPEN, H> {
         selected: &SelectedExecutor,
         executor_config: cairn_common::executor_protocol::ExecutorConfig,
         request: cairn_common::executor_protocol::CellRequest,
-        batch: Option<cairn_common::executor_protocol::ProcessBatch>,
+        mut batch: Option<cairn_common::executor_protocol::ProcessBatch>,
     ) -> Result<PreflightedCommand, Box<CellOutcome>> {
+        use crate::eligibility::{cross_verdict_target, native_verdict_platform};
+        let verdict_target =
+            if native_verdict_platform(&request.verdict_platforms, &selected.capabilities.os) {
+                None
+            } else {
+                match (
+                    cross_verdict_target(
+                        &request.verdict_platforms,
+                        &request.cross_verdict_targets,
+                        &selected.capabilities,
+                        selected.peer_protocol,
+                    ),
+                    batch.as_mut().filter(|batch| !batch.items.is_empty()),
+                ) {
+                    (Some(target), Some(batch)) => {
+                        for item in &mut batch.items {
+                            item.verdict_target = Some(target.clone());
+                        }
+                        Some(target.clone())
+                    }
+                    _ => {
+                        withdraw_claim(selected, &self.entry_id);
+                        self.runtime.queue.take(
+                            key,
+                            queue::TerminalState::Cancelled,
+                            unix_time_ms(),
+                        );
+                        self.disarm();
+                        return Err(Box::new(executor_unavailable(
+                            "selected executor cannot stamp the required cross verdict target"
+                                .into(),
+                        )));
+                    }
+                }
+            };
         self.runtime
             .queue
             .record_placed_protocol(key, selected.peer_protocol.version());
@@ -3734,6 +3771,7 @@ impl<const START_OPEN: bool, H> EntryDropGuard<'_, START_OPEN, H> {
             generation: selected.generation,
             name: self.runtime.executor_name_for_text(&selected.executor_id),
             platform: Some(ExecutorPlatform::advertised(&selected.capabilities)),
+            verdict_target,
         };
         let admission_request = request.clone();
         let message = ExecutorMessage::Granted {

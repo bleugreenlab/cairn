@@ -4,12 +4,12 @@ use crate::{
     queue, unix_time_ms,
 };
 use cairn_common::executor_protocol::{
-    executor_names_match, CellRequest, ExecutorCapabilities, ExecutorSelector, MachineRole,
-    PeerFeature, PeerProtocol, PlacementMobility, PlacementReadings, PlacementRejection,
-    PlacementRejectionReason, PlacementWorkClass, ProjectCapability, ProjectPlacementRequirements,
-    PublicationCustody, PublicationKind, PublishIsolationEvidence, PublishIsolationVerdict,
-    RepositoryLocator, ResidencyHolder, SandboxCapabilityEvidence,
-    PUBLISH_ISOLATION_STALE_AFTER_MS, RESIDENCY_ACQUIRE_ATTEMPT_ID,
+    executor_names_match, CellRequest, CrossVerdictTarget, ExecutorCapabilities, ExecutorSelector,
+    MachineRole, PeerFeature, PeerProtocol, PlacementMobility, PlacementReadings,
+    PlacementRejection, PlacementRejectionReason, PlacementWorkClass, ProjectCapability,
+    ProjectPlacementRequirements, PublicationCustody, PublicationKind, PublishIsolationEvidence,
+    PublishIsolationVerdict, RepositoryLocator, ResidencyHolder, SandboxCapabilityEvidence,
+    VerdictTarget, PUBLISH_ISOLATION_STALE_AFTER_MS, RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
 use cairn_common::executor_protocol::{
     needs_build_volume, BuildVolumeReport, EXECUTOR_PROGRESS_FRESHNESS_MS,
@@ -31,6 +31,49 @@ pub fn project_config_refusal(error: &str) -> String {
         "{PROJECT_CONFIG_REFUSAL} until it loads, because {error}. Fix or revert the file, \
          or run a Cairn build that understands it"
     )
+}
+
+pub fn native_verdict_platform(platforms: &[String], os: &str) -> bool {
+    platforms.is_empty()
+        || platforms
+            .iter()
+            .any(|platform| platform.eq_ignore_ascii_case(os))
+}
+
+pub fn cross_verdict_target<'a>(
+    platforms: &[String],
+    targets: &[CrossVerdictTarget],
+    capabilities: &'a ExecutorCapabilities,
+    peer: PeerProtocol,
+) -> Option<&'a VerdictTarget> {
+    if native_verdict_platform(platforms, &capabilities.os)
+        || !platforms
+            .iter()
+            .any(|platform| platform.eq_ignore_ascii_case("linux"))
+        || !peer.supports(PeerFeature::CrossLinuxVerdictTargets)
+    {
+        return None;
+    }
+    targets.iter().find_map(|target| {
+        if !target.host_os.eq_ignore_ascii_case(&capabilities.os) {
+            return None;
+        }
+        capabilities.cross_linux_targets.iter().find(|advertised| {
+            advertised.linux_arch().is_some()
+                && advertised.triple == target.triple
+                && advertised.sysroot_digest == target.sysroot_digest
+        })
+    })
+}
+
+pub fn admits_verdict_platform(
+    platforms: &[String],
+    targets: &[CrossVerdictTarget],
+    capabilities: &ExecutorCapabilities,
+    peer: PeerProtocol,
+) -> bool {
+    native_verdict_platform(platforms, &capabilities.os)
+        || cross_verdict_target(platforms, targets, capabilities, peer).is_some()
 }
 
 pub struct PublicationIsolation<'a> {
@@ -706,6 +749,7 @@ pub struct PlacementScope<'a> {
     pub resident_executor_id: Option<&'a str>,
     pub mobility: PlacementMobility,
     pub verdict_platforms: &'a [String],
+    pub cross_verdict_targets: &'a [CrossVerdictTarget],
     pub avoided_executor_ids: &'a [String],
     pub project_requirements: &'a ProjectPlacementRequirements,
     pub work_class: PlacementWorkClass,
@@ -732,6 +776,7 @@ impl<'a> PlacementScope<'a> {
             resident_executor_id: request.resident_executor_id.as_deref(),
             mobility: request.placement_mobility,
             verdict_platforms: &request.verdict_platforms,
+            cross_verdict_targets: &request.cross_verdict_targets,
             avoided_executor_ids: &request.avoided_executor_ids,
             project_requirements: &request.project_requirements,
             work_class: request.placement_work_class,
@@ -934,12 +979,12 @@ pub fn structural_candidate_rejection(
         })
     } else if let Some(reason) = fence_rejection(facts.capabilities, scope) {
         Some(reason)
-    } else if !scope.verdict_platforms.is_empty()
-        && !scope
-            .verdict_platforms
-            .iter()
-            .any(|platform| platform.eq_ignore_ascii_case(&facts.capabilities.os))
-    {
+    } else if !admits_verdict_platform(
+        scope.verdict_platforms,
+        scope.cross_verdict_targets,
+        facts.capabilities,
+        facts.peer,
+    ) {
         Some(PlacementRejectionReason::UntrustedVerdictPlatform {
             os: facts.capabilities.os.clone(),
             trusted: scope.verdict_platforms.to_vec(),

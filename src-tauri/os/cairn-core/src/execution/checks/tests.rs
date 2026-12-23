@@ -6533,9 +6533,42 @@ fn executor_unavailable_outcome() -> CellOutcome {
 }
 
 #[test]
+fn a_stopped_cross_linux_claim_never_takes_the_mac_hosts_verdict_platform() {
+    use cairn_fleet::execution_lifetime::{CellPlacement, ExecutorPlatform};
+    let mut placement = CellPlacement {
+        executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.into(),
+        generation: 4,
+        name: "Mac builder".into(),
+        platform: Some(ExecutorPlatform {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+        }),
+        verdict_target: Some(cairn_common::executor_protocol::VerdictTarget {
+            triple: "x86_64-unknown-linux-gnu".into(),
+            sysroot_digest: "fixture".into(),
+        }),
+    };
+    assert_eq!(
+        ObservedOn::resolve(None, Some(&placement), true).verdict_platform(&["linux".into()]),
+        (Some("linux".into()), Some("x86_64".into()))
+    );
+    placement.verdict_target.as_mut().unwrap().triple = "unknown".into();
+    assert_eq!(
+        ObservedOn::resolve(None, Some(&placement), true).verdict_platform(&["linux".into()]),
+        (Some("linux".into()), None)
+    );
+    placement.verdict_target = None;
+    assert_eq!(
+        ObservedOn::resolve(None, Some(&placement), true).verdict_platform(&["linux".into()]),
+        (None, None)
+    );
+}
+
+#[test]
 fn lost_contact_is_said_only_of_a_machine_that_held_the_check() {
     let placed = cairn_fleet::execution_lifetime::CellAccount {
         placement: Some(cairn_fleet::execution_lifetime::CellPlacement {
+            verdict_target: None,
             executor_id: "e-1".into(),
             generation: 4,
             name: "bglab-ub".into(),
@@ -6569,6 +6602,7 @@ async fn a_lost_link_records_the_machine_that_held_the_check() {
     let plans = vec![(plan("cargo-test", "cargo test"), "ih-link".to_string())];
     let placed = cairn_fleet::execution_lifetime::CellAccount {
         placement: Some(cairn_fleet::execution_lifetime::CellPlacement {
+            verdict_target: None,
             executor_id: "e-1".into(),
             generation: 4,
             name: "bglab-ub".into(),
@@ -8026,6 +8060,24 @@ fn runtime_plan(yaml: &str, expected: &str) -> CheckPlan {
     plan_checks(&checks, &inputs, &[], expected).pop().unwrap()
 }
 
+#[test]
+fn cross_linux_lint_reuse_ignores_the_rust_host_but_keys_bun_version() {
+    let plan = runtime_plan(
+        "command: bun run check:rust\nexecutor:\n  requiredToolchains: [bun, rust]\n",
+        BUN_1_4_4,
+    );
+    let native = BUN_1_4_4;
+    let cross = native.replace("x86_64-unknown-linux-gnu", "aarch64-apple-darwin");
+    let measured = |toolchain: &str| {
+        observed_verdict_environment_hash(&plan, Some("declared".into()), Some(toolchain))
+    };
+    assert_eq!(measured(native), measured(&cross));
+    assert_ne!(
+        measured(native),
+        measured(&cross.replace("bun=1.4.4", "bun=1.3.14"))
+    );
+}
+
 fn green_measured_under(
     planned: &CheckPlan,
     id: &str,
@@ -8904,7 +8956,7 @@ async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_
                 false,
                 move |_index, _command, _stream_id| {
                     let mut items = vec![item.clone()];
-                    let refusal = refuse_unplaceable_items(fleet, &mut items).remove(&0);
+                    let refusal = refuse_unplaceable_items(fleet, &mut items, true).remove(&0);
                     let executions = executions.clone();
                     async move {
                         match refusal {
@@ -9043,7 +9095,7 @@ async fn unknown_executor_pin_refuses_before_reservation_and_recovers_after_corr
                 false,
                 move |_, _, _| {
                     let mut items = vec![item.clone()];
-                    let refusal = refuse_unplaceable_items(fleet, &mut items).remove(&0);
+                    let refusal = refuse_unplaceable_items(fleet, &mut items, true).remove(&0);
                     if refusal.is_some() {
                         assert!(
                             items.is_empty(),
@@ -10560,6 +10612,11 @@ fn failure_classifier_requires_positive_evidence_and_preserves_precedence() {
             "CAIRN_SELECTION_EXIT: cargo nextest exited 4 on runner-a\nCause (verbatim):\nno tests matched",
             1,
             CheckFailureKind::Selection,
+        ),
+        (
+            "CAIRN_PREREQUISITE_EXIT: cross-Linux verification exited 78 on macos\nCause (verbatim):\nsysroot digest mismatch",
+            78,
+            CheckFailureKind::Prerequisite,
         ),
         (
             "CAIRN_PREREQUISITE_EXIT: sidecar build exited 101 on fedora\nCause (verbatim):\nerror[E0603]: function `unix_time_ms` is private",

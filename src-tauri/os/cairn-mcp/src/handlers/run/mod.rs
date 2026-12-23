@@ -3291,6 +3291,7 @@ async fn prepare_and_run_batch(
                 Err(error) => return run_envelope(error, Vec::new()),
             };
             let mut template = CellRequest {
+                cross_verdict_targets: Vec::new(),
                 request_id: control.request_id.clone(),
                 attempt_id: String::new(),
                 project_id: project_id.clone(),

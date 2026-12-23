@@ -138,6 +138,7 @@ pub async fn straddle(
     };
 
     let request = CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: "request".into(),
         attempt_id: "attempt-3231".into(),
         project_id: "project".into(),
@@ -530,6 +531,7 @@ pub async fn finish_exported_landing(
 
 pub fn identity_request(project_id: &str, repository_id: &str) -> CellRequest {
     CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: "request".into(),
         attempt_id: "attempt".into(),
         project_id: project_id.into(),

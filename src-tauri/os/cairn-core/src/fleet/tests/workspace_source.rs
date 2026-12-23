@@ -120,6 +120,7 @@ fn creator() -> PrincipalRef {
 
 fn colocated_request(id: &str, checkout: &Path, base: &str) -> CellRequest {
     CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: format!("{id}-request"),
         attempt_id: "attempt".into(),
         project_id: id.into(),

@@ -1330,6 +1330,7 @@ pub(super) fn batch_item(
         manual_request_id: None,
         result_identity: cairn_domain::CheckResultIdentity::new("p", name, input),
         process: ProcessBatchItem {
+            verdict_target: None,
             files: Vec::new(),
             stop_grace_ms: None,
             stated_admission: None,

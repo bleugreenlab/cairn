@@ -6091,6 +6091,7 @@ mod tests {
 
     fn capabilities() -> ExecutorCapabilities {
         ExecutorCapabilities {
+            cross_linux_targets: Vec::new(),
             os: "linux".into(),
             arch: "x86_64".into(),
             logical_cores: 8,

@@ -1464,6 +1464,41 @@ fn workspace_seal_survives_request_checkpoint_and_overrides_runner_inputs() {
     assert_eq!(payloads, vec![seal.runner_inputs.as_str()]);
 }
 
+#[test]
+fn cross_verdict_declaration_is_wired_for_branch_but_not_main_cadence() {
+    let mut request = request();
+    let check: crate::config::project_settings::CheckCommand = serde_yaml::from_str(
+        "command: bun run check:rust\nverdictPlatforms: [linux]\ncrossTargets:\n  - hostOs: macos\n    triple: aarch64-unknown-linux-gnu\n    sysrootDigest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    ).unwrap();
+    request.item.resource_identity =
+        crate::execution::wire::CheckResourceIdentityInput::Configured {
+            name: "rust-lint".into(),
+            check,
+            memory_class: Default::default(),
+        };
+    request.item.verdict_platforms = vec!["linux".into()];
+    let mut batch = request.into_batch(MutationPolicy::PureVerdict);
+    let wire = |batch: &crate::execution::checks::PlannedCheckBatchRequest| {
+        super::super::super::build_check_batch_wire(
+            batch,
+            "request".into(),
+            "attempt".into(),
+            None,
+            vec!["linux".into()],
+            Vec::new(),
+        )
+    };
+    let branch = wire(&batch);
+    assert_eq!(branch.request.cross_verdict_targets.len(), 1);
+    assert_eq!(branch.request.cross_verdict_targets[0].host_os, "macos");
+    assert!(branch.request.required_peer_features.is_empty());
+    assert!(branch.items[0].process.verdict_target.is_none());
+    batch.producer.consumer = CheckConsumer::MainCadence;
+    let main = wire(&batch);
+    assert_eq!(main.request.verdict_platforms, vec!["linux"]);
+    assert!(main.request.cross_verdict_targets.is_empty());
+}
+
 #[tokio::test]
 async fn write_check_submission_futures_stay_small() {
     use crate::execution::checks::write_check_stack_headroom::assert_state;

@@ -2648,6 +2648,7 @@ pub mod tests {
 
     pub fn request(request_id: &str, mobility: PlacementMobility) -> CellRequest {
         CellRequest {
+            cross_verdict_targets: Vec::new(),
             request_id: request_id.into(),
             attempt_id: "attempt".into(),
             project_id: "p".into(),

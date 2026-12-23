@@ -2997,6 +2997,7 @@ async fn attempt_lane(
         && orch.fleet.check_candidates_intentionally_held(
             placement.selector.as_ref(),
             &placement.verdict_platforms,
+            &[],
         )
     {
         return LaneAttempt::Deferred;

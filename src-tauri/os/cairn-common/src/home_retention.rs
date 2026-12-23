@@ -225,6 +225,9 @@ const CLAUDE_API_KEY_CHILDREN: &[HomeEntry] = &[dir(
 )];
 
 pub const HOME_RETENTION: &[HomeEntry] = &[
+    dir("cross-linux", "scripts/setup-cross-linux.sh", "devops", HomeRule::Replaced {
+        enforcer: "scripts/setup-cross-linux.sh replaces the pinned Zig toolchain, wrappers, and per-architecture sysroots",
+    }),
     dir(
         "agy-profiles",
         "cairn-models session::agy::launch::create_isolated_home",

@@ -268,6 +268,7 @@ impl Fleet {
                 left_running: None,
                 cancel_cause: None,
                 placement: Some(CellPlacement {
+                    verdict_target: None,
                     executor_id: executor_id.to_string(),
                     generation,
                     name: self.executor_name_for_text(executor_id),

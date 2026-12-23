@@ -26,6 +26,49 @@ pub enum CheckResourceIdentityInput {
     },
 }
 
+pub(crate) fn declared_cross_verdict_targets(check: &CheckCommand) -> Vec<CrossVerdictTarget> {
+    check
+        .cross_targets
+        .iter()
+        .map(|target| CrossVerdictTarget {
+            host_os: target.host_os.clone(),
+            triple: target.triple.clone(),
+            sysroot_digest: target.sysroot_digest.clone(),
+        })
+        .collect()
+}
+
+pub(super) fn item_cross_verdict_targets(
+    item: &crate::execution::checks::PlannedCheckBatchItem,
+) -> Vec<CrossVerdictTarget> {
+    match &item.resource_identity {
+        CheckResourceIdentityInput::Configured { check, .. } => {
+            declared_cross_verdict_targets(check)
+        }
+        CheckResourceIdentityInput::Checkpoint { .. } => Vec::new(),
+    }
+}
+
+pub(super) fn batch_cross_verdict_targets(
+    batch: &PlannedCheckBatchRequest,
+) -> Vec<CrossVerdictTarget> {
+    if batch.producer.consumer == crate::execution::checks::CheckConsumer::MainCadence
+        || batch.mutation_policy != MutationPolicy::PureVerdict
+    {
+        return Vec::new();
+    }
+    let mut items = batch.items.iter();
+    let mut common = items
+        .next()
+        .map(item_cross_verdict_targets)
+        .unwrap_or_default();
+    for item in items {
+        let other = item_cross_verdict_targets(item);
+        common.retain(|target| other.contains(target));
+    }
+    common
+}
+
 pub(crate) const CHECK_MEMORY_CLASS_ENV: &str = "CAIRN_CHECK_MEMORY_CLASS";
 
 fn memory_class_hint(input: &CheckResourceIdentityInput) -> Option<(String, String)> {
@@ -84,9 +127,9 @@ pub(crate) fn check_resource_identity(name: &str, check: &CheckCommand) -> Comma
 }
 
 use cairn_common::executor_protocol::{
-    CellCommandClass, CellOwnerRef, ExecutorSelector, PlacementMobility, PlacementWorkClass,
-    ProcessBatchExecution, ProcessBatchItem, RepositoryLocator, ResourceReservation,
-    ResourceReservationSource,
+    CellCommandClass, CellOwnerRef, CrossVerdictTarget, ExecutorSelector, PlacementMobility,
+    PlacementWorkClass, ProcessBatchExecution, ProcessBatchItem, RepositoryLocator,
+    ResourceReservation, ResourceReservationSource,
 };
 
 const PARKED_CHECK_WAIT_HORIZON_UNIX_MS: u64 = u64::MAX;
@@ -183,6 +226,7 @@ pub(crate) fn build_check_batch_wire(
             pinned_executor_id: None,
             placement_mobility: batch_placement_mobility(&batch.mutation_policy),
             verdict_platforms,
+            cross_verdict_targets: batch_cross_verdict_targets(batch),
             avoided_executor_ids: avoided_executor_ids.clone(),
             sealed_workspace_check: batch
                 .items
@@ -218,6 +262,7 @@ pub(crate) fn build_check_batch_wire(
                 &item.input_hash,
             ),
             process: ProcessBatchItem {
+                verdict_target: None,
                 files: Vec::new(),
                 stop_grace_ms: None,
                 stated_admission,
@@ -228,15 +273,12 @@ pub(crate) fn build_check_batch_wire(
                 args: vec!["-c".into(), item.command.clone()],
                 env: {
                     let mut env = item.env.clone();
-                    if let Some(sealed) = &item.sealed_workspace_check {
-                        env.retain(|(key, _)| {
-                            key != cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV
-                        });
-                        env.push((
-                            cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV.into(),
-                            sealed.runner_inputs.clone(),
-                        ));
-                    }
+                    bind_runner_inputs(
+                        &mut env,
+                        item.sealed_workspace_check
+                            .as_ref()
+                            .map(|sealed| sealed.runner_inputs.as_str()),
+                    );
                     env.extend(memory_class_hint(&item.resource_identity));
                     env
                 },
@@ -251,6 +293,70 @@ pub(crate) fn build_check_batch_wire(
         })
         .collect();
     CheckBatchWire { request, items }
+}
+
+fn bind_runner_inputs(env: &mut Vec<(String, String)>, runner_inputs: Option<&str>) {
+    if let Some(inputs) = runner_inputs {
+        let key = cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV;
+        env.retain(|(name, _)| name != key);
+        env.push((key.into(), inputs.into()));
+    }
+}
+
+#[test]
+fn sealed_review_runner_inputs_replace_only_the_runner_input_key() {
+    let key = cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV;
+    let configured = vec![
+        ("CAIRN_CHECK_MEMORY_CLASS".into(), "heavy".into()),
+        ("CUSTOM".into(), "value".into()),
+    ];
+    let mut env = configured.clone();
+    env.push((key.into(), "stale".into()));
+    bind_runner_inputs(&mut env, Some("sealed"));
+    assert_eq!(
+        env,
+        [configured, vec![(key.into(), "sealed".into())]].concat()
+    );
+}
+
+pub(super) fn review_verdict_item(
+    request: &CellRequest,
+    result_identity: cairn_domain::CheckResultIdentity,
+    recording: &crate::execution::checks::CheckAdoptionRecordingPlan,
+) -> PureVerdictBatchItem {
+    PureVerdictBatchItem {
+        manual_request_id: None,
+        process: ProcessBatchItem {
+            verdict_target: None,
+            files: Vec::new(),
+            stop_grace_ms: None,
+            stated_admission: None,
+            header: result_identity.check_name.clone(),
+            stream_id: recording.tool_use_id.clone(),
+            execution: ProcessBatchExecution::Direct,
+            program: "bash".into(),
+            args: vec!["-c".into(), request.command.clone()],
+            env: {
+                let mut env = request.env.clone();
+                bind_runner_inputs(
+                    &mut env,
+                    request
+                        .sealed_workspace_check
+                        .as_ref()
+                        .map(|sealed| sealed.runner_inputs.as_str()),
+                );
+                env
+            },
+            stdin: None,
+            timeout_ms: request.timeout_ms,
+            silence_bound_ms: 0,
+            command_resource_identity: request.command_resource_identity.clone(),
+            verdict_environment_names: recording.plan.verdict_environment_names.clone(),
+            sandbox_mode: None,
+            environment: Default::default(),
+        },
+        result_identity,
+    }
 }
 
 pub(crate) struct ReviewCheckWireInput {
@@ -273,6 +379,12 @@ pub(crate) struct ReviewCheckWireInput {
 
 pub(crate) fn build_review_check_request(input: ReviewCheckWireInput) -> CellRequest {
     durable_check_request(|wait_horizon_unix_ms| CellRequest {
+        cross_verdict_targets: match &input.resource_identity {
+            CheckResourceIdentityInput::Configured { check, .. } => {
+                declared_cross_verdict_targets(check)
+            }
+            CheckResourceIdentityInput::Checkpoint { .. } => Vec::new(),
+        },
         request_id: input.request_id,
         attempt_id: input.attempt_id,
         project_id: input.project_id.clone(),

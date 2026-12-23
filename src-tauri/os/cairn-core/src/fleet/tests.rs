@@ -2253,6 +2253,7 @@ pub(super) async fn test_orchestrator(config_dir: &Path) -> Orchestrator {
 
 fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     ProcessBatchItem {
+        verdict_target: None,
         files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
@@ -2661,6 +2662,7 @@ fn a_placed_shell_batch_preserves_procedure_arguments() {
 #[test]
 fn the_sdk_travels_with_javascript_batches_by_either_route() {
     let item = |execution, program: &str, args: Vec<&str>| ProcessBatchItem {
+        verdict_target: None,
         files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
@@ -3184,6 +3186,7 @@ fn a_page_call_program_the_probe_did_not_run_is_refused_by_name() {
 
 fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
     ExecutorCapabilities {
+        cross_linux_targets: Vec::new(),
         os: "macos".into(),
         arch: "aarch64".into(),
         logical_cores,
@@ -3308,6 +3311,7 @@ fn containment_capabilities(
     containment: Option<cairn_common::executor_protocol::ContainmentObservations>,
 ) -> ExecutorCapabilities {
     ExecutorCapabilities {
+        cross_linux_targets: Vec::new(),
         os: "macos".into(),
         arch: "aarch64".into(),
         logical_cores: 8,
@@ -5974,6 +5978,7 @@ async fn a_parked_requests_needs_are_worked_out_once_and_only_its_own_lessons_re
 
 fn provenance_request() -> CellRequest {
     CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: "provenance".into(),
         attempt_id: "attempt".into(),
         project_id: "p".into(),
@@ -7125,6 +7130,7 @@ async fn malformed_live_setup_config_prevents_executor_submission() {
     let (sender, mut executor) = mpsc::unbounded_channel();
     pool.attach_executor(sender);
     let request = CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: "malformed-setup".into(),
         attempt_id: "attempt".into(),
         project_id: "p".into(),
@@ -7201,6 +7207,7 @@ async fn a_request_waits_out_an_attaching_supervisor_within_its_horizon() {
         attaching.clear_colocated_substrate();
     });
     let request = CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: "r".into(),
         attempt_id: "a".into(),
         project_id: "p".into(),
@@ -7707,6 +7714,7 @@ fn batch_confinement_follows_the_fence_dial_on_every_repository_shape() {
 #[test]
 fn check_batches_materialize_content_environment() {
     let item = ProcessBatchItem {
+        verdict_target: None,
         files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
@@ -7752,6 +7760,7 @@ fn check_batches_materialize_content_environment() {
 
 fn env_only_check_item(env: Vec<(String, String)>) -> ProcessBatchItem {
     ProcessBatchItem {
+        verdict_target: None,
         files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
@@ -7805,6 +7814,7 @@ fn check_process_batch_preserves_an_explicit_cargo_incremental() {
 #[test]
 fn check_batches_discard_declared_duration_kill_budgets() {
     let item = |header: &str, timeout_ms| ProcessBatchItem {
+        verdict_target: None,
         files: Vec::new(),
         stop_grace_ms: None,
         stated_admission: None,
@@ -7844,6 +7854,7 @@ fn check_batches_discard_declared_duration_kill_budgets() {
 async fn absent_executor_fails_fast_with_typed_unavailable() {
     let pool = Fleet::default();
     let request = CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: "r".into(),
         attempt_id: "a".into(),
         project_id: "p".into(),
@@ -13544,6 +13555,7 @@ fn forecast_scope<'a>(
         explicit_executor_name: None,
         resident_executor_id: None,
         mobility,
+        cross_verdict_targets: &[],
         verdict_platforms: &[],
         avoided_executor_ids: &[],
         project_requirements: &NO_PROJECT_REQUIREMENTS,
@@ -16471,6 +16483,7 @@ fn duplicate_fleet_lifetime_snapshots_fail_closed() {
 
 pub(super) fn targeted_request(os: &str) -> CellRequest {
     CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: "r".into(),
         attempt_id: "a".into(),
         project_id: "p".into(),
@@ -19454,6 +19467,93 @@ async fn cancelling_the_only_request_on_a_queued_check_lane_withdraws_the_lane()
 }
 
 #[tokio::test]
+async fn cross_verdict_stamp_on_grant_preserves_physical_placement() {
+    use cairn_common::executor_protocol::{CrossVerdictTarget, VerdictTarget};
+    let temp = tempfile::tempdir().unwrap();
+    let orch = test_orchestrator(temp.path()).await;
+    let (sender, mut executor) = mpsc::unbounded_channel();
+    let generation = orch.fleet.attach_announced_executor(sender);
+    let target = VerdictTarget {
+        triple: "aarch64-unknown-linux-gnu".into(),
+        sysroot_digest: "matching-digest".into(),
+    };
+    {
+        let mut connections = orch.fleet.lock_connections();
+        let local = connections.get_mut(COLOCATED_EXECUTOR_ID).unwrap();
+        let caps = &mut Arc::make_mut(&mut local.advertisement).capabilities;
+        caps.os = "macos".into();
+        caps.cross_linux_targets = vec![target.clone()];
+    }
+    let mut request = provenance_request();
+    request.repository = RepositoryLocator::ScratchOnly {
+        owner_id: request.project_id.clone(),
+    };
+    request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
+    request.verdict_platforms = vec!["linux".into()];
+    request.cross_verdict_targets = vec![CrossVerdictTarget {
+        host_os: "macos".into(),
+        triple: target.triple.clone(),
+        sysroot_digest: target.sysroot_digest.clone(),
+    }];
+    let check = cairn_common::task::spawn({
+        let orch = orch.clone();
+        async move {
+            orch.fleet
+                .submit_pure_verdict_check(
+                    &orch,
+                    request,
+                    PureVerdictBatchItem {
+                        manual_request_id: None,
+                        result_identity: result_identity(),
+                        process: cache_batch_item(Vec::new()),
+                    },
+                    None,
+                    None,
+                    cairn_fleet::seat::CheckSeat::Ordinary,
+                )
+                .await
+        }
+    });
+    let Some(ExecutorMessage::Offer { entry_id, .. }) = next_work_frame(&mut executor).await else {
+        panic!("expected a cross offer");
+    };
+    orch.fleet.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::Claim { entry_id },
+    );
+    let Some(ExecutorMessage::Granted {
+        request,
+        batch: Some(batch),
+        ..
+    }) = next_work_frame(&mut executor).await
+    else {
+        panic!("expected a cross grant");
+    };
+    assert_eq!(batch.items[0].verdict_target.as_ref(), Some(&target));
+    orch.fleet.handle_executor_message(
+        COLOCATED_EXECUTOR_ID,
+        generation,
+        ExecutorMessage::Result {
+            request_id: request.request_id.clone(),
+            attempt_id: request.attempt_id.clone(),
+            outcome: CellOutcome::Cancelled {
+                request_id: request.request_id,
+                attempt_id: request.attempt_id,
+            },
+        },
+    );
+    let delivery = tokio::time::timeout(Duration::from_secs(10), check)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let placement = delivery.account.placement.unwrap();
+    assert_eq!(placement.platform.unwrap().os, "macos");
+    assert_eq!(placement.verdict_target, Some(target));
+}
+
+#[tokio::test]
 async fn a_success_callback_waits_for_the_enclosing_storage_outcome() {
     use cairn_common::executor_protocol::{StorageFailureKind, StorageFailureStage};
     let temp = tempfile::tempdir().unwrap();
@@ -20580,7 +20680,7 @@ fn main_check_capacity_defers_only_when_every_candidate_is_operator_drained() {
     let fleet = windows_check_fleet();
     let selector = rust_selector();
     let platforms = vec!["windows".to_string()];
-    let deferred = || fleet.check_candidates_intentionally_held(Some(&selector), &platforms);
+    let deferred = || fleet.check_candidates_intentionally_held(Some(&selector), &platforms, &[]);
     assert!(!deferred(), "no candidates is not an operator drain");
     let (id, windows) = fleet_entry("bgsrv-win", "windows", 0, &[]);
     fleet.lock_connections().insert(id, windows);
@@ -21067,7 +21167,7 @@ fn main_check_capacity_defers_when_every_candidate_is_leased_or_operator_drained
     let fleet = windows_check_fleet();
     let selector = rust_selector();
     let platforms = vec!["windows".to_string()];
-    let deferred = || fleet.check_candidates_intentionally_held(Some(&selector), &platforms);
+    let deferred = || fleet.check_candidates_intentionally_held(Some(&selector), &platforms, &[]);
     for id in ["win-a", "win-b"] {
         let (id, windows) = fleet_entry(id, "windows", 0, &[]);
         fleet.lock_connections().insert(id, windows);
@@ -21121,7 +21221,7 @@ fn executor_pins_use_enrolled_names_and_remember_advertised_labels() {
         name: Some(name.into()),
         ..Default::default()
     };
-    let reason = |name: &str| fleet.unplaceable_reason(Some(&pin(name)), &[]);
+    let reason = |name: &str| fleet.unplaceable_reason(Some(&pin(name)), &[], &[]);
     let expected = UnplaceableReason::UnknownExecutorName {
         requested: "fedora".into(),
         enrolled: vec!["bbs".into(), "bginf-halo".into(), "local".into()],
@@ -21142,7 +21242,7 @@ fn executor_pins_use_enrolled_names_and_remember_advertised_labels() {
     assert_eq!(reason("bbs"), None);
     assert_eq!(fleet.unknown_executor_name_diagnostic("local"), None);
     assert!(matches!(
-        fleet.unplaceable_reason(Some(&pin("bginf-halo")), &["windows".into()]),
+        fleet.unplaceable_reason(Some(&pin("bginf-halo")), &["windows".into()], &[]),
         Some(UnplaceableReason::NoCapableMachine(_))
     ));
     let mut config = FleetConfig::default();
@@ -21156,7 +21256,7 @@ fn executor_pins_use_enrolled_names_and_remember_advertised_labels() {
         .impose_operator("halo-id", &operator, "maintenance", &[], 1)
         .unwrap();
     fleet.publish_drain_projection(&config);
-    assert!(fleet.check_candidates_intentionally_held(Some(&pin("bginf-halo")), &[]));
+    assert!(fleet.check_candidates_intentionally_held(Some(&pin("bginf-halo")), &[], &[]));
     assert_eq!(reason("bginf-halo"), None, "drains do not erase a name");
     assert!(
         !matches_selector(
@@ -21195,10 +21295,88 @@ fn rust_selector() -> ExecutorSelector {
 }
 
 #[test]
+fn cross_verdict_requires_a_matching_advertisement_and_protocol() {
+    use cairn_common::executor_protocol::{
+        CrossVerdictTarget, PeerFeature, PeerProtocol, VerdictTarget,
+    };
+
+    let fleet = Fleet::default();
+    let (id, mut mac) = fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]);
+    let allowed = CrossVerdictTarget {
+        host_os: "macos".into(),
+        triple: "aarch64-unknown-linux-gnu".into(),
+        sysroot_digest: "matching-digest".into(),
+    };
+    let caps = &mut Arc::make_mut(&mut mac.advertisement).capabilities;
+    caps.cross_linux_targets.push(VerdictTarget {
+        triple: allowed.triple.clone(),
+        sysroot_digest: allowed.sysroot_digest.clone(),
+    });
+    let mut request = provenance_request();
+    request.verdict_platforms = vec!["linux".into()];
+    request.cross_verdict_targets = vec![allowed];
+    let previous = PeerProtocol::accept(PeerFeature::CrossLinuxVerdictTargets.since() - 1).unwrap();
+    let fits = |entry: &ExecutorConnectionState, request: &CellRequest| {
+        cairn_fleet::eligibility::cross_verdict_target(
+            &request.verdict_platforms,
+            &request.cross_verdict_targets,
+            &entry.advertisement.capabilities,
+            entry.peer_protocol,
+        )
+        .is_some()
+    };
+    mac.peer_protocol = previous;
+    assert!(!fits(&mac, &request));
+    mac.peer_protocol = PeerProtocol::CURRENT;
+    assert!(fits(&mac, &request));
+    assert!(!matches!(
+        cairn_fleet::connection::candidate_rejection(
+            &mac,
+            cairn_fleet::eligibility::PlacementScope::of(&request),
+            NOW,
+        ),
+        Some(
+            cairn_common::executor_protocol::PlacementRejectionReason::UntrustedVerdictPlatform { .. }
+        )
+    ));
+    let connections = HashMap::from([(id, mac)]);
+    assert!(
+        cairn_fleet::candidate_survey::absent_enrolled_inventory(&connections, &[], &request,)
+            .is_empty()
+    );
+    fleet.lock_connections().extend(connections);
+    let selector = ExecutorSelector {
+        os: Some("macos".into()),
+        ..Default::default()
+    };
+    let placeable = |request: &CellRequest| {
+        fleet
+            .unplaceable_reason(
+                Some(&selector),
+                &request.verdict_platforms,
+                &request.cross_verdict_targets,
+            )
+            .is_none()
+    };
+    assert!(placeable(&request));
+    request.cross_verdict_targets[0].sysroot_digest = "different-digest".into();
+    assert!(!placeable(&request));
+    request.cross_verdict_targets.clear();
+    assert!(!placeable(&request));
+    let (_, linux) = fleet_entry("linux", "linux", 0, &[]);
+    assert!(cairn_fleet::eligibility::admits_verdict_platform(
+        &request.verdict_platforms,
+        &request.cross_verdict_targets,
+        &linux.advertisement.capabilities,
+        previous,
+    ));
+}
+
+#[test]
 fn a_platform_no_known_machine_runs_is_unplaceable() {
     let fleet = windows_check_fleet();
     assert!(matches!(
-        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()]),
+        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()], &[]),
         Some(UnplaceableReason::NoCapableMachine(_))
     ));
 }
@@ -21208,7 +21386,7 @@ fn an_enrolled_but_detached_machine_on_the_platform_is_a_wait() {
     let fleet = windows_check_fleet();
     fleet.declare_enrolled_remote("bgsrv-win", "bgsrv-win", "windows", "x86_64");
     assert_eq!(
-        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()]),
+        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()], &[]),
         None
     );
 }
@@ -21223,7 +21401,7 @@ fn an_attached_machine_on_the_platform_without_the_toolchain_leaves_it_unplaceab
         .clear();
     fleet.lock_connections().insert(id, windows);
     assert!(matches!(
-        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()]),
+        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()], &[]),
         Some(UnplaceableReason::NoCapableMachine(_))
     ));
 }
@@ -21234,7 +21412,7 @@ fn an_attached_machine_that_satisfies_the_lane_makes_it_placeable() {
     let (id, windows) = fleet_entry("bgsrv-win", "windows", 0, &[]);
     fleet.lock_connections().insert(id, windows);
     assert_eq!(
-        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()]),
+        fleet.unplaceable_reason(Some(&rust_selector()), &["windows".to_string()], &[]),
         None
     );
 }
@@ -21242,9 +21420,9 @@ fn an_attached_machine_that_satisfies_the_lane_makes_it_placeable() {
 #[test]
 fn untargeted_work_is_never_unplaceable() {
     let fleet = Fleet::default();
-    assert_eq!(fleet.unplaceable_reason(None, &[]), None);
+    assert_eq!(fleet.unplaceable_reason(None, &[], &[]), None);
     assert_eq!(
-        fleet.unplaceable_reason(Some(&ExecutorSelector::default()), &[]),
+        fleet.unplaceable_reason(Some(&ExecutorSelector::default()), &[], &[]),
         None
     );
 }
@@ -21254,7 +21432,7 @@ fn the_colocated_executor_counts_on_its_platform_before_it_attaches() {
     let fleet = Fleet::default();
     let host = std::env::consts::OS.to_string();
     assert_eq!(
-        fleet.unplaceable_reason(Some(&rust_selector()), std::slice::from_ref(&host)),
+        fleet.unplaceable_reason(Some(&rust_selector()), std::slice::from_ref(&host), &[]),
         None
     );
     let elsewhere = if host == "windows" {
@@ -21263,7 +21441,7 @@ fn the_colocated_executor_counts_on_its_platform_before_it_attaches() {
         "windows"
     };
     assert!(fleet
-        .unplaceable_reason(Some(&rust_selector()), &[elsewhere.to_string()])
+        .unplaceable_reason(Some(&rust_selector()), &[elsewhere.to_string()], &[])
         .is_some());
 }
 

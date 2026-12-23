@@ -2618,6 +2618,9 @@ async fn run_turn_end_checks_inner(
                         &check
                             .map(crate::execution::check_identity::verdict_platforms)
                             .unwrap_or_default(),
+                        &check
+                            .map(crate::execution::wire::declared_cross_verdict_targets)
+                            .unwrap_or_default(),
                     )
                     .is_some()
         })
@@ -3298,6 +3301,9 @@ pub(crate) fn review_check_placement_question(
     crate::execution::checks::CheckPlacementQuestion {
         explicit_executor_name: None,
         selector: check.and_then(|check| check.executor.clone()),
+        cross_verdict_targets: check
+            .map(crate::execution::wire::declared_cross_verdict_targets)
+            .unwrap_or_default(),
         verdict_platforms: check
             .map(crate::execution::check_identity::verdict_platforms)
             .unwrap_or_default(),

@@ -4512,6 +4512,7 @@ mod tests {
             advertisement: ExecutorAdvertisement {
                 identity,
                 capabilities: ExecutorCapabilities {
+                    cross_linux_targets: Vec::new(),
                     os: "windows".into(),
                     arch: "x86_64".into(),
                     logical_cores: 16,

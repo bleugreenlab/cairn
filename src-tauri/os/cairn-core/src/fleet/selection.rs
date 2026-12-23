@@ -135,6 +135,7 @@ impl Fleet {
         &self,
         selector: Option<&ExecutorSelector>,
         verdict_platforms: &[String],
+        cross_verdict_targets: &[cairn_common::executor_protocol::CrossVerdictTarget],
     ) -> bool {
         let admits = |name: &str, os: &str| {
             selector
@@ -143,13 +144,14 @@ impl Fleet {
                 && selector
                     .and_then(|s| s.os.as_deref())
                     .is_none_or(|wanted| wanted.eq_ignore_ascii_case(os))
-                && (verdict_platforms.is_empty()
-                    || verdict_platforms.iter().any(|p| p.eq_ignore_ascii_case(os)))
         };
         let mut candidates: Vec<String> = self
             .unattached_enrolled_remotes()
             .into_iter()
-            .filter(|m| admits(&m.name, &m.os))
+            .filter(|m| {
+                admits(&m.name, &m.os)
+                    && cairn_fleet::eligibility::native_verdict_platform(verdict_platforms, &m.os)
+            })
             .map(|m| m.executor_id)
             .collect();
         {
@@ -162,11 +164,21 @@ impl Fleet {
                             &executor_public_name(entry),
                             &entry.advertisement.capabilities.os,
                         ) && selector.is_none_or(|s| matches_selector(entry, s))
+                            && cairn_fleet::eligibility::admits_verdict_platform(
+                                verdict_platforms,
+                                cross_verdict_targets,
+                                &entry.advertisement.capabilities,
+                                entry.peer_protocol,
+                            )
                     })
                     .map(|(id, _)| id.clone()),
             );
             if !connections.values().any(|entry| entry.colocated)
                 && admits(LOCAL_EXECUTOR_NAME, std::env::consts::OS)
+                && cairn_fleet::eligibility::native_verdict_platform(
+                    verdict_platforms,
+                    std::env::consts::OS,
+                )
             {
                 candidates.push(COLOCATED_EXECUTOR_ID.to_string());
             }
@@ -252,6 +264,7 @@ impl Fleet {
         &self,
         selector: Option<&ExecutorSelector>,
         verdict_platforms: &[String],
+        cross_verdict_targets: &[cairn_common::executor_protocol::CrossVerdictTarget],
     ) -> Option<UnplaceableReason> {
         let selector = selector.filter(|selector| !selector.is_empty());
         if let Some(reason) = selector
@@ -267,10 +280,7 @@ impl Fleet {
             selector
                 .and_then(|selector| selector.os.as_deref())
                 .is_none_or(|wanted| wanted.eq_ignore_ascii_case(os))
-                && (verdict_platforms.is_empty()
-                    || verdict_platforms
-                        .iter()
-                        .any(|platform| platform.eq_ignore_ascii_case(os)))
+                && cairn_fleet::eligibility::native_verdict_platform(verdict_platforms, os)
         };
         let admits_name = |name: &str| {
             selector
@@ -289,7 +299,12 @@ impl Fleet {
         let connections = self.lock_connections();
         if connections.values().any(|entry| {
             selector.is_none_or(|selector| matches_selector(entry, selector))
-                && admits_os(&entry.advertisement.capabilities.os)
+                && cairn_fleet::eligibility::admits_verdict_platform(
+                    verdict_platforms,
+                    cross_verdict_targets,
+                    &entry.advertisement.capabilities,
+                    entry.peer_protocol,
+                )
         }) {
             return None;
         }

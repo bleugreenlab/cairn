@@ -941,6 +941,7 @@ pub mod resident_callback_testing {
                         display_name: executor_id.into(),
                     },
                     capabilities: ExecutorCapabilities {
+                        cross_linux_targets: Vec::new(),
                         os: std::env::consts::OS.into(),
                         arch: std::env::consts::ARCH.into(),
                         logical_cores: 8,

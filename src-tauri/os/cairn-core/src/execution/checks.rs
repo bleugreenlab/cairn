@@ -2100,7 +2100,21 @@ impl<'a> ObservedOn<'a> {
         }
     }
 
-    fn verdict_platform(self) -> (Option<String>, Option<String>) {
+    fn verdict_platform(self, trusted_platforms: &[String]) -> (Option<String>, Option<String>) {
+        if let Self::Claim(placement) = self {
+            if let Some(target) = &placement.verdict_target {
+                return (Some("linux".into()), target.linux_arch().map(str::to_owned));
+            }
+            if !trusted_platforms.is_empty()
+                && !placement.platform.as_ref().is_some_and(|host| {
+                    trusted_platforms
+                        .iter()
+                        .any(|os| os.eq_ignore_ascii_case(&host.os))
+                })
+            {
+                return (None, None);
+            }
+        }
         let (os, arch) = match self {
             Self::Executor(meta) => (meta.verdict_platform.clone(), meta.verdict_arch.clone()),
             Self::Claim(placement) => placement.platform.clone().map_or((None, None), |platform| {
@@ -2184,7 +2198,7 @@ fn fresh_observation_write(
                 String::new()
             }
         });
-    let (verdict_platform, verdict_arch) = observed_on.verdict_platform();
+    let (verdict_platform, verdict_arch) = observed_on.verdict_platform(&plan.verdict_platforms);
     let toolchain_fingerprint = observed_on.toolchain_fingerprint();
     let declared_environment = provenance
         .and_then(|meta| meta.verdict_environment_hash.clone())

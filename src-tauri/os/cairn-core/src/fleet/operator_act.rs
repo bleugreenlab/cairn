@@ -15,6 +15,7 @@ fn operator_act_request(act: &OperatorAct) -> CellRequest {
     let frozen = act.act();
     let now = unix_time_ms();
     CellRequest {
+        cross_verdict_targets: Vec::new(),
         request_id: act.cell_request_id().to_string(),
         attempt_id: act.cell_attempt_id().to_string(),
         project_id: frozen.project_id.clone(),
@@ -82,6 +83,7 @@ fn operator_act_batch(act: &OperatorAct, runner_context_id: String) -> ProcessBa
             .then(credential_floor_envelope),
         timeout_bases: Vec::new(),
         items: vec![ProcessBatchItem {
+            verdict_target: None,
             files: Vec::new(),
             stop_grace_ms: Some(OPERATOR_ACT_STOP_GRACE_MS),
             stated_admission: None,

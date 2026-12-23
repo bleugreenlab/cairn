@@ -11856,7 +11856,14 @@ pub struct LearnedResourceEstimate {
 ///
 /// The pin-bump fixture sets the OS on simulated executor advertisements only.
 /// Older peers see the same production messages and field semantics.
-pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
+///
+/// Version 219 (cairn/10669) lets a check run on macOS and produce a Linux verdict.
+/// Executors advertise verified local targets and the runner marks only cross
+/// grants. An older executor would ignore the target, run natively, and
+/// report a host verdict. An older runner ignores the additive advertisement;
+/// native grants remain unchanged.
+/// Older executors: gated by [`PeerFeature::CrossLinuxVerdictTargets`].
+pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]
 #[test]
@@ -11900,9 +11907,11 @@ const _: () = assert!(
 
 pub const MIN_SUPPORTED_EXECUTOR_PROTOCOL: u32 = derived::MIN_SUPPORTED_EXECUTOR_PROTOCOL;
 
-// WHY: Each version in the window is a gate the runner carries. At about one version a day, eight
-// holds roughly a week of them, against the two hours a Windows publish takes.
-pub const MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN: u32 = 8;
+// WHY: Each version in the window is a gate the runner carries; a week of
+// gates gives the fleet time to update against the two-hour Windows publish.
+// A NEXT paragraph raises the floor to its own version, so using it to enforce
+// the prior span would reject every older peer at Hello.
+pub const MAX_SUPPORTED_EXECUTOR_PROTOCOL_SPAN: u32 = 9;
 
 const _: () = assert!(
     MIN_SUPPORTED_EXECUTOR_PROTOCOL <= EXECUTOR_PROTOCOL_VERSION,
@@ -11967,10 +11976,11 @@ pub enum PeerFeature {
     PairedInferenceWitness,
     ProjectCaches,
     DedicatedAdapterStaging,
+    CrossLinuxVerdictTargets,
 }
 
 impl PeerFeature {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::ItemFiles,
         Self::NativeDevHomeClaim,
         Self::WorkPolicy,
@@ -11979,6 +11989,7 @@ impl PeerFeature {
         Self::PairedInferenceWitness,
         Self::ProjectCaches,
         Self::DedicatedAdapterStaging,
+        Self::CrossLinuxVerdictTargets,
     ];
 
     pub const fn since(self) -> u32 {
@@ -11995,6 +12006,7 @@ impl PeerFeature {
             Self::PairedInferenceWitness => "PairedInferenceWitness",
             Self::ProjectCaches => "ProjectCaches",
             Self::DedicatedAdapterStaging => "DedicatedAdapterStaging",
+            Self::CrossLinuxVerdictTargets => "CrossLinuxVerdictTargets",
         }
     }
 
@@ -12008,6 +12020,7 @@ impl PeerFeature {
             Self::PairedInferenceWitness => "paired Linux inference witness operations",
             Self::ProjectCaches => "immutable project caches",
             Self::DedicatedAdapterStaging => "dedicated inference adapter staging",
+            Self::CrossLinuxVerdictTargets => "cross-Linux verdict targets",
         }
     }
 }
@@ -13177,6 +13190,8 @@ pub struct ExecutorCapabilities {
     pub toolchain_detection: Option<ToolchainDetection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_prerequisites: Option<BuildPrerequisiteCheck>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_linux_targets: Vec<CrossLinuxTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_call_programs: Option<Vec<PageCallProgramEvidence>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14460,6 +14475,8 @@ pub struct CellRequest {
     pub placement_mobility: PlacementMobility,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdict_platforms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_verdict_targets: Vec<CrossVerdictTarget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub avoided_executor_ids: Vec<String>,
     #[serde(
@@ -17473,6 +17490,10 @@ impl CellExecutionMeta {
         meta.build_job_processes = item.build_job_processes;
         meta.disk_delta_bytes = item.disk_delta_bytes;
         meta.environment_fingerprint = item.environment_fingerprint.clone();
+        meta.verdict_platform = item.verdict_platform.clone();
+        meta.verdict_arch = item.verdict_arch.clone();
+        meta.toolchain_fingerprint = item.toolchain_fingerprint.clone();
+        meta.verdict_environment_hash = item.verdict_environment_hash.clone();
         meta.cpu = item.cpu;
         meta.allocation = self.allocation.as_ref().map(|allocation| {
             allocation.reobserved(
@@ -26465,6 +26486,9 @@ impl ProcessBatch {
         if self.items.iter().any(|item| !item.files.is_empty()) {
             features.push(PeerFeature::ItemFiles);
         }
+        if self.items.iter().any(|item| item.verdict_target.is_some()) {
+            features.push(PeerFeature::CrossLinuxVerdictTargets);
+        }
         features
     }
 
@@ -26839,6 +26863,8 @@ pub struct ProcessBatchItem {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdict_environment_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict_target: Option<VerdictTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<ProcessSandboxMode>,
     #[serde(default, skip_serializing_if = "ProcessEnvironment::is_executor")]
     pub environment: ProcessEnvironment,
@@ -26846,6 +26872,33 @@ pub struct ProcessBatchItem {
     pub stated_admission: Option<StatedAdmission>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_grace_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerdictTarget {
+    pub triple: String,
+    pub sysroot_digest: String,
+}
+
+impl VerdictTarget {
+    pub fn linux_arch(&self) -> Option<&'static str> {
+        match self.triple.as_str() {
+            "x86_64-unknown-linux-gnu" => Some("x86_64"),
+            "aarch64-unknown-linux-gnu" => Some("aarch64"),
+            _ => None,
+        }
+    }
+}
+
+pub type CrossLinuxTarget = VerdictTarget;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossVerdictTarget {
+    pub host_os: String,
+    pub triple: String,
+    pub sysroot_digest: String,
 }
 
 pub fn direct_command_text(program: &str, args: &[String]) -> String {
@@ -30952,6 +31005,7 @@ mod tests {
 
     fn sample_request() -> CellRequest {
         CellRequest {
+            cross_verdict_targets: Vec::new(),
             request_id: "r".into(),
             attempt_id: "a".into(),
             project_id: "p".into(),
@@ -31054,6 +31108,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cross_verdict_wire_fields_are_additive_and_only_stamped_batches_require_v219() {
+        let mut batch: ProcessBatch = serde_json::from_value(serde_json::json!({
+            "sequential": true,
+            "stopOnError": true,
+            "sandboxMode": "confined",
+            "items": [{"header":"lint","streamId":"lint","program":"bun","timeoutMs":1000}]
+        }))
+        .unwrap();
+        assert!(batch.items[0].verdict_target.is_none());
+        assert!(batch.required_peer_features().is_empty());
+        assert!(serde_json::to_value(&batch).unwrap()["items"][0]
+            .get("verdictTarget")
+            .is_none());
+
+        let target = VerdictTarget {
+            triple: "aarch64-unknown-linux-gnu".into(),
+            sysroot_digest: "sha256-fixture".into(),
+        };
+        let mut request = sample_request();
+        let native = serde_json::to_value(&request).unwrap();
+        assert!(native.get("crossVerdictTargets").is_none());
+        assert!(serde_json::from_value::<CellRequest>(native)
+            .unwrap()
+            .cross_verdict_targets
+            .is_empty());
+        request.cross_verdict_targets.push(CrossVerdictTarget {
+            host_os: "macos".into(),
+            triple: target.triple.clone(),
+            sysroot_digest: target.sysroot_digest.clone(),
+        });
+        let decoded: CellRequest =
+            serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+        assert_eq!(decoded.cross_verdict_targets, request.cross_verdict_targets);
+        let mut caps = sample_advertisement().capabilities;
+        let native = serde_json::to_value(&caps).unwrap();
+        assert!(native.get("crossLinuxTargets").is_none());
+        assert!(serde_json::from_value::<ExecutorCapabilities>(native)
+            .unwrap()
+            .cross_linux_targets
+            .is_empty());
+        caps.cross_linux_targets.push(target.clone());
+        let decoded: ExecutorCapabilities =
+            serde_json::from_value(serde_json::to_value(&caps).unwrap()).unwrap();
+        assert_eq!(decoded.cross_linux_targets, caps.cross_linux_targets);
+
+        batch.items[0].verdict_target = Some(target.clone());
+        let decoded: ProcessBatch =
+            serde_json::from_value(serde_json::to_value(&batch).unwrap()).unwrap();
+        assert_eq!(decoded.items[0].verdict_target, Some(target));
+        let feature = PeerFeature::CrossLinuxVerdictTargets;
+        assert_eq!(decoded.required_peer_features(), vec![feature]);
+        for version in 210..=218 {
+            assert!(!PeerProtocol::accept(version).unwrap().supports(feature));
+        }
+        assert!(PeerProtocol::accept(219).unwrap().supports(feature));
+    }
+
     fn sample_advertisement() -> ExecutorAdvertisement {
         ExecutorAdvertisement {
             identity: ExecutorIdentity {
@@ -31062,6 +31174,7 @@ mod tests {
                 display_name: "Executor".into(),
             },
             capabilities: ExecutorCapabilities {
+                cross_linux_targets: Vec::new(),
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 logical_cores: 8,

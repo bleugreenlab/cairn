@@ -1154,6 +1154,7 @@ pub fn native_process_batch(
             log::info!("check-command exemption: running declared check {header:?} unfenced");
         }
         items.push(ProcessBatchItem {
+            verdict_target: None,
             files: Vec::new(),
             stop_grace_ms: None,
             stated_admission,

@@ -1468,6 +1468,7 @@ checks:
     - web/package.json
     - web/tsconfig.json
     # Scripts crates declare under extraInputs.
+    - scripts/cross-linux/*.lock
     - scripts/executor-wire-paths.json
     - scripts/cache-wrapper.sh
     - scripts/stage-workflow-runtime.ts
@@ -2045,6 +2046,7 @@ extraInputs:
   # render.rs pins its output to the read batch renderer's.
   - src-tauri/os/cairn-mcp/src/handlers/read/batch.rs
   rust:cairn-exec:
+  - scripts/cross-linux/*.lock
   # build_prerequisites.rs include_str!s the runner setup scripts, and
   # publish_isolation.rs the isolation script; build.rs embeds the libraries
   # they source and the sudoers pins the isolation library reads.

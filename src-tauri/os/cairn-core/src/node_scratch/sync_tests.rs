@@ -687,6 +687,7 @@ fn advertisement(scratch_id: &str) -> ExecutorAdvertisement {
     ExecutorAdvertisement {
         identity,
         capabilities: ExecutorCapabilities {
+            cross_linux_targets: Vec::new(),
             os: "linux".into(),
             arch: "x86_64".into(),
             logical_cores: 4,

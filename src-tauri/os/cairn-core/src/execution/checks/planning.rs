@@ -572,6 +572,7 @@ pub(crate) struct CheckPlacementQuestion {
     pub explicit_executor_name: Option<String>,
     pub selector: Option<ExecutorSelector>,
     pub verdict_platforms: Vec<String>,
+    pub cross_verdict_targets: Vec<cairn_common::executor_protocol::CrossVerdictTarget>,
     pub compiles_rust: bool,
 }
 
@@ -649,6 +650,7 @@ pub(crate) async fn plan_infra_scopes(
                 explicit_executor_name: placement.explicit_executor_name.as_deref(),
                 resident_executor_id: None,
                 mobility,
+                cross_verdict_targets: &placement.cross_verdict_targets,
                 verdict_platforms: &placement.verdict_platforms,
                 avoided_executor_ids: &[],
                 project_requirements: &project_requirements,
@@ -734,6 +736,7 @@ pub(crate) fn review_placement_occupancy(
             explicit_executor_name: None,
             resident_executor_id: None,
             mobility: batch_placement_mobility(&MutationPolicy::PureVerdict),
+            cross_verdict_targets: &placement.cross_verdict_targets,
             verdict_platforms: &placement.verdict_platforms,
             avoided_executor_ids: &[],
             project_requirements: &project_requirements,
@@ -804,20 +807,28 @@ pub(crate) fn reserve_batch_items(
 pub(crate) fn refuse_unplaceable_items(
     fleet: &crate::fleet::Fleet,
     items: &mut Vec<PlannedCheckBatchItem>,
+    allows_cross: bool,
 ) -> HashMap<usize, Result<CheckExecResult, CheckExecutionFailure>> {
     let mut refused = HashMap::new();
     items.retain(|item| {
         use crate::fleet::UnplaceableReason;
-        let failure =
-            match fleet.unplaceable_reason(item.executor.as_ref(), &item.verdict_platforms) {
-                Some(UnplaceableReason::NoCapableMachine(reason)) => {
-                    CheckExecutionFailure::NotPlaceable(reason)
-                }
-                Some(reason @ UnplaceableReason::UnknownExecutorName { .. }) => {
-                    CheckExecutionFailure::UnknownExecutorName(configuration_error(reason))
-                }
-                None => return true,
-            };
+        let failure = match fleet.unplaceable_reason(
+            item.executor.as_ref(),
+            &item.verdict_platforms,
+            &if allows_cross {
+                crate::execution::wire::item_cross_verdict_targets(item)
+            } else {
+                Vec::new()
+            },
+        ) {
+            Some(UnplaceableReason::NoCapableMachine(reason)) => {
+                CheckExecutionFailure::NotPlaceable(reason)
+            }
+            Some(reason @ UnplaceableReason::UnknownExecutorName { .. }) => {
+                CheckExecutionFailure::UnknownExecutorName(configuration_error(reason))
+            }
+            None => return true,
+        };
         refused.insert(item.index, Err(failure));
         false
     });
@@ -903,6 +914,7 @@ impl CheckPatience {
         batch: &PlannedCheckBatchRequest,
         selector: Option<&ExecutorSelector>,
         verdict_platforms: &[String],
+        cross_verdict_targets: &[cairn_common::executor_protocol::CrossVerdictTarget],
         avoided_executor_ids: &[String],
     ) -> GroupWait {
         let repository = RepositoryLocator::ColocatedPath {
@@ -943,6 +955,7 @@ impl CheckPatience {
                 resident_executor_id: None,
                 mobility: self.mobility,
                 verdict_platforms,
+                cross_verdict_targets,
                 avoided_executor_ids,
                 project_requirements: &project_requirements,
                 work_class: self.work_class,
@@ -1024,6 +1037,7 @@ pub(crate) async fn submit_turn_end_check_with_compile_gate(
                     .unplaceable_reason(
                         request.item.executor.as_ref(),
                         std::slice::from_ref(*platform),
+                        &crate::execution::wire::item_cross_verdict_targets(&request.item),
                     )
                     .is_none()
             })
@@ -1088,7 +1102,12 @@ async fn submit_check_batch(
         .partition(|item| runner_globs(item).is_some());
     let unreadable =
         refuse_items_under_unreadable_config(orch, &batch.project_id, &mut cell_items).await;
-    let unplaceable = refuse_unplaceable_items(&orch.fleet, &mut cell_items);
+    let unplaceable = refuse_unplaceable_items(
+        &orch.fleet,
+        &mut cell_items,
+        batch.producer.consumer != CheckConsumer::MainCadence
+            && batch.mutation_policy == MutationPolicy::PureVerdict,
+    );
     cell_items.extend(runner_items);
     let (admitted, mut refused) =
         reserve_batch_items(orch.db.local.clone(), &batch.project_id, cell_items);
@@ -1272,6 +1291,7 @@ async fn submit_reserved_check_batch(
         &batch,
         forecast_selector.as_ref(),
         &forecast_verdict_platforms,
+        &crate::execution::wire::batch_cross_verdict_targets(&batch),
         &forecast_avoid,
     );
     let complete = batch.on_group_complete.clone();
@@ -1297,6 +1317,11 @@ pub(super) fn merge_batch_selector(
                 && !verdict_platforms
                     .iter()
                     .any(|platform| platform.eq_ignore_ascii_case("macos"))
+                && !items.iter().any(|item| {
+                    crate::execution::wire::item_cross_verdict_targets(item)
+                        .iter()
+                        .any(|target| target.host_os.eq_ignore_ascii_case("macos"))
+                })
             {
                 selector.requires_macos_nested_sandbox_write = false;
             }
@@ -1447,6 +1472,7 @@ async fn submit_single_planned_check_batch(
     let wait_scope = (
         wire.request.executor.clone(),
         wire.request.verdict_platforms.clone(),
+        wire.request.cross_verdict_targets.clone(),
         wire.request.avoided_executor_ids.clone(),
     );
     let indexed: Vec<_> = batch.items.iter().map(|item| item.index).collect();
@@ -1576,6 +1602,7 @@ async fn submit_single_planned_check_batch(
                             wait_scope.0.as_ref(),
                             &wait_scope.1,
                             &wait_scope.2,
+                            &wait_scope.3,
                         )
                     },
                     |status| board.show_phase(status),
@@ -1626,6 +1653,7 @@ async fn submit_single_planned_check_batch(
                             wait_scope.0.as_ref(),
                             &wait_scope.1,
                             &wait_scope.2,
+                            &wait_scope.3,
                         )
                     },
                     |status| board.show_phase(status),
@@ -2576,7 +2604,8 @@ where
                                 .and_then(SubstrateFailure::placement),
                             substrate_failure.is_some(),
                         );
-                        let (verdict_platform, verdict_arch) = observed_on.verdict_platform();
+                        let (verdict_platform, verdict_arch) =
+                            observed_on.verdict_platform(&plan.verdict_platforms);
                         let legacy_write = CheckResultCacheWrite {
                             project_id: project_id.to_string(),
                             defined_by_commit_sha: match commit.governing_revision {
@@ -3459,7 +3488,18 @@ pub(super) async fn submit_review_check(
     }
     let consumer = recording_plan.producer.consumer.as_str();
     let consumer_ref = recording_plan.producer.consumer_ref.clone();
-    recording_plan.result_shape = CheckAdoptionResultShape::Single;
+    let cross_item = (!request.cross_verdict_targets.is_empty()).then(|| {
+        crate::execution::wire::review_verdict_item(
+            &request,
+            result_identity.clone(),
+            &recording_plan,
+        )
+    });
+    recording_plan.result_shape = if cross_item.is_some() {
+        CheckAdoptionResultShape::Batch
+    } else {
+        CheckAdoptionResultShape::Single
+    };
     orch.fleet.register_check_claim(
         (request.request_id.clone(), request.attempt_id.clone()),
         cairn_core_base::storage::check_lane_adoptions::Claim {
@@ -3491,11 +3531,25 @@ pub(super) async fn submit_review_check(
         },
     );
     let identity = (request.request_id.clone(), request.attempt_id.clone());
-    let result = check_result_from_delivery(
-        orch.fleet
-            .submit_pure_verdict(orch, result_identity, request)
-            .await,
-    );
+    let result = check_result_from_delivery(match cross_item {
+        Some(item) => {
+            orch.fleet
+                .submit_pure_verdict_check(
+                    orch,
+                    request,
+                    item,
+                    None,
+                    None,
+                    cairn_fleet::seat::CheckSeat::Ordinary,
+                )
+                .await
+        }
+        None => {
+            orch.fleet
+                .submit_pure_verdict(orch, result_identity, request)
+                .await
+        }
+    });
     if matches!(&result, Err(error) if !matches!(error, CheckExecutionFailure::LeftRunning(_))) {
         lose_check_claim(
             orch,
@@ -3827,6 +3881,15 @@ pub(super) async fn run_prospective_tree_checks(
                 .unwrap_or_default()
         })
         .collect();
+    let cross_verdict_targets: Vec<_> = keyed
+        .iter()
+        .map(|(plan, _)| {
+            checks
+                .get(&plan.name)
+                .map(crate::execution::wire::declared_cross_verdict_targets)
+                .unwrap_or_default()
+        })
+        .collect();
     let project = project_id.to_string();
     let repository = repository.to_string();
     let commit = commit_id.to_string();
@@ -3847,6 +3910,7 @@ pub(super) async fn run_prospective_tree_checks(
                 explicit_executor_name: None,
                 selector: executors[index].clone(),
                 verdict_platforms: verdict_platforms[index].clone(),
+                cross_verdict_targets: cross_verdict_targets[index].clone(),
                 compiles_rust: CheckPlacementQuestion::command_compiles_rust(
                     &keyed[index].0.command,
                 ),
@@ -3948,17 +4012,12 @@ pub(super) async fn run_prospective_tree_checks(
                         resource_class,
                     });
                     request.sealed_workspace_check = sealed_workspace_check;
-                    submit_review_check(
-                        orch,
-                        cairn_domain::CheckResultIdentity::new(
-                            &project,
-                            &keyed_ref[index].0.name,
-                            &keyed_ref[index].1,
-                        ),
-                        request,
-                        recording_plan,
-                    )
-                    .await
+                    let result_identity = cairn_domain::CheckResultIdentity::new(
+                        &project,
+                        &keyed_ref[index].0.name,
+                        &keyed_ref[index].1,
+                    );
+                    submit_review_check(orch, result_identity, request, recording_plan).await
                 }
             },
             |_| {},
@@ -4048,6 +4107,7 @@ impl CheckContractSnapshot {
         fleet.check_candidates_intentionally_held(
             self.placement.selector.as_ref(),
             &self.placement.verdict_platforms,
+            &[],
         )
     }
 }

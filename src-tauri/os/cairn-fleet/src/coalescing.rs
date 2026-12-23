@@ -10,7 +10,7 @@ use std::{
 use tokio::sync::{oneshot, Notify};
 
 use cairn_common::executor_protocol::{
-    executor_names_match, CellOutcome, CellRequest, ExecutorSelector,
+    executor_names_match, CellOutcome, CellRequest, CrossVerdictTarget, ExecutorSelector,
 };
 
 use super::RequestIdentity;
@@ -31,6 +31,7 @@ impl CoalescingKey {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlacementDemand {
     verdict_platforms: BTreeSet<String>,
+    cross_targets: BTreeSet<CrossVerdictTarget>,
     selector: Option<ExecutorSelector>,
     pinned_executor_id: Option<String>,
     avoided_executor_ids: BTreeSet<String>,
@@ -52,6 +53,7 @@ impl PlacementDemand {
                 .iter()
                 .map(|platform| platform.to_ascii_lowercase())
                 .collect(),
+            cross_targets: request.cross_verdict_targets.iter().cloned().collect(),
             selector: request
                 .executor
                 .clone()
@@ -79,7 +81,12 @@ impl PlacementDemand {
             (Some(held), Some(wanted)) => selector_meets(held, wanted),
         };
         let merge_queue = self.merge_queue_lane == wanted.merge_queue_lane;
-        platforms && pinned && avoided && selector && merge_queue
+        platforms
+            && self.cross_targets.is_subset(&wanted.cross_targets)
+            && pinned
+            && avoided
+            && selector
+            && merge_queue
     }
 }
 
@@ -121,6 +128,20 @@ mod tests {
             os: Some(os.into()),
             ..ExecutorSelector::default()
         })
+    }
+
+    #[test]
+    fn cross_capable_waiter_can_join_native_but_not_the_reverse() {
+        let native = demand(&["linux"], None);
+        let mut cross = native.clone();
+        cross.cross_targets.insert(CrossVerdictTarget {
+            host_os: "macos".into(),
+            triple: "aarch64-unknown-linux-gnu".into(),
+            sysroot_digest: "digest".into(),
+        });
+        assert!(native.meets(&cross));
+        assert!(!cross.meets(&native));
+        assert!(cross.meets(&cross));
     }
 
     #[test]

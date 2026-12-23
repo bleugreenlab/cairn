@@ -2176,6 +2176,11 @@ pub(super) async fn contract_submission(
             explicit_executor_name: explicit_executor_name.clone(),
             selector: contract.placement.selector.clone(),
             verdict_platforms: contract.placement.verdict_platforms.clone(),
+            cross_verdict_targets: if producer.identity.consumer == CheckConsumer::MainCadence {
+                Vec::new()
+            } else {
+                crate::execution::wire::declared_cross_verdict_targets(&contract.configured_check)
+            },
             compiles_rust: CheckPlacementQuestion::command_compiles_rust(&contract.plan.command),
         }],
     )
