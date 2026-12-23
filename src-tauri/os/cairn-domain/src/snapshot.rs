@@ -171,19 +171,6 @@ pub struct AgentSnapshot {
     pub edited_keys: std::collections::BTreeSet<String>,
 }
 
-impl AgentSnapshot {
-    pub fn selection_for_node(
-        &self,
-        delegation: Option<&DelegatedWorkPacket>,
-    ) -> Option<&ModelSelection> {
-        self.selection.as_ref().filter(|_| {
-            delegation.is_none_or(|packet| {
-                packet.models.is_none() && self.edited_keys.contains("selection")
-            })
-        })
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillSnapshot {

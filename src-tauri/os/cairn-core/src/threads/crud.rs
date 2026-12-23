@@ -239,6 +239,9 @@ pub(crate) async fn prepare_host(
     let Some(selection) = input.model.as_ref() else {
         return Ok(None);
     };
+    if crate::backends::resolved_backend_for_model(selection.model.as_str()) == selection.backend {
+        return Ok(None);
+    }
     let agent = super::resolve_thread_definition(input.definition.as_deref())
         .map_err(CairnError::Internal)?
         .agent;

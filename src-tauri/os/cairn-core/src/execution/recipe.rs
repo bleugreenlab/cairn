@@ -1332,7 +1332,7 @@ fn resolve_launch_nodes(
                     node_id: node.id.clone(),
                     agent_id: Some(agent_id.clone()),
                     allotment,
-                    pin: Ok(pin),
+                    pin,
                     stored: None,
                 });
                 agents.insert(node.id.clone(), agent);

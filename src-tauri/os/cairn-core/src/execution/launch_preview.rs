@@ -18,7 +18,7 @@ pub(crate) struct StepInput {
     pub(crate) node_id: String,
     pub(crate) agent_id: Option<String>,
     pub(crate) allotment: Vec<AllotmentEntry>,
-    pub(crate) pin: Result<Option<ModelSelection>, String>,
+    pub(crate) pin: Option<ModelSelection>,
     pub(crate) stored: Option<SelectionRecord>,
 }
 
@@ -109,7 +109,7 @@ pub(crate) fn preview_steps(
                 return None;
             }
             Some(match &step.pin {
-                Ok(Some(pin)) => serves_session(pin)
+                Some(pin) => serves_session(pin)
                     .map_err(|why| format!("{}: {why}", model_ref(pin)))
                     .and_then(|()| {
                         select(
@@ -117,8 +117,7 @@ pub(crate) fn preview_steps(
                             &ResolvedConstraints::default(),
                         )
                     }),
-                Ok(None) => select(&step.allotment, &ResolvedConstraints::default()),
-                Err(error) => Err(error.clone()),
+                None => select(&step.allotment, &ResolvedConstraints::default()),
             })
         })
         .collect();
@@ -139,8 +138,7 @@ pub(crate) fn preview_steps(
         .iter()
         .zip(first)
         .map(|(step, first)| {
-            let pin = step.pin.as_ref().ok().and_then(Option::as_ref);
-            let allotment = if pin.is_some() {
+            let allotment = if step.pin.is_some() {
                 Vec::new()
             } else {
                 step.allotment.clone()
@@ -150,7 +148,7 @@ pub(crate) fn preview_steps(
                 agent_id: step.agent_id.clone(),
                 name: name_of(&step.node_id),
                 allotment,
-                pin: pin.cloned(),
+                pin: step.pin.clone(),
                 depends_on: Vec::new(),
                 pick: Err(String::new()),
             };
@@ -163,42 +161,39 @@ pub(crate) fn preview_steps(
                 (None, None) => Err(format!("{} was not previewed", preview.name)),
             };
 
-            if let Err(error) = &step.pin {
-                preview.pick = Err(error.clone());
-                return preview;
-            }
             let node = recipe.nodes.iter().find(|node| node.id == step.node_id);
             let constraints = node
                 .and_then(|node| node.agent_config.as_ref())
                 .map(|config| config.constraints.clone())
                 .unwrap_or_default();
-            let constraint_error = if pin.is_none() && !constraints.is_empty() {
+            let constraint_error = if step.pin.is_none() && !constraints.is_empty() {
                 node.and_then(|node| crate::execution::recipe::constraint_problem(recipe, node))
             } else {
                 None
             };
-            let record = if pin.is_some() || constraints.is_empty() || constraint_error.is_some() {
-                first
-            } else {
-                let mut resolved = ResolvedConstraints::default();
-                for (slot, reference) in [
-                    (&mut resolved.same_band_as, &constraints.same_band_as),
-                    (
-                        &mut resolved.different_maker_from,
-                        &constraints.different_maker_from,
-                    ),
-                ] {
-                    if let Some(reference) = reference {
-                        let name = name_of(reference);
-                        if !preview.depends_on.contains(&name) {
-                            preview.depends_on.push(name.clone());
+            let record =
+                if step.pin.is_some() || constraints.is_empty() || constraint_error.is_some() {
+                    first
+                } else {
+                    let mut resolved = ResolvedConstraints::default();
+                    for (slot, reference) in [
+                        (&mut resolved.same_band_as, &constraints.same_band_as),
+                        (
+                            &mut resolved.different_maker_from,
+                            &constraints.different_maker_from,
+                        ),
+                    ] {
+                        if let Some(reference) = reference {
+                            let name = name_of(reference);
+                            if !preview.depends_on.contains(&name) {
+                                preview.depends_on.push(name.clone());
+                            }
+                            *slot = picks.get(reference).cloned().map(|record| (name, record));
                         }
-                        *slot = picks.get(reference).cloned().map(|record| (name, record));
                     }
-                }
-                select(&step.allotment, &resolved)
-            };
-            preview.pick = match (constraint_error, record, pin) {
+                    select(&step.allotment, &resolved)
+                };
+            preview.pick = match (constraint_error, record, &step.pin) {
                 (Some(error), _, _) => Err(error),
                 (None, Ok(record), _) => Ok(StepPick::Predicted(record)),
                 (None, Err(_), Some(pin)) if serves_session(pin).is_ok() => {
@@ -371,10 +366,7 @@ pub async fn preview_execution(
     project_id: &str,
 ) -> Result<Vec<StepPreview>, String> {
     let (snapshot, jobs) = load_snapshot_and_jobs(db, execution_id).await?;
-    let packets = cairn_workflow::delegated_packets::list_db(db, execution_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    preview_with_jobs(orch, &snapshot, &jobs, &packets, project_id)
+    preview_with_jobs(orch, &snapshot, &jobs, project_id)
 }
 
 pub(crate) fn preview_snapshot(
@@ -382,32 +374,16 @@ pub(crate) fn preview_snapshot(
     snapshot: &ExecutionSnapshot,
     project_id: &str,
 ) -> Result<Vec<StepPreview>, String> {
-    preview_with_jobs(
-        orch,
-        snapshot,
-        &HashMap::new(),
-        &snapshot.inline_delegated_packets,
-        project_id,
-    )
+    preview_with_jobs(orch, snapshot, &HashMap::new(), project_id)
 }
 
 fn preview_with_jobs(
     orch: &Orchestrator,
     snapshot: &ExecutionSnapshot,
     jobs: &HashMap<String, NodeJob>,
-    packets: &[cairn_domain::DelegatedWorkPacket],
     project_id: &str,
 ) -> Result<Vec<StepPreview>, String> {
     let defaults = orch.effective_models(Some(project_id))?.default_models;
-    let delegation: HashMap<_, _> = packets
-        .iter()
-        .flat_map(|packet| {
-            packet
-                .materialized_node_ids
-                .iter()
-                .map(move |id| (id.as_str(), packet))
-        })
-        .collect();
     let steps: Vec<StepInput> = snapshot
         .recipe
         .nodes
@@ -420,14 +396,10 @@ fn preview_with_jobs(
             let job = jobs.get(&node.id);
             let stored = job.and_then(|job| job.selection.clone());
             let pin = match stored {
-                Some(_) => Ok(None),
-                None => crate::execution::jobs::node_selection::resolve_pin(
-                    orch,
-                    project_id,
+                Some(_) => None,
+                None => crate::execution::jobs::pinned(
                     job.and_then(|job| job.model.as_deref()),
-                    agent.and_then(|agent| {
-                        agent.selection_for_node(delegation.get(node.id.as_str()).copied())
-                    }),
+                    agent.and_then(|agent| agent.selection.as_ref()),
                 ),
             };
             Some(StepInput {

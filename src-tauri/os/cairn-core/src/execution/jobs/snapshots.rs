@@ -351,8 +351,6 @@ pub(crate) async fn ensure_execution_agent_snapshot(
         .await
         .and_then(|roots| {
             let agent = resolve_host_agent(
-                orch,
-                project_id,
                 &roots,
                 agent_config_id,
                 job_model,
@@ -501,8 +499,6 @@ pub(crate) async fn prepare_thread_host(
 ) -> Result<PreparedHost, String> {
     let roots = orch.library_roots_async(Some(project_id)).await?;
     let agent = resolve_host_agent(
-        orch,
-        project_id,
         &roots,
         agent_id,
         Some(selection.model.as_str()),
@@ -611,14 +607,7 @@ async fn create_host_execution(
     let mut skills = HashMap::new();
     if let Some(agent_config_id) = agent_config_id {
         let roots = orch.library_roots_async(Some(&job.project_id)).await?;
-        let agent = resolve_host_agent(
-            orch,
-            &job.project_id,
-            &roots,
-            agent_config_id,
-            job.model.as_deref(),
-            carried,
-        )?;
+        let agent = resolve_host_agent(&roots, agent_config_id, job.model.as_deref(), carried)?;
         skills = host_skill_snapshots(&roots, &agent);
         agents.insert(agent_config_id.to_string(), agent);
     }
@@ -678,8 +667,6 @@ async fn create_host_execution(
 
 // WHY: A bare model ID need not identify its provider; preserve the carried selection.
 fn resolve_host_agent(
-    orch: &Orchestrator,
-    project_id: &str,
     roots: &LibraryRoots,
     agent_config_id: &str,
     job_model: Option<&str>,
@@ -696,8 +683,7 @@ fn resolve_host_agent(
             .filter(names_job_model)
             .or(snapshot.selection.as_ref().filter(names_job_model))
             .cloned();
-        snapshot.selection =
-            super::node_selection::resolve_pin(orch, project_id, job_model, speaker.as_ref())?;
+        snapshot.selection = super::node_selection::pinned(job_model, speaker.as_ref());
     }
     Ok(snapshot)
 }
