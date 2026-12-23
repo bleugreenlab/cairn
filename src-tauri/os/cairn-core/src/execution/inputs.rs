@@ -3071,7 +3071,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
         for (root, builds_core) in [
             ("cairn-common", false),
             ("cairn-models", false),
-            ("cairn-exec", true),
+            ("cairn-exec", false),
             ("cairn-orch", true),
         ] {
             assert_eq!(
@@ -3092,6 +3092,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
             &["src-tauri/os/cairn-uri/src/lib.rs"],
             &["src-tauri/os/cairn-models/tests/pin.rs"],
             &["src-tauri/os/cairn-db/src/storage/mod.rs"],
+            &["src-tauri/cairn-exec/src/lib.rs"],
             &[
                 "src-tauri/os/cairn-common/src/paths.rs",
                 "src-tauri/os/cairn-uri/src/lib.rs",
@@ -3107,7 +3108,6 @@ mid = { path = "os/mid", package = "cairn-mid" }
             &["src-tauri/os/cairn-core/src/lib.rs"][..],
             &["src-tauri/cairn-orch/src/main.rs"],
             &["src-tauri/os/cairn-resources/src/lib.rs"],
-            &["src-tauri/cairn-exec/src/lib.rs"],
             &["src-tauri/src/lib.rs"],
             &["src-tauri/os/cairn-vcs/src/lib.rs"],
             &["src-tauri/os/cairn-sandbox/src/lib.rs"],
