@@ -395,6 +395,12 @@ pub struct DecideOutcome {
     pub adapters: Vec<AdapterUse>,
 }
 
+#[derive(Default)]
+struct DecisionOfferBounds<'a> {
+    budget: Option<&'a DecisionBudget>,
+    resident_only: bool,
+}
+
 impl Orchestrator {
     pub(crate) fn resident_shadow_offer(
         &self,
@@ -485,8 +491,7 @@ impl Orchestrator {
             questions,
             &question_needs(questions),
             requirements,
-            None,
-            false,
+            DecisionOfferBounds::default(),
         )
     }
     fn decision_offer_bounded(
@@ -496,9 +501,12 @@ impl Orchestrator {
         questions: &[DecisionQuestion],
         needs: &DecideNeeds,
         requirements: &Requirements,
-        budget: Option<&DecisionBudget>,
-        resident_only: bool,
+        bounds: DecisionOfferBounds<'_>,
     ) -> Result<(SelectedOffer, Admitted), DecisionFailure> {
+        let DecisionOfferBounds {
+            budget,
+            resident_only,
+        } = bounds;
         let scope = ModelScope {
             project_id: project_id.map(str::to_string),
         };
@@ -1049,8 +1057,10 @@ impl Orchestrator {
             ask.questions,
             &ask.needs(),
             requirements,
-            budget,
-            ask.resident_only,
+            DecisionOfferBounds {
+                budget,
+                resident_only: ask.resident_only,
+            },
         )?;
         let (route, sent) = if ask.resident_only {
             crate::backends::inference::resident_segment_decision_route(

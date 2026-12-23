@@ -186,7 +186,12 @@ fn score_sealed(
             }
         }
     }
-    let _ = run_db_blocking(|| row.save(&db, run, branch, &base, model, &tree, started));
+    let revision = PredictionRevision {
+        branch,
+        base: &base,
+        tree: &tree,
+    };
+    let _ = run_db_blocking(|| row.save(&db, run, revision, model, started));
 }
 
 fn comparison_fork(branch: &BranchResolution, from: &str, deadline: Instant) -> Option<String> {
@@ -417,17 +422,22 @@ fn calibrate(
     Ok(())
 }
 
+struct PredictionRevision<'a> {
+    branch: &'a BranchResolution,
+    base: &'a str,
+    tree: &'a str,
+}
+
 impl Prediction {
     async fn save(
         &self,
         db: &LocalDb,
         run: &RunContext,
-        branch: &BranchResolution,
-        base: &str,
+        revision: PredictionRevision<'_>,
         model: &str,
-        tree: &str,
         started: Instant,
     ) -> Result<(), String> {
+        let PredictionRevision { branch, base, tree } = revision;
         let units = serde_json::to_string(&self.units).map_err(|error| error.to_string())?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
