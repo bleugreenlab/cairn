@@ -11,8 +11,6 @@ use crate::fleet::CoreFleetExt2 as _;
 #[cfg(test)]
 use crate::fleet::DispatchFleetExt as _;
 #[cfg(test)]
-use crate::fleet::SelectionFleetInternal as _;
-#[cfg(any(test, feature = "test-utils"))]
 use crate::fleet::TestingFleetExt as _;
 #[cfg(test)]
 use crate::fleet::TestsFleetInternal as _;

@@ -1,4 +1,4 @@
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use crate::fleet::CoreFleetExt2 as _;
 #[cfg(test)]
 use crate::fleet::OperatorActFleetExt as _;

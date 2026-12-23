@@ -1,10 +1,11 @@
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::leases::{lease_request, machine_of, unquiet};
+#[cfg(test)]
 use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core::internal::fleet::LeasesFleetExt as _;
 use cairn_core::internal::fleet::ModelsFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;

@@ -1,8 +1,7 @@
 use super::*;
 
 pub(super) use cairn_fleet::testing::{
-    dev_instance_request, fleet_entry_at, fleet_residency, fleet_residency_request,
-    materialization_read_cell, runtime_update_hold_fixture, test_warm_roots,
+    fleet_entry_at, materialization_read_cell, runtime_update_hold_fixture,
 };
 
 pub trait TestingFleetExt {
@@ -150,13 +149,13 @@ impl TestingFleetInternal for Fleet {
     }
 }
 
+#[cfg(test)]
 pub(crate) trait TestingFleetInternal2 {
-    #[cfg(test)]
     fn set_test_filing_floor(&self, id: &str, peer: cairn_common::executor_protocol::PeerProtocol);
 }
 
+#[cfg(test)]
 impl TestingFleetInternal2 for Fleet {
-    #[cfg(test)]
     fn set_test_filing_floor(&self, id: &str, peer: cairn_common::executor_protocol::PeerProtocol) {
         use cairn_common::executor_protocol::*;
         let mut links = self.lock_connections();

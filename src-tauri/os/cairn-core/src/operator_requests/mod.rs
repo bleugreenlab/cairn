@@ -19,7 +19,6 @@ mod tests;
 pub mod upstream_contribution;
 pub mod wait;
 
-use crate::fleet::DispatchFleetInternal as _;
 use std::sync::Arc;
 
 use cairn_common::authorization::ActBinding;

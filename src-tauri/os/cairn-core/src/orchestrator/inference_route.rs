@@ -9,9 +9,10 @@ use cairn_inference::control::Phase;
 use cairn_inference::served::{
     self, deployments_serving, resolve_capabilities, EngineMeasure, ServedModel,
 };
+#[cfg(test)]
+use cairn_inference::InferenceProfile;
 use cairn_inference::{
-    unknown_address, Addresses, Deployment, DeploymentId, InferenceProfile, InferenceProfileId,
-    Inventory, Network,
+    unknown_address, Addresses, Deployment, DeploymentId, InferenceProfileId, Inventory, Network,
 };
 use cairn_models::types::catalog::VerbKind;
 use cairn_models::wire::withdrawal::Withdrawal;

@@ -1,9 +1,8 @@
 use super::{
     executor_names_match, executor_public_name, matches_selector, project_placement_requirements,
-    ActivePlacementPolicy, CellOutcome, CellRequest, ExecutorConnectionState, ExecutorSelector,
-    Fleet, HashMap, KnownMachinePlatform, OfferAnswer, Path, PlacementDecision, PlacementRejection,
-    PlacementRejectionReason, ProjectPlacementRequirements, EXECUTOR_PROGRESS_FRESHNESS_MS,
-    LOCAL_EXECUTOR_NAME,
+    ActivePlacementPolicy, CellOutcome, CellRequest, ExecutorSelector, Fleet, KnownMachinePlatform,
+    OfferAnswer, Path, PlacementDecision, PlacementRejection, ProjectPlacementRequirements,
+    EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME,
 };
 use super::{occupancy, queue};
 use crate::fleet::*;
@@ -61,6 +60,7 @@ pub(crate) trait SelectionFleetInternal {
         answers_seen: u64,
         now_unix_ms: u64,
     ) -> Option<OfferSilence>;
+    #[cfg(test)]
     fn schedule_offer_cooldown(&self, executor_id: &str, generation: u64, silence: OfferSilence);
     #[cfg(test)]
     fn offer_answers(&self, executor_id: &str, generation: u64) -> Option<u64>;
@@ -252,6 +252,7 @@ impl SelectionFleetInternal for Fleet {
         Some(silence)
     }
 
+    #[cfg(test)]
     fn schedule_offer_cooldown(&self, executor_id: &str, generation: u64, silence: OfferSilence) {
         cairn_fleet::runtime::FleetRuntime::schedule_offer_cooldown(
             self,
@@ -364,19 +365,6 @@ pub(super) fn declared_project_requirements_at(
             project_placement_requirements(&policy.setup_commands, &policy.requires, project_path)
         })
         .unwrap_or_default()
-}
-
-#[cfg(test)]
-pub(super) fn pipe_health_rejection(
-    entry: &ExecutorConnectionState,
-    work: cairn_common::pipe_health::PipeFloorWork,
-    now_unix_ms: u64,
-) -> Option<PlacementRejectionReason> {
-    cairn_fleet::eligibility::pipe_health_rejection(
-        entry.health.host.pipe_health.as_ref(),
-        work,
-        now_unix_ms,
-    )
 }
 
 impl PlacementOfferObserver for FleetHooks<'_> {

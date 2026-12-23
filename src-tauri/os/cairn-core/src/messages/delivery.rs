@@ -5,7 +5,7 @@ pub use cairn_attention::direct::{
 
 #[cfg(test)]
 use crate::fleet::ListenerFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use crate::fleet::QueueTestingFleetExt as _;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;

@@ -1,6 +1,4 @@
 use super::*;
-#[cfg(test)]
-use crate::fleet::DispatchFleetInternal as _;
 use cairn_core_base::duration::human_duration;
 
 pub(crate) const NOT_PLACED_BOUND_MS: i64 = 20 * 60 * 1000;

@@ -11,9 +11,7 @@ use cairn_common::executor_protocol::{
     StorageWithheld, StorageWithheldReason,
 };
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core::internal::fleet::LeasesFleetExt as _;
-use cairn_core::internal::fleet::ModelsFleetExt as _;
 use cairn_fleet::rollout_runtime::{duration_ms, hold_remaining};
 
 pub(crate) fn render_lease_line(

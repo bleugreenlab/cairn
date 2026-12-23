@@ -392,6 +392,187 @@ pub fn adopted_release_metadata(
     }
 }
 
+impl<H: Send + 'static> FleetRuntime<H> {
+    pub fn shut_down_colocated_generation_observed(
+        self: &Arc<Self>,
+        generation: u64,
+        reason: &str,
+        publisher_changed: impl FnOnce(&str),
+    ) -> bool {
+        let target = self
+            .connections
+            .lock()
+            .iter()
+            .find(|(_, entry)| entry.colocated && entry.generation == generation)
+            .map(|(executor_id, entry)| (executor_id.clone(), entry.sender.clone()));
+        let Some((executor_id, sender)) = target else {
+            return false;
+        };
+        let _ = sender.send(ExecutorMessage::Shutdown {
+            reason: reason.into(),
+        });
+        self.disconnect_executor_observed(
+            &executor_id,
+            generation,
+            ExecutorDisconnectOrigin::RunnerInitiated,
+            || publisher_changed(&executor_id),
+        )
+    }
+
+    pub fn abandon_stalled_colocated_link_observed(
+        self: &Arc<Self>,
+        executor_id: &str,
+        generation: u64,
+        cause: LinkStallCause,
+        publisher_changed: impl FnOnce(&str),
+    ) -> StalledLinkAbandonment {
+        if !self
+            .connections
+            .lock()
+            .get(executor_id)
+            .is_some_and(|entry| entry.colocated && entry.generation == generation)
+        {
+            return StalledLinkAbandonment::default();
+        }
+        let abandoned_leaders: Vec<RequestIdentity> =
+            self.queue.identities_on_generation(executor_id, generation);
+        let last_known_state = self
+            .colocated_substrate()
+            .map(|evidence| evidence.state)
+            .or_else(|| {
+                self.connections
+                    .lock()
+                    .get(executor_id)
+                    .and_then(|entry| entry.snapshot.substrate_state.clone())
+                    .map(|evidence| evidence.state)
+            });
+        self.declare_colocated_substrate(ExecutorSubstrateState::SupervisorRespawning);
+        let disconnected = self.disconnect_executor_observed(
+            executor_id,
+            generation,
+            ExecutorDisconnectOrigin::RunnerInitiated,
+            || publisher_changed(executor_id),
+        );
+        let abandoned_in_flight =
+            self.abandon_in_flight_for_leaders(executor_id, generation, &abandoned_leaders);
+        log::warn!(
+            "abandoned stalled executor link executor_id={executor_id} generation={generation} \
+             cause={cause} disconnected={disconnected} \
+             abandoned_attempts={} abandoned_in_flight={abandoned_in_flight} \
+             last_known_state={last_known_state:?}",
+            abandoned_leaders.len(),
+            cause = cause.describe(),
+        );
+        StalledLinkAbandonment {
+            disconnected,
+            abandoned_attempts: abandoned_leaders.len(),
+            abandoned_in_flight,
+            last_known_state,
+        }
+    }
+
+    pub fn shutdown_advertised_executor_observed(
+        self: &Arc<Self>,
+        executor_id: &str,
+        device_id: &str,
+        generation: u64,
+        reason: impl Into<String>,
+        publisher_changed: impl FnOnce(&str),
+    ) -> bool {
+        let sender = self
+            .connections
+            .lock()
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation && entry.identity.device_id == device_id)
+            .map(|entry| entry.sender.clone());
+        let Some(sender) = sender else { return false };
+        let _ = sender.send(ExecutorMessage::Shutdown {
+            reason: reason.into(),
+        });
+        self.disconnect_executor_observed(
+            executor_id,
+            generation,
+            ExecutorDisconnectOrigin::RunnerInitiated,
+            || publisher_changed(executor_id),
+        );
+        true
+    }
+
+    pub fn begin_runner_shutdown_observed(
+        self: &Arc<Self>,
+        publisher_changed: impl FnOnce(&str),
+    ) -> bool {
+        self.runner_stop.begin(unix_time_ms());
+        let target = self
+            .connections
+            .lock()
+            .iter()
+            .find(|(_, entry)| entry.colocated)
+            .map(|(executor_id, entry)| {
+                (executor_id.clone(), entry.generation, entry.sender.clone())
+            });
+        let Some((executor_id, generation, sender)) = target else {
+            return false;
+        };
+        let _ = sender.send(ExecutorMessage::Shutdown {
+            reason: "Cairn's runner is stopping or restarting".into(),
+        });
+        self.disconnect_executor_observed(
+            &executor_id,
+            generation,
+            ExecutorDisconnectOrigin::RunnerInitiated,
+            || publisher_changed(&executor_id),
+        )
+    }
+
+    fn abandon_in_flight_for_leaders(
+        self: &Arc<Self>,
+        executor_id: &str,
+        generation: u64,
+        leaders: &[RequestIdentity],
+    ) -> usize {
+        let settlement = LeaderSettlement::Settled {
+            outcome: CellOutcome::Unavailable {
+                reason: CellUnavailableReason::ExecutorUnavailable,
+                diagnostic: format!(
+                    "executor {executor_id} (generation {generation}): the build environment \
+                     was reset while this attempt was in flight; it is being restored and a \
+                     retry runs normally"
+                ),
+            },
+            account: CellAccount {
+                left_running: None,
+                cancel_cause: None,
+                placement: Some(CellPlacement {
+                    verdict_target: None,
+                    executor_id: executor_id.to_string(),
+                    generation,
+                    name: self.executor_name_for_text(executor_id),
+                    platform: self.executor_platform(executor_id),
+                }),
+            },
+        };
+        let mut resolved = 0;
+        for leader in leaders {
+            let led: Vec<CoalescingKey> = self
+                .in_flight
+                .lock()
+                .unwrap()
+                .by_key
+                .keys()
+                .filter(|key| &key.leader == leader)
+                .cloned()
+                .collect();
+            for key in led {
+                if self.complete_coalesced_for_leader(&key, settlement.clone()) {
+                    resolved += 1;
+                }
+            }
+        }
+        resolved
+    }
+}
+
 #[cfg(test)]
 mod telemetry_stall_tests {
     use super::*;
@@ -828,186 +1009,5 @@ mod telemetry_stall_tests {
             candidate_rejection(entry, PlacementScope::of(&request), now),
             Some(PlacementRejectionReason::RunnerNotListening { .. })
         ));
-    }
-}
-
-impl<H: Send + 'static> FleetRuntime<H> {
-    pub fn shut_down_colocated_generation_observed(
-        self: &Arc<Self>,
-        generation: u64,
-        reason: &str,
-        publisher_changed: impl FnOnce(&str),
-    ) -> bool {
-        let target = self
-            .connections
-            .lock()
-            .iter()
-            .find(|(_, entry)| entry.colocated && entry.generation == generation)
-            .map(|(executor_id, entry)| (executor_id.clone(), entry.sender.clone()));
-        let Some((executor_id, sender)) = target else {
-            return false;
-        };
-        let _ = sender.send(ExecutorMessage::Shutdown {
-            reason: reason.into(),
-        });
-        self.disconnect_executor_observed(
-            &executor_id,
-            generation,
-            ExecutorDisconnectOrigin::RunnerInitiated,
-            || publisher_changed(&executor_id),
-        )
-    }
-
-    pub fn abandon_stalled_colocated_link_observed(
-        self: &Arc<Self>,
-        executor_id: &str,
-        generation: u64,
-        cause: LinkStallCause,
-        publisher_changed: impl FnOnce(&str),
-    ) -> StalledLinkAbandonment {
-        if !self
-            .connections
-            .lock()
-            .get(executor_id)
-            .is_some_and(|entry| entry.colocated && entry.generation == generation)
-        {
-            return StalledLinkAbandonment::default();
-        }
-        let abandoned_leaders: Vec<RequestIdentity> =
-            self.queue.identities_on_generation(executor_id, generation);
-        let last_known_state = self
-            .colocated_substrate()
-            .map(|evidence| evidence.state)
-            .or_else(|| {
-                self.connections
-                    .lock()
-                    .get(executor_id)
-                    .and_then(|entry| entry.snapshot.substrate_state.clone())
-                    .map(|evidence| evidence.state)
-            });
-        self.declare_colocated_substrate(ExecutorSubstrateState::SupervisorRespawning);
-        let disconnected = self.disconnect_executor_observed(
-            executor_id,
-            generation,
-            ExecutorDisconnectOrigin::RunnerInitiated,
-            || publisher_changed(executor_id),
-        );
-        let abandoned_in_flight =
-            self.abandon_in_flight_for_leaders(executor_id, generation, &abandoned_leaders);
-        log::warn!(
-            "abandoned stalled executor link executor_id={executor_id} generation={generation} \
-             cause={cause} disconnected={disconnected} \
-             abandoned_attempts={} abandoned_in_flight={abandoned_in_flight} \
-             last_known_state={last_known_state:?}",
-            abandoned_leaders.len(),
-            cause = cause.describe(),
-        );
-        StalledLinkAbandonment {
-            disconnected,
-            abandoned_attempts: abandoned_leaders.len(),
-            abandoned_in_flight,
-            last_known_state,
-        }
-    }
-
-    pub fn shutdown_advertised_executor_observed(
-        self: &Arc<Self>,
-        executor_id: &str,
-        device_id: &str,
-        generation: u64,
-        reason: impl Into<String>,
-        publisher_changed: impl FnOnce(&str),
-    ) -> bool {
-        let sender = self
-            .connections
-            .lock()
-            .get(executor_id)
-            .filter(|entry| entry.generation == generation && entry.identity.device_id == device_id)
-            .map(|entry| entry.sender.clone());
-        let Some(sender) = sender else { return false };
-        let _ = sender.send(ExecutorMessage::Shutdown {
-            reason: reason.into(),
-        });
-        self.disconnect_executor_observed(
-            executor_id,
-            generation,
-            ExecutorDisconnectOrigin::RunnerInitiated,
-            || publisher_changed(executor_id),
-        );
-        true
-    }
-
-    pub fn begin_runner_shutdown_observed(
-        self: &Arc<Self>,
-        publisher_changed: impl FnOnce(&str),
-    ) -> bool {
-        self.runner_stop.begin(unix_time_ms());
-        let target = self
-            .connections
-            .lock()
-            .iter()
-            .find(|(_, entry)| entry.colocated)
-            .map(|(executor_id, entry)| {
-                (executor_id.clone(), entry.generation, entry.sender.clone())
-            });
-        let Some((executor_id, generation, sender)) = target else {
-            return false;
-        };
-        let _ = sender.send(ExecutorMessage::Shutdown {
-            reason: "Cairn's runner is stopping or restarting".into(),
-        });
-        self.disconnect_executor_observed(
-            &executor_id,
-            generation,
-            ExecutorDisconnectOrigin::RunnerInitiated,
-            || publisher_changed(&executor_id),
-        )
-    }
-
-    fn abandon_in_flight_for_leaders(
-        self: &Arc<Self>,
-        executor_id: &str,
-        generation: u64,
-        leaders: &[RequestIdentity],
-    ) -> usize {
-        let settlement = LeaderSettlement::Settled {
-            outcome: CellOutcome::Unavailable {
-                reason: CellUnavailableReason::ExecutorUnavailable,
-                diagnostic: format!(
-                    "executor {executor_id} (generation {generation}): the build environment \
-                     was reset while this attempt was in flight; it is being restored and a \
-                     retry runs normally"
-                ),
-            },
-            account: CellAccount {
-                left_running: None,
-                cancel_cause: None,
-                placement: Some(CellPlacement {
-                    verdict_target: None,
-                    executor_id: executor_id.to_string(),
-                    generation,
-                    name: self.executor_name_for_text(executor_id),
-                    platform: self.executor_platform(executor_id),
-                }),
-            },
-        };
-        let mut resolved = 0;
-        for leader in leaders {
-            let led: Vec<CoalescingKey> = self
-                .in_flight
-                .lock()
-                .unwrap()
-                .by_key
-                .keys()
-                .filter(|key| &key.leader == leader)
-                .cloned()
-                .collect();
-            for key in led {
-                if self.complete_coalesced_for_leader(&key, settlement.clone()) {
-                    resolved += 1;
-                }
-            }
-        }
-        resolved
     }
 }

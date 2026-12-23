@@ -59,7 +59,7 @@ pub struct AdmissionFenceToken {
     incarnation: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct DrainProjection {
     pub initialized: bool,
     pub initialization_error: Option<String>,
@@ -72,24 +72,6 @@ pub struct DrainProjection {
     capacity_reservations: HashMap<String, CapacityReservation>,
     pub leases_loading: bool,
     pub lease_admissions: HashMap<String, u64>,
-}
-
-impl Default for DrainProjection {
-    fn default() -> Self {
-        Self {
-            initialized: false,
-            initialization_error: None,
-            records: HashMap::new(),
-            owned_records: HashMap::new(),
-            committed_drains: Default::default(),
-            fences: HashMap::new(),
-            leases: HashMap::new(),
-            capacity_leases: HashMap::new(),
-            capacity_reservations: HashMap::new(),
-            leases_loading: false,
-            lease_admissions: HashMap::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

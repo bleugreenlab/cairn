@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::fleet::DispatchFleetExt as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};

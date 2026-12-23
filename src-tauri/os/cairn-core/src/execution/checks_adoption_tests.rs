@@ -7,7 +7,6 @@ use crate::fleet::CoreFleetExt2 as _;
 use crate::fleet::DispatchFleetExt as _;
 use crate::fleet::DispatchFleetInternal as _;
 use crate::fleet::HealthFleetExt as _;
-use crate::fleet::PurposeFleetInternal2 as _;
 #[cfg(any(test, feature = "test-utils"))]
 use crate::fleet::TestingFleetExt as _;
 #[cfg(test)]

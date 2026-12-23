@@ -6,9 +6,6 @@ use super::dispatcher::Dispatcher;
 use super::*;
 
 use cairn_fleet::placement_state::Delivery;
-use cairn_fleet::placement_state::PlacementState;
-
-pub(super) type Placing = PlacementState<()>;
 
 use cairn_fleet::placement_dispatch::{FigureRequest, Figured};
 
@@ -41,13 +38,11 @@ pub(crate) trait AssignmentsFleetInternal {
         policy: &ActivePlacementPolicy,
         deliveries: &mut Option<mpsc::UnboundedReceiver<Delivery>>,
     ) -> impl std::future::Future<Output = Result<Placement, CellOutcome>> + Send;
-    fn leave_dispatcher(&self, entry_id: &str);
     #[cfg(test)]
     fn dispatcher_declined(&self, entry_id: &str, executor_id: &str);
     fn dispatcher_attached(&self, executor_id: &str, generation: u64);
     fn machine_facts_posted(&self, executor_id: &str);
     fn machine_facts_posted_all(&self);
-    fn spawn_refigure(&self, only: Option<String>);
     fn cadence_lane(&self, identity: &RequestIdentity) -> Option<(String, String)>;
     fn after_placement_snapshot(&self) -> Option<futures_util::future::BoxFuture<'static, ()>>;
 }
@@ -122,11 +117,6 @@ impl AssignmentsFleetInternal for Fleet {
             .await
     }
 
-    fn leave_dispatcher(&self, entry_id: &str) {
-        self.as_ref().leave_dispatcher(entry_id, |machines| {
-            self.note_dispatch_room_refusals(machines)
-        });
-    }
     #[cfg(test)]
     fn dispatcher_declined(&self, entry_id: &str, executor_id: &str) {
         self.as_ref()
@@ -145,15 +135,6 @@ impl AssignmentsFleetInternal for Fleet {
 
     fn machine_facts_posted_all(&self) {
         self.refigure_after_all_facts(Self::after_placement_snapshot);
-    }
-
-    fn spawn_refigure(&self, only: Option<String>) {
-        cairn_fleet::runtime::FleetRuntime::spawn_refigure(
-            self,
-            only,
-            false,
-            Self::after_placement_snapshot,
-        );
     }
 
     fn cadence_lane(&self, identity: &RequestIdentity) -> Option<(String, String)> {

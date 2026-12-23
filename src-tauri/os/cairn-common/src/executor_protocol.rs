@@ -11885,6 +11885,9 @@ pub struct LearnedResourceEstimate {
 /// Moving those operations leaves frame encoding, feature gates, and generation
 /// checks unchanged. Older executors receive the same grants, policy requests,
 /// and acknowledgements for their negotiated protocol.
+///
+/// Fleet extension trait imports and obsolete internal adapters are cleaned up
+/// without changing frames, negotiation, or messages sent to older executors.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]

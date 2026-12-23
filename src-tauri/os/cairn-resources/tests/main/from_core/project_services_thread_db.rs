@@ -1,7 +1,4 @@
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-use cairn_core::internal::fleet::ListenerFleetExt as _;
-use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::mint_service_run;
 use cairn_fleet::project_services::{protocol, rows, testing, ServiceOwner};
@@ -233,6 +230,7 @@ mod attached {
 
     use cairn_core_base::db::DbState;
 
+    use cairn_core::internal::fleet::{DispatchFleetExt, ListenerFleetExt};
     use cairn_core::internal::orchestrator::Orchestrator;
     use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_core_base::storage::{LocalDb, SearchIndex};

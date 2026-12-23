@@ -1,5 +1,5 @@
 use crate::fleet::Fleet;
-use crate::fleet::*;
+use cairn_common::executor_protocol::DeclineReason;
 use cairn_fleet::queue::*;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -193,7 +193,7 @@ impl QueueTestingFleetExt for Fleet {
             generation,
             now
         ));
-        let recorded = self.queue.decline(&entry_id, super::COLOCATED_EXECUTOR_ID, generation, super::DeclineReason::ProjectProvisioning, Some(format!(
+        let recorded = self.queue.decline(&entry_id, super::COLOCATED_EXECUTOR_ID, generation, DeclineReason::ProjectProvisioning, Some(format!(
                 "project p is provisioning for request {holder}; a project provisions one cell at a time"
             )), None, now);
         assert!(matches!(recorded, DeclineRecord::Recorded { .. }));

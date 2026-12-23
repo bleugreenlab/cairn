@@ -1,7 +1,7 @@
 #[cfg(test)]
 use super::link_clock;
 use super::{
-    assignments, executor_unavailable, queue, runs_project_setup, selected_executor,
+    executor_unavailable, queue, runs_project_setup, selected_executor,
     selected_link_dispatch_error, withdraw_claim, Arc, CellAdmissionKind, CellOutcome, CellRequest,
     CellUnavailableReason, Duration, EntryDropGuard, Fleet, ObjectTransferCoordinate, OfferAnswer,
     PathBuf, Placement, PlacementOutcome, RemoteConnectionTransition, RepositoryLocator,
@@ -1140,7 +1140,7 @@ fn residency_offer_preserves_managed_custody_on_colocated_executor() {
 #[cfg(test)]
 #[test]
 fn colocated_acquisition_keeps_the_submitted_path_the_placement_rewrote() {
-    let original = super::testing::fleet_residency_request(ResidencyHolder::Job {
+    let original = cairn_fleet::testing::fleet_residency_request(ResidencyHolder::Job {
         job_id: "job".into(),
     });
     let placement = residency_placement_request(&original);
@@ -1163,7 +1163,7 @@ fn colocated_acquisition_keeps_the_submitted_path_the_placement_rewrote() {
 #[cfg(test)]
 #[test]
 fn contained_colocated_executor_acquires_managed_custody() {
-    let original = super::testing::fleet_residency_request(ResidencyHolder::Job {
+    let original = cairn_fleet::testing::fleet_residency_request(ResidencyHolder::Job {
         job_id: "job".into(),
     });
     let fleet = crate::fleet::open_test_fleet();

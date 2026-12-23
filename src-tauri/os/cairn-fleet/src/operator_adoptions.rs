@@ -1062,6 +1062,24 @@ async fn preload(
     }
 }
 
+impl<H> FleetRuntime<H> {
+    pub fn preload_operator_adoptions(
+        &self,
+        db: Arc<cairn_core_base::storage::LocalDb>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let state = self.operator_adoptions.clone();
+        async move { preload(&state, &db).await }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn seed_operator_act_for_test(&self, attempt: &str, executor: &str, reloaded: bool) {
+        self.operator_adoptions
+            .lock()
+            .unwrap()
+            .register(attempt, executor, reloaded);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1540,23 +1558,5 @@ mod tests {
         assert!(!fleet.owns_operator_act(&first));
         assert!(!fleet.owns_operator_act(&second));
         assert!(fleet.waiting_request_ids("executor", 1).is_empty());
-    }
-}
-
-impl<H> FleetRuntime<H> {
-    pub fn preload_operator_adoptions(
-        &self,
-        db: Arc<cairn_core_base::storage::LocalDb>,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let state = self.operator_adoptions.clone();
-        async move { preload(&state, &db).await }
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn seed_operator_act_for_test(&self, attempt: &str, executor: &str, reloaded: bool) {
-        self.operator_adoptions
-            .lock()
-            .unwrap()
-            .register(attempt, executor, reloaded);
     }
 }

@@ -1,7 +1,6 @@
 use super::rules::Why;
 use super::settings::{EffectiveSettings, MeasuredLoad};
 pub use super::testing::*;
-use crate::fleet::*;
 use cairn_fleet::pools::Pool;
 use cairn_inference::control::Phase;
 use std::collections::{BTreeMap, BTreeSet};

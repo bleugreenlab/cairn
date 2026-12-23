@@ -1,17 +1,16 @@
 use cairn_common::executor_protocol::PinBasis;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use cairn_core::internal::fleet::AssignmentsFleetExt as _;
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_core::internal::fleet::CoreFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use cairn_core::internal::fleet::CoreFleetExt2 as _;
 use cairn_core::internal::fleet::DispatchFleetExt as _;
 use cairn_core::internal::fleet::HealthFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use cairn_core::internal::fleet::QueueTestingFleetExt as _;
 use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
-use cairn_core::internal::fleet::SelectionFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::runs::batches::bounds::{
     clamp_host_item_timeout_ms, host_item_bound, response_item_bound, MAX_HOST_ITEM_TIMEOUT_MS,

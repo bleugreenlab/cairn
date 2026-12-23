@@ -1,28 +1,28 @@
 pub(super) use super::testing::fleet_entry_at;
-use super::testing::{
-    fleet_residency, fleet_residency_request, materialization_read_cell,
-    runtime_update_hold_fixture, test_warm_roots,
-};
+use super::testing::{materialization_read_cell, runtime_update_hold_fixture};
 use super::*;
 use cairn_core_base::storage::RowExt;
 use cairn_fleet::eligibility::capabilities_with_cores;
 use cairn_fleet::placement;
 use cairn_fleet::placement_facts::judge_process_evidence;
 pub(super) use cairn_fleet::testing::spillable_request;
-use cairn_fleet::testing::{advertising, live_checkout, prerequisites, project_needs, SETUP};
+use cairn_fleet::testing::{
+    advertising, fleet_residency, fleet_residency_request, live_checkout, prerequisites,
+    project_needs, SETUP,
+};
 use cairn_fleet::testing::{announced, authorize, insert_bound_relay_context};
-use cairn_fleet::testing::{capable_and_floored_evidence, pipes_reading, place, set_sandbox};
 use cairn_fleet::testing::{
     claim_entry, colocated_link_with_executing_leader, completed_for, enqueue_owned_entry,
-    provenance_request, register_coalesced, result_identity,
+    provenance_request, result_identity,
 };
 use cairn_fleet::testing::{executing, executing_fixture};
+use cairn_fleet::testing::{pipes_reading, place};
 use cairn_fleet::{eligibility::PROJECT_CONFIG_REFUSAL, resource_profiles::narrow_identity};
 use tokio::sync::oneshot;
 
 mod resolved_batches;
 mod workspace_source;
-use cairn_common::executor_protocol::{AllocatorState, RemoteConnectionPhase};
+use cairn_common::executor_protocol::RemoteConnectionPhase;
 
 fn debt_key() -> cairn_fleet::purpose::PurposeKey {
     cairn_fleet::purpose::PurposeKey::main_cadence("project", "rust-tests", "linux")
@@ -422,10 +422,7 @@ async fn a_grant_the_runner_gave_up_on_leaves_its_question_owed() {
     assert!(!orch.fleet.purpose_owes(&debt_key()));
 }
 
-use cairn_common::executor_protocol::{
-    CellOccupancy, GitObjectFormat, MachineMemory, ResidencyFence, ResidentOccupancyEvidence,
-    WarmRootChange, WarmRootInventory,
-};
+use cairn_common::executor_protocol::{GitObjectFormat, MachineMemory, ResidencyFence};
 use cairn_common::wire_vocabulary::{CellAdmissionKind, Measurement};
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;
@@ -2394,7 +2391,7 @@ async fn place_interactive(
             unix_time_ms(),
         )
         .unwrap();
-    let _joined = cairn_fleet::placement_dispatch::JoinedDispatcher::new(&pool, entry.clone());
+    let _joined = cairn_fleet::placement_dispatch::JoinedDispatcher::new(pool, entry.clone());
     let mut deliveries = None;
     if decline_headroom_offer {
         let placement = pool
@@ -3397,21 +3394,6 @@ impl TestsFleetInternal for Fleet {
     }
 }
 
-fn measured(
-    entry: &mut ExecutorConnectionState,
-    cpu_utilization: f64,
-    available_memory_bytes: u64,
-    free_volume_bytes: u64,
-) {
-    measured_at(
-        entry,
-        cpu_utilization,
-        available_memory_bytes,
-        free_volume_bytes,
-        NOW,
-    );
-}
-
 pub(super) fn measured_at(
     entry: &mut ExecutorConnectionState,
     cpu_utilization: f64,
@@ -4367,7 +4349,7 @@ async fn stored_fleet_suppression_rearms_on_telemetry_recovery_and_declared_repa
     }
 }
 
-use super::testing::dev_instance_request;
+use cairn_fleet::testing::dev_instance_request;
 
 #[test]
 fn lifetime_route_authority_recovers_after_transient_persistence_failure() {

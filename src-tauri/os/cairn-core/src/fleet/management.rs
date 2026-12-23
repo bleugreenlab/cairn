@@ -9,7 +9,9 @@ use cairn_db::storage::RowExt;
 use cairn_uri::normalize_executor_name;
 use serde::{Deserialize, Serialize};
 
-use super::{FleetConfig, RemoteExecutorConfig, RemoteExecutorDeclaration};
+#[cfg(test)]
+use super::RemoteExecutorConfig;
+use super::{FleetConfig, RemoteExecutorDeclaration};
 use crate::orchestrator::Orchestrator;
 use cairn_fleet::unix_time_ms;
 

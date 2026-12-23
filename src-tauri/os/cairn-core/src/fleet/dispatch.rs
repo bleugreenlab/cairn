@@ -1,13 +1,13 @@
 use super::purpose::{PurposeAdmissionGuard, PurposeGate};
 use super::{
-    assignments, check_index_from_stream_id, output_guard, purpose, queue,
-    register_manual_check_publications, CoalescedDelivery, CoalescedSubscriber, CoalescedWaitError,
-    DeferredResultAck, Fleet, PureVerdictBatchItem, RequestIdentity,
+    check_index_from_stream_id, output_guard, purpose, register_manual_check_publications,
+    CoalescedDelivery, CoalescedSubscriber, CoalescedWaitError, Fleet, PureVerdictBatchItem,
+    RequestIdentity,
 };
 use crate::fleet::*;
 use cairn_common::executor_protocol::{
-    CellOutcome, CellRequest, CellUnavailableReason, ExecutorMessage, MutationPolicy,
-    PlacementWorkClass, ProcessBatch, ProcessBatchItem, ProcessSandboxMode,
+    CellOutcome, CellRequest, CellUnavailableReason, ExecutorMessage, MutationPolicy, ProcessBatch,
+    ProcessBatchItem, ProcessSandboxMode,
 };
 use cairn_domain::CheckResultIdentity;
 use cairn_fleet::callback_sink::{RunnerCallbackContext, RunnerContextEntry};
@@ -16,9 +16,9 @@ use cairn_fleet::check_declaration::{
 };
 use cairn_fleet::coalescing::{
     check_subscriber, CoalescedLeaderCompletionGuard, CoalescedSubscriberDropGuard, CoalescingKey,
-    Detachment, LeaderSettlement, PlacementDemand,
+    LeaderSettlement, PlacementDemand,
 };
-use cairn_fleet::execution_lifetime::{CancelCause, CellAccount, UnboundResult};
+use cairn_fleet::execution_lifetime::{CancelCause, CellAccount};
 use cairn_fleet::execution_lifetime::{
     CommandExecutionObserver, CommandGrantObserver, GrantRecord, LeftRunningAttempt,
 };
@@ -89,7 +89,6 @@ impl WithdrawalHost for FleetHooks<'_> {
 pub(crate) type RunBatchHold = cairn_fleet::execution_lifetime::RunBatchHold<()>;
 
 pub(crate) trait DispatchFleetInternal {
-    fn hold_run_batch(&self, request_id: &str) -> RunBatchHold;
     fn spawn_leader(&self, leader: impl std::future::Future<Output = ()> + Send + 'static);
     #[allow(clippy::result_large_err)]
     fn submit_pure_verdict(
@@ -147,10 +146,6 @@ pub(crate) trait DispatchFleetInternal {
 }
 
 impl DispatchFleetInternal for Fleet {
-    fn hold_run_batch(&self, request_id: &str) -> RunBatchHold {
-        FleetRuntime::hold_run_batch(self, request_id)
-    }
-
     fn spawn_leader(&self, leader: impl std::future::Future<Output = ()> + Send + 'static) {
         match &self.host_runtime {
             Some(runtime) => {

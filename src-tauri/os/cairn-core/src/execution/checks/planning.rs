@@ -3,7 +3,6 @@ use crate::execution::cache::ReusableCheckLookup;
 use crate::fleet::purpose::RegenerationLease;
 use crate::fleet::DispatchFleetInternal as _;
 use crate::fleet::RequirementsFleetInternal as _;
-use crate::fleet::SelectionFleetExt as _;
 use crate::fleet::SelectionFleetInternal as _;
 use cairn_config::project_source::ConfigRevision;
 

@@ -1,6 +1,6 @@
 #[cfg(test)]
 use crate::fleet::DispatchFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use crate::fleet::TestingFleetExt as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1060,6 +1060,13 @@ pub mod testing {
     }
 }
 
+impl Orchestrator {
+    pub fn executing_command(&self, request_id: &str) -> Option<Execution> {
+        let (name, generation, request) = self.fleet.executing_command(request_id)?;
+        Some(Execution::of(name, generation, &request))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
 
@@ -1549,12 +1556,5 @@ pub(crate) mod tests {
         assert_eq!(execution.resident_bytes, Some(1024));
         assert_eq!(execution.measured_ms, Some(5000));
         assert_eq!(execution.generation, Some(3));
-    }
-}
-
-impl Orchestrator {
-    pub fn executing_command(&self, request_id: &str) -> Option<Execution> {
-        let (name, generation, request) = self.fleet.executing_command(request_id)?;
-        Some(Execution::of(name, generation, &request))
     }
 }

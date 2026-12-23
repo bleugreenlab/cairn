@@ -1,6 +1,4 @@
 #[cfg(test)]
-use crate::fleet::HealthFleetExt as _;
-#[cfg(test)]
 use crate::fleet::TestsFleetInternal as _;
 use std::collections::HashMap;
 use std::path::PathBuf;

@@ -10,9 +10,13 @@ use cairn_core::execution::terminal_refs::TerminalOwner;
 use cairn_core::execution::terminal_refs::{lookup_terminal_for_wake, TerminalWakeRow};
 use cairn_core::execution::terminal_refs::{lookup_terminal_for_wake_by_session_id, StopOutcome};
 use cairn_core::execution::terminal_refs::{terminal_machine_name, terminal_runtime_secs};
+#[cfg(test)]
 use cairn_core::internal::fleet::DispatchFleetExt as _;
+#[cfg(test)]
 use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
+#[cfg(test)]
 use cairn_core::internal::fleet::HealthFleetExt as _;
+#[cfg(test)]
 use cairn_core::internal::fleet::ListenerFleetExt as _;
 use cairn_core::internal::fleet::RelayAuthorityFleetExt as _;
 use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
@@ -10391,6 +10395,7 @@ mod terminal_finalize_tests {
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod terminal_testing {
+    use cairn_core::internal::fleet::{DispatchFleetExt, HealthFleetExt, ListenerFleetExt};
     use cairn_core::internal::orchestrator::Orchestrator;
     use std::sync::{Arc, Mutex};
 

@@ -1,6 +1,6 @@
 use super::{CellOutcome, Fleet};
 use crate::execution::wire::CheckBatchWire;
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 use crate::fleet::CoreFleetExt as _;
 use crate::fleet::*;
 use crate::orchestrator::Orchestrator;

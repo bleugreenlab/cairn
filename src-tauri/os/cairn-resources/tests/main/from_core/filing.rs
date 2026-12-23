@@ -96,6 +96,7 @@ async fn public_batch_filing_lines_match_applied_snapshots() {
 
 mod issue_filing_reply {
     use cairn_core::internal::execution::gates::sweep::testing::{env, Env, RECIPE};
+    use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
     use serde_json::{json, Value};
 
     const TITLE: &str = "Sharpen the frobnicator's distinctive reply wording";

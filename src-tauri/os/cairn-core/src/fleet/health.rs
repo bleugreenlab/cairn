@@ -1,32 +1,12 @@
-use super::{executor_public_name, load, ExecutorConnectionState, Fleet};
+#[cfg(test)]
+use super::ExecutorConnectionState;
+use super::{load, Fleet};
 use crate::fleet::*;
-use cairn_common::executor_protocol::{
-    ExecutorAdvertisement, ExecutorSubstrateReport, FleetSnapshot, MachineRole, MachineSample,
-    UpdateReport,
-};
-use cairn_fleet::unix_time_ms;
-
 #[cfg(test)]
-pub(super) use cairn_fleet::health_snapshot::connection_health_snapshot as executor_health_snapshot;
-#[cfg(test)]
-pub(super) use cairn_fleet::health_snapshot::connection_link_status as executor_link_status;
+use cairn_common::executor_protocol::{ExecutorAdvertisement, MachineRole};
+use cairn_common::executor_protocol::{ExecutorSubstrateReport, FleetSnapshot, MachineSample};
 
 pub(crate) trait HealthFleetInternal {
-    fn update_advertisement(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        advertisement: ExecutorAdvertisement,
-    ) -> bool;
-    fn update_advertisement_and_health(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        advertisement: ExecutorAdvertisement,
-        health: ExecutorSubstrateReport,
-        last_update: Option<UpdateReport>,
-        machine: Option<MachineSample>,
-    ) -> bool;
     #[cfg(test)]
     fn apply_machine_sample(
         &self,
@@ -34,6 +14,7 @@ pub(crate) trait HealthFleetInternal {
         generation: u64,
         sample: MachineSample,
     ) -> bool;
+    #[cfg(test)]
     fn update_advertisement_with(
         &self,
         executor_id: &str,
@@ -41,6 +22,7 @@ pub(crate) trait HealthFleetInternal {
         advertisement: ExecutorAdvertisement,
         update: impl FnOnce(&mut ExecutorConnectionState),
     ) -> bool;
+    #[cfg(test)]
     fn publish_advertisement_changes(
         &self,
         executor_id: &str,
@@ -60,35 +42,6 @@ pub(crate) trait HealthFleetInternal {
 }
 
 impl HealthFleetInternal for Fleet {
-    fn update_advertisement(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        advertisement: ExecutorAdvertisement,
-    ) -> bool {
-        self.update_advertisement_with(executor_id, generation, advertisement, |_| {})
-    }
-
-    fn update_advertisement_and_health(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        advertisement: ExecutorAdvertisement,
-        health: ExecutorSubstrateReport,
-        last_update: Option<UpdateReport>,
-        machine: Option<MachineSample>,
-    ) -> bool {
-        let changes = self.as_ref().update_advertisement_and_health(
-            executor_id,
-            generation,
-            advertisement,
-            health,
-            last_update,
-            machine,
-        );
-        self.publish_advertisement_changes(executor_id, generation, changes)
-    }
-
     #[cfg(test)]
     fn apply_machine_sample(
         &self,
@@ -102,6 +55,7 @@ impl HealthFleetInternal for Fleet {
             })
     }
 
+    #[cfg(test)]
     fn update_advertisement_with(
         &self,
         executor_id: &str,
@@ -115,6 +69,7 @@ impl HealthFleetInternal for Fleet {
         self.publish_advertisement_changes(executor_id, generation, changes)
     }
 
+    #[cfg(test)]
     fn publish_advertisement_changes(
         &self,
         executor_id: &str,

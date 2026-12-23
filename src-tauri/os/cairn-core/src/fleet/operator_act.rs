@@ -205,6 +205,29 @@ impl OperatorActFleetInternal for Fleet {
     }
 }
 
+pub trait OperatorActFleetExt {
+    fn operator_act_standing(
+        &self,
+        attempt_id: &str,
+    ) -> Option<(super::OperatorActStanding, String, super::RequestIdentity)>;
+    fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value>;
+}
+
+impl OperatorActFleetExt for Fleet {
+    fn operator_act_standing(
+        &self,
+        attempt_id: &str,
+    ) -> Option<(super::OperatorActStanding, String, super::RequestIdentity)> {
+        self.as_ref()
+            .operator_act_standing(attempt_id, |id| self.unplaced_account(id))
+    }
+
+    fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value> {
+        self.as_ref()
+            .operator_act_state(attempt_id, |id| self.unplaced_account(id))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,28 +292,5 @@ mod tests {
             .matches_policy_mode(PolicyMode::of(batch.sandbox_mode))
             .is_ok());
         assert!(request.required_peer_features.is_empty());
-    }
-}
-
-pub trait OperatorActFleetExt {
-    fn operator_act_standing(
-        &self,
-        attempt_id: &str,
-    ) -> Option<(super::OperatorActStanding, String, super::RequestIdentity)>;
-    fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value>;
-}
-
-impl OperatorActFleetExt for Fleet {
-    fn operator_act_standing(
-        &self,
-        attempt_id: &str,
-    ) -> Option<(super::OperatorActStanding, String, super::RequestIdentity)> {
-        self.as_ref()
-            .operator_act_standing(attempt_id, |id| self.unplaced_account(id))
-    }
-
-    fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value> {
-        self.as_ref()
-            .operator_act_state(attempt_id, |id| self.unplaced_account(id))
     }
 }
