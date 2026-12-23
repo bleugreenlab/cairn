@@ -365,6 +365,56 @@ impl CheckTree {
 pub struct MainCadence {
     pub platforms: Vec<String>,
     pub notify: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval: Option<MainCadenceInterval>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String", into = "String")]
+pub struct MainCadenceInterval(i64);
+
+impl MainCadenceInterval {
+    pub fn as_millis(&self) -> i64 {
+        self.0
+    }
+}
+
+impl TryFrom<String> for MainCadenceInterval {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let ms = i64::try_from(parse_duration_ms(&value)?).map_err(|_| "duration too large")?;
+        if ms == 0 {
+            return Err("minInterval must be positive".into());
+        }
+        Ok(Self(ms))
+    }
+}
+
+impl From<MainCadenceInterval> for String {
+    fn from(value: MainCadenceInterval) -> Self {
+        format!("{}ms", value.0)
+    }
+}
+
+pub fn parse_duration_ms(value: &str) -> Result<u64, String> {
+    let unit_start = value
+        .find(|c: char| !c.is_ascii_digit())
+        .ok_or("duration needs ms, s, m, h, or d")?;
+    let amount: u64 = value[..unit_start]
+        .parse()
+        .map_err(|_| "invalid duration")?;
+    let multiplier = match &value[unit_start..] {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err("duration needs ms, s, m, h, or d".into()),
+    };
+    amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| "duration too large".into())
 }
 
 // WHY: a retired build-slot scalar under executor is tolerated and dropped on the

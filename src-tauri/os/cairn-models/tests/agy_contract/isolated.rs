@@ -58,6 +58,7 @@ fn isolated_home_contract() {
         let host = ContractHost {
             binary: binary.clone(),
             signed_out: false,
+            login_home: PathBuf::new(),
             transcript: root.path().join(format!("frames-{number}.jsonl")),
             input: Arc::new(Mutex::new(None)),
             inherited_home: None,

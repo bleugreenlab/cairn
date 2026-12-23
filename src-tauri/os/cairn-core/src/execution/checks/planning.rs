@@ -3990,6 +3990,17 @@ impl CheckContractSnapshot {
         self.related.is_none()
     }
 
+    pub(crate) fn cadence_min_interval_ms(&self) -> Option<i64> {
+        Some(
+            self.configured_check
+                .main_cadence
+                .as_ref()?
+                .min_interval
+                .as_ref()?
+                .as_millis(),
+        )
+    }
+
     pub(crate) fn cadence_inputs_reusable(&self) -> bool {
         self.context.cacheable
     }

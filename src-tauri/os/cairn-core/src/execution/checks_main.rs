@@ -2122,6 +2122,7 @@ pub(crate) async fn project_key(db: &LocalDb, project_id: &str) -> Result<String
 
 enum LaneAttempt {
     Deferred,
+    CoolingDown,
     Covered(CadenceRow),
     Verdict(CadenceVerdict, Attempted),
 }
@@ -2171,6 +2172,7 @@ async fn run_resolved_lane(
         return;
     }
     match attempt {
+        LaneAttempt::CoolingDown => {}
         LaneAttempt::Deferred => unreachable!("deferred lanes do not report"),
         LaneAttempt::Covered(row) => {
             restart_streaks::announce_rise(orch, &db, context.project_id, lane).await;
@@ -2685,6 +2687,68 @@ async fn record_workspace_coverage(
     Ok(true)
 }
 
+async fn lane_cooling_down(
+    db: &LocalDb,
+    context: &PassContext<'_>,
+    lane: &CadenceLane,
+    chain: &MainChain,
+    now: i64,
+    interval: i64,
+) -> cairn_core_base::storage::DbResult<bool> {
+    let whole_suite = match lane.verdict {
+        LaneVerdict::PerTest => PER_TEST_WHOLE_SUITE,
+        LaneVerdict::Exit => EXIT_WHOLE_SUITE,
+    };
+    let open = crate::execution::main_incidents_store::OPEN_INCIDENT_ISSUE_SQL;
+    let pass = db
+        .query_opt_text(
+            format!(
+                "WITH latest AS (
+                     SELECT commit_sha, verdict, COALESCE(({whole_suite}), 0) AS whole_suite
+                     FROM check_result_observations INDEXED BY idx_check_observations_main_candidates
+                     WHERE project_id = ?1 AND check_name = ?2 AND verdict_platform = ?3
+                       AND cadence = 'main' AND complete = 1 AND failure_kind IS NULL
+                       AND ran_at > ?4 AND ran_at <= ?5
+                     ORDER BY ran_at DESC, (verdict = 'passed') ASC, id DESC LIMIT 1
+                 )
+                 SELECT commit_sha FROM latest WHERE verdict = 'passed' AND whole_suite
+                   AND NOT EXISTS (
+                     SELECT 1 FROM main_incident_sources s INDEXED BY idx_main_incident_sources_pending
+                     LEFT JOIN check_result_observations o ON o.id = s.observation_id
+                     WHERE s.project_id = ?1 AND s.check_name = ?2 AND s.platform = ?3
+                       AND s.processed_at IS NULL
+                       AND (o.verdict IS NOT 'passed' OR o.complete IS NOT 1)
+                   ) AND NOT EXISTS (
+                     SELECT 1 FROM main_incidents m
+                     JOIN issues i ON i.id = m.issue_id AND +i.project_id = m.project_id
+                     WHERE m.project_id = ?1 AND m.class != 'infrastructure' AND {open}
+                       AND (m.identity = (?2 || ':' || ?3) OR EXISTS (
+                           SELECT 1 FROM main_incident_evidence e
+                           CROSS JOIN main_incident_sources s
+                             ON s.project_id = e.project_id
+                            AND s.event_key = CASE WHEN e.observation_id IS NULL THEN e.event_key
+                                                   ELSE 'observation:' || e.observation_id END
+                           WHERE e.project_id = m.project_id AND e.fingerprint = m.fingerprint
+                             AND (e.issue_id = m.issue_id OR e.filed_at IS NULL)
+                             AND s.check_name = ?2 AND s.platform = ?3
+                       ))
+                   )"
+            ),
+            (
+                context.project_id.to_string(),
+                lane.check.clone(),
+                lane.platform.clone(),
+                now.saturating_sub(interval),
+                now,
+            ),
+        )
+        .await?;
+    Ok(pass
+        .as_deref()
+        .and_then(|commit| chain.depth(commit))
+        .is_some_and(|depth| depth > 0))
+}
+
 async fn attempt_lane(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
@@ -2724,6 +2788,30 @@ async fn attempt_lane(
         placement.selector.as_ref(),
     )
     .is_some();
+    if let Some(interval) = contract.cadence_min_interval_ms().filter(|_| !unknown_pin) {
+        let rearming = orch
+            .main_cadence
+            .lock()
+            .unwrap()
+            .interrupted
+            .get(context.project_id)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry.check == lane.check && entry.platform == lane.platform)
+            });
+        if !rearming {
+            match lane_cooling_down(&db, context, lane, &chain, now_ms(), interval).await {
+                Ok(true) => return LaneAttempt::CoolingDown,
+                Ok(false) => {}
+                Err(error) => log::warn!(
+                    "main cadence {} on {}: cooldown evidence unreadable, running normally: {error}",
+                    lane.check,
+                    lane.platform
+                ),
+            }
+        }
+    }
     let coverage = if unknown_pin {
         Ok(None)
     } else if matches!(
@@ -4978,6 +5066,8 @@ static CANDIDATE_READS: tokio::sync::Semaphore =
 pub(crate) const BASE_CANDIDATE_SCAN: i64 = 256;
 
 pub(crate) const PER_TEST_WHOLE_SUITE: &str = "selection = 'full' AND deferred_count = 0";
+const EXIT_WHOLE_SUITE: &str =
+    "COALESCE(selection, '') NOT IN ('empty', 'partial', 'filtered') AND COALESCE(deferred_count, 0) = 0";
 
 async fn latest_complete_row(
     db: &LocalDb,
@@ -5262,9 +5352,7 @@ impl CandidateRead {
         let adopted = filter.adopted_observations.unwrap_or_default();
         let whole_suite = match lane.verdict {
             LaneVerdict::PerTest => PER_TEST_WHOLE_SUITE.to_string(),
-            LaneVerdict::Exit if promoted => {
-                "COALESCE(selection, '') NOT IN ('empty', 'partial', 'filtered') AND COALESCE(deferred_count, 0) = 0".to_string()
-            }
+            LaneVerdict::Exit if promoted => EXIT_WHOLE_SUITE.to_string(),
             LaneVerdict::Exit => {
                 let authority = if adopted.is_empty() {
                     "cadence IN ('main', 'manual')".to_string()
@@ -5274,7 +5362,7 @@ impl CandidateRead {
                         placeholders(adopted.len())
                     )
                 };
-                format!("COALESCE(selection, '') NOT IN ('empty', 'partial', 'filtered') AND COALESCE(deferred_count, 0) = 0 AND {authority}")
+                format!("{EXIT_WHOLE_SUITE} AND {authority}")
             }
         };
         // WHY: `complete = 1 AND failure_kind IS NULL` is the candidate indexes'
@@ -11857,6 +11945,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn main_cadence_cooldown_requires_a_fresh_pass_and_no_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let db = cadence_db(&root).await;
+        let lane = CadenceLane {
+            platform: "windows".into(),
+            ..linux_lane()
+        };
+        let tip = tip("p", "tip");
+        let context = tip.context(Trigger::Heartbeat);
+        let chain = MainChain::from_log("tip\nprevious\n");
+        keyed_row(&db, "green", "previous", "main", "full").await;
+        let cooling_down = |at| lane_cooling_down(&db, &context, &lane, &chain, at, 100);
+        assert!(cooling_down(109).await.unwrap());
+        assert!(!cooling_down(110).await.unwrap());
+        assert_eq!(
+            count_rows(&db, "SELECT COUNT(*) FROM check_result_observations").await,
+            1
+        );
+        assert_eq!(
+            count_rows(&db, "SELECT COUNT(*) FROM check_result_cache").await,
+            0
+        );
+        db.execute_script(
+            "INSERT INTO issues(id,project_id,number,title,description,status,created_at,updated_at)
+                VALUES('incident','p',1,'incident','','active',1,1);
+             INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+                VALUES('p','fingerprint',1,'rust-tests:windows','signature','infrastructure','incident',1);"
+        ).await.unwrap();
+        assert!(cooling_down(109).await.unwrap());
+        db.execute_script(
+            "INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+                VALUES('p','lane-failure',1,'rust-tests:windows','signature','lane-failure','incident',1);"
+        ).await.unwrap();
+        assert!(!cooling_down(109).await.unwrap());
+        db.execute("UPDATE issues SET closed_at=1 WHERE id='incident'", ())
+            .await
+            .unwrap();
+        assert!(cooling_down(109).await.unwrap());
+
+        db.execute_script(
+            "INSERT INTO main_incident_sources(project_id,event_key,check_name,platform,cause,created_at)
+              VALUES('p','pending','rust-tests','windows','recovery pending',1);"
+        ).await.unwrap();
+        assert!(!cooling_down(109).await.unwrap());
+        db.execute(
+            "UPDATE main_incident_sources SET processed_at=1 WHERE event_key='pending'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert!(cooling_down(109).await.unwrap());
+
+        db.execute_script(
+            "INSERT INTO check_result_observations
+             (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+              exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+              duration_ms,job_id,cadence,output_tail,executor_id,verdict_platform,public_handle,selection)
+             VALUES('red','p','previous','tree','rust-tests','inputs','env',
+                    1,'failed',1,0,1,1,11,5,'main:p','main','','win','windows','h-red','full');
+             UPDATE main_incident_sources SET processed_at=1 WHERE event_key='observation:red';"
+        ).await.unwrap();
+        assert!(!cooling_down(109).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn a_deferred_lane_is_silent_releases_its_slot_and_keeps_covered_filing() {
         let root = tempfile::tempdir().unwrap();
         let (orch, db) = notifying_orchestrator(&root).await;
@@ -12114,6 +12267,7 @@ mod tests {
                 assert_eq!(dispatched, Vec::new(), "{reason:?}: covered");
                 Decision::Covered(row.id)
             }
+            LaneAttempt::CoolingDown => panic!("fixture has no cooldown"),
             LaneAttempt::Deferred => {
                 assert_eq!(dispatched, Vec::new(), "{reason:?}: deferred");
                 Decision::Deferred

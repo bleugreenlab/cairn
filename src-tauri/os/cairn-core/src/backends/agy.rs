@@ -1009,7 +1009,10 @@ pub async fn collect_agy_usage_snapshot(
     };
 
     let home = cairn_common::paths::agy_home();
-    if let Err(error) = cairn_models::session::agy::launch::prepare_legacy_home(&home) {
+    if let Err(error) = cairn_models::session::agy::launch::prepare_legacy_home(
+        &home,
+        cairn_common::paths::os_home_dir().as_deref(),
+    ) {
         return ProviderUsageSnapshot::error(AGY_BACKEND_KEY, AGY_USAGE_SOURCE, error, None);
     }
 
@@ -1087,7 +1090,10 @@ impl Orchestrator {
             .resolve_agy()
             .map_err(|error| error.to_string())?;
         let home = cairn_common::paths::agy_home();
-        cairn_models::session::agy::launch::prepare_legacy_home(&home)?;
+        cairn_models::session::agy::launch::prepare_legacy_home(
+            &home,
+            cairn_common::paths::os_home_dir().as_deref(),
+        )?;
         open_terminal_running(&sign_in_script(&agy, &home.to_string_lossy()))
     }
 }

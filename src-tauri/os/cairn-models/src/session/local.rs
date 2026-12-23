@@ -94,8 +94,12 @@ impl SessionHost for LocalSessionHost {
 
     #[cfg(not(windows))]
     fn prepare_agy(&self, home: &str, residence: &str) -> Result<(), SessionError> {
-        crate::session::agy::launch::prepare_legacy_dirs(Path::new(home), Path::new(residence))
-            .map_err(SessionError::Setup)
+        crate::session::agy::launch::prepare_legacy_dirs(
+            Path::new(home),
+            Path::new(residence),
+            cairn_common::paths::os_home_dir().as_deref(),
+        )
+        .map_err(SessionError::Setup)
     }
 
     fn prepare_isolated_agy(

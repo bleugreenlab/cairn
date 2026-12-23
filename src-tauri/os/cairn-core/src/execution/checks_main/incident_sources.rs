@@ -468,6 +468,101 @@ mod tests {
         fixture_with_notices(true).await
     }
 
+    #[tokio::test]
+    #[serial_test::serial(jj)]
+    async fn main_cadence_cooldown_does_not_dispatch_or_report_at_a_newer_tip() {
+        let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
+            return;
+        };
+        let (_temp, db, mut orch, repo) = fixture().await;
+        orch.jj_binary_path = bin.clone();
+        let previous = git(&repo, &["rev-parse", "HEAD"]);
+        db.execute(
+            "INSERT INTO check_result_observations
+             (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+              exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,duration_ms,
+              cadence,output_tail,executor_id,verdict_platform)
+             VALUES('old-pass','p',?1,'tree','rust-tests','old-inputs','env',0,'passed',1,0,1,1,?2,1,
+                    'main','','host','linux')",
+            params![previous.as_str(), now_ms()],
+        ).await.unwrap();
+        let path = repo.join(".cairn/config.yaml");
+        let yaml = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("cargo nextest run", "echo ok");
+        std::fs::write(&path, format!("{yaml}      minInterval: 2h\n")).unwrap();
+        git(&repo, &["add", ".cairn/config.yaml"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "declare cadence interval",
+            ],
+        );
+        let commit = git(&repo, &["rev-parse", "HEAD"]);
+        let jj = cairn_core_base::jj::environment(&bin, &orch.config_dir);
+        let repository =
+            cairn_core_base::jj::coordinate_repository(&jj, &orch.config_dir, &repo).unwrap();
+        let tip = Tip {
+            project_id: "p".into(),
+            project_key: "proj".into(),
+            repo_path: repo.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            repository,
+            governing_revision: ConfigRevision::InTreeCommit(commit.clone()),
+            commit,
+            cache_capture: None,
+        };
+        let lane = CadenceLane {
+            check: "rust-tests".into(),
+            platform: "linux".into(),
+            notify: "testing".into(),
+            verdict: LaneVerdict::Exit,
+        };
+        let reason = Trigger::Heartbeat.into();
+        let at = now_ms();
+        {
+            let mut slots = orch.main_cadence.lock().unwrap();
+            assert!(slots.offer(&lane, &tip, reason, at));
+            slots.bouts.armed("p", "testing", lane.key(), &tip.commit);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            run_lane(&orch, &tip, &lane, reason),
+        )
+        .await
+        .expect("a cooling lane does not wait for an executor");
+        {
+            let mut slots = orch.main_cadence.lock().unwrap();
+            assert!(slots.lane_finished("p", &lane, now_ms()).is_none());
+            assert!(slots.in_flight("p").is_none());
+            assert!(slots.outcomes("p").is_empty());
+            assert!(slots.due_bouts("p", now_ms()).is_empty());
+        }
+        assert!(dispatch_tests::take(&orch).is_empty());
+        assert_eq!(
+            db.query_all(
+                "SELECT commit_sha FROM check_result_observations",
+                (),
+                |r| r.text(0)
+            )
+            .await
+            .unwrap(),
+            vec![previous]
+        );
+        assert_eq!(
+            db.query_one("SELECT COUNT(*) FROM check_result_cache", (), |r| r.i64(0))
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
     async fn observed(db: &LocalDb, id: &str, commit: &str, tree: &str, failed: bool, at: i64) {
         let excerpt = failed.then_some("assertion failed: old red");
         observed_on(db, id, commit, tree, "host", excerpt, at).await;

@@ -51,8 +51,8 @@ impl CallbackStub {
 
     // WHY: agy hands its own environment to a stdio server, so a suite started inside a
     // Cairn run would reach that run's live callback unless these are emptied.
-    pub fn server_env(&self) -> BTreeMap<String, String> {
-        [
+    pub fn server_env(&self, residence: &std::path::Path) -> BTreeMap<String, String> {
+        let mut env: BTreeMap<_, _> = [
             ("CAIRN_CALLBACK_SOCKET", ""),
             (cairn_common::auth::CLIENT_KEY_FILE_ENV, ""),
             ("CAIRN_CALLBACK_URL", self.url.as_str()),
@@ -61,7 +61,12 @@ impl CallbackStub {
         ]
         .into_iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
-        .collect()
+        .collect();
+        env.insert(
+            "CAIRN_LOG_DIR".to_string(),
+            residence.join("mcp-logs").to_string_lossy().into_owned(),
+        );
+        env
     }
 
     pub fn run_output(&self) -> &str {
@@ -75,6 +80,72 @@ impl CallbackStub {
     pub fn last_result(&self) -> Option<String> {
         self.seen.lock().unwrap().results.last().cloned()
     }
+}
+
+#[test]
+#[ignore = "requires CAIRN_AGY_CONTRACT_CAIRN_BIN pointing to a built cairn-cmd"]
+fn mcp_child_logs_only_to_the_contract_residence() {
+    use std::process::{Command, Stdio};
+
+    let binary = std::env::var_os("CAIRN_AGY_CONTRACT_CAIRN_BIN").unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("cairn-home");
+    let residence = root.path().join("residence");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir(&residence).unwrap();
+    let marker = home.join("unchanged");
+    std::fs::write(&marker, "planted").unwrap();
+    let callback = CallbackStub::start().unwrap();
+    let mut child = Command::new(binary)
+        .arg("mcp")
+        .env_clear()
+        .env("HOME", &home)
+        .env("CAIRN_HOME", &home)
+        .env("CAIRN_RUN_ID", RUN_ID)
+        .envs(callback.server_env(&residence))
+        .current_dir(&residence)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": { "name": "agy-contract", "version": "1" }
+            }
+        })
+    )
+    .unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(reply["result"]["serverInfo"].is_object(), "{reply}");
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "planted");
+    assert!(std::fs::read_dir(residence.join("mcp-logs"))
+        .unwrap()
+        .any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("cairn-cmd.")));
 }
 
 fn serve(mut stream: TcpStream, seen: &Mutex<Seen>, run_output: &str) -> Result<(), String> {

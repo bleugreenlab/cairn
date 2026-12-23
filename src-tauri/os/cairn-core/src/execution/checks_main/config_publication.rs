@@ -580,6 +580,7 @@ mod tests {
                 panic!("a setupCommands edit reused the earlier answer {}", row.id)
             }
             LaneAttempt::Deferred => panic!("no operator drain was configured"),
+            LaneAttempt::CoolingDown => panic!("no cooldown was configured"),
             LaneAttempt::Verdict(verdict, attempted) => {
                 assert_eq!(attempted.inputs.as_deref(), Some(after.as_str()));
                 assert!(!verdict.is_complete() && verdict.row().is_none());
@@ -748,6 +749,7 @@ mod tests {
         let covering = |attempt: LaneAttempt| match attempt {
             LaneAttempt::Covered(row) => Some(row.id),
             LaneAttempt::Deferred => panic!("no operator drain was configured"),
+            LaneAttempt::CoolingDown => panic!("no cooldown was configured"),
             LaneAttempt::Verdict(verdict, attempted) => {
                 assert_eq!(attempted.inputs.as_deref(), Some(key.as_str()));
                 assert!(!verdict.is_complete() && verdict.row().is_none());

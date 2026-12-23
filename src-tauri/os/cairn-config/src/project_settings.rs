@@ -4539,6 +4539,29 @@ checks:
     }
 
     #[test]
+    fn main_cadence_min_interval_must_be_a_positive_duration() {
+        let config = "checks:\n  compile:\n    command: cargo check\n    when: main\n    \
+                      mainCadence:\n      platforms: [linux]\n      notify: testing\n";
+        for (value, expected) in [("", None), ("      minInterval: 2h\n", Some(7_200_000))] {
+            let (settings, _) = parse_project_settings(&format!("{config}{value}")).unwrap();
+            let cadence = settings.checks.unwrap()["compile"]
+                .main_cadence
+                .clone()
+                .unwrap();
+            assert_eq!(
+                cadence.min_interval.map(|interval| interval.as_millis()),
+                expected
+            );
+        }
+        for value in ["0h", "2", "-2h", "2w", "18446744073709551615d"] {
+            assert!(
+                parse_project_settings(&format!("{config}      minInterval: {value}\n")).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn main_impact_needs_a_main_cadence_inputs_to_add_to_and_valid_globs() {
         let check = "checks:\n  tests:\n    command: cargo test\n    impact: [src/**]\n    \
                      mainImpact: [docs/**]\n";

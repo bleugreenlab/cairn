@@ -229,6 +229,7 @@ struct ContractHost {
     tool_timeouts: BTreeMap<String, u64>,
     binary: PathBuf,
     signed_out: bool,
+    login_home: PathBuf,
     transcript: PathBuf,
     input: Arc<Mutex<Option<std::process::ChildStdin>>>,
 }
@@ -272,7 +273,7 @@ impl SessionHost for ContractHost {
             return launch::prepare_tools_listed_dir(Path::new(residence))
                 .map_err(SessionError::Setup);
         }
-        launch::prepare_legacy_dirs(Path::new(home), Path::new(residence))
+        prepare_live_residence(Path::new(home), Path::new(residence), &self.login_home)
             .map_err(SessionError::Setup)
     }
 
@@ -349,6 +350,75 @@ impl SessionHost for ContractHost {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn validate_keychain_link(home: &Path, login_home: &Path) -> Result<(), String> {
+    let link = home.join("Library/Keychains");
+    let expected = login_home.join("Library/Keychains");
+    let actual = std::fs::read_link(&link).map_err(|error| {
+        format!("Cannot read the keychain link at {link:?}; expected {expected:?}: {error}")
+    })?;
+    if actual != expected {
+        return Err(format!(
+            "{link:?} points to {actual:?}; expected {expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn prepare_live_residence(home: &Path, residence: &Path, login_home: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    validate_keychain_link(home, login_home)?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = (home, login_home);
+    launch::prepare_residence(residence)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_preparation_leaves_keychain_links_untouched() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("agy-home");
+    let login = root.path().join("login");
+    let expected = login.join("Library/Keychains");
+    let wrong = root.path().join("wrong");
+    let link = home.join("Library/Keychains");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+
+    for (target, accepted) in [
+        (Some(&wrong), false),
+        (Some(&expected), true),
+        (None, false),
+    ] {
+        if let Some(target) = target {
+            std::os::unix::fs::symlink(target, &link).unwrap();
+        }
+        let inode = std::fs::symlink_metadata(&link).ok().map(|meta| meta.ino());
+        let residence = tempfile::tempdir_in(root.path()).unwrap();
+        let result = prepare_live_residence(&home, residence.path(), &login);
+        if accepted {
+            result.unwrap();
+            assert!(residence.path().join(".git/HEAD").is_file());
+        } else {
+            let error = result.expect_err("a wrong or missing link must stop live preparation");
+            if let Some(target) = target {
+                assert!(error.contains(target.to_str().unwrap()), "{error}");
+            }
+            assert!(error.contains(expected.to_str().unwrap()), "{error}");
+            assert!(!residence.path().join(".git").exists());
+        }
+        assert_eq!(std::fs::read_link(&link).ok().as_ref(), target);
+        assert_eq!(
+            std::fs::symlink_metadata(&link).ok().map(|meta| meta.ino()),
+            inode
+        );
+        if target.is_some() {
+            std::fs::remove_file(&link).unwrap();
+        }
+    }
+}
+
 fn with_tool_timeouts(config: &[u8], timeouts: &BTreeMap<String, u64>) -> Result<Vec<u8>, String> {
     let mut config: Value = serde_json::from_slice(config).map_err(|e| e.to_string())?;
     for (server, seconds) in timeouts {
@@ -379,13 +449,16 @@ impl Contract {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
+        let home = AgyHome {
+            private: required("CAIRN_AGY_CONTRACT_HOME")?,
+            runner_home: required("CAIRN_AGY_CONTRACT_RUNNER_HOME")?,
+            cairn_home: required("CAIRN_AGY_CONTRACT_CAIRN_HOME")?,
+        };
+        #[cfg(target_os = "macos")]
+        validate_keychain_link(Path::new(&home.private), Path::new(&home.runner_home))?;
         Ok(Self {
             binary: managed_agy()?,
-            home: AgyHome {
-                private: required("CAIRN_AGY_CONTRACT_HOME")?,
-                runner_home: required("CAIRN_AGY_CONTRACT_RUNNER_HOME")?,
-                cairn_home: required("CAIRN_AGY_CONTRACT_CAIRN_HOME")?,
-            },
+            home,
             model: required("CAIRN_AGY_CONTRACT_MODEL")?,
             effort,
             callback: CallbackStub::start()?,
@@ -416,13 +489,21 @@ impl Contract {
         with_cairn: bool,
         extra: impl FnOnce(&Path) -> Result<Vec<McpServer>, String>,
     ) -> Result<Residence, String> {
-        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let dir = if with_cairn {
+            tempfile::Builder::new()
+                .prefix("mcp-residence-")
+                .disable_cleanup(true)
+                .tempdir_in(required(ROOT_ENV)?)
+        } else {
+            tempfile::tempdir()
+        }
+        .map_err(|error| error.to_string())?;
         let mut raw_servers = Vec::new();
         let mut launch_env = BTreeMap::new();
         if with_cairn {
             raw_servers.push(McpServer::cairn_stdio(
                 required("CAIRN_AGY_CONTRACT_CAIRN_BIN")?,
-                self.callback.server_env(),
+                self.callback.server_env(dir.path()),
             ));
             launch_env.insert("CAIRN_RUN_ID".to_string(), RUN_ID.to_string());
         }
@@ -523,6 +604,7 @@ impl Contract {
             input: Arc::clone(&input),
             binary: self.binary.clone(),
             signed_out: signed_out_home.is_some(),
+            login_home: PathBuf::from(&residence.home.runner_home),
             isolated: None,
             inherited_home: residence.inherited_home.clone(),
             tool_timeouts: residence.tool_timeouts.clone(),

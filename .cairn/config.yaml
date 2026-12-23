@@ -166,6 +166,34 @@ checks:
     - src-tauri/skip-manifest.toml
     - src-tauri/os/cairn-db/plan-audit-allowlist.toml
     - package.json
+  spec-mutation:
+    command: bun run spec-mutation
+    when: main
+    policy: advisory
+    mainCadence:
+      platforms:
+      - linux
+      notify: testing
+    executor:
+      requiredToolchains:
+      - bun
+      - rust
+    verdictPlatforms:
+    - linux
+    timeout: 5400
+    scope: rust:verification-specs
+    impact:
+    - .cairn/config.yaml
+    - package.json
+    - rust-toolchain.toml
+    - src-tauri/verification-specs/**
+    - scripts/spec-mutation.ts
+    - scripts/lib/cache-home.ts
+    - scripts/lib/deterministic-tar.ts
+    - scripts/lib/pinned-tools.ts
+    - scripts/lib/pinned-download.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/spec-mutation.ts
   codex-contract:
     command: bun run codex:contract
     when: main
@@ -1091,6 +1119,7 @@ checks:
       platforms:
       - linux
       notify: testing
+      minInterval: 2h
     impact:
     - examples/llm-host/**
     # The check builds the whole public mirror, so any published crate or any

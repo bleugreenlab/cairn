@@ -1,22 +1,4 @@
-pub fn parse_duration_ms(value: &str) -> Result<u64, String> {
-    let unit_start = value
-        .find(|c: char| !c.is_ascii_digit())
-        .ok_or("duration needs ms, s, m, h, or d")?;
-    let amount: u64 = value[..unit_start]
-        .parse()
-        .map_err(|_| "invalid duration")?;
-    let multiplier = match &value[unit_start..] {
-        "ms" => 1,
-        "s" => 1_000,
-        "m" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        _ => return Err("duration needs ms, s, m, h, or d".into()),
-    };
-    amount
-        .checked_mul(multiplier)
-        .ok_or_else(|| "duration too large".into())
-}
+pub use cairn_domain::parse_duration_ms;
 
 pub fn human_duration(ms: u64) -> String {
     let seconds = ms / 1_000;

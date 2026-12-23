@@ -2090,10 +2090,18 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         &repo,
         &[(
             ".cairn/config.yaml",
-            "checks:\n  unit:\n    command: echo ok\n    when: review\n",
+            if consumer == super::super::CheckConsumer::Requested {
+                "checks:\n  unit:\n    command: echo ok\n    when: main\n    mainCadence: {platforms: [linux], notify: testing, minInterval: 2h}\n"
+            } else {
+                "checks:\n  unit:\n    command: echo ok\n    when: review\n"
+            },
         )],
         "declare unit",
     );
+    let previous = cairn_core_base::jj::tests::git_stdout(&repo, &["rev-parse", "HEAD"]);
+    if consumer == super::super::CheckConsumer::Requested {
+        commit(&repo, &[("new.txt", "new head")], "advance main");
+    }
     crate::stack_headroom::within_budget("check request end to end", move || async move {
         let config_dir = home.path().to_path_buf();
         let local = Arc::new(
@@ -2129,6 +2137,20 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
             .build()
         };
 
+        if consumer == super::super::CheckConsumer::Requested {
+            let now = chrono::Utc::now().timestamp_millis();
+            local
+                .execute_script(format!(
+                    "INSERT INTO check_result_observations
+                 (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
+                  exit_code,verdict,complete,reusable,parser_version,result_schema_version,ran_at,
+                  duration_ms,job_id,cadence,output_tail,verdict_platform,selection)
+                 VALUES('previous-pass','p','{previous}','tree','unit','inputs','env',
+                        0,'passed',1,0,1,1,{now},5,'main:p','main','','linux','full');"
+                ))
+                .await
+                .unwrap();
+        }
         let first = runner("search-1");
         let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
         let first_generation = first.fleet.attach_announced_executor(sender);
@@ -2381,7 +2403,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         assert_eq!(recorded.commit_sha, queued.commit_sha, "the same commit");
         let observation = recorded.observation_id.clone().expect("its observation");
         assert_eq!(
-            count("SELECT COUNT(*) FROM check_result_observations WHERE check_name='unit'").await,
+            count("SELECT COUNT(*) FROM check_result_observations WHERE check_name='unit' AND id <> 'previous-pass'").await,
             1,
             "recorded once"
         );

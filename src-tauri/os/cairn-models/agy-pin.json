@@ -1,12 +1,12 @@
 {
   "integration": 4,
-  "version": "1.6.2",
-  "reason": "Upstream stable patch bump from 1.6.1, under integration 4: Google stopped publishing the musl Linux archives, so agy's targets drop them; merges only by review, after agy-pin passes and agy-contract passes on the operator's signed-in Mac.",
+  "version": "1.6.3",
+  "reason": "Upstream stable bump from 1.6.2 with integration 4 unchanged; merges only by review after managed-pins passes on Linux and macOS and the live agy contract passes on the operator's signed-in Mac.",
   "skip": [],
   "packages": {
-    "mac_arm64": { "sha256": "4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a", "size": 112908520 },
-    "mac_x64": { "sha256": "a721cb3281d1e503a5e176f2ad6747f163e4a9c89b2293fcc5b2105f1967c2e3", "size": 121280334 },
-    "linux_arm64": { "sha256": "857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69", "size": 121331161 },
-    "linux_x64": { "sha256": "5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a", "size": 132330982 }
+    "mac_arm64": { "sha256": "fd90cfb16d0d9b8a5c30941f87bbcab8abe88435bc020593df910b56254d785e", "size": 113038671 },
+    "mac_x64": { "sha256": "15081ec762ded9a3557a212fe5940aed6ebe2324d3f1b3a8c4a1adcb5de00f64", "size": 121424069 },
+    "linux_arm64": { "sha256": "5706f8bdf8214035790e93fd4c334a330c139fe1b1812ec56eb41c0d322e6fac", "size": 121466545 },
+    "linux_x64": { "sha256": "1896de6a1430d1d3d2441dacba76750fa1c525186acb7bdba4fd1a17d727417d", "size": 132483178 }
   }
 }

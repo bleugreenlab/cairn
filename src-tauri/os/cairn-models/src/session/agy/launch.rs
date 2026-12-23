@@ -257,7 +257,7 @@ pub use cairn_common::paths::resolve_agy_profile_home as resolve_isolated_home;
 #[cfg(unix)]
 use cairn_common::paths::validate_agy_profile_dir as validate_private_dir;
 
-pub fn prepare_legacy_home(home: &Path) -> Result<(), String> {
+pub fn prepare_legacy_home(home: &Path, _login_home: Option<&Path>) -> Result<(), String> {
     std::fs::create_dir_all(home)
         .map_err(|error| format!("Could not create Antigravity's home {home:?}: {error}"))?;
     #[cfg(unix)]
@@ -268,7 +268,7 @@ pub fn prepare_legacy_home(home: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let os_home = cairn_common::paths::os_home_dir().ok_or_else(|| {
+        let os_home = _login_home.ok_or_else(|| {
             "Cairn could not determine this machine's home directory, whose login keychain Antigravity saves its sign-in to".to_string()
         })?;
         link_login_keychains(home, &os_home.join("Library").join("Keychains"))?;
@@ -284,6 +284,12 @@ pub fn link_login_keychains(home: &Path, keychains: &Path) -> Result<(), String>
     let library = home.join("Library");
     std::fs::create_dir_all(&library)
         .map_err(|error| format!("Could not create {library:?}: {error}"))?;
+    let library_lock = std::fs::File::open(&library)
+        .map_err(|error| format!("Could not open {library:?}: {error}"))?;
+    // WHY: macOS readlink can fail during a concurrent rename, even with atomic replacement.
+    library_lock
+        .lock()
+        .map_err(|error| format!("Could not lock {library:?}: {error}"))?;
     let link = library.join("Keychains");
     match std::fs::symlink_metadata(&link) {
         Ok(meta) if meta.file_type().is_symlink() => {
@@ -292,8 +298,13 @@ pub fn link_login_keychains(home: &Path, keychains: &Path) -> Result<(), String>
             if current == keychains {
                 return Ok(());
             }
-            std::fs::remove_file(&link)
+            let staged = tempfile::tempdir_in(&library)
+                .map_err(|error| format!("Could not stage a replacement for {link:?}: {error}"))?;
+            let replacement = staged.path().join("Keychains");
+            std::os::unix::fs::symlink(keychains, &replacement)
+                .and_then(|()| std::fs::rename(&replacement, &link))
                 .map_err(|error| format!("Could not replace the link {link:?}: {error}"))?;
+            return Ok(());
         }
         Ok(_) => {
             return Err(format!(
@@ -303,13 +314,26 @@ pub fn link_login_keychains(home: &Path, keychains: &Path) -> Result<(), String>
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("Could not inspect {link:?}: {error}")),
     }
-    std::os::unix::fs::symlink(keychains, &link).map_err(|error| {
-        format!("Could not link {link:?} to the login keychains at {keychains:?}: {error}")
-    })
+    match std::os::unix::fs::symlink(keychains, &link) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && std::fs::read_link(&link).is_ok_and(|current| current == keychains) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "Could not link {link:?} to the login keychains at {keychains:?}: {error}"
+        )),
+    }
 }
 
-pub fn prepare_legacy_dirs(home: &Path, residence: &Path) -> Result<(), String> {
-    prepare_legacy_home(home)?;
+pub fn prepare_legacy_dirs(
+    home: &Path,
+    residence: &Path,
+    login_home: Option<&Path>,
+) -> Result<(), String> {
+    prepare_legacy_home(home, login_home)?;
     prepare_residence(residence)
 }
 
@@ -590,7 +614,7 @@ mod tests {
         std::fs::write(tools_listed.join("earlier-cairn"), "").unwrap();
 
         for _ in 0..2 {
-            prepare_legacy_dirs(&home, &residence).unwrap();
+            prepare_legacy_dirs(&home, &residence, Some(root.path())).unwrap();
             let mode = std::fs::metadata(&home).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
             let mode = std::fs::metadata(&tools_listed)
@@ -658,16 +682,50 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn prepared_home_links_the_os_homes_keychains() {
+    fn prepared_home_links_the_explicit_login_home() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("agy-home");
-        prepare_legacy_home(&home).unwrap();
-        let expected = cairn_common::paths::os_home_dir()
-            .unwrap()
-            .join("Library/Keychains");
+        let login_home = root.path().join("login");
+        assert_ne!(
+            cairn_common::paths::os_home_dir().as_deref(),
+            Some(login_home.as_path())
+        );
+        prepare_legacy_home(&home, Some(&login_home)).unwrap();
         assert_eq!(
             std::fs::read_link(home.join("Library/Keychains")).unwrap(),
-            expected
+            login_home.join("Library/Keychains")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn concurrent_legacy_home_repairs_keep_the_link_present() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("agy-home");
+        let library = home.join("Library");
+        let link = library.join("Keychains");
+        let target = root.path().join("login/Library/Keychains");
+        std::fs::create_dir_all(&library).unwrap();
+        std::os::unix::fs::symlink(root.path().join("wrong"), &link).unwrap();
+        let barrier = std::sync::Barrier::new(17);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        link_login_keychains(&home, &target).unwrap();
+                    })
+                })
+                .collect();
+            barrier.wait();
+            while workers.iter().any(|worker| !worker.is_finished()) {
+                assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        assert_eq!(std::fs::read_link(link).unwrap(), target);
+        assert_eq!(std::fs::read_dir(library).unwrap().count(), 1);
     }
 }
