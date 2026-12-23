@@ -777,27 +777,28 @@ impl Orchestrator {
             project_id: project_id.map(str::to_string),
         })?;
         let models = self.effective_models(project_id)?;
+        let reference = cairn_config::allotment::model_ref(pin);
+        crate::backends::agy::refuse_off_provider(pin.backend.as_str(), Some(pin.model.as_str()))?;
+        let provider = catalog
+            .provider(pin.backend.as_str())
+            .ok_or_else(|| format!("No installed provider serves pinned {reference}"))?;
+        provider
+            .admit(pin.model.as_str(), VerbKind::Session)
+            .map_err(|error| error.to_string())?;
         if let Some(block) = self.catalog_integration_block(&catalog, pin) {
             return Err(SelectionRefusal::NoSupply(block));
         }
-        let reference = cairn_config::allotment::model_ref(pin);
-        if let Some(provider) = catalog
-            .providers
-            .iter()
-            .find(|provider| provider.installed && provider.descriptor.key == pin.backend.as_str())
-        {
-            let shortfall = self.with_supply(project_id, |supply| {
-                cairn_models::supply::supply_for(provider, pin.model.as_str(), &supply).err()
-            });
-            if let Some(why) = shortfall.filter(|why| why.supply) {
-                return Err(SelectionRefusal::NoSupply(
-                    cairn_models::supply::CapacityRefusal::of(
-                        &reference,
-                        format!("pinned {reference} cannot run now: {why}"),
-                        &why,
-                    ),
-                ));
-            }
+        let shortfall = self.with_supply(project_id, |supply| {
+            cairn_models::supply::supply_for(provider, pin.model.as_str(), &supply).err()
+        });
+        if let Some(why) = shortfall.filter(|why| why.supply) {
+            return Err(SelectionRefusal::NoSupply(
+                cairn_models::supply::CapacityRefusal::of(
+                    &reference,
+                    format!("pinned {reference} cannot run now: {why}"),
+                    &why,
+                ),
+            ));
         }
         let mut record = crate::execution::model_selection::pinned(&models, &catalog, pin);
         record.subject = subject;

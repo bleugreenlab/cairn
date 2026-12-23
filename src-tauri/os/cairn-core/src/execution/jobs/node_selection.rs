@@ -14,11 +14,7 @@ pub(super) fn select_job_model(
 ) -> Result<(), SelectionRefusal> {
     match choose_job_model(orch, owning_db, job)? {
         None => {}
-        Some(Choice::Pinned(record)) => {
-            log::info!("[select] job {}: {}", job.id, record.provenance);
-            orch.store_job_selection(&job.id, &record)?;
-        }
-        Some(Choice::Selected(record)) => {
+        Some(Choice::Pinned(record) | Choice::Selected(record)) => {
             log::info!("[select] job {}: {}", job.id, record.provenance);
             store_node_model(owning_db, &job.id, &record)?;
         }
@@ -96,10 +92,29 @@ fn choose_job_model(
         job_id: Some(job.id.clone()),
     };
 
-    if let Some(pin) = pinned(
-        job.model.as_deref(),
-        agent.and_then(|agent| agent.selection.as_ref()),
-    ) {
+    let delegated = match (&job.execution_id, &job.recipe_node_id) {
+        (Some(execution), Some(node)) => {
+            let execution = execution.clone();
+            let node = node.clone();
+            let db = owning_db.clone();
+            run_db(async move {
+                db.read(move |conn| {
+                    let execution = execution.clone();
+                    let node = node.clone();
+                    Box::pin(async move {
+                        cairn_workflow::delegated_packets::find_by_node(conn, &execution, &node)
+                            .await
+                    })
+                })
+                .await
+                .map_err(|error| db_error("Failed to read the delegated task", error))
+            })?
+        }
+        _ => None,
+    };
+    let agent_pin = agent.and_then(|agent| agent.selection_for_node(delegated.as_ref()));
+    let pin = resolve_pin(orch, &job.project_id, job.model.as_deref(), agent_pin)?;
+    if let Some(pin) = pin {
         return orch
             .pinned_selection(Some(&job.project_id), &pin, subject)
             .map(|record| Some(Choice::Pinned(record)));
@@ -119,19 +134,24 @@ fn choose_job_model(
     }
 }
 
-pub(crate) fn pinned(
+pub(crate) fn resolve_pin(
+    orch: &Orchestrator,
+    project_id: &str,
     job_model: Option<&str>,
     agent: Option<&ModelSelection>,
-) -> Option<ModelSelection> {
+) -> Result<Option<ModelSelection>, String> {
     match (job_model, agent) {
         (Some(model), Some(selection)) if selection.model.as_str() == model => {
-            Some(selection.clone())
+            Ok(Some(selection.clone()))
         }
-        (Some(model), _) => Some(ModelSelection::new(
-            crate::backends::resolved_backend_for_model(model),
-            Model::new(model),
-        )),
-        (None, selection) => selection.cloned(),
+        (Some(model), _) => crate::execution::provider_change::resolve_model_edit(
+            orch,
+            Some(project_id),
+            None,
+            model,
+        )
+        .map(Some),
+        (None, selection) => Ok(selection.cloned()),
     }
 }
 
@@ -599,6 +619,186 @@ pub(super) mod tests {
                 error: None,
             });
         }
+    }
+
+    #[tokio::test]
+    async fn spawned_tasks_select_independently_of_the_shared_agent_snapshot() {
+        use crate::execution::delegation::{
+            runtime::spawn::{
+                spawn_task_packets_within,
+                unstarted_child_testing::{explore_payload, parent_fixture},
+            },
+            SpawnTaskPacketsInput,
+        };
+        use std::time::Duration;
+
+        let (orch, _) = parent_fixture("delegated-task-models.db").await;
+        serve_claude_and_codex(&orch, codex_on_top());
+        std::fs::write(
+            orch.config_dir.join("agents/explore.md"),
+            "---\nname: Explore\ndescription: Reads code\nmodels: [lg]\n---\nExplore the code.\n",
+        )
+        .unwrap();
+        let db = &orch.db.local;
+        db.execute_script(
+            "INSERT INTO threads (id, project_id, name, status, created_at, updated_at)
+               VALUES ('t', 'p', 'general', 'active', 1, 1);
+             UPDATE jobs SET thread_id='t', issue_id=NULL WHERE id='j-parent';
+             UPDATE runs SET issue_id=NULL WHERE id='run-parent';
+             UPDATE executions SET issue_id=NULL WHERE id='e';",
+        )
+        .await
+        .unwrap();
+        let agent = serde_json::json!({
+            "id": "explore", "name": "Explore", "description": "Reads code",
+            "prompt": "Explore the code.", "tools": [], "models": ["lg"],
+            "selection": {"backend": "claude", "model": "gemini-4-neon"}
+        });
+        db.execute(
+            "UPDATE executions SET snapshot=json_set(snapshot, '$.agents.explore', json(?1))
+             WHERE id='e'",
+            params![agent.to_string()],
+        )
+        .await
+        .unwrap();
+
+        let mut opus = explore_payload("opus task");
+        opus.models = Some(serde_json::from_value(serde_json::json!(["claude/opus"])).unwrap());
+        let mut terra = explore_payload("terra task");
+        terra.models =
+            Some(serde_json::from_value(serde_json::json!(["codex/gpt-5.6-terra"])).unwrap());
+        let mut fork = explore_payload("edited pin fork");
+        fork.session = crate::execution::delegation::DelegatedTaskSessionMode::Fork;
+        let tasks = [
+            (opus, "claude/opus", false),
+            (terra, "codex/gpt-5.6-terra", false),
+            (explore_payload("default task"), "codex/gpt-5.6-sol", false),
+            (fork, "claude/sonnet", true),
+        ];
+        for (payload, expected, edited) in tasks {
+            if edited {
+                db.execute(
+                    "UPDATE executions SET snapshot=json_set(snapshot,
+                        '$.agents.explore.selection.model', 'sonnet',
+                        '$.agents.explore.editedKeys', json('[\"selection\"]'))
+                     WHERE id='e'",
+                    (),
+                )
+                .await
+                .unwrap();
+            }
+            let outcome = spawn_task_packets_within(
+                &orch,
+                SpawnTaskPacketsInput {
+                    run_id: Some("run-parent"),
+                    cwd: "/tmp",
+                    payloads: &[payload],
+                    parent_tool_use_id: None,
+                    background: true,
+                    model_facing: true,
+                },
+                Duration::from_millis(200),
+            )
+            .await;
+            assert!(outcome.refused.is_empty(), "{:?}", outcome.refused);
+            let child = &outcome.spawned[0].job_id;
+            let pending = job(db, child);
+            assert_eq!(pending.execution_id.as_deref(), Some("e"));
+            assert_eq!(pending.thread_id.as_deref(), Some("t"));
+            assert_eq!(pending.model.as_deref(), edited.then_some("sonnet"));
+            let preview = crate::execution::launch_preview::preview_execution(&orch, db, "e", "p")
+                .await
+                .unwrap();
+            let step = preview
+                .iter()
+                .find(|step| Some(step.node_id.as_str()) == pending.recipe_node_id.as_deref())
+                .unwrap();
+            assert_eq!(step.model().as_deref(), Some(expected), "{}", step.line());
+            assert_eq!(
+                model_ref(&launch(&orch, db, child).unwrap().chosen),
+                expected
+            );
+            let (provider, model) = expected.split_once('/').unwrap();
+            let launched = job(db, child);
+            assert_eq!(launched.model.as_deref(), Some(model));
+            let backend = db
+                .query_opt_text(
+                    "SELECT backend FROM sessions WHERE id=?1",
+                    params![launched.current_session_id.unwrap()],
+                )
+                .await
+                .unwrap();
+            assert_eq!(backend.as_deref(), Some(provider));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bare_job_model_without_a_catalog_offer_does_not_become_a_claude_pin() {
+        let (orch, db, _repo) = execution(two_makers(), &[("build-1", None, None)]).await;
+        db.execute(
+            "UPDATE jobs SET model='gemini-4-neon' WHERE id='build-1'",
+            (),
+        )
+        .await
+        .unwrap();
+        let error = launch(&orch, &db, "build-1").unwrap_err();
+        assert!(error.contains("gemini-4-neon"), "{error}");
+        assert!(orch.job_selection("build-1").unwrap().is_none());
+        let invalid = ModelSelection::new("claude", Model::new("gemini-4-neon"));
+        assert!(orch
+            .pinned_selection(Some("p"), &invalid, Default::default())
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_new_thread_keeps_its_explicit_provider_for_a_shared_model_name() {
+        let (orch, db, _repo) = execution(two_makers(), &[]).await;
+        let agents = orch.config_dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("thread.md"),
+            "---\nname: Thread\ndescription: Holds the topic\n---\nHold the topic.\n",
+        )
+        .unwrap();
+        orch.seed_model_catalog_for_test(ProviderModelCatalog {
+            backend: "codex".into(),
+            models: vec![chat("opus")],
+            options: Vec::new(),
+            refreshed_at: Some(1),
+            error: None,
+        });
+        assert!(crate::execution::provider_change::resolve_model_edit(
+            &orch,
+            Some("p"),
+            None,
+            "opus"
+        )
+        .is_err());
+        let selected = ModelSelection::new("claude", Model::new("opus"));
+        let thread = crate::threads::crud::create_with_admission(
+            &orch,
+            &db,
+            crate::models::CreateThread {
+                project_id: "p".into(),
+                name: Some("model-choice".into()),
+                jurisdiction: Some("Model selection".into()),
+                definition: None,
+                model: Some(selected.clone()),
+                parent_thread_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let id = crate::threads::ensure_thread_session(&db, &thread.id)
+            .await
+            .unwrap();
+        assert_eq!(launch(&orch, &db, &id).unwrap().chosen, selected);
+
+        let agy = ModelSelection::new("agy", Model::new("gemini-4-neon"));
+        assert_eq!(
+            resolve_pin(&orch, "p", Some("gemini-4-neon"), Some(&agy)).unwrap(),
+            Some(agy)
+        );
     }
 
     type NodeSpec<'a> = (&'a str, Option<&'a [&'a str]>, Option<&'a str>);

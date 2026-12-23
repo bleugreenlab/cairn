@@ -1408,12 +1408,6 @@ mod tests {
                 super::super::effective_backend_name(Some(&selected), Some(slug)).as_deref(),
                 Some(AGY_BACKEND_KEY)
             );
-            assert_eq!(
-                crate::execution::jobs::node_selection::pinned(Some(slug), Some(&selected))
-                    .unwrap()
-                    .backend,
-                AGY_BACKEND_KEY
-            );
             assert!(refuse_off_provider(AGY_BACKEND_KEY, Some(slug)).is_ok());
 
             let inferred = super::super::effective_backend_name(None, Some(slug)).unwrap();

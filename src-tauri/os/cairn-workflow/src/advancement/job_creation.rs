@@ -243,13 +243,13 @@ async fn insert_job_for_node_conn(
     snapshot: &ExecutionSnapshot,
 ) -> DbResult<Job> {
     let job_id = ids::mint_child(execution_id);
-    let model_str = agent_config_id
-        .and_then(|id| snapshot.agents.get(id))
-        .and_then(|agent| agent.selection.as_ref())
-        .map(|selection| selection.model.to_string());
     let delegated_packet =
         crate::delegated_packets::find_by_node(conn, execution_id, &node.id).await?;
     let delegated_packet = delegated_packet.as_ref();
+    let pin = agent_config_id
+        .and_then(|id| snapshot.agents.get(id))
+        .and_then(|agent| agent.selection_for_node(delegated_packet));
+    let model_str = pin.map(|selection| selection.model.to_string());
     let requested_forked_session = delegated_packet
         .map(|packet| packet.session.mode == DelegatedSessionMode::Fork)
         .unwrap_or(false);
@@ -270,7 +270,7 @@ async fn insert_job_for_node_conn(
         }
         None => None,
     };
-    let child_backend = backend_for_job_session(snapshot, agent_config_id, model_str.as_deref());
+    let child_backend = pin.map_or("claude", |selection| selection.backend.as_str());
     let create_forked_session = match (&parent_session, model_str.is_some()) {
         (Some((_, parent_backend)), true) => *parent_backend == child_backend,
         (Some(_), false) => true,
@@ -417,7 +417,7 @@ async fn insert_job_for_node_conn(
             conn,
             &session_id,
             Some(&job_id),
-            &child_backend,
+            child_backend,
             None,
             1,
             now,
@@ -482,19 +482,6 @@ async fn default_branch_for_project(
                 "could not resolve the default branch of project {project_id}: {error}"
             ))
         })
-}
-
-fn backend_for_job_session(
-    snapshot: &ExecutionSnapshot,
-    agent_config_id: Option<&str>,
-    model: Option<&str>,
-) -> String {
-    let agent = agent_config_id.and_then(|id| snapshot.agents.get(id));
-    cairn_config::providers::effective_backend_name(
-        agent.and_then(|agent| agent.selection.as_ref()),
-        model,
-    )
-    .unwrap_or_else(|| "claude".to_string())
 }
 
 async fn load_session_backend_sequence_conn(
