@@ -120,9 +120,10 @@ pub fn run_work_window(payload: &serde_json::Value) -> Duration {
 }
 
 pub fn host_answer_bound(request: &CallbackRequest) -> HostAnswerBound {
+    let payload = crate::call_shape::shaped(&request.tool, &request.payload);
     match request.tool.as_str() {
-        "run" => HostAnswerBound::Bounded(add(run_work_window(&request.payload), ANSWER_RESERVE)),
-        "write" if change_has_blocking_append(&request.payload) => HostAnswerBound::Unbounded,
+        "run" => HostAnswerBound::Bounded(add(run_work_window(&payload), ANSWER_RESERVE)),
+        "write" if change_has_blocking_append(&payload) => HostAnswerBound::Unbounded,
         _ => HostAnswerBound::Bounded(DEFAULT_HOST_BOUND),
     }
 }
@@ -198,6 +199,15 @@ mod tests {
                 }]
             }),
         )
+    }
+
+    #[test]
+    fn a_stringified_call_is_bounded_as_the_call_it_holds() {
+        let plain = blocking_append("questions");
+        let items = plain.payload["changes"].to_string();
+        let stringified = callback_request("write", serde_json::json!({ "changes": items }));
+        assert_eq!(host_answer_bound(&plain), HostAnswerBound::Unbounded);
+        assert_eq!(host_answer_bound(&stringified), HostAnswerBound::Unbounded);
     }
 
     fn sample_requests() -> Vec<CallbackRequest> {

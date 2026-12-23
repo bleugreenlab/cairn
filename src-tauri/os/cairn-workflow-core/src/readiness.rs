@@ -181,6 +181,26 @@ pub struct Candidate {
     pub failed_source: bool,
 }
 
+pub fn never_fails(kind: &str) -> bool {
+    kind == "trigger"
+}
+
+fn propagates_failure(edge: &EdgeView<'_>) -> bool {
+    edge.edge_type == "control" && edge.target_handle != "continue"
+}
+
+pub fn can_inherit_failure<'a>(
+    target: &str,
+    edges: &[EdgeView<'a>],
+    node: impl Fn(&str) -> Option<NodeView<'a>>,
+) -> bool {
+    edges.iter().any(|edge| {
+        edge.target == target
+            && propagates_failure(edge)
+            && node(edge.source).is_some_and(|source| !never_fails(source.kind))
+    })
+}
+
 pub fn propagation_candidates<'a>(
     edges: &[EdgeView<'a>],
     failed: &HashSet<String>,
@@ -190,11 +210,7 @@ pub fn propagation_candidates<'a>(
     edges
         .iter()
         .enumerate()
-        .filter(|(_, edge)| {
-            edge.edge_type == "control"
-                && edge.target_handle != "continue"
-                && !protected.contains(edge.target)
-        })
+        .filter(|(_, edge)| propagates_failure(edge) && !protected.contains(edge.target))
         .map(|(index, edge)| Candidate {
             index,
             failed_source: failed.contains(edge.source)

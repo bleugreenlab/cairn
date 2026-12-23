@@ -102,6 +102,72 @@ pub async fn preview_artifact_change(
     )
 }
 
+pub struct ArtifactPlace<'a> {
+    pub project: &'a str,
+    pub number: i32,
+    pub exec_seq: i32,
+    pub node: &'a str,
+    pub task: Option<&'a str>,
+    pub name: Option<&'a str>,
+}
+
+pub async fn missing_payload_refusal(
+    orch: &Orchestrator,
+    place: ArtifactPlace<'_>,
+    target: &str,
+    is_patch: bool,
+) -> String {
+    let db = orch.db.for_project(place.project).await;
+    let job =
+        cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id_for_read(
+            &db,
+            place.project,
+            place.number,
+            place.exec_seq,
+            place.node,
+            place.task,
+        )
+        .await;
+    let fields = match job {
+        Ok(job_id) => {
+            let contract = resolve_artifact_contract(orch, &job_id, place.task, place.name).await;
+            cairn_core::artifacts::writes::artifact_fields(
+                orch,
+                contract.validation_schema.as_ref(),
+            )
+        }
+        Err(_) => Vec::new(),
+    };
+    missing_payload_text(&fields, target, is_patch)
+}
+
+fn missing_payload_text(fields: &[(String, bool)], target: &str, is_patch: bool) -> String {
+    let mode = if is_patch { "patch" } else { "create" };
+    let named = if fields.is_empty() {
+        format!("Read `{target}?affordance=full` for its keys.")
+    } else {
+        let listed: Vec<String> = fields
+            .iter()
+            .map(|(key, required)| match required {
+                true => format!("`{key}` (required)"),
+                false => format!("`{key}`"),
+            })
+            .collect();
+        format!("This artifact's fields are {}.", listed.join(", "))
+    };
+    let example = fields
+        .first()
+        .map_or("...".to_string(), |(key, _)| format!("{key}: ..."));
+    let edits = if is_patch {
+        " To edit text inside one field, send payload:{field, old_string, new_string}."
+    } else {
+        ""
+    };
+    format!(
+        "mode={mode} needs a `payload` object, and this item has none. {named} Send {{target, mode:\"{mode}\", payload:{{{example}}}}}.{edits}"
+    )
+}
+
 pub struct ArtifactWritten {
     pub summary: String,
     pub version: i32,

@@ -650,6 +650,32 @@ pub fn enforce_artifact_schema(
     validate_against_schema(&schema_value, effective_payload)
 }
 
+pub fn artifact_fields(
+    orch: &Orchestrator,
+    schema: Option<&crate::models::OutputSchema>,
+) -> Vec<(String, bool)> {
+    let Some(schema) = schema.and_then(|schema| {
+        crate::output_schemas::resolve_output_schema(orch.schema_dir.as_deref(), schema).ok()
+    }) else {
+        return Vec::new();
+    };
+    let required = |key: &str| {
+        schema
+            .get("required")
+            .and_then(|value| value.as_array())
+            .is_some_and(|keys| keys.iter().any(|required| required == key))
+    };
+    let mut fields: Vec<(String, bool)> = schema
+        .get("properties")
+        .and_then(|value| value.as_object())
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| (key.clone(), required(key)))
+        .collect();
+    fields.sort_by_key(|(_, required)| !required);
+    fields
+}
+
 pub fn drop_inherited_undeclared_keys(
     schema: &serde_json::Value,
     submitted_fields: Option<&serde_json::Map<String, serde_json::Value>>,

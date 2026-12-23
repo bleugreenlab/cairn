@@ -263,6 +263,7 @@ impl SearchItem {
 
 pub fn parse_search_call(input: &Value) -> Result<Vec<Result<SearchItem, String>>, String> {
     const NEEDS_ITEMS: &str = "search requires a non-empty `items` array, e.g. {\"items\":[{\"query\":\"merge queue ejection\"}]}";
+    let input = crate::call_shape::shaped("search", input);
     match input.get("items") {
         Some(Value::Array(items)) if !items.is_empty() => {
             Ok(items.iter().map(parse_search_item).collect())

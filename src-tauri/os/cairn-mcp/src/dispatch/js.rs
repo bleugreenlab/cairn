@@ -469,6 +469,8 @@ async fn execute_js_binding(
         Binding::Run | Binding::Write | Binding::WaitFor => {
             let (tool, payload) = mutation_payload(binding, args)?;
             let child = js_child_request(parent, tool, payload)?;
+            let (in_shape, notes) = super::in_call_shape(&child);
+            let child = in_shape.unwrap_or(child);
             let checked = admit_js_child(orch, &child).await?;
             if binding == Binding::Write {
                 let report = crate::handlers::write::handle_inline_child_write(
@@ -477,6 +479,7 @@ async fn execute_js_binding(
                     deadline.into_std(),
                 )
                 .await;
+                let report = crate::handlers::write::attach_adjustments(report, &notes);
                 let outcome = calls::outcome_of(Verb::Write, &report);
                 if outcome.is_some_and(|(_, items)| {
                     items
@@ -502,6 +505,7 @@ async fn execute_js_binding(
                     orch,
                     checked.request(),
                     InlineChild::new(deadline),
+                    notes,
                 )
                 .await
                 {

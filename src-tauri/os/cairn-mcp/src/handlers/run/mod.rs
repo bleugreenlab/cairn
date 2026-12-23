@@ -1649,8 +1649,27 @@ async fn refuse_retired_surface_targets(
 }
 
 pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> String {
+    handle_shaped_run(orch, request, Vec::new()).await
+}
+
+fn after_notes(
+    notes: Vec<cairn_common::call_shape::Note>,
+    adjustments: Vec<cairn_common::adjustment::Adjustment>,
+) -> Vec<cairn_common::adjustment::Adjustment> {
+    notes
+        .into_iter()
+        .map(|(_, note)| note)
+        .chain(adjustments)
+        .collect()
+}
+
+pub(crate) async fn handle_shaped_run(
+    orch: &Orchestrator,
+    request: &McpCallbackRequest,
+    notes: Vec<cairn_common::call_shape::Note>,
+) -> String {
     let (payload, mut adjustments) = match normalize_run_payload(orch, &request.payload) {
-        Ok(normalized) => normalized,
+        Ok((payload, adjustments)) => (payload, after_notes(notes, adjustments)),
         Err(error) => return run_input_refusal(error),
     };
     let mut normalized = request.clone();
@@ -1977,9 +1996,10 @@ pub async fn handle_inline_child_run(
     orch: &Orchestrator,
     child: &McpCallbackRequest,
     inline: InlineChild,
+    notes: Vec<cairn_common::call_shape::Note>,
 ) -> InlineChildRun {
     let (payload, mut adjustments) = match normalize_run_payload(orch, &child.payload) {
-        Ok(normalized) => normalized,
+        Ok((payload, adjustments)) => (payload, after_notes(notes, adjustments)),
         Err(error) => return InlineChildRun::Refused(error),
     };
     let mut normalized = child.clone();
@@ -9723,9 +9743,13 @@ pub(crate) mod host_batch_tests {
             request
         };
 
-        let replay =
-            handle_inline_child_run(&orch, &child(json!({"from": "cairn:~/batches/1"})), inline)
-                .await;
+        let replay = handle_inline_child_run(
+            &orch,
+            &child(json!({"from": "cairn:~/batches/1"})),
+            inline,
+            Vec::new(),
+        )
+        .await;
         assert!(
             matches!(&replay, InlineChildRun::Refused(text) if text.contains("`run({from})` at top level")),
             "{replay:?}"
@@ -9734,6 +9758,7 @@ pub(crate) mod host_batch_tests {
             &orch,
             &child(json!({"commands": [{"waitFor": {"duration": "10m"}}]})),
             inline,
+            Vec::new(),
         )
         .await;
         assert!(
@@ -9744,6 +9769,7 @@ pub(crate) mod host_batch_tests {
             &orch,
             &child(json!({"commands": [{"waitFor": {"duration": 50}}]})),
             inline,
+            Vec::new(),
         )
         .await;
         assert!(

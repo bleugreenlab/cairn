@@ -79,6 +79,7 @@ pub(crate) fn extract_change_signal_text(data_json: &str) -> Option<String> {
         } else {
             input.clone()
         };
+        let input_obj = cairn_common::call_shape::shaped("write", &input_obj);
 
         if let Some(msg) = input_obj.get("commit_msg").and_then(|m| m.as_str()) {
             let msg = msg.trim();

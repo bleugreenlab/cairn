@@ -752,6 +752,52 @@ async fn a_yielded_head_nothing_continues_reads_stranded_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stranded_head_is_found_in_every_unsettled_status_by_seeking() {
+    use crate::execution::handoff_followup::{LIVE_CHILD_CANDIDATES_SQL, STRANDED_CANDIDATES_SQL};
+    let orch = fixture("stranded-yield-statuses.db").await;
+    let db = &orch.db.local;
+    db.execute_script(denied_with_pending_successor(OWED_AT))
+        .await
+        .unwrap();
+    for (status, found) in [
+        ("pending", 1),
+        ("running", 1),
+        ("blocked", 1),
+        ("idle", 1),
+        ("service", 1),
+        ("complete", 0),
+        ("failed", 0),
+        ("cancelled", 0),
+    ] {
+        db.execute(
+            "UPDATE jobs SET status = ?1 WHERE id = 'j-builder'",
+            (status,),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stranded_at(&orch, &[], CHECKPOINT).await.len(),
+            found,
+            "{status}"
+        );
+    }
+
+    let plan = cairn_db::storage::query_plan(db, &STRANDED_CANDIDATES_SQL, vec![]).await;
+    assert!(
+        plan.contains("SEARCH j USING INDEX idx_jobs_status_execution (status=?)"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN"), "{plan}");
+    let plan =
+        cairn_db::storage::query_plan(db, LIVE_CHILD_CANDIDATES_SQL, vec![BUILDER.into()]).await;
+    assert!(
+        plan.contains("idx_issues_parent_id (parent_issue_id=?)"),
+        "{plan}"
+    );
+    assert!(!plan.contains("SCAN"), "{plan}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_yielded_head_with_an_owner_is_not_stranded() {
     let cases: [(&str, &str, &[&str]); 8] = [
         (

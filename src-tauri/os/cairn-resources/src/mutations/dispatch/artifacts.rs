@@ -174,6 +174,18 @@ pub(super) async fn withdraw_pr(
     cairn_pr::actions::withdraw_pr_for_job(orch, job_id, actor, dry_run).await
 }
 
+async fn missing_payload(
+    orch: &Orchestrator,
+    index: usize,
+    item: &ChangeItem,
+    place: comments_artifacts::ArtifactPlace<'_>,
+) -> cairn_core::internal::resource_support::values::ResourceMutationFailure {
+    let is_patch = item.mode == ChangeMode::Patch;
+    let refusal =
+        comments_artifacts::missing_payload_refusal(orch, place, &item.target, is_patch).await;
+    build_failure(index, item, refusal)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -198,13 +210,17 @@ pub(super) async fn dispatch(
             },
             mode @ (ChangeMode::Create | ChangeMode::Patch),
         ) => {
-            let payload = item.payload.as_ref().ok_or_else(|| {
-                build_failure(
-                    index,
-                    item,
-                    format!("mode={} requires an artifact payload", mode_name(mode)),
-                )
-            })?;
+            let Some(payload) = item.payload.as_ref() else {
+                let place = comments_artifacts::ArtifactPlace {
+                    project,
+                    number: *number,
+                    exec_seq: *exec_seq,
+                    node: node_id,
+                    task: None,
+                    name: name.as_deref(),
+                };
+                return Err(missing_payload(orch, index, item, place).await);
+            };
             let artifact_label = name.as_deref().unwrap_or("artifact");
             if matches!(mode, ChangeMode::Patch) && payload.get("defer").is_some() {
                 let until =
@@ -650,13 +666,17 @@ pub(super) async fn dispatch(
             },
             mode @ (ChangeMode::Create | ChangeMode::Patch),
         ) => {
-            let payload = item.payload.as_ref().ok_or_else(|| {
-                build_failure(
-                    index,
-                    item,
-                    format!("mode={} requires an artifact payload", mode_name(mode)),
-                )
-            })?;
+            let Some(payload) = item.payload.as_ref() else {
+                let place = comments_artifacts::ArtifactPlace {
+                    project,
+                    number: *number,
+                    exec_seq: *exec_seq,
+                    node: node_id,
+                    task: Some(task_name),
+                    name: name.as_deref(),
+                };
+                return Err(missing_payload(orch, index, item, place).await);
+            };
             if dry_run {
                 comments_artifacts::preview_artifact_change(
                     orch,

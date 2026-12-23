@@ -33,7 +33,7 @@ where
             let Some(input) = tool.get("input") else {
                 continue;
             };
-            if !matches(name, input) {
+            if !matches(name, &cairn_common::call_shape::shaped(name, input)) {
                 continue;
             }
             let Some(id) = tool
@@ -273,6 +273,19 @@ mod tests {
                 Claim::One("provider-id".into())
             );
         }
+    }
+
+    #[test]
+    fn a_stringified_call_is_matched_as_the_call_it_holds() {
+        let commands = serde_json::json!([{"waitFor": {"duration": "3m"}}]).to_string();
+        let event = serde_json::json!({"toolUses": [
+            {"id": "held", "name": "mcp__cairn__run", "input": {"commands": commands}}
+        ]})
+        .to_string();
+        assert_eq!(
+            claim_from_events(&[event], &HashSet::new(), wait_match),
+            Claim::One("held".into())
+        );
     }
 
     fn run_batch(id: &str, command: &str) -> serde_json::Value {

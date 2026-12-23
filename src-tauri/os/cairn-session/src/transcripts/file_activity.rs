@@ -117,6 +117,7 @@ fn normalize_base(name: &str) -> String {
 }
 
 fn touches_from_tool_input(base: &str, input: &Value) -> Vec<(String, FileAction)> {
+    let input = &*cairn_common::call_shape::shaped(base, input);
     let mut out = Vec::new();
     match base {
         "write" => {
@@ -493,6 +494,21 @@ mod tests {
         );
         assert_eq!(touches[0].tool_use_id, "a");
         assert_eq!(touches[1].tool_use_id, "b");
+    }
+
+    #[test]
+    fn a_stringified_call_touches_what_it_holds() {
+        let changes = json!([{ "target": "file:a.rs", "mode": "create" }]);
+        assert_eq!(
+            paths(&touches_from_event_data(&assistant_data(
+                "write",
+                json!({ "changes": changes.to_string() })
+            ))),
+            paths(&touches_from_event_data(&assistant_data(
+                "write",
+                json!({ "changes": changes })
+            )))
+        );
     }
 
     #[test]

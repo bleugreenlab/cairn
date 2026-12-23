@@ -1,4 +1,3 @@
-use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
 use std::env;
 use std::time::Duration;
@@ -6,7 +5,7 @@ use std::time::Duration;
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector, BATCH_EXECUTOR_ENV};
 use cairn_common::protocol::CallbackRequest;
 use cairn_mcp_server::output::assemble_reminders;
-use cairn_mcp_server::schemas::{ChangeInput, ChangeItemInput, ReadFileInput};
+use cairn_mcp_server::schemas::ReadFileInput;
 use cairn_mcp_server::CairnMcpServer;
 
 use crate::http_sink::fixed_server;
@@ -289,20 +288,11 @@ fn invalid_write_json(error: &str) -> String {
     format!("cairn write: invalid JSON: {error}\n\n{WRITE_PAYLOAD_HELP}")
 }
 
-fn parse_change_input(raw: &str) -> Result<ChangeInput, String> {
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-    if value.is_array() {
-        let changes: Vec<ChangeItemInput> =
-            serde_json::from_value(value).map_err(|e| e.to_string())?;
-        Ok(ChangeInput {
-            changes: Some(changes),
-            commit_msg: None,
-            preview: None,
-            atomic: None,
-            conflict_markers_reason: None,
-        })
-    } else {
-        serde_json::from_value(value).map_err(|e| e.to_string())
+fn parse_change_input(raw: &str) -> Result<serde_json::Value, String> {
+    match serde_json::from_str(raw).map_err(|e| e.to_string())? {
+        changes @ serde_json::Value::Array(_) => Ok(serde_json::json!({ "changes": changes })),
+        call @ serde_json::Value::Object(_) => Ok(call),
+        _ => Err("expected an object with `changes`, or the changes array".to_string()),
     }
 }
 
@@ -1265,8 +1255,8 @@ pub(crate) async fn run_cli_change(json: Option<String>, commit_msg: Option<Stri
             return 1;
         }
     };
-    if commit_msg.is_some() {
-        input.commit_msg = commit_msg;
+    if let Some(commit_msg) = commit_msg {
+        input["commit_msg"] = commit_msg.into();
     }
     let callback_url = cli_callback_url();
     if !ensure_callback_reachable(&callback_url).await {
@@ -1276,8 +1266,8 @@ pub(crate) async fn run_cli_change(json: Option<String>, commit_msg: Option<Stri
     cli_change(&build_cli_client(callback_url), input).await
 }
 
-async fn cli_change(client: &CairnMcpServer, input: ChangeInput) -> i32 {
-    match client.write_cli(Parameters(input)).await {
+async fn cli_change(client: &CairnMcpServer, input: serde_json::Value) -> i32 {
+    match client.write_cli(input).await {
         Ok(result) => tool_result_exit_code(&result),
         Err(e) => {
             eprintln!("cairn write failed: {e}");
@@ -1344,7 +1334,10 @@ mod tests {
             .and_then(|rest| rest.split('\'').next())
             .expect("the hint carries a --json example");
         let input = parse_change_input(example).expect("the example parses");
-        assert_eq!(input.changes.map(|changes| changes.len()), Some(1));
+        assert_eq!(input["changes"].as_array().map(Vec::len), Some(1));
+        let bare = parse_change_input(&input["changes"].to_string()).unwrap();
+        assert_eq!(bare, input);
+        assert!(parse_change_input("7").is_err());
     }
 
     #[test]

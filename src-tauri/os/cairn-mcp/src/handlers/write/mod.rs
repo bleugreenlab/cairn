@@ -588,7 +588,10 @@ async fn normalize_write(
     let mut normalized = payload.clone();
     let mut adjustments = cairn_common::change_validation::normalize_change_value(&mut normalized);
     let mut refused = Vec::new();
-    if let Some(raw_items) = normalized.get("changes").cloned() {
+    // WHY: typed items hold no misplaced key, so the round trip below would drop one that
+    // validation has yet to refuse.
+    let misplaced = !cairn_common::call_shape::misplaced_change_keys(&normalized).is_empty();
+    if let Some(raw_items) = normalized.get("changes").filter(|_| !misplaced).cloned() {
         if let Ok(mut items) = serde_json::from_value::<
             Vec<cairn_core::internal::callback::types::ChangeItem>,
         >(raw_items)
@@ -672,7 +675,7 @@ async fn serve_one_step(
     }
 }
 
-fn attach_adjustments(
+pub(crate) fn attach_adjustments(
     report: String,
     adjustments: &[(usize, cairn_common::adjustment::Adjustment)],
 ) -> String {
@@ -4686,6 +4689,12 @@ mod change_preview_tests {
         assert!(!input_is_preview_shaped(
             &json!({"changes": [{"mode": "patch"}]})
         ));
+        for shaped in [
+            json!({"changes": "[{\"mode\": \"rename\"}]"}),
+            json!({"changes": [{"mode": "patch", "preview": true}]}),
+        ] {
+            assert!(input_is_preview_shaped(&shaped), "{shaped}");
+        }
     }
 
     #[test]

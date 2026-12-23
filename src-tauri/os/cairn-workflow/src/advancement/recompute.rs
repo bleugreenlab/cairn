@@ -1962,6 +1962,24 @@ pub async fn heal_parked_parents(runtime: &WorkflowRuntime) -> usize {
     parked.len()
 }
 
+async fn pending_node_ids_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<HashSet<String>> {
+    let mut rows = conn
+        .query(
+            "SELECT recipe_node_id FROM jobs INDEXED BY idx_jobs_status_execution
+              WHERE status = 'pending' AND execution_id = ?1 AND recipe_node_id IS NOT NULL",
+            (execution_id,),
+        )
+        .await?;
+    let mut ids = HashSet::new();
+    while let Some(row) = rows.next().await? {
+        ids.insert(row.text(0)?);
+    }
+    Ok(ids)
+}
+
 pub async fn heal_failed_dependencies_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -1983,20 +2001,20 @@ pub async fn heal_failed_dependencies_conn(
     if rows.next().await?.is_none() {
         return Ok(RecomputeOutcome::default());
     }
+    let pending = pending_node_ids_conn(conn, execution_id).await?;
+    if pending.is_empty() {
+        return Ok(RecomputeOutcome::default());
+    }
     let Some(snapshot) = load_projectable_snapshot_conn(conn, execution_id).await? else {
         return Ok(RecomputeOutcome::default());
     };
+    if !any_can_inherit_failure(&snapshot, &pending) {
+        return Ok(RecomputeOutcome::default());
+    }
     let failure =
         dependency_failure_analysis_conn(conn, execution_id, &snapshot, claimed_launch_job_ids)
             .await?;
-    let jobs = load_sweep_jobs(conn, execution_id).await?;
-    if !jobs.iter().any(|job| {
-        job.status == JobStatus::Pending
-            && job
-                .recipe_node_id
-                .as_ref()
-                .is_some_and(|id| failure.impossible_nodes.contains(id))
-    }) {
+    if pending.is_disjoint(&failure.impossible_nodes) {
         return Ok(RecomputeOutcome::default());
     }
     let cause = if failure.has_unprojected_failure {

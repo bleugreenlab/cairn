@@ -283,6 +283,7 @@ pub fn call_input<'a>(event: &'a Value, tool_use_id: Option<&str>) -> Option<&'a
 }
 
 fn creations(call: &Value) -> Vec<(usize, String, String)> {
+    let call = cairn_common::call_shape::shaped("write", call);
     let Some(changes) = call.get("changes").and_then(Value::as_array) else {
         return Vec::new();
     };

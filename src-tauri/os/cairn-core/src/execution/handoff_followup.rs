@@ -498,9 +498,9 @@ async fn awaited_beyond_its_rows(
     Ok(armed_wake_outstanding(conn, job_id).await? || live_child_routed_here(conn, job_id).await?)
 }
 
-const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
+pub(crate) const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
     "SELECT child.id FROM jobs me
-       JOIN issues child ON child.parent_issue_id = me.issue_id
+       CROSS JOIN issues child INDEXED BY idx_issues_parent_id ON child.parent_issue_id = me.issue_id
       WHERE me.id = ?1
         AND NOT EXISTS (SELECT 1 FROM issues resolved_issue
                          WHERE resolved_issue.id = child.id AND ",
@@ -593,12 +593,18 @@ impl StrandedYield {
     }
 }
 
-static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let reasons = crate::messages::delivery::SELF_SUSPEND_REASONS
-        .map(|reason| format!("'{reason}'"))
-        .join(", ");
-    format!(
-        "SELECT j.id, p.id, p.yield_reason, p.run_id, r.status, r.exit_reason,
+const UNSETTLED_JOB_STATUSES: [&str; 5] = ["pending", "running", "blocked", "idle", "service"];
+
+// WHY: Turso seeks the status index only for a positive list, and without
+// CROSS JOIN it drives this join from a scan of every turn.
+pub(crate) static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        let statuses = quoted(&UNSETTLED_JOB_STATUSES);
+        let reasons = crate::messages::delivery::SELF_SUSPEND_REASONS
+            .map(|reason| format!("'{reason}'"))
+            .join(", ");
+        format!(
+            "SELECT j.id, p.id, p.yield_reason, p.run_id, r.status, r.exit_reason,
                 CASE WHEN head.id <> p.id THEN head.id END,
                 max(COALESCE(p.ended_at, p.updated_at),
                     CASE WHEN head.id <> p.id THEN head.created_at ELSE 0 END,
@@ -607,11 +613,11 @@ static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLoc
                     COALESCE((SELECT max(w.resolved_at) FROM agent_waits w
                                WHERE w.predecessor_turn_id = p.id), 0) / 1000)
            FROM jobs j
-           JOIN turns head ON head.id = j.current_turn_id
-           JOIN turns p ON p.id = CASE head.state WHEN 'yielded' THEN head.id
+           CROSS JOIN turns head ON head.id = j.current_turn_id
+           CROSS JOIN turns p ON p.id = CASE head.state WHEN 'yielded' THEN head.id
                                                   WHEN 'pending' THEN head.predecessor_id END
            LEFT JOIN runs r ON r.id = p.run_id
-          WHERE j.status NOT IN ('failed', 'cancelled', 'complete')
+          WHERE j.status IN ({statuses})
             AND p.job_id = j.id
             AND p.state = 'yielded'
             AND p.yield_reason IN ({reasons})
@@ -626,8 +632,8 @@ static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLoc
             AND NOT EXISTS (SELECT 1 FROM task_parks tp
                              WHERE tp.job_id = j.id AND tp.turn_id IN (p.id, head.id))
           ORDER BY j.id"
-    )
-});
+        )
+    });
 
 pub(crate) async fn stranded_yielded_heads(
     db: &cairn_core_base::storage::LocalDb,

@@ -290,6 +290,7 @@ pub fn write_recovery_reads(submitted: &serde_json::Value) -> (Vec<String>, usiz
             reads.push(read);
         }
     };
+    let submitted = cairn_common::call_shape::shaped("write", submitted);
     let changes = submitted
         .get("changes")
         .and_then(serde_json::Value::as_array)
@@ -911,6 +912,33 @@ mod tests {
                     && verdict.contains(r#"read({paths:["cairn:~/tasks"]})"#),
                 "{failure:?}: {verdict}"
             );
+        }
+    }
+
+    #[test]
+    fn recovery_reads_follow_a_call_in_either_shape() {
+        let reads = |item: serde_json::Value| {
+            let array = serde_json::json!({ "changes": [item] });
+            let string = serde_json::json!({ "changes": array["changes"].to_string() });
+            let reads = write_recovery_reads(&array).0;
+            assert_eq!(write_recovery_reads(&string).0, reads);
+            reads
+        };
+        let merge = |rest: serde_json::Value| {
+            let mut item = serde_json::json!({
+                "target": "cairn://p/CAIRN/12/1/builder/create-pr", "mode": "patch"
+            });
+            let fields = item.as_object_mut().unwrap();
+            fields.extend(rest.as_object().unwrap().clone());
+            item
+        };
+        let plain = reads(merge(serde_json::json!({"payload": {"action": "merge"}})));
+        assert_eq!(plain.len(), 3);
+        for rest in [
+            serde_json::json!({"payload": "{\"action\": \"merge\"}"}),
+            serde_json::json!({"action": "merge"}),
+        ] {
+            assert_eq!(reads(merge(rest)), plain);
         }
     }
 

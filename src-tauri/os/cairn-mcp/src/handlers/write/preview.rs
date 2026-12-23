@@ -28,6 +28,7 @@ pub(super) struct ChangePreviewEvent {
 }
 
 pub(super) fn input_is_preview_shaped(input: &serde_json::Value) -> bool {
+    let input = cairn_common::call_shape::shaped("write", input);
     if let Some(explicit) = input.get("preview").and_then(|value| value.as_bool()) {
         return explicit;
     }
@@ -932,6 +933,8 @@ pub(super) async fn handle_apply_change(
             }
         }
     }
+    // WHY: the transcript keeps the call as the model wrote it, and the preview ran it in shape.
+    cairn_common::call_shape::normalize("write", &mut original_input);
     let mut original_payload: ChangePayload = match serde_json::from_value(original_input) {
         Ok(payload) => payload,
         Err(error) => return Some(format!("Stored preview payload is invalid: {error}")),

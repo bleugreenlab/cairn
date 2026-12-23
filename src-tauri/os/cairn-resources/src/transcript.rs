@@ -754,7 +754,7 @@ fn collect_results(events: &[EventRow]) -> HashMap<String, ToolOutcome> {
 }
 
 fn read_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
-    let input = &call.input;
+    let input = &*cairn_common::call_shape::shaped("read", &call.input);
     let result = call.outcome.as_ref();
     let is_error = result.map(|r| r.is_error).unwrap_or(false);
     let error_detail = result
@@ -828,7 +828,7 @@ fn read_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
 }
 
 fn write_rows(call: &ToolCall, ctx: &RowContext) -> Vec<DigestRow> {
-    let input = &call.input;
+    let input = &*cairn_common::call_shape::shaped("write", &call.input);
     let result = call.outcome.as_ref();
     let inline_diffs = ctx.inline_diffs;
     let is_error = result.map(|r| r.is_error).unwrap_or(false);
@@ -1085,7 +1085,7 @@ fn cap_body_lines(body: &str, max: usize) -> String {
 }
 
 fn run_rows(call: &ToolCall, _ctx: &RowContext) -> Vec<DigestRow> {
-    let input = &call.input;
+    let input = &*cairn_common::call_shape::shaped("run", &call.input);
     let result = call.outcome.as_ref();
     let is_error = result.map(|r| r.is_error).unwrap_or(false);
     let error_detail = result

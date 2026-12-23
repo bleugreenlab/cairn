@@ -290,6 +290,24 @@ async fn artifact_reads_tell_declared_names_from_unknown_ones() {
     assert!(reread.contains("borrowed-shape-proof"), "{reread}");
 }
 
+#[tokio::test]
+async fn a_create_with_no_payload_names_the_artifacts_own_fields() {
+    let (temp, db) = common::migrated_db().await;
+    let db = Arc::new(db);
+    seed(&db).await;
+    let orch = orchestrator(&temp, db.clone());
+    let uri = "cairn://p/csl/1/1/worker/summary";
+    for (mode, said) in [("create", "`result` (required)"), ("patch", "old_string")] {
+        let refused = crate::callback_fixtures::change_resource(
+            &orch,
+            json!([{ "target": uri, "mode": mode }]),
+        )
+        .await;
+        assert!(refused.contains(said), "{mode}: {refused}");
+    }
+    assert!(versions(&db, "summary").await.is_empty());
+}
+
 async fn execution_is_live(db: &LocalDb) -> bool {
     common::query_i64(
         db,

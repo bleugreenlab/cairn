@@ -774,6 +774,7 @@ pub fn js_call_label(input: &Value) -> Option<String> {
 }
 
 pub fn tool_call_summary(tool_name: &str, input: &Value) -> String {
+    let input = &*cairn_common::call_shape::shaped(tool_name, input);
     let items = |key: &str| {
         input
             .get(key)
@@ -1359,6 +1360,11 @@ mod tests {
         assert_eq!(
             tool_call_summary("run", &json!({ "from": "cairn:~/batches/5" })),
             "from cairn:~/batches/5"
+        );
+        let changes = json!([{ "target": "cairn:~/plan", "mode": "create" }]);
+        assert_eq!(
+            tool_call_summary("write", &json!({ "changes": changes.to_string() })),
+            tool_call_summary("write", &json!({ "changes": changes }))
         );
         assert_eq!(js_call_label(&json!({ "js": "  " })), None);
     }

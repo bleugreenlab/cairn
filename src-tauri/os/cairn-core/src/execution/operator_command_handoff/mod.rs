@@ -183,7 +183,7 @@ fn files_run_request(name: &str, input: &serde_json::Value) -> bool {
         .next()
         .and_then(|name| name.rsplit(['.', '/']).next())
         .is_some_and(|name| name.eq_ignore_ascii_case("write"))
-        && input
+        && cairn_common::call_shape::shaped(name, input)
             .get("changes")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|changes| {

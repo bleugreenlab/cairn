@@ -2601,6 +2601,64 @@ async fn parallel_write_previews_have_independent_addresses_hashes_and_status() 
 }
 
 #[tokio::test]
+async fn a_preview_sent_in_a_mistaken_shape_is_applied_as_it_was_previewed() {
+    let orch = test_file_change_orchestrator().await;
+    let db = &orch.db.local;
+    let project = common::create_project(db, "mcp").await;
+    seed_change_run(db, &project, Path::new("/tmp"), "unused", "unused").await;
+    let write = |payload| async {
+        handle_write(
+            &orch,
+            &make_request_as_run("/tmp", payload, Some("run-change")),
+        )
+        .await
+    };
+    let item = |target: &str, content: &str| json!({"target": target, "mode": "append", "payload": {"content": content}});
+    let project_channel = "cairn://p/mcp/messages";
+    let issue_channel = "cairn://p/mcp/1/messages";
+    for (index, (payload, content)) in [
+        (
+            json!({"preview": true,
+                   "changes": json!([item(project_channel, "from a string")]).to_string()}),
+            "from a string",
+        ),
+        (
+            json!({"changes": [{"target": issue_channel, "mode": "append",
+                                "content": "from beside", "preview": true}]}),
+            "from beside",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("shaped-preview-{index}");
+        let sequence = 1 + 3 * index as i64;
+        record_parallel_resource_call(db, sequence, &id, &payload, false).await;
+        let reply = write(payload).await;
+        let report = parse_report(&reply);
+        assert_successful_change(&report, 1);
+        assert!(report["apply_uri"].is_string(), "{reply}");
+        record_parallel_resource_result(db, sequence + 2, &id, &reply).await;
+        let stored = || async {
+            db.query_one(
+                "SELECT COUNT(*) FROM messages WHERE content = ?1",
+                params![content],
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(stored().await, 0, "a preview applies nothing");
+        let applied = write(json!({"changes": [
+            {"mode": "apply", "target": report["apply_uri"]}
+        ]}))
+        .await;
+        assert_successful_change(&parse_report(&applied), 1);
+        assert_eq!(stored().await, 1, "{applied}");
+    }
+}
+
+#[tokio::test]
 async fn a_preview_waits_past_its_grace_while_its_message_is_still_streaming() {
     let Some(repo) = ChangeTestRepo::try_new().await else {
         eprintln!("skipping: jj not resolvable");

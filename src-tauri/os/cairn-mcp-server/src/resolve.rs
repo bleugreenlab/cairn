@@ -2,7 +2,6 @@ use cairn_common::query::split_target_query;
 use cairn_common::uri_refusal::refusal_message;
 use cairn_uri::UriGrammar;
 
-use crate::schemas::ChangeInput;
 use crate::server::CairnMcpServer;
 
 const CAIRN_URI_PREFIX: &str = "cairn://";
@@ -65,22 +64,13 @@ impl CairnMcpServer {
         Err(invalid_target_message(target))
     }
 
-    pub(crate) fn rewrite_change_targets(
-        &self,
-        input: &ChangeInput,
-    ) -> Result<ChangeInput, String> {
-        let mut rewritten = input.clone();
-        if let Some(changes) = rewritten.changes.as_mut() {
-            for change in changes.iter_mut() {
-                if let Some(target) = change.target.as_ref() {
-                    let resolved = match self.resolve_target_with(target)? {
-                        ResolvedTarget::CairnUri(uri) | ResolvedTarget::FileUri(uri) => uri,
-                    };
-                    change.target = Some(resolved);
-                }
-            }
-        }
-        Ok(rewritten)
+    pub(crate) fn check_change_targets(&self, call: &serde_json::Value) -> Result<(), String> {
+        call["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|change| change["target"].as_str())
+            .try_for_each(|target| self.resolve_target_with(target).map(drop))
     }
 
     pub(crate) fn resolve_read_target(&self, target: &str) -> Result<String, String> {
@@ -99,7 +89,6 @@ impl CairnMcpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schemas::ChangeItemInput;
     use crate::test_support::test_server;
 
     #[test]
@@ -206,41 +195,14 @@ mod tests {
     fn a_near_miss_cairn_target_suggests_the_nearest_family() {
         let mcp = test_server();
         let message = mcp
-            .rewrite_change_targets(&ChangeInput {
-                changes: Some(vec![ChangeItemInput {
-                    target: Some("cairn://modles/catalog".into()),
-                    mode: Some("patch".into()),
-                    payload: None,
-                }]),
-                commit_msg: None,
-                preview: None,
-                atomic: None,
-                conflict_markers_reason: None,
-            })
+            .check_change_targets(&serde_json::json!({"changes": [
+                {"target": "cairn:~/messages", "mode": "append"},
+                {"target": "cairn://modles/catalog", "mode": "patch"}
+            ]}))
             .unwrap_err();
         assert!(
             message.contains("has no `cairn://modles` resource. Did you mean `cairn://models`?"),
             "{message}"
         );
-    }
-
-    #[test]
-    fn rewrite_change_targets_only_rewrites_targets() {
-        let mcp = test_server();
-        let input = ChangeInput {
-            changes: Some(vec![ChangeItemInput {
-                target: Some("cairn:~/messages".into()),
-                mode: Some("append".into()),
-                payload: Some(serde_json::json!({"content":"cairn://p/CAIRN/1086"})),
-            }]),
-            commit_msg: None,
-            preview: None,
-            atomic: None,
-            conflict_markers_reason: None,
-        };
-        let rewritten = mcp.rewrite_change_targets(&input).unwrap();
-        let change = &rewritten.changes.as_ref().unwrap()[0];
-        assert_eq!(change.target.as_deref(), Some("cairn:~/messages"));
-        assert_eq!(change.payload, input.changes.as_ref().unwrap()[0].payload);
     }
 }

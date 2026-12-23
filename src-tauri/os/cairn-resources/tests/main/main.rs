@@ -32,6 +32,7 @@ mod artifact_revision_delivery;
 mod authority_protected_document;
 #[cfg(unix)]
 mod batch_relay_reconnect;
+mod call_shapes;
 mod callback_fixtures;
 mod coordinator_attention;
 #[path = "../../../cairn-core/tests/main/coordinator_attention_fixtures.rs"]

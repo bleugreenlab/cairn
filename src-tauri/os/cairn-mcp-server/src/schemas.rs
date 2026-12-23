@@ -1,35 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChangeItemInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payload: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChangeInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub changes: Option<Vec<ChangeItemInput>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub commit_msg: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub atomic: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conflict_markers_reason: Option<String>,
-}
-
-impl schemars::JsonSchema for ChangeInput {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "ChangeInput".into()
-    }
-    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        serde_json::from_value::<schemars::Schema>(serde_json::json!({
+fn change_schema() -> schemars::Schema {
+    serde_json::from_value::<schemars::Schema>(serde_json::json!({
             "type": "object",
             "properties": {
                 "changes": {
@@ -75,7 +47,6 @@ impl schemars::JsonSchema for ChangeInput {
             }
         }))
         .unwrap()
-    }
 }
 
 // WHY: each raw input reaches the host as the model sent it, so a call the host refuses is
@@ -138,8 +109,8 @@ impl schemars::JsonSchema for RawChangeInput {
         "RawChangeInput".into()
     }
 
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        replayable(ChangeInput::json_schema(generator), "changes")
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        replayable(change_schema(), "changes")
     }
 }
 
@@ -548,9 +519,7 @@ mod tests {
 
     #[test]
     fn change_input_schema_mode_enum_matches_change_mode() {
-        let mut generator = schemars::SchemaGenerator::default();
-        let schema = <ChangeInput as schemars::JsonSchema>::json_schema(&mut generator);
-        let value = serde_json::to_value(&schema).unwrap();
+        let value = change_schema().to_value();
         let enum_values = value["properties"]["changes"]["items"]["properties"]["mode"]["enum"]
             .as_array()
             .expect("mode enum array");
@@ -566,34 +535,7 @@ mod tests {
         from_enum.sort();
         assert_eq!(from_schema, from_enum);
     }
-    #[test]
-    fn absent_changes_round_trips_to_not_present() {
-        let input: ChangeInput = serde_json::from_str("{}").unwrap();
-        let raw = serde_json::to_value(&input).unwrap();
-        let errors = cairn_common::change_validation::validate_change_value(&raw);
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].message.contains("was not present"));
-    }
 
-    #[test]
-    fn multiple_problems_reported_in_one_pass_via_lenient_input() {
-        let input: ChangeInput = serde_json::from_value(serde_json::json!({
-            "changes": [
-                { "target": "file:src/lib.rs", "mode": "create", "payload": { "content": "x" } },
-                { "mode": "bogus" }
-            ]
-        }))
-        .unwrap();
-        let raw = serde_json::to_value(&input).unwrap();
-        let errors = cairn_common::change_validation::validate_change_value(&raw);
-        assert!(errors.iter().any(|e| e.field == "commit_msg"));
-        assert!(errors
-            .iter()
-            .any(|e| e.field == "target" && e.index == Some(1)));
-        assert!(errors
-            .iter()
-            .any(|e| e.field == "mode" && e.index == Some(1)));
-    }
     #[test]
     fn run_input_parses_commands_array() {
         let input = run_input(serde_json::json!({

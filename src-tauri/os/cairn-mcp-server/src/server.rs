@@ -37,9 +37,7 @@ use crate::output::{
     CallbackOutcome,
 };
 use crate::panic_guard::{catch_panic, mark_dispatched};
-use crate::schemas::{
-    ChangeInput, RawChangeInput, RawReadInput, RawRunInput, RawSearchInput, ReadFileInput,
-};
+use crate::schemas::{RawChangeInput, RawReadInput, RawRunInput, RawSearchInput, ReadFileInput};
 use crate::sink::{CallbackSink, RequestCaller};
 
 fn tool_result_size_meta() -> rmcp::model::MetaObject {
@@ -129,21 +127,20 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
 
     pub async fn write_cli(
         &self,
-        params: Parameters<ChangeInput>,
+        input: serde_json::Value,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let input = params.0;
-        let mut raw = serde_json::to_value(&input).unwrap_or_default();
-        cairn_common::change_validation::normalize_change_value(&mut raw);
-        let errors = cairn_common::change_validation::validate_change_value(&raw);
+        // WHY: only judged here; the host normalizes the call it is sent and reports each change.
+        let mut judged = input.clone();
+        cairn_common::change_validation::normalize_change_value(&mut judged);
+        let errors = cairn_common::change_validation::validate_change_value(&judged);
         if !errors.is_empty() {
             let text = cairn_common::change_validation::render_validation_errors(&errors);
             return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
         }
-        let resolved = match self.rewrite_change_targets(&input) {
-            Ok(resolved) => serde_json::to_value(resolved).unwrap_or_default(),
-            Err(message) => return Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
-        };
-        self.write_with_origin(resolved, rmcp::model::RequestMetaObject::default(), true)
+        if let Err(message) = self.check_change_targets(&judged) {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(message)]));
+        }
+        self.write_with_origin(input, rmcp::model::RequestMetaObject::default(), true)
             .await
     }
 
@@ -1288,20 +1285,16 @@ mod tests {
             },
         );
         let change = || {
-            Parameters(
-                serde_json::from_value::<ChangeInput>(serde_json::json!({
-                    "changes": [{
-                        "target": "cairn://p/CAIRN/1/messages",
-                        "mode": "append",
-                        "payload": {"content": "hi"}
-                    }]
-                }))
-                .expect("valid ChangeInput"),
-            )
+            serde_json::json!({
+                "changes": [{
+                    "target": "cairn://p/CAIRN/1/messages",
+                    "mode": "append",
+                    "payload": {"content": "hi"}
+                }]
+            })
         };
-        let raw = serde_json::to_value(&change().0).unwrap();
         mcp.write(
-            Parameters(RawChangeInput(raw)),
+            Parameters(RawChangeInput(change())),
             rmcp::model::RequestMetaObject::default(),
         )
         .await
@@ -1330,6 +1323,32 @@ mod tests {
                 .1
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_cli_write_is_judged_in_shape_and_sent_as_written() {
+        let sink = RecordingSink::answering(CallbackOutcome {
+            result: "ok".to_string(),
+            transport_ok: true,
+            ..Default::default()
+        });
+        let mcp = server_over(sink.clone());
+        let beside = serde_json::json!({"changes": [
+            {"target": "cairn:~/plan", "mode": "create", "title": "T"}
+        ]});
+        let string = serde_json::json!({"changes": beside["changes"].to_string()});
+        for sent in [&beside, &string] {
+            mcp.write_cli(sent.clone()).await.unwrap();
+        }
+        for (request, sent) in sink.requests().iter().zip([&beside, &string]) {
+            assert_eq!(request.payload["changes"], sent["changes"]);
+        }
+        let conflicting = serde_json::json!({"changes": [
+            {"target": "cairn:~/plan", "mode": "create", "title": "T", "payload": {"title": "U"}}
+        ]});
+        let refused = mcp.write_cli(conflicting).await.unwrap();
+        assert!(get_text(&refused).contains("`title` is given twice"));
+        assert_eq!(sink.requests().len(), 2);
     }
 
     fn lost_answer(kind: crate::output::CallbackFailureKind, elapsed_secs: u64) -> CallbackOutcome {

@@ -100,8 +100,8 @@ fn write_answer(
         .as_ref()
         .and_then(|_| crate::handlers::write::outcome::confirmed_write_id(request, snapshot))
         .map(|id| format!("cairn:~/writes/{id}"));
-    let changes = request
-        .payload
+    let payload = cairn_common::call_shape::shaped(&request.tool, &request.payload);
+    let changes = payload
         .get("changes")
         .and_then(serde_json::Value::as_array)
         .map(Vec::as_slice)

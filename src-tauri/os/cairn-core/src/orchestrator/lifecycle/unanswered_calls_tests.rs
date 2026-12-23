@@ -1,5 +1,5 @@
 use super::unanswered_calls::{
-    lost_calls_note, render_lost_calls, resend_hint, CallEffect, CALL_ANSWERS_SQL,
+    is_wait_call, lost_calls_note, render_lost_calls, resend_hint, CallEffect, CALL_ANSWERS_SQL,
     HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ASSISTANT_EVENTS_SQL, USER_STOP_REASON,
 };
 use crate::agent_process::stream::TranscriptEvent;
@@ -160,6 +160,18 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
             && !calls.contains("SCAN"),
         "the calls are a seek on the turn: {calls}"
     );
+}
+
+#[test]
+fn a_wait_is_known_in_either_shape_of_its_call() {
+    let wait = serde_json::json!([{"waitFor": {"duration": "3m"}}]);
+    let batch = serde_json::json!([{"command": "true"}]);
+    for (commands, waits) in [(wait, true), (batch, false)] {
+        for sent in [commands.clone(), commands.to_string().into()] {
+            let input = serde_json::json!({ "commands": sent });
+            assert_eq!(is_wait_call(&input), waits, "{input}");
+        }
+    }
 }
 
 #[test]

@@ -212,6 +212,7 @@ fn classify(base: &str, input: &Value) -> (String, String, Option<String>) {
 }
 
 fn extract_target(base: &str, input: &Value) -> Option<(String, bool)> {
+    let input = &*cairn_common::call_shape::shaped(base, input);
     if matches!(
         base,
         "run" | "bash" | "execute" | "killshell" | "kill_shell"

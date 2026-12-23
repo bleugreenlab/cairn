@@ -11,7 +11,6 @@ use crate::cli::{
     build_cli_client, cli_callback_url, ensure_callback_reachable, print_unreachable_callback,
     run_cli_change, run_cli_watch,
 };
-use cairn_mcp_server::schemas::{ChangeInput, ChangeItemInput};
 use cairn_mcp_server::CairnMcpServer;
 use nav::{Intent, Shell};
 
@@ -130,23 +129,10 @@ async fn mutate(target: String, mode: String, payload: serde_json::Value, confir
             return;
         }
     }
-    let input = ChangeInput {
-        changes: Some(vec![ChangeItemInput {
-            target: Some(target),
-            mode: Some(mode),
-            payload: Some(payload),
-        }]),
-        commit_msg: None,
-        preview: None,
-        atomic: None,
-        conflict_markers_reason: None,
-    };
-    match serde_json::to_string(&input) {
-        Ok(json) => {
-            run_cli_change(Some(json), None).await;
-        }
-        Err(e) => eprintln!("cairn: could not encode the change: {e}"),
-    }
+    let call = serde_json::json!({
+        "changes": [{"target": target, "mode": mode, "payload": payload}]
+    });
+    run_cli_change(Some(call.to_string()), None).await;
 }
 
 async fn ask(question: &str) -> bool {

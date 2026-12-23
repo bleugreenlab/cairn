@@ -11,6 +11,7 @@ pub mod bucket_place;
 pub mod buckets;
 pub mod build_identity;
 pub mod cache_distance;
+pub mod call_shape;
 pub mod callback_contract;
 pub mod change_validation;
 pub mod check_slice;

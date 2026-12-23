@@ -2,8 +2,9 @@ use super::*;
 use cairn_db::storage::StatementCache;
 use cairn_workflow_core::job::job_ready;
 use cairn_workflow_core::readiness::{
-    classify_dependency, impossible_nodes, node_requirements, propagation_candidates, Dependency,
-    DependencyFacts, EdgeView, NodeView, Readiness, Requirement,
+    can_inherit_failure, classify_dependency, impossible_nodes, never_fails, node_requirements,
+    propagation_candidates, Dependency, DependencyFacts, EdgeView, NodeView, Readiness,
+    Requirement,
 };
 
 fn edge_views(edges: &[DbRecipeEdge]) -> Vec<EdgeView<'_>> {
@@ -166,6 +167,19 @@ pub(super) async fn dependency_impossible_nodes(
     )
 }
 
+pub(super) fn any_can_inherit_failure(
+    snapshot: &ExecutionSnapshot,
+    node_ids: &HashSet<String>,
+) -> bool {
+    let nodes = snapshot_nodes_to_db(snapshot);
+    let edges = snapshot_edges_to_db(snapshot);
+    let node_map = node_map(&nodes);
+    let views = edge_views(&edges);
+    node_ids
+        .iter()
+        .any(|target| can_inherit_failure(target, &views, |id| node_view(&node_map, id)))
+}
+
 pub(super) async fn dependency_failure_analysis_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -318,7 +332,7 @@ async fn dependency_failure_analysis(
         protected.insert(row.text(0)?);
     }
     for node in &nodes {
-        if node.node_type == "trigger" {
+        if never_fails(&node.node_type) {
             protected.insert(node.id.clone());
         }
     }
@@ -860,14 +874,21 @@ mod tests {
         snapshot: &ExecutionSnapshot,
         claimed: &[&str],
     ) -> HashSet<String> {
-        dependency_impossible_nodes(
+        let impossible = dependency_impossible_nodes(
             &StatementCache::new(conn),
             "e-1",
             snapshot,
             &claimed.iter().map(|id| id.to_string()).collect(),
         )
         .await
-        .unwrap()
+        .unwrap();
+        for id in &impossible {
+            assert!(
+                any_can_inherit_failure(snapshot, &HashSet::from([id.clone()])),
+                "the heal would skip {id}, which the analysis finds impossible"
+            );
+        }
+        impossible
     }
 
     #[tokio::test]
@@ -1072,6 +1093,9 @@ mod tests {
             }
             let result = dependency_result(conn, &s, &[]).await;
             assert_eq!(result, ["pr", "failed-action-child"].into_iter().map(str::to_string).collect());
+            for (id, reachable) in [("pr", true), ("failed-action-child", true), ("trigger-child", false), ("continue", false), ("data", false)] {
+                assert_eq!(any_can_inherit_failure(&s, &HashSet::from([id.to_string()])), reachable, "{id}");
+            }
             s.recipe.edges.iter_mut().find(|e| e.source_node_id == "pr").unwrap().source_handle = "merge".into();
             assert!(dependency_result(conn, &s, &[]).await.contains("pr-child"));
             Ok(())

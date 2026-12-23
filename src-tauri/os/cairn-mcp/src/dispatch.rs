@@ -396,10 +396,44 @@ async fn benchmark_projection(
     Ok((request.tool != "run").then_some(project))
 }
 
+fn in_call_shape(
+    request: &cairn_core::internal::callback::types::McpCallbackRequest,
+) -> (
+    Option<cairn_core::internal::callback::types::McpCallbackRequest>,
+    Vec<cairn_common::call_shape::Note>,
+) {
+    match cairn_common::call_shape::reshaped(&request.tool, &request.payload) {
+        Some((payload, notes)) => {
+            let request = cairn_core::internal::callback::types::McpCallbackRequest {
+                payload,
+                ..request.clone()
+            };
+            (Some(request), notes)
+        }
+        None => (None, Vec::new()),
+    }
+}
+
+fn noted_read(content: String, notes: &[cairn_common::call_shape::Note]) -> String {
+    if notes.is_empty() {
+        return content;
+    }
+    let Ok(mut envelope) = serde_json::from_str::<cairn_common::read::ReadBatchEnvelope>(&content)
+    else {
+        return content;
+    };
+    let notes: Vec<_> = notes.iter().map(|(_, note)| note.clone()).collect();
+    envelope.text = cairn_common::adjustment::with_summary(envelope.text, &notes);
+    serde_json::to_string(&envelope).unwrap_or(content)
+}
+
 async fn serve_tool(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
 ) -> ObservedSafe<DispatchOutput> {
+    // WHY: ahead of every gate, so each one judges the call that will run.
+    let (in_shape, mut shape_notes) = in_call_shape(request);
+    let request = in_shape.as_ref().unwrap_or(request);
     let project = match benchmark_projection(orch, request).await {
         Ok(project) => project,
         Err(()) => {
@@ -470,6 +504,12 @@ async fn serve_tool(
             if expanded.tool == "read" {
                 expanded.tool = "read_batch".into();
             }
+            // WHY: an edit can complete a string the pass above had to leave alone, and the
+            // gates below must judge what it holds.
+            shape_notes.extend(cairn_common::call_shape::normalize(
+                &expanded.tool,
+                &mut expanded.payload,
+            ));
             (Some(expanded), Some(replay.context))
         }
         None => (None, None),
@@ -523,12 +563,16 @@ async fn serve_tool(
         .unwrap_or_default();
     let line = call.as_ref().map(|call| call_line(call, &notes));
     let handler_replay = replayed.filter(|_| js.is_none());
+    let noted_bytes: usize = shape_notes
+        .iter()
+        .map(|(_, note)| note.to_string().len() + 1)
+        .sum();
     let execute = async {
         match js {
             Some((profile, source)) => {
                 off_frame(|| js::execute_js_cell(orch, &checked, profile, source)).await
             }
-            None => execute_tool(orch, &checked).await,
+            None => execute_tool(orch, &checked, shape_notes).await,
         }
     };
     let execute = calls::scope(call.clone(), replay::scope(handler_replay, execute));
@@ -544,7 +588,8 @@ async fn serve_tool(
             )
             .reserving(
                 line.as_ref()
-                    .map_or(0, |line| line.len().max(CALL_LINE_BYTES) + 2),
+                    .map_or(0, |line| line.len().max(CALL_LINE_BYTES) + 2)
+                    + noted_bytes,
             ),
         )
     });
@@ -1043,6 +1088,7 @@ async fn load_run_ownership(
 async fn execute_tool(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     checked: &CheckedInvocation<'_, cairn_core::internal::callback::types::McpCallbackRequest>,
+    notes: Vec<cairn_common::call_shape::Note>,
 ) -> String {
     let request = checked.request();
     match request.tool.as_str() {
@@ -1051,24 +1097,30 @@ async fn execute_tool(
         "write" if request.api_client().is_some() => {
             let write: std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> =
                 Box::pin(crate::handlers::write::serve_client_write(orch, request));
-            write.await
+            crate::handlers::write::attach_adjustments(write.await, &notes)
         }
         "write" => {
             let write: std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> =
                 off_frame(|| crate::handlers::write::handle_write(orch, request));
-            write.await
+            crate::handlers::write::attach_adjustments(write.await, &notes)
         }
         "read" => off_frame(|| crate::handlers::read::handle_read_file(orch, request)).await,
-        "read_batch" => off_frame(|| crate::handlers::read::handle_read_batch(orch, request)).await,
+        "read_batch" => noted_read(
+            off_frame(|| crate::handlers::read::handle_read_batch(orch, request)).await,
+            &notes,
+        ),
 
-        "search" => off_frame(|| crate::handlers::search_verb::handle_search(orch, request)).await,
+        "search" => noted_read(
+            off_frame(|| crate::handlers::search_verb::handle_search(orch, request)).await,
+            &notes,
+        ),
 
         "process_info" => orch
             .attached_ui_pid()
             .map(|pid| pid.to_string())
             .unwrap_or_else(|| NO_ATTACHED_UI_PID.to_string()),
 
-        "run" => off_frame(|| crate::handlers::run::handle_run(orch, request)).await,
+        "run" => off_frame(|| crate::handlers::run::handle_shaped_run(orch, request, notes)).await,
 
         "watch" => off_frame(|| crate::handlers::watch::handle_watch(orch, request)).await,
 

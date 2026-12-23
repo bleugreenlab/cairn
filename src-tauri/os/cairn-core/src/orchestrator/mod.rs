@@ -90,6 +90,7 @@ pub mod startup_readiness;
 pub use startup_readiness::StartupReadiness;
 mod store_lock;
 pub(crate) mod stored_status_announcements;
+mod sweep_tick;
 pub(crate) use store_lock::branch_preparation_operation;
 pub use store_lock::describe_preparation_wait;
 use store_lock::summarize_bounded;
@@ -3704,88 +3705,165 @@ impl Orchestrator {
                         }
                     });
                 }
-                // WHY: before the reconciler, which would otherwise settle a claim an
-                // earlier runner left on its cut turn once the claim is 300 s old.
-                {
-                    let orch = orch.clone();
-                    if let Err(error) = tokio::task::spawn_blocking(move || {
-                        crate::orchestrator::lifecycle::hand_over_dead_recovery_claims(
+                orch.process_sweep_tick().await;
+            }
+        });
+    }
+
+    async fn process_sweep_tick(&self) {
+        use crate::execution::{advancement, handoff_followup, jobs};
+
+        let tick = sweep_tick::SweepTick::start();
+        let orch = self.clone();
+        // WHY: before the reconciler, which would otherwise settle a claim an
+        // earlier runner left on its cut turn once the claim is 300 s old.
+        {
+            let orch = orch.clone();
+            if let Err(error) = tick
+                .blocking(move |tick| {
+                    tick.run("hand_over_dead_recovery_claims", || {
+                        lifecycle::hand_over_dead_recovery_claims(
                             &orch,
                             orch.boot_at,
                             chrono::Utc::now().timestamp(),
-                        )
-                    })
-                    .await
-                    {
-                        log::error!("watchdog claim handover task failed: {error}");
-                    }
-                }
-                for db in orch.db.all_dbs().await {
-                    match crate::runs::watchdog_reconciler::reconcile_watchdog_leases(
+                        );
+                    });
+                })
+                .await
+            {
+                log::error!("watchdog claim handover task failed: {error}");
+            }
+        }
+        for db in orch.db.all_dbs().await {
+            let reconciled = tick
+                .time(
+                    "reconcile_watchdog_leases",
+                    crate::runs::watchdog_reconciler::reconcile_watchdog_leases(
                         &db,
                         crate::runs::watchdog_reconciler::ReconcileScope::Periodic,
                         chrono::Utc::now().timestamp(),
                         crate::runs::watchdog_reconciler::DEFAULT_HEARTBEAT_GRACE_SECS,
                         &orch,
-                    )
-                    .await
-                    {
-                        Ok(report) => log::info!(
-                            "Codex watchdog periodic reconciliation: inspected={}, recovered={}, lost_claim={}, failed={}, ambiguous_clock={}",
-                            report.inspected,
-                            report.recovered,
-                            report.lost_claim,
-                            report.recovery_failed,
-                            report.ambiguous_clock
-                        ),
-                        Err(error) => {
-                            log::error!("Codex watchdog periodic reconciliation failed: {error}")
-                        }
-                    }
-                    crate::orchestrator::lifecycle::sweep_give_up_notices(&orch, &db).await;
-                }
-                cairn_workflow::advancement::recompute::heal_failed_dependencies(
-                    &crate::workflow_host::runtime(&orch),
+                    ),
                 )
                 .await;
-                crate::orchestrator::lifecycle::sweep_stalled_children(&orch).await;
-                crate::execution::advancement::sweep_turnless_calls(&orch).await;
-                crate::execution::advancement::heal_parked_parents(&orch).await;
-                crate::orchestrator::lifecycle::sweep_unresumed_children(&orch).await;
-                crate::execution::handoff_followup::sweep_stranded_yields(&orch).await;
-                crate::authorization::containment_grants::prune_ended_sessions(&orch).await;
-                crate::orchestrator::merge_queue::repair::sweep(&orch).await;
-                crate::orchestrator::conflict_wake::sweep_undelivered(&orch).await;
-                let orch = orch.clone();
-                if let Err(error) = tokio::task::spawn_blocking(move || {
-                    let _span = tracing::info_span!(target: "profiler", "process_sweep").entered();
-                    crate::runs::reap::reap_stale_runs(&orch);
-                    crate::execution::jobs::heal_settled_call_admissions(&orch, None);
-                    crate::orchestrator::lifecycle::sweep_missing_callbacks(&orch);
-                    crate::orchestrator::lifecycle::sweep_stranded_watchdog_jobs(&orch);
-                    // WHY: before the warm trim, so a job whose warm process alone can
-                    // continue it is continued there rather than evicted.
-                    crate::orchestrator::lifecycle::sweep_unowned_running(&orch);
-                    crate::orchestrator::lifecycle::sweep_dead_air(&orch);
-                    crate::execution::delegation::runtime::resume::resume_stranded_markers(&orch);
-                    crate::orchestrator::lifecycle::sweep_process_lifetimes(&orch);
-                    orch.collect_warm(crate::agent_process::gc::SpawnRoom::None);
-                    orch.trim_idle_pipe_budget();
-                    // WHY: after the warm trim, so a queue head measures the memory
-                    // that trim freed.
-                    crate::execution::jobs::withdraw_orphaned_ordinary_admissions(&orch);
-                    crate::execution::jobs::promote_private_lanes_blocking(&orch);
-                    crate::execution::jobs::promote_call_lanes(&orch);
-                    if let Some(gc) = orch.warm_gc.as_ref() {
-                        gc.cleanup_stale_views();
-                    }
-                })
-                .await
-                {
-                    log::warn!("Process sweep task failed: {error}");
+            match reconciled {
+                Ok(report) => log::info!(
+                    "Codex watchdog periodic reconciliation: inspected={}, recovered={}, lost_claim={}, failed={}, ambiguous_clock={}",
+                    report.inspected,
+                    report.recovered,
+                    report.lost_claim,
+                    report.recovery_failed,
+                    report.ambiguous_clock
+                ),
+                Err(error) => {
+                    log::error!("Codex watchdog periodic reconciliation failed: {error}")
                 }
             }
-        });
+            tick.time(
+                "sweep_give_up_notices",
+                lifecycle::sweep_give_up_notices(&orch, &db),
+            )
+            .await;
+        }
+        let workflow = crate::workflow_host::runtime(&orch);
+        tick.time(
+            "heal_failed_dependencies",
+            cairn_workflow::advancement::recompute::heal_failed_dependencies(&workflow),
+        )
+        .await;
+        tick.time(
+            "sweep_stalled_children",
+            lifecycle::sweep_stalled_children(&orch),
+        )
+        .await;
+        tick.time(
+            "sweep_turnless_calls",
+            advancement::sweep_turnless_calls(&orch),
+        )
+        .await;
+        tick.time(
+            "heal_parked_parents",
+            advancement::heal_parked_parents(&orch),
+        )
+        .await;
+        tick.time(
+            "sweep_unresumed_children",
+            lifecycle::sweep_unresumed_children(&orch),
+        )
+        .await;
+        tick.time(
+            "sweep_stranded_yields",
+            handoff_followup::sweep_stranded_yields(&orch),
+        )
+        .await;
+        tick.time(
+            "prune_ended_sessions",
+            crate::authorization::containment_grants::prune_ended_sessions(&orch),
+        )
+        .await;
+        tick.time("merge_queue_repair", merge_queue::repair::sweep(&orch))
+            .await;
+        tick.time(
+            "sweep_undelivered_conflict_wakes",
+            conflict_wake::sweep_undelivered(&orch),
+        )
+        .await;
+        let swept = tick
+            .blocking(move |tick| {
+                tick.run("reap_stale_runs", || {
+                    crate::runs::reap::reap_stale_runs(&orch);
+                });
+                tick.run("heal_settled_call_admissions", || {
+                    jobs::heal_settled_call_admissions(&orch, None);
+                });
+                tick.run("sweep_missing_callbacks", || {
+                    lifecycle::sweep_missing_callbacks(&orch);
+                });
+                tick.run("sweep_stranded_watchdog_jobs", || {
+                    lifecycle::sweep_stranded_watchdog_jobs(&orch);
+                });
+                // WHY: before the warm trim, so a job whose warm process alone can
+                // continue it is continued there rather than evicted.
+                tick.run("sweep_unowned_running", || {
+                    lifecycle::sweep_unowned_running(&orch);
+                });
+                tick.run("sweep_dead_air", || {
+                    lifecycle::sweep_dead_air(&orch);
+                });
+                tick.run("resume_stranded_markers", || {
+                    crate::execution::delegation::runtime::resume::resume_stranded_markers(&orch);
+                });
+                tick.run("sweep_process_lifetimes", || {
+                    lifecycle::sweep_process_lifetimes(&orch);
+                });
+                tick.run("collect_warm", || {
+                    orch.collect_warm(crate::agent_process::gc::SpawnRoom::None);
+                });
+                tick.run("trim_idle_pipe_budget", || {
+                    orch.trim_idle_pipe_budget();
+                });
+                // WHY: after the warm trim, so a queue head measures the memory
+                // that trim freed.
+                tick.run("withdraw_orphaned_ordinary_admissions", || {
+                    jobs::withdraw_orphaned_ordinary_admissions(&orch);
+                });
+                tick.run("promote_private_lanes", || {
+                    jobs::promote_private_lanes_blocking(&orch);
+                });
+                tick.run("promote_call_lanes", || {
+                    jobs::promote_call_lanes(&orch);
+                });
+                if let Some(gc) = orch.warm_gc.as_ref() {
+                    tick.run("cleanup_stale_views", || {
+                        gc.cleanup_stale_views();
+                    });
+                }
+            })
+            .await;
+        if let Err(error) = swept {
+            log::warn!("Process sweep task failed: {error}");
+        }
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -4332,6 +4410,36 @@ mod tests {
             rebuilds + 1,
             "the listener must drive one fresh admission snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn a_process_sweep_tick_names_its_async_and_blocking_sub_sweeps() {
+        let orch = OrchestratorBuilder::new(
+            test_db().await,
+            Arc::new(TestServicesBuilder::new().build()),
+            tempfile::tempdir().unwrap().keep(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        let capture = cairn_common::logging::ProfilerCapture::install();
+        orch.process_sweep_tick().await;
+
+        let ticks = capture.span_meta("process_sweep");
+        assert_eq!(ticks.len(), 1, "{ticks:?}");
+        let sweeps = ticks[0]["sweeps"].as_str().expect("sub-sweeps recorded");
+        for name in [
+            "heal_failed_dependencies",
+            "sweep_stranded_yields",
+            "sweep_process_lifetimes",
+        ] {
+            assert!(
+                sweeps
+                    .split(',')
+                    .filter_map(|part| part.split_once('='))
+                    .any(|(part, ms)| part == name && ms.parse::<f64>().is_ok()),
+                "{name} is missing from {sweeps}"
+            );
+        }
     }
 
     #[tokio::test]

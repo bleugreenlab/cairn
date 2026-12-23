@@ -387,6 +387,7 @@ pub(crate) fn lost_call_answer(
     ledger: Option<&LedgerRow>,
     has_identical_open_twin: bool,
 ) -> LostCallAnswer {
+    let input = &*cairn_common::call_shape::shaped(name, input);
     match normalized_tool_name(name).to_ascii_lowercase().as_str() {
         "read" => answer_saying(loss, RESTART_READ, CallEffect::None),
         "write" => lost_write_answer(loss, input, ledger, has_identical_open_twin),
@@ -752,8 +753,8 @@ async fn answered_call_ids(db: &LocalDb, run_id: &str) -> DbResult<HashSet<Strin
     Ok(ids.into_iter().flatten().collect())
 }
 
-fn is_wait_call(input: &serde_json::Value) -> bool {
-    input
+pub(super) fn is_wait_call(input: &serde_json::Value) -> bool {
+    cairn_common::call_shape::shaped("run", input)
         .get("commands")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|items| items.iter().any(|item| item.get("waitFor").is_some()))

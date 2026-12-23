@@ -54,10 +54,13 @@ pub fn normalize_run_input_in(
 ) -> Result<(Value, Vec<Adjustment>), String> {
     let mut normalized = raw.clone();
     crate::protocol::strip_client_injected_arguments(&mut normalized);
+    let mut adjustments: Vec<Adjustment> = crate::call_shape::normalize("run", &mut normalized)
+        .into_iter()
+        .map(|(_, note)| note)
+        .collect();
     let Value::Object(call) = &mut normalized else {
         return Ok((normalized, Vec::new()));
     };
-    let mut adjustments = Vec::new();
     let mut findings = Vec::new();
     let all_keys: Vec<&str> = RUN_CALL_KEYS.iter().chain(RUN_ITEM_KEYS).copied().collect();
     crate::run_admission::gather_admission(call, "", &mut adjustments, &mut findings);

@@ -26,7 +26,7 @@ pub struct ChangeValidationError {
     pub message: String,
 }
 
-fn json_type_name(value: &Value) -> &'static str {
+pub(crate) fn json_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
@@ -83,7 +83,7 @@ fn is_journal_collection(target: &str) -> bool {
 }
 
 pub fn normalize_change_value(payload: &mut Value) -> Vec<(usize, Adjustment)> {
-    let mut adjustments = Vec::new();
+    let mut adjustments = crate::call_shape::normalize("write", payload);
     let Some(obj) = payload.as_object_mut() else {
         return adjustments;
     };
@@ -538,6 +538,14 @@ pub fn validate_change_value(payload: &Value) -> Vec<ChangeValidationError> {
         }
     }
 
+    for (index, message) in crate::call_shape::misplaced_change_keys(payload) {
+        errors.push(ChangeValidationError {
+            index: Some(index),
+            field: "key",
+            message,
+        });
+    }
+
     if !revert_indices.is_empty() {
         if array.len() != 1 {
             errors.push(ChangeValidationError {
@@ -700,6 +708,25 @@ mod tests {
     fn changes_empty_array_reports_empty() {
         let errors = validate_change_value(&json!({ "changes": [] }));
         assert_eq!(errors.len(), 1);
+    }
+
+    #[test]
+    fn every_problem_is_reported_in_one_pass() {
+        let absent = validate_change_value(&json!({}));
+        assert_eq!(absent.len(), 1);
+        assert!(absent[0].message.contains("was not present"));
+        let errors = validate_change_value(&json!({"changes": [
+            {"target": "file:src/lib.rs", "mode": "create", "payload": {"content": "x"}},
+            {"mode": "bogus"}
+        ]}));
+        for (field, index) in [("commit_msg", 0), ("target", 1), ("mode", 1)] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.field == field && e.index == Some(index)),
+                "{field}: {errors:?}"
+            );
+        }
     }
 
     #[test]

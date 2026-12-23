@@ -11,7 +11,7 @@ pub fn is_read_tool(name: &str) -> bool {
 }
 
 pub fn extract_paths(input: &serde_json::Value) -> Vec<String> {
-    input
+    cairn_common::call_shape::shaped("read", input)
         .get("paths")
         .and_then(|p| p.as_array())
         .map(|arr| {
