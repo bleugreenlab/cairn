@@ -1527,7 +1527,7 @@ async fn submit_with_progress(
     }) {
         return Err("write cache dispatch does not match its durable lane".into());
     }
-    let (progress, writer) = progress_writer(orch, db, id.to_string());
+    let (progress, writer) = progress_writer(orch, db, id.to_string(), None);
     let recording = request
         .item
         .recording_plan

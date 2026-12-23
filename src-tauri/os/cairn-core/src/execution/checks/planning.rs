@@ -1808,7 +1808,8 @@ pub(crate) async fn cancel_stale_review_on_branch_advance_except(
     };
     // WHY: Signal all captured waves before awaiting a write; a wave released during the write already owes a successor.
     let waves: Vec<_> = jobs
-        .into_iter()
+        .iter()
+        .cloned()
         .filter_map(|stale| {
             if except == Some(stale.as_str()) {
                 return None;
@@ -1820,6 +1821,31 @@ pub(crate) async fn cancel_stale_review_on_branch_advance_except(
             Some((stale, wave))
         })
         .collect();
+    if advance.supersedes_review() {
+        for stale in &jobs {
+            match (
+                cairn_core_base::routing::owning_db_for_job(&orch.db, stale).await,
+                crate::execution::cache::resolve_job_logical_head(orch, stale).await,
+            ) {
+                (Ok(db), Ok(head)) => {
+                    super::requests::cancel_pin_bump_requests(
+                        orch,
+                        &db,
+                        stale,
+                        &head,
+                        true,
+                        "branch advanced",
+                    )
+                    .await;
+                }
+                (db, head) => log::warn!(
+                    "could not locate stale pinBump requests for {stale}: {:?}, {:?}",
+                    db.err(),
+                    head.err(),
+                ),
+            }
+        }
+    }
     for (stale, wave) in waves {
         let recorded = match cairn_core_base::routing::owning_db_for_job(&orch.db, &stale).await {
             Ok(db) => {

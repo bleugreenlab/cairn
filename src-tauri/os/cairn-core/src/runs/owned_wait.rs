@@ -157,6 +157,7 @@ pub async fn own_checks_condition(
     let running =
         matches!(&snapshot.settlement, Settlement::Moving(moving) if !moving.running.is_empty());
     let in_flight = running
+        || snapshot.has_open_pin_bump_lanes()
         || crate::execution::checks_settlement::wave_in_flight(orch, &target.job_id).await?;
     let owed = match &snapshot.settlement {
         Settlement::Settled { verdictless } if snapshot.retired.is_none() => verdictless.clone(),
@@ -663,6 +664,7 @@ async fn checks(
     let mut unavailable_since: Option<i64> = None;
     let mut unplaced_since: Option<i64> = None;
     crate::orchestrator::wakes::take_settle_wake_back(orch, &wait.job_id, uri).await;
+    let mut request_settlements = crate::execution::checks::requests::subscribe_settlements();
     loop {
         stand_down_if_settled(db, wait_id).await?;
         let read = if own {
@@ -750,7 +752,14 @@ async fn checks(
         } else {
             QUIET_POLL
         };
-        tokio::time::sleep(interval).await;
+        if snapshot.has_open_pin_bump_lanes() {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = request_settlements.changed() => {}
+            }
+        } else {
+            tokio::time::sleep(interval).await;
+        }
     }
 }
 
@@ -1354,6 +1363,7 @@ mod tests {
             citation: None,
             job_id: "job".to_string(),
             request_id: None,
+            pin_bump_suite: None,
             name: name.to_string(),
             state,
             policy: "advisory".to_string(),

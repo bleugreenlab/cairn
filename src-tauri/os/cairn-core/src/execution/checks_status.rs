@@ -953,11 +953,15 @@ pub fn lane_existence(status: &NodeCheckStatus, cadence: WaveCadence) -> Option<
     match status.state {
         NodeCheckState::NotApplicable | NodeCheckState::Unsupported => None,
         NodeCheckState::Running => Some(LaneExistence::Pending { running: true }),
-        NodeCheckState::Pending => Some(if cadence.covers(&status.when) {
-            LaneExistence::Pending { running: false }
-        } else {
-            LaneExistence::Absent
-        }),
+        NodeCheckState::Pending => Some(
+            if cadence.covers(&status.when)
+                || (status.pin_bump_suite.is_some() && status.progress.is_some())
+            {
+                LaneExistence::Pending { running: false }
+            } else {
+                LaneExistence::Absent
+            },
+        ),
         NodeCheckState::Passed | NodeCheckState::Failed | NodeCheckState::Unverified => {
             let facts = status.parser.as_deref().map(|parser| VerdictFacts {
                 parser: std::borrow::Cow::Borrowed(parser),
@@ -1176,13 +1180,13 @@ impl WaveCadence {
     }
 }
 
-#[cfg(any(test, feature = "test-utils"))]
-pub fn test_status(name: &str, policy: &str, when: &str, state: NodeCheckState) -> NodeCheckStatus {
+fn empty_status(name: &str, policy: &str, when: &str, state: NodeCheckState) -> NodeCheckStatus {
     NodeCheckStatus {
         observation_id: None,
         citation: None,
         job_id: "job".to_string(),
         request_id: None,
+        pin_bump_suite: None,
         name: name.to_string(),
         state,
         policy: policy.to_string(),
@@ -1212,6 +1216,11 @@ pub fn test_status(name: &str, policy: &str, when: &str, state: NodeCheckState) 
         evidence: None,
         plan_audit_note: None,
     }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn test_status(name: &str, policy: &str, when: &str, state: NodeCheckState) -> NodeCheckStatus {
+    empty_status(name, policy, when, state)
 }
 
 struct PhaseClock {
@@ -1277,6 +1286,8 @@ impl PhaseClock {
 pub struct NodeCheckStatus {
     pub(crate) job_id: String,
     pub(crate) request_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) pin_bump_suite: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1594,6 +1605,7 @@ fn unsupported_lanes<'a>(
             citation: None,
             job_id: job_id.clone(),
             request_id: None,
+            pin_bump_suite: None,
             name: name.clone(),
             state: NodeCheckState::Unsupported,
             policy: declared("policy", CheckPolicy::Advisory.as_str()),
@@ -1995,6 +2007,7 @@ async fn live_statuses(
     );
     let mut statuses = statuses;
     project_compile_holds(db, job_id, &plan.head, &mut statuses).await;
+    project_pin_bump_lanes(orch, db, job_id, &plan.head, &mut statuses).await?;
     Some(with_unsupported_lanes(statuses, job_id, &plan.unsupported))
 }
 
@@ -2873,6 +2886,7 @@ async fn statuses_at_range(
         wave.and_then(|wave| wave.board.as_ref()),
     );
     project_compile_holds(db, job_id, &handoff_head, &mut statuses).await;
+    project_pin_bump_lanes(orch, db, job_id, &handoff_head, &mut statuses).await?;
     if let Some(refusal) = &runner_refusal {
         for status in &mut statuses {
             append_notice(status, refusal);
@@ -2883,6 +2897,114 @@ async fn statuses_at_range(
         job_id,
         &contract.contract.unsupported,
     ))
+}
+
+async fn project_pin_bump_lanes(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    job_id: &str,
+    head: &str,
+    statuses: &mut Vec<NodeCheckStatus>,
+) -> Option<()> {
+    use crate::execution::checks::requests::{self, CheckRequestAnswer};
+    let rows = match requests::pin_bump_requests_at(db, job_id, head).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::warn!("{error}");
+            return None;
+        }
+    };
+    let mut seen = HashSet::new();
+    let mut projected = Vec::new();
+    for row in rows {
+        let Some(platform) = row.placement().and_then(|pin| pin.selector().os.clone()) else {
+            continue;
+        };
+        if !seen.insert((row.suite.clone(), platform.clone())) {
+            continue;
+        }
+        let source = statuses.iter().find(|lane| lane.name == row.suite);
+        let mut lane = empty_status(
+            &format!("{} ({platform})", row.suite),
+            source.map_or("advisory", |lane| lane.policy.as_str()),
+            source.map_or("main", |lane| lane.when.as_str()),
+            NodeCheckState::Pending,
+        );
+        lane.job_id = job_id.to_string();
+        lane.executor = row.executor.clone();
+        if row.is_open() {
+            lane.request_id = row.request_id.clone();
+            if row.state == "running" {
+                lane.state = NodeCheckState::Running;
+                lane.progress = Some(LaneProgress::Running {
+                    since_unix_ms: row.state_since_ms.try_into().ok(),
+                });
+            } else {
+                lane.progress = Some(LaneProgress::Queued {
+                    behind: row.held_by.clone(),
+                });
+            }
+        } else {
+            match requests::request_answer(orch, db.clone(), &row).await {
+                Ok(CheckRequestAnswer::Complete { result })
+                    if result.no_verdict.is_none() && result.placement_unmet.is_none() =>
+                {
+                    lane.state = if !result.passed {
+                        NodeCheckState::Failed
+                    } else if !result.verified {
+                        NodeCheckState::Unverified
+                    } else {
+                        NodeCheckState::Passed
+                    };
+                    lane.observation_id = row.observation_id;
+                    lane.selection = result.selection;
+                    lane.notice = result.unverified_reason;
+                }
+                Ok(answer) => lane.notice = Some(requests::verdict_words(&answer)),
+                Err(error) => lane.notice = Some(error),
+            }
+        }
+        lane.pin_bump_suite = Some(row.suite);
+        projected.push(lane);
+    }
+    let plan = db
+        .query_opt_text(
+            "SELECT json_extract(pin_bump_plan_json,'$.lanes') FROM turn_end_check_attempts
+          WHERE job_id=?1 AND json_extract(pin_bump_plan_json,'$.head')=?2
+          ORDER BY created_at DESC LIMIT 1",
+            (job_id.to_string(), head.to_string()),
+        )
+        .await
+        .inspect_err(|error| log::warn!("pinBump plan unreadable: {error}"))
+        .ok()?;
+    if let Some(plan) = plan {
+        let lanes: Vec<crate::execution::checks_turn_end::PinBumpLane> =
+            serde_json::from_str(&plan)
+                .inspect_err(|error| log::warn!("pinBump plan invalid: {error}"))
+                .ok()?;
+        for lane in lanes {
+            if !seen.insert((lane.check.clone(), lane.platform.clone())) {
+                continue;
+            }
+            let mut status = empty_status(
+                &format!("{} ({})", lane.check, lane.platform),
+                "advisory",
+                "main",
+                NodeCheckState::Pending,
+            );
+            status.job_id = job_id.to_string();
+            status.pin_bump_suite = Some(lane.check);
+            status.notice =
+                Some("the wave did not record a check request for this platform".into());
+            projected.push(status);
+        }
+    }
+    statuses.retain(|status| {
+        status.when != "main" || !seen.iter().any(|(suite, _)| *suite == status.name)
+    });
+    projected.sort_by(|left, right| left.name.cmp(&right.name));
+    statuses.extend(projected);
+    Some(())
 }
 
 fn timed<T>(
@@ -3324,6 +3446,7 @@ fn assemble_statuses(
                 citation: None,
                 job_id: job_id.to_string(),
                 request_id: request_ids.get(&name).cloned(),
+                pin_bump_suite: None,
                 name,
                 state,
                 policy: check.policy.as_str().to_string(),
@@ -3486,6 +3609,7 @@ fn status_from_row(
         citation: None,
         job_id: job_id.to_string(),
         request_id,
+        pin_bump_suite: None,
         name: row.check_name.clone(),
         state,
         policy: policy.as_str().to_string(),
@@ -8594,6 +8718,173 @@ mod absent_contract_tests {
                     .await,
                     None
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pin_bump_platform_tests {
+    use super::projection_testing::{submitted_node, HeadConfig};
+    use super::*;
+    use crate::execution::checks::requests::{self, Coordinate, PIN_BUMP_CADENCE};
+    use crate::execution::checks_settlement::{node_checks_settlement_reading, TurnReading};
+    use crate::execution::checks_turn_end::{render_turn_end_checks_section, PlacementDetail};
+
+    use crate::runs::durable_suspend::{park_for_test, testing::durable_env, Condition, Record};
+    use std::time::Duration;
+
+    const CONFIG: &[u8] = b"checks:\n  managed-pins:\n    command: echo pins\n    when: main\n    mainCadence: {platforms: [linux, macos], notify: testing}\n";
+
+    #[tokio::test]
+    async fn pin_bump_platforms_project_and_hold_settlement_without_a_review_plan() {
+        let node = submitted_node(HeadConfig::InTree(Some(CONFIG)))
+            .await
+            .expect("pinBump settlement test requires jj");
+        let snapshot =
+            || node_checks_settlement_reading(&node.orch, "job-a", None, TurnReading::OwnWaiter);
+        let render = || render_turn_end_checks_section(&node.orch, "job-a", PlacementDetail::Full);
+        let original = snapshot().await.unwrap();
+        assert!(original.settlement.is_settled());
+        assert_eq!(original.statuses[0].state, NodeCheckState::NotApplicable);
+        assert!(render()
+            .await
+            .unwrap()
+            .contains("main cadence only, not run on this branch"));
+
+        for state in ["skipped", "cache_covered"] {
+            node.db
+                .execute(
+                    "INSERT INTO turn_end_check_attempts(id,job_id,state,created_at,updated_at)
+                 VALUES(?1,'job-a',?1,1,1)",
+                    (state,),
+                )
+                .await
+                .unwrap();
+            node.db
+                .execute(
+                    "UPDATE jobs SET turn_end_check_attempt_id=?1 WHERE id='job-a'",
+                    (state,),
+                )
+                .await
+                .unwrap();
+            let mut ids = Vec::new();
+            for platform in ["linux", "macos"] {
+                let mut spec = requests::testing::spec("managed-pins", Some(&node.head));
+                spec.project_id = "project-a".into();
+                spec.subject_job_id = "job-a".into();
+                spec.requester_job_id = Some("job-a".into());
+                spec.cadence = Some(PIN_BUMP_CADENCE);
+                spec.placement = Some(
+                    crate::execution::check_placement::CheckPlacementOverride::new(
+                        cairn_common::executor_protocol::ExecutorSelector {
+                            os: Some(platform.into()),
+                            ..Default::default()
+                        },
+                        cairn_common::executor_protocol::CheckSelectorSource::Explicit,
+                    )
+                    .unwrap(),
+                );
+                let accepted = requests::accept(
+                    &node.db,
+                    &spec,
+                    &spec.suite,
+                    &Coordinate::Commit(node.head.clone()),
+                )
+                .await
+                .unwrap();
+                ids.push(accepted.id);
+            }
+            node.db
+                .execute(
+                    "UPDATE check_requests SET state='running' WHERE id=?1",
+                    (ids[0].clone(),),
+                )
+                .await
+                .unwrap();
+            node.orch
+                .node_check_status_cache
+                .invalidate("job-a", "fixture accepted");
+            let current = snapshot().await.unwrap();
+            assert_eq!(current.wave_state.as_deref(), Some(state));
+            assert!(!current.settlement.is_settled());
+            assert_eq!(current.statuses.len(), 2);
+            assert_eq!(current.statuses[0].state, NodeCheckState::Running);
+            assert_eq!(current.statuses[1].state, NodeCheckState::Pending);
+            let checks = render().await.unwrap();
+            assert!(checks.contains("managed-pins (linux):"), "{checks}");
+            assert!(checks.contains("managed-pins (macos):"), "{checks}");
+            assert!(!checks.contains("main cadence only"), "{checks}");
+            assert!(!checks.contains("no lane has run it"), "{checks}");
+
+            let (waiter, base, _) = durable_env().await;
+            let record = Record {
+                condition: Condition::Checks {
+                    uri: "cairn://p/proj/1/1/builder/checks".into(),
+                    job_id: "job-a".into(),
+                    suite: None,
+                    own: true,
+                },
+                deadline: None,
+                ..base
+            };
+            park_for_test(&waiter.db.local, &record).await.unwrap();
+            let wait = crate::runs::owned_wait::trigger(
+                node.orch.clone(),
+                waiter.db.local.clone(),
+                record,
+            );
+            tokio::pin!(wait);
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut wait)
+                .await
+                .is_err());
+
+            for (id, passed) in ids.iter().zip([true, false]) {
+                let row = requests::load_request(&node.db, "project-a", id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let result = serde_json::from_value(serde_json::json!({
+                    "checkName": "managed-pins", "commitSha": node.head,
+                    "treeHash": "tree", "inputHash": "input", "environmentFingerprint": "env",
+                    "reusable": true, "disposition": "fresh", "passed": passed, "verified": passed,
+                    "outputTail": ""
+                }))
+                .unwrap();
+                requests::settle(
+                    &node.orch,
+                    &node.db,
+                    &row,
+                    requests::CheckRequestAnswer::Complete { result },
+                )
+                .await;
+                let after = snapshot().await.unwrap();
+                if passed {
+                    assert!(!after.settlement.is_settled(), "macos is still queued");
+                    let target = crate::execution::checks_settlement::ChecksTarget {
+                        uri: "cairn://p/proj/1/1/builder/checks".into(),
+                        job_id: "job-a".into(),
+                        label: "builder".into(),
+                    };
+                    crate::runs::owned_wait::own_checks_condition(&node.orch, target, None, None)
+                        .await
+                        .expect("a queued platform is already armed");
+                    assert_eq!(after.statuses[0].state, NodeCheckState::Passed);
+                    assert!(tokio::time::timeout(Duration::from_millis(100), &mut wait)
+                        .await
+                        .is_err());
+                } else {
+                    assert!(after.settlement.is_settled());
+                    assert_eq!(after.verdict(), "failed");
+                    assert_eq!(after.statuses[1].state, NodeCheckState::Failed);
+                    let answer = tokio::time::timeout(Duration::from_secs(15), &mut wait)
+                        .await
+                        .expect("settled wait did not finish")
+                        .unwrap();
+                    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                    assert_eq!(answer["outcome"], "settled");
+                    assert_eq!(answer["verdict"], "failed");
+                }
             }
         }
     }

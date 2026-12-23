@@ -820,7 +820,7 @@ pub(super) async fn drive(orch: &Orchestrator, db: Arc<LocalDb>, id: &str) {
         return;
     }
     let producer = lane_producer(orch, &db, &row.project_id, id, &lane).await;
-    let (progress, writer) = progress_writer(orch, db.clone(), id.to_string());
+    let (progress, writer) = progress_writer(orch, db.clone(), id.to_string(), None);
     let result = crate::execution::checks::execute_check_contract(
         orch,
         db.clone(),

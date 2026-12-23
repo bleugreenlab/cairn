@@ -77,16 +77,17 @@ pub(crate) use manual::ManualCaptureEvidence;
 pub(crate) use manual::{
     attach_integration_cache_capture, classify_manual_check_revision, execute_adopted_check_item,
     execute_check_contract, immutable_read_jj, record_unowned_adoption, recordable_without_adopter,
-    recover_manual_check_result, resolve_check_contract_at_commit,
-    resolve_check_contract_at_revision, run_manual_configured_check_with_progress,
-    CheckContractSnapshot, CheckRunProducer, CheckRunTarget, ManualCheckError, ManualCheckRequest,
-    ManualCheckRequestRow, ManualCheckRevision, ManualSeat, NO_VERDICT_SUPPRESSED,
+    recover_manual_check_result, resolve_check_contract_at_revision,
+    run_manual_configured_check_with_progress, CheckContractSnapshot, CheckRunProducer,
+    CheckRunTarget, ManualCheckError, ManualCheckRequest, ManualCheckRequestRow,
+    ManualCheckRevision, ManualSeat, NO_VERDICT_SUPPRESSED,
 };
 #[cfg(test)]
 use manual::{
     base_relative_transport, base_relative_transport_for, load_manual_run_row,
     manual_check_batch_item, manual_check_no_verdict, manual_configured_check_result,
     manual_progress_update, require_snapshot_command, resolve_base_relative_change,
+    resolve_check_contract_at_commit,
 };
 pub use manual::{
     manual_check_cache_context, CheckCapture, CheckMachine, ManualCheckCacheContext,

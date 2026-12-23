@@ -8,9 +8,8 @@ use cairn_uri::{build_node_checks_uri, build_task_checks_uri};
 use sha2::{Digest, Sha256};
 
 use crate::execution::checks::{
-    check_input_hashes, execute_check_contract, load_checks_contract_at_commit_detailed,
-    resolve_check_contract_at_commit, resolve_check_timeout_ms, turn_end_plans, CheckConsumer,
-    CheckExecMode, CheckFailureKind, CheckOutcome, CheckProducer, CheckRunProducer, CheckRunTarget,
+    check_input_hashes, load_checks_contract_at_commit_detailed, resolve_check_timeout_ms,
+    turn_end_plans, CheckConsumer, CheckExecMode, CheckFailureKind, CheckOutcome, CheckProducer,
     CheckStatusBoard, PlannedCheckBatchItem, PlannedCheckRequest, DEFAULT_REVIEW_CHECK_TIMEOUT_MS,
 };
 use crate::execution::inputs::{
@@ -1265,7 +1264,7 @@ pub(crate) async fn reconcile_turn_end_attempts_on_startup(orch: &Orchestrator) 
 
 pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot: TurnEndSlot) {
     let attempt_id = slot.attempt_id().to_string();
-    let mut pin_bump_lanes = None;
+    let mut pin_bump_head = None;
     let result =
         match transition_turn_end_attempt(&orch, &job_id, &attempt_id, "runtime_started", None) {
             Ok(()) => {
@@ -1274,28 +1273,12 @@ pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot
                     &job_id,
                     &attempt_id,
                     slot.cancel(),
-                    &mut pin_bump_lanes,
+                    &mut pin_bump_head,
                 )
                 .await
             }
             Err(error) => Err(error),
         };
-    if let Some(lanes) = pin_bump_lanes {
-        if !matches!(
-            result,
-            Ok(TurnEndDisposition::Withdrawn(_) | TurnEndDisposition::Cancelled(_))
-        ) {
-            tokio::select! {
-                biased;
-                reason = slot.cancel().cancelled() => log::info!(
-                    "turn-end checks for job {}: abandoning its pinBump lanes because {}",
-                    short_id(&job_id),
-                    reason.describe()
-                ),
-                () = lanes.finish() => {}
-            }
-        }
-    }
     if matches!(
         result,
         Ok(TurnEndDisposition::Skipped(_)
@@ -1311,6 +1294,19 @@ pub(crate) async fn run_turn_end_checks(orch: Orchestrator, job_id: String, slot
             ("failed", error)
         }
     };
+    if matches!(state, "withdrawn" | "cancelled") {
+        if let Some(head) = pin_bump_head {
+            match cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await {
+                Ok(db) => {
+                    crate::execution::checks::requests::cancel_pin_bump_requests(
+                        &orch, &db, &job_id, &head, false, &reason,
+                    )
+                    .await
+                }
+                Err(error) => log::warn!("could not cancel pinBump requests of {job_id}: {error}"),
+            }
+        }
+    }
     slot.finish(state, &reason).await;
 }
 
@@ -2109,7 +2105,7 @@ async fn run_turn_end_checks_inner(
     job_id: &str,
     attempt_id: &str,
     cancel: &TurnEndCancel,
-    pin_bump_lanes: &mut Option<PinBumpLanesTask>,
+    pin_bump_head: &mut Option<String>,
 ) -> Result<TurnEndDisposition, String> {
     let owning_db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
@@ -2337,16 +2333,16 @@ async fn run_turn_end_checks_inner(
     match owed {
         Ok(lanes) if lanes.is_empty() => {}
         Ok(lanes) => {
-            *pin_bump_lanes = Some(launch_pin_bump_lanes(
-                orch,
-                owning_db.clone(),
-                job_id,
-                &coords,
-                &sealed_commit,
-                &target_head,
-                capture.clone(),
-                lanes,
-            ));
+            *pin_bump_head = Some(sealed_commit.clone());
+            let plan = serde_json::json!({"head": sealed_commit, "lanes": lanes}).to_string();
+            if let Err(error) = owning_db.execute(
+                "UPDATE turn_end_check_attempts SET pin_bump_plan_json=?1 WHERE id=?2 AND job_id=?3",
+                (plan, attempt_id.to_string(), job_id.to_string()),
+            ).await {
+                log::warn!("pinBump plan for {job_id} was not recorded: {error}");
+            }
+            orch.node_check_status_cache.invalidate(job_id, "pinBump plan recorded");
+            file_pin_bump_lanes(orch, &owning_db, job_id, &coords, &capture, lanes).await;
         }
         Err(error) => log::warn!(
             "turn-end checks for job {}: the target's pinBumps at {target_head} are unreadable, so this wave requests no pinBump lanes: {error}",
@@ -3197,10 +3193,10 @@ async fn run_turn_end_checks_inner(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct PinBumpLane {
-    check: String,
-    platform: String,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PinBumpLane {
+    pub(crate) check: String,
+    pub(crate) platform: String,
 }
 
 impl std::fmt::Display for PinBumpLane {
@@ -3233,156 +3229,55 @@ fn pin_bump_lanes_owed(
     Ok(lanes.into_iter().collect())
 }
 
-struct PinBumpLanesTask(tokio::task::JoinHandle<()>);
-
-impl PinBumpLanesTask {
-    async fn finish(mut self) {
-        let _ = (&mut self.0).await;
-    }
-}
-
-impl Drop for PinBumpLanesTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-struct PinBumpLaneScope {
-    job_id: String,
-    project_id: String,
-    project_key: String,
-    repository_path: String,
-    head: String,
-    target_head: String,
-    capture: crate::runs::branch::CapturedRevision,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn launch_pin_bump_lanes(
+async fn file_pin_bump_lanes(
     orch: &Orchestrator,
-    db: std::sync::Arc<LocalDb>,
+    db: &std::sync::Arc<LocalDb>,
     job_id: &str,
     coords: &JobCoords,
-    head: &str,
-    target_head: &str,
-    capture: crate::runs::branch::CapturedRevision,
+    capture: &crate::runs::branch::CapturedRevision,
     lanes: Vec<PinBumpLane>,
-) -> PinBumpLanesTask {
-    log::info!(
-        "turn-end checks for job {}: the head changes a pin the target's pinBumps declares, so this wave also requests [{}], each on its own platform",
-        short_id(job_id),
-        lanes
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let scope = PinBumpLaneScope {
-        job_id: job_id.to_string(),
-        project_id: coords.project_id.clone(),
-        project_key: coords.project_key.clone(),
-        repository_path: coords.repository_path.clone(),
-        head: head.to_string(),
-        target_head: target_head.to_string(),
-        capture,
-    };
-    let orch = orch.clone();
-    PinBumpLanesTask(cairn_common::task::spawn(async move {
-        let results = futures_util::future::join_all(
-            lanes
-                .iter()
-                .map(|lane| run_pin_bump_lane(&orch, db.clone(), &scope, lane)),
-        )
-        .await;
-        for (lane, result) in lanes.iter().zip(results) {
-            match result {
-                Ok(summary) => log::info!(
-                    "turn-end checks for job {}: pinBump lane {lane}: {summary}",
-                    short_id(&scope.job_id)
-                ),
-                Err(error) => log::warn!(
-                    "turn-end checks for job {}: pinBump lane {lane} recorded no verdict: {error}",
-                    short_id(&scope.job_id)
-                ),
+) {
+    use crate::execution::checks::requests::{self, CheckRequestSpec, PIN_BUMP_CADENCE};
+    for lane in lanes {
+        let placement = match crate::execution::check_placement::CheckPlacementOverride::new(
+            cairn_common::executor_protocol::ExecutorSelector {
+                os: Some(lane.platform.clone()),
+                ..Default::default()
+            },
+            cairn_common::executor_protocol::CheckSelectorSource::Explicit,
+        ) {
+            Ok(placement) => placement,
+            Err(error) => {
+                log::warn!("could not place pinBump lane {lane}: {error}");
+                continue;
             }
+        };
+        if let Err(error) = requests::file_pin_bump_request(
+            orch,
+            db,
+            CheckRequestSpec {
+                consumer: CheckConsumer::Requested,
+                priority: CellPriority::ReviewCheck,
+                project_id: coords.project_id.clone(),
+                project_key: coords.project_key.clone(),
+                suite: lane.check.clone(),
+                revision: Some(capture.commit_id.clone()),
+                subject_job_id: job_id.to_string(),
+                placement: Some(placement),
+                retry: false,
+                requester_ref: format!("pinBump wave for {job_id}"),
+                requester_job_id: Some(job_id.to_string()),
+                cadence: Some(PIN_BUMP_CADENCE),
+                selection: cairn_fleet::check_declaration::RequestedSelection::Full,
+                paced_origin: false,
+            },
+            capture.clone(),
+        )
+        .await
+        {
+            log::warn!("could not file pinBump lane {lane}: {error}");
         }
-    }))
-}
-
-async fn run_pin_bump_lane(
-    orch: &Orchestrator,
-    db: std::sync::Arc<LocalDb>,
-    scope: &PinBumpLaneScope,
-    lane: &PinBumpLane,
-) -> Result<String, String> {
-    let placement = crate::execution::check_placement::CheckPlacementOverride::new(
-        cairn_common::executor_protocol::ExecutorSelector {
-            os: Some(lane.platform.clone()),
-            ..Default::default()
-        },
-        cairn_common::executor_protocol::CheckSelectorSource::Explicit,
-    )?;
-    let mut contract = resolve_check_contract_at_commit(
-        orch,
-        db.clone(),
-        CheckRunTarget {
-            job_id: scope.job_id.clone(),
-            project_id: scope.project_id.clone(),
-            project_key: scope.project_key.clone(),
-            repository_path: scope.repository_path.clone(),
-            attribution_target: scope.target_head.clone(),
-            attribution_commit: None,
-        },
-        scope.head.clone(),
-        &lane.check,
-        Some(&placement),
-        cairn_fleet::check_declaration::RequestedSelection::Full,
-    )
-    .await?;
-    let cache_scope = format!(
-        "turn-checks:{}:pin-bump:{}:{}",
-        scope.job_id, lane.check, lane.platform
-    );
-    let issue = issue_id_for_job(&db, &scope.job_id).await;
-    contract.project_caches = crate::runs::branch::resolve_automatic_check_project_caches(
-        orch,
-        &scope.capture,
-        &cache_scope,
-        issue.as_deref(),
-    )
-    .await?;
-    let result = execute_check_contract(
-        orch,
-        db,
-        contract,
-        CheckRunProducer {
-            identity: CheckProducer::new(CheckConsumer::Requested, &scope.job_id),
-            adopt: None,
-            tool_use_id: format!(
-                "turn-checks:{}:pin-bump:{}:{}",
-                scope.job_id, lane.check, lane.platform
-            ),
-            node_kind: format!("pin-bump {}", lane.platform),
-            owner_job_id: Some(scope.job_id.clone()),
-            seat: cairn_fleet::seat::CheckSeat::Ordinary,
-        },
-        false,
-        std::sync::Arc::new(|_| {}),
-    )
-    .await?;
-    let verdict = match &result.no_verdict {
-        Some(no_verdict) => format!("no verdict ({}: {})", no_verdict.kind, no_verdict.cause),
-        None if result.passed => "passed".to_string(),
-        None => "failed".to_string(),
-    };
-    Ok(format!(
-        "{verdict}, {} ({})",
-        result.disposition,
-        result
-            .observation_ref
-            .as_deref()
-            .unwrap_or("no observation recorded")
-    ))
+    }
 }
 
 const TURN_CHECK_FINGERPRINT_VERSION: &str = "turn-check-state-v3";
@@ -4083,6 +3978,15 @@ fn push_check_lines(
                     out.push_str(tail.trim_end());
                     out.push_str("\n```\n");
                 }
+            }
+            NodeCheckState::Pending
+                if status.pin_bump_suite.is_some() && status.progress.is_none() =>
+            {
+                let detail = status
+                    .notice
+                    .as_deref()
+                    .unwrap_or("no verdict recorded at this head");
+                out.push_str(&format!("- {}: {detail}\n", status.name));
             }
             NodeCheckState::Pending => match (cadence, existence) {
                 (None, _) => out.push_str(&format!(
@@ -5797,6 +5701,7 @@ mod tests {
             citation: None,
             job_id: "job".to_string(),
             request_id: None,
+            pin_bump_suite: None,
             name: name.to_string(),
             state,
             policy: "advisory".to_string(),

@@ -619,6 +619,87 @@ pub async fn requests_pinned_to(
     Ok(pinned)
 }
 
+pub(crate) const PIN_BUMP_CADENCE: &str = "pin-bump";
+
+pub(crate) async fn pin_bump_requests_at(
+    db: &LocalDb,
+    job_id: &str,
+    head: &str,
+) -> Result<Vec<CheckRequestRow>, String> {
+    db.query_all(
+        format!(
+            "SELECT {ROW_COLUMNS} FROM check_requests
+                 WHERE requester_job_id=?1 AND cadence=?2 AND commit_sha=?3
+                 ORDER BY number DESC"
+        ),
+        (
+            job_id.to_string(),
+            PIN_BUMP_CADENCE.to_string(),
+            head.to_string(),
+        ),
+        CheckRequestRow::from_row,
+    )
+    .await
+    .map_err(|error| format!("read pinBump requests: {error}"))
+}
+
+pub(crate) async fn cancel_pin_bump_requests(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    job_id: &str,
+    head: &str,
+    stale: bool,
+    reason: &str,
+) {
+    let relation = if stale { "<>" } else { "=" };
+    let rows = db
+        .query_all(
+            format!(
+                "SELECT {ROW_COLUMNS} FROM check_requests
+                 WHERE requester_job_id=?1 AND cadence=?2 AND commit_sha {relation} ?3
+                   AND state IN {OPEN_STATES}"
+            ),
+            (
+                job_id.to_string(),
+                PIN_BUMP_CADENCE.to_string(),
+                head.to_string(),
+            ),
+            CheckRequestRow::from_row,
+        )
+        .await;
+    match rows {
+        Ok(rows) => {
+            for row in rows {
+                if let Err(error) = cancel_check_request(orch, db, &row, reason).await {
+                    log::warn!("could not cancel pinBump request {}: {error}", row.id);
+                }
+            }
+        }
+        Err(error) => log::warn!("could not read open pinBump requests of {job_id}: {error}"),
+    }
+}
+
+pub(crate) async fn file_pin_bump_request(
+    orch: &Orchestrator,
+    db: &Arc<LocalDb>,
+    spec: CheckRequestSpec,
+    capture: crate::runs::branch::CapturedRevision,
+) -> Result<(), String> {
+    let coordinate = Coordinate::Commit(capture.commit_id.clone());
+    let accepted = accept(db, &spec, &spec.suite, &coordinate).await?;
+    orch.node_check_status_cache
+        .invalidate(&spec.subject_job_id, "pinBump request accepted");
+    if !accepted.joined {
+        spawn_driver(
+            orch,
+            db.clone(),
+            accepted.id,
+            Some(ManualCheckRevision::Captured(Box::new(capture))),
+        );
+    }
+    Ok(())
+}
+
 pub async fn file_check_request(
     orch: &Orchestrator,
     input: impl Into<CheckRequestInput>,
@@ -1545,7 +1626,12 @@ async fn drive_fresh(
         Some(judge) => super::ManualSeat::Requested(judge),
         None => super::ManualSeat::Chosen(cairn_fleet::seat::CheckSeat::Ordinary),
     };
-    let (progress, writer) = progress_writer(orch, db.clone(), id.to_string());
+    let (progress, writer) = progress_writer(
+        orch,
+        db.clone(),
+        id.to_string(),
+        (row.cadence.as_deref() == Some(PIN_BUMP_CADENCE)).then(|| job_id.clone()),
+    );
     let result = off_frame(|| {
         super::run_manual_configured_check_with_progress(
             orch,
@@ -1757,6 +1843,7 @@ fn progress_writer(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: String,
+    pin_bump_job: Option<String>,
 ) -> (
     super::manual::ManualCheckProgress,
     tokio::task::JoinHandle<()>,
@@ -1764,9 +1851,14 @@ fn progress_writer(
     let orch = orch.clone();
     coalescing_progress_writer(PROGRESS_DIAGNOSTIC_INTERVAL, move |update| {
         let (orch, db, id) = (orch.clone(), db.clone(), id.clone());
+        let pin_bump_job = pin_bump_job.clone();
         async move {
             if let Err(error) = record_progress(&db, &id, &update).await {
                 log::warn!("check request {id}: progress not recorded: {error}");
+            }
+            if let Some(job_id) = pin_bump_job {
+                orch.node_check_status_cache
+                    .invalidate(&job_id, "pinBump request progress");
             }
             if update.held_by.is_some() {
                 answered::on_refusal(&orch, &db, &id, now_ms()).await;
@@ -2012,7 +2104,18 @@ async fn settle_row(
         }
     }
     requester_parked = requester_parked || delivery::requester_parked(orch, row).await;
+    if row.cadence.as_deref() == Some(PIN_BUMP_CADENCE) {
+        if let Some(job_id) = row.requester_job_id.as_deref() {
+            orch.node_check_status_cache
+                .invalidate(job_id, "pinBump request settled");
+        }
+    }
     SETTLED.send_modify(|generation| *generation += 1);
+    if row.cadence.as_deref() == Some(PIN_BUMP_CADENCE) {
+        if let Some(job_id) = row.requester_job_id.as_deref() {
+            let _ = crate::orchestrator::wakes::route_checks_settled_edge(orch, job_id).await;
+        }
+    }
     super::handoff::on_settled(orch, row, &answer).await;
     delivery::announce(orch, db, row, &answer, requester_parked).await;
     true

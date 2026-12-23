@@ -73,17 +73,32 @@ pub(crate) fn classify(
             waiting_on_turn: true,
         });
     }
-    if wave_in_flight && !pending.is_empty() {
+    let requested_pending = statuses.iter().any(open_pin_bump_lane);
+    if requested_pending || (wave_in_flight && !pending.is_empty()) {
         return Settlement::Moving(Moving {
             running,
             awaiting: pending,
-            reason: "a check wave is in flight and has not selected these lanes yet".to_string(),
+            reason: if requested_pending {
+                "a pinBump platform lane is waiting to run"
+            } else {
+                "a check wave is in flight and has not selected these lanes yet"
+            }
+            .to_string(),
             waiting_on_turn: false,
         });
     }
     Settlement::Settled {
         verdictless: pending,
     }
+}
+
+fn open_pin_bump_lane(status: &NodeCheckStatus) -> bool {
+    status.pin_bump_suite.is_some()
+        && status.progress.is_some()
+        && matches!(
+            status.state,
+            NodeCheckState::Pending | NodeCheckState::Running
+        )
 }
 
 fn plural_lanes(count: usize, one: &str, many: &str) -> String {
@@ -116,6 +131,9 @@ impl From<&RetiredNode> for Retirement {
 }
 
 impl ChecksSnapshot {
+    pub(crate) fn has_open_pin_bump_lanes(&self) -> bool {
+        self.statuses.iter().any(open_pin_bump_lane)
+    }
     fn retired_unsettled(&self) -> bool {
         let Some(retired) = &self.retired else {
             return false;
@@ -634,6 +652,13 @@ async fn settlement_snapshot(
     let lanes_on_record = retired
         .as_ref()
         .is_none_or(|retired| retired.plan.is_some());
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let attempt = crate::execution::checks_turn_end::current_turn_end_attempt(&db, job_id).await?;
+    let durable_moving = attempt
+        .as_ref()
+        .is_some_and(|attempt| durable_moving_state(&attempt.state));
     let recorded = match head {
         Some(head) => {
             crate::execution::checks_status::node_check_statuses_at_head(orch, job_id, head).await
@@ -657,7 +682,9 @@ async fn settlement_snapshot(
         Some(suite) => {
             let matched: Vec<NodeCheckStatus> = statuses
                 .iter()
-                .filter(|status| status.name == suite)
+                .filter(|status| {
+                    status.name == suite || status.pin_bump_suite.as_deref() == Some(suite)
+                })
                 .cloned()
                 .collect();
             if matched.is_empty() {
@@ -703,13 +730,6 @@ async fn settlement_snapshot(
             _ => stored,
         }
     };
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    let attempt = crate::execution::checks_turn_end::current_turn_end_attempt(&db, job_id).await?;
-    let durable_moving = attempt
-        .as_ref()
-        .is_some_and(|attempt| durable_moving_state(&attempt.state));
     let wave_state = attempt
         .as_ref()
         .filter(|attempt| !durable_moving_state(&attempt.state))
@@ -723,7 +743,25 @@ async fn settlement_snapshot(
         })
     });
     let wave_in_flight = retired.is_none() && (durable_moving || wave_running_here(orch, job_id));
-    let settlement = classify(&statuses, turn, wave_in_flight);
+    let mut settlement = classify(&statuses, turn, wave_in_flight);
+    if suite.is_none()
+        && retired.is_none()
+        && settlement.is_settled()
+        && durable_moving
+        && attempt.as_ref().is_some_and(|attempt| {
+            matches!(
+                attempt.state.as_str(),
+                "requested" | "claimed" | "runtime_started"
+            )
+        })
+    {
+        settlement = Settlement::Moving(Moving {
+            running: Vec::new(),
+            awaiting: Vec::new(),
+            reason: "the review wave is determining which lanes to run".into(),
+            waiting_on_turn: false,
+        });
+    }
     let platform_gaps = if suite.is_none() && settlement.is_settled() {
         tokio::time::timeout(
             PLATFORM_GAP_BOUND,
@@ -911,6 +949,7 @@ mod tests {
             citation: None,
             job_id: "job".to_string(),
             request_id: None,
+            pin_bump_suite: None,
             name: name.to_string(),
             state,
             policy: "advisory".to_string(),

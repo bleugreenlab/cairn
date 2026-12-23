@@ -64,6 +64,7 @@ fn waited_on_lanes(
                 citation: None,
                 job_id: "j-prod".to_string(),
                 request_id: None,
+                pin_bump_suite: None,
                 name: name.to_string(),
                 state: *state,
                 policy: "advisory".to_string(),

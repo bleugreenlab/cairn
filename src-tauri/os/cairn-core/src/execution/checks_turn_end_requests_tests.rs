@@ -557,3 +557,65 @@ async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
     );
     assert_eq!(h.tip(BRANCH), head);
 }
+
+#[tokio::test]
+async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_them() {
+    use crate::execution::checks::requests::pin_bump_requests_at;
+    use crate::orchestrator::base_advance::preparation::testing::{harness, BRANCH, JOB};
+
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let h = harness(&bin, "turn_end_pin_bump_requests").await;
+    crate::projects::library_trust::trust_for_test(&h.db, "proj-1").await;
+    std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
+    h.advance_main(
+        ".cairn/config.yaml",
+        "checks:\n  pins:\n    command: echo pins\n    when: main\n    verdictPlatforms: [linux, macos]\npinBumps:\n  tool:\n    pin: tool-pin.json\n    frozen: [integration]\n    checks: [pins]\n    platforms: [linux, macos]\n",
+    );
+    h.commit(&h.branch_ws, BRANCH, "tool-pin.json", "{}\n");
+    let attempt = run_wave(&h.orch, JOB).await;
+    let state =
+        h.db.query_opt_text(
+            "SELECT state FROM turn_end_check_attempts WHERE id=?1",
+            (attempt,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.as_deref(), Some("skipped"));
+    assert!(!h.orch.turn_end_checks_in_flight(JOB));
+    let head = h.tip(BRANCH);
+    let lanes = pin_bump_requests_at(&h.db, JOB, &head).await.unwrap();
+    assert_eq!(lanes.len(), 2);
+    let mut platforms = BTreeSet::new();
+    for lane in lanes {
+        assert_eq!(lane.suite, "pins");
+        assert_eq!(
+            lane.selection,
+            cairn_fleet::check_declaration::RequestedSelection::Full
+        );
+        assert!(lane.is_open());
+        platforms.insert(lane.placement().unwrap().selector().os.clone().unwrap());
+    }
+    assert_eq!(platforms, BTreeSet::from(["linux".into(), "macos".into()]));
+
+    h.commit(&h.branch_ws, BRANCH, "next.rs", "fn next() {}\n");
+    crate::execution::checks::cancel_stale_review_on_branch_advance(
+        &h.orch,
+        JOB,
+        crate::execution::checks::BranchAdvance::Commit,
+    )
+    .await;
+    let mut events = crate::execution::checks::requests::subscribe_settlements();
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let lanes = pin_bump_requests_at(&h.db, JOB, &head).await.unwrap();
+            if lanes.iter().all(|lane| lane.state == "cancelled") {
+                break;
+            }
+            events.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("superseded lanes settle as cancelled");
+}

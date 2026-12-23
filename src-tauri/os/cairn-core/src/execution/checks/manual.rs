@@ -528,6 +528,12 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
         .await
         .map_err(|error| error.to_string())?;
     let row = load_manual_job_row(&db, job_id).await?;
+    let prepared_capture = match &revision {
+        ManualCheckRevision::Captured(capture) if capture.prepared.is_some() => {
+            Some(capture.clone())
+        }
+        _ => None,
+    };
     let coordinate = off_frame(|| {
         capture_manual_check_coordinate(orch, &row, revision, check_name, request_number)
     })
@@ -539,14 +545,15 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
         repository_path,
         ..
     } = row;
-    let (request_id, recorded_context, provenance) = if let Some(number) = request_number {
+    let (request_id, recorded_context, provenance, pin_bump) = if let Some(number) = request_number
+    {
         let record = db.query_opt(
-            "SELECT id, context_json, cache_provenance_json FROM check_requests WHERE project_id=?1 AND number=?2",
+            "SELECT id, context_json, cache_provenance_json, cadence FROM check_requests WHERE project_id=?1 AND number=?2",
             cairn_db::turso::params![project_id.as_str(), number as i64],
-            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?)),
+            |row| Ok((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?, row.opt_text(3)?)),
         ).await.map_err(|error| error.to_string())?;
         match record {
-            Some((id, context, provenance)) => (
+            Some((id, context, provenance, cadence)) => (
                 id,
                 context
                     .map(|json| serde_json::from_str::<ManualCheckRecoveryContext>(&json))
@@ -560,11 +567,12 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
                     .map_err(|error| {
                         format!("unreadable authenticated check provenance: {error}")
                     })?,
+                cadence.as_deref() == Some(super::requests::PIN_BUMP_CADENCE),
             ),
-            None => (String::new(), None, None),
+            None => (String::new(), None, None, false),
         }
     } else {
-        (String::new(), None, None)
+        (String::new(), None, None, false)
     };
     let recorded_revision = recorded_context.as_ref().map(|context| {
         context
@@ -572,6 +580,22 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
             .clone()
             .unwrap_or_else(|| ConfigRevision::InTreeCommit(coordinate.commit.clone()))
     });
+    let attribution_commit = if pin_bump {
+        prepared_capture
+            .as_ref()
+            .and_then(|capture| capture.attribution().1)
+            .or_else(|| {
+                recorded_context
+                    .as_ref()?
+                    .capture
+                    .as_ref()?
+                    .base_commit
+                    .clone()
+            })
+            .or(coordinate.attribution_commit)
+    } else {
+        coordinate.attribution_commit
+    };
     let mut snapshot = off_frame(|| {
         resolve_check_contract_at_revision(
             orch,
@@ -582,7 +606,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
                 project_key,
                 repository_path,
                 attribution_target: coordinate.attribution_label,
-                attribution_commit: coordinate.attribution_commit,
+                attribution_commit,
             },
             coordinate.commit,
             recorded_revision.as_ref(),
@@ -600,6 +624,23 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
                 .and_then(|provenance| provenance.filing_capture.clone())
                 .or(coordinate.capture)
         });
+    if let Some(capture) = prepared_capture.filter(|_| pin_bump) {
+        let issue = db
+            .query_opt_text(
+                "SELECT issue_id FROM jobs WHERE id=?1",
+                (snapshot.context.job_id.clone(),),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        snapshot.project_caches = crate::runs::branch::resolve_automatic_check_project_caches(
+            orch,
+            &capture,
+            &request_id,
+            issue.as_deref(),
+        )
+        .await?;
+        return Ok(snapshot);
+    }
     snapshot.project_caches = off_frame(|| {
         crate::runs::branch::resolve_requested_check_project_caches(
             orch,
@@ -676,6 +717,7 @@ pub(crate) struct CheckRunTarget {
     pub(crate) attribution_commit: Option<String>,
 }
 
+#[cfg(test)]
 pub(crate) async fn resolve_check_contract_at_commit(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
