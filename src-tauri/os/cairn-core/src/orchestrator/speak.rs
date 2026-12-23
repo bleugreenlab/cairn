@@ -45,10 +45,18 @@ impl Orchestrator {
         text: &str,
         limits: ClipLimits,
     ) -> Result<Spoken, String> {
-        let ClipLimits {
-            deadline,
-            max_bytes,
-        } = limits;
+        self.speak_with_deadline(project_id, model, provider, request, text, || limits)
+    }
+
+    fn speak_with_deadline(
+        &self,
+        project_id: Option<&str>,
+        model: Option<&str>,
+        provider: Option<&str>,
+        request: SpeechRequest,
+        text: &str,
+        limits: impl FnOnce() -> ClipLimits,
+    ) -> Result<Spoken, String> {
         let model = self.explicit_model_for(DefaultedVerb::Speak, model)?;
         if text.trim().is_empty() {
             return Err("there is no text to speak".to_string());
@@ -91,6 +99,10 @@ impl Orchestrator {
             },
         )
         .map_err(|error| error.to_string())?;
+        let ClipLimits {
+            deadline,
+            max_bytes,
+        } = limits();
         let format = *speech.format();
         let mut audio = Vec::new();
         let usage = loop {
@@ -183,49 +195,82 @@ pub mod testing {
         StreamUpstream,
     };
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+    #[cfg(test)]
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
+    #[cfg(test)]
     use std::time::Duration;
 
     pub type Asked = (String, String, String, Option<String>);
 
+    #[cfg(test)]
+    struct CancellationProbe {
+        entered: std::sync::mpsc::Sender<()>,
+        observed: tokio::sync::oneshot::Sender<()>,
+    }
+
     pub struct Voicebox {
         pub chunks: Vec<Vec<u8>>,
-        pub hold: Duration,
         pub asked: Mutex<Vec<Asked>>,
-        pub cancelled: Arc<AtomicBool>,
+        #[cfg(test)]
+        probe: Mutex<Option<CancellationProbe>>,
     }
 
     impl Voicebox {
-        pub fn new(chunks: &[&[u8]], hold: Duration) -> Self {
+        pub fn new(chunks: &[&[u8]]) -> Self {
             Self {
                 chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
-                hold,
                 asked: Mutex::new(Vec::new()),
-                cancelled: Arc::new(AtomicBool::new(false)),
+                #[cfg(test)]
+                probe: Mutex::new(None),
             }
+        }
+
+        #[cfg(test)]
+        pub(super) fn cancellation_probe() -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        ) {
+            let (entered, entry) = std::sync::mpsc::channel();
+            let (observed, cancellation) = tokio::sync::oneshot::channel();
+            let voicebox = Self::new(&[]);
+            *voicebox.probe.lock().unwrap() = Some(CancellationProbe { entered, observed });
+            (voicebox, entry, cancellation)
         }
     }
 
     pub struct Clip {
         pub chunks: VecDeque<Vec<u8>>,
-        pub hold: Duration,
-        pub cancel: Arc<AtomicBool>,
-        pub cancelled: Arc<AtomicBool>,
+        #[cfg(test)]
+        cancel: Arc<AtomicBool>,
+        #[cfg(test)]
+        probe: Option<CancellationProbe>,
     }
 
     impl Iterator for Clip {
         type Item = Result<Vec<u8>, SpeechWireError>;
 
         fn next(&mut self) -> Option<Self::Item> {
-            let started = Instant::now();
-            while started.elapsed() < self.hold {
-                if self.cancel.load(Ordering::SeqCst) {
-                    self.cancelled.store(true, Ordering::SeqCst);
-                    return None;
+            #[cfg(test)]
+            if let Some(probe) = self.probe.take() {
+                probe
+                    .entered
+                    .send(())
+                    .expect("the deadline waiter is alive");
+                let watchdog = Instant::now() + Duration::from_secs(10);
+                while !self.cancel.load(Ordering::SeqCst) {
+                    assert!(
+                        Instant::now() < watchdog,
+                        "the clip did not see cancellation"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                let _ = probe.observed.send(());
+                return None;
             }
+
             self.chunks.pop_front().map(Ok)
         }
     }
@@ -252,7 +297,7 @@ pub mod testing {
             &self,
             _route: &SpeechRoute,
             clip: &ClipRequest,
-            cancel: &Arc<AtomicBool>,
+            _cancel: &Arc<AtomicBool>,
         ) -> Result<Box<dyn ClipUpstream>, SpeechWireError> {
             self.asked.lock().unwrap().push((
                 clip.model.clone(),
@@ -262,9 +307,10 @@ pub mod testing {
             ));
             Ok(Box::new(Clip {
                 chunks: self.chunks.clone().into(),
-                hold: self.hold,
-                cancel: cancel.clone(),
-                cancelled: self.cancelled.clone(),
+                #[cfg(test)]
+                cancel: _cancel.clone(),
+                #[cfg(test)]
+                probe: self.probe.lock().unwrap().take(),
             }))
         }
     }
@@ -314,8 +360,6 @@ pub(crate) mod tests {
 
     use crate::models::UpdateSettings;
 
-    use std::sync::atomic::Ordering;
-
     use std::time::Duration;
     fn mp3() -> SpeechRequest {
         SpeechRequest {
@@ -353,8 +397,7 @@ pub(crate) mod tests {
     const SECOND: Duration = Duration::from_secs(1);
     #[tokio::test(flavor = "multi_thread")]
     async fn a_named_model_speaks_one_finished_clip_in_the_format_asked() {
-        let (orch, voicebox, key) =
-            workspace(Voicebox::new(&[b"ID3a", b"bc"], Duration::ZERO)).await;
+        let (orch, voicebox, key) = workspace(Voicebox::new(&[b"ID3a", b"bc"])).await;
         let spoken = speak(
             &orch,
             Some("tts-1"),
@@ -377,7 +420,7 @@ pub(crate) mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn the_offer_default_pcm_comes_back_as_a_wav_file() {
-        let (orch, _, _) = workspace(Voicebox::new(&[b"\x01\x00\x02\x00"], Duration::ZERO)).await;
+        let (orch, _, _) = workspace(Voicebox::new(&[b"\x01\x00\x02\x00"])).await;
         let spoken = speak(
             &orch,
             Some("tts-1"),
@@ -395,7 +438,7 @@ pub(crate) mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn what_cannot_be_spoken_is_refused_before_any_call() {
-        let (orch, voicebox, _) = workspace(Voicebox::new(&[b"x"], Duration::ZERO)).await;
+        let (orch, voicebox, _) = workspace(Voicebox::new(&[b"x"])).await;
         let refused = speak(&orch, None, mp3(), "Hi.", SECOND, 1 << 20)
             .await
             .unwrap_err();
@@ -428,30 +471,34 @@ pub(crate) mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn a_clip_that_outruns_its_deadline_is_dropped_and_its_call_cancelled() {
-        let (orch, voicebox, _) = workspace(Voicebox::new(&[b"x"], 3 * SECOND)).await;
-        let refused = speak(
-            &orch,
-            Some("tts-1"),
-            mp3(),
-            "Hi.",
-            Duration::from_millis(200),
-            1 << 20,
-        )
+        let (voicebox, entry, cancellation) = Voicebox::cancellation_probe();
+        let (orch, _, _) = workspace(voicebox).await;
+        let refused = tokio::task::spawn_blocking(move || {
+            orch.speak_with_deadline(None, Some("tts-1"), None, mp3(), "Hi.", || {
+                entry
+                    .recv_timeout(10 * SECOND)
+                    .expect("the upstream iterator entered before arming the deadline");
+                ClipLimits {
+                    deadline: Instant::now() + Duration::from_millis(10),
+                    max_bytes: 1 << 20,
+                }
+            })
+        })
         .await
+        .unwrap()
         .unwrap_err();
-        assert!(refused.contains("timeout"), "{refused}");
-        let deadline = Instant::now() + 2 * SECOND;
-        while !voicebox.cancelled.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(
-            voicebox.cancelled.load(Ordering::SeqCst),
-            "the upstream clip was cancelled"
+        assert_eq!(
+            refused,
+            "the speech did not finish before the item's timeout"
         );
+        tokio::time::timeout(10 * SECOND, cancellation)
+            .await
+            .expect("the upstream clip acknowledged cancellation in time")
+            .expect("the upstream clip observed cancellation");
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn a_clip_past_the_attachment_ceiling_is_refused() {
-        let (orch, _, _) = workspace(Voicebox::new(&[b"0123456789"], Duration::ZERO)).await;
+        let (orch, _, _) = workspace(Voicebox::new(&[b"0123456789"])).await;
         let refused = speak(&orch, Some("tts-1"), mp3(), "Hi.", 5 * SECOND, 4)
             .await
             .unwrap_err();

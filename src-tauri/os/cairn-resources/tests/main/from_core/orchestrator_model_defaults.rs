@@ -117,7 +117,7 @@ async fn an_image_model_nothing_serves_is_refused_and_a_stored_one_survives_its_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_speech_model_nothing_serves_is_refused_and_a_stored_one_survives_its_provider() {
     use cairn_core::internal::orchestrator::speak::testing::{workspace, Voicebox};
-    let (orch, _, key) = workspace(Voicebox::new(&[b"x"], std::time::Duration::ZERO)).await;
+    let (orch, _, key) = workspace(Voicebox::new(&[b"x"])).await;
     let refused = orch
         .update_settings(UpdateSettings {
             speech_model: Some(Some("no-such-voice-model".into())),

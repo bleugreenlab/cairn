@@ -471,7 +471,6 @@ async fn speak(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::time::Duration;
 
     use cairn_models::interface::speak::AudioEncoding;
     use cairn_uri::{parse_uri, CairnResource};
@@ -609,10 +608,8 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_spoken_clip_is_stored_in_the_issue_and_named_in_the_reply() {
-        let voicebox = cairn_core::internal::orchestrator::speak::testing::Voicebox::new(
-            &[b"ID3a", b"bc"],
-            Duration::ZERO,
-        );
+        let voicebox =
+            cairn_core::internal::orchestrator::speak::testing::Voicebox::new(&[b"ID3a", b"bc"]);
         let (orch, _, key) =
             cairn_core::internal::orchestrator::speak::testing::workspace(voicebox).await;
         seed_run(&orch).await;
@@ -663,10 +660,8 @@ pub(super) mod tests {
             AudioEncoding::PcmS16le,
         ] {
             let (format, chunk) = sample_clip(encoding);
-            let voicebox = cairn_core::internal::orchestrator::speak::testing::Voicebox::new(
-                &[chunk],
-                Duration::ZERO,
-            );
+            let voicebox =
+                cairn_core::internal::orchestrator::speak::testing::Voicebox::new(&[chunk]);
             let (orch, _, _) =
                 cairn_core::internal::orchestrator::speak::testing::workspace(voicebox).await;
             seed_run(&orch).await;
@@ -701,10 +696,7 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_voice_style_under_the_wire_key_instructions_reaches_the_speech_request() {
-        let voicebox = cairn_core::internal::orchestrator::speak::testing::Voicebox::new(
-            &[b"ID3"],
-            Duration::ZERO,
-        );
+        let voicebox = cairn_core::internal::orchestrator::speak::testing::Voicebox::new(&[b"ID3"]);
         let (orch, voicebox, _) = cairn_core::internal::orchestrator::speak::testing::offering(
             voicebox,
             &["gpt-4o-mini-tts"],
