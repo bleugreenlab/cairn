@@ -301,16 +301,24 @@ pub fn build_pack_of_objects(
 
 pub fn known_commits(repository: &Path, candidates: &[String]) -> Result<Vec<String>, String> {
     validate_oids(candidates)?;
+    resolvable_commits(repository, candidates, &[])
+}
+
+fn resolvable_commits(
+    cwd: &Path,
+    candidates: &[String],
+    env: &[(OsString, OsString)],
+) -> Result<Vec<String>, String> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
     let mut input = candidates.join("\n");
     input.push('\n');
     let checked = git(
-        repository,
+        cwd,
         &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
         Some(input.as_bytes()),
-        &[],
+        env,
     )?;
     Ok(checked
         .lines()
@@ -856,11 +864,14 @@ fn build_candidate_pack(
     Ok((dir, pack))
 }
 
+// WHY: a gap below a `proven` commit is invisible to this walk, so callers pass
+// only commits whose whole closure is known to be in these object directories.
 pub fn prove_commit_closure(
     primary_objects_dir: &Path,
     alternate_objects_dirs: &[PathBuf],
     shallow: &[String],
     commit: &str,
+    proven: &[String],
     scratch: &Path,
 ) -> Result<u64, String> {
     validate_oid(commit)?;
@@ -879,11 +890,27 @@ pub fn prove_commit_closure(
         return Err(format!("object {commit} is not a commit"));
     }
     let listed = plumbing_repo.path().join("closure");
-    let mut command = cairn_common::spawn::command("git");
-    command
-        .args(["rev-list", "--objects", "--missing=print", commit])
-        .envs(env.iter().cloned());
-    run_to_file(command, None, &listed, "git rev-list --objects")?;
+    let walk = |stop_points: &[String]| {
+        let mut command = cairn_common::spawn::command("git");
+        command
+            .args(["rev-list", "--objects", "--missing=print", commit])
+            .envs(env.iter().cloned());
+        if !stop_points.is_empty() {
+            command.arg("--not").args(stop_points);
+        }
+        run_to_file(command, None, &listed, "git rev-list --objects")
+    };
+    // WHY: `rev-list --not` dies on an object it cannot resolve, and a stop-point
+    // only saves work, so an unusable one costs a full walk and never the proof.
+    let well_formed: Vec<String> = proven
+        .iter()
+        .filter(|oid| validate_oid(oid).is_ok())
+        .cloned()
+        .collect();
+    let stop_points = resolvable_commits(Path::new("."), &well_formed, &env).unwrap_or_default();
+    if stop_points.is_empty() || walk(&stop_points).is_err() {
+        walk(&[])?;
+    }
     let reader = std::io::BufReader::new(
         File::open(&listed).map_err(|e| format!("reading closure listing: {e}"))?,
     );
@@ -1806,6 +1833,109 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_bounded_by_a_proven_commit_catches_every_gap_above_it() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (source, tips) = history(4, 64);
+        let objects = objects_dir(source.path());
+        let (base, middle, tip) = (&tips[1], &tips[2], &tips[3]);
+        let prove = |proven: &[String]| {
+            prove_commit_closure(&objects, &[], &[], tip, proven, scratch.path())
+        };
+        let resolve = |name: &str| git(source.path(), &["rev-parse", name]).trim().to_owned();
+        let bounded = prove(std::slice::from_ref(base)).unwrap();
+        assert_eq!(bounded, 8, "two commits, each with two trees and a blob");
+        assert!(bounded < prove(&[]).unwrap());
+
+        for gap in [
+            resolve(&format!("{tip}:dir/file-3.bin")),
+            resolve(&format!("{tip}:dir")),
+            resolve(&format!("{tip}^{{tree}}")),
+            middle.clone(),
+        ] {
+            let loose = objects.join(&gap[..2]).join(&gap[2..]);
+            let aside = scratch.path().join("aside");
+            fs::rename(&loose, &aside).unwrap();
+            assert_eq!(
+                prove(std::slice::from_ref(base)).unwrap_err(),
+                format!("commit closure is missing object {gap}")
+            );
+            fs::rename(&aside, &loose).unwrap();
+        }
+        assert_eq!(prove(std::slice::from_ref(base)).unwrap(), bounded);
+    }
+
+    #[test]
+    fn an_unusable_stop_point_neither_fails_a_proof_nor_hides_a_gap() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (source, tips) = history(3, 64);
+        let objects = objects_dir(source.path());
+        let prove = |proven: &[String]| {
+            prove_commit_closure(&objects, &[], &[], &tips[2], proven, scratch.path())
+        };
+        let blob = git(source.path(), &["rev-parse", "HEAD:dir/file-0.bin"])
+            .trim()
+            .to_owned();
+        let unusable = ["a".repeat(40), "--all".to_owned(), blob.clone()];
+        let whole = prove(&[]).unwrap();
+        assert_eq!(prove(&unusable).unwrap(), whole);
+        let mut mixed = unusable.to_vec();
+        mixed.push(tips[1].clone());
+        assert!(
+            prove(&mixed).unwrap() < whole,
+            "the usable one still bounds"
+        );
+
+        fs::remove_file(objects.join(&blob[..2]).join(&blob[2..])).unwrap();
+        assert_eq!(
+            prove(&unusable).unwrap_err(),
+            format!("commit closure is missing object {blob}")
+        );
+    }
+
+    #[test]
+    fn a_stop_point_excuses_no_parent_beyond_the_declared_shallow_boundary() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (_temp, clone, boundary, absent) = shallow_clone();
+        write_file(&clone, "four", b"four");
+        let child = commit_all(&clone, "four");
+        let prove = |commit: &str| {
+            prove_commit_closure(
+                &objects_dir(&clone),
+                &[],
+                std::slice::from_ref(&boundary),
+                commit,
+                std::slice::from_ref(&boundary),
+                scratch.path(),
+            )
+        };
+        prove(&child).unwrap();
+
+        let body = git(&clone, &["cat-file", "commit", &child]).replacen(
+            "\nauthor ",
+            &format!("\nparent {absent}\nauthor "),
+            1,
+        );
+        let written = scratch.path().join("merge");
+        fs::write(&written, body).unwrap();
+        let merge = git(
+            &clone,
+            &[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                written.to_str().unwrap(),
+            ],
+        )
+        .trim()
+        .to_owned();
+        assert_eq!(
+            prove(&merge).unwrap_err(),
+            format!("commit closure is missing object {absent}")
+        );
+    }
+
+    #[test]
     fn the_boundary_a_commit_reaches_is_carried_and_recorded_by_a_receiver() {
         let scratch = tempfile::tempdir().unwrap();
         let (_temp, clone, tip, _parent) = shallow_clone();
@@ -1936,12 +2066,15 @@ mod tests {
                 assert!(manifest.canonical_bytes <= limits.max_inflated_bytes);
             }
             let objects = assembled.path().join("objects");
-            let reached = prove_commit_closure(&objects, &[], &[], tip, scratch.path()).unwrap();
+            let reached =
+                prove_commit_closure(&objects, &[], &[], tip, &[], scratch.path()).unwrap();
             let source_listing = git(source.path(), &["rev-list", "--objects", tip]);
             assert_eq!(reached as usize, source_listing.lines().count());
             assert_eq!(summary.objects, reached);
             for commit in &tips {
-                assert!(prove_commit_closure(&objects, &[], &[], commit, scratch.path()).is_ok());
+                assert!(
+                    prove_commit_closure(&objects, &[], &[], commit, &[], scratch.path()).is_ok()
+                );
             }
         }
         assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 0);
@@ -2099,9 +2232,9 @@ mod tests {
             .all(|object| object.oid != parent));
         let objects = assembled.path().join("objects");
         let shallow = shallow_boundary(&clone, &tip).unwrap();
-        assert!(prove_commit_closure(&objects, &[], &shallow, &tip, scratch.path()).is_ok());
+        assert!(prove_commit_closure(&objects, &[], &shallow, &tip, &[], scratch.path()).is_ok());
         assert_eq!(
-            prove_commit_closure(&objects, &[], &[], &tip, scratch.path()).unwrap_err(),
+            prove_commit_closure(&objects, &[], &[], &tip, &[], scratch.path()).unwrap_err(),
             format!("commit closure is missing object {parent}")
         );
     }
@@ -2142,7 +2275,7 @@ mod tests {
                 published
             );
         }
-        prove_commit_closure(&objects, &[], &[], &tips[1], scratch.path()).unwrap();
+        prove_commit_closure(&objects, &[], &[], &tips[1], &[], scratch.path()).unwrap();
     }
 
     #[cfg(unix)]

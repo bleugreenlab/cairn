@@ -11829,6 +11829,13 @@ pub struct LearnedResourceEstimate {
 /// `checkout_commit`: the commit the cell's checkout was at when the batch
 /// opened. An older executor omits it, so the runner names the requested base,
 /// as it did before; an older runner ignores it.
+///
+/// cairn/10643 does not move the number. An executor reuses the closure proof a
+/// fetch already made and stops a new commit's proof at commits it has already
+/// proven. That is local to its object cache: the fetch request, the haves it
+/// offers, the stream it reads and every refusal are what they were. A runner
+/// gets nothing wrong talking to an older executor, which only walks more
+/// history before the command starts.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
