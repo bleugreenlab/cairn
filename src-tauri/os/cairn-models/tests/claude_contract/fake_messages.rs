@@ -32,6 +32,8 @@ pub enum Mode {
     },
     StructuredOutput,
     SiblingTools,
+    CoreTools,
+    FollowupTool,
     Http {
         status: u16,
         rate_limit_headers: bool,
@@ -76,6 +78,33 @@ struct State {
     refused_tokens: Vec<String>,
     counter: usize,
 }
+
+pub const CORE_CALLS: [(usize, &str, &str, &str); 4] = [
+    (
+        0,
+        "toolu_contract_read",
+        "mcp__cairn__read",
+        r#"{"paths":["file:README.md"]}"#,
+    ),
+    (
+        1,
+        "toolu_contract_search",
+        "mcp__cairn__search",
+        r#"{"items":[{"query":"README"}]}"#,
+    ),
+    (
+        2,
+        "toolu_contract_write",
+        "mcp__cairn__write",
+        r#"{"changes":[{"target":"file:note.txt","mode":"create","payload":{"content":"fixture"}}]}"#,
+    ),
+    (
+        3,
+        "toolu_contract_run",
+        "mcp__cairn__run",
+        r#"{"commands":[{"command":"printf fixture"}]}"#,
+    ),
+];
 
 pub struct FakeMessages {
     addr: String,
@@ -437,21 +466,26 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
-        Mode::SiblingTools => {
-            for (index, id, name, args) in [
-                (
-                    0,
-                    "toolu_sibling_read",
-                    "mcp__cairn__read",
-                    r#"{"paths":["file:README.md"]}"#,
-                ),
-                (
-                    1,
-                    TOOL_USE_ID,
-                    "mcp__cairn__run",
-                    r#"{"commands":[{"waitFor":{"duration":"3m"}}]}"#,
-                ),
-            ] {
+        Mode::SiblingTools | Mode::CoreTools => {
+            let calls: &[(_, _, _, _)] = if matches!(mode, Mode::CoreTools) {
+                &CORE_CALLS
+            } else {
+                &[
+                    (
+                        0,
+                        "toolu_sibling_read",
+                        "mcp__cairn__read",
+                        r#"{"paths":["file:README.md"]}"#,
+                    ),
+                    (
+                        1,
+                        TOOL_USE_ID,
+                        "mcp__cairn__run",
+                        r#"{"commands":[{"waitFor":{"duration":"3m"}}]}"#,
+                    ),
+                ]
+            };
+            for &(index, id, name, args) in calls {
                 stream.write_all(&block_start(
                     index,
                     json!({"type":"tool_use", "id":id, "name":name, "input":{}}),
@@ -478,6 +512,7 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             stream.write_all(&sse("message_stop", json!({"type": "message_stop"})))?;
         }
         Mode::Tool { name, args } => stream.write_all(&tool_call(name, args))?,
+        Mode::FollowupTool => stream.write_all(&tool_call(CORE_CALLS[0].2, CORE_CALLS[0].3))?,
         Mode::StructuredOutput => {
             stream.write_all(&tool_call("StructuredOutput", STRUCTURED_INPUT))?
         }

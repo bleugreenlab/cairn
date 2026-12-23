@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use cairn_domain::Model;
 use cairn_models::claude::api_key::API_KEY_ENV;
 use cairn_models::claude::tokens::OAUTH_TOKEN_ENV;
-use cairn_models::interface::session::SecretEnv;
+use cairn_models::interface::session::{ApprovalMode, SecretEnv};
 use cairn_models::managed::claude::CLAUDE;
 use cairn_models::managed::{parse_cli_version, RELEASE_MARKER};
 use cairn_models::session::claude::{API_KEY_FD_ENV, CLAUDE_HARDENING_ENV, OAUTH_TOKEN_FD_ENV};
@@ -27,7 +27,7 @@ use crate::env::{
     OPERATOR_CANARY, OPERATOR_SKILL_CANARY,
 };
 use crate::fake_messages::{
-    Mode, FAKE_TEXT, FAKE_THINKING, MCP_TOOL_TEXT, STRUCTURED_INPUT, STRUCTURED_SCHEMA,
+    Mode, CORE_CALLS, FAKE_TEXT, FAKE_THINKING, MCP_TOOL_TEXT, STRUCTURED_INPUT, STRUCTURED_SCHEMA,
     TOOL_USE_ID, USAGE_CACHE_CREATION, USAGE_CACHE_READ, USAGE_INPUT, USAGE_OUTPUT,
 };
 
@@ -921,6 +921,85 @@ pub fn set_permission_mode_and_set_model_acknowledged(env: &ContractEnv) -> Case
         || format!("an invalid mode was answered {refused:?}"),
     )?;
     session.ok_turn(c, "Still there?").map(|_| ())
+}
+
+pub fn interactive_ask_core_verbs(env: &ContractEnv) -> CaseResult {
+    env.fake.queue([Mode::CoreTools]);
+    interactive_core_verbs(env, "interactive_ask_core_verbs", ApprovalMode::Ask)
+}
+
+pub fn interactive_deny_core_verbs(env: &ContractEnv) -> CaseResult {
+    env.fake.queue([Mode::CoreTools]);
+    interactive_core_verbs(env, "interactive_deny_core_verbs", ApprovalMode::Deny)
+}
+
+pub fn interactive_ask_with_extra_request(env: &ContractEnv) -> CaseResult {
+    env.fake.queue([Mode::CoreTools, Mode::FollowupTool]);
+    interactive_core_verbs(env, "interactive_ask_core_verbs", ApprovalMode::Ask)
+}
+
+fn interactive_core_verbs(
+    env: &ContractEnv,
+    name: &'static str,
+    approval: ApprovalMode,
+) -> CaseResult {
+    let c = Check(name);
+    let mut spec = Launch::new();
+    spec.approval = approval;
+    let mut session = launch(c, env, spec)?;
+    c.ok(session.turn("Call the four Cairn verbs."), "sending turn")?;
+    let frame = session.until(crate::env::TURN, |frame| {
+        matches!(frame.kind(), "result" | "control_request")
+    });
+    let result = c.some(
+        frame,
+        &format!("result or control request\n{}", session.report()),
+    )?;
+    c.that(result.kind() != "control_request", || {
+        format!("unexpected CLI control request: {}", result.raw)
+    })?;
+    let (init, _) = init_of(c, &session)?;
+    c.that(init.raw["permissionMode"] == "default", || {
+        format!(
+            "expected init permissionMode \"default\", got {}",
+            init.raw["permissionMode"]
+        )
+    })?;
+    c.that(
+        result.raw["permission_denials"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        || format!("expected empty permission_denials: {}", result.raw),
+    )?;
+    c.that(result.raw["is_error"] == false, || {
+        format!("turn failed: {}", result.raw)
+    })?;
+    let requests = env.fake.inference();
+    c.that(requests.len() == 2, || {
+        format!("expected 2 Messages requests, got {}", requests.len())
+    })?;
+    let calls = env.mcp.bodies();
+    let blocks = requests[1].tool_results();
+    for (_, id, name, _) in CORE_CALLS {
+        let verb = name.trim_start_matches("mcp__cairn__");
+        c.that(
+            calls.iter().any(|call| {
+                call["method"] == "tools/call"
+                    && call["params"]["name"] == verb
+                    && call["params"]["_meta"]["claudecode/toolUseId"] == id
+            }),
+            || format!("no MCP call for {verb} ({id}): {calls:?}"),
+        )?;
+        c.that(
+            blocks.iter().any(|block| {
+                block["tool_use_id"] == id
+                    && block["is_error"].as_bool() != Some(true)
+                    && block["content"].to_string().contains(MCP_TOOL_TEXT)
+            }),
+            || format!("no successful result for {verb} ({id}) reached Messages: {blocks:?}"),
+        )?;
+    }
+    Ok(())
 }
 
 pub fn mcp_tool_round_trip(env: &ContractEnv) -> CaseResult {

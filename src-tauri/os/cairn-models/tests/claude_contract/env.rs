@@ -127,6 +127,8 @@ pub enum Surface {
     UnsolicitedControlRequest,
     Egress,
     SettingsDropped,
+    AllowlistDropped,
+    PermissionModeChanged,
 }
 
 impl Surface {
@@ -146,6 +148,8 @@ impl Surface {
             Self::UnsolicitedControlRequest => "unsolicited-control-request",
             Self::Egress => "egress",
             Self::SettingsDropped => "settings-dropped",
+            Self::AllowlistDropped => "allowlist-dropped",
+            Self::PermissionModeChanged => "permission-mode-changed",
         }
     }
 }
@@ -382,6 +386,7 @@ pub enum Mcp {
 
 pub struct Launch {
     pub start: SessionStart,
+    pub approval: ApprovalMode,
     pub credential: Credential,
     pub mcp: Mcp,
     pub mode: ClaudeMode,
@@ -398,6 +403,7 @@ impl Launch {
             start: SessionStart::New {
                 session_id: uuid::Uuid::new_v4().to_string(),
             },
+            approval: ApprovalMode::Allow,
             credential: Credential::OAuth(OAUTH_TOKEN),
             mcp: Mcp::Cairn,
             mode: ClaudeMode::Interactive,
@@ -446,6 +452,7 @@ impl Launch {
         self.mode = ClaudeMode::OneShot {
             prompt: prompt.to_string(),
         };
+        self.approval = ApprovalMode::Deny;
         self.mcp = Mcp::Without;
         self
     }
@@ -939,16 +946,11 @@ impl ContractEnv {
             Mcp::Without => None,
             Mcp::Servers(servers) => Some(servers),
         };
-        let one_shot = matches!(launch.mode, ClaudeMode::OneShot { .. });
         let spec = SessionSpec {
             start: launch.start,
             model: launch.model,
             effort: None,
-            approval: if one_shot {
-                ApprovalMode::Deny
-            } else {
-                ApprovalMode::Allow
-            },
+            approval: launch.approval,
             output_schema: launch.schema,
             cwd: self.work.to_string_lossy().into_owned(),
             env: self.departures(launch.retries),

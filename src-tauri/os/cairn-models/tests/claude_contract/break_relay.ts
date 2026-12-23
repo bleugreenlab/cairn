@@ -3,9 +3,12 @@ import { connect } from "node:net";
 import { startRelay } from "../support/stdio_relay.ts";
 
 const [surface, claude, ...args] = process.argv.slice(2);
-if (surface === "settings-dropped") {
-  const at = args.indexOf("--settings");
-  if (at === -1) throw new Error("the launch passed no --settings to drop");
+const droppedFlag = surface === "settings-dropped" ? "--settings"
+  : surface === "allowlist-dropped" ? "--allowedTools"
+  : undefined;
+if (droppedFlag) {
+  const at = args.indexOf(droppedFlag);
+  if (at === -1) throw new Error(`the launch passed no ${droppedFlag} to drop`);
   args.splice(at, 2);
 }
 const io = startRelay([claude, ...args], { stderr: true, passFds: [3] });
@@ -33,6 +36,9 @@ function stdout(line: string): string[] {
       break;
     case "core-verbs-dropped":
       if (init) event.tools = (event.tools ?? []).filter((tool: string) => !tool.startsWith("mcp__cairn__"));
+      break;
+    case "permission-mode-changed":
+      if (init) event.permissionMode = "acceptEdits";
       break;
     case "builtin-tool-offered":
       if (init) event.tools = [...(event.tools ?? []), "Bash"];

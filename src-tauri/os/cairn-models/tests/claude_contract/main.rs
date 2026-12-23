@@ -60,6 +60,8 @@ contract!(
     interrupt_is_acknowledged_and_session_survives,
     set_permission_mode_and_set_model_acknowledged,
     mcp_tool_round_trip,
+    interactive_ask_core_verbs,
+    interactive_deny_core_verbs,
     structured_output_survives_tools_empty,
     resume_existing_session,
     fork_session_creates_new_id,
@@ -96,6 +98,36 @@ negative! {
     negative_unsolicited_control_request: no_unhandled_cli_control_requests under UnsolicitedControlRequest;
     negative_egress: no_egress under Egress;
     negative_flagged_turn_switches_models: a_flagged_turn_ends_refused_without_switching_models under SettingsDropped;
+}
+
+fn permission_negative(result: CaseResult, expected: &str) {
+    let failure = result.expect_err("permission contract unexpectedly passed");
+    assert!(failure.detail.contains(expected), "{failure}");
+    red("interactive_ask_core_verbs", Err(failure));
+}
+
+#[test]
+fn negative_interactive_allowlist_dropped() {
+    permission_negative(
+        cases::interactive_ask_core_verbs(&env().broken(Surface::AllowlistDropped)),
+        "expected empty permission_denials",
+    );
+}
+
+#[test]
+fn negative_interactive_permission_mode_changed() {
+    permission_negative(
+        cases::interactive_ask_core_verbs(&env().broken(Surface::PermissionModeChanged)),
+        "expected init permissionMode",
+    );
+}
+
+#[test]
+fn negative_interactive_extra_messages_request() {
+    permission_negative(
+        cases::interactive_ask_with_extra_request(&env()),
+        "expected 2 Messages requests, got 3",
+    );
 }
 
 #[test]
