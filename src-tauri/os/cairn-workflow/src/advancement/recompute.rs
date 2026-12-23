@@ -500,20 +500,21 @@ impl NodeJobFacts {
 
 #[allow(clippy::too_many_arguments)]
 async fn node_job_facts(
-    cache: &StatementCache<'_>,
+    readiness: &NodeReadiness<'_, '_>,
     job_id: &str,
-    execution_id: &str,
     snapshot: &crate::models::ExecutionSnapshot,
     node_id: &str,
     all_edges_db: &[DbRecipeEdge],
     node_map_db: &HashMap<&str, &DbRecipeNode>,
     upstream_failed: bool,
 ) -> DbResult<NodeJobFacts> {
+    let cache = readiness.cache;
     let conn = cache.connection();
     let turn = turn_facts_with(cache, job_id).await?;
     let node = snapshot.recipe.nodes.iter().find(|node| node.id == node_id);
-    let dag_ready =
-        is_action_node_ready_with(cache, execution_id, node_id, all_edges_db, node_map_db).await?;
+    let dag_ready = readiness
+        .is_ready(node_id, all_edges_db, node_map_db)
+        .await?;
     let downstream_schema =
         crate::inputs::find_downstream_artifact_schema_with_snapshot_conn(conn, snapshot, node_id)
             .await?;
@@ -576,18 +577,16 @@ async fn node_job_facts(
 }
 
 pub(super) async fn node_failed_on_own_facts(
-    cache: &StatementCache<'_>,
+    readiness: &NodeReadiness<'_, '_>,
     job_id: &str,
-    execution_id: &str,
     snapshot: &crate::models::ExecutionSnapshot,
     node_id: &str,
     all_edges_db: &[DbRecipeEdge],
     node_map_db: &HashMap<&str, &DbRecipeNode>,
 ) -> DbResult<bool> {
     let gathered = node_job_facts(
-        cache,
+        readiness,
         job_id,
-        execution_id,
         snapshot,
         node_id,
         all_edges_db,
@@ -810,9 +809,8 @@ impl SnapshotGraph {
         let node_map: HashMap<&str, &DbRecipeNode> =
             self.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         node_job_facts(
-            cache,
+            &NodeReadiness::point(cache, execution_id),
             job_id,
-            execution_id,
             &self.snapshot,
             node_id,
             &self.edges,
@@ -1364,9 +1362,8 @@ async fn project_execution_jobs_conn(
             let upstream_failed = impossible.contains(node_id);
 
             let gathered = node_job_facts(
-                &cache,
+                &NodeReadiness::point(&cache, execution_id),
                 &j.id,
-                execution_id,
                 &snapshot,
                 node_id,
                 &all_edges_db,

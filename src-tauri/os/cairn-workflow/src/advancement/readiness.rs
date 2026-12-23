@@ -1,5 +1,8 @@
 use super::*;
+use crate::db_records::{load_live_job_by_execution_node, load_live_node_jobs, LiveNodeJob};
 use cairn_db::storage::StatementCache;
+use std::borrow::Cow;
+
 use cairn_workflow_core::job::job_ready;
 use cairn_workflow_core::readiness::{
     can_inherit_failure, classify_dependency, impossible_nodes, never_fails, node_requirements,
@@ -54,98 +57,125 @@ pub async fn is_action_node_ready_with_snapshot_conn(
     all_edges: &[DbRecipeEdge],
     node_map: &HashMap<&str, &DbRecipeNode>,
 ) -> DbResult<bool> {
-    is_action_node_ready_with(
-        &StatementCache::new(conn),
-        execution_id,
-        node_id,
-        all_edges,
-        node_map,
-    )
-    .await
+    NodeReadiness::point(&StatementCache::new(conn), execution_id)
+        .is_ready(node_id, all_edges, node_map)
+        .await
 }
 
-pub(super) async fn is_action_node_ready_with(
-    cache: &StatementCache<'_>,
-    execution_id: &str,
-    node_id: &str,
-    all_edges: &[DbRecipeEdge],
-    node_map: &HashMap<&str, &DbRecipeNode>,
-) -> DbResult<bool> {
-    let edges = edge_views(all_edges);
-    let requirements = match node_requirements(node_id, &edges, |id| node_view(node_map, id)) {
-        Readiness::Ready => return Ok(true),
-        Readiness::NotReady => return Ok(false),
-        Readiness::Requires(requirements) => requirements,
-    };
-    for requirement in &requirements {
-        if !requirement_met(cache, execution_id, requirement).await? {
-            return Ok(false);
+pub(super) struct NodeReadiness<'a, 'conn> {
+    pub(super) cache: &'a StatementCache<'conn>,
+    pub(super) execution_id: &'a str,
+    jobs: Option<HashMap<String, LiveNodeJob>>,
+}
+
+impl<'a, 'conn> NodeReadiness<'a, 'conn> {
+    pub(super) fn point(cache: &'a StatementCache<'conn>, execution_id: &'a str) -> Self {
+        Self {
+            cache,
+            execution_id,
+            jobs: None,
         }
     }
-    Ok(true)
-}
 
-async fn requirement_met(
-    cache: &StatementCache<'_>,
-    execution_id: &str,
-    requirement: &Requirement<'_>,
-) -> DbResult<bool> {
-    let conn = cache.connection();
-    match requirement {
-        Requirement::ActionComplete { source } => Ok(cache
-            .first(
-                "SELECT 1
+    async fn analysis(cache: &'a StatementCache<'conn>, execution_id: &'a str) -> DbResult<Self> {
+        let jobs = load_live_node_jobs(cache.connection(), execution_id).await?;
+        Ok(Self {
+            cache,
+            execution_id,
+            jobs: Some(jobs),
+        })
+    }
+
+    async fn job(&self, node_id: &str) -> DbResult<Option<Cow<'_, LiveNodeJob>>> {
+        if let Some(jobs) = &self.jobs {
+            return Ok(jobs.get(node_id).map(Cow::Borrowed));
+        }
+        Ok(
+            load_live_job_by_execution_node(self.cache, self.execution_id, node_id)
+                .await?
+                .map(|job| {
+                    Cow::Owned(LiveNodeJob {
+                        id: job.id,
+                        status: job.status,
+                    })
+                }),
+        )
+    }
+
+    pub(super) async fn is_ready(
+        &self,
+        node_id: &str,
+        all_edges: &[DbRecipeEdge],
+        node_map: &HashMap<&str, &DbRecipeNode>,
+    ) -> DbResult<bool> {
+        let edges = edge_views(all_edges);
+        let requirements = match node_requirements(node_id, &edges, |id| node_view(node_map, id)) {
+            Readiness::Ready => return Ok(true),
+            Readiness::NotReady => return Ok(false),
+            Readiness::Requires(requirements) => requirements,
+        };
+        for requirement in &requirements {
+            if !self.requirement_met(requirement).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn requirement_met(&self, requirement: &Requirement<'_>) -> DbResult<bool> {
+        let cache = self.cache;
+        let execution_id = self.execution_id;
+        let conn = cache.connection();
+        match requirement {
+            Requirement::ActionComplete { source } => Ok(cache
+                .first(
+                    "SELECT 1
                  FROM action_runs
                  WHERE execution_id = ?1
                    AND recipe_node_id = ?2
                    AND status = 'complete'
                  LIMIT 1",
-                params![execution_id, *source],
-            )
-            .await?
-            .is_some()),
-        Requirement::ConditionRouted { source, port } => {
-            condition_routed_conn(conn, execution_id, source, port).await
-        }
-        Requirement::PublicationConfirmed { source, input } => {
-            let Some(job) =
-                crate::db_records::load_live_job_by_execution_node(cache, execution_id, source)
-                    .await?
-            else {
-                return Ok(false);
-            };
-            Ok(cache
-                .first(
-                    "SELECT 1 FROM artifacts INDEXED BY idx_artifacts_job_review
+                    params![execution_id, *source],
+                )
+                .await?
+                .is_some()),
+            Requirement::ConditionRouted { source, port } => {
+                condition_routed_conn(conn, execution_id, source, port).await
+            }
+            Requirement::PublicationConfirmed { source, input } => {
+                let Some(job) = self.job(source).await? else {
+                    return Ok(false);
+                };
+                Ok(cache
+                    .first(
+                        "SELECT 1 FROM artifacts INDEXED BY idx_artifacts_job_review
                      WHERE job_id = ?1 AND output_name = ?2 AND confirmed = 1
                      LIMIT 1",
-                    params![job.id.as_str(), input.as_str()],
-                )
-                .await?
-                .is_some())
-        }
-        Requirement::ArtifactSubmitted { producer, name } => {
-            let Some(job) =
-                crate::db_records::load_live_job_by_execution_node(cache, execution_id, producer)
+                        params![job.id.as_str(), input.as_str()],
+                    )
                     .await?
-            else {
-                return Ok(false);
-            };
-            Ok(cache
-                .first(
-                    "SELECT 1 FROM artifacts WHERE job_id = ?1 AND output_name = ?2 LIMIT 1",
-                    params![job.id.as_str(), name.as_str()],
-                )
-                .await?
-                .is_some())
+                    .is_some())
+            }
+            Requirement::ArtifactSubmitted { producer, name } => {
+                let Some(job) = self.job(producer).await? else {
+                    return Ok(false);
+                };
+                Ok(cache
+                    .first(
+                        "SELECT 1 FROM artifacts WHERE job_id = ?1 AND output_name = ?2 LIMIT 1",
+                        params![job.id.as_str(), name.as_str()],
+                    )
+                    .await?
+                    .is_some())
+            }
+            Requirement::PrPortFired { source, port } => {
+                crate::ports::pr_node_port_fired_conn(conn, execution_id, source, port).await
+            }
+            Requirement::JobComplete { source } => Ok(matches!(
+                self.job(source).await?,
+                Some(job) if job.status == "complete"
+            )),
         }
-        Requirement::PrPortFired { source, port } => {
-            crate::ports::pr_node_port_fired_conn(conn, execution_id, source, port).await
-        }
-        Requirement::JobComplete { source } => Ok(matches!(
-            crate::db_records::load_live_job_by_execution_node(cache, execution_id, source).await?,
-            Some(job) if job.status == "complete"
-        )),
     }
 }
 
@@ -208,20 +238,18 @@ async fn dependency_failure_analysis(
     let mut protected = HashSet::new();
     let mut failed = HashSet::new();
     let mut unprojected_failures = HashSet::new();
+    let readiness = NodeReadiness::analysis(cache, execution_id).await?;
 
     for node in &nodes {
-        let Some(job) =
-            crate::db_records::load_live_job_by_execution_node(cache, execution_id, &node.id)
-                .await?
-        else {
+        let Some(job) = readiness.job(&node.id).await? else {
             continue;
         };
         let node_id = node.id.clone();
-        let job_id = job.id;
-        if claimed_job_ids.contains(&job_id) {
+        let job_id = &job.id;
+        if claimed_job_ids.contains(job_id) {
             protected.insert(node_id.clone());
         }
-        let turn = super::recompute::turn_facts_with(cache, &job_id).await?;
+        let turn = super::recompute::turn_facts_with(cache, job_id).await?;
         let latest_run = cache
             .first(
                 "SELECT status, exit_reason FROM runs WHERE job_id = ?1
@@ -264,13 +292,7 @@ async fn dependency_failure_analysis(
             .is_some();
         let completed_work_failed = if turn.work_state == Some(crate::models::TurnState::Complete) {
             super::recompute::node_failed_on_own_facts(
-                cache,
-                &job_id,
-                execution_id,
-                snapshot,
-                &node_id,
-                &edges,
-                &node_map,
+                &readiness, job_id, snapshot, &node_id, &edges, &node_map,
             )
             .await?
         } else {
@@ -343,14 +365,9 @@ async fn dependency_failure_analysis(
     for candidate in propagation_candidates(&views, &failed, &protected, node) {
         let edge = &edges[candidate.index];
         if candidate.failed_source
-            || !is_action_node_ready_with(
-                cache,
-                execution_id,
-                &edge.target_node_id,
-                std::slice::from_ref(edge),
-                &node_map,
-            )
-            .await?
+            || !readiness
+                .is_ready(&edge.target_node_id, std::slice::from_ref(edge), &node_map)
+                .await?
         {
             blocked.insert(candidate.index);
         }
@@ -1007,8 +1024,36 @@ mod tests {
     #[tokio::test]
     async fn dependency_impossibility_requires_positive_failure_not_stop_or_missing_work() {
         let db = test_db().await;
+        db.write(|conn| {
+            Box::pin(async move {
+                seed(conn).await;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+        let reads_before = db.read_statement_count();
+        db.read(|conn| {
+            Box::pin(async move {
+                let mut s = snapshot("child");
+                s.recipe.nodes = (0..12)
+                    .map(|i| node(&format!("unstarted-{i}"), RecipeNodeType::Agent))
+                    .collect();
+                s.recipe.edges.clear();
+                assert!(dependency_result(conn, &s, &[]).await.is_empty());
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.read_statement_count() - reads_before,
+            3,
+            "one job read, one action-run read, and one condition read",
+        );
+
         db.write(|conn| Box::pin(async move {
-            seed(conn).await;
             let mut s = snapshot("child");
             s.recipe.nodes.clear();
             s.recipe.edges.clear();

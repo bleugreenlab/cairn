@@ -101,25 +101,63 @@ pub async fn load_live_job_by_execution_node_conn(
     .await
 }
 
+const LIVE_NODE_JOB_FILTER: &str = "status <> 'cancelled'";
+const LIVE_NODE_JOB_ORDER: &str = "created_at DESC, rowid ASC";
+
+static LOAD_LIVE_JOB_BY_EXECUTION_NODE_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT {JOB_COLUMNS}
+             FROM jobs
+             WHERE execution_id = ?1 AND recipe_node_id = ?2 AND {LIVE_NODE_JOB_FILTER}
+             ORDER BY {LIVE_NODE_JOB_ORDER}
+             LIMIT 1"
+        )
+    });
+
 pub async fn load_live_job_by_execution_node(
     cache: &crate::storage::StatementCache<'_>,
     execution_id: &str,
     recipe_node_id: &str,
 ) -> DbResult<Option<DbJob>> {
-    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!(
-            "SELECT {JOB_COLUMNS}
-             FROM jobs
-             WHERE execution_id = ?1 AND recipe_node_id = ?2 AND status <> 'cancelled'
-             ORDER BY created_at DESC
-             LIMIT 1"
-        )
-    });
     cache
-        .first(&SQL, (execution_id, recipe_node_id))
+        .first(
+            &LOAD_LIVE_JOB_BY_EXECUTION_NODE_SQL,
+            (execution_id, recipe_node_id),
+        )
         .await?
         .map(|row| db_job_from_row(&row))
         .transpose()
+}
+
+#[derive(Clone)]
+pub struct LiveNodeJob {
+    pub id: String,
+    pub status: String,
+}
+
+pub async fn load_live_node_jobs(
+    conn: &crate::storage::TrackedConnection,
+    execution_id: &str,
+) -> DbResult<std::collections::HashMap<String, LiveNodeJob>> {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "SELECT recipe_node_id, id, status FROM jobs
+             WHERE execution_id = ?1 AND recipe_node_id IS NOT NULL AND {LIVE_NODE_JOB_FILTER}
+             ORDER BY {LIVE_NODE_JOB_ORDER}"
+        )
+    });
+    let mut rows = conn.query(SQL.as_str(), (execution_id,)).await?;
+    let mut jobs = std::collections::HashMap::new();
+    while let Some(row) = rows.next().await? {
+        if let std::collections::hash_map::Entry::Vacant(entry) = jobs.entry(row.text(0)?) {
+            entry.insert(LiveNodeJob {
+                id: row.text(1)?,
+                status: row.text(2)?,
+            });
+        }
+    }
+    Ok(jobs)
 }
 
 // WHY: `selection` is a whole JSON record read only by model selection; in `JOB_COLUMNS` it
@@ -182,15 +220,32 @@ mod selection_tests {
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
              INSERT INTO executions(id,recipe_id,project_id,status,started_at) VALUES('x','recipe','p','running',1);
-             INSERT INTO jobs(id,project_id,execution_id,recipe_node_id,status,created_at,updated_at) VALUES('old','p','x','builder-1','cancelled',1,1);
-             INSERT INTO jobs(id,project_id,execution_id,recipe_node_id,status,created_at,updated_at) VALUES('new','p','x','builder-1','completed',2,2);",
+             INSERT INTO jobs(id,project_id,execution_id,recipe_node_id,status,created_at,updated_at) VALUES('old','p','x','builder-1','complete',1,1);
+             INSERT INTO jobs(id,project_id,execution_id,recipe_node_id,status,created_at,updated_at) VALUES('archived','p','x','builder-1','cancelled',3,3);
+             INSERT INTO jobs(id,project_id,execution_id,recipe_node_id,status,created_at,updated_at) VALUES('new','p','x','builder-1','completed',2,2);
+             INSERT INTO jobs(id,project_id,execution_id,recipe_node_id,status,created_at,updated_at) VALUES('a-tied','p','x','builder-1','complete',2,2);",
         )
         .await
         .unwrap();
+        let before = db.read_statement_count();
+        let jobs = db
+            .read(|conn| Box::pin(load_live_node_jobs(conn, "x")))
+            .await
+            .unwrap();
+        assert_eq!(db.read_statement_count() - before, 1);
         let (live, cleared) = db
-            .write(|conn| {
+            .write(move |conn| {
+                let jobs = jobs.clone();
                 Box::pin(async move {
+                    let attempt = load_live_job_by_execution_node_conn(conn, "x", "builder-1")
+                        .await?
+                        .unwrap();
+                    assert_eq!(attempt.id, "new");
+                    let batch = &jobs["builder-1"];
+                    assert_eq!(batch.id, attempt.id);
+                    assert_eq!(batch.status, attempt.status);
                     set_job_selection_conn(conn, "old", Some(r#"{"stale":true}"#)).await?;
+                    set_job_selection_conn(conn, "archived", Some(r#"{"stale":true}"#)).await?;
                     assert_eq!(load_job_selection_conn(conn, "new").await?, None);
                     set_job_selection_conn(conn, "new", Some(r#"{"chosen":"claude/opus"}"#))
                         .await?;
