@@ -60,6 +60,7 @@ not published; `cairn-models` defines the `Subscriptions` seam a host implements
 |---|---|
 | `cairn-codec` | Tagged event-payload compression, and the in-process git object, packfile, and diff substrate |
 | `cairn-symbols` | Structural code intelligence over ast-grep |
+| `cairn-impact` | A repository's change-impact graph: co-change history and imports, ranked for a set of changed files, with a branch's changes applied in memory |
 | `ast-grep-outline` | Code outline model for ast-grep (a vendored subset) |
 | `cairn-tokenize` | Offline Claude token-count estimator derived from ctok |
 | `cairn-vcs` | Repository operations and publication transactions; its public boundary uses paths and hexadecimal object ids, so no jj-lib or gix type reaches `cairn-core`, and it never imports core or its database |

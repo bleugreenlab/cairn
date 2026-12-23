@@ -125,6 +125,20 @@ fn branch_shaped_segments_are_refused_with_a_reason() {
 }
 
 #[test]
+fn a_threads_impact_is_refused_with_the_project_address_that_answers() {
+    for path in ["impact", "task/probe/impact"] {
+        let error = delegate(path).expect_err("a thread has no branch to rank");
+        assert!(error.contains("no branch"), "{path}: {error}");
+        assert!(
+            error.contains("cairn://p/cairn/impact?files=")
+                && error.contains("cairn://p/cairn/impact?to="),
+            "{path}: {error}"
+        );
+        assert!(!error.contains("check request"), "{path}: {error}");
+    }
+}
+
+#[test]
 fn a_threads_checks_is_its_jobs_at_both_levels() {
     assert!(matches!(
         delegate("checks").expect("a session's checks delegates"),
@@ -145,25 +159,25 @@ fn a_thread_addresses_every_resource_a_node_does() {
             "cairn://p/cairn/1/1/builder",
             "cairn://p/cairn/design-review",
             "node",
-            &["diff", "changed", "rebase", "preview"][..],
+            &["diff", "changed", "impact", "rebase", "preview"][..],
         ),
         (
             "cairn://p/cairn/1/1/builder/task/probe",
             "cairn://p/cairn/design-review/task/probe",
             "task",
-            &["diff", "changed", "rebase", "preview"][..],
+            &["diff", "changed", "impact", "rebase", "preview"][..],
         ),
         (
             "cairn://p/cairn/1/1/builder",
             "cairn://p/cairn/design-review/latency",
             "node",
-            &["diff", "changed", "rebase", "preview"][..],
+            &["diff", "changed", "impact", "rebase", "preview"][..],
         ),
         (
             "cairn://p/cairn/1/1/builder/task/probe",
             "cairn://p/cairn/design-review/latency/task/probe",
             "task",
-            &["diff", "changed", "rebase", "preview"][..],
+            &["diff", "changed", "impact", "rebase", "preview"][..],
         ),
     ] {
         let mut checked = 0;

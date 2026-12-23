@@ -342,6 +342,7 @@ impl CairnResource {
             Self::ProjectImage { .. } => Surface::Inline,
             Self::ProjectAll { .. }
             | Self::ProjectCodemap { .. }
+            | Self::ProjectImpact { .. }
             | Self::ProjectMap { .. }
             | Self::ProjectQueue { .. }
             | Self::ProjectNotices { .. }
@@ -615,6 +616,7 @@ impl CairnResource {
             | Self::NodeSymbols { .. }
             | Self::NodeRepl { .. }
             | Self::NodeBrowserNetworkRequest { .. }
+            | Self::NodeImpact { .. }
             | Self::NodeRebase { .. }
             | Self::NodePreview { .. }
             | Self::NodeMetrics { .. }

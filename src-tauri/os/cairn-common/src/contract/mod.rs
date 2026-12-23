@@ -1,6 +1,7 @@
 mod buckets;
 mod events;
 mod globals;
+mod impact;
 mod inference;
 mod issues;
 mod jobs;
@@ -158,6 +159,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     pages::NODE_PAGE_LOG_CONTRACT,
     posts::HOME_FEED_CONTRACT,
     projects::PROJECT_CODEMAP_CONTRACT,
+    impact::PROJECT_IMPACT_CONTRACT,
     projects::PROJECT_QUEUE_CONTRACT,
     projects::PROJECT_MAP_CONTRACT,
     projects::PROJECT_HOME_CONTRACT,
@@ -210,6 +212,7 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     nodes::NODE_CHAT_EVENT_CONTRACT,
     nodes::NODE_ARTIFACT_CONTRACT,
     nodes::NODE_DIFF_CONTRACT,
+    impact::NODE_IMPACT_CONTRACT,
     nodes::NODE_REBASE_CONTRACT,
     nodes::NODE_TERMINAL_CONTRACT,
     nodes::NODE_REPL_CONTRACT,

@@ -125,12 +125,23 @@ pub fn retired_surface(resource: &CairnResource) -> Option<String> {
 
 fn branchless_refusal(project: &str, home: &ThreadHome, segment: &str) -> String {
     let name = home.path();
+    let instead = if segment == "impact" {
+        let impact = crate::build_project_impact_uri(project);
+        format!(
+            "To rank what a change affects from a thread, read {impact}?files=PATH,PATH or \
+             {impact}?to=BRANCH."
+        )
+    } else {
+        format!(
+            "To judge a revision from a thread, file a check request naming it: append \
+             {{suite, revision}} to {}/checks.",
+            crate::build_thread_uri(project, home)
+        )
+    };
     format!(
         "A thread session has no branch, so '{segment}' does not apply to thread '{name}'. \
-         Branch-shaped resources (diff, changed, rebase) belong to an execution node working \
-         on an issue. To judge a revision from a thread, file a check request naming it: \
-         append {{suite, revision}} to {}/checks.",
-        crate::build_thread_uri(project, home)
+         Branch-shaped resources (diff, changed, rebase) belong to an execution node \
+         working on an issue. {instead}"
     )
 }
 
@@ -303,8 +314,8 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             });
         }
 
-        [segment @ ("diff" | "changed" | "rebase" | "preview")]
-        | ["task", _, segment @ ("diff" | "changed" | "rebase" | "preview")] => {
+        [segment @ ("diff" | "changed" | "impact" | "rebase" | "preview")]
+        | ["task", _, segment @ ("diff" | "changed" | "impact" | "rebase" | "preview")] => {
             return Err(branchless_refusal(&project, &home, segment))
         }
 

@@ -23,6 +23,8 @@ pub const BLOB_CACHE_DIR: &str = "blob-cache";
 
 pub const BUCKET_BLOBS_DIR: &str = "bucket-blobs";
 
+pub const IMPACT_GRAPHS_DIR: &str = "impact-graphs";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeRule {
     Window {
@@ -420,6 +422,16 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         Lifecycle {
             keyed_on: "the bucket bindings and unexpired upload leases that name a blob",
             enforcer: "buckets::gc",
+        },
+    ),
+    dir(
+        IMPACT_GRAPHS_DIR,
+        "cairn-core projects::impact: one change-impact graph per project that has been asked for",
+        "harness",
+        Replaced {
+            enforcer: "each refresh replaces its project's one file and removes those of projects \
+                       that no longer exist; a missing or unreadable one is rebuilt from the \
+                       repository",
         },
     ),
     dir(

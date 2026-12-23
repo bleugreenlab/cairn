@@ -902,6 +902,7 @@ impl OrchestratorBuilder {
             build_service_runtime,
             compile_cache_service: Arc::new(RwLock::new(None)),
             codemap_refresh_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            impact_graphs: Arc::default(),
             session_reseed_fallback_attempted: Arc::new(Mutex::new(HashSet::new())),
             suspension_resolvers: Arc::new(Mutex::new(HashSet::new())),
             wait_triggers: Arc::new(Mutex::new(HashSet::new())),
@@ -1619,6 +1620,8 @@ pub struct Orchestrator {
     // WHY: a second code-map request is dropped, not queued: the running pass
     // re-reads the base after each round and covers whatever advanced.
     pub(crate) codemap_refresh_in_flight: Arc<Mutex<HashSet<String>>>,
+
+    pub(crate) impact_graphs: Arc<crate::projects::impact::ImpactGraphs>,
 
     // WHY: one reseed attempt per session: the fallback's fresh session passes no
     // `--resume`, so a second attempt is a duplicate or an unfixable failure.

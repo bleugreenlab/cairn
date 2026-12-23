@@ -250,6 +250,8 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ProjectCheckResults
         | K::Changed
         | K::NodeDiff
+        | K::NodeImpact
+        | K::ProjectImpact
         | K::NodeRebase => Lookup::Computed(VCS),
         K::ProjectBrowserNetworkRequest
         | K::NodeBrowserNetworkRequest

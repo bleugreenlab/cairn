@@ -79,6 +79,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::NodeBrowserNetworkRequest
         | K::TaskBrowserNetworkRequest
         | K::ProjectCodemap
+        | K::ProjectImpact
         | K::ProjectMap
         | K::ProjectHome
         | K::ProjectNotices
@@ -90,6 +91,7 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectVcsBlame
         | K::Changed
         | K::NodeDiff
+        | K::NodeImpact
         | K::NodeRebase
         | K::ThreadDbSchema
         | K::Db

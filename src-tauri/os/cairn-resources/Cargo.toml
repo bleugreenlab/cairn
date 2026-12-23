@@ -49,6 +49,7 @@ tempfile = "3"
 cairn-symbols = { path = "../cairn-symbols" }
 cairn-analytics = { path = "../cairn-analytics" }
 cairn-codec = { path = "../cairn-codec" }
+cairn-impact = { path = "../cairn-impact" }
 cairn-vcs = { path = "../cairn-vcs" }
 cairn-db = { path = "../cairn-db" }
 cairn-mcp = { path = "../cairn-mcp" }

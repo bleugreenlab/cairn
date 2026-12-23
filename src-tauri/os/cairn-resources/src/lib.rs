@@ -95,6 +95,7 @@ pub mod grants;
 mod headlines;
 pub mod home;
 pub mod host;
+mod impact;
 mod inference;
 mod inference_generate;
 mod inference_run;

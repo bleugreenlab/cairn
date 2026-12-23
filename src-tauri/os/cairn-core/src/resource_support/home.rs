@@ -46,7 +46,8 @@ pub async fn resolve_home_relative_resource_uri(
         .expect("a deictic URI resolves from a canonical home URI"))
 }
 
-pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase", "symbols", "preview"];
+pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] =
+    &["diff", "impact", "rebase", "symbols", "preview"];
 
 pub const OWNER_SCOPED_HOME_SUFFIXES: &[&str] = &["buckets", "tools"];
 
@@ -133,6 +134,24 @@ mod tests {
                     assert_eq!(resource.kind(), kind);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_tasks_impact_resolves_to_its_owning_node() {
+        for home in [
+            "cairn://p/cairn/42/1/builder",
+            "cairn://p/cairn/42/1/builder/task/probe",
+            "cairn://p/cairn/42/1/builder/task/probe/task/inner",
+        ] {
+            let resolved = resolve_home_relative_against(home, "cairn:~/impact?limit=5").unwrap();
+            assert_eq!(resolved, "cairn://p/cairn/42/1/builder/impact?limit=5");
+            assert_eq!(
+                parse_uri("cairn://p/cairn/42/1/builder/impact")
+                    .unwrap()
+                    .kind(),
+                ResourceKind::NodeImpact
+            );
         }
     }
 }

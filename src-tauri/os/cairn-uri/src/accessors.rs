@@ -23,6 +23,7 @@ impl CairnResource {
             | ProjectAll { project, .. }
             | ProjectPages { project, .. }
             | ProjectCodemap { project, .. }
+            | ProjectImpact { project, .. }
             | ProjectQueue { project, .. }
             | ProjectMap { project, .. }
             | ProjectHome { project, .. }
@@ -102,6 +103,7 @@ impl CairnResource {
             | IssueExecution { project, .. }
             | NodeDiff { project, .. }
             | NodeRebase { project, .. }
+            | NodeImpact { project, .. }
             | NodePreview { project, .. }
             | IssuePreview { project, .. }
             | ProjectPreviews { project }
@@ -177,6 +179,7 @@ impl CairnResource {
             | Self::ProjectAll { project }
             | Self::ProjectPages { project }
             | Self::ProjectCodemap { project }
+            | Self::ProjectImpact { project }
             | Self::ProjectQueue { project }
             | Self::ProjectMap { project }
             | Self::ProjectHome { project }
@@ -273,6 +276,7 @@ impl CairnResource {
             | Self::IssueExecution { project, .. }
             | Self::NodeDiff { project, .. }
             | Self::NodeRebase { project, .. }
+            | Self::NodeImpact { project, .. }
             | Self::NodePreview { project, .. }
             | Self::IssuePreview { project, .. }
             | Self::ProjectPreviews { project }
@@ -501,6 +505,7 @@ impl CairnResource {
             | Self::IssueExecution { number, .. }
             | Self::NodeDiff { number, .. }
             | Self::NodeRebase { number, .. }
+            | Self::NodeImpact { number, .. }
             | Self::NodePreview { number, .. }
             | Self::NodeMetrics { number, .. }
             | Self::IssuePreview { number, .. }
@@ -540,6 +545,7 @@ impl CairnResource {
             | Self::ProjectAll { .. }
             | Self::ProjectPages { .. }
             | Self::ProjectCodemap { .. }
+            | Self::ProjectImpact { .. }
             | Self::ProjectQueue { .. }
             | Self::ProjectMap { .. }
             | Self::ProjectHome { .. }
@@ -748,6 +754,7 @@ impl CairnResource {
             | Self::TaskMessages { node_id, .. }
             | Self::NodeDiff { node_id, .. }
             | Self::NodeRebase { node_id, .. }
+            | Self::NodeImpact { node_id, .. }
             | Self::NodePreview { node_id, .. }
             | Self::NodeMetrics { node_id, .. }
             | Self::NodeEras { node_id, .. }

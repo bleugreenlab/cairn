@@ -9,6 +9,7 @@ pub const TASK_ABSENT_SEGMENTS: &[&str] = &[
     "repl",
     "symbols",
     "diff",
+    "impact",
     "rebase",
     "preview",
     "tools",
@@ -45,7 +46,7 @@ pub fn task_absent_refusal(owner: &str, task: &str, segment: &str, rest: &str) -
         "repl" => "A sub-agent task cannot open a REPL session of its own yet (cairn/8478). Run \
              inline `code` items instead, which start a fresh interpreter each call."
             .to_string(),
-        "symbols" | "diff" | "rebase" | "preview" => format!(
+        "symbols" | "diff" | "impact" | "rebase" | "preview" => format!(
             "`{segment}` describes the branch, which belongs to the node that owns this task, \
              not to the task: read {owner}/{segment}{rest} (cairn:~/{segment} from a task \
              already resolves there)."

@@ -291,6 +291,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::SearchWeb => NotIndexed("The open web, searched live."),
 
         ResourceKind::ProjectCodemap
+        | ResourceKind::ProjectImpact
+        | ResourceKind::NodeImpact
         | ResourceKind::ProjectVcsDiff
         | ResourceKind::ProjectVcsAncestry
         | ResourceKind::ProjectVcsLog

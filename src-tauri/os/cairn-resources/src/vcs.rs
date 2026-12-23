@@ -325,14 +325,14 @@ fn parse_lines(value: &str) -> Result<(usize, usize), String> {
     Ok((start, end))
 }
 
-struct Endpoint {
+pub(super) struct Endpoint {
     requested: String,
-    resolution: BranchResolution,
-    label: String,
+    pub(super) resolution: BranchResolution,
+    pub(super) label: String,
 }
 
 impl Endpoint {
-    fn commit(&self) -> &str {
+    pub(super) fn commit(&self) -> &str {
         &self.resolution.commit_id
     }
 
@@ -358,7 +358,7 @@ async fn label(orch: &Orchestrator, resolution: &BranchResolution) -> String {
     .await
 }
 
-async fn resolve_named(
+pub(super) async fn resolve_named(
     orch: &Orchestrator,
     project_id: &str,
     key: &str,
@@ -375,7 +375,7 @@ async fn resolve_named(
     })
 }
 
-async fn resolve_caller(
+pub(super) async fn resolve_caller(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project_id: &str,
@@ -403,7 +403,7 @@ async fn resolve_caller(
     })
 }
 
-async fn resolve_from(
+pub(super) async fn resolve_from(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project_id: &str,

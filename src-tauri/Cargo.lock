@@ -1233,6 +1233,7 @@ dependencies = [
  "cairn-db",
  "cairn-domain",
  "cairn-fleet",
+ "cairn-impact",
  "cairn-inference",
  "cairn-merge-queue-core",
  "cairn-models",
@@ -1517,6 +1518,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-impact"
+version = "0.14.10"
+dependencies = [
+ "cairn-codec",
+ "cairn-common",
+ "instinct-ir-bloom",
+ "instinct-ir-extract",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "zstd",
+]
+
+[[package]]
 name = "cairn-inference"
 version = "0.14.10"
 dependencies = [
@@ -1794,6 +1810,7 @@ dependencies = [
  "cairn-core-base",
  "cairn-db",
  "cairn-fleet",
+ "cairn-impact",
  "cairn-inference",
  "cairn-mcp",
  "cairn-models",
@@ -5341,6 +5358,42 @@ checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
  "block-padding",
  "generic-array",
+]
+
+[[package]]
+name = "instinct-ir-bloom"
+version = "0.1.0"
+source = "git+https://github.com/bleugreen/instinct-ir?rev=268db266a8027e9792878f16121ebe4e53b5cc76#268db266a8027e9792878f16121ebe4e53b5cc76"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "instinct-ir-core"
+version = "0.1.0"
+source = "git+https://github.com/bleugreen/instinct-ir?rev=268db266a8027e9792878f16121ebe4e53b5cc76#268db266a8027e9792878f16121ebe4e53b5cc76"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "instinct-ir-extract"
+version = "0.1.0"
+source = "git+https://github.com/bleugreen/instinct-ir?rev=268db266a8027e9792878f16121ebe4e53b5cc76#268db266a8027e9792878f16121ebe4e53b5cc76"
+dependencies = [
+ "instinct-ir-core",
+ "regex",
+ "serde",
+ "serde_json",
+ "tree-sitter",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
 ]
 
 [[package]]

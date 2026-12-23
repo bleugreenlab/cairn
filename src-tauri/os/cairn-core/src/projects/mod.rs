@@ -3,6 +3,7 @@ pub mod codemap;
 pub mod crud;
 pub mod default_branch;
 pub mod human_base_merge_policy;
+pub mod impact;
 pub mod inspection;
 pub mod library_trust;
 pub mod remote;

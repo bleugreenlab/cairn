@@ -754,6 +754,12 @@ pub fn push_job_coordinate(content_ref: &str) -> Option<PushJobCoordinate> {
             exec_seq,
             node_id,
         }
+        | CairnResource::NodeImpact {
+            project,
+            number,
+            exec_seq,
+            node_id,
+        }
         | CairnResource::NodeTasks {
             project,
             number,

@@ -1,0 +1,23 @@
+[package]
+name = "cairn-impact"
+version.workspace = true
+edition = "2021"
+description = "A repository's change-impact graph: what a set of changed files is likely to affect, from co-change history and imports"
+license = "BUSL-1.1"
+repository = "https://github.com/bleugreenlab/cairn"
+homepage = "https://cairn.computer"
+keywords = ["agent", "orchestration", "mcp"]
+
+[dependencies]
+cairn-codec = { path = "../cairn-codec" }
+cairn-common = { path = "../cairn-common" }
+instinct-ir-bloom = { git = "https://github.com/bleugreen/instinct-ir", rev = "268db266a8027e9792878f16121ebe4e53b5cc76" }
+instinct-ir-extract = { git = "https://github.com/bleugreen/instinct-ir", rev = "268db266a8027e9792878f16121ebe4e53b5cc76" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml = "0.8"
+zstd = "0.13"
+
+[dev-dependencies]
+cairn-codec = { path = "../cairn-codec", features = ["test-utils"] }

@@ -23,6 +23,7 @@ members = [
   "os/cairn-fleet",
   "os/cairn-gui-client",
   "os/cairn-image-wire",
+  "os/cairn-impact",
   "os/cairn-inference",
   "os/cairn-llm-wire",
   "os/cairn-mcp",

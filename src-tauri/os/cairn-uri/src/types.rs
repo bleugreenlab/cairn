@@ -10,6 +10,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "artifact",
     "changed",
     "diff",
+    "impact",
     "todos",
     "eras",
     "feed",
@@ -541,6 +542,11 @@ pub enum CairnResource {
     /// One project's code map: the base tree's source inventory, the import
     /// graph over it, and per-file churn.
     ProjectCodemap {
+        project: String,
+    },
+    /// The files a set of changed files is likely to affect, ranked from the
+    /// project's co-change and import graph.
+    ProjectImpact {
         project: String,
     },
     /// A bounded textual projection of code shape, activity, and fleet.
@@ -1246,6 +1252,14 @@ pub enum CairnResource {
         exec_seq: i32,
         node_id: String,
     },
+    /// The files this node's branch is likely to affect. It describes the
+    /// branch, so a task's `cairn:~/impact` is its node's.
+    NodeImpact {
+        project: String,
+        number: i32,
+        exec_seq: i32,
+        node_id: String,
+    },
     /// The active conflict resolution session for this node's branch.
     NodeRebase {
         project: String,
@@ -1879,6 +1893,7 @@ impl CairnResource {
             Self::ProjectAll { .. } => ResourceKind::ProjectAll,
             Self::ProjectPages { .. } => ResourceKind::ProjectPages,
             Self::ProjectCodemap { .. } => ResourceKind::ProjectCodemap,
+            Self::ProjectImpact { .. } => ResourceKind::ProjectImpact,
             Self::ProjectMap { .. } => ResourceKind::ProjectMap,
             Self::ProjectQueue { .. } => ResourceKind::ProjectQueue,
             Self::ProjectHome { .. } => ResourceKind::ProjectHome,
@@ -1945,6 +1960,7 @@ impl CairnResource {
             Self::NodeChatEvent { .. } => ResourceKind::NodeChatEvent,
             Self::NodeArtifact { .. } => ResourceKind::NodeArtifact,
             Self::NodeDiff { .. } => ResourceKind::NodeDiff,
+            Self::NodeImpact { .. } => ResourceKind::NodeImpact,
             Self::NodeRebase { .. } => ResourceKind::NodeRebase,
             Self::NodeTerminal { .. } => ResourceKind::NodeTerminal,
             Self::NodeRepl { .. } => ResourceKind::NodeRepl,

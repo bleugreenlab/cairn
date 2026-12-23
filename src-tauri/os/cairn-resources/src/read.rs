@@ -1939,6 +1939,8 @@ pub async fn produce_cairn_resource(
             | CairnResource::ProjectMetrics { .. }
             | CairnResource::ThreadMetrics { .. }
             | CairnResource::ProjectMetric { .. }
+            | CairnResource::ProjectImpact { .. }
+            | CairnResource::NodeImpact { .. }
     );
 
     let is_browser_resource = matches!(
@@ -3975,6 +3977,25 @@ async fn render_resource_body(
             )
             .await
         }).await?,
+        CairnResource::ProjectImpact { project } => off_frame(|| async move {
+            super::impact::read_project_impact(orch, request, db, &project, &params).await
+        })
+        .await?,
+        CairnResource::NodeImpact {
+            project,
+            number,
+            exec_seq,
+            node_id,
+        } => off_frame(|| async move {
+            let node = super::common::NodeCoordinate {
+                project: &project,
+                number,
+                exec_seq,
+                node_id: &node_id,
+            };
+            super::impact::read_node_impact(orch, db, node, &params).await
+        })
+        .await?,
         CairnResource::NodePreview { .. } | CairnResource::IssuePreview { .. } => {
             let resource = resource.clone();
             off_frame(|| async move {

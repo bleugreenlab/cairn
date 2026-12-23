@@ -609,6 +609,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, "codemap"] => Some(CairnResource::ProjectCodemap {
             project: canonical_project(project),
         }),
+        [PROJECT_SCOPE, project, "impact"] => Some(CairnResource::ProjectImpact {
+            project: canonical_project(project),
+        }),
         [PROJECT_SCOPE, project, "map"] => Some(CairnResource::ProjectMap {
             project: canonical_project(project),
         }),
@@ -925,6 +928,14 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "diff"] => {
             Some(CairnResource::NodeDiff {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "impact"] => {
+            Some(CairnResource::NodeImpact {
                 project: canonical_project(project),
                 number: parse_positive_i32(number)?,
                 exec_seq: parse_positive_i32(exec_seq)?,

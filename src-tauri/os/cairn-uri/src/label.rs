@@ -320,6 +320,7 @@ impl CairnResource {
             Self::ProjectNotices { project } => in_project(project, "notices"),
             Self::ProjectPages { project } => in_project(project, "pages"),
             Self::ProjectCodemap { project } => in_project(project, "codemap"),
+            Self::ProjectImpact { project } => in_project(project, "impact"),
             Self::ProjectMap { project } => in_project(project, "map"),
             Self::ProjectQueue { project } => in_project(project, "queue"),
             Self::ProjectCheckResults { project, revision } => {
@@ -613,6 +614,12 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "diff"),
+            Self::NodeImpact {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "impact"),
             Self::NodeRebase {
                 project,
                 number,

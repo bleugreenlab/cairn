@@ -40,3 +40,13 @@ fn segments_a_task_has_and_other_shapes_are_left_alone() {
         assert_eq!(task_home_refusal(uri), None, "{uri}");
     }
 }
+
+#[test]
+fn a_tasks_impact_names_the_owning_node() {
+    let refusal = task_home_refusal("cairn://p/cairn/1/1/builder/task/a/impact?limit=5")
+        .expect("impact is the branch's");
+    assert!(
+        refusal.contains("cairn://p/cairn/1/1/builder/impact"),
+        "{refusal}"
+    );
+}

@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 23cd9ba1cb6cea6d27b42edca30497c42bcb1f32af3b86e8bc6690e2b5d35572
+# inputs-fingerprint: 86dcb015f11bbbfb02ef7541f57970e0721231c06a7ff7013a18652b25e40bb5
 
 [package]
 name = "cairn-workspace-hack"
@@ -154,7 +154,7 @@ rustls-webpki = { version = "=0.103.16", default-features = false, features = ["
 schemars = { version = "=1.2.0", default-features = true, features = ["chrono04", "derive", "schemars_derive", "std"] }
 serde = { version = "=1.0.228", default-features = true, features = ["alloc", "derive", "rc", "serde_derive", "std"] }
 serde_core = { version = "=1.0.228", default-features = true, features = ["alloc", "rc", "result", "std"] }
-serde_json = { version = "=1.0.156", default-features = true, features = ["alloc", "raw_value", "std"] }
+serde_json = { version = "=1.0.156", default-features = true, features = ["alloc", "float_roundtrip", "raw_value", "std"] }
 serde_spanned = { version = "=1.1.1", default-features = true, features = ["alloc", "serde", "std"] }
 sha1 = { version = "=0.10.6", default-features = true, features = ["compress", "std"] }
 simd-adler32 = { version = "=0.3.8", default-features = true, features = ["const-generics", "std"] }

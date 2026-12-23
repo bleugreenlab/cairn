@@ -1,0 +1,365 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use cairn_common::home_retention::IMPACT_GRAPHS_DIR;
+use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_db::turso::params;
+use cairn_impact::ImpactGraph;
+use tokio::sync::{Notify, Semaphore};
+
+use crate::orchestrator::Orchestrator;
+use crate::projects::codemap::head_commit;
+
+const MAX_LOADED: usize = 4;
+const IDLE: Duration = Duration::from_secs(30 * 60);
+const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
+const FIRST_GRAPH_WAIT: Duration = Duration::from_secs(3);
+const MAX_REFRESH_ROUNDS: usize = 5;
+const FILE_SUFFIX: &str = ".json.zst";
+
+struct Slot {
+    graph: Option<Arc<ImpactGraph>>,
+    used: Instant,
+    refreshing: bool,
+    error: Option<String>,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            graph: None,
+            used: Instant::now(),
+            refreshing: false,
+            error: None,
+        }
+    }
+}
+
+pub(crate) struct ImpactGraphs {
+    slots: Mutex<HashMap<String, Slot>>,
+    building: Semaphore,
+    settled: Notify,
+    sweeping: AtomicBool,
+}
+
+impl Default for ImpactGraphs {
+    fn default() -> Self {
+        Self {
+            slots: Mutex::default(),
+            building: Semaphore::new(1),
+            settled: Notify::new(),
+            sweeping: AtomicBool::new(false),
+        }
+    }
+}
+
+impl ImpactGraphs {
+    fn slots(&self) -> MutexGuard<'_, HashMap<String, Slot>> {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn graph(&self, project_id: &str) -> Option<Arc<ImpactGraph>> {
+        let mut slots = self.slots();
+        let slot = slots.get_mut(project_id)?;
+        slot.used = Instant::now();
+        slot.graph.clone()
+    }
+
+    fn publish(&self, project_id: &str, graph: Arc<ImpactGraph>) {
+        let mut slots = self.slots();
+        let slot = slots.entry(project_id.to_string()).or_default();
+        slot.graph = Some(graph);
+        slot.used = Instant::now();
+        while slots.values().filter(|slot| slot.graph.is_some()).count() > MAX_LOADED {
+            let oldest = slots
+                .iter()
+                .filter(|(id, slot)| slot.graph.is_some() && id.as_str() != project_id)
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(id, _)| id.clone());
+            let Some(slot) = oldest.and_then(|id| slots.get_mut(&id)) else {
+                break;
+            };
+            slot.graph = None;
+        }
+        drop(slots);
+        self.settled.notify_waiters();
+    }
+
+    fn claim(&self, project_id: &str) -> bool {
+        let mut slots = self.slots();
+        let slot = slots.entry(project_id.to_string()).or_default();
+        if slot.refreshing {
+            return false;
+        }
+        slot.refreshing = true;
+        slot.error = None;
+        true
+    }
+
+    fn drop_idle(&self, idle: Duration) -> bool {
+        let mut slots = self.slots();
+        slots.retain(|_, slot| slot.refreshing || slot.used.elapsed() < idle);
+        !slots.is_empty()
+    }
+}
+
+struct Refreshing {
+    graphs: Arc<ImpactGraphs>,
+    project_id: String,
+    error: Option<String>,
+}
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        if let Some(slot) = self.graphs.slots().get_mut(&self.project_id) {
+            slot.refreshing = false;
+            slot.error = self.error.take();
+        }
+        self.graphs.settled.notify_waiters();
+    }
+}
+
+pub enum ImpactView {
+    Ready {
+        graph: Arc<ImpactGraph>,
+        repo: PathBuf,
+        newer: Option<String>,
+    },
+    Warming {
+        head: String,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+pub async fn current(
+    orch: &Orchestrator,
+    db: &LocalDb,
+    project_id: &str,
+) -> Result<ImpactView, String> {
+    let (repo_path, default_branch) = db
+        .query_one(
+            "SELECT COALESCE(repo_path, ''), COALESCE(default_branch, '') FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| Ok((row.text(0)?, row.text(1)?)),
+        )
+        .await
+        .map_err(|error| format!("Failed to load project repository: {error}"))?;
+    if repo_path.is_empty() || default_branch.is_empty() {
+        return Ok(ImpactView::Unavailable {
+            reason: "the project has no repository checkout".to_string(),
+        });
+    }
+    let repo = PathBuf::from(&repo_path);
+    let head = match head_commit(orch, &repo, &default_branch).await {
+        Ok(head) => head,
+        Err(error) => {
+            return Ok(ImpactView::Unavailable {
+                reason: format!("`{default_branch}` could not be resolved: {error}"),
+            })
+        }
+    };
+    let graphs = &orch.impact_graphs;
+    let deadline = tokio::time::Instant::now() + FIRST_GRAPH_WAIT;
+    let mut asked = false;
+    loop {
+        let settled = graphs.settled.notified();
+        tokio::pin!(settled);
+        settled.as_mut().enable();
+        let graph = graphs.graph(project_id);
+        let current = graph.as_ref().is_some_and(|graph| graph.commit() == head);
+        if !current && !asked {
+            spawn_refresh(orch, project_id, &repo_path, &default_branch);
+            asked = true;
+        }
+        if let Some(graph) = graph {
+            return Ok(ImpactView::Ready {
+                newer: (!current).then_some(head),
+                graph,
+                repo,
+            });
+        }
+        let failed = graphs
+            .slots()
+            .get(project_id)
+            .filter(|slot| !slot.refreshing)
+            .and_then(|slot| slot.error.clone());
+        if let Some(error) = failed {
+            return Ok(ImpactView::Unavailable {
+                reason: format!("building the graph failed: {error}"),
+            });
+        }
+        if tokio::time::timeout_at(deadline, settled).await.is_err() {
+            return Ok(ImpactView::Warming { head });
+        }
+    }
+}
+
+pub fn readable(orch: &Orchestrator, repo: &Path) -> impl Fn(&str) -> bool + Send + 'static {
+    let config_dir = orch.config_dir.clone();
+    let deny = crate::orchestrator::settings::sandbox_deny_read_paths(&config_dir);
+    let repo = repo.to_path_buf();
+    move |path| !crate::search::sources::files::refused(&config_dir, &deny, &repo, path)
+}
+
+fn graph_file(config_dir: &Path, project_id: &str) -> PathBuf {
+    config_dir
+        .join(IMPACT_GRAPHS_DIR)
+        .join(format!("{project_id}{FILE_SUFFIX}"))
+}
+
+pub(crate) fn note_base_advance(
+    orch: &Orchestrator,
+    project_id: &str,
+    repo_path: &str,
+    default_branch: &str,
+) {
+    if graph_file(&orch.config_dir, project_id).exists() {
+        spawn_refresh(orch, project_id, repo_path, default_branch);
+    }
+}
+
+fn spawn_refresh(orch: &Orchestrator, project_id: &str, repo_path: &str, default_branch: &str) {
+    if repo_path.is_empty() || default_branch.is_empty() || !orch.impact_graphs.claim(project_id) {
+        return;
+    }
+    let mut refreshing = Refreshing {
+        graphs: orch.impact_graphs.clone(),
+        project_id: project_id.to_string(),
+        error: None,
+    };
+    let (orch, repo, default_branch) = (
+        orch.clone(),
+        PathBuf::from(repo_path),
+        default_branch.to_string(),
+    );
+    cairn_common::task::spawn(async move {
+        if let Err(error) = refresh(&orch, &refreshing.project_id, &repo, &default_branch).await {
+            log::warn!("impact graph of project {}: {error}", refreshing.project_id);
+            refreshing.error = Some(error);
+        }
+        drop(refreshing);
+        sweep_idle(&orch.impact_graphs);
+    });
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("impact graph task failed: {error}"))?
+}
+
+async fn refresh(
+    orch: &Orchestrator,
+    project_id: &str,
+    repo: &Path,
+    default_branch: &str,
+) -> Result<(), String> {
+    let graphs = &orch.impact_graphs;
+    let _building = graphs
+        .building
+        .acquire()
+        .await
+        .map_err(|error| error.to_string())?;
+    let file = graph_file(&orch.config_dir, project_id);
+    let mut previous = graphs.graph(project_id);
+    if previous.is_none() && file.exists() {
+        let stored = file.clone();
+        match blocking(move || ImpactGraph::load(&stored)).await {
+            Ok(graph) => {
+                let graph = Arc::new(graph);
+                graphs.publish(project_id, graph.clone());
+                previous = Some(graph);
+            }
+            Err(error) => log::warn!("impact graph of project {project_id} is rebuilt: {error}"),
+        }
+    }
+    for _ in 0..MAX_REFRESH_ROUNDS {
+        let head = head_commit(orch, repo, default_branch).await?;
+        if previous
+            .as_ref()
+            .is_some_and(|graph| graph.commit() == head)
+        {
+            break;
+        }
+        let (repo, file) = (repo.to_path_buf(), file.clone());
+        let started = Instant::now();
+        let updating = previous.is_some();
+        let graph = blocking(move || {
+            let updated = previous.and_then(|graph| {
+                graph
+                    .update(&repo, &head)
+                    .map_err(|error| log::warn!("impact graph update failed, rebuilding: {error}"))
+                    .ok()
+            });
+            let graph = match updated {
+                Some(graph) => graph,
+                None => ImpactGraph::build(&repo, &head)?,
+            };
+            if let Err(error) = graph.save(&file) {
+                log::warn!("impact graph was not stored: {error}");
+            }
+            Ok(Arc::new(graph))
+        })
+        .await?;
+        log::info!(
+            "impact graph of project {project_id} {} at {}: {} files in {} ms",
+            if updating { "updated" } else { "built" },
+            graph.commit(),
+            graph.file_count(),
+            started.elapsed().as_millis()
+        );
+        graphs.publish(project_id, graph.clone());
+        previous = Some(graph);
+    }
+    remove_orphans(orch).await;
+    Ok(())
+}
+
+async fn remove_orphans(orch: &Orchestrator) {
+    let mut kept = HashSet::new();
+    for db in orch.db.all_dbs().await {
+        match cairn_core_base::projects::crud::list_db(&db).await {
+            Ok(projects) => kept.extend(
+                projects
+                    .into_iter()
+                    .map(|project| format!("{}{FILE_SUFFIX}", project.id)),
+            ),
+            Err(error) => {
+                log::warn!("impact graphs were not swept: {error}");
+                return;
+            }
+        }
+    }
+    let dir = orch.config_dir.join(IMPACT_GRAPHS_DIR);
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !kept.contains(entry.file_name().to_string_lossy().as_ref()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn sweep_idle(graphs: &Arc<ImpactGraphs>) {
+    if graphs.sweeping.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let graphs = graphs.clone();
+    cairn_common::task::spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_EVERY).await;
+            if !graphs.drop_idle(IDLE) {
+                break;
+            }
+        }
+        graphs.sweeping.store(false, Ordering::SeqCst);
+    });
+}
+
+#[cfg(test)]
+mod tests;

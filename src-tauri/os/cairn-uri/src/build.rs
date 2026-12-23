@@ -241,6 +241,10 @@ pub fn build_project_codemap_uri(project: &str) -> String {
     format!("{}/codemap", build_project_uri(project))
 }
 
+pub fn build_project_impact_uri(project: &str) -> String {
+    format!("{}/impact", build_project_uri(project))
+}
+
 pub fn build_project_queue_uri(project: &str) -> String {
     format!("{}/queue", build_project_uri(project))
 }
@@ -1439,6 +1443,7 @@ impl CairnResource {
             Self::ProjectAll { project } => build_project_all_uri(project),
             Self::ProjectPages { project } => build_project_pages_uri(project),
             Self::ProjectCodemap { project } => build_project_codemap_uri(project),
+            Self::ProjectImpact { project } => build_project_impact_uri(project),
             Self::ProjectQueue { project } => build_project_queue_uri(project),
             Self::ProjectMap { project } => build_project_map_uri(project),
             Self::ProjectHome { project } => build_project_home_uri(project),
@@ -1972,6 +1977,12 @@ impl CairnResource {
                 exec_seq,
                 node_id,
             } => build_node_diff_uri(project, *number, *exec_seq, node_id),
+            Self::NodeImpact {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => build_node_subresource_uri(project, *number, *exec_seq, node_id, "impact"),
             Self::NodeRebase {
                 project,
                 number,

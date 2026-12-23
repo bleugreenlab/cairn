@@ -128,6 +128,7 @@ cairn-symbols = { path = "../cairn-symbols" }
 # cairn-core entirely; the load-bearing gix rationale now lives in that manifest.
 cairn-analytics = { path = "../cairn-analytics" }
 cairn-codec = { path = "../cairn-codec" }
+cairn-impact = { path = "../cairn-impact" }
 # Serving executors' object fetches: the build coalescer and its pack cache.
 cairn-object-serve = { path = "../cairn-object-serve" }
 cairn-vcs = { path = "../cairn-vcs" }

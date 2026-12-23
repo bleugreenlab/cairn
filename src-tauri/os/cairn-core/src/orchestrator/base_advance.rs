@@ -2797,6 +2797,7 @@ pub(crate) async fn follow_base_advance(
         crate::project_services::supervisor::note_base_advance(orch, project_id);
         crate::projects::codemap::note_base_advance(orch, db, project_id, repo_path, base_branch)
             .await;
+        crate::projects::impact::note_base_advance(orch, project_id, repo_path, base_branch);
         crate::search::sources::files::note_base_advance(orch, project_id, repo_path, base_branch);
     }
 
@@ -3117,6 +3118,7 @@ async fn reconcile_default_advance_with_budget(
         // import and reconcile races it against the previous commit.
         crate::publications::note_base_advance(orch, project_id);
         crate::orchestrator::merge_queue::note_base_advance(orch, project_id);
+        crate::projects::impact::note_base_advance(orch, project_id, &repo_path, default_branch);
         crate::search::sources::files::note_base_advance(
             orch,
             project_id,
