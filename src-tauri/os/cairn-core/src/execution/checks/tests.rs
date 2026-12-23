@@ -2937,7 +2937,7 @@ fn rust_tests_starts_for_what_it_reads_and_not_for_an_unrelated_script() {
 }
 
 #[test]
-fn codex_pin_keys_on_what_its_suite_compiles_and_runs() {
+fn managed_pins_keys_on_what_its_suite_compiles_and_runs() {
     use crate::execution::inputs::fixtures::real_workspace;
 
     let config = include_str!("../../../../../../.cairn/config.yaml");
@@ -2945,10 +2945,10 @@ fn codex_pin_keys_on_what_its_suite_compiles_and_runs() {
         .expect("repository project config must parse");
     let contract = crate::config::project_settings::checks_contract_from(settings)
         .expect("repository must declare checks");
-    let codex_pin = contract
+    let managed_pins = contract
         .checks
-        .get("codex-pin")
-        .expect("codex-pin is configured")
+        .get("managed-pins")
+        .expect("managed-pins is configured")
         .clone();
     let extra_inputs = contract.extra_inputs;
 
@@ -2959,7 +2959,7 @@ fn codex_pin_keys_on_what_its_suite_compiles_and_runs() {
             .source("src-tauri/os/cairn-common/src/lib.rs", "v1")
             .source("src-tauri/cairn-orch/src/executor_supervisor.rs", "v1")
             .source(path, version);
-        scoped_key(&codex_pin, &extra_inputs, &fixture)
+        scoped_key(&managed_pins, &extra_inputs, &fixture)
     };
     let base = key_with("docs/checks.md", "v1");
     assert_eq!(
@@ -2976,13 +2976,19 @@ fn codex_pin_keys_on_what_its_suite_compiles_and_runs() {
         "src-tauri/os/cairn-common/src/lib.rs",
         "src-tauri/os/cairn-models/src/session/codex/pin.rs",
         "src-tauri/os/cairn-models/codex-pin.json",
+        "src-tauri/os/cairn-models/claude-pin.json",
+        "src-tauri/os/cairn-models/agy-pin.json",
         "scripts/tool-pin.ts",
         "scripts/lib/managed-tools.ts",
         "scripts/lib/codex-app-server-smoke.ts",
         "scripts/lib/pinned-download.ts",
         "package.json",
     ] {
-        assert_ne!(base, key_with(input, "v2"), "{input} must re-key codex-pin");
+        assert_ne!(
+            base,
+            key_with(input, "v2"),
+            "{input} must re-key managed-pins"
+        );
     }
 }
 
@@ -3158,11 +3164,9 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "rust-tests"
             | "source-audits"
             | "external-host"
-            | "codex-pin"
+            | "managed-pins"
             | "codex-contract"
-            | "claude-pin"
             | "claude-contract"
-            | "agy-pin"
             | "uri-wasm"
             | "uri-wasm-inputs"
             | "macos-tests"

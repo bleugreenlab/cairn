@@ -90,25 +90,29 @@ checks:
     # every repository path a page cites as a source or links to (AGENTS.md,
     # docs/, Rust sources, the human docs under web/), so deleting or moving any
     # of them changes its verdict. It takes milliseconds.
-  # Both codex lanes compile cairn-models (the pin tests, the contract target)
-  # and run a script, so each declares the crate's closure as `scope` and the
-  # script and what it imports as `impact`; the key is their union. A key of pin
-  # globs alone reused a compile red on trees without the break (cairn/5268).
-  # None of these lanes runs `ensure-sidecar`: the Rust runner skips the app's
-  # prerequisites for a `-p cairn-models` build, which never reaches the app
-  # crate (`appPrerequisites` in scripts/lib/rust-related.ts). Where it does
-  # run, its failure is a non-reusable `prerequisite` red.
+  # Each managed-CLI lane compiles cairn-models (the pin tests, a contract
+  # target) and runs a script, so each declares the crate's closure as `scope`
+  # and the script and what it imports as `impact`; the key is their union. A key
+  # of pin globs alone reused a compile red on trees without the break
+  # (cairn/5268). None of these lanes runs `ensure-sidecar`: the Rust runner
+  # skips the app's prerequisites for a `-p cairn-models` build, which never
+  # reaches the app crate (`appPrerequisites` in scripts/lib/rust-related.ts).
+  # Where it does run, its failure is a non-reusable `prerequisite` red.
   #
-  # All four managed-CLI lanes run on the main cadence (cairn/7557). Each
-  # compiles cairn-models in its own `-p` feature universe, which shares nothing
-  # with the workspace compile, and the four historically averaged about
-  # 450 s of lane time per review on 11-24. A head that changes a pin still gets
-  # each lane on each `pinBumps` platform at review, whatever its cadence
-  # (`launch_pin_bump_lanes` in execution/checks_turn_end.rs), so the bump gate
-  # still finds every verdict it requires. A branch that edits the managed-tool
-  # engine or a client can ask: `cairn check run codex-pin codex-contract`.
-  codex-pin:
-    command: bun run codex:pin:check
+  # They run on the main cadence (cairn/7557): each compiles cairn-models in its
+  # own `-p` feature universe, which shares nothing with the workspace compile. A
+  # head that changes a pin `pinBumps` names gets that entry's lanes on each of
+  # its platforms at review, whatever their cadence (`launch_pin_bump_lanes` in
+  # execution/checks_turn_end.rs), so the bump gate finds every verdict it
+  # requires. A branch that edits the managed-tool engine or a client can ask:
+  # `cairn check run managed-pins codex-contract`.
+  #
+  # One lane proves the Codex, Claude Code and Antigravity pins, because the
+  # `managed::` tests read all three and a lane per pin compiled them three
+  # times. The tests stay in the lane: the bump gate refuses a green that
+  # carries no per-test evidence.
+  managed-pins:
+    command: bun run managed:pins:check
     when: main
     mainCadence:
       platforms:
@@ -191,61 +195,11 @@ checks:
     - scripts/lib/codex-app-server-smoke.ts
     - scripts/lib/pinned-download.ts
     - package.json
-  # The Claude Code pin and its real-binary contract: the same shape as the
-  # Codex pair, over the same managed-tool engine.
-  claude-pin:
-    command: bun run claude:pin:check
-    when: main
-    mainCadence:
-      platforms:
-      - linux
-      notify: testing
-    executor:
-      requiredToolchains:
-      - bun
-      - rust
-    verdictPlatforms:
-    - linux
-    - macos
-    scope: rust:cairn-models
-    # As codex-pin's: tool-pin.ts's closure and the Rust runner's inputs.
-    impact:
-    - scripts/tool-pin.ts
-    - scripts/lib/cgroup-memory.ts
-    - scripts/lib/managed-tools.ts
-    - scripts/lib/cache-home.ts
-    - scripts/lib/claude-cli-smoke.ts
-    - scripts/lib/codex-app-server-smoke.ts
-    - scripts/lib/pinned-download.ts
-    - scripts/test-rust-nextest.ts
-    - scripts/rust-cache-env.ts
-    - scripts/lib/check-base.ts
-    - scripts/lib/check-only-sidecars.ts
-    - scripts/lib/extra-inputs.ts
-    - scripts/lib/adapters/clippy.ts
-    - scripts/lib/findings.ts
-    - scripts/lib/lane-phases.ts
-    - scripts/lib/nextest-heartbeat.ts
-    - scripts/lib/nextest-output.ts
-    - scripts/lib/nextest-rerun.ts
-    - scripts/lib/source-tree-writes.ts
-    - scripts/lib/os-gated-tests.ts
-    - scripts/lib/plan-audit.ts
-    - scripts/lib/rust-cfg-test.ts
-    - scripts/lib/rust-process-outcome.ts
-    - scripts/lib/rust-related.ts
-    - scripts/lib/rust-test-scratch.ts
-    - scripts/lib/skip-ledger.ts
-    - scripts/lib/source-scans.ts
-    - scripts/lib/whole-surface-guards.ts
-    - scripts/lib/static-reads.ts
-    - scripts/lib/structured-test-result.ts
-    - scripts/lib/vitest-failures.ts
-    - scripts/lib/workspace-hack.ts
-    - src-tauri/.config/nextest.toml
-    - src-tauri/skip-manifest.toml
-    - src-tauri/os/cairn-db/plan-audit-allowlist.toml
-    - package.json
+  # Claude Code's real-binary contract: the same shape as Codex's, over the same
+  # managed-tool engine. Antigravity has no contract lane and no `pinBumps`
+  # entry: its live contract runs only on the operator's signed-in Mac and spends
+  # real quota, so no unattended lane can prove a bump, and an agy bump merges by
+  # review after the operator runs `bun run agy:contract --live`.
   claude-contract:
     command: bun run claude:contract
     when: main
@@ -274,64 +228,6 @@ checks:
     - scripts/lib/claude-cli-smoke.ts
     - scripts/lib/codex-app-server-smoke.ts
     - scripts/lib/pinned-download.ts
-    - package.json
-  # The Antigravity CLI pin, over the same managed-tool engine. It has no
-  # contract lane and no `pinBumps` entry: the live contract runs only on the
-  # operator's signed-in Mac and spends real quota, so no unattended lane can
-  # prove a bump, and an agy bump merges by review after the operator runs
-  # `bun run agy:contract --live`.
-  agy-pin:
-    command: bun run agy:pin:check
-    when: main
-    mainCadence:
-      platforms:
-      - linux
-      notify: testing
-    executor:
-      requiredToolchains:
-      - bun
-      - rust
-    verdictPlatforms:
-    - linux
-    - macos
-    scope: rust:cairn-models
-    # As codex-pin's: tool-pin.ts's closure and the Rust runner's inputs.
-    impact:
-    - scripts/tool-pin.ts
-    - scripts/lib/cgroup-memory.ts
-    - scripts/lib/managed-tools.ts
-    - scripts/lib/cache-home.ts
-    - scripts/lib/claude-cli-smoke.ts
-    - scripts/lib/codex-app-server-smoke.ts
-    - scripts/lib/pinned-download.ts
-    - scripts/test-rust-nextest.ts
-    - scripts/rust-cache-env.ts
-    - scripts/lib/check-base.ts
-    - scripts/lib/check-only-sidecars.ts
-    - scripts/lib/extra-inputs.ts
-    - scripts/lib/adapters/clippy.ts
-    - scripts/lib/findings.ts
-    - scripts/lib/lane-phases.ts
-    - scripts/lib/nextest-heartbeat.ts
-    - scripts/lib/nextest-output.ts
-    - scripts/lib/nextest-rerun.ts
-    - scripts/lib/source-tree-writes.ts
-    - scripts/lib/os-gated-tests.ts
-    - scripts/lib/plan-audit.ts
-    - scripts/lib/rust-cfg-test.ts
-    - scripts/lib/rust-process-outcome.ts
-    - scripts/lib/rust-related.ts
-    - scripts/lib/rust-test-scratch.ts
-    - scripts/lib/skip-ledger.ts
-    - scripts/lib/source-scans.ts
-    - scripts/lib/whole-surface-guards.ts
-    - scripts/lib/static-reads.ts
-    - scripts/lib/structured-test-result.ts
-    - scripts/lib/vitest-failures.ts
-    - scripts/lib/workspace-hack.ts
-    - src-tauri/.config/nextest.toml
-    - src-tauri/skip-manifest.toml
-    - src-tauri/os/cairn-db/plan-audit-allowlist.toml
     - package.json
   # Verifies and never rewrites (cairn/4410): `rustfmt --check` over the Rust
   # files the change touched, each piped on stdin so a `lib.rs` edit does not
@@ -2237,12 +2133,12 @@ pinBumps:
   codex:
     pin: src-tauri/os/cairn-models/codex-pin.json
     frozen: [integration]
-    checks: [codex-pin, codex-contract]
+    checks: [managed-pins, codex-contract]
     platforms: [linux, macos]
   claude:
     pin: src-tauri/os/cairn-models/claude-pin.json
     frozen: [integration]
-    checks: [claude-pin, claude-contract]
+    checks: [managed-pins, claude-contract]
     platforms: [linux, macos]
 # Commands an operator may approve by name (docs/checks.md, "Approved
 # commands"). Read from main's tip, never a branch's.
