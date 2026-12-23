@@ -1126,8 +1126,8 @@ fn restored_segment_ids_are_checked_without_uploading() {
     let questions = [predicate("damaged")];
     let segments = sources();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("ids.json");
-    let initial = super::segments::SegmentIds::default();
+    let initial = super::segments::SegmentIds::with_directory(dir.path().to_owned());
+    initial.restore("m").unwrap();
     let cold = Scripted::replying(vec![built("seg-a"), built("seg-b"), answered(1, 0)]);
     let stats = std::cell::Cell::default();
     let ask = |wire: &Scripted, ids: &super::segments::SegmentIds| {
@@ -1143,10 +1143,10 @@ fn restored_segment_ids_are_checked_without_uploading() {
     };
     ask(&cold, &initial).unwrap();
     assert_eq!(stats.take().built, 2);
-    initial.persist(&path).unwrap();
+    initial.persist("m").unwrap();
 
-    let restored = super::segments::SegmentIds::default();
-    restored.restore(&path);
+    let restored = super::segments::SegmentIds::with_directory(dir.path().to_owned());
+    restored.restore("m").unwrap();
     let offline = Scripted::replying(vec![Err(CompletionError::Timeout)]);
     assert!(ask(&offline, &restored).is_err());
     assert_eq!(families(&offline), ["systemone-segments-check"]);

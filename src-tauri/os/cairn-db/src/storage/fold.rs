@@ -83,6 +83,7 @@ mod tests {
                 waited: Duration::ZERO,
                 ad_hoc_interrupted: 0,
             },
+            gate: None,
             slow: false,
             in_engine: false,
             maintenance_read,

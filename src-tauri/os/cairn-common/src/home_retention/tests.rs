@@ -14,10 +14,14 @@ fn the_registry_is_well_formed() {
         crate::executor_paths::BUILD_ROOT_MARKER,
         crate::imports::IMPORTS_ROOT_DIR,
         BUCKET_BLOBS_DIR,
-        INSTINCT_SEGMENT_IDS_FILE,
+        SEGMENT_IDS_DIR,
     ] {
         assert!(classify(name, None).is_some(), "{name} is not registered");
     }
+    let segments = classify(SEGMENT_IDS_DIR, None).unwrap();
+    assert_eq!(segments.shape, HomeEntryShape::Dir);
+    assert!(matches!(segments.rule, HomeRule::Budget { .. }));
+    assert!(classify("instinct-segment-ids-v1.json", None).is_none());
     assert_eq!(
         classify(
             crate::runtime::BUILD_SLOTS_DIR,

@@ -6,7 +6,8 @@ use crate::models::decision::{
     question_problems, Decision, DecisionNode, DecisionQuestion, MeasuredBy, SegmentSource,
 };
 use crate::models::RecipeNode;
-use cairn_common::home_retention::INSTINCT_SEGMENT_IDS_FILE;
+use cairn_common::home_retention::SEGMENT_IDS_DIR;
+use cairn_models::decide::segments::SegmentIds;
 use cairn_models::interface::decide::{decide_needs, read_from_chat, DecisionCall, DecisionRoute};
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
 use cairn_models::interface::{
@@ -23,6 +24,15 @@ use super::decide_adapters::{
     self, AdapterCall, AdapterUse, BucketAdapters, DecideCaller, FleetStager,
 };
 use super::Orchestrator;
+
+pub(super) fn decision_segment_cache(home: &std::path::Path) -> SegmentIds {
+    if let Err(error) = std::fs::remove_file(home.join("instinct-segment-ids-v1.json")) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("could not remove obsolete decision segment cache: {error}");
+        }
+    }
+    SegmentIds::with_directory(home.join(SEGMENT_IDS_DIR))
+}
 
 // WHY: A cold local model must load before it can answer, so this is far above a warm
 // decision's sub-second time.
@@ -448,8 +458,6 @@ impl Orchestrator {
         deadline: Instant,
     ) -> Result<(Decision, cairn_models::decide::segments::SegmentStats), DecisionFailure> {
         let stats = std::cell::Cell::default();
-        let path = self.config_dir.join(INSTINCT_SEGMENT_IDS_FILE);
-        self.decision_segment_ids.restore(&path);
         self.decide_blocking(
             Some(project_id),
             OfferQuery {
@@ -472,11 +480,6 @@ impl Orchestrator {
             None,
         )
         .map(|(decision, _, _, _)| (decision, stats.get()))
-    }
-
-    pub(crate) fn persist_shadow_segment_ids(&self) {
-        let path = self.config_dir.join(INSTINCT_SEGMENT_IDS_FILE);
-        let _ = self.decision_segment_ids.persist(&path);
     }
 
     pub(crate) fn decision_offer(
@@ -1121,8 +1124,16 @@ impl Orchestrator {
             adapter_uses = staged.uses;
             staging = Some((adapters, host, endpoint, staged.containment, staged.target));
         }
+        let segment_ids = (!ask.segments.is_empty()
+            && matches!(&route, DecisionRoute::SystemOne { .. }))
+        .then_some(self.decision_segment_ids.as_ref());
         let send = || {
-            cairn_models::decide::decide(
+            if let Some(ids) = segment_ids {
+                if let Err(error) = ids.restore(&sent) {
+                    log::debug!("could not restore decision segment cache for {sent}: {error}");
+                }
+            }
+            let result = cairn_models::decide::decide(
                 transport,
                 DecisionCall {
                     segments: ask.segments,
@@ -1130,12 +1141,18 @@ impl Orchestrator {
                     segment_frame: ask.segment_frame,
                     images: ask.images,
                     adapter: ask.adapter,
-                    segment_ids: Some(self.decision_segment_ids.as_ref()),
+                    segment_ids,
                     segment_stats: ask.segment_stats,
                     deadline: ask.deadline,
                     ..DecisionCall::new(&route, &sent, ask.input, ask.questions, DECISION_TIMEOUT)
                 },
-            )
+            );
+            if let Some(ids) = segment_ids {
+                if let Err(error) = ids.persist(&sent) {
+                    log::debug!("could not persist decision segment cache for {sent}: {error}");
+                }
+            }
+            result
         };
         let mut result = send();
         let restage: HashSet<String> = match (&result, &staging) {

@@ -17,7 +17,9 @@ use cairn_platform::runtime_regions;
 use cairn_platform::stack::off_frame;
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt;
-use tokio::sync::{watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{
+    watch, Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, RwLock as AsyncRwLock, Semaphore,
+};
 use tokio::time::{error::Elapsed, sleep, timeout};
 use turso::{
     params::{IntoParams, Params},
@@ -576,6 +578,7 @@ pub struct LocalDb {
     idle: Mutex<Vec<Connection>>,
     gate: Arc<ConnectionGate>,
     checkpoint_lock: AsyncMutex<()>,
+    ad_hoc_retry_window: AsyncRwLock<()>,
     checkpoint_observer: OnceLock<CheckpointObserver>,
     #[cfg(any(test, feature = "test-utils"))]
     read_transaction_count: AtomicUsize,
@@ -667,6 +670,7 @@ impl LocalDb {
             idle: Mutex::new(Vec::new()),
             gate,
             checkpoint_lock: AsyncMutex::new(()),
+            ad_hoc_retry_window: AsyncRwLock::new(()),
             checkpoint_observer: OnceLock::new(),
             #[cfg(any(test, feature = "test-utils"))]
             read_transaction_count: AtomicUsize::new(0),
@@ -1404,16 +1408,23 @@ impl LocalDb {
         };
         let interrupted_after = started.elapsed();
         let retry = Holder::ad_hoc(caller, read);
-        let Some(slot) = self
-            .gate
-            .admit_within(
-                caller,
-                HolderKind::PooledRead,
-                retry.clone(),
-                self.reopen_wait,
-            )
-            .await
-        else {
+        let admission_deadline = Instant::now() + self.reopen_wait;
+        let admission = async {
+            let protection = timeout(self.reopen_wait, self.ad_hoc_retry_window.read())
+                .await
+                .ok()?;
+            let slot = self
+                .gate
+                .admit_within(
+                    caller,
+                    HolderKind::PooledRead,
+                    retry.clone(),
+                    admission_deadline.saturating_duration_since(Instant::now()),
+                )
+                .await?;
+            Some((protection, slot))
+        };
+        let Some((_protection, slot)) = admission.await else {
             let error = DbError::ReadInterruptedForMaintenance {
                 caller,
                 elapsed: started.elapsed(),
@@ -2092,6 +2103,7 @@ impl LocalDb {
             "stopped",
             self.logical_log_bytes(),
             self.checkpoint_in_flight(),
+            None,
         );
     }
 
@@ -2115,6 +2127,7 @@ impl LocalDb {
             outcome,
             self.logical_log_bytes(),
             self.checkpoint_in_flight(),
+            None,
         );
         true
     }
@@ -2138,6 +2151,7 @@ impl LocalDb {
                 "running",
                 self.logical_log_bytes(),
                 self.checkpoint_in_flight(),
+                None,
             );
             Some(pass)
         });
@@ -2179,6 +2193,36 @@ impl LocalDb {
         )
     }
 
+    #[track_caller]
+    pub fn checkpoint_opportunistic(
+        &self,
+        max_attempts: usize,
+        between_attempts: Duration,
+        drain_budget: DrainBudget,
+    ) -> impl Future<Output = Option<Result<CheckpointReport, UnconnectedFold>>> + '_ {
+        let origin = Location::caller();
+        async move {
+            let _checkpoint_permit = self.checkpoint_lock.lock().await;
+            let _retry_exclusion =
+                if self.fold_required(self.logical_log_bytes()) || self.schema_fold_requested() {
+                    None
+                } else {
+                    Some(self.ad_hoc_retry_window.try_write().ok()?)
+                };
+            Some(
+                self.checkpoint_locked(
+                    origin,
+                    max_attempts,
+                    between_attempts,
+                    drain_budget,
+                    AttemptBounds::PRODUCTION,
+                    Arc::new(truncate_attempt),
+                )
+                .await,
+            )
+        }
+    }
+
     #[cfg(test)]
     #[track_caller]
     fn checkpoint_bounded(
@@ -2210,7 +2254,27 @@ impl LocalDb {
         attempt: CheckpointAttempt,
     ) -> Result<CheckpointReport, UnconnectedFold> {
         let _checkpoint_permit = self.checkpoint_lock.lock().await;
-        // WHY: declared after the permit so a cancelled pass logs its end before the next starts.
+        self.checkpoint_locked(
+            origin,
+            max_attempts,
+            between_attempts,
+            drain_budget,
+            bounds,
+            attempt,
+        )
+        .await
+    }
+
+    async fn checkpoint_locked(
+        &self,
+        origin: Caller,
+        max_attempts: usize,
+        between_attempts: Duration,
+        drain_budget: DrainBudget,
+        bounds: AttemptBounds,
+        attempt: CheckpointAttempt,
+    ) -> Result<CheckpointReport, UnconnectedFold> {
+        // WHY: the caller owns the checkpoint permit until the pass end has been recorded.
         let observed = self.begin_observed_pass(origin);
         let log_bytes_before = self.logical_log_bytes();
         let result = self
@@ -2247,6 +2311,7 @@ impl LocalDb {
                 log_bytes_after: self.logical_log_bytes(),
                 duration: started.elapsed(),
                 drain: DrainReport::not_closed(),
+                gate: None,
                 slow: false,
                 in_engine: true,
                 maintenance_read: None,
@@ -2262,6 +2327,7 @@ impl LocalDb {
                 log_bytes_after: self.logical_log_bytes(),
                 duration: started.elapsed(),
                 drain: DrainReport::not_closed(),
+                gate: None,
                 slow: false,
                 in_engine: false,
                 maintenance_read: Some(read),
@@ -2340,23 +2406,29 @@ impl LocalDb {
                 }
             }
         }
-        drop(hold);
+        let log_bytes_after = self.logical_log_bytes();
+        let gate = hold.reopen();
 
         let maintenance_read = if error.is_some() && !drain.drained {
             self.maintenance_read_open()
         } else {
             None
         };
-        if error.is_some() && !drain.drained && maintenance_read.is_none() {
+        if error.is_some()
+            && !drain.drained
+            && maintenance_read.is_none()
+            && self.fold_required(log_bytes_before)
+        {
             self.gate.lock().note_blocked_fold(closed_at);
         }
         let report = CheckpointReport {
             attempts,
             error,
             log_bytes_before,
-            log_bytes_after: self.logical_log_bytes(),
+            log_bytes_after,
             duration: started.elapsed(),
             drain,
+            gate,
             slow,
             in_engine: false,
             maintenance_read,
@@ -2442,7 +2514,8 @@ pub(super) struct ConnectionGate {
 
 #[derive(Debug, Default)]
 struct GateState {
-    closed: bool,
+    closed_at: Option<tokio::time::Instant>,
+    admission_waiters: HashMap<u64, AdmissionWaiter>,
     next_id: u64,
     live: HashMap<u64, LiveConnection>,
     waiting: HashMap<u64, WriteWaiter>,
@@ -2792,11 +2865,12 @@ impl ConnectionGate {
         kind: HolderKind,
         holder: Holder,
     ) -> ConnectionSlot {
+        let mut wait = AdmissionWait::new(self);
         loop {
             let reopened = self.reopened.notified();
             tokio::pin!(reopened);
             reopened.as_mut().enable();
-            if let Some(slot) = self.try_admit(caller, kind, &holder) {
+            if let Some(slot) = self.try_admit(caller, kind, &holder, &mut wait) {
                 return slot;
             }
             reopened.await;
@@ -2811,11 +2885,12 @@ impl ConnectionGate {
         limit: Duration,
     ) -> Option<ConnectionSlot> {
         let deadline = Instant::now() + limit;
+        let mut wait = AdmissionWait::new(self);
         loop {
             let reopened = self.reopened.notified();
             tokio::pin!(reopened);
             reopened.as_mut().enable();
-            if let Some(slot) = self.try_admit(caller, kind, &holder) {
+            if let Some(slot) = self.try_admit(caller, kind, &holder, &mut wait) {
                 return Some(slot);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2831,11 +2906,29 @@ impl ConnectionGate {
         caller: Caller,
         kind: HolderKind,
         holder: &Holder,
+        wait: &mut AdmissionWait<'_>,
     ) -> Option<ConnectionSlot> {
         let mut state = self.lock();
-        if state.closed {
+        if state.closed_at.is_some() {
+            if wait.id.is_none() {
+                let id = state.next_id;
+                state.next_id = state.next_id.wrapping_add(1);
+                state.admission_waiters.insert(
+                    id,
+                    AdmissionWaiter {
+                        caller,
+                        kind,
+                        since: tokio::time::Instant::now(),
+                    },
+                );
+                wait.id = Some(id);
+            }
             return None;
         }
+        let blocked = wait
+            .id
+            .take()
+            .and_then(|id| state.admission_waiters.remove(&id));
         let id = state.next_id;
         state.next_id = state.next_id.wrapping_add(1);
         state.live.insert(
@@ -2849,6 +2942,18 @@ impl ConnectionGate {
                 interrupted: false,
             },
         );
+        drop(state);
+        if let Some(blocked) = blocked {
+            let elapsed = blocked.since.elapsed();
+            if elapsed >= Duration::from_millis(500) {
+                log::info!(
+                    "checkpoint admission wait: caller={} kind={} wait_ms={}",
+                    blocked.caller,
+                    blocked.kind.as_str(),
+                    elapsed.as_millis()
+                );
+            }
+        }
         Some(ConnectionSlot {
             gate: self.clone(),
             id,
@@ -2873,7 +2978,7 @@ impl ConnectionGate {
         let started = Instant::now();
         let (open_at_close, ad_hoc_interrupted) = {
             let mut state = self.lock();
-            state.closed = true;
+            state.closed_at = Some(tokio::time::Instant::now());
             let mut interrupted = 0;
             for live in state.live.values() {
                 if live.kind == HolderKind::PooledRead
@@ -2886,7 +2991,9 @@ impl ConnectionGate {
             }
             (state.live.len(), interrupted)
         };
-        let hold = GateHold { gate: self.clone() };
+        let hold = GateHold {
+            gate: Some(self.clone()),
+        };
         let budget = drain.for_open(open_at_close);
         let deadline = started + budget;
 
@@ -2959,19 +3066,74 @@ impl ConnectionGate {
         }
     }
 
-    fn open(&self) {
-        self.lock().closed = false;
+    fn open(&self) -> Option<CheckpointGateReport> {
+        let report = {
+            let mut state = self.lock();
+            state.closed_at.take().map(|closed_at| {
+                let opened_at = tokio::time::Instant::now();
+                let oldest_pending = state
+                    .admission_waiters
+                    .values()
+                    .min_by_key(|waiter| waiter.since)
+                    .map(|waiter| {
+                        (
+                            waiter.caller,
+                            waiter.kind,
+                            opened_at - waiter.since.max(closed_at),
+                        )
+                    });
+                CheckpointGateReport {
+                    closed: opened_at - closed_at,
+                    oldest_pending,
+                }
+            })
+        };
         self.reopened.notify_waiters();
+        report
+    }
+}
+
+#[derive(Debug)]
+struct AdmissionWaiter {
+    caller: Caller,
+    kind: HolderKind,
+    since: tokio::time::Instant,
+}
+
+struct AdmissionWait<'a> {
+    gate: &'a ConnectionGate,
+    id: Option<u64>,
+}
+
+impl<'a> AdmissionWait<'a> {
+    fn new(gate: &'a ConnectionGate) -> Self {
+        Self { gate, id: None }
+    }
+}
+
+impl Drop for AdmissionWait<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.gate.lock().admission_waiters.remove(&id);
+        }
     }
 }
 
 struct GateHold {
-    gate: Arc<ConnectionGate>,
+    gate: Option<Arc<ConnectionGate>>,
+}
+
+impl GateHold {
+    fn reopen(mut self) -> Option<CheckpointGateReport> {
+        self.gate.take().and_then(|gate| gate.open())
+    }
 }
 
 impl Drop for GateHold {
     fn drop(&mut self) {
-        self.gate.open();
+        if let Some(gate) = self.gate.take() {
+            gate.open();
+        }
     }
 }
 
@@ -3606,8 +3768,9 @@ impl CheckpointObserver {
         outcome: &str,
         log_bytes: u64,
         in_engine: bool,
+        report: Option<&CheckpointReport>,
     ) {
-        let event = serde_json::json!({
+        let mut event = serde_json::json!({
             "version": 1,
             "event": event,
             "owner_id": self.owner_id.to_string(),
@@ -3625,6 +3788,25 @@ impl CheckpointObserver {
             "outcome": outcome,
             "in_engine": in_engine,
         });
+        if let Some((report, gate)) =
+            report.and_then(|report| report.gate.as_ref().map(|gate| (report, gate)))
+        {
+            event["gate_closed_ms"] = serde_json::json!(gate.closed.as_millis() as u64);
+            event["drain_ms"] = serde_json::json!(report.drain.waited.as_millis() as u64);
+            event["net_log_bytes_removed"] = serde_json::json!(report
+                .log_bytes_before
+                .saturating_sub(report.log_bytes_after));
+            event["longest_pending_waiter"] = gate
+                .oldest_pending
+                .map(|(caller, kind, waited)| {
+                    serde_json::json!({
+                        "caller": caller.to_string(),
+                        "kind": kind.as_str(),
+                        "wait_ms": waited.as_millis() as u64,
+                    })
+                })
+                .unwrap_or(serde_json::Value::Null);
+        }
         let line = format!("{CHECKPOINT_LIFECYCLE_PREFIX}{event}");
         log::info!("{line}");
         #[cfg(test)]
@@ -3648,10 +3830,15 @@ impl ObservedPassGuard<'_> {
             Some(report) => ("failed", report.in_engine),
             None => ("failed", false),
         };
-        self.finish(outcome, reported_in_engine);
+        self.finish(outcome, reported_in_engine, report);
     }
 
-    fn finish(&mut self, outcome: &str, reported_in_engine: bool) {
+    fn finish(
+        &mut self,
+        outcome: &str,
+        reported_in_engine: bool,
+        report: Option<&CheckpointReport>,
+    ) {
         let Some(pass) = self.pass.take() else {
             return;
         };
@@ -3669,14 +3856,21 @@ impl ObservedPassGuard<'_> {
             outcome,
             self.db.logical_log_bytes(),
             reported_in_engine || self.db.checkpoint_in_flight(),
+            report,
         );
     }
 }
 
 impl Drop for ObservedPassGuard<'_> {
     fn drop(&mut self) {
-        self.finish("failed", false);
+        self.finish("failed", false, None);
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckpointGateReport {
+    closed: Duration,
+    oldest_pending: Option<(Caller, HolderKind, Duration)>,
 }
 
 #[derive(Debug, Clone)]
@@ -3687,6 +3881,7 @@ pub struct CheckpointReport {
     pub log_bytes_after: u64,
     pub duration: Duration,
     pub drain: DrainReport,
+    pub gate: Option<CheckpointGateReport>,
     pub slow: bool,
     pub in_engine: bool,
     pub maintenance_read: Option<MaintenanceRead>,
@@ -5872,7 +6067,22 @@ mod tests {
                 attempts.load(Ordering::SeqCst) == attempt && db.live_connections() == 1
             })
             .await;
-            assert_checkpoint_wins(&db).await;
+            if attempt == 2 {
+                assert!(db
+                    .checkpoint_opportunistic(1, Duration::ZERO, DRAIN_BUDGET)
+                    .await
+                    .is_none());
+                db.set_fold_required_at_for_test(0);
+                let report = db
+                    .checkpoint_opportunistic(1, Duration::ZERO, DRAIN_BUDGET)
+                    .await
+                    .expect("a required fold cannot yield to the retry")
+                    .unwrap();
+                assert!(report.succeeded(), "{report}");
+                assert_eq!(report.drain.ad_hoc_interrupted, 1);
+            } else {
+                assert_checkpoint_wins(&db).await;
+            }
         }
 
         let error = read.await.unwrap().unwrap_err();
@@ -7214,8 +7424,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_fold_blocked_by_a_holder_is_counted_against_it() {
+    async fn a_required_fold_blocked_by_a_holder_is_counted_against_it() {
         let db = Arc::new(test_db().await.unwrap());
+        db.set_fold_required_at_for_test(0);
         let release = Arc::new(Semaphore::new(0));
         for id in ["short-1", "short-2", "short-3"] {
             let short = parked_write(&db, &release, id);
@@ -7238,6 +7449,25 @@ mod tests {
         let aged = db.write_path_at_for_test(Instant::now() + WRITE_PATH_WEDGED * 2);
         assert_eq!(aged.folds_blocked_since_oldest, 0);
         assert!(!aged.wedged(), "{aged:?}");
+        db.set_fold_required_at_for_test(FOLD_AT_LOG_BYTES);
+        for _ in 0..WEDGED_FOLDS_BLOCKED {
+            let report = db
+                .checkpoint(
+                    1,
+                    Duration::ZERO,
+                    DrainBudget::fixed(Duration::from_millis(20)),
+                )
+                .await
+                .unwrap();
+            assert!(
+                !report.required && !report.drain.drained && !report.succeeded(),
+                "{report}"
+            );
+        }
+        let aged = db.write_path_at_for_test(Instant::now() + WRITE_PATH_WEDGED * 2);
+        assert_eq!(aged.folds_blocked_since_oldest, 0);
+        assert!(!aged.wedged(), "{aged:?}");
+        db.set_fold_required_at_for_test(0);
         for pass in 1..=WEDGED_FOLDS_BLOCKED {
             let report = db
                 .checkpoint(
@@ -7439,7 +7669,7 @@ mod tests {
             })
         };
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !db.gate.lock().closed {
+        while db.gate.lock().closed_at.is_none() {
             assert!(Instant::now() < deadline, "the pass never closed the gate");
             tokio::task::yield_now().await;
         }
@@ -7666,10 +7896,20 @@ mod tests {
             })
         };
         entered.notified().await;
+        let mut cancelled = Box::pin(db.query_all("SELECT 0", (), |row| Ok(row.get::<i64>(0)?)));
+        assert!(futures_util::poll!(&mut cancelled).is_pending());
+        assert_eq!(db.gate.lock().admission_waiters.len(), 1);
+        drop(cancelled);
+        assert!(db.gate.lock().admission_waiters.is_empty());
+        let mut read = Box::pin(db.query_all("SELECT 1", (), |row| Ok(row.get::<i64>(0)?)));
+        assert!(futures_util::poll!(&mut read).is_pending());
+        assert_eq!(db.gate.lock().admission_waiters.len(), 1);
         sleep(Duration::from_millis(3_500)).await;
         let while_pending = lifecycle_events(&db);
         release.send(()).unwrap();
         assert!(checkpointing.await.unwrap().succeeded());
+        assert_eq!(read.await.unwrap(), vec![1]);
+        assert!(db.gate.lock().admission_waiters.is_empty());
         sleep(Duration::from_millis(1_500)).await;
         let events = lifecycle_events(&db);
 
@@ -7703,6 +7943,11 @@ mod tests {
         assert_eq!(events[end_at]["pass_id"], pass);
         assert_eq!(events[end_at]["outcome"], "succeeded");
         assert_eq!(events[end_at]["in_engine"], false);
+        assert!(events[end_at]["gate_closed_ms"].as_u64().unwrap() >= 3500);
+        let waiter = &events[end_at]["longest_pending_waiter"];
+        assert_eq!(waiter["kind"], "pooled_read");
+        assert!(waiter["caller"].as_str().unwrap().contains("local_db.rs:"));
+        assert!(waiter["wait_ms"].as_u64().unwrap() >= 3500);
         let after = &events[end_at + 1..];
         assert!(after.iter().all(|e| e["pass_id"].is_null()));
         assert!(after

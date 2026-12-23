@@ -170,9 +170,6 @@ fn score_sealed(
                 },
             )
         });
-    if row.cache != cairn_models::decide::segments::SegmentStats::default() {
-        orch.persist_shadow_segment_ids();
-    }
     if Instant::now() >= deadline {
         row.status = "timeout";
         row.note = Some("scoring deadline exceeded");

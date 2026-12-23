@@ -838,7 +838,7 @@ impl OrchestratorBuilder {
             agy_profiles: Arc::default(),
             models_runtime,
             decision_observations: Arc::default(),
-            decision_segment_ids: Arc::default(),
+            decision_segment_ids: Arc::new(decide::decision_segment_cache(&self.config_dir)),
             decision_staged_adapters: Arc::default(),
             recipe_chooser: Arc::default(),
             token_forecaster: Arc::default(),

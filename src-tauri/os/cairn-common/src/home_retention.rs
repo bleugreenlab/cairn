@@ -25,7 +25,7 @@ pub const BUCKET_BLOBS_DIR: &str = "bucket-blobs";
 
 pub const IMPACT_GRAPHS_DIR: &str = "impact-graphs";
 
-pub const INSTINCT_SEGMENT_IDS_FILE: &str = "instinct-segment-ids-v1.json";
+pub const SEGMENT_IDS_DIR: &str = "segment-ids";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeRule {
@@ -439,12 +439,12 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
                        repository",
         },
     ),
-    file(
-        INSTINCT_SEGMENT_IDS_FILE,
-        "cairn-core orchestrator::decide: content-digest-to-segment-id cache for Instinct shadow scoring",
-        "harness",
-        Replaced {
-            enforcer: "persist replaces the single file with at most MAX_ENTRIES (4,096) mappings; \
+    dir(
+        SEGMENT_IDS_DIR,
+        "cairn-core orchestrator::decide: per-model decision segment IDs",
+        "models",
+        Budget {
+            enforcer: "SegmentIds keeps at most 32 model files of at most 4 MiB and 4,096 mappings each; \
                        a missing or unreadable cache is rebuilt via /v1/segments",
         },
     ),

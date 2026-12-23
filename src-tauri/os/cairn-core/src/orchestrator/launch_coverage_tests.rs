@@ -755,12 +755,16 @@ async fn seed_inference(orch: &Orchestrator) {
 }
 
 async fn seed_inference_declaring(orch: &Orchestrator, profile: &str) {
+    seed_inference_variant(orch, profile, "coverage").await;
+}
+
+async fn seed_inference_variant(orch: &Orchestrator, profile: &str, prefix: &str) {
     use cairn_common::executor_protocol::{GpuDevice, GpuMemory, GpuVendor, HostHealth};
     use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
     use cairn_db::turso::params;
 
     orch.fleet.seed_host_for_test(
-        "coverage-box",
+        &format!("{prefix}-box"),
         HostHealth {
             gpus: Measurement::measured(
                 1,
@@ -799,6 +803,7 @@ deployments:
 machines:
   - {name: coverage-box, source: cairn, address: 127.0.0.1}
 "#
+        .replace("coverage", prefix)
         .replace(
             "    requirements: {machines: 1}\n",
             &format!("    requirements: {{machines: 1}}{profile}\n"),
@@ -852,8 +857,11 @@ machines:
     };
     db.execute(
         "INSERT INTO inference_deployment_state (deployment_id, phase_json, command_id, updated_at)
-         VALUES ('coverage-deployment', ?1, NULL, 1)",
-        params![serde_json::to_string(&healthy).unwrap()],
+         VALUES (?1, ?2, NULL, 1)",
+        params![
+            format!("{prefix}-deployment"),
+            serde_json::to_string(&healthy).unwrap()
+        ],
     )
     .await
     .unwrap();
@@ -3018,6 +3026,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
         .unwrap()
     };
     let first = orch.decide_named(None, request()).await.unwrap();
+    orch.decision_segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
     let second = orch.decide_named(None, request()).await.unwrap();
 
     let sent = server.sent.lock().unwrap().clone();
@@ -3088,6 +3097,95 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
         sent[1].2["state"],
         json!({"segments": ["seg-2"], "text": "Did the layout break?", "frame": "frame/1"})
     );
+
+    let legacy = orch.config_dir.join("instinct-segment-ids-v1.json");
+    std::fs::write(&legacy, b"obsolete").unwrap();
+    orch.decision_segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
+    assert!(!legacy.exists());
+
+    let shadow_model = "shadow-coverage/Coverage-Chat";
+    let shadow_served = "shadow-coverage-engine-chat";
+    seed_inference_variant(
+        &orch,
+        "\n    decideWire: systemone\n    decideSupportsSegments: true\n    decideSegmentCodecs: [codec-a]\n    decideSegmentFrames: [frame/1]\n    verbs: [complete, session, decide]",
+        "shadow-coverage",
+    )
+    .await;
+    let warm = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        super::inference_route::ready_blocking(
+            &warm,
+            shadow_model,
+            VerbKind::Decide,
+            "shadow segment cache test",
+            Some(Duration::from_secs(10)),
+            || false,
+            |_| {},
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    let project = "project-coverage";
+    let shadow_offer = orch
+        .resident_shadow_offer(project, shadow_model, "codec-a", "frame/1")
+        .unwrap();
+    let shadow_request = super::decide::DecideRequest {
+        model: Some(shadow_model.into()),
+        adapter: None,
+        images: Vec::new(),
+        questions: serde_json::from_value(json!([
+            {"name": "broken", "type": "predicate", "instructions": "Is the layout broken?"}
+        ]))
+        .unwrap(),
+        requirements: Default::default(),
+        ..formatted("codec-a")
+    };
+    let shadow = |worker: Orchestrator| {
+        let offer = shadow_offer.clone();
+        let request = shadow_request.clone();
+        tokio::task::spawn_blocking(move || {
+            worker.decide_shadow_blocking(
+                project,
+                &offer,
+                &request,
+                Instant::now() + Duration::from_secs(5),
+            )
+        })
+    };
+    let before_shadow = server.sent.lock().unwrap().len();
+    let (_, cold) = shadow(orch.clone()).await.unwrap().unwrap();
+    assert_eq!(cold.built, 1);
+    assert_eq!(cold.checked_hits, 0);
+    orch.decision_segment_ids = Arc::new(super::decide::decision_segment_cache(&orch.config_dir));
+    let (_, warm) = shadow(orch.clone()).await.unwrap().unwrap();
+    assert_eq!(warm.checked_hits, 1);
+    assert_eq!(warm.built, 0);
+    orch.decide_named(None, formatted("codec-a")).await.unwrap();
+
+    let sent = server.sent.lock().unwrap();
+    let sent = &sent[before_shadow..];
+    assert_eq!(
+        sent.iter().map(|(family, ..)| *family).collect::<Vec<_>>(),
+        [
+            "systemone-segments",
+            "systemone",
+            "systemone-segments-check",
+            "systemone",
+            "systemone-segments-check",
+            "systemone"
+        ]
+    );
+    assert_eq!(sent[0].2["model"], shadow_served);
+    assert_eq!(sent[2].2["model"], shadow_served);
+    assert_eq!(sent[2].2["segments"], json!(["seg-3"]));
+    assert_eq!(sent[4].2["model"], INFERENCE_SERVED_NAME);
+    assert_eq!(sent[4].2["segments"], json!(["seg-2"]));
+    let cache_dir = orch
+        .config_dir
+        .join(cairn_common::home_retention::SEGMENT_IDS_DIR);
+    assert_eq!(std::fs::read_dir(cache_dir).unwrap().count(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
