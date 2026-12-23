@@ -559,6 +559,7 @@ async fn a_handed_off_turn_end_judges_its_settled_head_from_the_ledger() {
 }
 
 #[tokio::test]
+#[serial_test::serial(jj)]
 async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_them() {
     use crate::execution::checks::requests::pin_bump_requests_at;
     use crate::orchestrator::base_advance::preparation::testing::{harness, BRANCH, JOB};
@@ -571,9 +572,17 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
     std::fs::create_dir_all(h.main_ws.join(".cairn")).unwrap();
     h.advance_main(
         ".cairn/config.yaml",
-        "checks:\n  pins:\n    command: echo pins\n    when: main\n    verdictPlatforms: [linux, macos]\npinBumps:\n  tool:\n    pin: tool-pin.json\n    frozen: [integration]\n    checks: [pins]\n    platforms: [linux, macos]\n",
+        "checks:\n  pins:\n    command: echo pins\n    when: main\n    verdictPlatforms: [linux, macos]\n    mainCadence: { platforms: [linux], notify: testing }\npinBumps:\n  tool:\n    pin: tool-pin.json\n    frozen: [integration]\n    checks: [pins]\n    platforms: [linux, macos]\n",
     );
     h.commit(&h.branch_ws, BRANCH, "tool-pin.json", "{}\n");
+    let _linux = h
+        .orch
+        .fleet
+        .attach_reported_remote_on_os_for_test("pin-linux", "proj", "linux");
+    let _macos = h
+        .orch
+        .fleet
+        .attach_reported_remote_on_os_for_test("pin-macos", "proj", "macos");
     let attempt = run_wave(&h.orch, JOB).await;
     let state =
         h.db.query_opt_text(
@@ -599,15 +608,22 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
     }
     assert_eq!(platforms, BTreeSet::from(["linux".into(), "macos".into()]));
 
-    h.commit(&h.branch_ws, BRANCH, "next.rs", "fn next() {}\n");
+    let next = h.commit(&h.branch_ws, BRANCH, "next.rs", "fn next() {}\n");
+    assert_ne!(head, next);
+    assert_eq!(
+        crate::execution::cache::resolve_job_logical_head(&h.orch, JOB)
+            .await
+            .unwrap(),
+        next
+    );
+    let mut events = crate::execution::checks::requests::subscribe_settlements();
     crate::execution::checks::cancel_stale_review_on_branch_advance(
         &h.orch,
         JOB,
         crate::execution::checks::BranchAdvance::Commit,
     )
     .await;
-    let mut events = crate::execution::checks::requests::subscribe_settlements();
-    tokio::time::timeout(DEADLINE, async {
+    let settled = tokio::time::timeout(DEADLINE, async {
         loop {
             let lanes = pin_bump_requests_at(&h.db, JOB, &head).await.unwrap();
             if lanes.iter().all(|lane| lane.state == "cancelled") {
@@ -616,6 +632,15 @@ async fn a_skipped_pin_bump_wave_files_every_platform_and_a_new_commit_cancels_t
             events.changed().await.unwrap();
         }
     })
-    .await
-    .expect("superseded lanes settle as cancelled");
+    .await;
+    assert!(
+        settled.is_ok(),
+        "superseded lanes did not settle as cancelled: {:?}",
+        pin_bump_requests_at(&h.db, JOB, &head)
+            .await
+            .unwrap()
+            .iter()
+            .map(|lane| (&lane.state, &lane.evidence))
+            .collect::<Vec<_>>()
+    );
 }

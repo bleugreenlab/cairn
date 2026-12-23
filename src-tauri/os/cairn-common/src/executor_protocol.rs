@@ -11853,6 +11853,9 @@ pub struct LearnedResourceEstimate {
 /// The executor resends existing upload fields on its current authenticated
 /// link and still requires a matching receipt before completing. Older runners
 /// already accept that request; older executors retain their single send.
+///
+/// The pin-bump fixture sets the OS on simulated executor advertisements only.
+/// Older peers see the same production messages and field semantics.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]

@@ -1004,6 +1004,16 @@ impl Fleet {
         project: &str,
     ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>
     {
+        self.attach_reported_remote_on_os_for_test(id, project, std::env::consts::OS)
+    }
+
+    pub fn attach_reported_remote_on_os_for_test(
+        &self,
+        id: &str,
+        project: &str,
+        os: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>
+    {
         use cairn_common::executor_protocol::{
             ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity,
         };
@@ -1015,7 +1025,7 @@ impl Fleet {
                 display_name: id.into(),
             },
             capabilities: ExecutorCapabilities {
-                os: std::env::consts::OS.into(),
+                os: os.into(),
                 arch: std::env::consts::ARCH.into(),
                 logical_cores: 8,
                 concurrency_capacity: None,

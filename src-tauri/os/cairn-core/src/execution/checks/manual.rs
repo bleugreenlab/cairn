@@ -530,7 +530,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     let row = load_manual_job_row(&db, job_id).await?;
     let prepared_capture = match &revision {
         ManualCheckRevision::Captured(capture) if capture.prepared.is_some() => {
-            Some(capture.clone())
+            Some(Box::new(capture.clone()))
         }
         _ => None,
     };
@@ -632,12 +632,14 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
             )
             .await
             .map_err(|error| error.to_string())?;
-        snapshot.project_caches = crate::runs::branch::resolve_automatic_check_project_caches(
-            orch,
-            &capture,
-            &request_id,
-            issue.as_deref(),
-        )
+        snapshot.project_caches = off_frame(|| {
+            crate::runs::branch::resolve_automatic_check_project_caches(
+                orch,
+                &capture,
+                &request_id,
+                issue.as_deref(),
+            )
+        })
         .await?;
         return Ok(snapshot);
     }
@@ -1672,6 +1674,15 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     request: ManualCheckRequest<'_>,
     progress: ManualCheckProgress,
 ) -> Result<ManualConfiguredCheckResult, ManualCheckError> {
+    off_frame(|| drive_manual_configured_check(orch, job_id, request, progress)).await
+}
+
+async fn drive_manual_configured_check(
+    orch: &Orchestrator,
+    job_id: &str,
+    request: ManualCheckRequest<'_>,
+    progress: ManualCheckProgress,
+) -> Result<ManualConfiguredCheckResult, ManualCheckError> {
     let ManualCheckRequest {
         check_name,
         revision,
@@ -1681,18 +1692,20 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         check_request,
         seat,
     } = request;
-    let contract = off_frame(|| {
-        resolve_manual_check_contract_snapshot(
-            orch,
-            job_id,
-            check_name,
-            revision,
-            placement.as_ref(),
-            check_request.map(|request| request.number),
-            selection,
-        )
-    })
-    .await?;
+    let contract = Box::new(
+        off_frame(|| {
+            resolve_manual_check_contract_snapshot(
+                orch,
+                job_id,
+                check_name,
+                revision,
+                placement.as_ref(),
+                check_request.map(|request| request.number),
+                selection,
+            )
+        })
+        .await?,
+    );
     let (seat, judged_seat) = seat.resolve(orch, &contract.context.commit_sha).await;
     let check_request = check_request.map(|request| request.id);
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
@@ -1701,9 +1714,10 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     let job_id = contract.context.job_id.clone();
     let request_pin_refusal = request_pin_refusal(orch, placement.as_ref(), &contract);
     if let Some(handle) = check_request {
-        record_request_resolution(&db, handle, &contract, judged_seat.as_ref()).await?;
+        off_frame(|| record_request_resolution(&db, handle, &contract, judged_seat.as_ref()))
+            .await?;
         if let Some(refusal) = request_pin_refusal {
-            return Ok(request_pin_refused_result(check_name, contract, refusal));
+            return Ok(request_pin_refused_result(check_name, *contract, refusal));
         }
         let unknown_pin = super::planning::unknown_executor_name_warning(
             &orch.fleet,
@@ -1711,16 +1725,16 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         )
         .is_some();
         if !unknown_pin {
-            super::requests::note_at_resolution(orch, &db, handle).await;
+            off_frame(|| super::requests::note_at_resolution(orch, &db, handle)).await;
         }
     } else if let Some(refusal) = request_pin_refusal {
-        return Ok(request_pin_refused_result(check_name, contract, refusal));
+        return Ok(request_pin_refused_result(check_name, *contract, refusal));
     }
     off_frame(|| {
         execute_check_contract(
             orch,
             db,
-            contract,
+            *contract,
             CheckRunProducer {
                 identity: CheckProducer {
                     consumer: CheckConsumer::Requested,
