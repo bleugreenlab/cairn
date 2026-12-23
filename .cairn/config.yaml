@@ -1153,23 +1153,10 @@ checks:
     - src-tauri/packs/core/skills/**
     - src-tauri/packs/matlab/services/matlab-mcp-server/service.yaml
     - src-tauri/search_migrations/**
-  # `--all-targets` compiles cairn-exec's dev-dependencies too, and through
-  # cairn-transport that is cairn-core and most of the workspace. A hand list of
-  # cairn-exec's direct crates left cairn-core out of the key, so a cairn-core
-  # compile red was reused on the head that fixed it (cairn/5268); `scope`
-  # derives the closure from the manifests, dev-dependencies included.
-  #
-  # Linux's rust-tests full run compiles the libraries and test targets of
-  # cairn-exec and
-  # cairn-common; macos-compile covers them on macOS.
-  # Windows is the one platform no other lane
-  # compiles, and a pass takes the fleet's one Windows machine about half an
-  # hour. The main cadence coalesces each lane to the newest tip, with at most
-  # one queued successor, and skips a tip whose inputs are unchanged; `scope`
-  # keys those inputs to the cairn-exec and cairn-common closure. One main lane
-  # therefore holds the machine less than a lane on every review did. The price
-  # is attribution: a red names a range of coalesced merges, not one PR.
-  # `cairn check run executor-windows-check --branch <ref>` answers a branch.
+  # Scope follows the manifests, including the dev-dependencies compiled by
+  # `--all-targets`. Main cadence coalesces to the newest tip and skips
+  # unchanged inputs. Use `cairn check run executor-windows-check --branch <ref>`
+  # for a branch-specific verdict.
   executor-windows-check:
     mergeQueue: { lane: heavy, platform: { os: windows, cfg: true, paths: [src-tauri/cairn-exec/**, src-tauri/cairn-exec-bin/**, src-tauri/os/cairn-common/**] } }
     command: cargo check --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common
@@ -1262,9 +1249,9 @@ checks:
   # `cfg(target_os = ...)` code, in crates whose dependency closures stop below
   # cairn-core, so each lane compiles in seconds to minutes rather than the
   # whole suite's half hour. cairn-exec's platform paths are compiled by
-  # macos-compile and executor-windows-check but not run: its test build pulls
-  # cairn-transport and cairn-core through its dev-dependencies. `test:rust
-  # suite` reports the fixed selection as the lane's whole suite, so a main row
+  # macos-compile and executor-windows-check, but neither platform test lane
+  # runs cairn-exec tests. `test:rust suite` reports the fixed selection as
+  # the lane's whole suite, so a main row
   # qualifies. Both lanes started red on 11-24 (cairn/7578).
   #
   # macOS: the lib tests of cairn-procmem (the Darwin census), cairn-sandbox
@@ -1543,12 +1530,16 @@ checks:
     # rust-tests:narrow (docs/checks.md, "A learned resource profile").
     # cairn-sandbox and cairn-vcs are light, but their own tests read the jj
     # and bun that ensure-sidecar.ts stages, so selecting one is heavy.
+    # The executor crates are also excluded as selected until their tests are
+    # audited for staged tool inputs.
     # scripts/lib/rust-related.test.ts holds both lists to the runner's.
     narrowMemoryClass:
       excludesCrates:
       - cairn-core
       - cairn
       excludesSelected:
+      - cairn-exec
+      - cairn-exec-bin
       - cairn-sandbox
       - cairn-vcs
   frontend-tests:

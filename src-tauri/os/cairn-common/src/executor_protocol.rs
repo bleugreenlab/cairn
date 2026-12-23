@@ -11872,6 +11872,9 @@ pub struct LearnedResourceEstimate {
 /// The runner folds process peaks and OOM evidence after receiving reports.
 /// Older executors report the same measurements and interpret the same
 /// admission fields; only the runner's stored ledger and placement change.
+///
+/// The executor reach and resident-link tests share an in-memory TLS fixture.
+/// Production peers see the same certificate pin format and link messages.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]
