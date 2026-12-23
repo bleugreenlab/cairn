@@ -1,4 +1,5 @@
 use super::{adopted, detached};
+use crate::fleet::DispatchFleetInternal as _;
 use crate::orchestrator::Orchestrator;
 use crate::responses::Interruption;
 use cairn_core_base::storage::LocalDb;

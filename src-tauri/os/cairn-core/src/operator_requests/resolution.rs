@@ -1,3 +1,4 @@
+use crate::fleet::DispatchFleetInternal as _;
 use std::sync::Arc;
 
 use cairn_common::requests::{FencedCommandAct, RequestKind};

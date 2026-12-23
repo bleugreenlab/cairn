@@ -2,6 +2,14 @@ use super::adoption_tests::{
     assert_no_release, batch_item, boot, claim, observe_retry, result, HeldConflict,
 };
 use super::*;
+use crate::fleet::ColocatedFleetExt as _;
+use crate::fleet::DispatchFleetExt as _;
+use crate::fleet::DispatchFleetInternal as _;
+use crate::fleet::HealthFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::TestingFleetExt as _;
+#[cfg(test)]
+use crate::fleet::TestsFleetInternal as _;
 use cairn_common::executor_protocol::ExecutorMessage;
 use cairn_core_base::storage::{check_lane_adoptions as claims, RowExt};
 use std::sync::atomic::{AtomicUsize, Ordering};

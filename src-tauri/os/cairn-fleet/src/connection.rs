@@ -241,7 +241,7 @@ pub struct AdvertisementChanges {
     pub recovered: bool,
 }
 
-impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
+impl<H> crate::runtime::FleetRuntime<H> {
     pub fn update_advertisement_with(
         &self,
         executor_id: &str,
@@ -391,7 +391,7 @@ impl ExecutorConnectionState {
     }
 }
 
-impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
+impl<H> crate::runtime::FleetRuntime<H> {
     pub fn update_advertisement_and_health(
         &self,
         executor_id: &str,
@@ -695,7 +695,7 @@ pub fn lease_rejection(
     (!admits(view, class, jobs)).then(|| rejection(view))
 }
 
-impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
+impl<H> crate::runtime::FleetRuntime<H> {
     pub fn send_to(
         &self,
         executor_id: &str,
@@ -1370,7 +1370,7 @@ pub fn selected_executor(entry: &ExecutorConnectionState) -> SelectedExecutor {
     }
 }
 
-impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
+impl<H> crate::runtime::FleetRuntime<H> {
     pub fn live_generation(&self, executor_id: &str) -> Option<u64> {
         self.connections
             .lock()
@@ -1453,7 +1453,7 @@ pub fn kernel_wait_diagnostic(
     }
 }
 
-impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
+impl<H> crate::runtime::FleetRuntime<H> {
     pub fn declare_colocated_substrate(&self, state: ExecutorSubstrateState) {
         let now = unix_time_ms();
         *self.colocated_substrate_state.lock().unwrap() =
@@ -1734,5 +1734,1042 @@ impl ExecutorConnectionState {
             .as_ref()
             .and_then(|policy| policy.status.clone())
             .unwrap_or(WorkPolicyStatus::Pending)
+    }
+}
+
+pub struct CapacityMemoryReading {
+    pub machine: String,
+    pub remaining_bytes: Option<u64>,
+    pub ceiling_bytes: Option<u64>,
+}
+
+impl<H> crate::runtime::FleetRuntime<H> {
+    pub fn capacity_memory_readings(&self) -> Vec<CapacityMemoryReading> {
+        self.connections
+            .lock()
+            .values()
+            .filter(|entry| entry.capacity_reservation.memory_bytes > 0)
+            .map(|entry| CapacityMemoryReading {
+                machine: executor_public_name(entry),
+                remaining_bytes: capacity_memory_room_for_inference(entry),
+                ceiling_bytes: capacity_memory_ceiling(
+                    entry,
+                    entry.capacity_reservation.memory_bytes,
+                ),
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod warm_root_ingress_tests {
+    use crate::testing::{fleet_entry, test_warm_roots};
+    use crate::{enrollment::ExecutorHello, runtime::FleetRuntime};
+    use cairn_common::executor_protocol::{ExecutorMessage, WarmRootChange, WarmRootInventory};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn an_unmatched_warm_root_delta_asks_once_for_the_whole_inventory() {
+        let fleet = std::sync::Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let (_, entry) = fleet_entry("gap", "linux", 0, &[]);
+        let generation = fleet
+            .attach_advertised_executor_observed(
+                ExecutorHello {
+                    warm_roots: WarmRootInventory {
+                        revision: 2,
+                        repositories: vec![test_warm_roots("repo", &["a1"])],
+                    },
+                    ..ExecutorHello::simulated((*entry.advertisement).clone())
+                },
+                sender,
+                false,
+                |_| {},
+                |_| {},
+            )
+            .unwrap();
+        while frames.try_recv().is_ok() {}
+        let held = |fleet: &FleetRuntime<()>| {
+            fleet
+                .connections
+                .lock()
+                .get("gap")
+                .unwrap()
+                .warm_roots
+                .clone()
+        };
+        let before = held(&fleet);
+        for revision in [5, 6] {
+            fleet.apply_warm_roots(
+                "gap",
+                generation,
+                revision,
+                WarmRootChange::Delta {
+                    base_revision: revision - 1,
+                    added: vec![test_warm_roots("repo", &["a9"])],
+                    removed: Vec::new(),
+                },
+            );
+        }
+        assert_eq!(*held(&fleet), *before, "an unmatched delta changes nothing");
+        let mut requests = 0;
+        while let Ok(frame) = frames.try_recv() {
+            if matches!(frame, ExecutorMessage::WarmRootsRequest {}) {
+                requests += 1;
+            }
+        }
+        assert_eq!(requests, 1, "asked once, not once per delta");
+
+        let answer = || WarmRootChange::Whole {
+            repositories: vec![test_warm_roots("repo", &["a1", "a9"])],
+        };
+        fleet.apply_warm_roots("gap", generation + 1, 9, answer());
+        assert_eq!(*held(&fleet), *before, "a retired link's change is refused");
+        fleet.apply_warm_roots("gap", generation, 7, answer());
+        let after = held(&fleet);
+        assert_eq!(after.revision(), 7);
+        assert!(after.holds(&test_warm_roots("repo", &[]).repository, "a9"));
+        fleet.apply_warm_roots(
+            "gap",
+            generation,
+            6,
+            WarmRootChange::Whole {
+                repositories: Vec::new(),
+            },
+        );
+        assert_eq!(*held(&fleet), *after);
+    }
+}
+
+#[cfg(test)]
+mod substrate_tests {
+    use super::*;
+    use crate::{placement, runner_events, runtime::FleetRuntime};
+    use cairn_common::executor_protocol::ExecutorSubstrateState;
+
+    #[test]
+    fn a_colocated_substrate_failure_is_recorded_once_per_declaration() {
+        let pool = FleetRuntime::<()>::default();
+        pool.declare_colocated_substrate_failure("spawn failed: no such file".into());
+        pool.declare_colocated_permanent_refusal("protocol mismatch".into());
+        let failures: Vec<_> = pool
+            .runner_events()
+            .recent()
+            .into_iter()
+            .filter(|event| event.kind == runner_events::RunnerEventKind::ExecutorSubstrateFailed)
+            .collect();
+        assert_eq!(failures.len(), 2);
+        assert_eq!(
+            failures[0].executor_id.as_deref(),
+            Some(COLOCATED_EXECUTOR_ID)
+        );
+        assert_eq!(
+            failures[0].cause.as_deref(),
+            Some("spawn failed: no such file")
+        );
+        assert_eq!(failures[0].detail["state"], "supervisor_respawning");
+        assert_eq!(failures[1].detail["state"], "permanent_refusal");
+        assert_eq!(failures[1].detail["failed_attempts"], 2);
+        assert_eq!(
+            failures[1].detail["failing_since_ms"],
+            failures[0].detail["failing_since_ms"]
+        );
+    }
+
+    #[test]
+    fn only_the_last_issued_supervision_nonce_is_admitted() {
+        let fleet = FleetRuntime::<()>::default();
+        assert!(!fleet.admits_colocated_supervision("first"));
+        fleet.expect_colocated_supervision("first".into());
+        assert!(fleet.admits_colocated_supervision("first"));
+        fleet.expect_colocated_supervision("second".into());
+        assert!(!fleet.admits_colocated_supervision("first"));
+        assert!(fleet.admits_colocated_supervision("second"));
+        assert!(!fleet.admits_colocated_supervision(""));
+    }
+
+    #[test]
+    fn a_kernel_wait_names_its_threads_and_is_a_recovery_in_progress() {
+        use cairn_common::executor_protocol::KernelWaitStage;
+        use cairn_common::process_identity::KernelThreadStates;
+        let syncing = KernelThreadStates {
+            leader: Some('S'),
+            threads: 7,
+            uninterruptible: vec![(4243, Some("ext4_sync_file".into()))],
+        };
+        let fleet = FleetRuntime::<()>::default();
+        fleet.declare_colocated_kernel_wait(4242, KernelWaitStage::Starting, syncing.clone());
+        let first = fleet.colocated_supervision().kernel_wait.unwrap();
+        fleet.declare_colocated_kernel_wait(4242, KernelWaitStage::Starting, syncing.clone());
+        assert_eq!(
+            fleet
+                .colocated_supervision()
+                .kernel_wait
+                .map(|wait| wait.since_unix_ms),
+            Some(first.since_unix_ms)
+        );
+        let evidence = fleet.colocated_substrate().unwrap();
+        assert_eq!(evidence.state, ExecutorSubstrateState::KernelWait);
+        evidence.diagnostic.unwrap();
+        assert_eq!(
+            fleet.link_restoration(),
+            placement::LinkRestoration::Restoring
+        );
+
+        fleet.declare_colocated_kernel_wait(4242, KernelWaitStage::Killed, syncing);
+        fleet.colocated_substrate().unwrap().diagnostic.unwrap();
+
+        fleet.release_colocated_kernel_wait();
+        assert_eq!(fleet.colocated_supervision().kernel_wait, None);
+        fleet.declare_colocated_kernel_wait(
+            4242,
+            KernelWaitStage::Killed,
+            KernelThreadStates {
+                leader: Some('Z'),
+                threads: 2,
+                uninterruptible: vec![(4243, None)],
+            },
+        );
+        fleet.clear_colocated_substrate();
+        assert_eq!(fleet.colocated_supervision().kernel_wait, None);
+    }
+}
+
+#[cfg(test)]
+mod project_eligibility_tests {
+    use super::*;
+    use crate::residency_store::residency_placement_request;
+    use crate::testing::{
+        advertising, fleet_entry, fleet_residency_request, live_checkout, measured, place,
+        prerequisites, project_needs, runtime_update_hold_fixture, spillable_request,
+        LINUX_PREREQUISITES, NOW,
+    };
+    use cairn_common::executor_protocol::{
+        CellCommandClass, CellRequest, ExecutorSelector, PlacementMobility, ResidencyHolder,
+    };
+
+    fn npm_probed(
+        entry: &mut ExecutorConnectionState,
+        probe: cairn_common::executor_protocol::ToolchainProbe,
+    ) {
+        let advertised: &[&str] = if probe.detected { &["npm"] } else { &[] };
+        Arc::make_mut(&mut entry.advertisement)
+            .capabilities
+            .toolchain_detection = Some(cairn_common::executor_protocol::ToolchainDetection {
+            account: "dev".into(),
+            home: "/home/dev".into(),
+            probes: vec![probe],
+        });
+        advertising(entry, advertised);
+    }
+
+    fn npm_record(
+        detected: bool,
+        measured: bool,
+        timed_out: bool,
+    ) -> cairn_common::executor_protocol::ToolchainProbe {
+        let cause = "did not finish within 30s and was killed";
+        cairn_common::executor_protocol::ToolchainProbe {
+            toolchain: "npm".into(),
+            command: "npm --version".into(),
+            detected,
+            resolved_path: Some("/home/dev/.cairn-exec/bin/npm".into()),
+            detail: if detected {
+                "10.9.2 (manifest)".into()
+            } else if measured {
+                "exited 127: npm: not found".into()
+            } else {
+                cause.into()
+            },
+            measured_at_unix_ms: measured.then_some(NOW - 3_600_000),
+            not_measured: timed_out.then(|| {
+                cairn_common::executor_protocol::ToolchainProbeUnmeasured {
+                    at_unix_ms: NOW - 600_000,
+                    cause: cause.into(),
+                }
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn missing_clang_cl() -> cairn_common::executor_protocol::BuildPrerequisiteCheck {
+        cairn_common::executor_protocol::BuildPrerequisiteCheck {
+            script: format!("{WINDOWS_PREREQUISITES} -CheckPrerequisites"),
+            status: cairn_common::executor_protocol::BuildPrerequisiteStatus::Missing,
+            detail: "Windows build prerequisites on BGSRV-WIN are missing clang-cl: aegis, in cairn-core's turso closure, compiles its C with clang-cl on MSVC. Add Visual Studio's C++ Clang Compiler for Windows component with: --add Microsoft.VisualStudio.Component.VC.Llvm.Clang".into(),
+        }
+    }
+
+    fn windows_without_clang_cl() -> ExecutorConnectionState {
+        let (_, mut win) = fleet_entry("bgsrv-win", "windows", 0, &[]);
+        advertising(&mut win, &["bun", "rust"]);
+        Arc::make_mut(&mut win.advertisement)
+            .capabilities
+            .build_prerequisites = Some(missing_clang_cl());
+        win
+    }
+
+    fn on_windows() -> ExecutorSelector {
+        ExecutorSelector {
+            os: Some("windows".into()),
+            ..Default::default()
+        }
+    }
+
+    const WINDOWS_PREREQUISITES: &str = "scripts/setup-self-hosted-runner-windows.ps1";
+
+    #[test]
+    fn a_lane_requiring_a_toolchain_reads_its_probe_state() {
+        let selector = ExecutorSelector {
+            os: Some("linux".into()),
+            required_toolchains: vec!["npm".into()],
+            ..ExecutorSelector::default()
+        };
+        let (_, mut entry) = fleet_entry("bginf-sp1", "linux", 0, &[]);
+
+        npm_probed(&mut entry, npm_record(true, true, false));
+        assert!(selector_shortfall(&entry, &selector).is_none());
+
+        npm_probed(&mut entry, npm_record(true, true, true));
+        assert!(
+            selector_shortfall(&entry, &selector).is_none(),
+            "a timeout after a verdict keeps the machine eligible"
+        );
+
+        npm_probed(&mut entry, npm_record(false, true, false));
+        selector_shortfall(&entry, &selector)
+            .expect("a measured absence refuses")
+            .describe();
+
+        npm_probed(&mut entry, npm_record(false, false, true));
+        selector_shortfall(&entry, &selector)
+            .expect("a lane that names npm needs it verified")
+            .describe();
+    }
+
+    #[test]
+    fn a_setup_toolchain_that_was_never_measured_is_a_gap_not_a_refusal() {
+        let (_, mut entry) = fleet_entry("bginf-sp1", "linux", 0, &[]);
+        let mut request = spillable_request();
+        request.project_requirements = project_needs(&["npm"], &[]).into();
+
+        npm_probed(&mut entry, npm_record(false, false, true));
+        assert!(!matches!(
+            candidate_rejection(&entry, PlacementScope::of(&request), NOW),
+            Some(PlacementRejectionReason::PreparationToolchainMissing { .. })
+        ));
+
+        npm_probed(&mut entry, npm_record(true, true, true));
+        assert!(!matches!(
+            candidate_rejection(&entry, PlacementScope::of(&request), NOW),
+            Some(PlacementRejectionReason::PreparationToolchainMissing { .. })
+        ));
+
+        npm_probed(&mut entry, npm_record(false, true, false));
+        candidate_rejection(&entry, PlacementScope::of(&request), NOW)
+            .expect("a measured absence refuses");
+    }
+
+    #[test]
+    fn a_structural_project_mismatch_is_not_masked_by_a_transient_hold_or_link() {
+        let (_, mut entry) = fleet_entry("fedora", "linux", 0, &[]);
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        entry.sender = sender;
+        let mut request = spillable_request();
+        request.project_requirements = project_needs(&["bun"], &[]).into();
+        assert!(matches!(
+            candidate_rejection(&entry, PlacementScope::of(&request), NOW),
+            Some(PlacementRejectionReason::PreparationToolchainMissing { .. })
+        ));
+        runtime_update_hold_fixture(&mut entry, true);
+        assert!(matches!(
+            candidate_rejection(&entry, PlacementScope::of(&request), NOW),
+            Some(PlacementRejectionReason::PreparationToolchainMissing { .. })
+        ));
+        Arc::make_mut(&mut entry.advertisement)
+            .capabilities
+            .projects_served = vec!["other".into()];
+        assert!(matches!(
+            candidate_rejection(&entry, PlacementScope::of(&request), NOW),
+            Some(PlacementRejectionReason::ProjectUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn immobile_work_on_a_machine_that_cannot_prepare_it_is_refused_at_once() {
+        let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
+        local.colocated = true;
+        advertising(&mut local, &[]);
+        let connections = HashMap::from([(local_id, local)]);
+        let mut request = spillable_request();
+        request.placement_mobility = PlacementMobility::PinnedOrColocated;
+        request.project_requirements = project_needs(&["bun"], &[]).into();
+
+        place(&connections, &request).expect_err("nothing can prepare it");
+    }
+
+    #[test]
+    fn an_absent_build_volume_filters_cell_work_and_only_cell_work() {
+        use cairn_common::executor_protocol::{BuildVolumeReport, BuildVolumeState};
+        let (local_id, mut local) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
+        local.colocated = true;
+        let report = |state| BuildVolumeReport {
+            root: "/Volumes/Builds/cairn".into(),
+            state,
+            since_unix_ms: NOW,
+            suspended_cells: Vec::new(),
+            readopted_cells: 0,
+        };
+        Arc::make_mut(&mut local.health).build_volume = Some(report(BuildVolumeState::Absent {
+            reason: "not mounted".into(),
+        }));
+        let request = spillable_request();
+        let absent = Some(PlacementRejectionReason::BuildVolumeAbsent {
+            path: "/Volumes/Builds/cairn".into(),
+        });
+        assert_eq!(
+            candidate_rejection(&local, PlacementScope::of(&request), NOW),
+            absent
+        );
+        let mut pinned = request.clone();
+        pinned.pinned_executor_id = Some(COLOCATED_EXECUTOR_ID.into());
+        assert_eq!(
+            candidate_rejection(&local, PlacementScope::of(&pinned), NOW),
+            absent
+        );
+        let mut live = request.clone();
+        live.repository = live_checkout();
+        assert_ne!(
+            candidate_rejection(&local, PlacementScope::of(&live), NOW),
+            absent
+        );
+
+        let (remote_id, mut remote) = fleet_entry("bbs", "linux", 0, &[]);
+        measured(&mut remote, 0.1, 8_000_000_000, 8_000_000_000);
+        let connections = HashMap::from([(local_id.clone(), local.clone()), (remote_id, remote)]);
+        let draft = place(&connections, &request).expect("another machine takes it");
+        let (selected, _) = draft.selected.expect("placed");
+        assert_eq!(selected.executor_id, "bbs");
+        assert!(draft.rejected.iter().any(|rejection| matches!(
+            rejection.reason,
+            PlacementRejectionReason::BuildVolumeAbsent { .. }
+        )));
+
+        Arc::make_mut(&mut local.health).build_volume =
+            Some(report(BuildVolumeState::Present { mount_point: None }));
+        assert_ne!(
+            candidate_rejection(&local, PlacementScope::of(&request), NOW),
+            absent
+        );
+    }
+
+    #[test]
+    fn a_missing_prerequisite_verdict_refuses_rust_work_for_projects_that_declare_the_script() {
+        use cairn_common::executor_protocol::{BuildPrerequisiteCheck, BuildPrerequisiteStatus};
+        let (_, mut bbs) = fleet_entry("bbs", "linux", 0, &[]);
+        advertising(&mut bbs, &["bun", "rust"]);
+        Arc::make_mut(&mut bbs.advertisement)
+            .capabilities
+            .build_prerequisites = Some(prerequisites(BuildPrerequisiteStatus::Missing));
+        let rust_lane = |scripts: &[&str], toolchains: &[&str], setup: &[&str]| {
+            let mut request = spillable_request();
+            request.executor = (!toolchains.is_empty()).then(|| ExecutorSelector {
+                required_toolchains: toolchains.iter().map(|t| t.to_string()).collect(),
+                ..ExecutorSelector::default()
+            });
+            request.project_requirements = project_needs(setup, scripts).into();
+            request
+        };
+        let verdict = |entry: &ExecutorConnectionState, request: &CellRequest| {
+            candidate_rejection(entry, PlacementScope::of(request), NOW)
+        };
+
+        let refused = verdict(
+            &bbs,
+            &rust_lane(&[LINUX_PREREQUISITES], &["bun", "rust"], &[]),
+        )
+        .expect("rust work for a declaring project is refused");
+        let PlacementRejectionReason::BuildPrerequisitesMissing { script, .. } = &refused else {
+            panic!("unexpected rejection {refused:?}");
+        };
+        assert_eq!(script, LINUX_PREREQUISITES);
+        let described = refused.describe();
+        assert!(described.contains("cmake libclang-dev"), "{described}");
+
+        assert_eq!(
+            verdict(&bbs, &rust_lane(&[LINUX_PREREQUISITES], &["bun"], &[])),
+            None
+        );
+        assert_eq!(verdict(&bbs, &rust_lane(&[], &["bun", "rust"], &[])), None);
+        assert!(matches!(
+            verdict(&bbs, &rust_lane(&[LINUX_PREREQUISITES], &[], &["rust"])),
+            Some(PlacementRejectionReason::BuildPrerequisitesMissing { .. })
+        ));
+        for unknown in [
+            Some(prerequisites(BuildPrerequisiteStatus::Unchecked)),
+            None,
+        ] {
+            Arc::make_mut(&mut bbs.advertisement)
+                .capabilities
+                .build_prerequisites = unknown;
+            assert_eq!(
+                verdict(
+                    &bbs,
+                    &rust_lane(&[LINUX_PREREQUISITES], &["bun", "rust"], &[])
+                ),
+                None
+            );
+        }
+        Arc::make_mut(&mut bbs.advertisement).capabilities.build_prerequisites = Some(BuildPrerequisiteCheck {
+            detail: "/var/folders/k1/T/cairn-prerequisite-b440083b/setup-self-hosted-runner-linux.sh: line 26: /var/folders/k1/T/cairn-prerequisite-b440083b/lib/runner-isolation.sh: No such file or directory".into(),
+            ..prerequisites(BuildPrerequisiteStatus::Missing)
+        });
+        assert_eq!(
+            verdict(
+                &bbs,
+                &rust_lane(&[LINUX_PREREQUISITES], &["bun", "rust"], &[])
+            ),
+            None
+        );
+        Arc::make_mut(&mut bbs.advertisement)
+            .capabilities
+            .build_prerequisites = Some(prerequisites(BuildPrerequisiteStatus::Satisfied));
+        assert_eq!(
+            verdict(
+                &bbs,
+                &rust_lane(&[LINUX_PREREQUISITES], &["bun", "rust"], &[])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_rust_prerequisites_gate_named_rust_work_not_named_python() {
+        let mut win = windows_without_clang_cl();
+        win.machine_role = MachineRole::ExplicitOnly;
+        let mut request = spillable_request();
+        request.placement_work_class = PlacementWorkClass::AgentSessions;
+        request.executor = Some(ExecutorSelector {
+            name: Some("bgsrv-win".into()),
+            ..Default::default()
+        });
+        request.explicit_executor_name = Some("bgsrv-win".into());
+        request.project_requirements = project_needs(&["bun"], &[WINDOWS_PREREQUISITES]).into();
+        request.command = "python workload.py".into();
+        request.command_class = CellCommandClass::classify(&request.command);
+        let verdict =
+            |request: &CellRequest| candidate_rejection(&win, PlacementScope::of(request), NOW);
+        assert_eq!(verdict(&request), None);
+        request.command = "cargo check".into();
+        request.command_class = CellCommandClass::classify(&request.command);
+        assert!(matches!(
+            verdict(&request),
+            Some(PlacementRejectionReason::BuildPrerequisitesMissing { .. })
+        ));
+    }
+
+    #[test]
+    fn a_cargo_command_is_rust_work_without_a_rust_selector() {
+        let win = windows_without_clang_cl();
+        let batch = |command: &str| {
+            let mut request = spillable_request();
+            request.executor = Some(on_windows());
+            request.command = command.into();
+            request.command_class = CellCommandClass::classify(command);
+            request.project_requirements = project_needs(&["bun"], &[WINDOWS_PREREQUISITES]).into();
+            request
+        };
+        let verdict =
+            |request: &CellRequest| candidate_rejection(&win, PlacementScope::of(request), NOW);
+
+        for rust in [
+            "bun run test:rust -p cairn-core",
+            "bun run check:rust",
+            "cargo check -p cairn-exec",
+        ] {
+            let refused = verdict(&batch(rust))
+                .unwrap_or_else(|| panic!("{rust} was offered a machine that cannot build it"));
+            assert!(
+                matches!(
+                    refused,
+                    PlacementRejectionReason::BuildPrerequisitesMissing { .. }
+                ),
+                "{rust}: {refused:?}"
+            );
+            let described = refused.describe();
+            assert!(described.contains("missing clang-cl"), "{described}");
+        }
+        for other in [
+            "bunx --bun tsc --noEmit",
+            "bun run test:frontend",
+            "bunx --bun vite build",
+        ] {
+            assert!(
+                !matches!(
+                    verdict(&batch(other)),
+                    Some(PlacementRejectionReason::BuildPrerequisitesMissing { .. })
+                ),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jobs_execution_environment_is_rust_work_and_other_residencies_are_not() {
+        let mut win = windows_without_clang_cl();
+        let acquisition = |holder: ResidencyHolder| {
+            let mut request = residency_placement_request(&fleet_residency_request(holder));
+            request.executor = Some(on_windows());
+            request.project_requirements = project_needs(&["bun"], &[WINDOWS_PREREQUISITES]).into();
+            request
+        };
+        let gated = |entry: &ExecutorConnectionState, request: &CellRequest| {
+            matches!(
+                candidate_rejection(entry, PlacementScope::of(request), NOW),
+                Some(PlacementRejectionReason::BuildPrerequisitesMissing { .. })
+            )
+        };
+
+        let home = acquisition(ResidencyHolder::Job {
+            job_id: "job-1".into(),
+        });
+        assert!(gated(&win, &home));
+
+        for holder in [
+            ResidencyHolder::Service {
+                service_id: "svc".into(),
+            },
+            ResidencyHolder::ProjectTerminals {
+                project_id: "p".into(),
+            },
+        ] {
+            let other = acquisition(holder.clone());
+            assert!(!gated(&win, &other), "{holder:?}");
+        }
+        let mut lookalike = spillable_request();
+        lookalike.command = "job:job-1".into();
+        assert!(!PlacementScope::of(&lookalike).compiles_rust);
+
+        Arc::make_mut(&mut win.advertisement)
+            .capabilities
+            .build_prerequisites = Some(cairn_common::executor_protocol::BuildPrerequisiteCheck {
+            status: cairn_common::executor_protocol::BuildPrerequisiteStatus::Satisfied,
+            ..missing_clang_cl()
+        });
+        assert!(!gated(&win, &home));
+    }
+
+    #[test]
+    fn untargeted_work_never_reaches_windows_and_any_explicit_choice_does() {
+        use cairn_common::executor_protocol::PinBasis;
+        let (win_id, mut win) = fleet_entry("bgsrv-win", "windows", 0, &[]);
+        advertising(&mut win, &["bun", "rust", "python"]);
+        let (_, mut linux) = fleet_entry("bbs", "linux", 3, &[]);
+        advertising(&mut linux, &["bun", "rust", "python"]);
+        let refused = |entry: &ExecutorConnectionState, request: &CellRequest| {
+            candidate_rejection(entry, PlacementScope::of(request), NOW)
+        };
+        let posix_only = |request: &CellRequest| {
+            assert_eq!(
+                refused(&win, request),
+                Some(PlacementRejectionReason::SelectorMismatch {
+                    requested: crate::eligibility::POSIX_DEFAULT_REQUESTED.into()
+                }),
+                "{}",
+                request.command
+            );
+            assert_eq!(refused(&linux, request), None, "{}", request.command);
+        };
+        let batch = |command: &str| {
+            let mut request = spillable_request();
+            request.command = command.into();
+            request.command_class = CellCommandClass::classify(command);
+            request
+        };
+        for command in ["ls -la", "python3 - <<'PY'", "bun run /tmp/cell.ts"] {
+            posix_only(&batch(command));
+        }
+        let mut toolchains_only = batch("bun run check:lint");
+        toolchains_only.executor = Some(ExecutorSelector {
+            required_toolchains: vec!["bun".into()],
+            ..Default::default()
+        });
+        posix_only(&toolchains_only);
+        posix_only(&residency_placement_request(&fleet_residency_request(
+            ResidencyHolder::Job {
+                job_id: "job-1".into(),
+            },
+        )));
+
+        let mut warm = batch("ls");
+        warm.pinned_executor_id = Some(win_id.clone());
+        warm.pin_basis = Some(PinBasis::Warmth);
+        let released = crate::placement_state::release_form(&warm).unwrap();
+        posix_only(&released);
+
+        let mut by_os = batch("ls");
+        by_os.executor = Some(on_windows());
+        let mut by_name = batch("ls");
+        by_name.executor = Some(ExecutorSelector {
+            name: Some("bgsrv-win".into()),
+            ..Default::default()
+        });
+        let mut lane = batch("ls");
+        lane.verdict_platforms = vec!["windows".into()];
+        let mut bound = batch("ls");
+        bound.pinned_executor_id = Some(win_id);
+        bound.pin_basis = Some(PinBasis::Bound {
+            by: "terminal `dev` is running in this job's working tree".into(),
+        });
+        for chosen in [by_os, by_name, lane, bound] {
+            assert_eq!(refused(&win, &chosen), None, "{:?}", chosen.executor);
+        }
+    }
+}
+
+#[cfg(test)]
+mod capacity_lease_tests {
+    use super::*;
+    use crate::testing::{fleet_entry_at, model_resident};
+
+    fn engine_rank(
+        name: &str,
+        window: (u64, u64),
+        cpu_ms: u64,
+        rss: Option<u64>,
+    ) -> cairn_common::executor_protocol::EngineRankUsage {
+        use cairn_common::executor_protocol::{EngineCpuWindow, EngineLiveUsage, EngineRankUsage};
+        EngineRankUsage {
+            name: name.into(),
+            root_pid: Some(100),
+            root_start: Some("8812".into()),
+            container_id: Some("91debc".into()),
+            members: 1,
+            membership_complete: true,
+            inside_executor_unit: None,
+            usage: EngineLiveUsage {
+                measured_at_unix_ms: window.1,
+                cpu: Some(EngineCpuWindow {
+                    window_cpu_ms: cpu_ms,
+                    window_ms: window.1 - window.0,
+                    window_start_unix_ms: window.0,
+                    window_end_unix_ms: window.1,
+                }),
+                resident_bytes: rss,
+                gpu_memory_bytes: Some(1 << 30),
+                gpu_processes: Some(Vec::new()),
+                ..EngineLiveUsage::default()
+            },
+        }
+    }
+
+    #[test]
+    fn capacity_lease_keeps_host_floor_and_outstanding_growth_out_of_room() {
+        use crate::drain_projection::CapacityReservation;
+        use cairn_common::executor_protocol::{MachineMemory, ResourceReservation};
+        use cairn_common::wire_vocabulary::Measurement;
+
+        const GIB: u64 = 1 << 30;
+        let (_, mut entry) = fleet_entry_at("capacity-lease", "linux", 0, &[], 1);
+        entry.peer_protocol = cairn_common::executor_protocol::PeerProtocol::accept(211).unwrap();
+        entry.capacity_reservation = CapacityReservation {
+            cores: 2,
+            memory_bytes: 8 * GIB,
+        };
+        let health = Arc::make_mut(&mut entry.health);
+        health.machine.memory = Measurement::measured(
+            1,
+            MachineMemory {
+                total_bytes: 32 * GIB,
+                available_bytes: 26 * GIB,
+            },
+        );
+        let demand = ResourceReservation {
+            concurrency_units: 3,
+            memory_bytes: 15 * GIB,
+            ..Default::default()
+        };
+        assert!(capacity_rejection(&entry, &demand, 1).is_some());
+
+        let health = Arc::make_mut(&mut entry.health);
+        health.admission.owed_memory_bytes = Some(GIB);
+        health.allocation.committed_concurrency_units = 3;
+        assert_eq!(
+            capacity_memory_room(&entry),
+            Some((32 * GIB, 22 * GIB, 6 * GIB, 15 * GIB))
+        );
+        assert!(capacity_rejection(&entry, &demand, 1).is_none());
+        assert!(capacity_rejection(
+            &entry,
+            &ResourceReservation {
+                concurrency_units: 4,
+                ..demand.clone()
+            },
+            1
+        )
+        .is_some());
+        assert!(capacity_rejection(
+            &entry,
+            &ResourceReservation {
+                memory_bytes: 16 * GIB,
+                ..demand
+            },
+            1
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn capacity_lease_accounts_for_external_load_and_inference_once() {
+        use cairn_common::executor_protocol::{MachineMemory, PeerProtocol};
+        use cairn_common::wire_vocabulary::Measurement;
+
+        const GIB: u64 = 1 << 30;
+        let now = crate::unix_time_ms();
+        let (_, mut entry) = fleet_entry_at("capacity-lease", "linux", 0, &[], now);
+        entry.peer_protocol = PeerProtocol::CURRENT;
+        entry.capacity_reservation.memory_bytes = 16 * GIB;
+        entry.model_residents = vec![model_resident("healthy", 4)];
+        let rank = |inside| {
+            let mut rank = engine_rank("cairn-dsv4f-tp2-r0", (0, now), 0, None);
+            rank.inside_executor_unit = inside;
+            rank.usage.gpu_memory_bytes = Some(4 * GIB);
+            rank
+        };
+
+        for (external, unit, inside, occupied, available, remaining, blocked) in [
+            (14, 40, Some(false), 44, 6, 1, false),
+            (17, 40, Some(false), 44, 3, 0, false),
+            (18, 40, Some(false), 44, 2, 0, true),
+            (14, 43, Some(false), 47, 3, 0, true),
+            (14, 44, Some(true), 44, 6, 1, false),
+            (14, 40, None, 58, 6, 0, true),
+        ] {
+            let health = Arc::make_mut(&mut entry.health);
+            health.machine.memory = Measurement::measured(
+                now,
+                MachineMemory {
+                    total_bytes: 64 * GIB,
+                    available_bytes: available * GIB,
+                },
+            );
+            health.host.executor_unit_memory = Some(Measurement::measured(now, unit * GIB));
+            health.host.engine_live_usage = Some(Measurement::measured(now, vec![rank(inside)]));
+            health.admission.owed_memory_bytes = Some(GIB);
+            assert_eq!(
+                capacity_memory_room(&entry),
+                Some((64 * GIB, 46 * GIB, occupied * GIB, remaining * GIB)),
+                "external workload {external} GiB, inside={inside:?}",
+            );
+            assert_eq!(capacity_memory_drain_blocker(&entry).is_some(), blocked);
+        }
+
+        let health = Arc::make_mut(&mut entry.health);
+        health.machine.memory = Measurement::measured(
+            now,
+            MachineMemory {
+                total_bytes: 64 * GIB,
+                available_bytes: GIB,
+            },
+        );
+        health.host.engine_live_usage = Some(Measurement::measured(now, vec![rank(Some(false))]));
+        health.admission.owed_memory_bytes = Some(0);
+        assert!(capacity_memory_drain_blocker(&entry).is_some());
+    }
+}
+
+#[cfg(test)]
+mod shared_capacity_tests {
+    use super::*;
+    use crate::testing::{fleet_entry, NOW};
+    use cairn_common::{executor_protocol::MachineMemory, wire_vocabulary::Measurement};
+
+    #[test]
+    fn grouped_history_changes_capacity_without_mutating_raw_memory() {
+        const GIB: u64 = 1 << 30;
+        const HOUR: u64 = 3_600_000;
+        let (_, mut publisher) = fleet_entry("publisher", "linux", 0, &[]);
+        let history = publisher.host_memory_history.clone();
+        history
+            .lock()
+            .unwrap()
+            .configure(std::collections::BTreeMap::from([(
+                "host".into(),
+                vec!["general".into(), "publisher".into()],
+            )]));
+        let health = Arc::make_mut(&mut publisher.health);
+        health.machine.memory = Measurement::measured(
+            NOW,
+            MachineMemory {
+                total_bytes: 128 * GIB,
+                available_bytes: 100 * GIB,
+            },
+        );
+        health.memory_record.standing_bytes = Some(110 * GIB);
+        assert_eq!(
+            crate::connection::entry_process_capacity(&publisher),
+            Some(18 * GIB)
+        );
+        let start = crate::host_memory::elapsed_ms() - HOUR;
+        let slot = |boot_ms: u64, used: u64, general: u64, published: u64| {
+            for (id, own) in [("general", general), ("publisher", published)] {
+                history.lock().unwrap().observe(
+                    id,
+                    crate::host_memory::Observation {
+                        account_uid: if id == "general" { 1000 } else { 1002 },
+                        domain: "host/boot/linux-host-memavailable".into(),
+                        incarnation: id.into(),
+                        sequence: boot_ms / 5_000 + 1,
+                        start_ms: boot_ms,
+                        end_ms: boot_ms + 10,
+                        total_bytes: 128 * GIB,
+                        used_bytes: used,
+                        attributed_bytes: own,
+                        complete: true,
+                        cgroup: None,
+                    },
+                    start + boot_ms,
+                );
+            }
+        };
+        for boot_ms in (0..=HOUR).step_by(5_000) {
+            slot(boot_ms, 110 * GIB, 100 * GIB, 0);
+        }
+        assert_eq!(
+            crate::connection::entry_process_capacity(&publisher),
+            Some(118 * GIB)
+        );
+        slot(HOUR + 5_000, 100 * GIB, 30 * GIB, 20 * GIB);
+        slot(HOUR + 10_000, 10 * GIB, 0, 0);
+        assert_eq!(
+            crate::connection::entry_process_capacity(&publisher),
+            Some(78 * GIB)
+        );
+        assert_eq!(
+            publisher.health.memory_record.standing_bytes,
+            Some(110 * GIB)
+        );
+        Arc::make_mut(&mut publisher.advertisement)
+            .capabilities
+            .service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
+            memory_max_bytes: Some(64 * GIB),
+            ..Default::default()
+        });
+        assert_eq!(
+            crate::connection::entry_process_capacity(&publisher),
+            Some(64 * GIB)
+        );
+        history
+            .lock()
+            .unwrap()
+            .invalidate_member("general", "disconnected");
+        assert_eq!(
+            crate::connection::entry_process_capacity(&publisher),
+            Some(18 * GIB)
+        );
+    }
+}
+
+#[cfg(test)]
+mod colocated_supervision_tests {
+    use crate::{runtime::FleetRuntime, unix_time_ms};
+
+    use cairn_common::executor_protocol::ExecutorSubstrateState;
+
+    fn held_by(pid: u32) -> cairn_common::executor_protocol::ColocatedGenerationHold {
+        cairn_common::executor_protocol::ColocatedGenerationHold {
+            holder_pid: Some(pid),
+            holder_acquired_at_unix_ms: Some(unix_time_ms() - 21_419_135),
+            observed_since_unix_ms: unix_time_ms(),
+            reason: cairn_common::executor_protocol::GenerationHoldReason::Unidentified,
+        }
+    }
+
+    #[test]
+    fn the_supervision_streak_survives_redeclaration_and_resets_on_readiness() {
+        use cairn_common::executor_protocol::{
+            ExecutorRetirementSummary, RetirementOrigin, RetirementOutcome, RetirementPhase,
+        };
+        let fleet = FleetRuntime::<()>::default().open_admission_for_test();
+        fleet.declare_colocated_substrate_failure("first failure".into());
+        let since = fleet.colocated_supervision().failing_since_unix_ms.unwrap();
+        fleet.declare_colocated_substrate(ExecutorSubstrateState::SupervisorRespawning);
+        fleet.declare_colocated_substrate_failure("second failure".into());
+        let supervision = fleet.colocated_supervision();
+        assert_eq!(supervision.failing_since_unix_ms, Some(since));
+        assert_eq!(supervision.failed_attempts, 2);
+        assert_eq!(supervision.last_cause.as_deref(), Some("second failure"));
+
+        let retirement = ExecutorRetirementSummary {
+            pid: 12184,
+            origin: RetirementOrigin::PriorRunner,
+            escalated_to: Some(RetirementPhase::Force),
+            graceful_ms: 7_000,
+            force_ms: Some(40),
+            total_ms: 7_040,
+            outcome: RetirementOutcome::Retired,
+            completed_at_unix_ms: unix_time_ms(),
+            workload: Default::default(),
+        };
+        fleet.record_colocated_retirement(retirement.clone());
+        fleet.declare_colocated_generation_held(held_by(12184));
+        fleet.clear_colocated_substrate();
+        let supervision = fleet.colocated_supervision();
+        assert_eq!(supervision.failing_since_unix_ms, None);
+        assert_eq!(supervision.failed_attempts, 0);
+        assert_eq!(supervision.generation_hold, None);
+        assert_eq!(supervision.last_retirement, Some(retirement));
+    }
+
+    #[test]
+    fn a_generation_hold_names_its_holder_and_keeps_its_first_sighting() {
+        let fleet = FleetRuntime::<()>::default().open_admission_for_test();
+        let mut first = held_by(12184);
+        first.observed_since_unix_ms = 1_000;
+        fleet.declare_colocated_generation_held(first);
+        fleet.declare_colocated_generation_held(held_by(12184));
+        assert_eq!(
+            fleet
+                .colocated_supervision()
+                .generation_hold
+                .map(|hold| hold.observed_since_unix_ms),
+            Some(1_000)
+        );
+        let evidence = fleet.colocated_substrate().unwrap();
+        assert_eq!(evidence.state, ExecutorSubstrateState::GenerationHeld);
+        evidence.diagnostic.unwrap();
+        assert_eq!(
+            fleet.link_restoration(),
+            crate::placement::LinkRestoration::NotRestoring
+        );
+    }
+}
+
+#[cfg(test)]
+mod idle_memory_fallback_tests {
+    use super::*;
+    use crate::testing::{fleet_entry_at, NOW};
+    use cairn_common::{executor_protocol::MachineMemory, wire_vocabulary::Measurement};
+
+    #[test]
+    fn idle_memory_fallback_is_a_macos_machine_at_the_current_protocol() {
+        use crate::dispatcher::IdleFallback;
+        const GIB: u64 = 1 << 30;
+        let machine = |os: &str| {
+            let (_, mut entry) = fleet_entry_at("m", os, 0, &[], NOW);
+            Arc::make_mut(&mut entry.health).machine.memory = Measurement::measured(
+                NOW,
+                MachineMemory {
+                    total_bytes: 24 * GIB,
+                    available_bytes: 18 * GIB,
+                },
+            );
+            entry
+        };
+        let eligibility =
+            |entry: &ExecutorConnectionState| crate::connection::idle_fallback(entry, None);
+        assert_eq!(eligibility(&machine("macos")), IdleFallback::Eligible);
+        assert_eq!(eligibility(&machine("linux")), IdleFallback::Ineligible);
     }
 }

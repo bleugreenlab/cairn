@@ -1,5 +1,8 @@
 use super::write_check_stack_headroom::{commit, passed_batch};
 use super::*;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::CoreFleetExt as _;
+use crate::fleet::DispatchFleetExt as _;
 use crate::stack_headroom::within_budget;
 use cairn_common::executor_protocol::ExecutorMessage;
 use cairn_core_base::db::DbState;

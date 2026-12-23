@@ -1,5 +1,7 @@
 use crate::agent_process::process::{JobPauseState, ProcessIdentity, ProcessTurnOwner};
 use crate::execution::jobs::GoalReconciliation;
+#[cfg(test)]
+use crate::fleet::DispatchFleetExt as _;
 use crate::models::{CodexRetryTerminal, RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, RowExt};

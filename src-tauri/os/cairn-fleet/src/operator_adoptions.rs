@@ -1,20 +1,30 @@
-use super::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cairn_common::executor_protocol::{CellOutcome, EXECUTOR_PROGRESS_FRESHNESS_MS};
 use cairn_common::requests::RequestKind;
+use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
 use cairn_core_base::storage::RowExt;
 use cairn_db::storage::requests as store;
-use cairn_fleet::execution_lifetime::GrantRecord;
+
+use crate::connection::ConnectionsGuard;
+use crate::execution_lifetime::{CellStanding, GrantRecord};
 #[cfg(test)]
-use cairn_fleet::execution_lifetime::{GrantMarker, GRANT_MARK_BUDGET, STOPPING_MARK_FENCE};
+use crate::execution_lifetime::{GrantMarker, GRANT_MARK_BUDGET, STOPPING_MARK_FENCE};
+use crate::link_clock;
+use crate::runtime::FleetRuntime;
+use crate::{unix_time_ms, RequestIdentity};
 
 #[derive(Default)]
-pub(super) struct OperatorAdoptions {
+pub(crate) struct OperatorAdoptions {
     acts: HashMap<String, OperatorClaim>,
     changed: Arc<tokio::sync::Notify>,
     lost_before_reload: HashMap<String, String>,
     grant_records: HashMap<RequestIdentity, GrantRecord>,
     relaunch_hold: bool,
     relaunch_admitted: HashMap<String, i64>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     grant_mark_gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
@@ -40,14 +50,14 @@ enum TimeoutState {
     Committed,
 }
 
-pub(crate) struct OperatorTimeoutReservation<'a> {
-    fleet: &'a Fleet,
+pub struct OperatorTimeoutReservation<'a> {
+    state: &'a Mutex<OperatorAdoptions>,
     attempt_id: &'a str,
 }
 
 impl OperatorTimeoutReservation<'_> {
-    pub(crate) fn commit(self) {
-        let mut state = self.fleet.operator_adoptions.lock().unwrap();
+    pub fn commit(self) {
+        let mut state = self.state.lock().unwrap();
         if let Some(claim) = state.acts.get_mut(self.attempt_id) {
             claim.timeout = TimeoutState::Committed;
         }
@@ -56,7 +66,7 @@ impl OperatorTimeoutReservation<'_> {
 
 impl Drop for OperatorTimeoutReservation<'_> {
     fn drop(&mut self) {
-        let mut state = self.fleet.operator_adoptions.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if let Some(claim) = state
             .acts
             .get_mut(self.attempt_id)
@@ -251,7 +261,7 @@ impl OperatorActStanding {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum OperatorActRecovery {
+pub enum OperatorActRecovery {
     Pending,
     Finished {
         first: Option<Box<CellOutcome>>,
@@ -311,8 +321,8 @@ impl OperatorAdoptions {
     }
 }
 
-impl Fleet {
-    pub(crate) fn note_operator_grant_record(&self, key: &RequestIdentity, record: GrantRecord) {
+impl<H> FleetRuntime<H> {
+    pub fn note_operator_grant_record(&self, key: &RequestIdentity, record: GrantRecord) {
         self.operator_adoptions
             .lock()
             .unwrap()
@@ -320,7 +330,7 @@ impl Fleet {
             .insert(key.clone(), record);
     }
 
-    pub(crate) fn forget_operator_grant_record(&self, key: &RequestIdentity) {
+    pub fn forget_operator_grant_record(&self, key: &RequestIdentity) {
         self.operator_adoptions
             .lock()
             .unwrap()
@@ -328,7 +338,7 @@ impl Fleet {
             .remove(key);
     }
 
-    pub(super) fn operator_grant_record(&self, key: &RequestIdentity) -> Option<GrantRecord> {
+    pub fn operator_grant_record(&self, key: &RequestIdentity) -> Option<GrantRecord> {
         self.operator_adoptions
             .lock()
             .unwrap()
@@ -337,8 +347,8 @@ impl Fleet {
             .cloned()
     }
 
-    #[cfg(test)]
-    pub(super) fn grant_mark_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn grant_mark_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         self.operator_adoptions
             .lock()
             .unwrap()
@@ -346,19 +356,19 @@ impl Fleet {
             .clone()
     }
 
-    #[cfg(not(test))]
-    pub(super) fn grant_mark_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
+    #[cfg(not(any(test, feature = "test-utils")))]
+    pub fn grant_mark_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
         None
     }
 
-    #[cfg(test)]
-    pub(crate) fn hold_grant_marks_for_test(&self) -> Arc<tokio::sync::Semaphore> {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn hold_grant_marks_for_test(&self) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         self.operator_adoptions.lock().unwrap().grant_mark_gate = Some(gate.clone());
         gate
     }
 
-    pub(super) fn owns_operator_act(&self, key: &RequestIdentity) -> bool {
+    pub fn owns_operator_act(&self, key: &RequestIdentity) -> bool {
         self.operator_adoptions
             .lock()
             .unwrap()
@@ -366,7 +376,7 @@ impl Fleet {
             .is_some()
     }
 
-    pub(super) fn operator_act_executor(&self, key: &RequestIdentity) -> Option<String> {
+    pub fn operator_act_executor(&self, key: &RequestIdentity) -> Option<String> {
         self.operator_adoptions
             .lock()
             .unwrap()
@@ -374,18 +384,13 @@ impl Fleet {
             .map(|c| c.executor_id.clone())
     }
 
-    pub(crate) fn register_operator_act(
-        &self,
-        act: &crate::operator_requests::fenced_command::OperatorAct,
-    ) {
-        let Some(attempt) = cairn_common::requests::fenced_command_attempt(act.cell_request_id())
-        else {
+    pub fn register_operator_act(&self, request_id: &str, cell: &str, executor_id: &str) {
+        let Some(attempt) = cairn_common::requests::fenced_command_attempt(request_id) else {
             return;
         };
-        let cell = act.cell_attempt_id();
         let superseded = {
             let mut state = self.operator_adoptions.lock().unwrap();
-            let claim = state.register(attempt, &act.act().executor_id, false);
+            let claim = state.register(attempt, executor_id, false);
             if cell == attempt || claim.later.as_deref() == Some(cell) {
                 return;
             }
@@ -406,7 +411,7 @@ impl Fleet {
         }
     }
 
-    pub(crate) fn operator_act_granted(&self, key: &RequestIdentity, generation: u64) {
+    pub fn operator_act_granted(&self, key: &RequestIdentity, generation: u64) {
         let Some(attempt) = cairn_common::requests::fenced_command_attempt(&key.0) else {
             return;
         };
@@ -421,7 +426,7 @@ impl Fleet {
         }
     }
 
-    pub(super) fn hold_operator_act_result(
+    pub fn hold_operator_act_result(
         &self,
         key: &RequestIdentity,
         executor_id: &str,
@@ -452,7 +457,7 @@ impl Fleet {
         true
     }
 
-    pub(super) fn note_operator_output(&self, stream_id: &str, payload: &str) {
+    pub fn note_operator_output(&self, stream_id: &str, payload: &str) {
         let Some(attempt) = cairn_common::requests::fenced_command_attempt(stream_id)
             .and_then(|id| id.strip_suffix(":item-0"))
         else {
@@ -472,7 +477,7 @@ impl Fleet {
             .then(|| claim.partial_output.text())
     }
 
-    pub(crate) fn operator_act_recovery(
+    pub fn operator_act_recovery(
         &self,
         attempt_id: &str,
         executor_id: &str,
@@ -520,11 +525,7 @@ impl Fleet {
         }
     }
 
-    pub(super) fn record_ungranted_operator_outcome(
-        &self,
-        key: &RequestIdentity,
-        outcome: &CellOutcome,
-    ) {
+    pub fn record_ungranted_operator_outcome(&self, key: &RequestIdentity, outcome: &CellOutcome) {
         let ungranted = self
             .operator_adoptions
             .lock()
@@ -540,7 +541,7 @@ impl Fleet {
         }
     }
 
-    pub(crate) async fn await_operator_act_cell(
+    pub async fn await_operator_act_cell(
         &self,
         key: &RequestIdentity,
         fallback: CellOutcome,
@@ -584,8 +585,8 @@ impl Fleet {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) fn set_relaunch_hold(&self, held: bool) {
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+    pub fn set_relaunch_hold(&self, held: bool) {
         let mut state = self.operator_adoptions.lock().unwrap();
         if state.relaunch_hold != held {
             state.relaunch_hold = held;
@@ -593,12 +594,12 @@ impl Fleet {
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn relaunch_hold_for_test(&self) -> bool {
+    #[cfg(all(any(test, feature = "test-utils"), target_os = "macos"))]
+    pub fn relaunch_hold_for_test(&self) -> bool {
         self.operator_adoptions.lock().unwrap().relaunch_hold
     }
 
-    pub(super) async fn await_relaunch_hold(
+    pub async fn await_relaunch_hold(
         &self,
         executor_id: &str,
         grant: &GrantRecord,
@@ -635,16 +636,16 @@ impl Fleet {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) async fn relaunch_held_acts(
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+    pub async fn relaunch_held_acts(
         &self,
         db: &cairn_core_base::storage::LocalDb,
     ) -> Result<Vec<RelaunchHeldAct>, String> {
         self.relaunch_held_acts_on(db, COLOCATED_EXECUTOR_ID).await
     }
 
-    #[cfg(any(target_os = "macos", test))]
-    pub(crate) async fn relaunch_held_acts_on(
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+    pub async fn relaunch_held_acts_on(
         &self,
         db: &cairn_core_base::storage::LocalDb,
         executor_id: &str,
@@ -661,7 +662,7 @@ impl Fleet {
         Ok(relaunch_held_acts(&unsettled, &admitted))
     }
 
-    pub(crate) fn finish_operator_act(&self, attempt_id: &str) {
+    pub fn finish_operator_act(&self, attempt_id: &str) {
         let claim = self
             .operator_adoptions
             .lock()
@@ -697,26 +698,26 @@ impl Fleet {
             .filter(|entry| entry.generation == generation)?;
         let now = unix_time_ms();
         matches!(
-            cairn_fleet::connection::judge_link(entry, now, EXECUTOR_PROGRESS_FRESHNESS_MS),
+            crate::connection::judge_link(entry, now, EXECUTOR_PROGRESS_FRESHNESS_MS),
             link_clock::LinkJudgement::Fresh
         )
         .then(|| now.saturating_add(EXECUTOR_PROGRESS_FRESHNESS_MS))
     }
 
-    pub(crate) fn operator_act_live_until_ms(&self, attempt_id: &str) -> Option<u64> {
-        let connections = self.lock_connections();
+    pub fn operator_act_live_until_ms(&self, attempt_id: &str) -> Option<u64> {
+        let connections = self.connections.lock();
         let state = self.operator_adoptions.lock().unwrap();
         Self::live_account_until_ms(state.acts.get(attempt_id)?, &connections)
     }
 
-    pub(crate) fn reserve_operator_timeout<'a>(
+    pub fn reserve_operator_timeout<'a>(
         &'a self,
         attempt_id: &'a str,
         executor_id: &str,
     ) -> Option<OperatorTimeoutReservation<'a>> {
         // WHY: Take the connection guard first so the claim decision sees the
         // current link, ordered account, and retained results together.
-        let connections = self.lock_connections();
+        let connections = self.connections.lock();
         let mut state = self.operator_adoptions.lock().unwrap();
         let claim = state.acts.get_mut(attempt_id)?;
         if claim.executor_id != executor_id
@@ -731,12 +732,12 @@ impl Fleet {
         }
         claim.timeout = TimeoutState::Reserved;
         Some(OperatorTimeoutReservation {
-            fleet: self,
+            state: &self.operator_adoptions,
             attempt_id,
         })
     }
 
-    pub(super) fn operator_act_request_ids(&self, executor_id: &str) -> Vec<String> {
+    pub fn operator_act_request_ids(&self, executor_id: &str) -> Vec<String> {
         self.operator_adoptions
             .lock()
             .unwrap()
@@ -750,6 +751,7 @@ impl Fleet {
     pub fn operator_act_standing(
         &self,
         attempt_id: &str,
+        unplaced_account: impl FnOnce(&str) -> Option<(u64, String)>,
     ) -> Option<(OperatorActStanding, String, RequestIdentity)> {
         let (executor_id, cell, settled, generation) = {
             let state = self.operator_adoptions.lock().unwrap();
@@ -767,10 +769,13 @@ impl Fleet {
             (claim.executor_id.clone(), cell, settled, claim.generation)
         };
         let standing = settled.unwrap_or_else(|| {
-            match self.cell_standing(&cell.0).or_else(|| {
-                generation
-                    .and_then(|generation| self.snapshot_standing(&executor_id, generation, &cell))
-            }) {
+            match self
+                .cell_standing(&cell.0, || unplaced_account(&cell.0))
+                .or_else(|| {
+                    generation.and_then(|generation| {
+                        self.snapshot_standing(&executor_id, generation, &cell)
+                    })
+                }) {
                 Some(CellStanding::Unplaced { since_ms, wait }) => OperatorActStanding::Waiting {
                     since_ms: Some(since_ms),
                     wait: Some(wait),
@@ -806,8 +811,13 @@ impl Fleet {
         Some((standing, executor_id, cell))
     }
 
-    pub fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value> {
-        let (standing, executor_id, cell) = self.operator_act_standing(attempt_id)?;
+    pub fn operator_act_state(
+        &self,
+        attempt_id: &str,
+        unplaced_account: impl FnOnce(&str) -> Option<(u64, String)>,
+    ) -> Option<serde_json::Value> {
+        let (standing, executor_id, cell) =
+            self.operator_act_standing(attempt_id, unplaced_account)?;
         let now = unix_time_ms();
         let (wait, phase) = match &standing {
             OperatorActStanding::Waiting { wait, .. } => (wait.clone(), None),
@@ -828,7 +838,7 @@ impl Fleet {
         }))
     }
 
-    pub(super) fn account_operator_acts(
+    pub fn account_operator_acts(
         &self,
         executor_id: &str,
         generation: u64,
@@ -892,7 +902,7 @@ impl Fleet {
         }
     }
 
-    pub(crate) fn operator_machine_lost(&self, executor_id: &str, evidence: &str) {
+    pub fn operator_machine_lost(&self, executor_id: &str, evidence: &str) {
         let mut state = self.operator_adoptions.lock().unwrap();
         state.changed.notify_waiters();
         state
@@ -915,7 +925,7 @@ impl Fleet {
         }
     }
 
-    pub(super) fn operator_witnessed_absence(&self, executor_id: &str, key: &RequestIdentity) {
+    pub fn operator_witnessed_absence(&self, executor_id: &str, key: &RequestIdentity) {
         let Some(attempt) = cairn_common::requests::fenced_command_attempt(&key.0) else {
             return;
         };
@@ -941,17 +951,17 @@ impl Fleet {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct RelaunchHeldAct {
+pub struct RelaunchHeldAct {
     pub request: String,
     pub attempt: String,
     pub started_at_unix_ms: i64,
     pub deadline_unix_ms: i64,
 }
 
-pub(crate) struct RelaunchAdmission {
+pub struct RelaunchAdmission {
     state: Arc<Mutex<OperatorAdoptions>>,
     attempt: String,
 }
@@ -966,8 +976,8 @@ impl Drop for RelaunchAdmission {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn relaunch_held_acts(
+#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+pub fn relaunch_held_acts(
     unsettled: &[store::UnsettledFencedAct],
     admitted: &HashMap<String, i64>,
 ) -> Vec<RelaunchHeldAct> {
@@ -994,7 +1004,7 @@ pub(crate) fn relaunch_held_acts(
         .collect()
 }
 
-pub(super) async fn preload(
+async fn preload(
     state: &Arc<Mutex<OperatorAdoptions>>,
     db: &Arc<cairn_core_base::storage::LocalDb>,
 ) {
@@ -1055,6 +1065,10 @@ pub(super) async fn preload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::placement_record::executor_unavailable;
+    use cairn_common::executor_protocol::CellUnavailableReason;
+
+    type Fleet = FleetRuntime<()>;
 
     fn identities(attempt: &str) -> [RequestIdentity; 2] {
         [
@@ -1064,7 +1078,7 @@ mod tests {
     }
 
     fn fleet(reloaded: bool) -> Fleet {
-        let fleet = Fleet::default();
+        let fleet = Fleet::default().open_admission_for_test();
         fleet
             .operator_adoptions
             .lock()
@@ -1075,7 +1089,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_relaunch_hold_parks_only_new_acts_for_this_mac() {
-        let fleet = Fleet::default();
+        let fleet = Fleet::default().open_admission_for_test();
         let key = (request_id("held"), "held".to_string());
         let first = GrantRecord::RecordBeforeSend(GrantMarker {
             attempt_id: "held".into(),
@@ -1212,43 +1226,6 @@ mod tests {
             .reserve_operator_timeout("attempt", "executor")
             .is_none());
     }
-
-    #[tokio::test(start_paused = true)]
-    async fn operator_claim_has_no_silence_deadline_and_survives_closed_live_channel() {
-        let fleet = fleet(false);
-        let key = identities("attempt")[0].clone();
-        fleet.operator_act_granted(&key, 1);
-        let (tx, rx) = oneshot::channel();
-        let wait = fleet.await_claimed_result(&key, unix_time_ms(), rx);
-        tokio::pin!(wait);
-        assert!(futures_util::poll!(wait.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_secs(24 * 3600)).await;
-        assert!(futures_util::poll!(wait.as_mut()).is_pending());
-        drop(tx);
-        assert!(matches!(
-            wait.await,
-            cairn_fleet::execution_lifetime::ClaimedWait::ChannelClosed
-        ));
-
-        let fallback = executor_unavailable("transport closed".into());
-        let adopted = fleet.await_operator_act_cell(&key, fallback);
-        tokio::pin!(adopted);
-        assert!(futures_util::poll!(adopted.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_secs(24 * 3600)).await;
-        assert!(futures_util::poll!(adopted.as_mut()).is_pending());
-        let outcome = result(&key);
-        fleet.hold_operator_act_result(&key, "executor", &outcome);
-        assert_eq!(adopted.await, outcome);
-        assert!(fleet.owns_operator_act(&key));
-        fleet.begin_runner_shutdown();
-        assert!(fleet.check_shutdown(&key, unix_time_ms()));
-        assert!(matches!(
-            fleet.operator_act_recovery("attempt", "executor"),
-            OperatorActRecovery::RunnerStopping
-        ));
-        assert!(fleet.owns_operator_act(&key));
-    }
-
     #[test]
     fn ordered_absence_requires_boot_or_new_connection_and_retained_result_wins() {
         let fleet = fleet(false);
@@ -1335,50 +1312,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn boot_result_waits_for_account_and_first_resend_cannot_erase_rerun_loss() {
-        let fleet = fleet(true);
-        let [first, second] = identities("attempt");
-        assert_eq!(
-            fleet.waiting_request_ids("executor", 1),
-            vec![first.0.clone()]
-        );
-        assert!(fleet.waiting_request_ids("another-executor", 1).is_empty());
-        fleet.hold_operator_act_result(&first, "executor", &result(&first));
-        assert!(matches!(
-            fleet.operator_act_recovery("attempt", "executor"),
-            OperatorActRecovery::Pending
-        ));
-        let listed = HashSet::from([second.clone()]);
-        fleet.account_operator_acts("executor", 1, true, &listed, &[], |_| false);
-        assert!(matches!(
-            fleet.operator_act_recovery("attempt", "executor"),
-            OperatorActRecovery::Pending
-        ));
-        fleet.operator_machine_lost("executor", "removed by operator");
-        fleet.hold_operator_act_result(&first, "executor", &result(&first));
-        assert!(matches!(
-            fleet.operator_act_recovery("attempt", "executor"),
-            OperatorActRecovery::Gone { .. }
-        ));
-        fleet.hold_operator_act_result(&second, "executor", &result(&second));
-        assert!(matches!(
-            fleet.operator_act_recovery("attempt", "executor"),
-            OperatorActRecovery::Finished { rerun: Some(_), .. }
-        ));
-        assert!(matches!(
-            fleet.operator_act_recovery("attempt", "executor"),
-            OperatorActRecovery::Finished { rerun: Some(_), .. }
-        ));
-        fleet.finish_operator_act("attempt");
-        assert!(!fleet.owns_operator_act(&first));
-        assert!(!fleet.owns_operator_act(&second));
-        assert!(fleet.waiting_request_ids("executor", 1).is_empty());
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_cleanup_wait_is_bounded_running_and_from_the_moment_the_runner_stops() {
-        let fleet = Fleet::default();
+        let fleet = Fleet::default().open_admission_for_test();
         let started = tokio::time::Instant::now();
         assert_eq!(
             fleet.bounded_cleanup(std::future::pending::<()>()).await,
@@ -1400,7 +1336,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn each_later_run_of_an_act_is_owned_in_turn() {
-        let fleet = Fleet::default();
+        let fleet = Fleet::default().open_admission_for_test();
         let act = cairn_common::requests::FencedCommandAct {
             executor_id: "executor".into(),
             device_id: "device".into(),
@@ -1415,13 +1351,7 @@ mod tests {
             declaration: None,
         };
         let register = |cell: &str| {
-            fleet.register_operator_act(
-                &crate::operator_requests::fenced_command::OperatorAct::for_test_cell(
-                    act.clone(),
-                    &request_id("attempt"),
-                    cell,
-                ),
-            );
+            fleet.register_operator_act(&request_id("attempt"), cell, &act.executor_id);
             (request_id("attempt"), cell.to_string())
         };
         let first = register("attempt");
@@ -1436,7 +1366,7 @@ mod tests {
         assert!(!fleet.owns_operator_act(&run2));
         assert!(!fleet.owns_operator_act(&identities("attempt")[1]));
         assert_eq!(
-            fleet.operator_act_state("attempt").unwrap()["cell_attempt_id"],
+            fleet.operator_act_state("attempt", |_| None).unwrap()["cell_attempt_id"],
             "attempt-run3"
         );
 
@@ -1478,7 +1408,7 @@ mod tests {
     fn a_grant_alone_is_never_read_as_a_start() {
         let fleet = fleet(false);
         let key = identities("attempt")[0].clone();
-        let (standing, _, cell) = fleet.operator_act_standing("attempt").unwrap();
+        let (standing, _, cell) = fleet.operator_act_standing("attempt", |_| None).unwrap();
         assert_eq!(
             standing,
             OperatorActStanding::Waiting {
@@ -1490,7 +1420,7 @@ mod tests {
         assert_eq!(cell, key);
         assert_eq!(fleet.operator_act_output("attempt").as_deref(), Some(""));
         fleet.operator_act_granted(&key, 1);
-        let state = fleet.operator_act_state("attempt").unwrap();
+        let state = fleet.operator_act_state("attempt", |_| None).unwrap();
         assert_eq!(state["state"], "claimed");
         assert!(state["sentence"]
             .as_str()
@@ -1503,11 +1433,11 @@ mod tests {
         );
         fleet.hold_operator_act_result(&key, "executor", &result(&key));
         assert_eq!(
-            fleet.operator_act_state("attempt").unwrap()["state"],
+            fleet.operator_act_state("attempt", |_| None).unwrap()["state"],
             "completed"
         );
 
-        let reloaded = super::super::Fleet::default();
+        let reloaded = Fleet::default().open_admission_for_test();
         reloaded
             .operator_adoptions
             .lock()
@@ -1515,14 +1445,14 @@ mod tests {
             .register("attempt", "executor", true);
         assert_eq!(reloaded.operator_act_output("attempt"), None);
         assert_eq!(
-            reloaded.operator_act_state("attempt").unwrap()["state"],
+            reloaded.operator_act_state("attempt", |_| None).unwrap()["state"],
             "awaiting_executor_account"
         );
     }
 
     #[test]
     fn removal_before_preload_is_positive_loss_without_waiting_for_a_link() {
-        let fleet = Fleet::default();
+        let fleet = Fleet::default().open_admission_for_test();
         fleet.operator_machine_lost("executor", "enrollment revoked during preload");
         fleet
             .operator_adoptions
@@ -1533,5 +1463,100 @@ mod tests {
             fleet.operator_act_recovery("attempt", "executor"),
             OperatorActRecovery::Gone { .. }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn operator_claim_has_no_silence_deadline_and_survives_closed_live_channel() {
+        let fleet = std::sync::Arc::new(fleet(false));
+        let key = identities("attempt")[0].clone();
+        fleet.operator_act_granted(&key, 1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let wait = fleet.await_claimed_result(&key, unix_time_ms(), rx);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(24 * 3600)).await;
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        drop(tx);
+        assert!(matches!(
+            wait.await,
+            crate::execution_lifetime::ClaimedWait::ChannelClosed
+        ));
+
+        let fallback = executor_unavailable("transport closed".into());
+        let adopted = fleet.await_operator_act_cell(&key, fallback);
+        tokio::pin!(adopted);
+        assert!(futures_util::poll!(adopted.as_mut()).is_pending());
+        tokio::time::advance(std::time::Duration::from_secs(24 * 3600)).await;
+        assert!(futures_util::poll!(adopted.as_mut()).is_pending());
+        let outcome = result(&key);
+        fleet.hold_operator_act_result(&key, "executor", &outcome);
+        assert_eq!(adopted.await, outcome);
+        assert!(fleet.owns_operator_act(&key));
+        fleet.runner_stop.begin(unix_time_ms());
+        assert!(fleet.check_shutdown(&key, unix_time_ms()));
+        assert!(matches!(
+            fleet.operator_act_recovery("attempt", "executor"),
+            OperatorActRecovery::RunnerStopping
+        ));
+        assert!(fleet.owns_operator_act(&key));
+    }
+
+    #[test]
+    fn boot_result_waits_for_account_and_first_resend_cannot_erase_rerun_loss() {
+        let fleet = fleet(true);
+        let [first, second] = identities("attempt");
+        assert_eq!(
+            fleet.waiting_request_ids("executor", 1),
+            vec![first.0.clone()]
+        );
+        assert!(fleet.waiting_request_ids("another-executor", 1).is_empty());
+        fleet.hold_operator_act_result(&first, "executor", &result(&first));
+        assert!(matches!(
+            fleet.operator_act_recovery("attempt", "executor"),
+            OperatorActRecovery::Pending
+        ));
+        let listed = HashSet::from([second.clone()]);
+        fleet.account_operator_acts("executor", 1, true, &listed, &[], |_| false);
+        assert!(matches!(
+            fleet.operator_act_recovery("attempt", "executor"),
+            OperatorActRecovery::Pending
+        ));
+        fleet.operator_machine_lost("executor", "removed by operator");
+        fleet.hold_operator_act_result(&first, "executor", &result(&first));
+        assert!(matches!(
+            fleet.operator_act_recovery("attempt", "executor"),
+            OperatorActRecovery::Gone { .. }
+        ));
+        fleet.hold_operator_act_result(&second, "executor", &result(&second));
+        assert!(matches!(
+            fleet.operator_act_recovery("attempt", "executor"),
+            OperatorActRecovery::Finished { rerun: Some(_), .. }
+        ));
+        assert!(matches!(
+            fleet.operator_act_recovery("attempt", "executor"),
+            OperatorActRecovery::Finished { rerun: Some(_), .. }
+        ));
+        fleet.finish_operator_act("attempt");
+        assert!(!fleet.owns_operator_act(&first));
+        assert!(!fleet.owns_operator_act(&second));
+        assert!(fleet.waiting_request_ids("executor", 1).is_empty());
+    }
+}
+
+impl<H> FleetRuntime<H> {
+    pub fn preload_operator_adoptions(
+        &self,
+        db: Arc<cairn_core_base::storage::LocalDb>,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let state = self.operator_adoptions.clone();
+        async move { preload(&state, &db).await }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn seed_operator_act_for_test(&self, attempt: &str, executor: &str, reloaded: bool) {
+        self.operator_adoptions
+            .lock()
+            .unwrap()
+            .register(attempt, executor, reloaded);
     }
 }

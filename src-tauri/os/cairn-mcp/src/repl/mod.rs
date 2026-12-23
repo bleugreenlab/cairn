@@ -375,9 +375,7 @@ pub async fn spawn_session(
             tx,
         ));
     let started = orch
-        .fleet
         .operate_residency_as(
-            orch,
             ResidencyOperation::StartProcess {
                 fence: fence.clone(),
                 process_key: key.clone(),

@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::CoreFleetExt as _;
+use crate::fleet::DispatchFleetExt as _;
 use crate::runs::branch::BranchResolution;
 use cairn_common::executor_protocol::{
     CellExecutionMeta, ExecutorMessage, ProcessBatchItemOutcome, TrackedModificationEvidence,

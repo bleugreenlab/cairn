@@ -6,6 +6,16 @@ use crate::authorization::handoff::{
 };
 use crate::execution::jobs::ResumeContext;
 use crate::execution::terminal_refs as terminal_ref;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::CoreFleetExt2 as _;
+#[cfg(test)]
+use crate::fleet::DispatchFleetExt as _;
+#[cfg(test)]
+use crate::fleet::SelectionFleetInternal as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::TestingFleetExt as _;
+#[cfg(test)]
+use crate::fleet::TestsFleetInternal as _;
 use crate::models::{TurnState, TurnYieldReason};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::types::TerminalWaitEvent;

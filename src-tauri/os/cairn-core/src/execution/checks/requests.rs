@@ -1,3 +1,5 @@
+use crate::fleet::DispatchFleetInternal as _;
+use crate::fleet::SelectionFleetExt as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};

@@ -315,7 +315,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_or_missing_local_cpu_probes_but_fresh_holds_survive_fallback() {
-        let fleet = Fleet::default();
+        let fleet = crate::fleet::open_test_fleet();
         let now = unix_time_ms();
         let stale = now - MACHINE_READING_STALE_AFTER_MS - 1;
         let mut health = ExecutorSubstrateReport::default();

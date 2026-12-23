@@ -1,3 +1,4 @@
+use crate::fleet::ModelsFleetExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -260,15 +261,11 @@ impl Heads for Fleet {
     }
 
     fn preempt(&self, request_id: &str, attempt_id: &str, preemption: Preemption) -> bool {
-        Fleet::preempt(
-            self,
-            (request_id.to_string(), attempt_id.to_string()),
-            preemption,
-        )
+        self.preempt_execution((request_id.to_string(), attempt_id.to_string()), preemption)
     }
 
     fn network(&self) -> Network {
-        Fleet::network(self)
+        cairn_fleet::runtime::FleetRuntime::network(self)
     }
 
     fn peer_holders(&self, target: &str) -> Option<(Option<Arc<Holdings>>, Vec<PeerHolder>)> {
@@ -305,47 +302,7 @@ pub struct StateRow {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoadRow {
-    pub profile: String,
-    pub requested_at: i64,
-    pub sent_at: Option<i64>,
-    pub finished_at: i64,
-    pub healthy: bool,
-    pub load_ms: Option<u64>,
-    pub reason: Option<String>,
-    pub footprint: Option<BTreeMap<String, u64>>,
-    pub peak: Option<BTreeMap<String, u64>>,
-    pub footprint_source: Option<FootprintSource>,
-    pub timing: Option<StartTiming>,
-}
-
-impl LoadRow {
-    pub fn engine_load_ms(&self) -> Option<u64> {
-        self.timing.as_ref()?.engine_load_ms
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FootprintSource {
-    EngineTree,
-    GpuReading,
-}
-
-impl FootprintSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::EngineTree => "engine_tree",
-            Self::GpuReading => "gpu_reading",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        [Self::EngineTree, Self::GpuReading]
-            .into_iter()
-            .find(|source| source.as_str() == value)
-    }
-}
+pub use cairn_fleet::models::settings::{reference_load, FootprintSource, LoadRow};
 
 // WHY: on Apple silicon the machine's GPU reading is a machine-wide driver counter that
 // excludes MLX's memory, so only a footprint read from the deployment's own engine is
@@ -355,26 +312,6 @@ pub fn requires_attributed_footprint(profile: &InferenceProfile) -> bool {
         .requirements
         .accelerator
         .is_some_and(|accelerator| accelerator.family == AcceleratorFamily::Apple)
-}
-
-impl LoadRow {
-    pub fn peak_evidence(&self) -> Option<&BTreeMap<String, u64>> {
-        self.peak
-            .as_ref()
-            .filter(|_| self.footprint_source == Some(FootprintSource::EngineTree))
-    }
-
-    pub fn footprint_evidence(&self, attributed_only: bool) -> Option<&BTreeMap<String, u64>> {
-        self.footprint.as_ref().filter(|_| {
-            !attributed_only || self.footprint_source == Some(FootprintSource::EngineTree)
-        })
-    }
-}
-
-pub fn reference_load(loads: &[LoadRow]) -> Option<&LoadRow> {
-    loads
-        .iter()
-        .find(|load| load.healthy && load.engine_load_ms().is_some())
 }
 
 pub async fn load_states(db: &LocalDb) -> Result<BTreeMap<DeploymentId, StateRow>, String> {
@@ -1921,7 +1858,7 @@ pub fn spawn_deployment_control(orch: Orchestrator) {
         let mut probes = Probes::default();
         let mut ticks = tokio::time::interval(TICK);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let heads: &dyn Heads = orch.fleet.as_ref();
+        let heads: &dyn Heads = &orch.fleet;
         loop {
             tokio::select! {
                 Some(report) = reports.recv() => {

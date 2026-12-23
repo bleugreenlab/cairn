@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::CoreFleetExt as _;
+use cairn_core::internal::fleet::DispatchFleetExt as _;
 use cairn_core::internal::runs::batches::control::BindCommitProbe;
 use cairn_core::internal::runs::publication::testing::*;
 

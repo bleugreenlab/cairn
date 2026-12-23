@@ -20,6 +20,7 @@ cairn-config = { path = "../cairn-config" }
 cairn-core-base = { path = "../cairn-core-base" }
 cairn-db = { path = "../cairn-db" }
 cairn-domain = { path = "../cairn-domain" }
+cairn-inference = { path = "../cairn-inference" }
 cairn-models-types = { path = "../cairn-models-types" }
 cairn-uri = { path = "../cairn-uri" }
 futures-util = "0.3"
@@ -45,6 +46,7 @@ thiserror = "2"
 tempfile = { version = "3", optional = true }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util", "rt-multi-thread"] }
 tempfile = "3"
 cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
 

@@ -1,4 +1,5 @@
 use crate::backends::openrouter::OPENROUTER_BACKEND_KEY;
+use crate::fleet::DrainProjectionFleetExt as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;

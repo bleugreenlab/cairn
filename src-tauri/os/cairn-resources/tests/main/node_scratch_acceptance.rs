@@ -1,5 +1,7 @@
 use crate::common;
 use crate::node_scratch_acceptance_fixtures::*;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::AssignmentsFleetExt as _;
 
 use std::sync::Arc;
 use std::time::Duration;

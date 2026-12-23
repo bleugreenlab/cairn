@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::fleet::TestsFleetInternal as _;
 use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};

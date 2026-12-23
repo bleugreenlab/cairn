@@ -1,3 +1,4 @@
+use cairn_core::internal::fleet::SelectionFleetExt as _;
 use cairn_db::turso::params;
 
 use super::common::{lookup_project_by_key, read_resource, storage_error};

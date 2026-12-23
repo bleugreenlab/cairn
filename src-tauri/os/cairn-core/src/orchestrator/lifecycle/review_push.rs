@@ -2,6 +2,7 @@
 pub(super) use crate::execution::review_verdicts::REPLAY_PREDECESSOR_SQL;
 
 use crate::execution::review_verdicts::replay_invariant_head;
+use crate::fleet::SelectionFleetInternal as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{run_db_blocking, DbError, RowExt};
 

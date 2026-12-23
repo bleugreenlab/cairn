@@ -9,6 +9,7 @@ use super::{
     ResidencyOperation, ResidencyResult, ResidencyRuntimeConfig, SelectedExecutor,
     RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
+use crate::fleet::*;
 use cairn_fleet::candidate::HostedWork;
 use cairn_fleet::eligibility::ENVIRONMENT_LEASE_GRACE_MS;
 use cairn_fleet::execution_lifetime::{
@@ -27,7 +28,7 @@ use cairn_fleet::residency_store::ResidencyRoute;
 
 pub(super) const REATTACH_REFUSED_PACE_MS: u64 = 250;
 
-pub(super) enum Reattached {
+pub(crate) enum Reattached {
     Answered(Box<ResidencyResult>),
     RouteForgotten,
     DevSetupAdmissionRequired,
@@ -55,17 +56,80 @@ pub(super) fn naming_earlier_refusals(
     }
 }
 
-impl Fleet {
-    pub(crate) fn with_residency_route_path(path: PathBuf) -> Self {
-        Self {
-            runtime: Arc::new(cairn_fleet::runtime::FleetRuntime::with_residency_route_path(path)),
-            host_runtime: tokio::runtime::Handle::try_current().ok(),
-            ..Self::default()
-        }
+pub(crate) trait ResidencyRoutesFleetInternal {
+    fn with_residency_route_path(path: PathBuf) -> Self;
+}
+
+impl ResidencyRoutesFleetInternal for Fleet {
+    fn with_residency_route_path(path: PathBuf) -> Self {
+        let runtime = cairn_fleet::runtime::FleetRuntime::with_residency_route_path(path);
+        #[cfg(test)]
+        let runtime = runtime.open_admission_for_test();
+        let mut runtime = runtime;
+        // WHY: Coalesced work answers for every joiner, so it cannot use an opener's temporary runtime.
+        runtime.host_runtime = tokio::runtime::Handle::try_current().ok();
+        Arc::new(runtime)
     }
 }
 
-impl Fleet {
+pub(crate) trait ResidencyRoutesFleetInternal2 {
+    fn residency_acquisition_repository(
+        &self,
+        submitted: &RepositoryLocator,
+        colocated: bool,
+    ) -> RepositoryLocator;
+    fn acquire_priced_home(
+        &self,
+        orch: &dyn ResidencyHost,
+        request: ResidencyAcquireRequest,
+        prices: HomePrices,
+    ) -> impl std::future::Future<Output = ResidencyResult> + Send;
+    fn acquire_residency(
+        &self,
+        orch: &dyn ResidencyHost,
+        original: ResidencyAcquireRequest,
+        prices: HomePrices,
+    ) -> impl std::future::Future<Output = ResidencyResult> + Send;
+    fn reattach_residency(
+        &self,
+        orch: &dyn ResidencyHost,
+        acquisition: ResidencyAcquireRequest,
+        executor_id: &str,
+        original: &ResidencyAcquireRequest,
+    ) -> impl std::future::Future<Output = Reattached> + Send;
+    fn acquire_residency_attempt(
+        &self,
+        orch: &dyn ResidencyHost,
+        original: &ResidencyAcquireRequest,
+        prices: &HomePrices,
+        retry: &mut Option<String>,
+    ) -> impl std::future::Future<Output = ResidencyResult> + Send;
+    fn operate_residency_rpc(
+        &self,
+        orch: &dyn ResidencyHost,
+        operation: ResidencyOperation,
+    ) -> impl std::future::Future<Output = ResidencyResult> + Send;
+    #[cfg(test)]
+    fn stage_link_absent(&self, executor_id: &str, ago_ms: u64);
+    #[allow(clippy::result_large_err)]
+    fn resolve_residency_acquire_route(
+        &self,
+        request: &mut ResidencyAcquireRequest,
+    ) -> Result<Option<SelectedExecutor>, ResidencyResult>;
+    #[allow(clippy::result_large_err)]
+    fn evict_lost_environment(
+        &self,
+        holder: &ResidencyHolder,
+        lost: &[(ResidencyRoute, Unanswered)],
+    ) -> Result<(), ResidencyResult>;
+    fn refresh_project_setup(
+        &self,
+        orch: &dyn ResidencyHost,
+        acquisition: &ResidencyAcquireRequest,
+    ) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl ResidencyRoutesFleetInternal2 for Fleet {
     fn residency_acquisition_repository(
         &self,
         submitted: &RepositoryLocator,
@@ -77,82 +141,7 @@ impl Fleet {
         )
     }
 
-    pub async fn release_workspace_residencies(
-        &self,
-        orch: &crate::orchestrator::Orchestrator,
-        executor_id: &str,
-        generation: u64,
-    ) -> bool {
-        use cairn_common::executor_protocol::ResidencyFence;
-
-        let (selected, fences) = {
-            let connections = self.lock_connections();
-            let Some(entry) = connections
-                .get(executor_id)
-                .filter(|entry| entry.generation == generation)
-            else {
-                return false;
-            };
-            let fences: Vec<_> = entry
-                .occupancy()
-                .cells
-                .iter()
-                .filter_map(|cell| {
-                    let residency = cell.residency.as_ref()?;
-                    Some(ResidencyFence {
-                        holder: residency.holder.clone(),
-                        incarnation_id: residency.incarnation_id.clone(),
-                        cell_epoch: cell.cell_epoch,
-                    })
-                })
-                .collect();
-            (selected_executor(entry), fences)
-        };
-        let releases = fences.into_iter().map(|fence| {
-            self.dispatch_prepared_residency(
-                orch.residency_ports().as_ref(),
-                PreparedResidencyDispatch {
-                    selected: selected.clone(),
-                    executor_config: ResidencyRuntimeConfig::NotRequired,
-                    operation: ResidencyOperation::Release { fence },
-                    admission_request: None,
-                    object_request: None,
-                    object_plane: None,
-                },
-            )
-        });
-        futures_util::future::join_all(releases)
-            .await
-            .into_iter()
-            .all(|result| {
-                matches!(
-                    result,
-                    ResidencyResult::Released { .. }
-                        | ResidencyResult::Failed {
-                            kind: ResidencyFailureKind::NotFound,
-                            ..
-                        }
-                )
-            })
-    }
-
-    pub async fn operate_residency(
-        &self,
-        orch: &dyn ResidencyHost,
-        operation: ResidencyOperation,
-    ) -> ResidencyResult {
-        // WHY: boxed, because these futures are large and a caller awaiting this under
-        // `block_on` overflowed its stack at terminal start.
-        match operation {
-            ResidencyOperation::Acquire { request } => {
-                self.acquire_priced_home(orch, *request, HomePrices::default())
-                    .await
-            }
-            operation => Box::pin(self.operate_residency_rpc(orch, operation)).await,
-        }
-    }
-
-    pub(crate) async fn acquire_priced_home(
+    async fn acquire_priced_home(
         &self,
         orch: &dyn ResidencyHost,
         request: ResidencyAcquireRequest,
@@ -161,7 +150,7 @@ impl Fleet {
         Box::pin(self.acquire_residency(orch, request, prices)).await
     }
 
-    pub(super) async fn acquire_residency(
+    async fn acquire_residency(
         &self,
         orch: &dyn ResidencyHost,
         original: ResidencyAcquireRequest,
@@ -185,7 +174,7 @@ impl Fleet {
         }
     }
 
-    pub(super) async fn reattach_residency(
+    async fn reattach_residency(
         &self,
         orch: &dyn ResidencyHost,
         acquisition: ResidencyAcquireRequest,
@@ -238,7 +227,7 @@ impl Fleet {
         Reattached::RouteForgotten
     }
 
-    pub(super) async fn acquire_residency_attempt(
+    async fn acquire_residency_attempt(
         &self,
         orch: &dyn ResidencyHost,
         original: &ResidencyAcquireRequest,
@@ -269,9 +258,9 @@ impl Fleet {
                         format!(
                             "wait horizon elapsed while acquisition entry {entry_id} was {state:?}"
                         ),
-                        Some(self.runtime.wait_horizon_outcome(
+                        Some(self.as_ref().wait_horizon_outcome(
                             &prices.placement(original),
-                            &self.runtime.recorded_declines(&entry_id),
+                            &self.as_ref().recorded_declines(&entry_id),
                         )),
                     );
                 }
@@ -330,7 +319,7 @@ impl Fleet {
                     ResidencyFailureKind::Admission,
                     "execution environment acquisition wait horizon elapsed",
                     Some(
-                        self.runtime
+                        self.as_ref()
                             .wait_horizon_outcome(&prices.placement(original), &[]),
                     ),
                 );
@@ -401,8 +390,8 @@ impl Fleet {
             break (entry_id, entry_rx, placement, prepared);
         };
         let mut entry_guard = EntryDropGuard {
-            runtime: &self.runtime,
-            host: self,
+            runtime: self,
+            host: &FleetHooks(self),
             request_id: identity.0.clone(),
             attempt_id: identity.1.clone(),
             entry_id: entry_id.clone(),
@@ -411,10 +400,8 @@ impl Fleet {
             armed: true,
         };
         let plan: Option<Arc<ReservationPlan>> = None;
-        let _joined = assignments::JoinedDispatcher {
-            pool: self.clone(),
-            entry_id: entry_id.clone(),
-        };
+        let _joined =
+            cairn_fleet::placement_dispatch::JoinedDispatcher::new(self, entry_id.clone());
         let mut deliveries = None;
         'offer: loop {
             // WHY: an entry reaches here only after returning to the queue, so a grant to an
@@ -487,7 +474,7 @@ impl Fleet {
                             &placement,
                             &prepared.placement_policy,
                             Some(&entry_id),
-                            vec![self.runtime.unanswered_offer_rejection(
+                            vec![self.as_ref().unanswered_offer_rejection(
                                 &selected.executor_id,
                                 &entry_id,
                                 placement.wait_horizon_unix_ms,
@@ -541,7 +528,7 @@ impl Fleet {
                     "an idle execution environment left a drained machine and is acquired on another"
                 );
             }
-            let granted = match self.runtime.dispatch_acquisition(
+            let granted = match self.as_ref().dispatch_acquisition(
                 orch,
                 AcquisitionDispatch {
                     selected: &selected,
@@ -563,7 +550,7 @@ impl Fleet {
             shared_grant.delivered();
             entry_guard.granted_to = Some(selected.executor_id.clone());
             match self
-                .runtime
+                .as_ref()
                 .settle_acquisition(
                     orch,
                     granted,
@@ -599,7 +586,7 @@ impl Fleet {
         }
     }
 
-    pub(super) async fn operate_residency_rpc(
+    async fn operate_residency_rpc(
         &self,
         orch: &dyn ResidencyHost,
         mut operation: ResidencyOperation,
@@ -752,7 +739,7 @@ impl Fleet {
     }
 
     #[cfg(test)]
-    pub(crate) fn stage_link_absent(&self, executor_id: &str, ago_ms: u64) {
+    fn stage_link_absent(&self, executor_id: &str, ago_ms: u64) {
         self.link_absence_since.lock().unwrap().insert(
             executor_id.to_string(),
             link_clock::stamp_awake_ms_ago(ago_ms),
@@ -760,7 +747,7 @@ impl Fleet {
     }
 
     #[allow(clippy::result_large_err)]
-    pub(super) fn resolve_residency_acquire_route(
+    fn resolve_residency_acquire_route(
         &self,
         request: &mut ResidencyAcquireRequest,
     ) -> Result<Option<SelectedExecutor>, ResidencyResult> {
@@ -877,12 +864,8 @@ impl Fleet {
         Ok(Some(selected))
     }
 
-    pub fn update_alternative(&self, home: &str, request: &CellRequest) -> Option<String> {
-        self.machine_other_than(home, request.clone())
-    }
-
     #[allow(clippy::result_large_err)]
-    pub(super) fn evict_lost_environment(
+    fn evict_lost_environment(
         &self,
         holder: &ResidencyHolder,
         lost: &[(ResidencyRoute, Unanswered)],
@@ -1022,7 +1005,7 @@ impl Fleet {
         Ok(())
     }
 
-    pub(super) async fn refresh_project_setup(
+    async fn refresh_project_setup(
         &self,
         orch: &dyn ResidencyHost,
         acquisition: &ResidencyAcquireRequest,
@@ -1038,8 +1021,44 @@ impl Fleet {
                 .remove(&probe.project_id);
         }
     }
+}
 
-    pub fn home_unavailable_for_rejoin(
+pub trait ResidencyRoutesFleetExt {
+    fn operate_residency(
+        &self,
+        orch: &dyn ResidencyHost,
+        operation: ResidencyOperation,
+    ) -> impl std::future::Future<Output = ResidencyResult> + Send;
+    fn update_alternative(&self, home: &str, request: &CellRequest) -> Option<String>;
+    fn home_unavailable_for_rejoin(
+        &self,
+        holder: &ResidencyHolder,
+        job_id: &str,
+    ) -> Option<(String, String)>;
+}
+
+impl ResidencyRoutesFleetExt for Fleet {
+    async fn operate_residency(
+        &self,
+        orch: &dyn ResidencyHost,
+        operation: ResidencyOperation,
+    ) -> ResidencyResult {
+        // WHY: boxed, because these futures are large and a caller awaiting this under
+        // `block_on` overflowed its stack at terminal start.
+        match operation {
+            ResidencyOperation::Acquire { request } => {
+                self.acquire_priced_home(orch, *request, HomePrices::default())
+                    .await
+            }
+            operation => Box::pin(self.operate_residency_rpc(orch, operation)).await,
+        }
+    }
+
+    fn update_alternative(&self, home: &str, request: &CellRequest) -> Option<String> {
+        self.machine_other_than(home, request.clone())
+    }
+
+    fn home_unavailable_for_rejoin(
         &self,
         holder: &ResidencyHolder,
         job_id: &str,
@@ -1129,7 +1148,7 @@ fn colocated_acquisition_keeps_the_submitted_path_the_placement_rewrote() {
         placement.repository,
         RepositoryLocator::ManagedObjects { .. }
     ));
-    let fleet = Fleet::default();
+    let fleet = crate::fleet::open_test_fleet();
     let acquired = fleet.residency_acquisition_repository(&original.repository, true);
     assert_eq!(acquired, original.repository);
     assert!(matches!(acquired, RepositoryLocator::ColocatedPath { .. }));
@@ -1147,7 +1166,7 @@ fn contained_colocated_executor_acquires_managed_custody() {
     let original = super::testing::fleet_residency_request(ResidencyHolder::Job {
         job_id: "job".into(),
     });
-    let fleet = Fleet::default();
+    let fleet = crate::fleet::open_test_fleet();
     fleet.require_colocated_managed_custody();
     assert_eq!(
         fleet.residency_acquisition_repository(&original.repository, true),

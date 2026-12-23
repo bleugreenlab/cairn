@@ -31,8 +31,8 @@ impl PreparationRefusals {
         self.touched.clear();
     }
 
-    #[cfg(feature = "test-utils")]
-    pub fn attach_stopped_writer_for_test(&mut self) {
+    #[cfg(test)]
+    fn attach_stopped_writer_for_test(&mut self) {
         let (writer, writes) = mpsc::unbounded_channel();
         drop(writes);
         self.attach(writer);
@@ -490,7 +490,7 @@ use cairn_common::executor_protocol::{
     PlacementMobility, ProcessBatch, ProjectCapability, LOCAL_EXECUTOR_NAME,
 };
 use cairn_common::toolchain_requirements::project_placement_requirements;
-use cairn_config::fleet::{PlacementProfile, COLOCATED_EXECUTOR_ID};
+use cairn_config::fleet::{PlacementProfile, PlacementStance, COLOCATED_EXECUTOR_ID};
 use std::path::{Path, PathBuf};
 
 pub fn runs_in_live_checkout(repository: &RepositoryLocator) -> bool {
@@ -514,6 +514,29 @@ pub struct ActivePlacementPolicy {
 }
 
 impl ActivePlacementPolicy {
+    pub fn evidence(
+        &self,
+        request: &CellRequest,
+        changed_earliest_winner: bool,
+    ) -> cairn_common::executor_protocol::PlacementPolicyEvidence {
+        let stance = self.profile.stance(request.placement_work_class);
+        cairn_common::executor_protocol::PlacementPolicyEvidence {
+            profile_name: self.name.clone(),
+            work_class: request.placement_work_class,
+            stance: match stance {
+                PlacementStance::LocalFirst => "localFirst",
+                PlacementStance::RemoteFirst => "remoteFirst",
+                PlacementStance::RemoteOnly => "remoteOnly",
+                PlacementStance::Any => "any",
+            }
+            .to_string(),
+            max_preference_delay_seconds: self.profile.max_preference_delay_seconds,
+            changed_earliest_winner,
+            constrained_by_mobility: !request.placement_mobility.may_spill()
+                && !matches!(stance, PlacementStance::Any | PlacementStance::LocalFirst),
+        }
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     pub fn default_profile() -> Self {
         Self {
@@ -537,7 +560,7 @@ fn cell_build_service_env(
     host.build_service_client_env()
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     #[allow(clippy::result_large_err)]
     pub async fn prepare_request(
         &self,
@@ -935,7 +958,7 @@ pub fn preparation_environment_identity(entry: &ExecutorConnectionState) -> Stri
     environment_identity(entry, 0)
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn record_preparation_refusal(
         &self,
         executor_id: &str,
@@ -1025,7 +1048,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn attach_preparation_store(&self, db: Arc<cairn_core_base::storage::LocalDb>) {
         // WHY: The writer must not hold the fleet state that owns its sender.
         let connections = Arc::downgrade(&self.connections);
@@ -1133,7 +1156,7 @@ pub fn project_eligibility(
         .collect()
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn github_probe_repositories(&self, executor_id: &str) -> Vec<String> {
         let served = self
             .connections
@@ -1290,4 +1313,724 @@ pub fn native_process_batch(
         execution_residency,
         node_scratch: None,
     })
+}
+
+type SerializeProcessBatch<'a> = Box<
+    dyn FnOnce(
+            &[(String, String)],
+            String,
+            cairn_common::executor_protocol::ProcessSandboxMode,
+            Option<&dyn crate::host::DeclaredCheckPolicy>,
+            Option<cairn_common::executor_protocol::WorkloadEnvelope>,
+        ) -> Result<cairn_common::executor_protocol::ProcessBatch, String>
+        + Send
+        + 'a,
+>;
+
+type CompileClosures = for<'a> fn(
+    cairn_core_base::jj::JjEnv,
+    Option<&'a std::path::Path>,
+    &'a str,
+    &'a [cairn_common::executor_protocol::ProcessBatchItem],
+    &'a cairn_domain::NarrowMemoryClass,
+) -> futures_util::future::BoxFuture<
+    'a,
+    Vec<crate::check_declaration::CompileClosure>,
+>;
+
+pub struct ProcessBatchSubmission<'a> {
+    pub request: cairn_common::protocol::CallbackRequest,
+    pub run_context: Option<cairn_core_base::run_context::RunContext>,
+    pub tool_use_id: String,
+    pub output_owners: Vec<Option<cairn_uri::OutputOwner>>,
+    pub node_scratch: Option<cairn_common::executor_protocol::NodeScratchGrant>,
+    pub serialize: SerializeProcessBatch<'a>,
+    pub compile_closures: CompileClosures,
+}
+
+#[cfg(test)]
+mod preparation_policy_tests {
+    use super::*;
+    use crate::testing::{choose_executor, fleet_entry, targeted_request};
+    use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+    use std::collections::HashMap;
+
+    #[test]
+    fn population_policy_never_routes_runner_local_source_to_remote_executor() {
+        let connections = HashMap::from([
+            fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 1, &[]),
+            fleet_entry("remote", "linux", 0, &[]),
+        ]);
+        let mut request = targeted_request("linux");
+        request.executor.as_mut().unwrap().name = Some("remote".into());
+        let mut config = ExecutorConfig {
+            project_id: "p".into(),
+            project_key: "p".into(),
+            default_timeout_seconds: 5,
+            setup_commands: Vec::new(),
+            populate: Default::default(),
+            population_source_root: Some("/runner/checkout".into()),
+        };
+
+        config.populate.copy = vec![".env".into()];
+
+        assert!(require_colocated_population(&mut request, &config)
+            .unwrap_err()
+            .contains("local executor"));
+        assert_eq!(
+            choose_executor(&connections, &request)
+                .unwrap()
+                .unwrap()
+                .executor_id,
+            "remote"
+        );
+    }
+}
+
+#[cfg(test)]
+mod batch_preparation_tests {
+    use super::*;
+
+    fn cache_batch_item(env: Vec<(String, String)>) -> ProcessBatchItem {
+        ProcessBatchItem {
+            verdict_target: None,
+            files: Vec::new(),
+            stop_grace_ms: None,
+            stated_admission: None,
+            header: "item".into(),
+            stream_id: "stream:0".into(),
+            execution: ProcessBatchExecution::NativeShell,
+            program: String::new(),
+            args: vec!["cargo build".into()],
+            env,
+            stdin: None,
+            timeout_ms: 1_000,
+            command_resource_identity: None,
+            verdict_environment_names: Vec::new(),
+            silence_bound_ms: 0,
+            sandbox_mode: None,
+            environment: Default::default(),
+        }
+    }
+
+    #[test]
+    fn every_item_of_a_cell_batch_is_pointed_at_the_compile_cache() {
+        let injected = vec![("SCCACHE_SERVER_PORT".to_string(), "4227".to_string())];
+        let batch = with_cell_client_env(
+            ProcessBatch {
+                grant_widening: None,
+                preview: None,
+                files: Vec::new(),
+                runtime_packages: Vec::new(),
+                sequential: false,
+                stop_on_error: true,
+                sandbox_mode: ProcessSandboxMode::Unconfined,
+                timeout_bases: Vec::new(),
+                items: vec![
+                    cache_batch_item(Vec::new()),
+                    cache_batch_item(vec![(
+                        "SCCACHE_SERVER_PORT".to_string(),
+                        "4300".to_string(),
+                    )]),
+                ],
+                runner_context_id: None,
+                execution_residency: None,
+                containment: None,
+                node_scratch: None,
+            },
+            &injected,
+        );
+
+        assert_eq!(batch.items[0].env, injected);
+        assert_eq!(
+            batch.items[1].env,
+            vec![("SCCACHE_SERVER_PORT".to_string(), "4300".to_string())]
+        );
+    }
+
+    #[test]
+    fn batch_confinement_follows_the_fence_dial_on_every_repository_shape() {
+        use cairn_domain::Fence;
+        let live = RepositoryLocator::ExistingCheckout {
+            project_id: "p".into(),
+            repository_id: "p".into(),
+            absolute_path: "/live".into(),
+        };
+        let cell = RepositoryLocator::ColocatedPath {
+            project_id: "p".into(),
+            repository_id: "p".into(),
+            absolute_path: "/repo".into(),
+        };
+
+        for repository in [&live, &cell] {
+            assert_eq!(
+                crate::preparation::batch_sandbox_mode(Some(Fence::Allow), repository),
+                ProcessSandboxMode::CredentialFloor,
+                "allow means no fence profile, on every repository shape, and \
+                     never an agent batch that can read the operator credential"
+            );
+            assert_eq!(
+                crate::preparation::batch_sandbox_mode(None, repository),
+                ProcessSandboxMode::CredentialFloor,
+                "a batch with no run identity has no fence, but it is still agent work"
+            );
+        }
+
+        assert_eq!(
+            crate::preparation::batch_sandbox_mode(Some(Fence::Ask), &live),
+            ProcessSandboxMode::ReadOnlyCheckout
+        );
+        assert_eq!(
+            crate::preparation::batch_sandbox_mode(Some(Fence::Deny), &live),
+            ProcessSandboxMode::ReadOnlyCheckout
+        );
+        assert_eq!(
+            crate::preparation::batch_sandbox_mode(Some(Fence::Ask), &cell),
+            ProcessSandboxMode::Confined
+        );
+        assert_eq!(
+            crate::preparation::batch_sandbox_mode(Some(Fence::Deny), &cell),
+            ProcessSandboxMode::Confined
+        );
+    }
+}
+
+#[cfg(test)]
+mod checkout_preparation_tests {
+    use super::*;
+    use crate::connection::candidate_rejection;
+    use crate::eligibility::PlacementScope;
+    use crate::testing::{
+        advertising, fleet_entry, live_checkout, project_needs, spillable_request,
+        LINUX_PREREQUISITES, NOW, SETUP,
+    };
+    fn not_found(command: &str, program: &str) -> CellOutcome {
+        CellOutcome::Unavailable {
+            reason: CellUnavailableReason::PreparationCommandNotFound {
+                command: command.into(),
+                program: program.into(),
+                exit_code: 127,
+            },
+            diagnostic: format!(
+                "cell preparation command failed: {command}\n/bin/sh: 1: {program}: not found"
+            ),
+        }
+    }
+
+    fn probed(entry: &mut ExecutorConnectionState, bun_detected: bool) {
+        Arc::make_mut(&mut entry.advertisement)
+            .capabilities
+            .toolchain_detection = Some(cairn_common::executor_protocol::ToolchainDetection {
+            account: "dev".into(),
+            home: "/home/dev".into(),
+            probes: vec![cairn_common::executor_protocol::ToolchainProbe {
+                toolchain: "bun".into(),
+                command: "bun --version".into(),
+                detected: bun_detected,
+                resolved_path: bun_detected.then(|| "/home/dev/.bun/bin/bun".into()),
+                detail: if bun_detected {
+                    "1.2.3".into()
+                } else {
+                    "could not run: No such file or directory".into()
+                },
+                build_sha256: None,
+                ..Default::default()
+            }],
+        });
+        advertising(entry, if bun_detected { &["bun"] } else { &[] });
+    }
+
+    fn record_refusal(pool: &FleetRuntime<()>, id: &str) -> bool {
+        pool.record_preparation_refusal(id, "p", SETUP, "bun install", "bun", "bun: not found")
+    }
+
+    async fn flush_preparation_store(pool: &FleetRuntime<()>) -> Result<(), String> {
+        let barrier = pool.preparation_refusals.lock().unwrap().barrier()?;
+        match barrier {
+            Some(barrier) => barrier
+                .await
+                .map_err(|_| "the preparation refusal store's writer has stopped".to_string())?,
+            None => Ok(()),
+        }
+    }
+
+    #[test]
+    fn the_executors_page_reports_project_eligibility_as_placement_decides_it() {
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
+        advertising(&mut entry, &[]);
+        Arc::make_mut(&mut entry.advertisement)
+            .capabilities
+            .projects_served
+            .clear();
+        pool.connections.lock().insert(id, entry);
+        pool.known_project_requirements.lock().unwrap().extend([
+            ("p".to_string(), project_needs(&["bun"], &[])),
+            ("q".to_string(), project_needs(&[], &[])),
+        ]);
+        let inspection = pool.inspect_executors(NOW).remove(0);
+        assert_eq!(inspection.project_eligibility.len(), 2);
+        assert!(matches!(
+            inspection.project_eligibility[0].refusals.as_slice(),
+            [PlacementRejectionReason::PreparationToolchainMissing { .. }]
+        ));
+        assert!(inspection.project_eligibility[1].refusals.is_empty());
+    }
+
+    #[test]
+    fn the_page_and_placement_judge_a_setup_refusal_through_the_same_cases() {
+        let cases: [(&str, Option<&str>, bool, bool); 4] = [
+            ("matching identity", Some(SETUP), true, true),
+            ("different identity", Some("setup-changed"), true, false),
+            ("unknown identity", None, true, false),
+            ("no refusal", Some(SETUP), false, false),
+        ];
+        for (case, identity, recorded, applies) in cases {
+            let pool = FleetRuntime::<()>::default().open_admission_for_test();
+            let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
+            Arc::make_mut(&mut entry.advertisement)
+                .capabilities
+                .projects_served
+                .clear();
+            pool.connections.lock().insert(id.clone(), entry);
+            if recorded {
+                assert!(record_refusal(&pool, &id), "{case}");
+            }
+            let requirements = ProjectPlacementRequirements {
+                setup_identity: identity.unwrap_or_default().into(),
+                ..ProjectPlacementRequirements::default()
+            };
+            if identity.is_some() {
+                pool.known_project_requirements
+                    .lock()
+                    .unwrap()
+                    .insert("p".into(), requirements.clone());
+            }
+
+            let inspection = pool.inspect_executors(NOW).remove(0);
+            let page = inspection
+                .project_eligibility
+                .iter()
+                .find(|project| project.project_id == "p");
+            let page_refuses = page.is_some_and(|project| {
+                project.refusals.iter().any(|reason| {
+                    matches!(reason, PlacementRejectionReason::PreparationRefused { .. })
+                })
+            });
+            let mut request = spillable_request();
+            request.executor = None;
+            *request.project_requirements = requirements;
+            let connections = pool.connections.lock().clone();
+            let placement_refuses = matches!(
+                candidate_rejection(&connections[&id], PlacementScope::of(&request), NOW),
+                Some(PlacementRejectionReason::PreparationRefused { .. })
+            );
+            assert_eq!(
+                (page_refuses, placement_refuses),
+                (applies, applies),
+                "{case}: (page, placement)"
+            );
+            let shown_unapplied = page.is_some_and(|project| {
+                matches!(
+                    project.unapplied_refusals.as_slice(),
+                    [PlacementRejectionReason::PreparationRefused { .. }]
+                )
+            });
+            assert_eq!(shown_unapplied, recorded && !applies, "{case}: unapplied");
+        }
+    }
+
+    #[test]
+    fn preparation_wire_shapes_round_trip_and_default() {
+        let reason = CellUnavailableReason::PreparationCommandNotFound {
+            command: "bun install".into(),
+            program: "bun".into(),
+            exit_code: 127,
+        };
+        let encoded = serde_json::to_string(&reason).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CellUnavailableReason>(&encoded).unwrap(),
+            reason
+        );
+        let request = spillable_request();
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert!(encoded.get("projectRequirements").is_none());
+        let decoded: CellRequest = serde_json::from_value(encoded).unwrap();
+        assert!(decoded.project_requirements.is_empty());
+        let mut needing = request;
+        needing.project_requirements = project_needs(&["bun"], &[LINUX_PREREQUISITES]).into();
+        let decoded: CellRequest =
+            serde_json::from_value(serde_json::to_value(&needing).unwrap()).unwrap();
+        assert_eq!(decoded.project_requirements, needing.project_requirements);
+    }
+
+    #[test]
+    fn a_preparation_refusal_excludes_the_machine_for_its_project_and_setup_only() {
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
+        Arc::make_mut(&mut entry.advertisement)
+            .capabilities
+            .projects_served
+            .clear();
+        pool.connections.lock().insert(id, entry);
+        let outcome = pool.note_preparation_refusal(
+            not_found("bun install --frozen-lockfile", "bun"),
+            "bgsrv-ub2",
+            "p",
+            SETUP,
+            true,
+        );
+        let CellOutcome::Unavailable { diagnostic, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(diagnostic.starts_with("on bgsrv-ub2:"), "{diagnostic}");
+
+        let connections = pool.connections.lock().clone();
+        let entry = &connections["bgsrv-ub2"];
+        let verdict =
+            |request: &CellRequest| candidate_rejection(entry, PlacementScope::of(request), NOW);
+        let mut for_p = spillable_request();
+        for_p.executor = None;
+        for_p.project_requirements = project_needs(&[], &[]).into();
+        assert!(matches!(
+            verdict(&for_p),
+            Some(PlacementRejectionReason::PreparationRefused { ref program, .. }) if program == "bun"
+        ));
+        let mut for_q = for_p.clone();
+        for_q.project_id = "q".into();
+        assert_eq!(verdict(&for_q), None);
+        let mut live = for_p.clone();
+        live.repository = live_checkout();
+        *live.project_requirements = Default::default();
+        assert!(!verdict(&live).is_some_and(|reason| is_preparation_rejection(&reason)));
+        let mut changed = for_p.clone();
+        changed.project_requirements.setup_identity = "setup-changed".into();
+        assert_eq!(verdict(&changed), None);
+
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        pool.connections
+            .lock()
+            .extend([fleet_entry("bbs", "linux", 0, &[])]);
+        pool.note_preparation_refusal(
+            CellOutcome::Unavailable {
+                reason: CellUnavailableReason::Preparation,
+                diagnostic: "lockfile had changes, but lockfile is frozen".into(),
+            },
+            "bbs",
+            "p",
+            SETUP,
+            false,
+        );
+        assert!(pool.connections.lock()["bbs"]
+            .preparation_refusals
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn preparation_stamps_declared_and_learned_capabilities_on_every_checkout() {
+        let project = tempfile::tempdir().unwrap();
+        let path = project.path().to_str().unwrap();
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        let mut managed = spillable_request();
+        pool.stamp_project_requirements(&mut managed, &[], &[], path);
+        assert!(managed.project_requirements.capabilities.is_empty());
+
+        pool.stamp_project_requirements(
+            &mut managed,
+            &[],
+            &[ProjectCapability::GithubCredential],
+            path,
+        );
+        assert_eq!(
+            managed.project_requirements.capabilities,
+            [ProjectCapability::GithubCredential],
+            "declared"
+        );
+
+        pool.learn_project_requirement(
+            &managed.project_id.clone(),
+            ProjectCapability::GithubCredential,
+            Some("https://github.com/bleugreen/tm-cards".into()),
+            "bginf-sp1",
+            "96e4e69d",
+        )
+        .await;
+        let mut live = spillable_request();
+        live.repository = live_checkout();
+        pool.stamp_project_requirements(&mut live, &[], &[], path);
+        assert_eq!(
+            live.project_requirements.capabilities,
+            [ProjectCapability::GithubCredential],
+            "learned, on a live checkout"
+        );
+        pool.stamp_project_requirements(
+            &mut managed,
+            &[],
+            &[ProjectCapability::GithubCredential],
+            path,
+        );
+        assert_eq!(
+            managed.project_requirements.capabilities,
+            [ProjectCapability::GithubCredential],
+            "declared and learned, once"
+        );
+        assert_eq!(
+            github_probe_repositories(&pool.learned_project_requirements(), &[]),
+            ["https://github.com/bleugreen/tm-cards"],
+            "the learned repository is what the probe checks"
+        );
+        assert!(
+            github_probe_repositories(&pool.learned_project_requirements(), &["other".into()])
+                .is_empty(),
+            "a machine that does not serve the project probes nothing for it"
+        );
+    }
+
+    #[test]
+    fn a_live_checkout_is_not_held_to_what_setup_needs() {
+        let (_, mut bare) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
+        advertising(&mut bare, &[]);
+        let mut managed = spillable_request();
+        managed.executor = None;
+        managed.project_requirements = project_needs(&["bun"], &[]).into();
+        assert!(matches!(
+            candidate_rejection(&bare, PlacementScope::of(&managed), NOW),
+            Some(PlacementRejectionReason::PreparationToolchainMissing { .. })
+        ));
+        let mut live = managed.clone();
+        live.repository = live_checkout();
+        *live.project_requirements = Default::default();
+        assert!(!matches!(
+            candidate_rejection(&bare, PlacementScope::of(&live), NOW),
+            Some(
+                PlacementRejectionReason::PreparationToolchainMissing { .. }
+                    | PlacementRejectionReason::PreparationRefused { .. }
+            )
+        ));
+        assert!(!runs_project_setup(&live_checkout()));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_lasts_until_the_machines_evidence_changes_or_it_is_repaired() {
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
+        probed(&mut entry, false);
+        let reconnect = entry.clone();
+        pool.connections.lock().insert(id.clone(), entry);
+        assert!(record_refusal(&pool, &id));
+
+        let mut same = reconnect.clone();
+        assert!(stamp_preparation_refusals(
+            &mut pool.preparation_refusals.lock().unwrap(),
+            &mut same
+        )
+        .is_empty());
+        assert!(same.preparation_refusals.contains_key("p"));
+
+        let mut repaired_by_install = reconnect.clone();
+        probed(&mut repaired_by_install, true);
+        assert_eq!(
+            stamp_preparation_refusals(
+                &mut pool.preparation_refusals.lock().unwrap(),
+                &mut repaired_by_install
+            ),
+            vec!["p".to_string()]
+        );
+        assert!(repaired_by_install.preparation_refusals.is_empty());
+        assert!(pool.preparation_refusals.lock().unwrap().held[&id].is_empty());
+
+        assert!(record_refusal(&pool, &id));
+        pool.clear_preparation_refusals(&id).await.unwrap();
+        assert!(pool.connections.lock()[&id].preparation_refusals.is_empty());
+        let mut after_repair = reconnect;
+        stamp_preparation_refusals(
+            &mut pool.preparation_refusals.lock().unwrap(),
+            &mut after_repair,
+        );
+        assert!(after_repair.preparation_refusals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refusals_are_durable_across_a_runner_restart() {
+        let db = Arc::new(
+            cairn_core_base::storage::migrated_test_db("fleet-preparation-refusals.db").await,
+        );
+        let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
+        probed(&mut entry, false);
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        pool.connections.lock().insert(id.clone(), entry.clone());
+        pool.attach_preparation_store(db.clone());
+        assert!(record_refusal(&pool, &id));
+        flush_preparation_store(&pool).await.unwrap();
+
+        let restarted = FleetRuntime::<()>::default().open_admission_for_test();
+        restarted.connections.lock().insert(id.clone(), entry);
+        restarted.attach_preparation_store(db);
+        flush_preparation_store(&restarted).await.unwrap();
+        let refusal = &restarted.connections.lock()[&id].preparation_refusals["p"];
+        assert_eq!(
+            (refusal.program.as_str(), refusal.setup_identity.as_str()),
+            ("bun", SETUP)
+        );
+    }
+
+    #[test]
+    fn a_changed_setup_forgets_the_refusals_recorded_under_the_old_one() {
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        pool.connections.lock().extend([
+            fleet_entry("bgsrv-ub2", "linux", 0, &[]),
+            fleet_entry("bbs", "linux", 0, &[]),
+        ]);
+        for id in ["bgsrv-ub2", "bbs"] {
+            assert!(record_refusal(&pool, id));
+        }
+        pool.forget_superseded_setup_refusals("p", SETUP);
+        assert_eq!(
+            pool.preparation_refusals.lock().unwrap().held["bbs"].len(),
+            1
+        );
+
+        pool.forget_superseded_setup_refusals("p", "setup-changed");
+        for id in ["bgsrv-ub2", "bbs"] {
+            assert!(pool.preparation_refusals.lock().unwrap().held[id].is_empty());
+            assert!(pool.connections.lock()[id].preparation_refusals.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repair_is_never_overtaken_by_an_older_recording_or_by_hydration() {
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("preparation-ordering.db").await);
+        let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
+        probed(&mut entry, false);
+
+        // WHY: no await separates record and repair, so the recording's write
+        // is still queued.
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        pool.connections.lock().insert(id.clone(), entry.clone());
+        pool.attach_preparation_store(db.clone());
+        assert!(record_refusal(&pool, &id));
+        pool.clear_preparation_refusals(&id).await.unwrap();
+        assert!(load_all(&db).await.unwrap().is_empty());
+
+        let restarted = FleetRuntime::<()>::default().open_admission_for_test();
+        restarted
+            .connections
+            .lock()
+            .insert(id.clone(), entry.clone());
+        restarted.attach_preparation_store(db.clone());
+        flush_preparation_store(&restarted).await.unwrap();
+        assert!(restarted.connections.lock()[&id]
+            .preparation_refusals
+            .is_empty());
+
+        record(
+            &db,
+            &id,
+            &PreparationRefusal {
+                project_id: "p".into(),
+                environment_identity: preparation_environment_identity(&entry),
+                setup_identity: SETUP.into(),
+                command: "bun install".into(),
+                program: "bun".into(),
+                diagnostic: "bun: not found".into(),
+                recorded_at_unix_ms: NOW,
+            },
+        )
+        .await
+        .unwrap();
+        let racing = FleetRuntime::<()>::default().open_admission_for_test();
+        racing.connections.lock().insert(id.clone(), entry);
+        racing.attach_preparation_store(db.clone());
+        racing.clear_preparation_refusals(&id).await.unwrap();
+        assert!(racing
+            .preparation_refusals
+            .lock()
+            .unwrap()
+            .held
+            .get(&id)
+            .is_none_or(HashMap::is_empty));
+        assert!(racing.connections.lock()[&id]
+            .preparation_refusals
+            .is_empty());
+        assert!(load_all(&db).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_recording_racing_a_repair_never_leaves_a_stale_connection_copy() {
+        for _ in 0..200 {
+            let pool = Arc::new(FleetRuntime::<()>::default().open_admission_for_test());
+            pool.connections
+                .lock()
+                .extend([fleet_entry("bgsrv-ub2", "linux", 0, &[])]);
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let recorder = {
+                let (pool, start) = (pool.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    record_refusal(&pool, "bgsrv-ub2");
+                })
+            };
+            let repairer = {
+                let (pool, start) = (pool.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(pool.clear_preparation_refusals("bgsrv-ub2"))
+                        .unwrap();
+                })
+            };
+            recorder.join().unwrap();
+            repairer.join().unwrap();
+            let held = pool
+                .preparation_refusals
+                .lock()
+                .unwrap()
+                .held
+                .get("bgsrv-ub2")
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(
+                pool.connections.lock()["bgsrv-ub2"].preparation_refusals,
+                held
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repair_that_is_not_durable_fails() {
+        let db = Arc::new(
+            cairn_core_base::storage::migrated_test_db("preparation-repair-failure.db").await,
+        );
+        let pool = FleetRuntime::<()>::default().open_admission_for_test();
+        pool.connections
+            .lock()
+            .extend([fleet_entry("bgsrv-ub2", "linux", 0, &[])]);
+        pool.attach_preparation_store(db.clone());
+        flush_preparation_store(&pool).await.unwrap();
+        db.execute_batch("DROP TABLE executor_preparation_refusals")
+            .await
+            .unwrap();
+        assert!(record_refusal(&pool, "bgsrv-ub2"));
+        pool.clear_preparation_refusals("bgsrv-ub2")
+            .await
+            .unwrap_err();
+
+        let stopped = FleetRuntime::<()>::default().open_admission_for_test();
+        stopped
+            .connections
+            .lock()
+            .extend([fleet_entry("bgsrv-ub2", "linux", 0, &[])]);
+        stopped
+            .preparation_refusals
+            .lock()
+            .unwrap()
+            .attach_stopped_writer_for_test();
+        stopped
+            .clear_preparation_refusals("bgsrv-ub2")
+            .await
+            .unwrap_err();
+    }
 }

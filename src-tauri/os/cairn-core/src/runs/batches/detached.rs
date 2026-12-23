@@ -1,3 +1,6 @@
+use crate::fleet::DispatchFleetInternal as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::TestingFleetExt as _;
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;

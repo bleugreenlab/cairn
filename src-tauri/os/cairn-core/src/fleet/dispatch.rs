@@ -1,27 +1,23 @@
-use super::node_scratch::NodeScratchEvent;
 use super::purpose::{PurposeAdmissionGuard, PurposeGate};
-#[cfg(test)]
-use super::ResultAckProbe;
 use super::{
     assignments, check_index_from_stream_id, output_guard, purpose, queue,
-    register_manual_check_publications, CheckDispatch, CoalescedCellOutcome, CoalescedDelivery,
-    CoalescedSubscriber, CoalescedWaitError, DeferredResultAck, Fleet, InFlightExecution,
-    LeaderSettlement, PureVerdictBatchItem, RequestIdentity,
+    register_manual_check_publications, CoalescedDelivery, CoalescedSubscriber, CoalescedWaitError,
+    DeferredResultAck, Fleet, PureVerdictBatchItem, RequestIdentity,
 };
-use crate::runs::batches::types::{ResolvedRunBatch, RunSpec};
+use crate::fleet::*;
 use cairn_common::executor_protocol::{
-    CellOutcome, CellRequest, CellUnavailableReason, ExecutorMessage, ExecutorSubstrateEvidence,
-    ExecutorSubstrateState, FleetSnapshot, MutationPolicy, PlacementWorkClass, ProcessBatch,
-    ProcessBatchExecution, ProcessBatchItem, ProcessSandboxMode, RunnerCallback,
-    RunnerCallbackResult,
+    CellOutcome, CellRequest, CellUnavailableReason, ExecutorMessage, MutationPolicy,
+    PlacementWorkClass, ProcessBatch, ProcessBatchItem, ProcessSandboxMode,
 };
 use cairn_domain::CheckResultIdentity;
-use cairn_fleet::callback_sink::CallbackSink;
 use cairn_fleet::callback_sink::{RunnerCallbackContext, RunnerContextEntry};
 use cairn_fleet::check_declaration::{
     check_batch_containment, check_process_batch, verdict_process_batch,
 };
-use cairn_fleet::coalescing::{check_subscriber, restamp_outcome, CoalescingKey, PlacementDemand};
+use cairn_fleet::coalescing::{
+    check_subscriber, CoalescedLeaderCompletionGuard, CoalescedSubscriberDropGuard, CoalescingKey,
+    Detachment, LeaderSettlement, PlacementDemand,
+};
 use cairn_fleet::execution_lifetime::{CancelCause, CellAccount, UnboundResult};
 use cairn_fleet::execution_lifetime::{
     CommandExecutionObserver, CommandGrantObserver, GrantRecord, LeftRunningAttempt,
@@ -29,110 +25,12 @@ use cairn_fleet::execution_lifetime::{
 use cairn_fleet::host::{DeclaredCheckPolicy, FleetHost, GrantBinding};
 use cairn_fleet::placement_record::executor_unavailable;
 use cairn_fleet::placement_state::CheckDispatchPhase;
+use cairn_fleet::preparation::ProcessBatchSubmission;
 use cairn_fleet::preparation::{batch_sandbox_mode, runs_in_live_checkout, PreparedExecution};
 use cairn_fleet::unix_time_ms;
 use cairn_platform::stack::off_frame;
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::sync::oneshot;
-
-pub(super) struct CoalescedLeaderCompletionGuard {
-    pub(super) pool: Fleet,
-    pub(super) leader: RequestIdentity,
-    pub(super) work_class: PlacementWorkClass,
-    pub(super) keys: Vec<CoalescingKey>,
-    pub(super) runner_context_id: Option<String>,
-    pub(super) armed: bool,
-}
-
-impl CoalescedLeaderCompletionGuard {
-    pub(super) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-use cairn_fleet::callback_sink::lock_through_poison;
-
-pub(super) fn unfinished_leader_line(
-    leader: &RequestIdentity,
-    work_class: PlacementWorkClass,
-    machine: Option<&str>,
-    panicking: bool,
-) -> String {
-    let ending = if panicking {
-        "its task panicked; the panic is logged just before this line"
-    } else {
-        "its task was dropped unfinished, as a runtime shutting down drops the tasks on it"
-    };
-    let machine = machine.map_or_else(
-        || "no machine reported running it".to_string(),
-        |machine| format!("last reported running on {machine}"),
-    );
-    format!(
-        "coalesced {} leader {leader:?} ended without publishing a terminal outcome: {ending}; \
-         {machine}; its subscribers are told it vanished",
-        work_class.as_str()
-    )
-}
-
-impl Drop for CoalescedLeaderCompletionGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        lock_through_poison(&self.pool.cancelled_leaders).remove(&self.leader);
-        lock_through_poison(&self.pool.coalesced_leaders).remove(&self.leader);
-        lock_through_poison(&self.pool.preparing_leaders).remove(&self.leader);
-        if let Some(id) = &self.runner_context_id {
-            self.pool.end_runner_context(id);
-        }
-        let machine = self
-            .pool
-            .queue
-            .binding_of(&self.leader)
-            .and_then(|(executor_id, _)| self.pool.executor_public_name(&executor_id))
-            .or_else(|| self.pool.machine_last_running(&self.leader));
-        log::error!(
-            "{}",
-            unfinished_leader_line(
-                &self.leader,
-                self.work_class,
-                machine.as_deref(),
-                std::thread::panicking(),
-            )
-        );
-        if lock_through_poison(&self.pool.purposes).end_unconfirmed(
-            &self.leader,
-            purpose::UnconfirmedReason::LeaderVanished,
-            unix_time_ms(),
-        ) {
-            self.pool.purpose_quiesced.notify_waiters();
-        }
-        let settlement = if !std::thread::panicking() {
-            self.pool
-                .left_running_attempt(&self.leader)
-                .map(|left_running| LeaderSettlement::Settled {
-                    outcome: self.pool.stopped_outcome(
-                        left_running.stopped_at_ms,
-                        &self.leader,
-                        Some(&left_running.executor_id),
-                    ),
-                    account: CellAccount {
-                        left_running: Some(left_running),
-                        ..CellAccount::default()
-                    },
-                })
-                .unwrap_or(LeaderSettlement::Vanished)
-        } else {
-            LeaderSettlement::Vanished
-        };
-        for key in &self.keys {
-            self.pool
-                .complete_coalesced_for_leader(key, settlement.clone());
-        }
-    }
-}
 
 pub(super) fn scrub_cell_outcome(outcome: &mut CellOutcome) {
     use crate::security::{Crossing, DetectionReport, Sanitizer};
@@ -160,67 +58,11 @@ pub(super) fn scrub_cell_outcome(outcome: &mut CellOutcome) {
 
 use cairn_fleet::execution_lifetime::LeaderPreparation;
 
-pub(super) struct CoalescedSubscriberDropGuard {
-    pub(super) pool: Fleet,
-    pub(super) identity: RequestIdentity,
-    pub(super) armed: bool,
-}
-
-impl CoalescedSubscriberDropGuard {
-    pub(super) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CoalescedSubscriberDropGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.pool.detach_coalesced_subscriber(&self.identity, None);
-        }
-    }
-}
-
-pub(super) enum Detachment {
-    Retired { leader: RequestIdentity },
-    Released { remaining: usize },
-    Unknown,
-}
-
-struct QueuedCheckWithdrawal<'a> {
-    fleet: &'a Fleet,
-    entry_id: queue::EntryId,
-}
-
-impl Drop for QueuedCheckWithdrawal<'_> {
-    fn drop(&mut self) {
-        if let Some((executor, generation, verdict)) = self
-            .fleet
-            .queue
-            .finish_queued_withdrawal(&self.entry_id, unix_time_ms())
-        {
-            self.fleet
-                .answer_claim(&self.entry_id, &executor, generation, verdict);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase", tag = "outcome")]
-pub enum CancelOutcome {
-    Stopping,
-    Released { remaining: usize },
-    Unknown,
-}
-
 use cairn_fleet::execution_lifetime::WithdrawalHost;
 
-pub(super) type EntryDropGuard<'a> = cairn_fleet::execution_lifetime::EntryDropGuard<
-    'a,
-    { cfg!(test) },
-    super::assignments::SnapshotHook,
->;
+pub(super) type EntryDropGuard<'a> = cairn_fleet::execution_lifetime::EntryDropGuard<'a, ()>;
 
-impl WithdrawalHost for Fleet {
+impl WithdrawalHost for FleetHooks<'_> {
     fn keeps_withdrawn_attempt(
         &self,
         identity: &RequestIdentity,
@@ -244,421 +86,72 @@ impl WithdrawalHost for Fleet {
     }
 }
 
-pub(crate) type RunBatchHold =
-    cairn_fleet::execution_lifetime::RunBatchHold<{ cfg!(test) }, super::assignments::SnapshotHook>;
+pub(crate) type RunBatchHold = cairn_fleet::execution_lifetime::RunBatchHold<()>;
 
-impl Fleet {
-    pub(crate) fn hold_run_batch(&self, request_id: &str) -> RunBatchHold {
-        self.runtime.hold_run_batch(request_id)
-    }
-
-    pub fn handle_executor_message(
+pub(crate) trait DispatchFleetInternal {
+    fn hold_run_batch(&self, request_id: &str) -> RunBatchHold;
+    fn spawn_leader(&self, leader: impl std::future::Future<Output = ()> + Send + 'static);
+    #[allow(clippy::result_large_err)]
+    fn submit_pure_verdict(
         &self,
-        executor_id: &str,
-        generation: u64,
-        message: ExecutorMessage,
-    ) -> bool {
-        if !matches!(message, ExecutorMessage::Result { .. })
-            && self
-                .lock_connections()
-                .get(executor_id)
-                .is_none_or(|entry| entry.generation != generation)
-        {
-            return false;
-        }
-        match message {
-            ExecutorMessage::Result {
-                request_id,
-                attempt_id,
-                outcome,
-            } => {
-                if cairn_fleet::execution_lifetime::outcome_matches(
-                    &outcome,
-                    &request_id,
-                    &attempt_id,
-                ) {
-                    self.confirm_merge_queue_attempt(
-                        &(request_id.clone(), attempt_id.clone()),
-                        Some(executor_id),
-                    );
-                }
-                self.runtime.receive_execution_result(
-                    self,
-                    executor_id,
-                    generation,
-                    request_id,
-                    attempt_id,
-                    outcome,
-                )
-            }
-            ExecutorMessage::ResidentProcessEvent { event } => {
-                if self.resident_event_is_current(executor_id, generation, &event) {
-                    self.end_relay_of_exited_process(executor_id, &event);
-                    for event in self.settle_resident_event(executor_id, event) {
-                        self.publish_resident_process_event(event);
-                    }
-                }
-                false
-            }
-            ExecutorMessage::SnapshotResponse { .. } => false,
-            ExecutorMessage::HealthUpdated { health } => {
-                self.apply_executor_health(executor_id, generation, health);
-                false
-            }
-            ExecutorMessage::SnapshotUpdated { snapshot, health } => {
-                self.apply_executor_snapshot(executor_id, generation, snapshot, health)
-            }
-            ExecutorMessage::WorkPolicyApplied {
-                generation: reported,
-                revision,
-                status,
-            } => {
-                let accepted = generation == reported
-                    && self
-                        .lock_connections()
-                        .get_mut(executor_id)
-                        .filter(|entry| entry.generation == generation)
-                        .and_then(|entry| entry.work_policy.as_mut())
-                        .is_some_and(|policy| policy.acknowledge(revision, status));
-                if accepted {
-                    self.runtime.connection_ready.notify_waiters();
-                    self.machine_facts_posted(executor_id);
-                }
-                accepted
-            }
-            ExecutorMessage::Heartbeat {
-                advertisement,
-                health,
-                last_update,
-                machine,
-            } => {
-                // WHY: the report is paced off the executor's own beat rather than a runner-side
-                // timer, so both sides size the reap window from one constant.
-                self.report_waiting_requests(executor_id, generation);
-                self.update_advertisement_and_health(
-                    executor_id,
-                    generation,
-                    advertisement,
-                    health,
-                    last_update,
-                    machine,
-                )
-            }
-            ExecutorMessage::AdvertisementUpdated { advertisement } => {
-                self.update_advertisement(executor_id, generation, advertisement)
-            }
-            ExecutorMessage::WarmRootsChanged { revision, change } => {
-                self.apply_warm_roots(executor_id, generation, revision, change);
-                false
-            }
-            ExecutorMessage::MachineSampled { sample } => {
-                self.record_machine_sample(executor_id, generation, sample);
-                false
-            }
-            ExecutorMessage::Room { seq, room } => {
-                self.record_room(executor_id, generation, seq, room);
-                false
-            }
-            ExecutorMessage::InfrastructureDiagnostic { diagnostic } => {
-                self.fail_for_executor(executor_id, &diagnostic);
-                false
-            }
-            ExecutorMessage::ExactScratchProbeResult {
-                correlation_id,
-                scratch_id,
-                result,
-            } => {
-                let mut pending = self.pending_exact_scratch.lock().unwrap();
-                if pending.get(&correlation_id).is_some_and(|probe| {
-                    probe.executor_id == executor_id
-                        && probe.generation == generation
-                        && probe.scratch_id == scratch_id
-                }) {
-                    if let Some(probe) = pending.remove(&correlation_id) {
-                        let _ = probe.waiter.send(result);
-                    }
-                }
-                false
-            }
-            ExecutorMessage::NodeScratchDeleted { scratch_id } => {
-                self.emit_node_scratch_event(NodeScratchEvent::Deleted {
-                    executor_id: executor_id.to_owned(),
-                    scratch_id,
-                });
-                false
-            }
-            other => self.runtime.handle_execution_response(
-                executor_id,
-                generation,
-                other,
-                |machines| self.note_dispatch_room_refusals(machines),
-                |executor_id| self.machine_facts_posted(executor_id),
-            ),
-        }
-    }
-
-    fn durable_waiting_request_ids(&self, executor_id: &str) -> Vec<String> {
-        let mut ids = self.operator_act_request_ids(executor_id);
-        ids.extend(
-            self.check_claims_for_machine(executor_id)
-                .into_iter()
-                .map(|(key, _)| key.0),
-        );
-        ids
-    }
-
-    #[cfg(test)]
-    pub(super) fn waiting_request_ids(&self, executor_id: &str, generation: u64) -> Vec<String> {
-        self.runtime
-            .waiting_request_ids(executor_id, generation, || {
-                self.durable_waiting_request_ids(executor_id)
-            })
-    }
-
-    pub(super) fn report_waiting_requests(&self, executor_id: &str, generation: u64) {
-        self.runtime
-            .report_waiting_requests(executor_id, generation, || {
-                self.durable_waiting_request_ids(executor_id)
-            });
-    }
-
-    pub(super) fn coalesced_leader(&self, identity: &RequestIdentity) -> Option<RequestIdentity> {
-        self.in_flight.lock().unwrap().leader_of(identity)
-    }
-
-    pub(crate) fn check_dispatch_phase(
+        orch: &dyn FleetHost,
+        result_identity: CheckResultIdentity,
+        request: CellRequest,
+    ) -> impl std::future::Future<Output = CoalescedDelivery> + Send;
+    #[allow(clippy::result_large_err)]
+    fn submit_pure_verdict_check(
         &self,
-        subscriber: &RequestIdentity,
-    ) -> Option<CheckDispatch> {
-        let leader = self.coalesced_leader(subscriber)?;
-        let own = cairn_fleet::coalescing::check_subscriber_origin(&subscriber.0)
-            .is_some_and(|request_id| request_id == leader.0);
-        let (phase, owner) = self.request_dispatch_state(&leader)?;
-        Some(CheckDispatch {
-            phase,
-            joined: (!own).then(|| owner.unwrap_or_else(|| "another request".to_string())),
-        })
-    }
-
-    pub(crate) fn request_dispatch_phase(
+        orch: &dyn FleetHost,
+        request: CellRequest,
+        item: PureVerdictBatchItem,
+        run_context: Option<cairn_core_base::run_context::RunContext>,
+        check_status_board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
+        seat: super::seat::CheckSeat,
+    ) -> impl std::future::Future<Output = CoalescedDelivery> + Send;
+    fn submit_write_check_batch(
         &self,
-        identity: &RequestIdentity,
-    ) -> Option<CheckDispatchPhase> {
-        self.request_dispatch_state(identity)
-            .map(|(phase, _)| phase)
-    }
-
-    pub fn queued_request_account(&self, request_id: &str) -> Option<CheckDispatchPhase> {
-        let identity = self.queue.attempt_identity_of(request_id)?;
-        match self.request_dispatch_phase(&identity)? {
-            phase @ CheckDispatchPhase::Placing { .. } => Some(phase),
-            _ => None,
-        }
-    }
-
-    fn request_dispatch_state(
+        orch: &dyn FleetHost,
+        request: CellRequest,
+        items: Vec<ProcessBatchItem>,
+        run_context: Option<cairn_core_base::run_context::RunContext>,
+        check_status_board: Option<Arc<dyn cairn_fleet::CheckProgress>>,
+        regeneration: Option<&purpose::RegenerationLease>,
+    ) -> impl std::future::Future<Output = ExecutedRequest> + Send;
+    fn submit_execution(
         &self,
-        identity: &RequestIdentity,
-    ) -> Option<(CheckDispatchPhase, Option<String>)> {
-        self.runtime
-            .request_dispatch_state(identity, || self.cadence_precedence())
-    }
-
-    pub(super) fn leader_substrate_hold(
+        orch: &dyn FleetHost,
+        request: CellRequest,
+        batch: Option<ProcessBatch>,
+    ) -> impl std::future::Future<Output = CellOutcome> + Send;
+    const UNSEALED_WORKSPACE_CHECK: &'static str;
+    fn execute_prepared(
         &self,
-        identity: &RequestIdentity,
-    ) -> Option<ExecutorSubstrateEvidence> {
-        self.runtime
-            .leader_substrate_hold(&self.coalesced_leader(identity)?)
-    }
-
-    pub(super) fn leader_deadline_evidence(
+        orch: &dyn FleetHost,
+        request: CellRequest,
+        batch: Option<ProcessBatch>,
+        prepared: PreparedExecution,
+    ) -> impl std::future::Future<Output = CellOutcome> + Send;
+    fn execute_prepared_accounted(
         &self,
-        identity: &RequestIdentity,
-    ) -> ExecutorSubstrateEvidence {
-        self.runtime
-            .leader_deadline_evidence(self.coalesced_leader(identity).as_ref())
-    }
-
-    pub fn is_request_in_flight(&self, request_id: &str) -> bool {
-        self.in_flight
-            .lock()
-            .unwrap()
-            .subscriber_keys
-            .keys()
-            .any(|(id, _)| id == request_id)
-    }
-
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn was_retired_for_test(&self, request_id: &str) -> bool {
-        self.cancelled_leaders
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(id, _)| id == request_id)
-    }
-
-    fn answer_claim(
-        &self,
-        entry_id: &str,
-        executor_id: &str,
-        generation: u64,
-        verdict: queue::ClaimVerdict,
-    ) {
-        self.runtime
-            .answer_claim(entry_id, executor_id, generation, verdict, |machines| {
-                self.note_dispatch_room_refusals(machines)
-            });
-    }
-    pub(crate) async fn withdraw_queued_check_request(
-        &self,
-        row_id: &str,
-        persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
-    ) -> Result<bool, String> {
-        let fleet = self.clone();
-        let row_id = row_id.to_string();
-        let (send, receive) = oneshot::channel();
-        self.spawn_leader(async move {
-            let result = fleet.withdraw_queued_check_consumer(row_id, persist).await;
-            let _ = send.send(result);
-        });
-        receive
-            .await
-            .map_err(|_| "fleet queued check withdrawal ended without a decision".to_string())?
-    }
-
-    async fn withdraw_queued_check_consumer(
-        &self,
-        row_id: String,
-        persist: impl std::future::Future<Output = Result<bool, String>>,
-    ) -> Result<bool, String> {
-        let gate = self.check_adoptions.lock().unwrap().mutation.clone();
-        let _adoption = gate.lock().await;
-        let (subscriber, leader, reservation) = {
-            let subscribers = self.requested_subscribers(&row_id);
-            let registry = self.in_flight.lock().unwrap();
-            let mut candidates = subscribers.iter().filter_map(|subscriber| {
-                let key = registry.subscriber_keys.get(subscriber)?;
-                Some((subscriber, key))
-            });
-            let Some((subscriber, key)) = candidates.next() else {
-                return Ok(false);
-            };
-            if candidates.next().is_some() {
-                return Ok(false);
-            }
-            let Some(entry_id) = self.queue.reserve_queued_withdrawal(&key.leader) else {
-                return Ok(false);
-            };
-            (
-                subscriber.clone(),
-                key.leader.clone(),
-                QueuedCheckWithdrawal {
-                    fleet: self,
-                    entry_id,
-                },
-            )
-        };
-        if !persist.await? {
-            return Ok(false);
-        }
-        self.retire_queued_adoption_consumer(&subscriber);
-        let retired = match self
-            .detach_coalesced_subscriber(&subscriber, Some(CancelCause::Superseded))
-        {
-            Detachment::Retired { .. } => true,
-            Detachment::Released { .. } => {
-                self.reseat_leader(&leader);
-                false
-            }
-            Detachment::Unknown => !self
-                .in_flight
-                .lock()
-                .unwrap()
-                .by_key
-                .iter()
-                .any(|(key, execution)| key.leader == leader && !execution.subscribers.is_empty()),
-        };
-        if retired {
-            self.queue.withdraw(
-                &leader,
-                "withdrawn: superseded before any machine claimed it".into(),
-                unix_time_ms(),
-            );
-        }
-        drop(reservation);
-        Ok(true)
-    }
-
-    pub(crate) fn cancel_request(&self, request_id: &str) -> CancelOutcome {
-        self.cancel_request_with_cause(request_id, CancelCause::OperatorRetracted)
-    }
-
-    pub(crate) fn cancel_request_with_cause(
+        orch: &dyn FleetHost,
+        request: CellRequest,
+        batch: Option<ProcessBatch>,
+        prepared: PreparedExecution,
+        stop: Option<&PlacementStop>,
+        binding: Option<&dyn GrantBinding>,
+    ) -> impl std::future::Future<Output = ExecutedRequest> + Send;
+    fn cell_standing(
         &self,
         request_id: &str,
-        cause: CancelCause,
-    ) -> CancelOutcome {
-        let (subscriber, remaining_after) = self
-            .in_flight
-            .lock()
-            .unwrap()
-            .subscriber_for_request(request_id);
-        if self.request_is_publishing(request_id) {
-            return CancelOutcome::Unknown;
-        }
-        if let Some(identity) = subscriber {
-            let joiner = self
-                .purpose_joiners
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(_, (_, subscribers))| subscribers.contains(&identity))
-                .map(|(item, _)| item.clone());
-            if let Some(item) = joiner {
-                self.retire_item(&item, cause);
-                return match remaining_after {
-                    0 => CancelOutcome::Stopping,
-                    remaining => CancelOutcome::Released { remaining },
-                };
-            }
-            return match self.detach_coalesced_subscriber(&identity, Some(cause.clone())) {
-                Detachment::Retired { leader } => {
-                    self.purposes
-                        .lock()
-                        .unwrap()
-                        .retire(&leader, unix_time_ms());
-                    CancelOutcome::Stopping
-                }
-                Detachment::Released { remaining } => CancelOutcome::Released { remaining },
-                Detachment::Unknown => CancelOutcome::Unknown,
-            };
-        }
-        let Some(identity) = self.queue.attempt_identity_of(request_id) else {
-            return CancelOutcome::Unknown;
-        };
-        let others_waiting = self
-            .in_flight
-            .lock()
-            .unwrap()
-            .subscribers_of_leader(&identity);
-        if others_waiting > 0 {
-            return CancelOutcome::Released {
-                remaining: others_waiting,
-            };
-        }
-        self.purposes
-            .lock()
-            .unwrap()
-            .retire(&identity, unix_time_ms());
-        self.retire_item(&identity, cause);
-        CancelOutcome::Stopping
+    ) -> Option<cairn_fleet::execution_lifetime::CellStanding>;
+}
+
+impl DispatchFleetInternal for Fleet {
+    fn hold_run_batch(&self, request_id: &str) -> RunBatchHold {
+        FleetRuntime::hold_run_batch(self, request_id)
     }
 
-    pub(super) fn spawn_leader(
-        &self,
-        leader: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
+    fn spawn_leader(&self, leader: impl std::future::Future<Output = ()> + Send + 'static) {
         match &self.host_runtime {
             Some(runtime) => {
                 cairn_common::task::spawn_on(runtime, leader);
@@ -669,173 +162,8 @@ impl Fleet {
         }
     }
 
-    // WHY: reached from the leader's completion guard during an unwind, so its locks recover from
-    // poison rather than panicking a second time.
-    pub(super) fn complete_coalesced_for_leader(
-        &self,
-        key: &CoalescingKey,
-        settlement: impl Into<LeaderSettlement>,
-    ) -> bool {
-        let settlement = settlement.into();
-        let Some(execution) = self.take_coalesced(key) else {
-            return false;
-        };
-        let drained = self.release_drained_leader(&key.leader);
-        self.send_coalesced(execution, &settlement);
-        if drained {
-            self.leader_settled(&key.leader, &settlement);
-        }
-        true
-    }
-
-    fn take_coalesced(&self, key: &CoalescingKey) -> Option<InFlightExecution> {
-        lock_through_poison(&self.in_flight).take(key)
-    }
-
-    fn send_coalesced(&self, execution: InFlightExecution, settlement: &LeaderSettlement) {
-        for (identity, subscriber) in execution.subscribers {
-            let delivery = match settlement {
-                LeaderSettlement::Settled { outcome, account } => Ok(CoalescedCellOutcome {
-                    outcome: restamp_outcome(outcome, &identity),
-                    publication: execution
-                        .publication
-                        .for_subscriber(self.take_check_consumer_guard(&identity)),
-                    account: account.clone(),
-                }),
-                LeaderSettlement::Vanished => {
-                    drop(self.take_check_consumer_guard(&identity));
-                    Err(CoalescedWaitError::LeaderVanished)
-                }
-            };
-            let _ = subscriber.waiter.send(delivery);
-        }
-    }
-
-    fn release_drained_leader(&self, leader: &RequestIdentity) -> bool {
-        let leader_still_active = lock_through_poison(&self.in_flight).holds_leader(leader);
-        if !leader_still_active {
-            lock_through_poison(&self.coalesced_leaders).remove(leader);
-        }
-        !leader_still_active
-    }
-
-    fn leader_settled(&self, leader: &RequestIdentity, settlement: &LeaderSettlement) {
-        if matches!(settlement, LeaderSettlement::Settled { account, .. } if account.left_running.is_none())
-        {
-            self.check_leader_completed(leader);
-        }
-    }
-
-    pub(super) fn detach_coalesced_subscriber(
-        &self,
-        identity: &RequestIdentity,
-        on_behalf: Option<CancelCause>,
-    ) -> Detachment {
-        drop(self.take_check_consumer_guard(identity));
-        let (remaining, removed, leader_to_cancel) = {
-            let mut registry = self.in_flight.lock().unwrap();
-            let Some(detached) = registry.detach(identity, |leader| {
-                self.cancelled_leaders
-                    .lock()
-                    .unwrap()
-                    .insert(leader.clone());
-            }) else {
-                return Detachment::Unknown;
-            };
-            detached
-        };
-        if let (Some(cause), Some(subscriber)) = (on_behalf.clone(), removed) {
-            let _ = subscriber
-                .waiter
-                .send(Err(CoalescedWaitError::Cancelled(cause)));
-        }
-        let Some(leader) = leader_to_cancel else {
-            return Detachment::Released { remaining };
-        };
-        if self.runner_stop.at().is_some() && self.adoption_owner(&leader).is_some() {
-            self.cancelled_leaders.lock().unwrap().remove(&leader);
-            return Detachment::Released { remaining };
-        }
-        self.retirements.notify_waiters();
-        if let Some(cause) = on_behalf {
-            self.cancel_causes
-                .lock()
-                .unwrap()
-                .record(leader.clone(), cause);
-        }
-        let owner = self
-            .queue
-            .claimed_binding_of(&leader)
-            .map(|(executor_id, generation)| (executor_id, generation, leader.clone()));
-        if let Some((executor_id, generation, (request_id, attempt_id))) = owner {
-            let _ = self.send_to(
-                &executor_id,
-                generation,
-                ExecutorMessage::Cancel {
-                    request_id,
-                    attempt_id,
-                },
-            );
-        }
-        Detachment::Retired { leader }
-    }
-
-    pub(crate) fn cancel_job_requests(&self, job_id: &str, cause: CancelCause) -> usize {
-        let subscribers: Vec<_> = self
-            .in_flight
-            .lock()
-            .unwrap()
-            .by_key
-            .values()
-            .flat_map(|execution| execution.subscribers.iter())
-            .filter(|(_, subscriber)| {
-                subscriber.requesting_job_id.as_deref() == Some(job_id)
-                    && cause.ends_job_work_at(subscriber.priority)
-            })
-            .map(|(identity, _)| identity.clone())
-            .collect();
-        let subscriber_count = subscribers.len();
-        for identity in subscribers {
-            self.detach_coalesced_subscriber(&identity, Some(cause.clone()));
-        }
-
-        let coalesced_leaders = self.coalesced_leaders.lock().unwrap().clone();
-        let pending: Vec<_> = self
-            .queue
-            .bindings_for_job(job_id, |priority| cause.ends_job_work_at(priority))
-            .into_iter()
-            .filter(|(identity, _, _)| !coalesced_leaders.contains(identity))
-            .map(|((request_id, attempt_id), executor_id, generation)| {
-                (request_id, attempt_id, executor_id, generation)
-            })
-            .collect();
-        subscriber_count
-            + pending
-                .into_iter()
-                .filter(|(request_id, attempt_id, executor_id, generation)| {
-                    self.cancel_causes
-                        .lock()
-                        .unwrap()
-                        .record((request_id.clone(), attempt_id.clone()), cause.clone());
-                    self.send_to(
-                        executor_id,
-                        *generation,
-                        ExecutorMessage::Cancel {
-                            request_id: request_id.clone(),
-                            attempt_id: attempt_id.clone(),
-                        },
-                    )
-                    .is_ok()
-                })
-                .count()
-    }
-
-    pub async fn submit(&self, orch: &dyn FleetHost, request: CellRequest) -> CellOutcome {
-        self.submit_execution(orch, request, None).await
-    }
-
     #[allow(clippy::result_large_err)]
-    pub(crate) async fn submit_pure_verdict(
+    async fn submit_pure_verdict(
         &self,
         orch: &dyn FleetHost,
         result_identity: CheckResultIdentity,
@@ -852,13 +180,7 @@ impl Fleet {
             .await
             .map_err(CoalescedWaitError::refused)?;
         let public_identity = (request.request_id.clone(), request.attempt_id.clone());
-        let (adoption_gate, metadata) = {
-            let state = self.check_adoptions.lock().unwrap();
-            (
-                state.mutation.clone(),
-                state.templates.get(&public_identity).cloned(),
-            )
-        };
+        let (adoption_gate, metadata) = self.check_adoption_template_and_gate(&public_identity);
         let adoption_admission = adoption_gate.lock().await;
         let check_name = result_identity.check_name.clone();
         let wait_horizon_unix_ms = request.wait_horizon_unix_ms;
@@ -922,22 +244,14 @@ impl Fleet {
                 if leader_request.is_some() {
                     self.complete_coalesced_for_leader(&key, executor_unavailable(error.clone()));
                 }
-                self.check_adoptions
-                    .lock()
-                    .unwrap()
-                    .templates
-                    .remove(&public_identity);
+                self.select_check_adoption_template(&public_identity, None);
                 return Err(CoalescedWaitError::refused(executor_unavailable(format!(
                     "persist configured check consumer JOIN: {error}"
                 ))));
             }
         }
         if leader_request.is_none() {
-            self.check_adoptions
-                .lock()
-                .unwrap()
-                .templates
-                .remove(&public_identity);
+            self.select_check_adoption_template(&public_identity, None);
         }
         drop(adoption_admission);
         if let Some(mut request) = leader_request {
@@ -1004,66 +318,7 @@ impl Fleet {
     }
 
     #[allow(clippy::result_large_err)]
-    pub(super) async fn await_coalesced(
-        &self,
-        identity: RequestIdentity,
-        wait_horizon_unix_ms: u64,
-        mut rx: oneshot::Receiver<CoalescedDelivery>,
-    ) -> CoalescedDelivery {
-        let mut guard = CoalescedSubscriberDropGuard {
-            pool: self.clone(),
-            identity: identity.clone(),
-            armed: true,
-        };
-        let mut execution_started = false;
-        loop {
-            let now = unix_time_ms();
-            if self
-                .leader_substrate_hold(&identity)
-                .is_some_and(|hold| hold.state == ExecutorSubstrateState::ExecutionRunning)
-            {
-                execution_started = true;
-            }
-            let remaining = wait_horizon_unix_ms.saturating_sub(now);
-            if !execution_started && remaining == 0 {
-                let substrate = self.leader_deadline_evidence(&identity);
-                self.detach_coalesced_subscriber(&identity, None);
-                guard.disarm();
-                return Err(CoalescedWaitError::refused(CellOutcome::Unavailable {
-                    diagnostic: format!(
-                        "cell subscriber deadline elapsed with {:?}; last progress at {}",
-                        substrate.state, substrate.last_progress_unix_ms
-                    ),
-                    reason: CellUnavailableReason::Deadline {
-                        host_pressure: None,
-                        substrate: Some(substrate),
-                    },
-                }));
-            }
-            let wait = if execution_started {
-                Duration::from_millis(250)
-            } else {
-                Duration::from_millis(remaining.clamp(1, 250))
-            };
-            match tokio::time::timeout(wait, &mut rx).await {
-                Ok(Ok(delivery)) => {
-                    guard.disarm();
-                    return delivery;
-                }
-                Ok(Err(_)) => {
-                    guard.disarm();
-                    log::error!(
-                        "coalesced result channel for {identity:?} closed with nothing sent; \
-                         every path that removes a waiter answers it first, so this is a bug"
-                    );
-                    return Err(CoalescedWaitError::Orphaned);
-                }
-                Err(_) => {}
-            }
-        }
-    }
-
-    pub(crate) async fn submit_pure_verdict_check(
+    async fn submit_pure_verdict_check(
         &self,
         orch: &dyn FleetHost,
         request: CellRequest,
@@ -1133,13 +388,7 @@ impl Fleet {
                 }
             }
         }
-        let (adoption_gate, joining_metadata) = {
-            let state = self.check_adoptions.lock().unwrap();
-            (
-                state.mutation.clone(),
-                state.templates.get(&leader).cloned(),
-            )
-        };
+        let (adoption_gate, joining_metadata) = self.check_adoption_template_and_gate(&leader);
         let adoption_admission = adoption_gate.lock().await;
         let wait_horizon_unix_ms = request.wait_horizon_unix_ms;
         let mut manual_publications = Vec::new();
@@ -1214,42 +463,21 @@ impl Fleet {
                         executor_unavailable(diagnostic.clone()),
                     );
                 }
-                self.check_adoptions
-                    .lock()
-                    .unwrap()
-                    .templates
-                    .remove(&leader);
+                self.select_check_adoption_template(&leader, None);
                 return Err(CoalescedWaitError::refused(executor_unavailable(
                     diagnostic,
                 )));
             }
         }
-        {
-            let mut adoptions = self.check_adoptions.lock().unwrap();
-            match &newly_claimed {
-                None => {
-                    adoptions.templates.remove(&leader);
-                }
-                Some(item) => {
-                    if let Some(template) = adoptions.templates.get_mut(&leader) {
-                        let position = template
-                            .check_names
-                            .iter()
-                            .zip(&template.input_hashes)
-                            .position(|(name, hash)| {
-                                name == &item.result_identity.check_name
-                                    && hash == &item.result_identity.input_hash
-                            });
-                        template.recording_plans = position
-                            .and_then(|index| template.recording_plans.get(index).cloned())
-                            .into_iter()
-                            .collect();
-                        template.check_names = vec![item.result_identity.check_name.clone()];
-                        template.input_hashes = vec![item.result_identity.input_hash.clone()];
-                    }
-                }
-            }
-        }
+        self.select_check_adoption_template(
+            &leader,
+            newly_claimed.as_ref().map(|item| {
+                (
+                    item.result_identity.check_name.as_str(),
+                    item.result_identity.input_hash.as_str(),
+                )
+            }),
+        );
         drop(adoption_admission);
         if !manual_publications.is_empty() {
             let mut subscriber_guard = CoalescedSubscriberDropGuard {
@@ -1487,150 +715,7 @@ impl Fleet {
         delivery
     }
 
-    pub async fn submit_run_batch(
-        &self,
-        orch: &dyn FleetHost,
-        mut request: CellRequest,
-        batch: ResolvedRunBatch,
-        stop: &PlacementStop,
-        binding: Option<&dyn GrantBinding>,
-    ) -> ExecutedRequest {
-        let identity = (request.request_id.clone(), request.attempt_id.clone());
-        let cancelled = || CellOutcome::Cancelled {
-            request_id: identity.0.clone(),
-            attempt_id: identity.1.clone(),
-        };
-        let runner_context_id = uuid::Uuid::new_v4().to_string();
-        let output = output_guard::RelayedOutput::shared();
-        let capture = output_guard::BatchCapture::shared(
-            &identity.0,
-            identity.1.clone(),
-            &batch.tool_use_id,
-            &batch.output_owners,
-        );
-        output.lock().unwrap().capture = capture.clone();
-        let run_context = batch.run_context.clone();
-        self.runner_contexts.lock().unwrap().insert(
-            runner_context_id.clone(),
-            RunnerContextEntry::new(
-                &runner_context_id,
-                &format!("{}:{}", request.request_id, request.attempt_id),
-                RunnerCallbackContext {
-                    request: Some({
-                        let mut origin = batch.request.clone();
-                        origin.tool_use_id = Some(batch.tool_use_id.clone());
-                        origin
-                    }),
-                    run_context: batch.run_context.clone(),
-                    check_status_board: None,
-                    run_batch_request_id: Some(request.request_id.clone()),
-                    live_checkout: runs_in_live_checkout(&request.repository),
-                    executor_binding: None,
-                    output: output.clone(),
-                },
-            ),
-        );
-        let page_call = request
-            .executor
-            .as_ref()
-            .and_then(|selector| selector.containment.as_ref())
-            .is_some_and(cairn_common::executor_protocol::WorkloadEnvelope::is_page_call);
-        let sandbox_mode = if page_call {
-            ProcessSandboxMode::PageCall
-        } else {
-            let resolved = stop.until(orch.run_fence(&batch.request)).await;
-            let Some(resolved) = resolved else {
-                self.settle_runner_context(&runner_context_id);
-                return cancelled().into();
-            };
-            let resolved_fence = match resolved {
-                Ok(fence) => fence,
-                Err(diagnostic) => {
-                    self.end_runner_context(&runner_context_id);
-                    return CellOutcome::Unavailable {
-                        reason: CellUnavailableReason::RunnerContext,
-                        diagnostic,
-                    }
-                    .into();
-                }
-            };
-            batch_sandbox_mode(resolved_fence, &request.repository)
-        };
-        let declared_checks = match batch.run_context.as_ref() {
-            Some(run_context) if !page_call && !runs_in_live_checkout(&request.repository) => Some(
-                orch.declared_checks(&run_context.project_id, &batch.request.cwd)
-                    .await,
-            ),
-            _ => None,
-        };
-        let narrow_declaration = declared_checks
-            .as_deref()
-            .and_then(DeclaredCheckPolicy::narrow_memory_class);
-        let node_scratch = batch.node_scratch.clone();
-        let mut batch = match serialize_process_batch(
-            batch,
-            &request.env,
-            runner_context_id.clone(),
-            sandbox_mode,
-            declared_checks.as_deref(),
-            request
-                .executor
-                .as_ref()
-                .and_then(|selector| selector.containment.clone()),
-        ) {
-            Ok(batch) => batch,
-            Err(diagnostic) => {
-                self.end_runner_context(&runner_context_id);
-                return CellOutcome::Unavailable {
-                    reason: CellUnavailableReason::Spawn,
-                    diagnostic,
-                }
-                .into();
-            }
-        };
-        batch.node_scratch = node_scratch;
-        request.fenced_spawn = batch.spawns_fenced();
-        request.required_peer_features = batch.required_peer_features();
-        let executed = match stop
-            .until(self.prepare_execution(orch.residency(), &mut request))
-            .await
-        {
-            Some(Ok(mut prepared)) => {
-                if let Some(declaration) = narrow_declaration.as_ref() {
-                    prepared.batch_compile_closures =
-                        Box::pin(super::narrow_compile::batch_compile_closures(
-                            orch.jj_environment(),
-                            prepared.source_store.as_deref(),
-                            &request.base_commit,
-                            &batch.items,
-                            declaration,
-                        ))
-                        .await;
-                }
-                self.execute_prepared_accounted(
-                    orch,
-                    request,
-                    Some(batch),
-                    prepared,
-                    Some(stop),
-                    binding,
-                )
-                .await
-            }
-            Some(Err(outcome)) => outcome.into(),
-            None => cancelled().into(),
-        };
-        self.settle_runner_context(&runner_context_id);
-        if let Some(capture) = capture {
-            capture.lock().await.drain(orch, &executed.outcome).await;
-        }
-        output_guard::flush_batch_output(orch, &output, run_context.as_ref());
-        executed
-    }
-
-    // WHY: mutating write checks cannot coalesce per item: the executor returns a single
-    // end-of-batch delta and every item must observe earlier mutations.
-    pub(crate) async fn submit_write_check_batch(
+    async fn submit_write_check_batch(
         &self,
         orch: &dyn FleetHost,
         request: CellRequest,
@@ -1743,37 +828,7 @@ impl Fleet {
         executed
     }
 
-    pub async fn handle_link_process_output(
-        &self,
-        orch: &dyn FleetHost,
-        executor_id: &str,
-        generation: u64,
-        callback: RunnerCallback,
-    ) -> RunnerCallbackResult {
-        self.runtime
-            .handle_link_process_output(
-                orch,
-                executor_id,
-                generation,
-                callback,
-                &|stream, payload| self.note_operator_output(stream, payload),
-            )
-            .await
-    }
-
-    pub async fn handle_runner_callback(
-        &self,
-        orch: &dyn CallbackSink,
-        callback: RunnerCallback,
-    ) -> RunnerCallbackResult {
-        self.runtime
-            .handle_runner_callback(orch, callback, &|stream, payload| {
-                self.note_operator_output(stream, payload)
-            })
-            .await
-    }
-
-    pub(super) async fn submit_execution(
+    async fn submit_execution(
         &self,
         orch: &dyn FleetHost,
         mut request: CellRequest,
@@ -1786,10 +841,10 @@ impl Fleet {
         self.execute_prepared(orch, request, batch, prepared).await
     }
 
-    pub(crate) const UNSEALED_WORKSPACE_CHECK: &'static str =
+    const UNSEALED_WORKSPACE_CHECK: &'static str =
         "a Workspace check reached dispatch without its sealed configuration";
 
-    pub(super) async fn execute_prepared(
+    async fn execute_prepared(
         &self,
         orch: &dyn FleetHost,
         request: CellRequest,
@@ -1801,7 +856,7 @@ impl Fleet {
             .outcome
     }
 
-    pub(super) async fn execute_prepared_accounted(
+    async fn execute_prepared_accounted(
         &self,
         orch: &dyn FleetHost,
         request: CellRequest,
@@ -1810,46 +865,258 @@ impl Fleet {
         stop: Option<&PlacementStop>,
         binding: Option<&dyn GrantBinding>,
     ) -> ExecutedRequest {
-        let key = (request.request_id.clone(), request.attempt_id.clone());
-        let mut executed = off_frame(|| async {
-            let policy = prepared.placement_policy.clone();
-            self.runtime
-                .execute_entry(
-                    orch,
-                    cairn_fleet::execution_lifetime::PreparedCommand {
-                        request,
-                        batch,
-                        preparation: prepared,
-                    },
-                    stop,
-                    binding,
-                    self,
-                    &assignments::JoinHost {
-                        fleet: self,
-                        policy: &policy,
-                    },
-                )
-                .await
-        })
-        .await;
-        if stop.is_some() {
-            self.cancelled_leaders.lock().unwrap().remove(&key);
+        let policy = prepared.placement_policy.clone();
+        self.as_ref()
+            .execute_prepared_command(
+                orch,
+                cairn_fleet::execution_lifetime::PreparedCommand {
+                    request,
+                    batch,
+                    preparation: prepared,
+                },
+                stop,
+                binding,
+                &FleetHooks(self),
+                &self.placement_join_scope(&policy, Self::after_placement_snapshot),
+            )
+            .await
+    }
+
+    fn cell_standing(
+        &self,
+        request_id: &str,
+    ) -> Option<cairn_fleet::execution_lifetime::CellStanding> {
+        self.as_ref()
+            .cell_standing(request_id, || self.unplaced_account(request_id))
+    }
+}
+
+pub trait DispatchFleetExt {
+    fn handle_executor_message(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        message: ExecutorMessage,
+    ) -> bool;
+    fn queued_request_account(&self, request_id: &str) -> Option<CheckDispatchPhase>;
+    fn is_request_in_flight(&self, request_id: &str) -> bool;
+    #[cfg(any(test, feature = "test-utils"))]
+    fn was_retired_for_test(&self, request_id: &str) -> bool;
+    fn submit(
+        &self,
+        orch: &dyn FleetHost,
+        request: CellRequest,
+    ) -> impl std::future::Future<Output = CellOutcome> + Send;
+    fn submit_process_batch(
+        &self,
+        orch: &dyn FleetHost,
+        request: CellRequest,
+        batch: ProcessBatchSubmission<'_>,
+        stop: &PlacementStop,
+        binding: Option<&dyn GrantBinding>,
+    ) -> impl std::future::Future<Output = ExecutedRequest> + Send;
+    #[cfg(any(test, feature = "test-utils"))]
+    fn submit_bound_for_test(
+        &self,
+        orch: &dyn FleetHost,
+        request: CellRequest,
+        batch: ProcessBatch,
+        binding: &dyn GrantBinding,
+    ) -> impl std::future::Future<Output = ExecutedRequest> + Send;
+    fn workspace_teardown_attempts_remain(&self, executor_id: &str) -> bool;
+    fn cancel_workspace_teardown_attempts(&self, executor_id: &str, generation: u64);
+}
+
+impl DispatchFleetExt for Fleet {
+    fn handle_executor_message(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        message: ExecutorMessage,
+    ) -> bool {
+        FleetRuntime::handle_executor_message_with_host(
+            self,
+            &super::health::executor_ingress(self),
+            executor_id,
+            generation,
+            message,
+        )
+    }
+
+    fn queued_request_account(&self, request_id: &str) -> Option<CheckDispatchPhase> {
+        let identity = self.queue.attempt_identity_of(request_id)?;
+        match self.request_dispatch_phase(&identity)? {
+            phase @ CheckDispatchPhase::Placing { .. } => Some(phase),
+            _ => None,
         }
-        executed.account.cancel_cause = self.cancel_causes.lock().unwrap().take(&key);
-        if executed.account.left_running.is_none()
-            && !self.deferred_acks.lock().unwrap().contains_key(&key.0)
-        {
-            self.settle_request_publication(&key.0);
-        }
-        // WHY: each annotation counts one display of a notice, which holds only because no caller
-        // re-presents a `NoMatchingExecutor` it got from here: placement classifies it structural,
-        // so neither the run loop nor a check lane retries it.
-        orch.annotate_placement_refusal(&mut executed.outcome).await;
-        executed
+    }
+
+    fn is_request_in_flight(&self, request_id: &str) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap()
+            .subscriber_keys
+            .keys()
+            .any(|(id, _)| id == request_id)
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub async fn submit_bound_for_test(
+    fn was_retired_for_test(&self, request_id: &str) -> bool {
+        self.cancelled_leaders
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| id == request_id)
+    }
+
+    async fn submit(&self, orch: &dyn FleetHost, request: CellRequest) -> CellOutcome {
+        self.submit_execution(orch, request, None).await
+    }
+
+    async fn submit_process_batch(
+        &self,
+        orch: &dyn FleetHost,
+        mut request: CellRequest,
+        batch: ProcessBatchSubmission<'_>,
+        stop: &PlacementStop,
+        binding: Option<&dyn GrantBinding>,
+    ) -> ExecutedRequest {
+        let identity = (request.request_id.clone(), request.attempt_id.clone());
+        let cancelled = || CellOutcome::Cancelled {
+            request_id: identity.0.clone(),
+            attempt_id: identity.1.clone(),
+        };
+        let runner_context_id = uuid::Uuid::new_v4().to_string();
+        let output = output_guard::RelayedOutput::shared();
+        let capture = output_guard::BatchCapture::shared(
+            &identity.0,
+            identity.1.clone(),
+            &batch.tool_use_id,
+            &batch.output_owners,
+        );
+        output.lock().unwrap().capture = capture.clone();
+        let run_context = batch.run_context.clone();
+        self.runner_contexts.lock().unwrap().insert(
+            runner_context_id.clone(),
+            RunnerContextEntry::new(
+                &runner_context_id,
+                &format!("{}:{}", request.request_id, request.attempt_id),
+                RunnerCallbackContext {
+                    request: Some({
+                        let mut origin = batch.request.clone();
+                        origin.tool_use_id = Some(batch.tool_use_id.clone());
+                        origin
+                    }),
+                    run_context: batch.run_context.clone(),
+                    check_status_board: None,
+                    run_batch_request_id: Some(request.request_id.clone()),
+                    live_checkout: runs_in_live_checkout(&request.repository),
+                    executor_binding: None,
+                    output: output.clone(),
+                },
+            ),
+        );
+        let page_call = request
+            .executor
+            .as_ref()
+            .and_then(|selector| selector.containment.as_ref())
+            .is_some_and(cairn_common::executor_protocol::WorkloadEnvelope::is_page_call);
+        let sandbox_mode = if page_call {
+            ProcessSandboxMode::PageCall
+        } else {
+            let resolved = stop.until(orch.run_fence(&batch.request)).await;
+            let Some(resolved) = resolved else {
+                self.settle_runner_context(&runner_context_id);
+                return cancelled().into();
+            };
+            let resolved_fence = match resolved {
+                Ok(fence) => fence,
+                Err(diagnostic) => {
+                    self.end_runner_context(&runner_context_id);
+                    return CellOutcome::Unavailable {
+                        reason: CellUnavailableReason::RunnerContext,
+                        diagnostic,
+                    }
+                    .into();
+                }
+            };
+            batch_sandbox_mode(resolved_fence, &request.repository)
+        };
+        let declared_checks = match batch.run_context.as_ref() {
+            Some(run_context) if !page_call && !runs_in_live_checkout(&request.repository) => Some(
+                orch.declared_checks(&run_context.project_id, &batch.request.cwd)
+                    .await,
+            ),
+            _ => None,
+        };
+        let narrow_declaration = declared_checks
+            .as_deref()
+            .and_then(DeclaredCheckPolicy::narrow_memory_class);
+        let compile_closures = batch.compile_closures;
+        let node_scratch = batch.node_scratch;
+        let mut batch = match (batch.serialize)(
+            &request.env,
+            runner_context_id.clone(),
+            sandbox_mode,
+            declared_checks.as_deref(),
+            request
+                .executor
+                .as_ref()
+                .and_then(|selector| selector.containment.clone()),
+        ) {
+            Ok(batch) => batch,
+            Err(diagnostic) => {
+                self.end_runner_context(&runner_context_id);
+                return CellOutcome::Unavailable {
+                    reason: CellUnavailableReason::Spawn,
+                    diagnostic,
+                }
+                .into();
+            }
+        };
+        batch.node_scratch = node_scratch;
+        request.fenced_spawn = batch.spawns_fenced();
+        request.required_peer_features = batch.required_peer_features();
+        let executed = match stop
+            .until(self.prepare_execution(orch.residency(), &mut request))
+            .await
+        {
+            Some(Ok(mut prepared)) => {
+                if let Some(declaration) = narrow_declaration.as_ref() {
+                    prepared.batch_compile_closures = (compile_closures)(
+                        orch.jj_environment(),
+                        prepared.source_store.as_deref(),
+                        &request.base_commit,
+                        &batch.items,
+                        declaration,
+                    )
+                    .await;
+                }
+                self.execute_prepared_accounted(
+                    orch,
+                    request,
+                    Some(batch),
+                    prepared,
+                    Some(stop),
+                    binding,
+                )
+                .await
+            }
+            Some(Err(outcome)) => outcome.into(),
+            None => cancelled().into(),
+        };
+        self.settle_runner_context(&runner_context_id);
+        if let Some(capture) = capture {
+            capture.lock().await.drain(orch, &executed.outcome).await;
+        }
+        output_guard::flush_batch_output(orch, &output, run_context.as_ref());
+        executed
+    }
+
+    // WHY: mutating write checks cannot coalesce per item: the executor returns a single
+    // end-of-batch delta and every item must observe earlier mutations.
+    #[cfg(any(test, feature = "test-utils"))]
+    async fn submit_bound_for_test(
         &self,
         orch: &dyn FleetHost,
         mut request: CellRequest,
@@ -1864,108 +1131,7 @@ impl Fleet {
             .await
     }
 
-    #[cfg(test)]
-    pub(super) async fn await_claimed_result(
-        &self,
-        key: &RequestIdentity,
-        granted_at_unix_ms: u64,
-        rx: oneshot::Receiver<CellOutcome>,
-    ) -> ClaimedWait {
-        self.runtime
-            .await_claimed_result(key, granted_at_unix_ms, self.owns_operator_act(key), rx)
-            .await
-    }
-
-    pub(crate) fn cell_standing(
-        &self,
-        request_id: &str,
-    ) -> Option<cairn_fleet::execution_lifetime::CellStanding> {
-        self.runtime
-            .cell_standing(request_id, || self.unplaced_account(request_id))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_result_ack_probe_for_test(&self, probe: ResultAckProbe) {
-        *self.result_ack_probe.lock().unwrap() = Some(probe);
-    }
-
-    pub(crate) fn send_result_ack(&self, executor_id: &str, request_id: &str, attempt_id: &str) {
-        self.retire_attempt_publication(request_id, attempt_id);
-        self.runtime
-            .send_result_ack(executor_id, request_id, attempt_id, || {
-                #[cfg(test)]
-                if let Some(probe) = self.result_ack_probe.lock().unwrap().clone() {
-                    probe(request_id, attempt_id);
-                }
-            });
-    }
-    pub(super) fn acknowledge_settled_result(&self, executor_id: &str, key: &RequestIdentity) {
-        if self.owns_operator_act(key) {
-            return;
-        }
-        {
-            let state = self.check_adoptions.lock().unwrap();
-            let mut deferred = self.deferred_acks.lock().unwrap();
-            if state.claims.contains_key(key) {
-                deferred.entry(key.0.clone()).or_default();
-            }
-            if let Some(delivered) = deferred.get_mut(&key.0) {
-                let attempt = (key.1.clone(), executor_id.to_string());
-                if !delivered.contains(&attempt) {
-                    delivered.push(attempt);
-                }
-                return;
-            }
-        }
-        self.send_result_ack(executor_id, &key.0, &key.1);
-    }
-
-    pub fn defer_result_ack(&self, request_id: &str) -> DeferredResultAck {
-        self.deferred_acks
-            .lock()
-            .unwrap()
-            .entry(request_id.to_string())
-            .or_default();
-        DeferredResultAck {
-            fleet: self.clone(),
-            request_id: request_id.to_string(),
-            retain: false,
-        }
-    }
-
-    pub(super) fn reconcile_witnessed_attempts(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        witnessed: &HashSet<RequestIdentity>,
-        snapshot: &FleetSnapshot,
-    ) {
-        self.runtime.reconcile_witnessed_attempts(
-            cairn_fleet::execution_lifetime::WitnessedAccount {
-                executor_id,
-                generation,
-                witnessed,
-                snapshot,
-            },
-            || self.protected_check_claims(executor_id),
-            |key| {
-                self.confirm_merge_queue_attempt(key, Some(executor_id));
-                self.operator_witnessed_absence(executor_id, key);
-                self.account_witnessed_check_absence(executor_id, generation, key);
-            },
-            |protected, absent| {
-                let mut registry = self.purposes.lock().unwrap();
-                let merge_queue = registry.merge_queue_attempts();
-                let settled = registry.settle_on_machine(executor_id, |key, placement| {
-                    placement.generation == generation && !placement.awaiting_post_boot_account
-                        && absent.contains(key) && (!protected.contains(key) || merge_queue.contains(key))
-                });
-                self.note_purpose_settlements(&settled, "the machine's ordered same-generation report no longer lists its witnessed grant");
-            },
-        );
-    }
-
-    pub fn workspace_teardown_attempts_remain(&self, executor_id: &str) -> bool {
+    fn workspace_teardown_attempts_remain(&self, executor_id: &str) -> bool {
         !self.queue.identities_bound_to(executor_id).is_empty()
             || self
                 .lock_connections()
@@ -1979,7 +1145,7 @@ impl Fleet {
                 })
     }
 
-    pub fn cancel_workspace_teardown_attempts(&self, executor_id: &str, generation: u64) {
+    fn cancel_workspace_teardown_attempts(&self, executor_id: &str, generation: u64) {
         for identity in self.queue.identities_bound_to(executor_id) {
             if self
                 .queue
@@ -1990,169 +1156,13 @@ impl Fleet {
             }
         }
     }
-
-    pub fn abandon_held_executions(&self, executor_id: &str, diagnostic: &str) {
-        self.unreconciled_executions
-            .lock()
-            .unwrap()
-            .remove(executor_id);
-        self.fail_executions_for_executor(executor_id, diagnostic);
-    }
-
-    pub(super) fn fail_for_executor(&self, executor_id: &str, diagnostic: &str) {
-        self.fail_executions_for_executor(executor_id, diagnostic);
-        self.fail_calls_for_executor(executor_id, diagnostic);
-    }
-
-    pub(super) fn fail_executions_for_executor(&self, executor_id: &str, diagnostic: &str) {
-        self.queue
-            .fail_claims_for(executor_id, diagnostic, unix_time_ms());
-        self.settle_purpose_debts_for_lost_machine(executor_id, diagnostic);
-    }
 }
-
-pub(super) fn serialize_process_batch(
-    batch: ResolvedRunBatch,
-    env: &[(String, String)],
-    runner_context_id: String,
-    sandbox_mode: ProcessSandboxMode,
-    declared_checks: Option<&dyn DeclaredCheckPolicy>,
-    containment: Option<cairn_common::executor_protocol::WorkloadEnvelope>,
-) -> Result<ProcessBatch, String> {
-    let commands = batch.resolved.into_iter().map(|(header, spec)| {
-        use cairn_fleet::preparation::NativeCommand;
-        let command =
-            match spec.map_err(|error| format!("resolve process item {header}: {error}"))? {
-                RunSpec::Shell {
-                    command,
-                    timeout,
-                    args,
-                    admission,
-                } => NativeCommand {
-                    execution: ProcessBatchExecution::NativeShell,
-                    program: String::new(),
-                    args: std::iter::once(command).chain(args).collect(),
-                    stdin: None,
-                    timeout,
-                    admission,
-                },
-                RunSpec::Script {
-                    program,
-                    args,
-                    timeout,
-                    stdin,
-                    admission,
-                } => NativeCommand {
-                    execution: ProcessBatchExecution::Direct,
-                    program,
-                    args,
-                    stdin,
-                    timeout,
-                    admission,
-                },
-                RunSpec::McpCall(_)
-                | RunSpec::ResponseCall { .. }
-                | RunSpec::ModelDoor { .. }
-                | RunSpec::ReplSend { .. } => {
-                    return Err(format!(
-                        "{header} is not process-backed and cannot use a build cell"
-                    ))
-                }
-            };
-        Ok((header, command))
-    });
-    let mut process = cairn_fleet::preparation::native_process_batch(
-        cairn_fleet::preparation::NativeBatch {
-            commands,
-            tool_use_id: &batch.tool_use_id,
-            env,
-            runner_context_id,
-            sandbox_mode,
-            declared_checks,
-            containment,
-            grant_widening: batch.grant_widening,
-            sequential: batch.originally_sequential,
-            stop_on_error: batch.stop_on_error,
-            execution_residency: batch.execution_residency,
-        },
-        crate::runtime::sdk_packages,
-    )?;
-    if !batch.scoped_tools.is_empty() && batch.scoped_tools.len() != process.items.len() {
-        return Err("Scoped tool inputs do not align with process items".into());
-    }
-    for (index, item) in process.items.iter_mut().enumerate() {
-        item.env
-            .retain(|(key, _)| !cairn_common::run_contract::is_tool_parameter_env(key));
-        if let Some(Some(snapshot)) = batch.scoped_tools.get(index) {
-            if sandbox_mode == ProcessSandboxMode::PageCall {
-                return Err(
-                    "Page calls cannot invoke scoped tools with process input files".into(),
-                );
-            }
-            let contents = serde_json::to_string(&snapshot.arguments)
-                .map_err(|_| "Cannot serialize scoped tool arguments")?;
-            item.files
-                .push(cairn_common::executor_protocol::ProcessBatchFile {
-                    env: cairn_common::run_contract::TOOL_PARAMS_ENV.into(),
-                    contents,
-                });
-            item.env
-                .extend(crate::tools::params::scalar_env(&snapshot.arguments));
-        }
-    }
-    Ok(process)
-}
-
-#[cfg(test)]
-use cairn_fleet::execution_lifetime::ClaimedWait;
 
 use cairn_fleet::execution_lifetime::ExecutedRequest;
 
 use cairn_fleet::execution_lifetime::PlacementStop;
 
-impl cairn_fleet::execution_lifetime::ResultDurability for Fleet {
-    fn is_operator_result(&self, key: &RequestIdentity, executor_id: &str) -> bool {
-        self.operator_act_executor(key).as_deref() == Some(executor_id)
-    }
-
-    fn hold_operator_result(
-        &self,
-        key: &RequestIdentity,
-        executor_id: &str,
-        outcome: &CellOutcome,
-    ) {
-        self.hold_operator_act_result(key, executor_id, outcome);
-    }
-
-    fn is_direct_result(&self, key: &RequestIdentity, executor_id: &str) -> bool {
-        self.is_direct_check_result(key, executor_id)
-    }
-
-    fn receive_direct_result(&self, key: &RequestIdentity, executor_id: &str) {
-        self.receive_direct_check_result(key, executor_id);
-    }
-
-    fn is_check_adoption(&self, key: &RequestIdentity, executor_id: &str) -> bool {
-        self.adoption_owner(key).is_some()
-            && self
-                .check_claim(key)
-                .is_some_and(|claim| claim.executor_id == executor_id)
-    }
-
-    fn hold_check_result(&self, result: UnboundResult) {
-        self.hold_check_adoption(result);
-    }
-
-    fn acknowledge_bound(&self, executor_id: &str, key: &RequestIdentity) {
-        self.acknowledge_settled_result(executor_id, key);
-    }
-
-    fn scrub_outcome(&self, outcome: &mut CellOutcome) {
-        scrub_cell_outcome(outcome);
-    }
-}
-
-impl CommandGrantObserver for Fleet {
+impl CommandGrantObserver for FleetHooks<'_> {
     fn purpose_dispatched(
         &self,
         key: &RequestIdentity,
@@ -2199,14 +1209,14 @@ impl CommandGrantObserver for Fleet {
     }
 }
 
-impl CommandExecutionObserver for Fleet {
+impl CommandExecutionObserver for FleetHooks<'_> {
     fn record_merge_queue_grant<'a>(
         &'a self,
         key: &'a RequestIdentity,
         selected: &'a super::SelectedExecutor,
         at: u64,
     ) -> futures_util::future::BoxFuture<'a, Result<(), String>> {
-        Box::pin(Fleet::record_merge_queue_grant(self, key, selected, at))
+        Box::pin(self.as_ref().record_merge_queue_grant(key, selected, at))
     }
 
     fn claim_check_at_grant<'a>(
@@ -2215,7 +1225,7 @@ impl CommandExecutionObserver for Fleet {
         selected: &'a super::SelectedExecutor,
         at: u64,
     ) -> futures_util::future::BoxFuture<'a, ()> {
-        Box::pin(Fleet::claim_check_at_grant(self, key, selected, at))
+        Box::pin(self.as_ref().claim_check_at_grant(key, selected, at))
     }
     fn grant_retired(&self, key: &RequestIdentity) {
         self.confirm_merge_queue_attempt(key, None);
@@ -2227,21 +1237,19 @@ impl CommandExecutionObserver for Fleet {
         );
     }
     fn operator_grant_record(&self, key: &RequestIdentity) -> Option<GrantRecord> {
-        Fleet::operator_grant_record(self, key)
+        self.as_ref().operator_grant_record(key)
     }
     fn grant_mark_gate(&self) -> Option<Arc<tokio::sync::Semaphore>> {
-        Fleet::grant_mark_gate(self)
+        self.as_ref().grant_mark_gate()
     }
     fn operator_act_granted(&self, key: &RequestIdentity, generation: u64) {
-        Fleet::operator_act_granted(self, key, generation);
-    }
-    fn owns_operator_act(&self, key: &RequestIdentity) -> bool {
-        Fleet::owns_operator_act(self, key)
+        self.as_ref().operator_act_granted(key, generation);
     }
     fn retire_attempt_publication(&self, request_id: &str, attempt_id: &str) {
-        Fleet::retire_attempt_publication(self, request_id, attempt_id);
+        self.as_ref()
+            .retire_attempt_publication(request_id, attempt_id);
     }
     fn left_running_attempt(&self, key: &RequestIdentity) -> Option<LeftRunningAttempt> {
-        Fleet::left_running_attempt(self, key)
+        self.as_ref().left_running_attempt(key)
     }
 }

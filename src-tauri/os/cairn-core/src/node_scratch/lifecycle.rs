@@ -4,11 +4,11 @@ use std::sync::Arc;
 use cairn_common::executor_protocol::{ExecutorMessage, NodeScratchReplica};
 
 use super::owner::{self, NodeScratch};
-use crate::fleet::{Fleet, NodeScratchEvent};
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::node_scratch::store;
 use cairn_core_base::object_plane::ObjectPlaneState;
+use cairn_fleet::{node_scratch::NodeScratchEvent, runtime::FleetRuntime};
 
 #[derive(Clone)]
 struct Lifecycle {
@@ -60,7 +60,7 @@ pub fn ensure_subscribed(orch: &Orchestrator) {
         });
 }
 
-async fn handle_event(lifecycle: &Lifecycle, fleet: &Fleet, event: NodeScratchEvent) {
+async fn handle_event<H>(lifecycle: &Lifecycle, fleet: &FleetRuntime<H>, event: NodeScratchEvent) {
     match event {
         NodeScratchEvent::Advertised {
             executor_id,
@@ -77,9 +77,9 @@ async fn handle_event(lifecycle: &Lifecycle, fleet: &Fleet, event: NodeScratchEv
     }
 }
 
-async fn reconcile_advertised(
+async fn reconcile_advertised<H>(
     lifecycle: &Lifecycle,
-    fleet: &Fleet,
+    fleet: &FleetRuntime<H>,
     executor_id: &str,
     generation: u64,
     replicas: &[NodeScratchReplica],

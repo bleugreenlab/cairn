@@ -1,5 +1,8 @@
 pub(super) use super::requests::testing::passed_batch;
 use super::*;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::CoreFleetExt as _;
+use crate::fleet::DispatchFleetExt as _;
 use crate::runs::branch::BranchResolution;
 use crate::stack_headroom::within_budget;
 use cairn_common::executor_protocol::ExecutorMessage;

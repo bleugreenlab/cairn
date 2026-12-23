@@ -1,5 +1,6 @@
 use super::*;
 use crate::execution::checks::CheckConsumer;
+use crate::fleet::MergeQueueReadinessFleetInternal as _;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,6 +2,7 @@ mod desktop;
 pub mod plan;
 mod progress;
 
+use crate::fleet::SelectionFleetInternal as _;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

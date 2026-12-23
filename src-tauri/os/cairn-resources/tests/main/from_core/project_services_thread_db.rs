@@ -1,4 +1,7 @@
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::fleet::DispatchFleetExt as _;
+use cairn_core::internal::fleet::ListenerFleetExt as _;
+use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::mint_service_run;
 use cairn_fleet::project_services::{protocol, rows, testing, ServiceOwner};

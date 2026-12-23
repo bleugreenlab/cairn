@@ -1,3 +1,4 @@
+use crate::fleet::*;
 use crate::orchestrator::Orchestrator;
 use cairn_common::executor_protocol::{
     ExecutorSelector, OwnerDeathPolicy, ResidencyFence, ResidencyFootprint,

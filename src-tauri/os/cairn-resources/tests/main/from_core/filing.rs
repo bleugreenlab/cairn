@@ -1,5 +1,6 @@
 use cairn_core::internal::execution::gates::sweep::testing::{env, execution, RECIPE};
 use cairn_core::internal::execution::placement::filing::FilingSnapshot;
+use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use serde_json::json;
 
 #[tokio::test]

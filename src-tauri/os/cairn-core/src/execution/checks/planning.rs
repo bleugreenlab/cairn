@@ -1,6 +1,10 @@
 use super::*;
 use crate::execution::cache::ReusableCheckLookup;
 use crate::fleet::purpose::RegenerationLease;
+use crate::fleet::DispatchFleetInternal as _;
+use crate::fleet::RequirementsFleetInternal as _;
+use crate::fleet::SelectionFleetExt as _;
+use crate::fleet::SelectionFleetInternal as _;
 use cairn_config::project_source::ConfigRevision;
 
 #[cfg(test)]
@@ -1641,7 +1645,7 @@ async fn submit_single_planned_check_batch(
                     wait,
                     || {
                         orch.fleet.request_dispatch_phase(&identity).map(|phase| {
-                            crate::fleet::CheckDispatch {
+                            cairn_fleet::coalescing::CheckDispatch {
                                 phase,
                                 joined: None,
                             }

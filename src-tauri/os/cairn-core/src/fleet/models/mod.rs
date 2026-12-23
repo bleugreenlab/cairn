@@ -1,172 +1,14 @@
-pub mod requests;
-pub mod room;
-pub mod rules;
-pub mod settings;
-pub mod store;
+use crate::fleet::*;
+pub use cairn_fleet::models::{requests, room, rules, settings, store};
 #[cfg(test)]
 pub(crate) mod tests;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
-    use super::requests::{Request, RequestId, RequestState};
-    use super::rules::Acquirable;
-    use super::settings::Ms;
-    use crate::orchestrator::inference_control::LoadRow;
-    use cairn_fleet::pools::{Pool, PoolKey, PoolMember};
-    use cairn_inference::control::Phase;
-    use cairn_inference::DeploymentId;
-    use std::collections::{BTreeMap, BTreeSet};
-
-    pub const SPARKS: &str = "sp1+sp2";
-
-    pub fn d(id: &str) -> DeploymentId {
-        id.into()
-    }
-
-    pub fn pool(machines: &[&str]) -> Pool {
-        Pool {
-            key: PoolKey::of(machines.iter().copied()),
-            members: machines
-                .iter()
-                .map(|machine| PoolMember {
-                    machine: machine.to_string(),
-                    link_address: None,
-                })
-                .collect(),
-            rate_gbps: (machines.len() > 1).then_some(200),
-        }
-    }
-
-    pub fn acquirable(id: &str, model: &str, machines: &[&str], pool: &str) -> Acquirable {
-        Acquirable {
-            deployment: d(id),
-            model: model.to_string(),
-            machines: machines.iter().map(|m| m.to_string()).collect(),
-            head: machines[0].to_string(),
-            pool: Some(pool.into()),
-            refused: None,
-            verbs: BTreeSet::new(),
-            reserved_for: None,
-            standby: false,
-        }
-    }
-
-    pub fn catalog() -> BTreeMap<DeploymentId, Acquirable> {
-        [
-            acquirable("dsv4f-tp2", "deepseek", &["sp1", "sp2"], SPARKS),
-            acquirable("qwen36-fast", "qwen", &["sp1"], SPARKS),
-            acquirable("other", "other", &["sp2"], SPARKS),
-        ]
-        .into_iter()
-        .map(|a| (a.deployment.clone(), a))
-        .collect()
-    }
-
-    pub fn request(id: RequestId, deployment: &str, at: Ms) -> Request {
-        Request {
-            id,
-            pool: SPARKS.into(),
-            deployment: d(deployment),
-            model: deployment.to_string(),
-            requester: format!("agent-{id}"),
-            at,
-            state: RequestState::Waiting,
-        }
-    }
-
-    pub fn ready(mut request: Request, at: Ms) -> Request {
-        request.state = RequestState::Ready { at };
-        request
-    }
-
-    pub fn healthy(since_ms: Ms) -> Phase {
-        Phase::Healthy {
-            since_ms,
-            load_ms: None,
-        }
-    }
-
-    pub fn starting(since_ms: Ms) -> Phase {
-        Phase::Starting {
-            since_ms,
-            requested_ms: since_ms,
-        }
-    }
-
-    pub fn reserving(since_ms: Ms) -> Phase {
-        Phase::Reserving {
-            since_ms,
-            waiting_on: None,
-        }
-    }
-
-    pub fn failed(at_ms: Ms, reason: &str) -> Phase {
-        Phase::Failed {
-            at_ms,
-            reason: reason.into(),
-            was_healthy: false,
-            cause: cairn_inference::control::FailureCause::Profile,
-        }
-    }
-
-    pub fn died(at_ms: Ms, reason: &str) -> Phase {
-        Phase::Failed {
-            at_ms,
-            reason: reason.into(),
-            was_healthy: true,
-            cause: cairn_inference::control::FailureCause::Profile,
-        }
-    }
-
-    pub fn machines(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|m| m.to_string()).collect()
-    }
-
-    pub fn inventory() -> cairn_inference::Inventory {
-        cairn_inference::Inventory::from_yaml(
-            r#"
-    models:
-      - {name: deepseek-ai/DeepSeek-V4-Flash}
-      - {name: nvidia/Qwen3.6-35B}
-      - {name: Qwen/Qwen3-Embedding-4B}
-    profiles:
-      - {id: dsv4f-tp2, model: {name: deepseek-ai/DeepSeek-V4-Flash}, servedName: deepseek-v4-flash, engine: {kind: command, start: ./start.sh}, requirements: {machines: 2}, aliases: [dsv4-flash]}
-      - {id: qwen36-fast, model: {name: nvidia/Qwen3.6-35B}, servedName: qwen36-fast, engine: {kind: command, start: ./start.sh}, requirements: {machines: 1}}
-      - {id: embed, model: {name: Qwen/Qwen3-Embedding-4B}, servedName: embed, engine: {kind: command, start: ./start.sh}, requirements: {machines: 1}}
-    deployments:
-      - {id: dsv4f-tp2, profile: dsv4f-tp2, machines: [sp1, sp2], head: sp1, apiPort: 8888, apiPath: /v1, healthPath: /v1/models}
-      - {id: qwen36-fast, profile: qwen36-fast, machines: [sp1], head: sp1, apiPort: 8001, apiPath: /v1, healthPath: /v1/models}
-      - {id: embed-fedora, profile: embed, machines: [fedora], head: fedora, apiPort: 8090, apiPath: /v1, healthPath: /health}
-      - {id: embed-bbs, profile: embed, machines: [bbs], head: bbs, apiPort: 8090, apiPath: /v1, healthPath: /health}
-    "#,
-        )
-        .unwrap()
-    }
-
-    pub fn load(secs: u64, download: u64) -> LoadRow {
-        LoadRow {
-            profile: String::new(),
-            requested_at: 0,
-            sent_at: None,
-            finished_at: 0,
-            healthy: true,
-            load_ms: Some((secs + download) * 1_000),
-            reason: None,
-            footprint: None,
-            footprint_source: None,
-            peak: None,
-            timing: Some(cairn_common::executor_protocol::StartTiming {
-                total_ms: (secs + download) * 1_000,
-                download_ms: download * 1_000,
-                engine_load_ms: Some(secs * 1_000),
-                ..Default::default()
-            }),
-        }
-    }
+    pub use cairn_fleet::models::testing::*;
 }
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use cairn_common::executor_protocol::{MachineModelResident, MachineRole};
@@ -180,10 +22,11 @@ use self::requests::{
 };
 use self::requests::{RequestState, Wait};
 use self::room::{drain, Drain, GangMachine, Room};
+use self::rules::overlay_catalog_verbs;
 pub use self::rules::{
     Acquirable, Activity, Departure, Input, Left, Pin, Plan, Preference, State, Why,
 };
-use self::settings::{EffectiveSettings, MeasuredLoad, Ms};
+use self::settings::{pool_settings, EffectiveSettings, Ms};
 use self::store::StoredPin;
 use super::{executor_public_name, Fleet};
 use crate::orchestrator::inference::load_inventory;
@@ -204,56 +47,37 @@ fn now_ms() -> Ms {
     cairn_fleet::unix_time_ms() as Ms
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Book {
-    pub state: State,
-    waits: BTreeMap<RequestId, Wait>,
-    holds: BTreeMap<DeploymentId, Option<Hold>>,
-    departures: Vec<Departure>,
-    catalog: BTreeMap<DeploymentId, Acquirable>,
-    pools: Vec<Pool>,
-    settings: BTreeMap<PoolKey, EffectiveSettings>,
-    footprints: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
-    needs: BTreeMap<DeploymentId, BTreeMap<String, u64>>,
-    capacity: BTreeMap<String, u64>,
-    stalled: BTreeSet<DeploymentId>,
-    held: BTreeMap<String, MachineHold>,
-    workspace_fence: BTreeSet<String>,
-    passed_at: Ms,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MachineHold {
-    pub machine: String,
-    pub lease: String,
-    pub holder: String,
-}
-
-#[derive(Default)]
-pub struct ModelPlacement {
-    by_machine: Mutex<HashMap<String, Vec<MachineModelResident>>>,
-    pub(in crate::fleet) refused: Mutex<BTreeSet<String>>,
-    wake: tokio::sync::Notify,
-    pub book: tokio::sync::Mutex<Book>,
-}
+pub use cairn_fleet::models::state::{Book, MachineHold, ModelPlacement};
 
 pub struct CapacityValidationGuard<'a> {
     _book: tokio::sync::MutexGuard<'a, Book>,
     _inventory: tokio::sync::MutexGuard<'static, ()>,
 }
 
-impl Fleet {
+impl Orchestrator {
     pub async fn lock_capacity_validation(&self) -> CapacityValidationGuard<'_> {
         let inventory = crate::orchestrator::inference::INVENTORY.lock().await;
-        let book = self.models.book.lock().await;
+        let book = self.fleet.models.book.lock().await;
         CapacityValidationGuard {
             _book: book,
             _inventory: inventory,
         }
     }
+}
 
-    pub fn validate_capacity_reservation(
+pub trait ModelsFleetExt {
+    fn validate_capacity_reservation(
+        &self,
+        executor_id: &str,
+        cores: u32,
+        memory_bytes: u64,
+    ) -> Result<(), String>;
+    fn wake_model_pass(&self);
+    fn model_residents(&self) -> HashMap<String, Vec<MachineModelResident>>;
+}
+
+impl ModelsFleetExt for Fleet {
+    fn validate_capacity_reservation(
         &self,
         executor_id: &str,
         cores: u32,
@@ -302,51 +126,29 @@ impl Fleet {
         Ok(())
     }
 
-    pub fn wake_model_pass(&self) {
-        self.models.wake.notify_one();
+    fn wake_model_pass(&self) {
+        self.models.wake();
     }
 
-    pub(crate) fn note_room_refusal(&self, machines: impl IntoIterator<Item = String>) {
-        let mut refused = self.models.refused.lock().unwrap();
-        let before = refused.len();
-        refused.extend(machines);
-        if refused.len() != before {
-            drop(refused);
-            self.wake_model_pass();
-        }
+    fn model_residents(&self) -> HashMap<String, Vec<MachineModelResident>> {
+        self.models.residents()
+    }
+}
+
+pub(crate) trait ModelsFleetInternal {
+    fn note_room_refusal(&self, machines: impl IntoIterator<Item = String>);
+    fn set_model_residents(&self, by_machine: HashMap<String, Vec<MachineModelResident>>);
+}
+
+impl ModelsFleetInternal for Fleet {
+    fn note_room_refusal(&self, machines: impl IntoIterator<Item = String>) {
+        self.models.note_room_refusal(machines);
     }
 
-    pub fn model_residents(&self) -> HashMap<String, Vec<MachineModelResident>> {
-        self.models.by_machine.lock().unwrap().clone()
-    }
-
-    pub(super) fn model_residents_named(&self, public_name: &str) -> Vec<MachineModelResident> {
-        self.models
-            .by_machine
-            .lock()
-            .unwrap()
-            .get(public_name)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    pub(in crate::fleet) fn set_model_residents(
-        &self,
-        by_machine: HashMap<String, Vec<MachineModelResident>>,
-    ) {
-        let mut changed = false;
-        {
-            let mut connections = self.lock_connections();
-            for entry in connections.values_mut() {
-                let residents = by_machine
-                    .get(&executor_public_name(entry))
-                    .cloned()
-                    .unwrap_or_default();
-                changed |= entry.model_residents != residents;
-                entry.model_residents = residents;
-            }
-            *self.models.by_machine.lock().unwrap() = by_machine;
-        }
+    fn set_model_residents(&self, by_machine: HashMap<String, Vec<MachineModelResident>>) {
+        let changed = self
+            .models
+            .replace_residents(&mut self.lock_connections(), by_machine);
         if changed {
             self.connection_ready.notify_waiters();
             self.machine_facts_posted_all();
@@ -395,33 +197,6 @@ impl Host for Fleet {
     fn publish(&self, by_machine: HashMap<String, Vec<MachineModelResident>>) {
         self.set_model_residents(by_machine);
     }
-}
-
-fn pool_settings(
-    pools: &[Pool],
-    catalog: &BTreeMap<DeploymentId, Acquirable>,
-    history: &BTreeMap<DeploymentId, Vec<LoadRow>>,
-    preferences: &BTreeMap<PoolKey, Preference>,
-) -> BTreeMap<PoolKey, EffectiveSettings> {
-    pools
-        .iter()
-        .map(|pool| {
-            let measured = catalog
-                .values()
-                .filter(|a| a.pool.as_ref() == Some(&pool.key))
-                .filter_map(|a| inference_control::reference_load(history.get(&a.deployment)?))
-                .filter_map(|load| {
-                    Some(MeasuredLoad {
-                        secs: load.engine_load_ms()?.div_ceil(1_000),
-                    })
-                })
-                .max_by_key(|load| load.secs);
-            let idle = preferences
-                .get(&pool.key)
-                .and_then(|p| p.idle_override_secs);
-            (pool.key.clone(), EffectiveSettings::derive(idle, measured))
-        })
-        .collect()
 }
 
 fn need_of(
@@ -677,31 +452,6 @@ async fn catalog_now(
     Ok((pools, catalog))
 }
 
-fn overlay_catalog_verbs(
-    catalog: &mut BTreeMap<DeploymentId, Acquirable>,
-    inventory: &Inventory,
-    declarations: &BTreeMap<String, cairn_config::inference::InferenceProfileDeclaration>,
-) {
-    for (id, deployment) in catalog {
-        let Some(profile) = inventory
-            .deployments
-            .get(id)
-            .and_then(|record| inventory.profiles.get(&record.profile))
-        else {
-            continue;
-        };
-        if let Some(declared) = declarations.get(profile.id.as_str()) {
-            let mut effective = profile.clone();
-            crate::orchestrator::inference_route::declare_profile(&mut effective, declared);
-            deployment.verbs =
-                cairn_inference::resolve_capabilities(&effective, Some(inventory)).verbs;
-        } else {
-            deployment.verbs =
-                cairn_inference::resolve_capabilities(profile, Some(inventory)).verbs;
-        }
-    }
-}
-
 fn gate_catalog(
     gate: &Gate,
     inventory: &Inventory,
@@ -754,7 +504,7 @@ async fn pass_locked(
             .filter(|(_, batches)| !batches.is_empty())
             .map(|(machine, _)| machine)
             .collect(),
-        refused: std::mem::take(&mut *host.models().refused.lock().unwrap()),
+        refused: host.models().take_refusals(),
     };
     let settings = pool_settings(&pools, &catalog, &history, &preferences);
     let pins: BTreeMap<DeploymentId, Pin> = stored_pins
@@ -888,7 +638,7 @@ pub async fn pass(db: &LocalDb, host: &dyn Host, now: Ms) -> Result<(), String> 
 }
 
 pub(crate) async fn pass_for_orchestrator(orch: &Orchestrator, now: Ms) -> Result<(), String> {
-    pass(&orch.db.local, orch.fleet.as_ref(), now).await?;
+    pass(&orch.db.local, &orch.fleet, now).await?;
     crate::orchestrator::inference_catalog::observe_placement(orch).await;
     Ok(())
 }
@@ -910,7 +660,7 @@ pub fn spawn(orch: Orchestrator) {
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = orch.fleet.models.wake.notified() => {}
+                _ = orch.fleet.models.notified() => {}
                 _ = ticks.tick() => {}
             }
             if let Err(error) = pass_for_orchestrator(&orch, now_ms()).await {
@@ -963,7 +713,7 @@ pub async fn request(
 ) -> Result<RequestHandle, String> {
     request_selection_with(
         &orch.db.local,
-        orch.fleet.as_ref(),
+        &orch.fleet,
         (model, None, verb),
         Some(&orch.config_dir),
         requester,
@@ -982,7 +732,7 @@ pub async fn request_profile(
 ) -> Result<RequestHandle, String> {
     request_selection_with(
         &orch.db.local,
-        orch.fleet.as_ref(),
+        &orch.fleet,
         (model, profile, None),
         None,
         requester,
@@ -1058,7 +808,7 @@ pub async fn request_selection_with(
 }
 
 pub async fn request_status(orch: &Orchestrator, id: RequestId) -> Result<RequestStatus, String> {
-    status_with(&orch.db.local, orch.fleet.as_ref(), id).await
+    status_with(&orch.db.local, &orch.fleet, id).await
 }
 
 pub async fn status_with(
@@ -1181,7 +931,7 @@ pub async fn hold_machine(
         },
     );
     drop(book);
-    host.models().wake.notify_one();
+    host.models().wake();
     Ok(())
 }
 
@@ -1206,14 +956,14 @@ pub async fn release_machine(host: &dyn Host, machine: &str, lease: &str) {
         book.held.remove(machine);
     }
     drop(book);
-    host.models().wake.notify_one();
+    host.models().wake();
 }
 
 pub async fn fence_for_workspace_teardown(
     orch: &Orchestrator,
     names: BTreeSet<String>,
 ) -> Result<(), String> {
-    let host = orch.fleet.as_ref();
+    let host = &orch.fleet;
     let mut book = host.models().book.lock().await;
     book.workspace_fence.extend(names);
     pass_locked(&orch.db.local, host, &mut book, now_ms()).await
@@ -1276,14 +1026,7 @@ fn leased_refusal(what: &str, held: &MachineHold) -> String {
 }
 
 pub async fn pin(orch: &Orchestrator, target: PinTarget, holder: &str) -> Result<String, String> {
-    pin_with(
-        &orch.db.local,
-        orch.fleet.as_ref(),
-        target,
-        holder,
-        now_ms(),
-    )
-    .await
+    pin_with(&orch.db.local, &orch.fleet, target, holder, now_ms()).await
 }
 
 pub async fn pin_outranking(
@@ -1291,15 +1034,7 @@ pub async fn pin_outranking(
     target: PinTarget,
     holder: &str,
 ) -> Result<String, String> {
-    pin_inner(
-        &orch.db.local,
-        orch.fleet.as_ref(),
-        target,
-        holder,
-        true,
-        now_ms(),
-    )
-    .await
+    pin_inner(&orch.db.local, &orch.fleet, target, holder, true, now_ms()).await
 }
 
 pub async fn pin_with(
@@ -1427,7 +1162,7 @@ pub async fn release(
 ) -> Result<String, String> {
     release_with(
         &orch.db.local,
-        orch.fleet.as_ref(),
+        &orch.fleet,
         target,
         holder,
         revoke,
@@ -1509,15 +1244,7 @@ pub async fn set_preference(
     warm: Option<Option<String>>,
     idle_secs: Option<Option<u64>>,
 ) -> Result<String, String> {
-    preference_with(
-        &orch.db.local,
-        orch.fleet.as_ref(),
-        pool,
-        warm,
-        idle_secs,
-        now_ms(),
-    )
-    .await
+    preference_with(&orch.db.local, &orch.fleet, pool, warm, idle_secs, now_ms()).await
 }
 
 pub async fn preference_with(
@@ -1598,14 +1325,7 @@ pub async fn unload(
     deployment: &DeploymentId,
     by: &str,
 ) -> Result<String, String> {
-    unload_with(
-        &orch.db.local,
-        orch.fleet.as_ref(),
-        deployment,
-        by,
-        now_ms(),
-    )
-    .await
+    unload_with(&orch.db.local, &orch.fleet, deployment, by, now_ms()).await
 }
 
 pub async fn unload_with(
@@ -1637,11 +1357,11 @@ pub async fn unload_with(
 }
 
 pub async fn start_by_hand(orch: &Orchestrator, id: &str, by: &str) -> Result<String, String> {
-    by_hand(&orch.db.local, orch.fleet.as_ref(), id, by, true, now_ms()).await
+    by_hand(&orch.db.local, &orch.fleet, id, by, true, now_ms()).await
 }
 
 pub async fn stop_by_hand(orch: &Orchestrator, id: &str, by: &str) -> Result<String, String> {
-    by_hand(&orch.db.local, orch.fleet.as_ref(), id, by, false, now_ms()).await
+    by_hand(&orch.db.local, &orch.fleet, id, by, false, now_ms()).await
 }
 
 pub async fn by_hand(
@@ -1794,7 +1514,7 @@ pub struct DeploymentUse {
 pub async fn deployment_use(
     orch: &Orchestrator,
 ) -> Result<BTreeMap<DeploymentId, DeploymentUse>, String> {
-    deployment_use_with(&orch.db.local, orch.fleet.as_ref()).await
+    deployment_use_with(&orch.db.local, &orch.fleet).await
 }
 
 pub async fn deployment_use_with(
@@ -1910,7 +1630,7 @@ pub const ANSWERED_SHOWN: usize = 100;
 
 pub async fn view(orch: &Orchestrator) -> Result<ModelsView, String> {
     let settings = crate::config::settings::load_inference(&orch.config_dir);
-    view_with_declarations(&orch.db.local, orch.fleet.as_ref(), &settings.profiles).await
+    view_with_declarations(&orch.db.local, &orch.fleet, &settings.profiles).await
 }
 
 #[cfg(feature = "test-utils")]

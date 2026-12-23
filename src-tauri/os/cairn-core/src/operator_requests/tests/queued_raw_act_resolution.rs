@@ -1,3 +1,8 @@
+use crate::fleet::DispatchFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::TestingFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::TestingFleetInternal2 as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 

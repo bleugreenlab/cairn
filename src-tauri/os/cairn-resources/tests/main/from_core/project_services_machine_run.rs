@@ -1,4 +1,6 @@
 use cairn_core::internal::callback::types::McpCallbackRequest;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::project_services::supervisor::testing::*;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex as StdMutex};

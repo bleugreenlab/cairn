@@ -3118,42 +3118,7 @@ pub enum HandleAttachment {
     Unavailable { handle: String, reason: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ObservationWriteError {
-    Transient(String),
-    Refused(String),
-}
-
-impl ObservationWriteError {
-    pub fn from_store(context: &str, error: cairn_core_base::storage::DbError) -> Self {
-        let message = format!("{context}: {error}");
-        if error.is_transient() {
-            Self::Transient(message)
-        } else {
-            Self::Refused(message)
-        }
-    }
-}
-
-impl From<cairn_core_base::storage::DbError> for ObservationWriteError {
-    fn from(error: cairn_core_base::storage::DbError) -> Self {
-        Self::from_store("check store", error)
-    }
-}
-
-impl std::fmt::Display for ObservationWriteError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Transient(message) | Self::Refused(message) => f.write_str(message),
-        }
-    }
-}
-
-impl From<ObservationWriteError> for String {
-    fn from(error: ObservationWriteError) -> Self {
-        error.to_string()
-    }
-}
+pub use cairn_core_base::storage::check_lane_adoptions::ObservationWriteError;
 
 #[allow(clippy::too_many_arguments)]
 async fn attach_manual_check_observation_conn(

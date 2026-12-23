@@ -1,4 +1,5 @@
 use super::*;
+use crate::fleet::ColocatedFleetExt as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HOUR: i64 = 60 * 60 * 1000;

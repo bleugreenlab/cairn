@@ -1,6 +1,7 @@
 #[cfg(any(test, feature = "test-utils"))]
 use super::output_guard;
 use super::Fleet;
+use crate::fleet::*;
 #[cfg(feature = "test-utils")]
 use cairn_common::executor_protocol::CellRequest;
 #[cfg(any(test, feature = "test-utils"))]
@@ -10,9 +11,34 @@ use cairn_fleet::callback_sink::RunnerContextExecutorBinding;
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::callback_sink::{RunnerCallbackContext, RunnerContextEntry};
 
-impl Fleet {
+pub trait RelayAuthorityFleetExt {
     #[cfg(feature = "test-utils")]
-    pub fn send_linked_launch_for_test(
+    fn send_linked_launch_for_test(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        request: &CellRequest,
+        message: cairn_common::executor_protocol::ExecutorMessage,
+    ) -> Result<(), String>;
+    #[cfg(any(test, feature = "test-utils"))]
+    fn admit_bound_batch_context_for_test(
+        &self,
+        runner_context_id: &str,
+        executor_id: &str,
+        generation: u64,
+        request_id: &str,
+        attempt_id: &str,
+        run_id: &str,
+    );
+    fn reports_resident_output_end(
+        &self,
+        holder: &cairn_common::executor_protocol::ResidencyHolder,
+    ) -> bool;
+}
+
+impl RelayAuthorityFleetExt for Fleet {
+    #[cfg(feature = "test-utils")]
+    fn send_linked_launch_for_test(
         &self,
         executor_id: &str,
         generation: u64,
@@ -32,7 +58,7 @@ impl Fleet {
     }
 
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn admit_bound_batch_context_for_test(
+    fn admit_bound_batch_context_for_test(
         &self,
         runner_context_id: &str,
         executor_id: &str,
@@ -67,6 +93,31 @@ impl Fleet {
         );
     }
 
+    fn reports_resident_output_end(
+        &self,
+        holder: &cairn_common::executor_protocol::ResidencyHolder,
+    ) -> bool {
+        let Some(id) = self.holder_executor(holder) else {
+            return false;
+        };
+        self.lock_connections()
+            .get(&id)
+            .is_some_and(|connection| connection.advertisement.capabilities.resident_output_end)
+    }
+}
+
+pub(crate) trait RelayAuthorityFleetInternal {
+    fn holder_executor(
+        &self,
+        holder: &cairn_common::executor_protocol::ResidencyHolder,
+    ) -> Option<String>;
+    fn holds_refresh_for_terminal_command(
+        &self,
+        holder: &cairn_common::executor_protocol::ResidencyHolder,
+    ) -> Option<bool>;
+}
+
+impl RelayAuthorityFleetInternal for Fleet {
     fn holder_executor(
         &self,
         holder: &cairn_common::executor_protocol::ResidencyHolder,
@@ -89,19 +140,7 @@ impl Fleet {
             })
     }
 
-    pub fn reports_resident_output_end(
-        &self,
-        holder: &cairn_common::executor_protocol::ResidencyHolder,
-    ) -> bool {
-        let Some(id) = self.holder_executor(holder) else {
-            return false;
-        };
-        self.lock_connections()
-            .get(&id)
-            .is_some_and(|connection| connection.advertisement.capabilities.resident_output_end)
-    }
-
-    pub(crate) fn holds_refresh_for_terminal_command(
+    fn holds_refresh_for_terminal_command(
         &self,
         holder: &cairn_common::executor_protocol::ResidencyHolder,
     ) -> Option<bool> {

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use cairn_common::executor_protocol::DeploymentApiKey;
 use cairn_config::inference::InferenceProfileDeclaration;
+use cairn_fleet::models::rules::declare_profile;
 use cairn_inference::control::Phase;
 use cairn_inference::served::{
     self, deployments_serving, resolve_capabilities, EngineMeasure, ServedModel,
@@ -12,7 +13,7 @@ use cairn_inference::{
     unknown_address, Addresses, Deployment, DeploymentId, InferenceProfile, InferenceProfileId,
     Inventory, Network,
 };
-use cairn_models::types::catalog::{Modalities, VerbKind};
+use cairn_models::types::catalog::VerbKind;
 use cairn_models::wire::withdrawal::Withdrawal;
 
 use super::inference::load_inventory;
@@ -137,21 +138,6 @@ pub(crate) fn declare(
             continue;
         };
         declare_profile(profile, declared);
-    }
-}
-
-pub(crate) fn declare_profile(
-    profile: &mut InferenceProfile,
-    declared: &InferenceProfileDeclaration,
-) {
-    if let Some(verbs) = &declared.verbs {
-        profile.verbs = Some(verbs.clone());
-    }
-    if let (Some(input), Some(output)) = (&declared.input_modalities, &declared.output_modalities) {
-        profile.modalities = Some(Modalities {
-            input: input.clone(),
-            output: output.clone(),
-        });
     }
 }
 

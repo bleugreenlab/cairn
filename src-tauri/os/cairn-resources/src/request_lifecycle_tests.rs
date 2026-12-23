@@ -1,4 +1,8 @@
 use super::*;
+use cairn_core::internal::fleet::HealthFleetExt as _;
+use cairn_core::internal::fleet::ListenerFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::QueueTestingFleetExt as _;
 use cairn_core::internal::runs::batches::ledger::{self, testing as seed, Description, End};
 
 const REQUEST: &str = "472b219b-3852-4a74-867a-df41db86dfa2";

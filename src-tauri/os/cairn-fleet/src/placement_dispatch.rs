@@ -224,7 +224,7 @@ pub fn abandon_shared_assignment(core: &mut Dispatcher, id: u64) {
     core.shared_memory.abandon_ungranted(id);
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     // WHY: lock order: the caller takes the connection lock, then the placement
     // lock, and both come before `windows_publish_hosts`, taken here.
     pub fn dispatch_locked(
@@ -273,7 +273,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         self.counters
             .placement_work(work.passes, work.fit_evaluations);
         #[cfg(any(test, feature = "internal-api"))]
-        if START_OPEN {
+        if self.test_admission_open {
             let stranded = placing.core.stranded(now);
             assert!(
                 stranded.is_empty(),
@@ -546,7 +546,7 @@ pub fn needs_nesting(request: &CellRequest) -> bool {
         .is_some_and(|selector| selector.requires_macos_nested_sandbox_write)
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn dispatcher_declined(
         &self,
         entry_id: &str,
@@ -596,7 +596,30 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 
     // WHY: lock order: the caller holds the connection lock.
-    pub fn dispatcher_room(
+    pub fn post_placement_room(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        seq: u64,
+        room: AnnouncedRoom,
+        refused: impl FnOnce(Vec<String>),
+        room_changed: impl FnOnce(),
+    ) -> bool {
+        let mut refigure = false;
+        self.record_room(executor_id, generation, seq, room, |connections, room| {
+            refigure = self.dispatcher_room(
+                connections,
+                executor_id,
+                generation,
+                (seq, room),
+                refused,
+                room_changed,
+            );
+        });
+        refigure
+    }
+
+    fn dispatcher_room(
         &self,
         connections: &HashMap<String, ExecutorConnectionState>,
         executor_id: &str,
@@ -893,7 +916,7 @@ struct PlacementSnapshot {
     seen: HashMap<String, Epoch>,
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     fn figure_snapshot(
         &self,
         request: &CellRequest,
@@ -1092,7 +1115,7 @@ struct PlacementPricing<'a> {
     pub now: u64,
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     async fn price_placement_snapshot(&self, input: PlacementPricing<'_>) -> Figured {
         use crate::{
             connection::candidate_warmth, placement_record::PlacementReplayInputs,
@@ -1208,8 +1231,297 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    pub async fn run_placing_deadlines(&self, tick: impl Fn(), expire: impl Fn(u64)) {
+impl<H> FleetRuntime<H> {
+    pub fn note_dispatch_room_refusals(&self, machines: Vec<String>) {
+        if !machines.is_empty() {
+            self.models.note_room_refusal(machines);
+        }
+    }
+}
+
+pub struct JoinedDispatcher<'a, H> {
+    fleet: &'a FleetRuntime<H>,
+    pub entry_id: String,
+}
+
+impl<'a, H> JoinedDispatcher<'a, H> {
+    pub fn new(fleet: &'a FleetRuntime<H>, entry_id: String) -> Self {
+        Self { fleet, entry_id }
+    }
+}
+
+impl<H> Drop for JoinedDispatcher<'_, H> {
+    fn drop(&mut self) {
+        self.fleet.leave_dispatcher(&self.entry_id, |rooms| {
+            self.fleet.note_dispatch_room_refusals(rooms)
+        });
+    }
+}
+
+type SnapshotCallback<H> =
+    fn(&Arc<FleetRuntime<H>>) -> Option<futures_util::future::BoxFuture<'static, ()>>;
+
+impl<H: Send + 'static> FleetRuntime<H> {
+    pub fn ensure_placing_task(self: &Arc<Self>, after_snapshot: SnapshotCallback<H>) {
+        if self
+            .placing_task
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        self.supervise("placement deadline", move |fleet| async move {
+            fleet
+                .run_placing_deadlines(
+                    || fleet.shared_memory_history_tick(after_snapshot),
+                    |rooms| fleet.note_dispatch_room_refusals(rooms),
+                )
+                .await;
+        });
+        self.supervise("learned needs re-figure", move |fleet| {
+            fleet.run_learned_refigures(after_snapshot)
+        });
+    }
+
+    pub fn refigure_after_memory_facts(
+        self: &Arc<Self>,
+        executor_id: &str,
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        let members = self
+            .host_memory_history
+            .lock()
+            .unwrap()
+            .projection(executor_id, crate::host_memory::elapsed_ms())
+            .map(|p| p.member_ids)
+            .unwrap_or_else(|| vec![executor_id.to_owned()]);
+        if members.len() > 1 {
+            self.rewalk_shared_memory_members(&members, |rooms| {
+                self.note_dispatch_room_refusals(rooms)
+            });
+        }
+        for member in members {
+            self.refigure_after_facts(&member, after_snapshot);
+        }
+    }
+
+    pub fn placement_ingress_scope(
+        self: &Arc<Self>,
+        after_snapshot: SnapshotCallback<H>,
+        scrub_outcome: fn(&mut CellOutcome),
+        publisher_facts_posted: fn(&Arc<Self>, &str),
+    ) -> PlacementIngressScope<'_, H> {
+        PlacementIngressScope {
+            fleet: self,
+            after_snapshot,
+            scrub_outcome,
+            publisher_facts_posted,
+        }
+    }
+
+    pub fn schedule_offer_cooldown(
+        self: &Arc<Self>,
+        executor_id: &str,
+        generation: u64,
+        silence: OfferSilence,
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        let fleet = self.clone();
+        let executor_id = executor_id.to_owned();
+        let wait =
+            std::time::Duration::from_millis(silence.until_unix_ms.saturating_sub(unix_time_ms()));
+        self.spawn_placement_task(async move {
+            tokio::time::sleep(wait).await;
+            if fleet.offer_cooldown_is_current(&executor_id, generation, silence.until_unix_ms) {
+                fleet.refigure_after_facts(&executor_id, after_snapshot);
+            }
+        });
+    }
+
+    pub fn placement_room_posted(
+        self: &Arc<Self>,
+        executor_id: &str,
+        generation: u64,
+        seq: u64,
+        room: AnnouncedRoom,
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        if self.post_placement_room(
+            executor_id,
+            generation,
+            seq,
+            room,
+            |machines| self.note_dispatch_room_refusals(machines),
+            || self.note_merge_queue_room_changed(),
+        ) {
+            self.spawn_refigure(Some(executor_id.to_owned()), false, after_snapshot);
+        }
+    }
+
+    pub fn placement_link_attached(
+        self: &Arc<Self>,
+        executor_id: &str,
+        generation: u64,
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        self.observe_facts_change(crate::host::FleetFactsChange::Executor(executor_id));
+        if self.dispatcher_attached(
+            executor_id,
+            generation,
+            placement_facts,
+            |rooms| self.note_dispatch_room_refusals(rooms),
+            || self.note_merge_queue_room_changed(),
+        ) {
+            self.spawn_refigure(Some(executor_id.to_owned()), false, after_snapshot);
+        }
+    }
+
+    pub fn placement_link_detached(
+        self: &Arc<Self>,
+        executor_id: &str,
+        generation: u64,
+        released_offers: &[String],
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        self.observe_facts_change(crate::host::FleetFactsChange::Executor(executor_id));
+        let dependent =
+            self.dispatcher_detached(executor_id, generation, released_offers, |rooms| {
+                self.note_dispatch_room_refusals(rooms)
+            });
+        self.note_merge_queue_room_changed();
+        if dependent {
+            self.spawn_refigure(None, true, after_snapshot);
+        }
+    }
+
+    fn shared_memory_history_tick(self: &Arc<Self>, after_snapshot: SnapshotCallback<H>) {
+        let members: HashSet<_> = self
+            .host_memory_history
+            .lock()
+            .unwrap()
+            .projections(crate::host_memory::elapsed_ms())
+            .into_iter()
+            .flat_map(|projection| projection.member_ids)
+            .collect();
+        for member in members {
+            self.refigure_after_facts(&member, after_snapshot);
+        }
+    }
+
+    pub fn refigure_after_all_facts(self: &Arc<Self>, after_snapshot: SnapshotCallback<H>) {
+        let machines: Vec<_> = self.connections.lock().keys().cloned().collect();
+        for executor_id in machines {
+            self.refigure_after_facts(&executor_id, after_snapshot);
+        }
+    }
+
+    pub fn refigure_after_facts(
+        self: &Arc<Self>,
+        executor_id: &str,
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        if self.machine_facts_posted(executor_id, |rooms| self.note_dispatch_room_refusals(rooms)) {
+            self.spawn_refigure(Some(executor_id.to_owned()), false, after_snapshot);
+        }
+    }
+
+    pub fn spawn_refigure(
+        self: &Arc<Self>,
+        only: Option<String>,
+        dependent_only: bool,
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        let fleet = self.clone();
+        self.spawn_placement_task(async move {
+            fleet
+                .refigure_with_host(only.as_deref(), false, dependent_only, after_snapshot)
+                .await;
+        });
+    }
+
+    async fn refigure_with_host(
+        self: &Arc<Self>,
+        only: Option<&str>,
+        learned: bool,
+        dependent_only: bool,
+        after_snapshot: SnapshotCallback<H>,
+    ) {
+        self.refigure(
+            only,
+            learned,
+            dependent_only,
+            |identity| self.purposes.lock().unwrap().cadence_lane(identity),
+            || after_snapshot(self),
+            |rooms| self.note_dispatch_room_refusals(rooms),
+        )
+        .await;
+    }
+
+    fn supervise<Task, Run>(self: &Arc<Self>, name: &'static str, task: Task)
+    where
+        Task: Fn(Arc<Self>) -> Run + Send + 'static,
+        Run: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let fleet = self.clone();
+        let supervisor = async move {
+            loop {
+                match cairn_common::task::spawn(task(fleet.clone())).await {
+                    Ok(()) => return,
+                    Err(error) if error.is_panic() => {
+                        let panic = error.into_panic();
+                        let said = panic
+                            .downcast_ref::<&str>()
+                            .map(|said| (*said).to_string())
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "no message".into());
+                        log::error!("the {name} task panicked ({said}); starting it again");
+                    }
+                    Err(_) => return,
+                }
+                tokio::select! {
+                    _ = fleet.runner_stop.stopped() => return,
+                    () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                }
+            }
+        };
+        self.spawn_placement_task(supervisor);
+    }
+
+    pub(crate) fn spawn_placement_task(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        match &self.host_runtime {
+            Some(runtime) => {
+                cairn_common::task::spawn_on(runtime, work);
+            }
+            None => {
+                cairn_common::task::spawn(work);
+            }
+        }
+    }
+
+    async fn run_learned_refigures(self: Arc<Self>, after_snapshot: SnapshotCallback<H>) {
+        let mut learned = crate::profile_reads::needs_moved();
+        learned.borrow_and_update();
+        self.refigure_with_host(None, true, false, after_snapshot)
+            .await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.runner_stop.stopped() => return,
+                changed = learned.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    self.refigure_with_host(None, true, false, after_snapshot).await;
+                }
+            }
+        }
+    }
+}
+
+impl<H> FleetRuntime<H> {
+    async fn run_placing_deadlines(&self, tick: impl Fn(), refused: impl Fn(Vec<String>)) {
         use std::time::Duration;
         let mut shared_history = tokio::time::interval(Duration::from_secs(5));
         shared_history.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1230,27 +1542,17 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                 () = self.placing_deadline.notified() => {}
                 _ = shared_history.tick() => tick(),
                 () = deadline => {
-                    if START_OPEN && std::mem::take(&mut self.lock_placing().panic_at_deadline) {
+                    if self.test_admission_open && std::mem::take(&mut self.lock_placing().panic_at_deadline) {
                         panic!("injected into the placement deadline task");
                     }
-                    expire(unix_time_ms());
+                    self.expire_placing(unix_time_ms(), &refused);
                 }
             }
         }
     }
 
-    pub fn expire_placing(
-        &self,
-        now: u64,
-        account: impl Fn(
-            &HashMap<String, ExecutorConnectionState>,
-            &PlacementState<H>,
-            &str,
-            &HashMap<String, crate::queue::EntryDecline>,
-            Option<&str>,
-        ) -> Vec<cairn_common::executor_protocol::PlacementRejection>,
-        refused: impl FnOnce(Vec<String>),
-    ) {
+    pub fn expire_placing(&self, now: u64, refused: impl FnOnce(Vec<String>)) {
+        let unattached = self.unattached_enrolled_remotes();
         loop {
             // WHY: Read the queue before locking placement; retry if an entry joined in that window.
             let entry_ids = self.lock_placing().core.expiring(now);
@@ -1280,13 +1582,20 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
             }
             for entry_id in expiring {
                 let (declines, offered_to) = &inputs[&entry_id];
-                let rejected = account(
+                let rejected = account_rows(
                     &connections,
+                    &unattached,
                     &placing,
                     &entry_id,
                     declines,
                     offered_to.as_deref(),
-                );
+                    now,
+                )
+                .map(|account| account.rows)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| row.recorded(now))
+                .collect();
                 placing.expiring.insert(entry_id, rejected);
             }
             refused(
@@ -1326,7 +1635,7 @@ pub type RefigureWork = (
     Option<crate::candidate::HostedWork>,
 );
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     fn snapshot_refigure_work(&self, learned: bool, dependent_only: bool) -> Vec<RefigureWork> {
         self.lock_placing()
             .pending
@@ -1471,7 +1780,7 @@ struct PlacementRefusal {
     decision: Option<cairn_common::executor_protocol::PlacementDecision>,
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     fn join_figured(
         &self,
         join: PlacementJoin<'_>,
@@ -1530,9 +1839,12 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
                         format!("{:?}", candidate.hosted.as_ref().unwrap_or(&candidate.need))
                     })
                     .unwrap_or_default();
-                return JoinedPlacement::Refused(Box::new(PlacementRefusal { outcome: crate::placement_record::executor_unavailable(format!(
+                return JoinedPlacement::Refused(Box::new(PlacementRefusal {
+                    outcome: crate::placement_record::executor_unavailable(format!(
                         "this work can never fit any announced machine while standing residents remain, even after running commands end: needs {need}"
-                    )), decision: None }));
+                    )),
+                    decision: None,
+                }));
             }
         }
         // WHY: Reseating also takes the placement lock, so a new subscriber cannot be lost during join.
@@ -1959,7 +2271,7 @@ pub fn account_rows<H>(
     })
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn placement_account(
         &self,
         entry_id: &str,
@@ -2071,16 +2383,13 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-pub struct PendingSharedGrant<'a, const START_OPEN: bool, H> {
-    runtime: &'a FleetRuntime<START_OPEN, H>,
+pub struct PendingSharedGrant<'a, H> {
+    runtime: &'a FleetRuntime<H>,
     charge_id: Option<u64>,
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
-    pub fn hold_shared_grant(
-        &self,
-        charge_id: Option<u64>,
-    ) -> PendingSharedGrant<'_, START_OPEN, H> {
+impl<H> FleetRuntime<H> {
+    pub fn hold_shared_grant(&self, charge_id: Option<u64>) -> PendingSharedGrant<'_, H> {
         PendingSharedGrant {
             runtime: self,
             charge_id,
@@ -2091,13 +2400,13 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-impl<const START_OPEN: bool, H> PendingSharedGrant<'_, START_OPEN, H> {
+impl<H> PendingSharedGrant<'_, H> {
     pub fn delivered(&mut self) {
         self.charge_id = None;
     }
 }
 
-impl<const START_OPEN: bool, H> Drop for PendingSharedGrant<'_, START_OPEN, H> {
+impl<H> Drop for PendingSharedGrant<'_, H> {
     fn drop(&mut self) {
         if let Some(id) = self.charge_id {
             self.runtime.abandon_pending_shared_grant(id);
@@ -2105,7 +2414,7 @@ impl<const START_OPEN: bool, H> Drop for PendingSharedGrant<'_, START_OPEN, H> {
     }
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn leave_dispatcher(&self, entry_id: &str, refused: impl FnOnce(Vec<String>)) {
         let connections = self.connections.lock();
         let mut placing = self.lock_placing();
@@ -2142,7 +2451,7 @@ fn describe_bound(ms: u64) -> String {
     }
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn wait_horizon_outcome(
         &self,
         request: &CellRequest,
@@ -2184,7 +2493,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
         pinned: bool,
         now_unix_ms: u64,
         released: F,
-    ) -> Result<Option<OfferProbe<'_, START_OPEN, H, F>>, OfferProbeBlocked> {
+    ) -> Result<Option<OfferProbe<'_, H, F>>, OfferProbeBlocked> {
         if pinned {
             return Ok(None);
         }
@@ -2370,7 +2679,7 @@ fn offer_miss_is_the_peers(entry: &ExecutorConnectionState, now_unix_ms: u64) ->
         && (phase == link_clock::IngestPhase::Idle || phase_age_ms < INGEST_BACKLOG_EXCUSE_MS)
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     fn offer_answer_timeout_ms(&self) -> u64 {
         match self.offer_timings.answer_timeout_ms.load(Ordering::Relaxed) {
             0 => OFFER_ANSWER_TIMEOUT_MS,
@@ -2521,7 +2830,7 @@ enum OfferSend {
     Sent,
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     fn send_placement_offer(
         &self,
         offer: PlacementOffer<'_>,
@@ -2648,15 +2957,15 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
 #[derive(Debug)]
 pub struct OfferProbeBlocked;
 
-pub struct OfferProbe<'a, const START_OPEN: bool, H, F: FnOnce(&str)> {
-    runtime: &'a FleetRuntime<START_OPEN, H>,
+pub struct OfferProbe<'a, H, F: FnOnce(&str)> {
+    runtime: &'a FleetRuntime<H>,
     executor_id: String,
     generation: u64,
     entry_id: String,
     released: Option<F>,
 }
 
-impl<const START_OPEN: bool, H, F: FnOnce(&str)> Drop for OfferProbe<'_, START_OPEN, H, F> {
+impl<H, F: FnOnce(&str)> Drop for OfferProbe<'_, H, F> {
     fn drop(&mut self) {
         if self
             .runtime
@@ -2675,7 +2984,78 @@ pub trait PlacementOfferObserver: Sync {
     fn room_refused(&self, machines: Vec<String>);
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+pub struct PlacementIngressScope<'a, H> {
+    fleet: &'a Arc<FleetRuntime<H>>,
+    after_snapshot: SnapshotCallback<H>,
+    scrub_outcome: fn(&mut CellOutcome),
+    publisher_facts_posted: fn(&Arc<FleetRuntime<H>>, &str),
+}
+
+impl<H: Send + 'static> crate::execution_lifetime::ExecutorIngressHost
+    for PlacementIngressScope<'_, H>
+{
+    fn scrub_outcome(&self, outcome: &mut CellOutcome) {
+        (self.scrub_outcome)(outcome);
+    }
+
+    fn machine_facts_posted(&self, executor_id: &str) {
+        self.fleet
+            .refigure_after_facts(executor_id, self.after_snapshot);
+    }
+
+    fn publisher_facts_posted(&self, executor_id: &str) {
+        (self.publisher_facts_posted)(self.fleet, executor_id);
+    }
+
+    fn memory_facts_posted(&self, executor_id: &str) {
+        self.fleet
+            .refigure_after_memory_facts(executor_id, self.after_snapshot);
+    }
+
+    fn placement_room_changed(&self, executor_id: &str) {
+        self.fleet
+            .spawn_refigure(Some(executor_id.to_owned()), false, self.after_snapshot);
+    }
+
+    fn dispatch_room_refusals(&self, machines: Vec<String>) {
+        self.fleet.note_dispatch_room_refusals(machines);
+    }
+}
+
+pub struct PlacementOfferScope<'a, H> {
+    fleet: &'a Arc<FleetRuntime<H>>,
+    after_snapshot: SnapshotCallback<H>,
+}
+
+impl<H: Send + 'static> FleetRuntime<H> {
+    pub fn placement_offer_scope(
+        self: &Arc<Self>,
+        after_snapshot: SnapshotCallback<H>,
+    ) -> PlacementOfferScope<'_, H> {
+        PlacementOfferScope {
+            fleet: self,
+            after_snapshot,
+        }
+    }
+}
+
+impl<H: Send + 'static> PlacementOfferObserver for PlacementOfferScope<'_, H> {
+    fn probe_released(&self, executor: &str) {
+        self.fleet
+            .refigure_after_facts(executor, self.after_snapshot);
+    }
+
+    fn schedule_cooldown(&self, executor: &str, generation: u64, silence: OfferSilence) {
+        self.fleet
+            .schedule_offer_cooldown(executor, generation, silence, self.after_snapshot);
+    }
+
+    fn room_refused(&self, machines: Vec<String>) {
+        self.fleet.note_dispatch_room_refusals(machines);
+    }
+}
+
+impl<H> FleetRuntime<H> {
     pub async fn offer_once(
         &self,
         offer: PlacementOffer<'_>,
@@ -2729,7 +3109,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn room_taken_first_on(
         &self,
         identity: &crate::RequestIdentity,
@@ -2785,7 +3165,7 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn machine_facts_posted(
         &self,
         executor_id: &str,
@@ -2843,7 +3223,7 @@ use cairn_common::executor_protocol::ExecutorSubstrateState;
 pub const NO_COLOCATED_EXECUTOR: &str =
     "no colocated executor is configured, enrolled, or being supervised";
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub fn refusal_at_join(
         &self,
         request: &CellRequest,
@@ -3027,7 +3407,7 @@ pub struct FigureRequest<'a> {
     pub only: Option<&'a str>,
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     pub async fn figure(
         &self,
         input: FigureRequest<'_>,
@@ -3126,6 +3506,60 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     }
 }
 
+pub struct PlacementJoinScope<'a, H> {
+    fleet: &'a Arc<FleetRuntime<H>>,
+    policy: &'a crate::preparation::ActivePlacementPolicy,
+    after_snapshot: SnapshotCallback<H>,
+}
+
+impl<H: Send + 'static> FleetRuntime<H> {
+    pub fn placement_join_scope<'a>(
+        self: &'a Arc<Self>,
+        policy: &'a crate::preparation::ActivePlacementPolicy,
+        after_snapshot: SnapshotCallback<H>,
+    ) -> PlacementJoinScope<'a, H> {
+        PlacementJoinScope {
+            fleet: self,
+            policy,
+            after_snapshot,
+        }
+    }
+}
+
+impl<H: Send + 'static> PlacementJoinHost for PlacementJoinScope<'_, H> {
+    fn ensure_placing_task(&self) {
+        self.fleet.ensure_placing_task(self.after_snapshot);
+    }
+
+    fn cadence_lane(&self, identity: &crate::RequestIdentity) -> Option<(String, String)> {
+        self.fleet.purposes.lock().unwrap().cadence_lane(identity)
+    }
+
+    fn after_snapshot(&self) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        (self.after_snapshot)(self.fleet)
+    }
+
+    fn refusal_policy(
+        &self,
+        request: &CellRequest,
+    ) -> cairn_common::executor_protocol::PlacementPolicyEvidence {
+        self.policy.evidence(request, false)
+    }
+
+    fn pipe_floor_refuses(&self, request: &CellRequest, now: u64) -> bool {
+        self.fleet
+            .colocated_pipe_floor_refuses(crate::eligibility::pipe_floor_work(request), now)
+    }
+
+    fn seat(&self, identity: &crate::RequestIdentity) -> crate::seat::Seat {
+        self.fleet.seat_of(identity)
+    }
+
+    fn room_refused(&self, rooms: Vec<String>) {
+        self.fleet.note_dispatch_room_refusals(rooms);
+    }
+}
+
 pub trait PlacementJoinHost: Sync {
     fn ensure_placing_task(&self);
     fn cadence_lane(&self, identity: &crate::RequestIdentity) -> Option<(String, String)>;
@@ -3139,7 +3573,7 @@ pub trait PlacementJoinHost: Sync {
     fn room_refused(&self, rooms: Vec<String>);
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     #[allow(clippy::result_large_err)]
     pub async fn join_dispatcher(
         &self,
@@ -3310,7 +3744,7 @@ pub struct Placement {
     pub admission: cairn_common::executor_protocol::AdmissionMode,
 }
 
-impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+impl<H> FleetRuntime<H> {
     #[allow(clippy::result_large_err)]
     pub async fn await_assignment(
         &self,
@@ -3571,6 +4005,128 @@ impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
 
 #[cfg(test)]
 mod tests {
+    use crate::testing::{fleet_entry, place, targeted_request};
+    use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
+
+    #[tokio::test]
+    async fn an_assignment_delivered_before_a_strike_is_not_offered_into_its_cooldown() {
+        use super::*;
+
+        let pool = FleetRuntime::<()>::default();
+        let now = unix_time_ms();
+        let (executor_id, connection) =
+            crate::testing::fleet_entry_at(COLOCATED_EXECUTOR_ID, "macos", 0, &[], now);
+        let generation = connection.generation;
+        connection.link_clock.stage(0, 0);
+        pool.connections.lock().insert(executor_id, connection);
+        let strike = |at| {
+            let seen = pool
+                .offer_answers(COLOCATED_EXECUTOR_ID, generation)
+                .unwrap();
+            pool.offer_went_unanswered(COLOCATED_EXECUTOR_ID, generation, seen, at)
+                .expect("the miss is the machine's")
+        };
+        let take = |entry: &str, pinned, at| {
+            pool.take_offer_probe(COLOCATED_EXECUTOR_ID, generation, entry, pinned, at, |_| {})
+        };
+
+        assert!(
+            matches!(take("before", false, now), Ok(None)),
+            "no cooldown, no probe"
+        );
+        let first = strike(now);
+        assert!(take("delivered-earlier", false, now + 1).is_err());
+        assert!(matches!(take("pinned", true, now + 1), Ok(None)));
+
+        let after = first.until_unix_ms;
+        let probe = take("probe", false, after).expect("an expired cooldown issues a probe");
+        assert!(probe.is_some());
+        assert!(take("second", false, after).is_err(), "one probe at a time");
+        let second = strike(after + 1);
+        drop(probe);
+        assert_eq!(second.strikes, 2);
+        assert!(
+            take("second", false, after + 2).is_err(),
+            "a failed probe's longer cooldown binds at the offer too"
+        );
+        assert!(matches!(
+            take("second", false, second.until_unix_ms),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn placement_passes_over_a_drained_machine_without_asking_it() {
+        let mut connections = HashMap::from([
+            fleet_entry(COLOCATED_EXECUTOR_ID, "macos", 0, &[]),
+            fleet_entry("bglab-sp1", "linux", 0, &[]),
+        ]);
+        connections
+            .get_mut(COLOCATED_EXECUTOR_ID)
+            .unwrap()
+            .colocated = true;
+        connections.get_mut("bglab-sp1").unwrap().drained = true;
+        connections.get_mut("bglab-sp1").unwrap().drain_blockers =
+            vec![cairn_common::executor_protocol::DrainBlocker {
+                owner: "thread:maintenance".into(),
+                reason: "repair storage".into(),
+                refs: vec!["cairn://p/cairn/6226".into()],
+                generation: 1,
+                incarnation: None,
+                estimate: None,
+                admission_effect: Default::default(),
+            }];
+        let mut request = targeted_request("linux");
+        request.executor = Some(ExecutorSelector {
+            name: Some("bglab-sp1".into()),
+            ..ExecutorSelector::default()
+        });
+
+        let refusal = place(&connections, &request)
+            .expect_err("a fleet whose only matching machine is drained refuses");
+        assert!(refusal.contains("repair storage"), "{refusal}");
+        assert!(refusal.contains("cairn://p/cairn/6226"), "{refusal}");
+        request.pinned_executor_id = Some("bglab-sp1".into());
+        let pinned = place(&connections, &request).unwrap_err();
+        assert!(
+            pinned.contains("repair storage") && pinned.contains("cairn://p/cairn/6226"),
+            "{pinned}"
+        );
+        request.pinned_executor_id = None;
+        let rejected = horizon_rows(&connections, &[], &request, &[], crate::testing::NOW);
+        let CellOutcome::Unavailable {
+            diagnostic,
+            reason: CellUnavailableReason::NoMatchingExecutor { rejected },
+        } = horizon_outcome(&connections, &[], &request, &rejected)
+        else {
+            panic!("a drained target must refuse at the horizon");
+        };
+        assert!(
+            diagnostic.contains("repair storage") && diagnostic.contains("cairn://p/cairn/6226"),
+            "{diagnostic}"
+        );
+        let drained = rejected
+            .iter()
+            .find(|row| row.executor_id == "bglab-sp1")
+            .unwrap();
+        assert_eq!(drained.drain_blockers[0].reason, "repair storage");
+        assert_eq!(drained.drain_blockers[0].refs, ["cairn://p/cairn/6226"]);
+        let decoded: cairn_common::executor_protocol::PlacementRefusal =
+            serde_json::from_value(serde_json::to_value(drained).unwrap()).unwrap();
+        assert_eq!(&decoded, drained);
+
+        connections.get_mut("bglab-sp1").unwrap().drained = false;
+        assert_eq!(
+            place(&connections, &request)
+                .unwrap()
+                .selected
+                .expect("clearing the drain re-admits it")
+                .0
+                .executor_id,
+            "bglab-sp1"
+        );
+    }
+
     use super::*;
     use cairn_common::executor_protocol::{
         CellCommandClass, ExecutorSelector, PinBasis, PlacementMobility,
@@ -3664,7 +4220,7 @@ mod tests {
                 }
                 _ => {}
             }
-            let pool = FleetRuntime::<false, ()>::default();
+            let pool = FleetRuntime::<()>::default();
             let now = unix_time_ms();
             request.wait_horizon_unix_ms = now + 1_000;
             let figured = Figured {
@@ -3711,5 +4267,866 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+pub struct ParkedRequest {
+    pub request_id: String,
+    pub project_id: String,
+    pub since_unix_ms: u64,
+    pub holds: Vec<cairn_common::executor_protocol::RoomClosure>,
+    pub waits_for: Option<String>,
+}
+
+enum KeptOff {
+    Short(String),
+    Behind(String),
+}
+
+fn kept_off(core: &Dispatcher, entry_id: &str, executor_id: &str, now: u64) -> Option<KeptOff> {
+    let candidate = core.candidates(entry_id)?.get(executor_id)?;
+    if candidate.away {
+        return Some(KeptOff::Short(
+            "the machine to return from its drain or update".into(),
+        ));
+    }
+    let (_, room, left) = core.room(executor_id)?;
+    if core.refusal_stands(entry_id, executor_id) {
+        return Some(KeptOff::Short(
+            "room the machine has not announced since it refused this request".into(),
+        ));
+    }
+    if core.turned_away_stands(entry_id, executor_id) {
+        return Some(KeptOff::Short(
+            "the runner's last look to pass (a stale link or model residents' room)".into(),
+        ));
+    }
+    if let Some(Err(short)) = core.shortfall(entry_id, executor_id, now) {
+        if candidate.hosted.is_some() {
+            let capacity = room.capacity();
+            if let Some((never, judged)) = standing_shortfall(candidate, &capacity) {
+                return Some(KeptOff::Short(standing_words(&never, judged, &capacity)));
+            }
+        }
+        return Some(KeptOff::Short(describe_room_short(
+            &short,
+            &candidate.need,
+            left,
+        )));
+    }
+    core.held_off_by(entry_id, executor_id, now)
+        .map(|better| KeptOff::Behind(better.to_string()))
+}
+
+impl<H> FleetRuntime<H> {
+    pub fn parked_against(&self, executor_id: &str) -> Vec<ParkedRequest> {
+        let now = unix_time_ms();
+        let placing = self.lock_placing();
+        let waiting: Vec<_> = placing
+            .core
+            .waiting_on(executor_id)
+            .into_iter()
+            .map(|(id, since)| {
+                let holds = placing.core.holds_on(&id, executor_id);
+                let kept = kept_off(&placing.core, &id, executor_id, now);
+                (id, since, holds, kept)
+            })
+            .collect();
+        drop(placing);
+        waiting
+            .into_iter()
+            .filter_map(|(id, since, holds, kept)| {
+                let waits_for = kept.map(|kept| match kept {
+                    KeptOff::Short(short) => short,
+                    KeptOff::Behind(better) => format!(
+                        "{}, which it may run on and is kept for",
+                        self.executor_name_for_text(&better)
+                    ),
+                });
+                self.queue.with_entry(&id, |entry| ParkedRequest {
+                    request_id: entry.request.request_id.clone(),
+                    project_id: entry.request.project_id.clone(),
+                    since_unix_ms: since,
+                    holds,
+                    waits_for,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod shared_grant_tests {
+    use crate::dispatcher::shared_room::SharedBudget;
+    use crate::runtime::FleetRuntime;
+    use tokio::sync::mpsc;
+
+    type Fleet = FleetRuntime<()>;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn charged_retry() -> (Fleet, u64, u64) {
+        let fleet = Fleet::default().open_admission_for_test();
+        let (older, current) = {
+            let mut placing = fleet.lock_placing();
+            let ledger = &mut placing.core.shared_memory;
+            ledger
+                .configure(BTreeMap::from([(
+                    "host".into(),
+                    BTreeSet::from(["a".into(), "b".into()]),
+                )]))
+                .unwrap();
+            ledger.recover("host");
+            ledger.refresh(
+                "host",
+                SharedBudget {
+                    ceiling_bytes: 100,
+                    unmatched_owned_bytes: 0,
+                    sampled_owned_floor_bytes: 0,
+                    valid_until_unix_ms: 1000,
+                },
+            );
+            let older = ledger
+                .charge_offer("entry", "a", 1, 20, 20, false, false, 0)
+                .unwrap()
+                .unwrap();
+            ledger.mark_granted("entry", "a", 1);
+            let current = ledger
+                .charge_offer("entry", "a", 1, 20, 20, false, false, 0)
+                .unwrap()
+                .unwrap();
+            (older, current)
+        };
+        (fleet, older, current)
+    }
+
+    fn ids(fleet: &Fleet) -> Vec<u64> {
+        fleet
+            .lock_placing()
+            .core
+            .shared_memory
+            .obligations()
+            .map(|o| o.id)
+            .collect()
+    }
+
+    #[test]
+    fn cancellation_before_grant_releases_only_the_current_exact_token() {
+        let (fleet, older, current) = charged_retry();
+        let pending = fleet.hold_shared_grant(Some(current));
+        drop(pending);
+        assert_eq!(ids(&fleet), [older]);
+    }
+
+    #[test]
+    fn rejected_send_releases_current_but_queued_grant_retains_debt() {
+        for reject in [true, false] {
+            let (fleet, older, current) = charged_retry();
+            let (sender, receiver) = mpsc::unbounded_channel::<()>();
+            let receiver = (!reject).then_some(receiver);
+            let mut pending = fleet.hold_shared_grant(Some(current));
+            let sent = sender.send(()).is_ok();
+            assert_eq!(sent, !reject);
+            if sent {
+                pending.delivered();
+            }
+            drop(pending);
+            assert_eq!(
+                ids(&fleet),
+                if reject {
+                    vec![older]
+                } else {
+                    vec![older, current]
+                }
+            );
+            drop(receiver);
+        }
+    }
+
+    #[test]
+    fn requeued_designated_headroom_charge_is_not_released_by_grant_guard() {
+        let (fleet, older, current) = charged_retry();
+        fleet
+            .lock_placing()
+            .core
+            .shared_memory
+            .set_headroom(current, true);
+        drop(fleet.hold_shared_grant(Some(current)));
+        assert_eq!(ids(&fleet), [older, current]);
+    }
+}
+
+#[cfg(test)]
+mod room_short_tests {
+    use super::describe_room_short;
+    use cairn_common::executor_protocol::{
+        fits, Allowance, AloneHold, AloneReason, AloneRoom, AnnouncedRoom, CompileSlots,
+        MemoryRoom, Need, RoomShort,
+    };
+    use cairn_common::pipe_health::PipeFloorWork;
+
+    const GIB: u64 = 1 << 30;
+
+    fn room() -> AnnouncedRoom {
+        AnnouncedRoom {
+            standing: Default::default(),
+            slots: CompileSlots { slots: 1, width: 8 },
+            compiling: 0,
+            test_cores: 0,
+            cores: Allowance {
+                limit: 14,
+                committed: 6,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: 40 * GIB,
+                owed_bytes: 0,
+                total_bytes: 48 * GIB,
+            }),
+            memory_budget: Some(Allowance {
+                limit: 40 * GIB,
+                committed: 0,
+            }),
+            disk: None,
+            disk_budget: None,
+            reclaimable_memory_bytes: 0,
+            alone: None,
+            cell_room: None,
+            provisioning: Vec::new(),
+            holds: Vec::new(),
+            closures: Vec::new(),
+            transient_work: None,
+        }
+    }
+
+    fn compile() -> Need {
+        Need {
+            exclusive: false,
+            stated: false,
+            memory_bytes: 4 * GIB,
+            budget_memory_bytes: 4 * GIB,
+            cores: 8,
+            charged_cores: 8,
+            disk_bytes: 0,
+            compile: true,
+            unclassified: false,
+            interactive: false,
+            work: PipeFloorWork::Process,
+            needs_build_volume: false,
+            provisions: None,
+            warm_repository_key: None,
+            companion_group: None,
+            admission: Default::default(),
+        }
+    }
+
+    fn describe(room: &AnnouncedRoom, need: &Need) -> String {
+        let short = fits(room, need).unwrap_err();
+        assert_eq!(short, RoomShort::Capacity);
+        describe_room_short(&short, need, room)
+    }
+
+    #[test]
+    fn exhausted_compile_slot_is_named_not_units() {
+        let mut room = room();
+        room.compiling = 1;
+        assert_eq!(describe(&room, &compile()), "1 compile slot, 0 of 1 free");
+    }
+
+    #[test]
+    fn short_memory_budget_alone_names_only_the_budget() {
+        let mut room = room();
+        room.memory_budget = Some(Allowance {
+            limit: 40 * GIB,
+            committed: 38 * GIB,
+        });
+        assert_eq!(
+            describe(&room, &compile()),
+            "4.0 GiB of memory budget, 2.0 GiB free"
+        );
+    }
+
+    #[test]
+    fn short_units_are_counted_net_of_test_cores() {
+        let mut room = room();
+        room.cores.committed = 12;
+        room.test_cores = 3;
+        assert_eq!(describe(&room, &compile()), "8 unit(s), 5 of 14 free");
+    }
+
+    #[test]
+    fn a_lane_running_alone_is_named_not_a_memory_shortfall() {
+        let mut room = room();
+        room.alone = Some(AloneRoom {
+            hold: AloneHold {
+                request_id: "ab9af0a3".into(),
+                reason: AloneReason::CommandSetsJobs,
+                group: None,
+            },
+            charge_bytes: 0,
+        });
+        let need = compile();
+        let short = fits(&room, &need).unwrap_err();
+        assert!(matches!(short, RoomShort::Memory(_)));
+        let words = describe_room_short(&short, &need, &room);
+        assert_eq!(
+            words,
+            "its alone hold to clear (request ab9af0a3 runs alone: it sets its own build jobs, \
+             which nothing priced; outside compiles, exclusive work, and background unclassified work wait; \
+             interactive non-compile work can run when memory fits)"
+        );
+        assert!(!words.contains("of memory"));
+    }
+}
+
+#[cfg(test)]
+mod candidate_assembly_tests {
+    use crate::candidate::{assemble_candidate, CandidateInputs};
+    use crate::dispatcher::Preference;
+    use crate::dispatcher::{Candidate, HardKey};
+    use crate::placement_facts::{candidate_hard_key, HardKeyInputs, ProcessFit};
+    use crate::resource_profiles::{
+        stamp_measured_reservation, ProcessDemand, ProcessEvidence, SlotTree,
+    };
+    use cairn_common::executor_protocol::ProcessDemandBasis;
+    use cairn_common::executor_protocol::{
+        CellCommandClass, CompileSlots, MachineRole, Need, PlacementWorkClass, ResourceReservation,
+        ResourceReservationSource,
+    };
+    use cairn_common::pipe_health::PipeFloorWork;
+    use cairn_common::wire_vocabulary::CellAdmissionKind;
+
+    #[test]
+    fn raw_memory_clamp_matches_previous_resolution_cases() {
+        use crate::placement_facts::{memory_fit_clamped, MemoryFit};
+        const GIB: u64 = 1 << 30;
+        for budget in [None, Some(16 * GIB)] {
+            for (demand, floor) in [
+                (Some(4 * GIB), None),
+                (Some(32 * GIB), None),
+                (None, Some(4 * GIB)),
+                (None, Some(32 * GIB)),
+                (Some(4 * GIB), Some(32 * GIB)),
+                (Some(32 * GIB), Some(4 * GIB)),
+                (None, None),
+            ] {
+                let mut old = MemoryFit::of(demand, budget);
+                if let Some(floor) = floor {
+                    if let MemoryFit::Exceeds(ceiling) = MemoryFit::of(Some(floor), budget) {
+                        if !matches!(old, MemoryFit::Exceeds(held) if held.estimate_bytes > floor) {
+                            old = MemoryFit::Exceeds(ceiling);
+                        }
+                    }
+                }
+                assert_eq!(
+                    memory_fit_clamped(demand, floor, budget),
+                    old.ceiling().is_some(),
+                    "demand={demand:?}, floor={floor:?}, budget={budget:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hard_ordering_uses_resolved_evidence_and_machine_capacity() {
+        const GIB: u64 = 1 << 30;
+        for total in [None, Some(8 * GIB), Some(64 * GIB)] {
+            for standing in [None, Some(2 * GIB)] {
+                for bound in [None, Some(4 * GIB)] {
+                    for kernel_kills in [false, true] {
+                        for clamped in [false, true] {
+                            let evidence = ProcessEvidence {
+                                demand: Some(ProcessDemand {
+                                    peak_bytes: 12 * GIB,
+                                    name: Some("rustc".into()),
+                                    suite: None,
+                                    measured_on: None,
+                                    kills_here: None,
+                                    basis: ProcessDemandBasis::ClassPrior {
+                                        platform: None,
+                                        compiles: None,
+                                    },
+                                }),
+                                unmeasured_compile: true,
+                                ..ProcessEvidence::default()
+                            };
+                            let inputs = || HardKeyInputs {
+                                total_bytes: total,
+                                standing_bytes: standing,
+                                memory_budget_bytes: Some(16 * GIB),
+                                bound_bytes: bound,
+                                context: "device:executor",
+                                kernel_kills,
+                                memory_fit_demand_bytes: clamped.then_some(32 * GIB),
+                                memory_fit_floor_bytes: None,
+                            };
+                            let key = candidate_hard_key(Some(&evidence), inputs());
+                            let expected_fit = total.and_then(|total| {
+                                crate::placement_facts::judge_process_evidence(
+                                    &evidence,
+                                    total,
+                                    standing,
+                                    Some(16 * GIB),
+                                    bound,
+                                    "device:executor",
+                                    kernel_kills,
+                                )
+                            });
+                            assert_eq!(
+                                key,
+                                HardKey {
+                                    deferred: matches!(expected_fit, Some(ProcessFit::Deferred(_))),
+                                    unmeasured_capacity: Some(total.map(|total| {
+                                        crate::placement_facts::single_process_capacity(
+                                            total,
+                                            standing,
+                                            Some(16 * GIB),
+                                            bound,
+                                        )
+                                    })),
+                                    clamped,
+                                }
+                            );
+                            assert_eq!(candidate_hard_key(None, inputs()), HardKey::default());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_candidate_preserves_resolved_charge_and_unclassified_admission() {
+        use cairn_common::executor_protocol::{
+            fits, Allowance, AnnouncedRoom, MemoryRoom, RoomShort, StandingRoom,
+        };
+
+        const GIB: u64 = 1 << 30;
+        let slots = CompileSlots { slots: 1, width: 8 };
+        let mut room = AnnouncedRoom {
+            standing: StandingRoom::default(),
+            slots,
+            compiling: 0,
+            test_cores: 0,
+            cores: Allowance {
+                limit: 8,
+                committed: 8,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: GIB,
+                owed_bytes: 0,
+                total_bytes: 32 * GIB,
+            }),
+            memory_budget: None,
+            disk: None,
+            disk_budget: None,
+            reclaimable_memory_bytes: 0,
+            alone: None,
+            cell_room: None,
+            provisioning: vec![],
+            holds: vec![],
+            closures: vec![],
+            transient_work: None,
+        };
+        for (charge, kind) in [2 * GIB, 10 * GIB].into_iter().flat_map(|charge| {
+            [CellAdmissionKind::Command, CellAdmissionKind::Residency].map(|kind| (charge, kind))
+        }) {
+            let reservation = ResourceReservation {
+                memory_bytes: charge,
+                concurrency_units: 2,
+                source: ResourceReservationSource::Unmeasured,
+                ..ResourceReservation::default()
+            };
+            for class in [CellCommandClass::Other, CellCommandClass::CargoTest] {
+                let candidate = assemble_candidate(CandidateInputs {
+                    reservation: &reservation,
+                    command_class: class,
+                    admission_kind: kind,
+                    interactive: true,
+                    work: PipeFloorWork::Process,
+                    needs_build_volume: true,
+                    provisions: None,
+                    slots,
+                    warm: false,
+                    key: HardKey::default(),
+                    away: false,
+                    executor_id: "machine",
+                    scratch_holder_executor_id: None,
+                    publication: false,
+                    work_class: PlacementWorkClass::ReviewChecks,
+                    machine_role: MachineRole::General,
+                    idle_fallback: Default::default(),
+                    hosted: None,
+                });
+                let expected = Need::of(
+                    &reservation,
+                    class,
+                    kind,
+                    true,
+                    PipeFloorWork::Process,
+                    true,
+                    None,
+                    slots,
+                );
+                assert_eq!(candidate.need, expected);
+                assert_eq!(candidate.need.budget_memory_bytes, charge);
+                assert_eq!(
+                    candidate.need.unclassified,
+                    class == CellCommandClass::Other && kind == CellAdmissionKind::Command
+                );
+                if candidate.need.unclassified {
+                    room.compiling = 0;
+                    assert_eq!(fits(&room, &candidate.need), Ok(()));
+                    room.compiling = 1;
+                    assert!(matches!(
+                        fits(&room, &candidate.need),
+                        Err(RoomShort::Memory(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_candidate_matches_production_fields_after_measured_stamp() {
+        const GIB: u64 = 1 << 30;
+        for (budget, width, expected_peak) in [
+            (Some(24 * GIB), 8, 24 * GIB),
+            (Some(100 * GIB), 10, 30 * GIB),
+        ] {
+            let evidence = ProcessEvidence {
+                demand: Some(ProcessDemand {
+                    peak_bytes: 23 * GIB,
+                    name: Some("rustc".into()),
+                    suite: None,
+                    measured_on: None,
+                    kills_here: None,
+                    basis: ProcessDemandBasis::ThisPlatform,
+                }),
+                slot_tree: Some(SlotTree {
+                    jobs: 10,
+                    tree_bytes: 30 * GIB,
+                }),
+                ..ProcessEvidence::default()
+            };
+            let encoded = serde_json::to_vec(&evidence).unwrap();
+            let decoded: ProcessEvidence = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, evidence);
+            let mut reservation = ResourceReservation {
+                memory_bytes: 4 * GIB,
+                disk_growth_bytes: GIB,
+                concurrency_units: 2,
+                source: ResourceReservationSource::Declared,
+                ..ResourceReservation::default()
+            };
+            stamp_measured_reservation(&mut reservation, &decoded, budget, width);
+            assert_eq!(reservation.measured_peak_bytes, Some(expected_peak));
+            let slots = CompileSlots { slots: 1, width };
+            for (publication, class, role, role_affinity) in [
+                (
+                    true,
+                    PlacementWorkClass::Services,
+                    MachineRole::PublishOnly,
+                    true,
+                ),
+                (
+                    true,
+                    PlacementWorkClass::Services,
+                    MachineRole::ServicesOnly,
+                    false,
+                ),
+                (
+                    false,
+                    PlacementWorkClass::Services,
+                    MachineRole::ServicesOnly,
+                    true,
+                ),
+            ] {
+                for (warm, away, holder) in [
+                    (false, false, None),
+                    (true, true, Some("machine")),
+                    (true, false, Some("other")),
+                ] {
+                    let key = HardKey {
+                        deferred: away,
+                        unmeasured_capacity: Some(budget),
+                        clamped: !warm,
+                    };
+                    let actual = assemble_candidate(CandidateInputs {
+                        reservation: &reservation,
+                        command_class: CellCommandClass::CargoTest,
+                        admission_kind: CellAdmissionKind::Command,
+                        interactive: true,
+                        work: PipeFloorWork::Process,
+                        needs_build_volume: true,
+                        provisions: Some("project"),
+                        slots,
+                        warm,
+                        key,
+                        away,
+                        executor_id: "machine",
+                        scratch_holder_executor_id: holder,
+                        publication,
+                        work_class: class,
+                        machine_role: role,
+                        idle_fallback: Default::default(),
+                        hosted: None,
+                    });
+                    let expected = Candidate {
+                        need: Need::of(
+                            &reservation,
+                            CellCommandClass::CargoTest,
+                            CellAdmissionKind::Command,
+                            true,
+                            PipeFloorWork::Process,
+                            true,
+                            Some("project"),
+                            slots,
+                        ),
+                        warm,
+                        preference: Preference {
+                            restart_demoted: false,
+                            role_affinity,
+                            scratch_holder: holder == Some("machine"),
+                        },
+                        key,
+                        away,
+                        idle_fallback: Default::default(),
+                        hosted: None,
+                    };
+                    let Candidate {
+                        need,
+                        warm,
+                        preference,
+                        key,
+                        away,
+                        idle_fallback,
+                        hosted,
+                    } = actual;
+                    assert_eq!(idle_fallback, expected.idle_fallback);
+                    assert_eq!(hosted, expected.hosted);
+                    assert_eq!(need, expected.need);
+                    assert_eq!(warm, expected.warm);
+                    assert_eq!(preference, expected.preference);
+                    assert_eq!(key, expected.key);
+                    assert_eq!(away, expected.away);
+                    assert_eq!(need.budget_memory_bytes, expected_peak);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "dispatcher_properties.rs"]
+mod dispatcher_properties;
+
+#[cfg(test)]
+mod parked_tests {
+    use super::*;
+    use crate::dispatcher::{Candidate, Waiting};
+    use crate::eligibility::{admission_kind, pipe_floor_work};
+    use crate::seat::Seat;
+    use cairn_common::executor_protocol::{
+        Allowance, AloneHold, AloneReason, AloneRoom, CellCommandClass, ExecutorSelector,
+        MemoryRoom, OwnerDeathPolicy, ResidencyAcquireRequest, ResidencyFootprint, ResidencyHolder,
+        ResourceReservation,
+    };
+    use cairn_common::pipe_health::PipeFloorWork;
+    use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const NOW: u64 = 1_000;
+    const SLOTS: CompileSlots = CompileSlots { slots: 4, width: 8 };
+
+    fn bbs() -> AnnouncedRoom {
+        AnnouncedRoom {
+            standing: Default::default(),
+            slots: SLOTS,
+            compiling: 1,
+            test_cores: 0,
+            cores: Allowance {
+                limit: 32,
+                committed: 10,
+            },
+            memory: Some(MemoryRoom {
+                available_bytes: 31 * GIB,
+                owed_bytes: 19 * GIB,
+                total_bytes: 62 * GIB,
+            }),
+            memory_budget: None,
+            disk: None,
+            disk_budget: None,
+            reclaimable_memory_bytes: 0,
+            alone: Some(AloneRoom {
+                hold: AloneHold {
+                    request_id: "slot-872".into(),
+                    reason: AloneReason::CallerStated,
+                    group: None,
+                },
+                charge_bytes: 31 * GIB,
+            }),
+            cell_room: None,
+            provisioning: Vec::new(),
+            holds: Vec::new(),
+            closures: Vec::new(),
+            transient_work: None,
+        }
+    }
+
+    fn acquisition() -> CellRequest {
+        crate::residency_store::residency_placement_request(&ResidencyAcquireRequest {
+            dev_setup_memory_bytes: 0,
+            dev_home_actor: None,
+            explicit_executor_name: None,
+            holder: ResidencyHolder::Job {
+                job_id: "a00cc6c2".into(),
+            },
+            repository: RepositoryLocator::ManagedObjects {
+                project_id: "p".into(),
+                repository_id: "p".into(),
+                object_format: cairn_common::executor_protocol::GitObjectFormat::Sha1,
+            },
+            executor: Some(ExecutorSelector {
+                name: Some("bbs".into()),
+                ..ExecutorSelector::default()
+            }),
+            owner_ref: None,
+            selector: None,
+            initial_base_commit: "abc".into(),
+            footprint: ResidencyFootprint {
+                memory_bytes: 64 * MIB,
+                disk_growth_bytes: GIB,
+            },
+            death_policy: OwnerDeathPolicy {
+                heartbeat_timeout_ms: 30_000,
+                reclaim_grace_ms: 30_000,
+            },
+            priority: CellPriority::AgentInteractive,
+            wait_horizon_unix_ms: NOW + 600_000,
+            waiting_since_unix_ms: NOW,
+        })
+    }
+
+    fn need_of(request: &CellRequest, kind: CellAdmissionKind) -> Need {
+        Need::of(
+            &request.resource_reservation,
+            request.command_class,
+            kind,
+            true,
+            pipe_floor_work(request),
+            false,
+            None,
+            SLOTS,
+        )
+    }
+
+    fn waiting(entry_id: &str, need: Need, priority: CellPriority, sequence: u64) -> Waiting {
+        Waiting {
+            entry_id: entry_id.into(),
+            seat: Seat::Ordinary,
+            priority,
+            queued_at_unix_ms: NOW,
+            sequence,
+            horizon_unix_ms: NOW + 600_000,
+            reserve_from_unix_ms: NOW + 600_000,
+            pinned_interactive_compile: None,
+            candidates: [(
+                "bbs".to_string(),
+                Candidate {
+                    need,
+                    warm: false,
+                    preference: Default::default(),
+                    key: Default::default(),
+                    away: false,
+                    idle_fallback: Default::default(),
+                    hosted: None,
+                },
+            )]
+            .into(),
+            warm_home: None,
+            may_spill: false,
+        }
+    }
+
+    fn offered(effects: &Effects) -> Vec<&str> {
+        effects
+            .assigned
+            .iter()
+            .map(|assignment| assignment.entry_id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_job_acquisition_named_onto_a_machine_is_offered_beside_a_lane_running_alone() {
+        let mut yes = |_: &str, _: &str| true;
+        let mut d = Dispatcher::default();
+        d.attach("bbs", 1);
+        d.set_room("bbs", 1, 1, bbs(), NOW, &mut yes);
+
+        let other = Need::of(
+            &ResourceReservation {
+                concurrency_units: 1,
+                memory_bytes: GIB,
+                ..ResourceReservation::default()
+            },
+            CellCommandClass::Vitest,
+            CellAdmissionKind::Command,
+            false,
+            PipeFloorWork::Process,
+            false,
+            None,
+            SLOTS,
+        );
+        let placed = d.enqueue(
+            waiting("other", other, CellPriority::ReviewCheck, 0),
+            NOW,
+            &mut yes,
+        );
+        assert_eq!(offered(&placed), ["other"], "other work keeps placing");
+
+        let request = acquisition();
+        assert_eq!(request.resource_reservation.concurrency_units, 0);
+        assert_eq!(
+            request.executor.as_ref().and_then(|s| s.name.as_deref()),
+            Some("bbs")
+        );
+
+        let unclassified = need_of(&request, CellAdmissionKind::Command);
+        assert!(unclassified.unclassified);
+        let held = d.enqueue(
+            waiting(
+                "older",
+                unclassified.clone(),
+                CellPriority::AgentInteractive,
+                1,
+            ),
+            NOW,
+            &mut yes,
+        );
+        assert!(offered(&held).is_empty());
+        match kept_off(&d, "older", "bbs", NOW) {
+            Some(KeptOff::Short(words)) => {
+                assert!(words.starts_with("its alone hold to clear"), "{words}")
+            }
+            _ => panic!("the parked list must name what holds it"),
+        }
+        let Some(Err(short)) = d.shortfall("older", "bbs", NOW) else {
+            panic!("the lone lane holds it");
+        };
+        assert_eq!(
+            room_short_reason(&short, &unclassified),
+            None,
+            "no memory inequality is recorded for a hold"
+        );
+
+        let need = need_of(&request, admission_kind(&request));
+        assert!(!need.unclassified, "an acquisition runs no command");
+        let joined = d.enqueue(
+            waiting("acquire", need, CellPriority::AgentInteractive, 2),
+            NOW,
+            &mut yes,
+        );
+        assert_eq!(offered(&joined), ["acquire"], "offered at once");
+        assert!(d.stranded(NOW).is_empty());
     }
 }

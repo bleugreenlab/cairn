@@ -343,3 +343,201 @@ pub fn resident_process_label(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check_declaration::REVIEW_CHECK_SILENCE_BOUND_MS;
+    use crate::testing::{executing_fixture, fleet_entry, materialization_read_cell};
+    use std::sync::Arc;
+
+    #[test]
+    fn snapshot_work_carries_each_running_attempts_stall_window() {
+        use cairn_common::executor_protocol::{
+            LiveUsage, LiveUsageSample, LiveUsageSubject, MeasurementQuality, QuietWindow,
+        };
+        use cairn_common::wire_vocabulary::Measurement;
+
+        let (_, mut entry) = fleet_entry("remote-a", "linux", 0, &[]);
+        let mut judged = executing_fixture("r1");
+        judged.attempt_id = "a1".into();
+        let mut retried = executing_fixture("r2");
+        retried.attempt_id = "a2".into();
+        Arc::make_mut(&mut entry.snapshot).executing_requests = vec![judged, retried];
+        let usage = |request_id: &str, attempt_id: &str| LiveUsage {
+            subject: LiveUsageSubject::Command {
+                request_id: request_id.into(),
+                attempt_id: attempt_id.into(),
+            },
+            sample: LiveUsageSample {
+                window_cpu_ms: 4_000,
+                window_ms: 5_000,
+                resident_bytes: None,
+                measured_at_unix_ms: 40,
+                quality: MeasurementQuality::Sampled,
+                windows_quiet_tree: None,
+                quiet_window: Some(QuietWindow {
+                    quiet_ms: 120_000,
+                    silence_bound_ms: REVIEW_CHECK_SILENCE_BOUND_MS,
+                }),
+                scheduling: None,
+            },
+        };
+        assert!(entry.live_usage.adopt(&Measurement::measured(
+            40,
+            vec![usage("r1", "a1"), usage("r2", "a1")],
+        )));
+
+        let (work, _, _) = snapshot_work(&entry.snapshot, &entry.live_usage);
+        let progress: Vec<_> = work
+            .iter()
+            .map(|item| (item.key.clone(), item.progress))
+            .collect();
+        assert_eq!(
+            progress,
+            vec![
+                (
+                    held_request_key("r1", "a1"),
+                    Some(rollout::Progress {
+                        quiet_ms: 120_000,
+                        silence_bound_ms: REVIEW_CHECK_SILENCE_BOUND_MS,
+                        measured_at_unix_ms: 40,
+                    })
+                ),
+                (held_request_key("r2", "a2"), None),
+            ]
+        );
+
+        Arc::make_mut(&mut entry.snapshot).granted_attempts = vec![
+            cairn_common::executor_protocol::GrantedAttempt {
+                request_id: "r1".into(),
+                attempt_id: "a1".into(),
+            },
+            cairn_common::executor_protocol::GrantedAttempt {
+                request_id: "r1".into(),
+                attempt_id: "a2".into(),
+            },
+        ];
+        let (mut work, _, _) = snapshot_work(&entry.snapshot, &entry.live_usage);
+        join_runner_work(
+            &mut work,
+            &[("r1".into(), "a2".into()), ("r1".into(), "a3".into())],
+            &[],
+        );
+        assert_eq!(
+            work.len(),
+            4,
+            "r1's three attempts and r2's attempt must not share a suppression identity"
+        );
+    }
+
+    #[test]
+    fn snapshot_work_skips_retained_results_and_names_a_granted_attempts_phase() {
+        use cairn_common::executor_protocol::{
+            GrantedAttempt, PreparationPhase, PreparingCellRequest,
+        };
+
+        let (_, mut entry) = fleet_entry("remote-a", "linux", 0, &[]);
+        let granted = |request_id: &str| GrantedAttempt {
+            request_id: request_id.into(),
+            attempt_id: "a".into(),
+        };
+        let snapshot = Arc::make_mut(&mut entry.snapshot);
+        snapshot.granted_attempts =
+            vec![granted("idle"), granted("preparing"), granted("retained")];
+        snapshot.unacknowledged_results = vec![granted("retained")];
+        snapshot.preparing_requests = vec![PreparingCellRequest {
+            request_id: "preparing".into(),
+            attempt_id: "a".into(),
+            command: String::new(),
+            cell_id: None,
+            phase: PreparationPhase::Repository,
+            detail: None,
+            preparing_since_unix_ms: 10,
+            phase_since_unix_ms: 20,
+        }];
+
+        let (work, _, _) = snapshot_work(&entry.snapshot, &entry.live_usage);
+        let labels: Vec<_> = work.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert_eq!(labels[0], "request idle (granted, no command running)");
+        assert!(
+            labels[1].starts_with(
+                "request preparing (preparing its cell: fetching repository objects since "
+            ),
+            "{labels:?}"
+        );
+        assert_eq!(work[1].started_at_unix_ms, Some(10));
+    }
+
+    #[test]
+    fn snapshot_work_names_residents_apart_from_work_and_services() {
+        use cairn_common::executor_protocol::{
+            ResidentProcess, ResidentProcessKind, ResidentProcessStatus,
+        };
+        let (_, mut entry) = fleet_entry("fedora", "linux", 0, &[]);
+        let mut cell = materialization_read_cell("fedora-home", "builder");
+        let holder = cell.residency.as_ref().unwrap().holder.clone();
+        let running = |kind| ResidentProcess {
+            recorded_descendants: Vec::new(),
+            generation: 1,
+            kind,
+            spec: None,
+            status: ResidentProcessStatus::Running {
+                started_at_unix_ms: 1,
+                process_group_id: None,
+                ownership: None,
+            },
+            reservation: None,
+            live_usage: None,
+            charge: None,
+        };
+        cell.occupancy.processes = std::collections::BTreeMap::from([
+            (
+                "terminal:lab".to_string(),
+                running(ResidentProcessKind::Terminal { slug: "lab".into() }),
+            ),
+            (
+                "repl:py".to_string(),
+                running(ResidentProcessKind::Repl { slug: "py".into() }),
+            ),
+            (
+                "dev".to_string(),
+                running(ResidentProcessKind::DevInstance {
+                    source_terminal_session_id: None,
+                }),
+            ),
+            (
+                "watch".to_string(),
+                running(ResidentProcessKind::Service {
+                    name: "iMessage channel".into(),
+                    role: "watch".into(),
+                }),
+            ),
+            (
+                "once".to_string(),
+                running(ResidentProcessKind::Service {
+                    name: "setup".into(),
+                    role: service_placement::ONE_SHOT_ROLE.into(),
+                }),
+            ),
+        ]);
+        Arc::make_mut(&mut entry.snapshot).cells = vec![cell];
+
+        let (work, services, residents) = snapshot_work(&entry.snapshot, &entry.live_usage);
+        assert_eq!(
+            work.iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["service `setup`"]
+        );
+        assert_eq!(services, ["service `iMessage channel`"]);
+        let lab = &residents[2];
+        assert_eq!(lab.address.process_key, "terminal:lab");
+        assert_eq!(lab.address.holder, Some(holder));
+        assert_eq!(
+            lab.address.kind,
+            Some(ResidentProcessKind::Terminal { slug: "lab".into() })
+        );
+    }
+}

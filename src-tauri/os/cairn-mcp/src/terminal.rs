@@ -10,6 +10,12 @@ use cairn_core::execution::terminal_refs::TerminalOwner;
 use cairn_core::execution::terminal_refs::{lookup_terminal_for_wake, TerminalWakeRow};
 use cairn_core::execution::terminal_refs::{lookup_terminal_for_wake_by_session_id, StopOutcome};
 use cairn_core::execution::terminal_refs::{terminal_machine_name, terminal_runtime_secs};
+use cairn_core::internal::fleet::DispatchFleetExt as _;
+use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
+use cairn_core::internal::fleet::HealthFleetExt as _;
+use cairn_core::internal::fleet::ListenerFleetExt as _;
+use cairn_core::internal::fleet::RelayAuthorityFleetExt as _;
+use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
 use cairn_core_base::services::OutputRing;
 use cairn_core_base::services::{ensure_submitted_line, LeaseTerminalBinding, PtySession};
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
@@ -3929,9 +3935,7 @@ async fn spawn_terminal_session(
         _ => Vec::new(),
     };
     let result = orch
-        .fleet
         .operate_residency_as(
-            orch,
             ResidencyOperation::StartProcess {
                 fence: fence.clone(),
                 process_key: session_id.clone(),
@@ -5688,7 +5692,7 @@ mod terminal_finalize_tests {
         mut stop_seen: Option<tokio::sync::oneshot::Sender<Vec<u32>>>,
     ) -> FakeTerminalExecutor {
         let fence = fence_from_cell(&cell);
-        let pool: Arc<Fleet> = orch.fleet.clone();
+        let pool: Fleet = orch.fleet.clone();
         let db = orch.db.local.clone();
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let connection_generation = pool.attach_executor(sender);
@@ -8083,7 +8087,7 @@ mod terminal_finalize_tests {
             cell: PersistentCellState,
             ends_output: bool,
         ) -> Self {
-            let pool: Arc<Fleet> = orch.fleet.clone();
+            let pool: Fleet = orch.fleet.clone();
             let (sender, mut receiver) = mpsc::unbounded_channel();
             let generation = if ends_output {
                 pool.attach_executor_ending_output(sender)

@@ -6,6 +6,7 @@ use super::spawn::unstarted_child_tests::{
 use crate::agent_process::completion::{ClaudeTurnOutcome, OwnedTurnOutcome};
 use crate::agent_process::process::RunHandle;
 use crate::execution::delegation::{settle_missing_return, MissingReturn};
+use crate::fleet::DispatchFleetExt as _;
 use crate::models::RunStatus;
 use crate::orchestrator::lifecycle::{
     apply_claude_turn_completion, apply_owned_turn_outcome, finalize_run, transition_to_warm_state,

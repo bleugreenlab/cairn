@@ -1,6 +1,11 @@
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::leases::{lease_request, machine_of, unquiet};
+use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
+use cairn_core::internal::fleet::LeasesFleetExt as _;
+use cairn_core::internal::fleet::ModelsFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_db::storage::executor_leases::{CapacityReservation, LeaseState, ReleaseCause};
@@ -412,7 +417,7 @@ async fn dispatch_capacity(
         };
         (operation, capacity, ttl, Some(view.id()), "")
     };
-    let _validation = orch.fleet.lock_capacity_validation().await;
+    let _validation = orch.lock_capacity_validation().await;
     let shrinks = current
         .as_ref()
         .is_some_and(|view| shrinking(view, operation, capacity, ttl));

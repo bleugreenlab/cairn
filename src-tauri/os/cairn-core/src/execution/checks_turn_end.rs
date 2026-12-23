@@ -1,5 +1,8 @@
 use crate::config::project_source::{resolve, Revision};
 use crate::config::tree_readers::JjStoreTree;
+use crate::fleet::SelectionFleetInternal as _;
+#[cfg(test)]
+use crate::fleet::TestsFleetInternal as _;
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

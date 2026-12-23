@@ -1,3 +1,7 @@
+#[cfg(test)]
+use crate::fleet::DispatchFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::TestingFleetExt as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -710,7 +714,7 @@ struct Sampler {
 
 impl Sampler {
     async fn look(&mut self, orch: &Orchestrator, db: &LocalDb, id: &str) {
-        let Some(seen) = orch.fleet.executing_command(id) else {
+        let Some(seen) = orch.executing_command(id) else {
             return;
         };
         let merged = match self.held.take() {
@@ -1214,7 +1218,7 @@ pub(crate) mod tests {
         let orch = crate::runs::batches::testing::env().await;
         let db = orch.db.local.clone();
         testing::seed(&db, "resident", "tool", "job-1", "run-1", "p", 100).await;
-        assert!(orch.fleet.executing_command("resident").is_none());
+        assert!(orch.executing_command("resident").is_none());
         let (tx, rx) = mpsc::unbounded_channel();
         tx.send(Write::Look { started_ms: 200 }).unwrap();
         tx.send(Write::Look { started_ms: 300 }).unwrap();
@@ -1545,5 +1549,12 @@ pub(crate) mod tests {
         assert_eq!(execution.resident_bytes, Some(1024));
         assert_eq!(execution.measured_ms, Some(5000));
         assert_eq!(execution.generation, Some(3));
+    }
+}
+
+impl Orchestrator {
+    pub fn executing_command(&self, request_id: &str) -> Option<Execution> {
+        let (name, generation, request) = self.fleet.executing_command(request_id)?;
+        Some(Execution::of(name, generation, &request))
     }
 }

@@ -1,3 +1,4 @@
+use cairn_core::internal::fleet::DispatchFleetExt as _;
 use cairn_core::internal::runs::batches::adopted::parked_cancel_testing::*;
 use cairn_core::internal::runs::batches::adopted::*;
 use cairn_core::internal::runs::batches::detached;

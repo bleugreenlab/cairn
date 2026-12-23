@@ -361,7 +361,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         )
         .unwrap();
 
-    let pool = Fleet::default();
+    let pool = crate::fleet::open_test_fleet();
     let mut request = colocated_request("ws", &checkout, &commit);
     let prepared = pool
         .prepare_execution(orch.residency_ports().as_ref(), &mut request)
@@ -480,7 +480,7 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
             }],
         )
         .unwrap();
-    let fleet = Fleet::default();
+    let fleet = crate::fleet::open_test_fleet();
     let prepared = fleet
         .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
@@ -659,7 +659,7 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
         .expect("the checkpoint's process carries its sealed declarations")
         .1;
     assert_eq!(process_inputs, &seal.runner_inputs);
-    let fleet = Fleet::default();
+    let fleet = crate::fleet::open_test_fleet();
     let mut cell = wire.request;
     let unsealed = CellRequest {
         sealed_workspace_check: None,

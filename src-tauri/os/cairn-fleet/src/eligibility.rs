@@ -1185,3 +1185,458 @@ pub fn live_candidate_rejection(
         }
     }
 }
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn capabilities_with_cores(logical_cores: usize) -> ExecutorCapabilities {
+    ExecutorCapabilities {
+        cross_linux_targets: Vec::new(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        logical_cores,
+        concurrency_capacity: None,
+        toolchains: Vec::new(),
+        projects_served: Vec::new(),
+        disk_budget_bytes: None,
+        memory_budget_bytes: None,
+        sandbox: None,
+        toolchain_detection: None,
+        build_prerequisites: None,
+        containment: None,
+        page_call_programs: None,
+        github_credential: None,
+        publish_isolation: None,
+        windows_isolation: None,
+        machine_services: Vec::new(),
+        credential_floor_service_residents: false,
+        resident_output_end: false,
+        terminal_command_hold: false,
+        service_recovery: false,
+        service_bounds: None,
+        fence_unavailable: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_the_credential_floor_is_waived() {
+        use crate::testing::capable_and_floored_evidence;
+
+        let (_, floored) = capable_and_floored_evidence();
+        let selector = ExecutorSelector {
+            requires_macos_nested_sandbox_write: true,
+            ..ExecutorSelector::default()
+        };
+        let mut capabilities = capabilities_with_cores(8);
+        capabilities.sandbox = Some(floored.clone());
+        assert_eq!(
+            nested_sandbox_fit(&capabilities, &selector),
+            NestedSandboxFit::Waivable
+        );
+        assert!(!matches_sandbox_capability(&capabilities, &selector));
+
+        for launcher in [
+            cairn_common::executor_protocol::SandboxLauncherClass::ConfinedDescendant,
+            cairn_common::executor_protocol::SandboxLauncherClass::Unknown,
+        ] {
+            let mut evidence = floored.clone();
+            evidence
+                .nested_sandbox_write_context
+                .as_mut()
+                .unwrap()
+                .launcher = launcher;
+            capabilities.sandbox = Some(evidence);
+            assert_eq!(
+                nested_sandbox_fit(&capabilities, &selector),
+                NestedSandboxFit::Refused,
+                "{launcher:?}"
+            );
+        }
+        let mut unfloored = floored.clone();
+        unfloored
+            .nested_sandbox_write_context
+            .as_mut()
+            .unwrap()
+            .credential_floor_sha256 = None;
+        capabilities.sandbox = Some(unfloored);
+        assert_eq!(
+            nested_sandbox_fit(&capabilities, &selector),
+            NestedSandboxFit::Refused
+        );
+        let mut contextless = floored;
+        contextless.nested_sandbox_write_context = None;
+        capabilities.sandbox = Some(contextless);
+        assert_eq!(
+            nested_sandbox_fit(&capabilities, &selector),
+            NestedSandboxFit::Refused
+        );
+    }
+
+    #[test]
+    fn the_journal_replaces_readings_but_not_structural_reasons() {
+        use crate::testing::NOW;
+        use cairn_common::executor_protocol::DeclineReason;
+
+        let row = |id: &str, reason| PlacementRejection {
+            unreadable_memory: Vec::new(),
+            drain_blockers: Vec::new(),
+            prediction: None,
+            executor_name: id.into(),
+            executor_id: id.into(),
+            reason,
+        };
+        let declined = |id: &str| {
+            row(
+                id,
+                PlacementRejectionReason::Declined {
+                    reason: DeclineReason::Disk,
+                    detail: Some("sweep in flight".into()),
+                    declined_at_unix_ms: NOW,
+                },
+            )
+        };
+        let rows = account_from_journal(
+            vec![
+                row(
+                    "stale",
+                    PlacementRejectionReason::ConnectionStale {
+                        silence_ms: 120_000,
+                        stale_after_ms: 30_000,
+                    },
+                ),
+                row("drained", PlacementRejectionReason::Drained),
+            ],
+            &[declined("stale"), declined("drained"), declined("gone")],
+        );
+        assert!(matches!(
+            rows[0].reason,
+            PlacementRejectionReason::Declined { .. }
+        ));
+        assert!(matches!(rows[1].reason, PlacementRejectionReason::Drained));
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].executor_id, "gone");
+    }
+
+    use super::*;
+    use cairn_common::executor_protocol::ResourceReservation;
+
+    #[test]
+    fn check_batch_with_partial_profile_coverage_has_no_estimate() {
+        let aggregate = aggregate_batch_learned_estimates(&[
+            Some(cairn_common::executor_protocol::LearnedResourceEstimate {
+                sample_count: 2,
+                upper_duration_ms: Some(600),
+                upper_peak_rss_bytes: Some(400),
+                upper_disk_growth_bytes: None,
+            }),
+            None,
+        ]);
+        assert_eq!(aggregate, None);
+    }
+
+    #[test]
+    fn a_page_call_program_the_probe_did_not_run_is_refused_by_name() {
+        use cairn_common::executor_protocol::PageCallProgramEvidence;
+        let mut capabilities = capabilities_with_cores(8);
+        let selector = ExecutorSelector {
+            page_call_programs: vec!["python3".into()],
+            ..ExecutorSelector::default()
+        };
+        capabilities.page_call_programs = Some(vec![PageCallProgramEvidence {
+            program: "python3".into(),
+            passed: false,
+            resolved: Some("/usr/bin/python3".into()),
+            detail: "exited 1 under the page-call policy: Permission denied".into(),
+        }]);
+        capabilities.page_call_programs.as_mut().unwrap()[0].passed = true;
+        assert_eq!(capabilities.page_call_program_shortfall("python3"), None);
+        assert!(!selector.is_empty());
+    }
+
+    #[test]
+    fn measured_nested_sandbox_capability_controls_only_sensitive_placement() {
+        let selector = ExecutorSelector {
+            requires_macos_nested_sandbox_write: true,
+            ..ExecutorSelector::default()
+        };
+        let mut capabilities = capabilities_with_cores(8);
+
+        assert!(
+            !matches_sandbox_capability(&capabilities, &selector),
+            "an old or incapable macOS executor must not receive sandbox-sensitive work"
+        );
+        assert!(
+            matches_sandbox_capability(&capabilities, &ExecutorSelector::default()),
+            "ordinary work remains placeable"
+        );
+
+        let mut evidence = SandboxCapabilityEvidence {
+            cairn_sandboxed_marker: false,
+            nested_sandbox_write_available: true,
+            nested_sandbox_write_detail: "live probe succeeded".into(),
+            nested_sandbox_write_context: None,
+            violation_recovery: None,
+        };
+        capabilities.sandbox = Some(evidence.clone());
+        assert!(!matches_sandbox_capability(&capabilities, &selector));
+
+        let context = cairn_common::executor_protocol::NestedSandboxProbeContext {
+            launcher: cairn_common::executor_protocol::SandboxLauncherClass::Unconfined,
+            credential_floor_sha256: None,
+            outer_profile_sha256: None,
+            fingerprint: Some("f".into()),
+            measured_at_unix_ms: 1,
+        };
+        evidence.nested_sandbox_write_context = Some(context.clone());
+        capabilities.sandbox = Some(evidence.clone());
+        assert!(matches_sandbox_capability(&capabilities, &selector));
+
+        let floored = SandboxCapabilityEvidence {
+            cairn_sandboxed_marker: false,
+            nested_sandbox_write_available: false,
+            nested_sandbox_write_detail:
+                "outer profile inherited: a confined process cannot apply a second profile".into(),
+            nested_sandbox_write_context: Some(
+                cairn_common::executor_protocol::NestedSandboxProbeContext {
+                    credential_floor_sha256: Some("floor".into()),
+                    outer_profile_sha256: Some("outer".into()),
+                    ..context
+                },
+            ),
+            violation_recovery: None,
+        };
+        capabilities.sandbox = Some(floored.clone());
+        assert!(!matches_sandbox_capability(&capabilities, &selector));
+        assert!(
+            matches_sandbox_capability(&capabilities, &ExecutorSelector::default()),
+            "an incapable machine still takes work that does not need the capability"
+        );
+    }
+
+    #[test]
+    fn whole_machine_demand_resolves_to_the_entire_budget_of_its_executor() {
+        let whole_machine = ResourceReservation::WHOLE_MACHINE_CONCURRENCY;
+        for logical_cores in [0, 1, 12] {
+            let capabilities = capabilities_with_cores(logical_cores);
+            let resolved = clamp_declared_concurrency(whole_machine, &capabilities);
+            assert_eq!(
+                resolved,
+                capabilities.admission_concurrency_budget(),
+                "a whole-machine lane must consume the complete budget of a \
+                     {logical_cores}-core executor, leaving no room beside it"
+            );
+            assert!(
+                resolved >= 2,
+                "the budget floor is two, so a one-core host cannot resolve to one"
+            );
+        }
+    }
+
+    #[test]
+    fn colocated_whole_machine_demand_uses_advertised_effective_capacity() {
+        let mut capabilities = capabilities_with_cores(16);
+        capabilities.concurrency_capacity = Some(
+            cairn_common::executor_protocol::executor_cpu_budget(16, true),
+        );
+        assert_eq!(
+            clamp_declared_concurrency(
+                ResourceReservation::WHOLE_MACHINE_CONCURRENCY,
+                &capabilities,
+            ),
+            14
+        );
+    }
+}
+
+#[cfg(test)]
+mod eligibility_policy_tests {
+
+    #[test]
+    fn offer_cooldowns_double_per_strike_and_stop_at_the_cap() {
+        use crate::eligibility::{offer_cooldown_ms, OfferSilence, OFFER_COOLDOWN_BASE_MS};
+        let base = OFFER_COOLDOWN_BASE_MS;
+        assert_eq!(
+            [1, 2, 3, 4, 40].map(|strikes| offer_cooldown_ms(strikes, base)),
+            [60_000, 120_000, 240_000, 300_000, 300_000]
+        );
+        let first = OfferSilence::after(None, 1_000, 10_000, base);
+        let second = OfferSilence::after(Some(first), 70_000, 10_000, base);
+        assert_eq!((first.strikes, first.until_unix_ms), (1, 61_000));
+        assert_eq!((second.strikes, second.until_unix_ms), (2, 190_000));
+    }
+}
+
+#[cfg(test)]
+mod peer_contract_tests {
+    use super::*;
+    use crate::testing::{batch_envelope, targeted_request};
+
+    #[test]
+    fn cache_descriptor_requires_a_cache_capable_peer() {
+        use cairn_common::executor_protocol::{PeerFeature, PeerProtocol};
+        let request = targeted_request("linux");
+        let previous = PeerProtocol::accept(PeerFeature::ProjectCaches.since() - 1).unwrap();
+        let scope = PlacementScope::of(&request);
+        assert!(crate::eligibility::peer_protocol_rejection(previous, scope).is_none());
+        let cache_scope = PlacementScope {
+            uses_project_caches: true,
+            ..scope
+        };
+        let refusal = crate::eligibility::peer_protocol_rejection(previous, cache_scope).unwrap();
+        assert!(refusal.describe().contains("immutable project caches"));
+        assert!(
+            crate::eligibility::peer_protocol_rejection(PeerProtocol::CURRENT, cache_scope)
+                .is_none()
+        );
+    }
+
+    fn containment_capabilities(
+        containment: Option<cairn_common::executor_protocol::ContainmentObservations>,
+    ) -> ExecutorCapabilities {
+        ExecutorCapabilities {
+            cross_linux_targets: Vec::new(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            logical_cores: 8,
+            concurrency_capacity: None,
+            toolchains: Vec::new(),
+            projects_served: Vec::new(),
+            disk_budget_bytes: None,
+            memory_budget_bytes: None,
+            sandbox: None,
+            toolchain_detection: None,
+            build_prerequisites: None,
+            containment,
+            page_call_programs: None,
+            github_credential: None,
+            publish_isolation: None,
+            windows_isolation: None,
+            machine_services: Vec::new(),
+            credential_floor_service_residents: false,
+            resident_output_end: false,
+            terminal_command_hold: false,
+            service_recovery: false,
+            service_bounds: None,
+            fence_unavailable: None,
+        }
+    }
+
+    #[test]
+    fn an_executor_without_containment_reporting_is_refused_in_its_own_terms() {
+        use cairn_common::executor_protocol::EdgeId;
+        let selector = ExecutorSelector {
+            containment: Some(batch_envelope(EdgeId::BatchSpawnFilesystemConfined)),
+            ..ExecutorSelector::default()
+        };
+        containment_deficiency(&containment_capabilities(None), &selector)
+            .expect("an unreporting executor cannot satisfy an envelope");
+    }
+}
+
+#[cfg(test)]
+mod rejection_log_tests {
+    use super::*;
+
+    #[test]
+    fn a_placement_rejection_line_names_its_attempt_and_summarizes_repeats() {
+        let rejection = PlacementRejection {
+            unreadable_memory: Vec::new(),
+            drain_blockers: Vec::new(),
+            prediction: None,
+            executor_name: "mac".into(),
+            executor_id: "mac-id".into(),
+            reason: PlacementRejectionReason::Drained,
+        };
+        let mut log = PlacementRejectionLog::default();
+        let start = std::time::Instant::now();
+        let key = || ("req".to_string(), "mac-id".to_string());
+        let line = || placement_rejection_line("req", "att", &rejection);
+        let json = serde_json::to_string(&rejection).unwrap();
+        assert_eq!(
+            log.note(start, key(), "drained").unwrap().line(&line()),
+            format!("placement rejection request_id=req attempt_id=att rejection={json}")
+        );
+        assert!(log
+            .note(start + Duration::from_secs(1), key(), "drained")
+            .is_none());
+        assert_eq!(
+            log.note(
+                start + PLACEMENT_REJECTION_REPORT_INTERVAL,
+                key(),
+                "drained"
+            )
+            .unwrap()
+            .line(&line()),
+            format!(
+                "placement rejection request_id=req attempt_id=att rejection={json} \
+                 (1 identical attempts suppressed)"
+            )
+        );
+    }
+
+    #[test]
+    fn structural_filters_log_at_debug_and_operational_blocks_at_warn() {
+        const GIB: u64 = 1 << 30;
+        use cairn_common::executor_protocol::{
+            MachineMeasurement, MachineRole, PlacementWorkClass,
+        };
+        use cairn_common::wire_vocabulary::MeasurementGap;
+
+        let row = |reason| PlacementRejection {
+            unreadable_memory: Vec::new(),
+            drain_blockers: Vec::new(),
+            prediction: None,
+            executor_name: "m".into(),
+            executor_id: "m".into(),
+            reason,
+        };
+        let level = |reason| crate::eligibility::placement_rejection_log_level(&row(reason));
+        for structural in [
+            PlacementRejectionReason::ExplicitExecutorRequired { name: "m".into() },
+            PlacementRejectionReason::SelectorMismatch {
+                requested: "os=macos".into(),
+            },
+            PlacementRejectionReason::PinMismatch {
+                pinned_executor_id: "other".into(),
+            },
+            PlacementRejectionReason::RoleExcluded {
+                role: MachineRole::BuildsOnly,
+                work_class: PlacementWorkClass::ReviewChecks,
+                publication_leg: false,
+            },
+            PlacementRejectionReason::UntrustedVerdictPlatform {
+                os: "windows".into(),
+                trusted: vec!["linux".into()],
+            },
+            PlacementRejectionReason::NotColocated,
+            PlacementRejectionReason::AvoidedInfrastructure,
+        ] {
+            assert_eq!(
+                level(structural.clone()),
+                log::Level::Debug,
+                "{structural:?}"
+            );
+        }
+        for operational in [
+            PlacementRejectionReason::Drained,
+            PlacementRejectionReason::ConnectionStale {
+                silence_ms: 120_000,
+                stale_after_ms: 30_000,
+            },
+            PlacementRejectionReason::TelemetryGap {
+                measurement: MachineMeasurement::Memory,
+                gap: MeasurementGap::NotSampled,
+            },
+            PlacementRejectionReason::InsufficientMemory {
+                required_bytes: 8 * GIB,
+                available_bytes: GIB,
+            },
+        ] {
+            assert_eq!(
+                level(operational.clone()),
+                log::Level::Warn,
+                "{operational:?}"
+            );
+        }
+    }
+}

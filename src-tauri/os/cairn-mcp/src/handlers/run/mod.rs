@@ -1,4 +1,18 @@
 use cairn_common::executor_protocol::PinBasis;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::AssignmentsFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::CoreFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::CoreFleetExt2 as _;
+use cairn_core::internal::fleet::DispatchFleetExt as _;
+use cairn_core::internal::fleet::HealthFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::QueueTestingFleetExt as _;
+use cairn_core::internal::fleet::ResidencyRoutesFleetExt as _;
+use cairn_core::internal::fleet::SelectionFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::runs::batches::bounds::{
     clamp_host_item_timeout_ms, host_item_bound, response_item_bound, MAX_HOST_ITEM_TIMEOUT_MS,
     RUN_ITEM_CEILING_WHY,
@@ -4744,16 +4758,15 @@ async fn place_and_run_attempts(
         );
         let attempt_pin = request.pinned_executor_id.clone();
         let capture_attempt = request.attempt_id.clone();
-        let executed = orch
-            .fleet
-            .submit_run_batch(
-                orch,
-                request,
-                attempt,
-                cancelled,
-                Some(&control.fleet_grant_binding(orch)),
-            )
-            .await;
+        let executed = cairn_core::internal::fleet::submit_run_batch(
+            &orch.fleet,
+            orch,
+            request,
+            attempt,
+            cancelled,
+            Some(&control.fleet_grant_binding(orch)),
+        )
+        .await;
         if let Some(diagnostic) = executed.grant_binding_retry.as_deref() {
             control
                 .set_waiting(format!("waiting to bind at grant: {diagnostic}"))

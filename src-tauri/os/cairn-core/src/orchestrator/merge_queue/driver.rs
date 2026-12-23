@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::fleet::DispatchFleetExt as _;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

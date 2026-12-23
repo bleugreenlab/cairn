@@ -1,3 +1,8 @@
+#[cfg(test)]
+use crate::fleet::HealthFleetExt as _;
+#[cfg(test)]
+use crate::fleet::ListenerFleetExt as _;
+use crate::fleet::ResidencyRoutesFleetExt as _;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

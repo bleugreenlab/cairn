@@ -1,3 +1,4 @@
+use crate::fleet::*;
 #[cfg(test)]
 use std::collections::HashMap;
 
@@ -915,7 +916,7 @@ mod tests {
     fn startup_recovers_only_prior_boot_self_update_tokens() {
         let mut config = FleetConfig::default();
         let principal = principal();
-        let fleet = super::super::Fleet::default();
+        let fleet = crate::fleet::open_test_fleet();
         let old = apply_required_drains(
             &mut config,
             &desired("build-a"),

@@ -1,5 +1,14 @@
 pub use super::testing::*;
 use super::*;
+use crate::fleet::ColocatedFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::CoreFleetExt as _;
+use crate::fleet::DispatchFleetExt as _;
+use crate::fleet::MergeQueueReadinessFleetInternal as _;
+#[cfg(test)]
+use crate::fleet::MergeQueueReadinessFleetInternal2 as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::TestingFleetExt as _;
 use cairn_core_base::storage::RowExt;
 const AGENT_BRANCH: &str = "agent/proj-7-builder-0";
 const FOREIGN_NODE_URI: &str = "cairn://p/other/8/1/builder";

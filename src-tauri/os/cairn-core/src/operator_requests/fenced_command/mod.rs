@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::fleet::OperatorActFleetInternal as _;
 use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
     ContainmentDeficiency, EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus,

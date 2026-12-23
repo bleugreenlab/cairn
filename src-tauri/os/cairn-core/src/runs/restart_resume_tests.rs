@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use crate::agent_process::orphan::RecordingProcessTable;
 use crate::agent_process::process::RunHandle;
+use crate::fleet::DrainProjectionFleetExt as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
 use cairn_core_base::services::testing::TestServicesBuilder;

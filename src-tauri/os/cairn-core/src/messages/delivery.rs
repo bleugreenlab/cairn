@@ -3,6 +3,10 @@ pub use cairn_attention::direct::{
     insert_system_direct_push_with_key_conn,
 };
 
+#[cfg(test)]
+use crate::fleet::ListenerFleetExt as _;
+#[cfg(any(test, feature = "test-utils"))]
+use crate::fleet::QueueTestingFleetExt as _;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::routing::{owning_db_for_job, owning_db_for_run};

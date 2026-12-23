@@ -90,6 +90,7 @@ mod thread_opening_tests;
 use super::{build_failure, mode_name, target_resource_for_request};
 use cairn_common::contract::{contract_for, KeyType, MutationSpec};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::fleet::SelectionFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::payload_keys::{
     candidate_specs, normalize_payload_keys, retired_noop_keys,

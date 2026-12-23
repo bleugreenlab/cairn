@@ -1,3 +1,4 @@
+use crate::fleet::*;
 use cairn_common::executor_protocol::{
     CellCommandClass, CellOutcome, CellRequest, ExecutorSelector, PlacementMobility,
     PlacementWorkClass, ProcessBatch, ProcessBatchExecution, ProcessBatchItem, ProcessEnvironment,
@@ -133,8 +134,16 @@ pub(super) async fn attribute_operator_act_request(
     }
 }
 
-impl Fleet {
-    pub(crate) async fn submit_operator_act(
+pub(crate) trait OperatorActFleetInternal {
+    fn submit_operator_act(
+        &self,
+        orch: &Orchestrator,
+        act: &OperatorAct,
+    ) -> impl std::future::Future<Output = (CellRequest, CellOutcome)> + Send;
+}
+
+impl OperatorActFleetInternal for Fleet {
+    async fn submit_operator_act(
         &self,
         orch: &Orchestrator,
         act: &OperatorAct,
@@ -150,7 +159,11 @@ impl Fleet {
             Ok(admitted) => admitted,
             Err(stopped) => return (operator_act_request(act), *stopped),
         };
-        self.register_operator_act(act);
+        self.register_operator_act(
+            act.cell_request_id(),
+            act.cell_attempt_id(),
+            &act.act().executor_id,
+        );
         let runner_context_id = uuid::Uuid::new_v4().to_string();
         let output = output_guard::RelayedOutput::shared();
         self.runner_contexts.lock().unwrap().insert(
@@ -256,5 +269,28 @@ mod tests {
             .matches_policy_mode(PolicyMode::of(batch.sandbox_mode))
             .is_ok());
         assert!(request.required_peer_features.is_empty());
+    }
+}
+
+pub trait OperatorActFleetExt {
+    fn operator_act_standing(
+        &self,
+        attempt_id: &str,
+    ) -> Option<(super::OperatorActStanding, String, super::RequestIdentity)>;
+    fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value>;
+}
+
+impl OperatorActFleetExt for Fleet {
+    fn operator_act_standing(
+        &self,
+        attempt_id: &str,
+    ) -> Option<(super::OperatorActStanding, String, super::RequestIdentity)> {
+        self.as_ref()
+            .operator_act_standing(attempt_id, |id| self.unplaced_account(id))
+    }
+
+    fn operator_act_state(&self, attempt_id: &str) -> Option<serde_json::Value> {
+        self.as_ref()
+            .operator_act_state(attempt_id, |id| self.unplaced_account(id))
     }
 }

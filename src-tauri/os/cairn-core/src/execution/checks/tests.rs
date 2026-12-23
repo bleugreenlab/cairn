@@ -787,7 +787,7 @@ async fn the_write_wave_board_feeds_its_dispatch_to_the_inline_wait() {
     assert!(seen.has_changed().unwrap());
     assert_eq!(seen.borrow_and_update().stage, WaveStage::Preparing);
 
-    let held = crate::fleet::CheckDispatch {
+    let held = cairn_fleet::coalescing::CheckDispatch {
         phase: cairn_fleet::placement_state::CheckDispatchPhase::Placing {
             since_unix_ms: PARKED_AT,
             turn: None,
@@ -5747,8 +5747,8 @@ fn predicted(relief_ms: u64, occupant_count: usize) -> cairn_fleet::occupancy::M
 
 const PARKED_AT: u64 = 1_792_403_280_000;
 
-fn placing(since_unix_ms: u64) -> crate::fleet::CheckDispatch {
-    crate::fleet::CheckDispatch {
+fn placing(since_unix_ms: u64) -> cairn_fleet::coalescing::CheckDispatch {
+    cairn_fleet::coalescing::CheckDispatch {
         phase: cairn_fleet::placement_state::CheckDispatchPhase::Placing {
             since_unix_ms,
             declines: Vec::new(),
@@ -5763,8 +5763,8 @@ fn running_on(
     executor_name: &str,
     since_unix_ms: u64,
     joined: Option<&str>,
-) -> crate::fleet::CheckDispatch {
-    crate::fleet::CheckDispatch {
+) -> cairn_fleet::coalescing::CheckDispatch {
+    cairn_fleet::coalescing::CheckDispatch {
         phase: cairn_fleet::placement_state::CheckDispatchPhase::Running {
             executor_name: executor_name.into(),
             slot: Some("cell-2".into()),
@@ -8910,7 +8910,7 @@ async fn count_rows(db: &LocalDb, sql: &'static str) -> i64 {
 #[tokio::test]
 async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_enrolls() {
     let db = cache_db().await;
-    let fleet = crate::fleet::Fleet::default();
+    let fleet = crate::fleet::open_test_fleet();
     let platform = if std::env::consts::OS == "windows" {
         "linux"
     } else {
@@ -9035,7 +9035,7 @@ async fn a_lane_no_known_machine_can_take_is_recorded_once_per_commit_until_one_
 #[tokio::test]
 async fn unknown_executor_pin_refuses_before_reservation_and_recovers_after_correction() {
     let db = cache_db().await;
-    let fleet = crate::fleet::Fleet::default();
+    let fleet = crate::fleet::open_test_fleet();
     let mut item = batch_item("bunx tsc --noEmit", CheckResourceClass::Shared);
     let lane = plan("frontend", &item.command);
     let governing = ConfigRevision::InTreeCommit("commit-target".into());

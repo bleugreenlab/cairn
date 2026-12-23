@@ -1060,7 +1060,7 @@ impl Drop for ResidentProcessSubscription {
 
 impl crate::lease_residency::ResidentSubscriptionGuard for ResidentProcessSubscription {}
 
-impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
+impl<H> crate::runtime::FleetRuntime<H> {
     pub fn settle_resident_event(
         &self,
         executor_id: &str,

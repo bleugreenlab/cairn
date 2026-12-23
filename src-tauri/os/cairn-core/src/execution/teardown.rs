@@ -1,3 +1,4 @@
+use crate::fleet::ResidencyRoutesFleetExt as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::archival::{ArchiveRange, ArchiveTarget};
 use cairn_core_base::storage::{LocalDb, RowExt};

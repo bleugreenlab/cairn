@@ -1,5 +1,6 @@
 use cairn_common::query::QueryParam;
 use cairn_common::requests::{FencedCommandReport, OperatorRequest, RequestFilter, RequestKind};
+use cairn_core::internal::fleet::OperatorActFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::operator_requests;

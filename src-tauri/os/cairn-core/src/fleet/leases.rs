@@ -1,3 +1,4 @@
+use crate::fleet::*;
 use cairn_fleet::eligibility::request_jobs;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +18,15 @@ use cairn_fleet::leases::{
     foreign_batches, holder_runs, rehydrate, reports_after_hold, tick, Holder, Unquiet, TICK,
 };
 
-impl Fleet {
-    pub fn active_lease(&self, executor_id: &str) -> Option<Arc<LeaseView>> {
+pub trait LeasesFleetExt {
+    fn active_lease(&self, executor_id: &str) -> Option<Arc<LeaseView>>;
+    fn active_leases(&self) -> Vec<Arc<LeaseView>>;
+    fn leases_loading(&self) -> bool;
+    fn waiting_on_lease(&self, executor_id: &str) -> usize;
+}
+
+impl LeasesFleetExt for Fleet {
+    fn active_lease(&self, executor_id: &str) -> Option<Arc<LeaseView>> {
         let projection = self.drain_projection.lock().unwrap();
         projection
             .leases
@@ -27,7 +35,7 @@ impl Fleet {
             .cloned()
     }
 
-    pub fn active_leases(&self) -> Vec<Arc<LeaseView>> {
+    fn active_leases(&self) -> Vec<Arc<LeaseView>> {
         let projection = self.drain_projection.lock().unwrap();
         projection
             .leases
@@ -37,23 +45,47 @@ impl Fleet {
             .collect()
     }
 
-    pub fn leases_loading(&self) -> bool {
+    fn leases_loading(&self) -> bool {
         self.drain_projection.lock().unwrap().leases_loading
     }
 
-    pub(crate) fn begin_lease_rehydration(&self) {
+    fn waiting_on_lease(&self, executor_id: &str) -> usize {
+        self.parked_against(executor_id)
+            .iter()
+            .filter(|parked| {
+                parked
+                    .waits_for
+                    .as_deref()
+                    .is_some_and(|wait| wait.contains("leased to"))
+            })
+            .count()
+    }
+}
+
+pub(crate) trait LeasesFleetInternal {
+    fn begin_lease_rehydration(&self);
+    fn finish_lease_rehydration(&self);
+    fn publish_lease(&self, view: LeaseView);
+    fn withdraw_lease(&self, executor_id: &str, lease_id: &str) -> bool;
+    fn executing_on(&self, executor_id: &str) -> Vec<ExecutingCellRequest>;
+    #[cfg(test)]
+    fn publish_lease_for_test(&self, lease: ExecutorLease, family: &[&str]);
+}
+
+impl LeasesFleetInternal for Fleet {
+    fn begin_lease_rehydration(&self) {
         let mut projection = self.drain_projection.lock().unwrap();
         projection.leases_loading = true;
         self.stamp_drain_projection(&projection);
     }
 
-    pub(crate) fn finish_lease_rehydration(&self) {
+    fn finish_lease_rehydration(&self) {
         let mut projection = self.drain_projection.lock().unwrap();
         projection.leases_loading = false;
         self.stamp_drain_projection(&projection);
     }
 
-    pub(crate) fn publish_lease(&self, view: LeaseView) {
+    fn publish_lease(&self, view: LeaseView) {
         let mut projection = self.drain_projection.lock().unwrap();
         let executor_id = view.lease.executor_id.clone();
         match &view.lease.scope {
@@ -75,7 +107,7 @@ impl Fleet {
         self.stamp_drain_projection(&projection);
     }
 
-    pub(crate) fn withdraw_lease(&self, executor_id: &str, lease_id: &str) -> bool {
+    fn withdraw_lease(&self, executor_id: &str, lease_id: &str) -> bool {
         let mut projection = self.drain_projection.lock().unwrap();
         if projection
             .capacity_leases
@@ -101,27 +133,15 @@ impl Fleet {
         true
     }
 
-    pub(crate) fn executing_on(&self, executor_id: &str) -> Vec<ExecutingCellRequest> {
+    fn executing_on(&self, executor_id: &str) -> Vec<ExecutingCellRequest> {
         self.lock_connections()
             .get(executor_id)
             .map(|entry| entry.occupancy().executing_requests)
             .unwrap_or_default()
     }
 
-    pub fn waiting_on_lease(&self, executor_id: &str) -> usize {
-        self.parked_against(executor_id)
-            .iter()
-            .filter(|parked| {
-                parked
-                    .waits_for
-                    .as_deref()
-                    .is_some_and(|wait| wait.contains("leased to"))
-            })
-            .count()
-    }
-
     #[cfg(test)]
-    pub(crate) fn publish_lease_for_test(&self, lease: ExecutorLease, family: &[&str]) {
+    fn publish_lease_for_test(&self, lease: ExecutorLease, family: &[&str]) {
         self.publish_lease(LeaseView {
             lease,
             family: family.iter().map(|job| job.to_string()).collect(),
@@ -276,8 +296,12 @@ async fn tell(orch: &Orchestrator, lease: &ExecutorLease, key: &str, said: &str)
     }
 }
 
-impl Fleet {
-    pub fn snapshot_receipt(&self, executor_id: &str) -> Option<SnapshotReceipt> {
+pub trait LeasesFleetExt2 {
+    fn snapshot_receipt(&self, executor_id: &str) -> Option<SnapshotReceipt>;
+}
+
+impl LeasesFleetExt2 for Fleet {
+    fn snapshot_receipt(&self, executor_id: &str) -> Option<SnapshotReceipt> {
         self.lock_connections()
             .get(executor_id)
             .map(|entry| SnapshotReceipt {
@@ -285,8 +309,16 @@ impl Fleet {
                 received: entry.snapshots_received,
             })
     }
+}
 
-    pub(crate) fn foreign_work(&self, view: &LeaseView, now: u64) -> Vec<String> {
+pub(crate) trait LeasesFleetInternal2 {
+    fn foreign_work(&self, view: &LeaseView, now: u64) -> Vec<String>;
+    fn holder_runs(&self, view: &LeaseView, request: &ExecutingCellRequest) -> bool;
+    fn lease_admitted_at(&self, lease_id: &str) -> Option<u64>;
+}
+
+impl LeasesFleetInternal2 for Fleet {
+    fn foreign_work(&self, view: &LeaseView, now: u64) -> Vec<String> {
         let mut still = Vec::new();
         let executing = {
             let connections = self.lock_connections();
@@ -324,13 +356,13 @@ impl Fleet {
         still
     }
 
-    pub(crate) fn holder_runs(&self, view: &LeaseView, request: &ExecutingCellRequest) -> bool {
+    fn holder_runs(&self, view: &LeaseView, request: &ExecutingCellRequest) -> bool {
         holder_runs(view, request, || {
             self.queue.work_class_of(&request.request_id)
         })
     }
 
-    pub(crate) fn lease_admitted_at(&self, lease_id: &str) -> Option<u64> {
+    fn lease_admitted_at(&self, lease_id: &str) -> Option<u64> {
         self.drain_projection
             .lock()
             .unwrap()
@@ -345,15 +377,19 @@ pub async fn unquiet(orch: &Orchestrator, view: &LeaseView) -> Result<Unquiet, S
         batches: orch.fleet.foreign_work(view, unix_time_ms()),
         inference: super::models::machine_unquiet(
             &orch.db.local,
-            orch.fleet.as_ref(),
+            &orch.fleet,
             &view.lease.executor_name,
         )
         .await?,
     })
 }
 
-impl Fleet {
-    pub(crate) fn holder_active_before_deadline(&self, view: &LeaseView) -> bool {
+pub(crate) trait LeasesFleetInternal3 {
+    fn holder_active_before_deadline(&self, view: &LeaseView) -> bool;
+}
+
+impl LeasesFleetInternal3 for Fleet {
+    fn holder_active_before_deadline(&self, view: &LeaseView) -> bool {
         let expires_ms = view.expires_at_ms();
         let renewed_ms = u64::try_from(view.lease.renewed_at_ms).unwrap_or(0);
         self.executing_on(&view.lease.executor_id)
@@ -430,7 +466,7 @@ impl cairn_fleet::leases::LeaseMaintenance for Orchestrator {
     async fn hold_inference(&self, lease: &ExecutorLease, now: i64) -> Result<(), String> {
         super::models::hold_machine(
             &self.db.local,
-            self.fleet.as_ref(),
+            &self.fleet,
             &lease.executor_name,
             &lease.id,
             &lease.holder_node_uri,
@@ -440,16 +476,16 @@ impl cairn_fleet::leases::LeaseMaintenance for Orchestrator {
     }
 
     async fn release_inference(&self, lease: &ExecutorLease) {
-        super::models::release_machine(self.fleet.as_ref(), &lease.executor_name, &lease.id).await;
+        super::models::release_machine(&self.fleet, &lease.executor_name, &lease.id).await;
     }
 
     async fn inference_unquiet(&self, executor_name: &str) -> Result<Vec<String>, String> {
-        super::models::machine_unquiet(&self.db.local, self.fleet.as_ref(), executor_name).await
+        super::models::machine_unquiet(&self.db.local, &self.fleet, executor_name).await
     }
 
     async fn restore_inference_hold(&self, lease: &ExecutorLease) {
         super::models::rehydrate_hold(
-            self.fleet.as_ref(),
+            &self.fleet,
             &lease.executor_name,
             &lease.id,
             &lease.holder_node_uri,
@@ -489,24 +525,31 @@ pub(crate) fn current_caller() -> Option<String> {
     CALLER_JOB.try_with(Clone::clone).ok().flatten()
 }
 
-impl Fleet {
+impl Orchestrator {
     pub async fn operate_residency_as(
         &self,
-        orch: &Orchestrator,
         operation: cairn_common::executor_protocol::ResidencyOperation,
         caller_job: Option<String>,
     ) -> cairn_common::executor_protocol::ResidencyResult {
         CALLER_JOB
             .scope(
                 caller_job,
-                self.operate_residency(orch.residency_ports().as_ref(), operation),
+                self.fleet
+                    .operate_residency(self.residency_ports().as_ref(), operation),
             )
             .await
     }
 }
 
-impl Fleet {
-    pub fn executor_work_policy(
+pub trait LeasesFleetExt3 {
+    fn executor_work_policy(
+        &self,
+        executor_id: &str,
+    ) -> Option<cairn_common::executor_protocol::WorkPolicyStatus>;
+}
+
+impl LeasesFleetExt3 for Fleet {
+    fn executor_work_policy(
         &self,
         executor_id: &str,
     ) -> Option<cairn_common::executor_protocol::WorkPolicyStatus> {

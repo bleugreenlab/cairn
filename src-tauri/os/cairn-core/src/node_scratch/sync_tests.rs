@@ -1,3 +1,4 @@
+use crate::fleet::ListenerFleetExt as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
