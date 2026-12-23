@@ -33,6 +33,12 @@ impl RuntimeResourceClaim {
     }
 }
 
+const PREPARED_LAUNCH_IS_READY_SQL: &str = "NOT EXISTS (
+    SELECT 1 FROM prepared_ordinary_launches p
+     WHERE p.request_id=runtime_admission_requests.request_id
+       AND json_extract(p.runtime_capability_json,'$.launch_gate') IS NOT NULL
+)";
+
 const RUN_QUEUE_ALLOWS_ADMISSION_SQL: &str = "NOT EXISTS (
     SELECT 1 FROM prepared_ordinary_launches p JOIN run_queue q ON q.execution_id=p.execution_id
      WHERE p.request_id=runtime_admission_requests.request_id AND p.origin='background'
@@ -186,6 +192,8 @@ pub struct PreparedRuntimeCapability {
     pub supports_warm_reuse: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub pool_replacements: u8,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -576,6 +584,130 @@ pub async fn repoint_pooled_claim(
     Ok(moved)
 }
 
+pub async fn park_prepared_ordinary_launch(
+    db: &LocalDb,
+    request_id: &str,
+    generation: i64,
+    gate: &str,
+    reason: &str,
+    now: i64,
+) -> DbResult<bool> {
+    let (request_id, gate, reason) = (request_id.to_owned(), gate.to_owned(), reason.to_owned());
+    let changed = db.write(move |conn| {
+        let (request_id, gate, reason) = (request_id.clone(), gate.clone(), reason.clone());
+        Box::pin(async move {
+            let changed = conn.execute(
+                "UPDATE runtime_admission_requests
+                    SET state='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?3
+                  WHERE request_id=?1 AND lease_generation=?2 AND state IN ('leased','starting')",
+                params![request_id.clone(), generation, now],
+            ).await?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            conn.execute(
+                "UPDATE prepared_ordinary_launches
+                    SET runtime_capability_json=json_set(runtime_capability_json,'$.launch_gate',?2,'$.launch_wait_reason',?3)
+                  WHERE request_id=?1",
+                params![request_id, gate, reason],
+            ).await?;
+            Ok(true)
+        })
+    }).await?;
+    if changed {
+        db.provider_admission_changed();
+    }
+    Ok(changed)
+}
+
+pub async fn prepared_launch_gates(
+    db: &LocalDb,
+    workspace: &str,
+    lane: &str,
+) -> DbResult<Vec<String>> {
+    db.query_all(
+        "SELECT DISTINCT json_extract(p.runtime_capability_json,'$.launch_gate')
+           FROM runtime_admission_requests r JOIN prepared_ordinary_launches p ON p.request_id=r.request_id
+          WHERE r.workspace_key=?1 AND r.resource_lane=?2 AND r.state='queued'
+            AND json_extract(p.runtime_capability_json,'$.launch_gate') IS NOT NULL",
+        (workspace.to_owned(), lane.to_owned()),
+        |row| row.text(0),
+    ).await
+}
+
+pub async fn refresh_prepared_cli_gates(
+    db: &LocalDb,
+    workspace: &str,
+    lane: &str,
+    gate: &str,
+    reason: Option<&str>,
+) -> DbResult<()> {
+    let changed = db.execute(
+        "UPDATE prepared_ordinary_launches
+            SET runtime_capability_json=CASE WHEN ?4 IS NULL
+                  THEN json_remove(runtime_capability_json,'$.launch_gate','$.launch_wait_reason')
+                  ELSE json_set(runtime_capability_json,'$.launch_wait_reason',?4) END
+          WHERE request_id IN (SELECT request_id FROM runtime_admission_requests
+            WHERE workspace_key=?1 AND resource_lane=?2 AND state='queued')
+            AND json_extract(runtime_capability_json,'$.launch_gate')=?3
+            AND ( ?4 IS NULL OR json_extract(runtime_capability_json,'$.launch_wait_reason') IS NOT ?4 )",
+        (workspace.to_owned(), lane.to_owned(), gate.to_owned(), reason.map(str::to_owned)),
+    ).await?;
+    if changed > 0 {
+        db.provider_admission_changed();
+    }
+    Ok(())
+}
+
+pub async fn prepared_launch_wait_reason(
+    db: &LocalDb,
+    workspace: &str,
+    run_id: &str,
+) -> DbResult<Option<String>> {
+    db.query_opt_text(
+        "SELECT json_extract(p.runtime_capability_json,'$.launch_wait_reason')
+           FROM runtime_admission_requests r JOIN prepared_ordinary_launches p ON p.request_id=r.request_id
+          WHERE r.workspace_key=?1 AND r.launch_key=?2 AND r.state='queued'
+            AND json_extract(p.runtime_capability_json,'$.launch_gate') IS NOT NULL",
+        (workspace.to_owned(), ordinary_launch_key(run_id)),
+    ).await
+}
+
+pub async fn continue_prepared_pool_launch(
+    db: &LocalDb,
+    workspace: &str,
+    run_id: &str,
+) -> DbResult<Option<String>> {
+    let workspace = workspace.to_owned();
+    let launch_key = ordinary_launch_key(run_id);
+    let row = db
+        .write(move |conn| {
+            let (workspace, launch_key) = (workspace.clone(), launch_key.clone());
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "UPDATE prepared_ordinary_launches
+            SET runtime_capability_json=json_set(
+                json_remove(runtime_capability_json,'$.launch_gate','$.launch_wait_reason'),
+                '$.pool_replacements',0)
+          WHERE request_id IN (SELECT request_id FROM runtime_admission_requests
+            WHERE workspace_key=?1 AND launch_key=?2 AND state='queued')
+            AND json_extract(runtime_capability_json,'$.launch_gate')='pool_drift'
+          RETURNING (SELECT resource_lane FROM runtime_admission_requests
+            WHERE request_id=prepared_ordinary_launches.request_id)",
+                        params![workspace, launch_key],
+                    )
+                    .await?;
+                rows.next().await?.map(|row| row.text(0)).transpose()
+            })
+        })
+        .await?;
+    if row.is_some() {
+        db.provider_admission_changed();
+    }
+    Ok(row)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn readmit_ordinary_launch(
     db: &LocalDb,
@@ -610,8 +742,9 @@ pub async fn readmit_ordinary_launch(
             Box::pin(async move {
                 let changed = conn
                     .execute(
-                        "UPDATE runtime_admission_requests SET state='queued',claim_json=?3,updated_at=?4
-                          WHERE request_id=?1 AND lease_generation=?2 AND state='leased'",
+                        "UPDATE runtime_admission_requests SET state='queued',claim_json=?3,updated_at=?4,
+                            lease_owner=NULL,lease_expires_at=NULL
+                          WHERE request_id=?1 AND lease_generation=?2 AND state IN ('leased','starting')",
                         params![request_id.clone(), generation, claim_json, now],
                     )
                     .await?;
@@ -883,6 +1016,10 @@ pub struct ProviderAdmissionRecord {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_wait_since_unix_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_wait_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub launch_wait_requires_continue: bool,
 }
 
 // WHY: Prepared call JSON belongs to reconstruction, not the public projection.
@@ -914,7 +1051,9 @@ pub async fn provider_admission_records(
            COALESCE(NULLIF(p.model,''),json_extract(call.prepared_json,'$.selected_model')),
            p.provider_account_id,i.number,j.node_name,
            (SELECT e.started_at FROM host_network_episodes e
-             WHERE e.id=r.network_wait_episode_id AND e.ended_at IS NULL)
+             WHERE e.id=r.network_wait_episode_id AND e.ended_at IS NULL),
+           json_extract(p.runtime_capability_json,'$.launch_wait_reason'),
+           COALESCE(json_extract(p.runtime_capability_json,'$.launch_gate')='pool_drift',0)
          FROM ranked r
          LEFT JOIN prepared_ordinary_launches p ON p.request_id=r.request_id
          LEFT JOIN prepared_runtime_calls call ON call.request_id=r.request_id
@@ -987,6 +1126,8 @@ pub async fn provider_admission_records(
                 account_id: row.opt_text(18)?.filter(|id| !id.is_empty()),
                 provider,
                 network_wait_since_unix_ms: network_wait_since.map(|since| since.saturating_mul(1_000)),
+                launch_wait_reason: row.opt_text(22)?.filter(|_| queued),
+                launch_wait_requires_continue: queued && row.i64(23)? != 0,
             })
         },
     ).await
@@ -1515,7 +1656,7 @@ pub async fn lease_next_admission_within(
             (Some(memory), Some(interactive)) => {
                 let interactive_sql = format!(
                     "SELECT claim_json FROM runtime_admission_requests
-                     WHERE workspace_key=?1 AND state='queued' AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL}
+                     WHERE workspace_key=?1 AND state='queued' AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL} AND {PREPARED_LAUNCH_IS_READY_SQL}
                      ORDER BY enqueue_seq"
                 );
                 let mut rows = conn.query(&interactive_sql, params![interactive.clone()]).await?;
@@ -1551,7 +1692,7 @@ pub async fn lease_next_admission_within(
                    AND json_extract(p.session_start_json,'$.kind')='resume')
              FROM runtime_admission_requests
              WHERE workspace_key=?1 AND resource_lane=?2 AND state='queued'
-               AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL}
+               AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL} AND {PREPARED_LAUNCH_IS_READY_SQL}
              ORDER BY CASE WHEN ?3=1 THEN priority ELSE 1-priority END DESC, enqueue_seq"
         );
         let mut rows = conn.query(&candidates, params![workspace.clone(),lane.clone(),i64::from(prefer_urgent)]).await?;
@@ -2019,6 +2160,7 @@ async fn ordinary_launch_fixture(
         agent_config: serde_json::json!({"id":"builder","tools":["read","write"]}),
         output_schema: Some(serde_json::json!({"type":"object","required":["content"]})),
         runtime_capability: PreparedRuntimeCapability {
+            pool_replacements: 0,
             class: PreparedRuntimeClass::DedicatedProcess,
             lane: "codex-process".into(),
             host_requirement: PreparedRuntimeHostRequirement::ResidentOn(
@@ -2518,6 +2660,7 @@ mod tests {
             agent_config: serde_json::Value::Null,
             output_schema: None,
             runtime_capability: PreparedRuntimeCapability {
+                pool_replacements: 0,
                 class: PreparedRuntimeClass::DedicatedProcess,
                 lane: "process".into(),
                 host_requirement: PreparedRuntimeHostRequirement::ResidentOn(

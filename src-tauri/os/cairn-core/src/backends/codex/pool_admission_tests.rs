@@ -427,10 +427,18 @@ async fn loss_recovery_takes_a_ticket_on_a_live_server() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_start_kind_is_readmitted_when_its_placement_changed() {
+    use cairn_models::managed::{codex::CODEX, testing};
+
     for start in [prepared_resume(), prepared_fork()] {
-        let (orch, _, scripted) = pooled_fixture().await;
+        let (mut orch, _, scripted) = pooled_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = configure_incompatible_codex(&mut orch, dir.path());
         orch.run_bearers.mark_callback_socket_live();
-        let (lease, mut snapshot) = leased_launch(&orch, Some("codex:stale@codex-0.0.1")).await;
+        let old_key = current_pool_key(&orch).await;
+        let (lease, mut snapshot) = leased_launch(&orch, Some(&old_key)).await;
+        testing::installed_release(&CODEX, dir.path(), "exit 1");
+        assert!(tool.installed().is_some());
+        assert_ne!(current_pool_key(&orch).await, old_key);
         set_prepared_start(&orch, start.clone()).await;
         snapshot.session_start = start;
         snapshot.provider_account_id = pinned_account(&orch).await;
@@ -452,5 +460,333 @@ async fn each_start_kind_is_readmitted_when_its_placement_changed() {
             )
         );
         assert_eq!(scripted.servers_started(), 0);
+    }
+}
+
+struct ManagedCodexHost(Arc<cairn_models::managed::ManagedTool>);
+
+impl SessionHost for ManagedCodexHost {
+    fn name(&self) -> &str {
+        "managed-codex-test"
+    }
+
+    fn resolve_cli(&self, cli: Cli) -> Result<String, SessionError> {
+        assert!(matches!(cli, Cli::Codex));
+        self.0
+            .installed()
+            .map(|release| release.path.to_string_lossy().into_owned())
+            .ok_or_else(|| SessionError::CliInstallFailed("Codex is not installed.".into()))
+    }
+
+    fn spawn(
+        &self,
+        config: cairn_platform::services::process::SpawnConfig,
+    ) -> Result<Box<dyn cairn_platform::services::process::ChildProcess>, String> {
+        ScriptedHost.spawn(config)
+    }
+
+    fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
+        ScriptedHost.place_file(dir, name, contents)
+    }
+
+    fn prepare_codex_home(&self, models: CodexModels<'_>) -> Result<String, SessionError> {
+        ScriptedHost.prepare_codex_home(models)
+    }
+}
+
+fn configure_incompatible_codex(
+    orch: &mut Orchestrator,
+    dir: &std::path::Path,
+) -> Arc<cairn_models::managed::ManagedTool> {
+    use cairn_models::managed::{codex::CODEX, testing};
+
+    let tool = Arc::new(testing::installed_release(&CODEX, dir, "exit 1"));
+    let marker = dir.join("tools").join(CODEX.name).join("current.json");
+    let mut previous: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    previous["integration"] = serde_json::json!(CODEX.integration - 1);
+    std::fs::write(&marker, serde_json::to_vec(&previous).unwrap()).unwrap();
+    assert!(tool.has_release_on_disk());
+    assert!(tool.installed().is_none());
+    let mut runtime = orch.models_runtime().clone();
+    runtime.managed.codex = tool.clone();
+    runtime.host = Arc::new(ManagedCodexHost(tool.clone()));
+    orch.set_models_runtime_for_test(runtime);
+    tool
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
+    use cairn_models::managed::{codex::CODEX, testing};
+
+    let (mut orch, _, scripted) = pooled_fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let tool = configure_incompatible_codex(&mut orch, dir.path());
+    orch.run_bearers.mark_callback_socket_live();
+    let old_key = current_pool_key(&orch).await;
+    leased_launch(&orch, Some(&old_key)).await;
+    set_prepared_start(&orch, prepared_resume()).await;
+    orch.db.local.execute_script(
+        "UPDATE runtime_admission_requests SET state='queued', lease_generation=0 WHERE request_id='req-pool';
+         UPDATE prepared_ordinary_launches SET reason='follow_up' WHERE request_id='req-pool';
+         UPDATE jobs SET model='gpt-5.4' WHERE id='job-pool';
+         UPDATE sessions SET backend_id='thread-s' WHERE id='session-pool';
+         UPDATE runs SET job_id='job-pool' WHERE id='run-pool';
+         INSERT INTO events(id, run_id, turn_id, sequence, event_type, data, timestamp, created_at)
+           VALUES ('event-pool', 'run-pool', 'turn-pool', 1, 'user',
+                   json_object('eventType', 'user', 'content', 'hi', 'isError', json('false')), 1, 1);
+         INSERT INTO runs(id, project_id, job_id, status, session_id, exit_reason, created_at, updated_at)
+           VALUES ('run-cut', 'project-pool', 'job-pool', 'crashed', 'session-pool', 'runner_shutdown', 1, 1);
+         INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, end_reason, created_at, started_at, ended_at, updated_at)
+           VALUES ('turn-cut', 'session-pool', 'run-cut', 'job-pool', 0, 'interrupted', 'initial', 'host_restart', 1, 1, 1, 1);
+         UPDATE turns SET predecessor_id='turn-cut', start_reason='follow_up', started_at=NULL WHERE id='turn-pool';",
+    ).await.unwrap();
+    orch.mark_startup_recovery_ready();
+    crate::execution::jobs::promote_private_lane(&orch, "codex-session-process");
+
+    let turn_state = || async {
+        orch.db
+            .local
+            .query_opt("SELECT state FROM turns WHERE id='turn-pool'", (), |row| {
+                cairn_db::storage::RowExt::text(row, 0)
+            })
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let held = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let state = turn_state().await;
+            assert_ne!(
+                state, "failed",
+                "an integration update must not fail the turn"
+            );
+            assert_ne!(state, "running", "an incompatible release must not start");
+            if state == "cancelled" {
+                let hold =
+                    crate::orchestrator::wakes::active_supply_hold(&orch.db.local, "job-pool")
+                        .await
+                        .unwrap()
+                        .expect("a refused attempt must have an active supply hold");
+                break hold;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the resume must be durably held before installation");
+    assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Resume);
+    assert!(held
+        .observed_text
+        .as_deref()
+        .is_some_and(|reason| reason.contains("Codex")));
+    assert_eq!(scripted.servers_started(), 0);
+
+    testing::installed_release(&CODEX, dir.path(), "exit 1");
+    assert!(tool.installed().is_some());
+    let new_key = current_pool_key(&orch).await;
+    assert_ne!(old_key, new_key);
+    crate::orchestrator::wakes::release_holds_on_supply_change(
+        &orch,
+        chrono::Utc::now().timestamp(),
+    )
+    .await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let claim = orch
+                .db
+                .local
+                .query_opt(
+                    "SELECT COALESCE(json_extract(a.claim_json, '$.serverInstanceKey'),
+                                     json_extract(a.claim_json, '$.server_instance_key'))
+                     FROM runtime_admission_requests a
+                     JOIN runs r ON a.launch_key='ordinary:' || r.id
+                     JOIN turns t ON t.run_id=r.id
+                     WHERE r.session_id='session-pool' AND r.status='live'
+                       AND t.state='running' AND a.state='active'",
+                    (),
+                    |row| cairn_db::storage::RowExt::opt_text(row, 0),
+                )
+                .await
+                .unwrap();
+            if claim
+                .flatten()
+                .and_then(|claim| claim.rsplit_once('#').map(|(key, _)| key.to_owned()))
+                .as_deref()
+                == Some(new_key.as_str())
+                && opens(&scripted, 0).contains(&pair("thread/resume", "thread-s"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the held resume must start on a newly admitted Codex slot");
+    assert_only_open(&scripted, "thread/resume", "thread-s");
+}
+
+struct DriftingPoolHost {
+    dir: std::path::PathBuf,
+    tool: Arc<cairn_models::managed::ManagedTool>,
+    keep_drifting: bool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl SessionHost for DriftingPoolHost {
+    fn name(&self) -> &str {
+        "drifting-pool-test"
+    }
+
+    fn resolve_cli(&self, cli: Cli) -> Result<String, SessionError> {
+        use cairn_models::managed::{codex::CODEX, testing};
+        assert!(matches!(cli, Cli::Codex));
+        let call = self
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if call == 0 || self.keep_drifting && call.is_multiple_of(2) {
+            testing::installed_release(&CODEX, &self.dir, "exit 1");
+        }
+        let path = ManagedCodexHost(self.tool.clone()).resolve_cli(cli)?;
+        if self.keep_drifting && call % 2 == 1 {
+            std::fs::remove_file(self.dir.join("tools").join(CODEX.name).join("current.json"))
+                .unwrap();
+        }
+        Ok(path)
+    }
+
+    fn spawn(
+        &self,
+        config: cairn_platform::services::process::SpawnConfig,
+    ) -> Result<Box<dyn cairn_platform::services::process::ChildProcess>, String> {
+        ScriptedHost.spawn(config)
+    }
+
+    fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
+        ScriptedHost.place_file(dir, name, contents)
+    }
+
+    fn prepare_codex_home(&self, models: CodexModels<'_>) -> Result<String, SessionError> {
+        ScriptedHost.prepare_codex_home(models)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_pool_drift_replaces_the_slot_and_holds_under_churn() {
+    use cairn_models::managed::{codex::CODEX, testing};
+    use std::sync::atomic::Ordering;
+
+    for keep_drifting in [false, true] {
+        let (mut orch, _, scripted) = pooled_fixture().await;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Arc::new(testing::installed_release(&CODEX, dir.path(), "exit 1"));
+        std::fs::remove_file(
+            dir.path()
+                .join("tools")
+                .join(CODEX.name)
+                .join("current.json"),
+        )
+        .unwrap();
+        let mut runtime = orch.models_runtime().clone();
+        runtime.managed.codex = tool.clone();
+        orch.set_models_runtime_for_test(runtime);
+        orch.run_bearers.mark_callback_socket_live();
+        let old_key = current_pool_key(&orch).await;
+        let old_server = {
+            let orch = orch.clone();
+            tokio::task::spawn_blocking(move || {
+                let auth = CodexAuth::OAuthToken(live_subscription());
+                let (server, ticket, _) = acquire_shard(&orch, &auth, None).unwrap();
+                drop(ticket);
+                server.id().to_string()
+            })
+            .await
+            .unwrap()
+        };
+        let host = Arc::new(DriftingPoolHost {
+            dir: dir.path().to_path_buf(),
+            tool,
+            keep_drifting,
+            calls: Default::default(),
+        });
+        let mut runtime = orch.models_runtime().clone();
+        runtime.host = host.clone();
+        orch.set_models_runtime_for_test(runtime);
+
+        leased_launch(&orch, Some(&old_key)).await;
+        set_prepared_start(&orch, prepared_resume()).await;
+        orch.db.local.execute_script(
+            "UPDATE runtime_admission_requests SET state='queued', lease_generation=0 WHERE request_id='req-pool';
+             UPDATE prepared_ordinary_launches SET reason='follow_up' WHERE request_id='req-pool';
+             UPDATE runs SET job_id='job-pool' WHERE id='run-pool';
+             UPDATE turns SET start_reason='follow_up', started_at=NULL WHERE id='turn-pool';
+             INSERT INTO events(id, run_id, turn_id, sequence, event_type, data, timestamp, created_at)
+             VALUES ('event-pool', 'run-pool', 'turn-pool', 1, 'user',
+                 json_object('eventType','user','content','hi','isError',json('false')), 1, 1);",
+        ).await.unwrap();
+        let (_, sequence, _) = admission_row(&orch).await;
+        orch.mark_startup_recovery_ready();
+        crate::execution::jobs::promote_private_lane(&orch, "codex-session-process");
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let (state, seq, claim) = admission_row(&orch).await;
+                assert_eq!(seq, sequence);
+                let turn = orch
+                    .db
+                    .local
+                    .query_opt("SELECT state FROM turns WHERE id='turn-pool'", (), |row| {
+                        cairn_db::storage::RowExt::text(row, 0)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(turn, "failed", "drift must not fail the turn");
+                if keep_drifting && turn == "cancelled" {
+                    let hold =
+                        crate::orchestrator::wakes::active_supply_hold(&orch.db.local, "job-pool")
+                            .await
+                            .unwrap()
+                            .expect("churn must leave a visible hold");
+                    assert_eq!(
+                        hold.observed_text.as_deref(),
+                        Some("Codex pool placement kept changing before launch")
+                    );
+                    assert!(hold.next_due_at().is_none());
+                    assert!(!hold.releasable());
+                    assert_eq!(
+                        crate::orchestrator::wakes::release_holds_on_supply_change(
+                            &orch,
+                            chrono::Utc::now().timestamp() + 3600,
+                        )
+                        .await,
+                        0,
+                    );
+                    assert_eq!(host.calls.load(Ordering::Relaxed), 4);
+                    assert_eq!(scripted.servers_started(), 1);
+                    break;
+                }
+                if !keep_drifting && state == "active" {
+                    let new_key = current_pool_key(&orch).await;
+                    assert_ne!(old_key, new_key);
+                    assert!(claim.unwrap().starts_with(&format!("{new_key}#")));
+                    assert_eq!(turn, "running");
+                    assert_eq!(scripted.servers_started(), 2);
+                    assert_eq!(opens(&scripted, 1), [pair("thread/resume", "thread-s")]);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("drift must settle as active or held");
+        assert!(opens(&scripted, 0).is_empty());
+        for shard in orch.codex_pool.snapshot().servers {
+            if shard.server_id == old_server {
+                assert_eq!(shard.tickets, 0);
+                assert_eq!(shard.live_threads, 0);
+            }
+        }
     }
 }

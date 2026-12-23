@@ -264,48 +264,10 @@ impl AgentBackend for CodexBackend {
         }
         let run_db = resolve_run_db(CODEX_BACKEND_NAME, orch, &config.run_id)?;
 
-        if let Some((native, claimed)) = crate::execution::jobs::replacement::decide_native_start(
-            &run_db,
-            &config.run_id,
-            &config.session_start,
-            orch.boot_at,
-        )? {
-            let successor = config.session_start.session_id().to_string();
-            let model = config
-                .model
-                .as_ref()
-                .map(|model| model.as_str().to_string());
-            if !claimed {
-                log::warn!(
-                    "replacement {} for run {}: not the first start of its rewound thread in the boot that rewound it; starting from the recorded safe prefix",
-                    native.operation_id,
-                    config.run_id
-                );
-                config.session_start = crate::backends::SessionStart::New {
-                    session_id: successor.clone(),
-                };
-                config.prompt = cairn_models::interface::session::OperatorQuote::prompt_behind(
-                    &native.fallback_seed,
-                    &config.prompt,
-                    config.opening_author,
-                );
-                config.opening_author = cairn_models::interface::session::InputAuthor::Cairn;
-                config.message_content = config.message_content.with_text(config.prompt.clone());
-            }
-            crate::execution::jobs::replacement::record_native_start(
-                orch,
-                &native,
-                CODEX_BACKEND_NAME,
-                &config.run_id,
-                &successor,
-                model.as_deref(),
-                claimed,
-            )?;
-        }
-
         if let OrdinaryStart::Pooled(ticket) = ordinary_start(orch, &config)? {
             return start_pooled_thread(config, orch, super::pool::AttachmentKind::Session, ticket);
         }
+        prepare_native_start(orch, &run_db, &mut config)?;
 
         let still_wanted = resume_guard(orch, &config.run_id);
         let start_time = std::time::Instant::now();
@@ -876,6 +838,8 @@ pub(crate) fn codex_image_transport(
     })
 }
 
+pub(crate) const POOL_KEY_DRIFT: &str = "Codex pool placement changed before launch";
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_ACQUIRE_SHARD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -895,29 +859,27 @@ fn acquire_shard(
     String,
 > {
     let runtime = orch.models_runtime().clone();
-    let (oauth_state, account_id) = codex_oauth_state(orch, codex_auth)?;
     let pool_key = super::placement::pool_key(orch, codex_auth);
+    let admitted = ticket
+        .as_ref()
+        .is_some_and(|ticket| !ticket.is_loaded_owner());
     let mut ticket = match ticket {
-        Some(ticket) if !ticket.matches_pool_key(&pool_key) => {
-            return Err(
-                "this session was admitted onto another pooled Codex server than its credential now names"
-                    .to_string(),
-            )
-        }
+        Some(ticket) if !ticket.matches_pool_key(&pool_key) => return Err(POOL_KEY_DRIFT.into()),
         Some(ticket) => ticket,
         None => orch.codex_pool.reserve_slot(&pool_key),
     };
+    let (oauth_state, account_id) = codex_oauth_state(orch, codex_auth)?;
     orch.collect_warm_if_needed();
 
     let codex_auth = codex_auth.clone();
-    let pool_key_for_record = pool_key.clone();
+    let key_drifted = || admitted && super::placement::pool_key(orch, &codex_auth) != pool_key;
     #[cfg(test)]
     if let Some(before_start) = BEFORE_ACQUIRE_SHARD.with(|hook| hook.borrow_mut().take()) {
         before_start();
     }
     let server = orch
         .codex_pool
-        .start_shard(&mut ticket, move |server_id| {
+        .start_shard(&mut ticket, |server_id| {
             if let Some(floor) = orch.process_floor_refusal() {
                 return Err(format!(
                     "not starting a new Codex app-server: {}",
@@ -925,6 +887,9 @@ fn acquire_shard(
                 ));
             }
             let codex_path = runtime.host.resolve_cli(Cli::Codex).map_err(String::from)?;
+            if key_drifted() {
+                return Err(POOL_KEY_DRIFT.into());
+            }
             let login = codex_login(orch, &codex_auth, oauth_state.as_ref())?;
             let codex_home = {
                 let _home = CODEX_START_LOCK
@@ -987,7 +952,7 @@ fn acquire_shard(
             orch.run_bearers.record_root(root, pid);
             let record = cairn_core_base::storage::PoolServerRecord {
                 server_id: server_id.to_string(),
-                pool_key: pool_key_for_record.clone(),
+                pool_key: pool_key.clone(),
                 pid,
                 start_token: pid.and_then(cairn_common::process_identity::process_start_token),
                 boot_id: cairn_common::process_identity::boot_id(),
@@ -1001,15 +966,20 @@ fn acquire_shard(
                     "not publishing a Codex app-server it could not record: {error}"
                 ));
             }
-            Ok((client, super::pool::pool_host(orch, oauth_state)))
+            Ok((client, super::pool::pool_host(orch, oauth_state.clone())))
         })
         .map_err(|error| {
             if error == super::pool::RESUME_OWNER_GONE {
                 error
+            } else if error == POOL_KEY_DRIFT || key_drifted() {
+                POOL_KEY_DRIFT.into()
             } else {
                 format!("Failed to start Codex app-server pool: {error}")
             }
         })?;
+    if key_drifted() {
+        return Err(POOL_KEY_DRIFT.into());
+    }
     Ok((server, ticket, account_id))
 }
 
@@ -1240,8 +1210,54 @@ fn ordinary_start(orch: &Orchestrator, config: &SessionConfig) -> Result<Ordinar
     }
 }
 
-pub(crate) fn start_pooled_thread(
-    config: SessionConfig,
+fn prepare_native_start(
+    orch: &Orchestrator,
+    run_db: &Arc<cairn_core_base::storage::LocalDb>,
+    config: &mut SessionConfig,
+) -> Result<(), String> {
+    if let Some((native, claimed)) = crate::execution::jobs::replacement::decide_native_start(
+        run_db,
+        &config.run_id,
+        &config.session_start,
+        orch.boot_at,
+    )? {
+        let successor = config.session_start.session_id().to_string();
+        let model = config
+            .model
+            .as_ref()
+            .map(|model| model.as_str().to_string());
+        if !claimed {
+            log::warn!(
+                "replacement {} for run {}: not the first start of its rewound thread in the boot that rewound it; starting from the recorded safe prefix",
+                native.operation_id,
+                config.run_id
+            );
+            config.session_start = crate::backends::SessionStart::New {
+                session_id: successor.clone(),
+            };
+            config.prompt = cairn_models::interface::session::OperatorQuote::prompt_behind(
+                &native.fallback_seed,
+                &config.prompt,
+                config.opening_author,
+            );
+            config.opening_author = cairn_models::interface::session::InputAuthor::Cairn;
+            config.message_content = config.message_content.with_text(config.prompt.clone());
+        }
+        crate::execution::jobs::replacement::record_native_start(
+            orch,
+            &native,
+            CODEX_BACKEND_NAME,
+            &config.run_id,
+            &successor,
+            model.as_deref(),
+            claimed,
+        )?;
+    }
+    Ok(())
+}
+
+fn start_pooled_thread(
+    mut config: SessionConfig,
     orch: &Orchestrator,
     kind: super::pool::AttachmentKind,
     ticket: Option<super::pool::SlotTicket>,
@@ -1285,10 +1301,13 @@ pub(crate) fn start_pooled_thread(
     }
     let (server, ticket, account_id) =
         acquire_shard(orch, &codex_auth, ticket).inspect_err(|error| {
-            if error != super::pool::RESUME_OWNER_GONE {
+            if error != POOL_KEY_DRIFT && error != super::pool::RESUME_OWNER_GONE {
                 insert_error_event(orch, &config.run_id, session_id.as_deref(), error);
             }
         })?;
+    if session_kind {
+        prepare_native_start(orch, &run_db, &mut config)?;
+    }
 
     let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
     let prompt_segments = assemble_prompt_segments(

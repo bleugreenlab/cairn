@@ -734,6 +734,9 @@ pub(crate) fn render_launch_line(
     let lane_name = &projection.resource_lane;
     match projection.state {
         Some(State::Queued) => {
+            if let Some(reason) = &projection.launch_wait_reason {
+                return Some(format!("Launch: waiting. {reason}\n"));
+            }
             let mut line = match (projection.position, projection.behind_count) {
                 (Some(position), Some(behind)) => format!(
                     "Launch: queued for a session slot on {lane_name}, position {position} of {}",

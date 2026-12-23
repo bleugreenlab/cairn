@@ -208,6 +208,14 @@ impl<'a> BenchmarkPlacer<'a> {
 pub trait LaunchRequirements {
     fn rules_out(&self, provider: &str, model: &str) -> Option<RuledOut>;
 
+    fn integration_blocked(
+        &self,
+        _model: &ModelSelection,
+        _wire: cairn_models::types::catalog::Wire,
+    ) -> Option<CapacityRefusal> {
+        None
+    }
+
     fn unready(
         &self,
         _provider: &str,
@@ -280,6 +288,7 @@ pub fn select(
 
     let mut set_aside: Vec<RankedCandidate> = Vec::new();
     let mut ruled_out = Vec::new();
+    let mut integration_blocked = None;
     let mut live: Vec<Live<'_>> = Vec::new();
     for candidate in &expanded.candidates {
         let key = candidate.model.backend.as_str();
@@ -298,7 +307,22 @@ pub fn select(
                 )),
                 (None, _) => Some(format!("{key} is not installed")),
                 (Some((_, provider)), _) => match provider.admit(model, verb) {
-                    Ok(served) => ctx.requirements.unready(key, served.wire),
+                    Ok(served) => {
+                        if let Some(block) = ctx
+                            .requirements
+                            .integration_blocked(&candidate.model, served.wire)
+                        {
+                            if let Some(exclusion) = ctx.requirements.rules_out(key, model) {
+                                ruled_out.push((candidate, exclusion));
+                                continue;
+                            }
+                            let reason = block.reason.clone();
+                            integration_blocked.get_or_insert(block);
+                            Some(reason)
+                        } else {
+                            ctx.requirements.unready(key, served.wire)
+                        }
+                    }
                     Err(refusal) => Some(
                         refusal
                             .detail
@@ -324,6 +348,9 @@ pub fn select(
         }
     }
     if live.is_empty() {
+        if let Some(block) = integration_blocked {
+            return Err(SelectionRefusal::NoSupply(block));
+        }
         let mut by_requirement = BTreeMap::<&str, Vec<String>>::new();
         let mut remedies = BTreeSet::new();
         for (candidate, exclusion) in &ruled_out {
@@ -489,6 +516,11 @@ pub fn select(
     });
     let sole_named = expanded.candidates.len() == 1 && expanded.candidates[0].named;
     let (first, first_supply) = &ranked[0];
+    if first_supply.is_err() {
+        if let Some(block) = integration_blocked {
+            return Err(SelectionRefusal::NoSupply(block));
+        }
+    }
     if let (true, Err(why)) = (sole_named, first_supply) {
         let model = model_ref(&first.candidate.model);
         if why.supply {

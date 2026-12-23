@@ -866,6 +866,7 @@ pub(super) fn promote_private_lane_blocking(orch: &Orchestrator, lane: &str) -> 
 
 fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
     let owner = private_lease_owner(orch);
+    refresh_prepared_cli_gates(orch, lane)?;
     loop {
         if !orch.startup_readiness.is_ready() {
             orch.private_lanes.record(
@@ -1173,14 +1174,49 @@ fn launch_route(
     (route, placement.pool_ineligible_reason)
 }
 
+const MAX_POOL_REPLACEMENTS: u8 = 3;
+
 fn readmit(
     orch: &Orchestrator,
+    owning: &Arc<cairn_core_base::storage::LocalDb>,
     lease: &cairn_core_base::storage::AdmissionRequest,
-    admitted: &cairn_core_base::storage::PreparedRuntimeCapability,
+    snapshot: &cairn_core_base::storage::PreparedOrdinaryLaunch,
     backend_name: &str,
     placement: crate::backends::OrdinaryPlacement,
     launch_guard: std::sync::MutexGuard<'_, ()>,
 ) -> Result<bool, String> {
+    let admitted = &snapshot.runtime_capability;
+    if admitted.pool_replacements >= MAX_POOL_REPLACEMENTS {
+        let reason = "Codex pool placement kept changing before launch";
+        if held_launch_kind(owning, &snapshot.job_id, &snapshot.reason)?.is_none() {
+            return park_prepared_launch(orch, lease, "pool_drift", reason, launch_guard);
+        }
+        let refused = crate::orchestrator::wakes::SupplyRefusal {
+            job_id: snapshot.job_id.clone(),
+            kind: if snapshot.reason == TurnStartReason::Initial {
+                crate::orchestrator::wakes::HoldKind::Launch
+            } else {
+                crate::orchestrator::wakes::HoldKind::Resume
+            },
+            backend: backend_name.to_ascii_lowercase(),
+            run_id: Some(snapshot.run_id.clone()),
+            turn_id: Some(snapshot.turn_id.clone()),
+            refusal: cairn_models::supply::CapacityRefusal {
+                subject: format!("{backend_name}/{}", snapshot.model),
+                reason: reason.into(),
+                retry_at: None,
+                retry_account: None,
+            },
+            now: chrono::Utc::now().timestamp(),
+        };
+        let resume_json = snapshot.resume_json.clone();
+        let owning = owning.clone();
+        run_db(async move {
+            crate::orchestrator::wakes::arm_operator_supply_hold(&owning, refused, resume_json)
+                .await
+        })?;
+        return Err(reason.into());
+    }
     let backend = crate::backends::backend_for_name(Some(backend_name));
     let capability = backend.runtime_launch_capability(&crate::backends::RuntimeLaunch {
         is_ephemeral_call: false,
@@ -1193,6 +1229,7 @@ fn readmit(
         )
         .map_err(|error| format!("convert ordinary runtime capability: {error}"))?;
     capability.provider = admitted.provider.clone();
+    capability.pool_replacements = admitted.pool_replacements + 1;
     let (route, reason) = launch_route(&placement);
     let readmitted = run_db({
         let db = orch.db.local.clone();
@@ -1616,10 +1653,18 @@ fn terminalize_failed_start(
                 let job_id = job_id.clone();
                 let event = event.clone();
                 Box::pin(async move {
-                    let hold = if preserve_run || held {
+                    use crate::orchestrator::wakes as holds;
+                    let hold = if preserve_run {
                         None
                     } else {
-                        crate::orchestrator::wakes::active_supply_hold_conn(conn, &job_id).await?
+                        holds::active_supply_hold_conn(conn, &job_id)
+                            .await?
+                            .filter(|hold| {
+                                !held
+                                    || (hold.turn_id.as_deref() == Some(turn_id.as_str())
+                                        && hold.resume_gate.as_deref()
+                                            == Some(holds::RESUME_GATE_LAUNCH_FAILED))
+                            })
                     };
                     if let Some(hold) = hold {
                         crate::orchestrator::wakes::record_supply_held_start_conn(
@@ -1803,15 +1848,17 @@ fn start_leased_inner(
         }
     }
     let prompt = snapshot.prompt.clone();
-    let session_start = session_start_of(snapshot.session_start);
-    let agent_config: Option<AgentConfig> = serde_json::from_value(snapshot.agent_config)
-        .map_err(|e| format!("restore ordinary agent config: {e}"))?;
+    let session_start = session_start_of(snapshot.session_start.clone());
+    let agent_config: Option<AgentConfig> =
+        serde_json::from_value(snapshot.agent_config.clone())
+            .map_err(|e| format!("restore ordinary agent config: {e}"))?;
     let output: Option<OutputSchemaInfo> = snapshot
         .output_schema
+        .clone()
         .map(serde_json::from_value)
         .transpose()
         .map_err(|e| format!("restore ordinary output schema: {e}"))?;
-    let model = (!snapshot.model.is_empty()).then(|| Model::new(snapshot.model));
+    let model = (!snapshot.model.is_empty()).then(|| Model::new(&snapshot.model));
     let backend_name = crate::backends::effective_backend_name(
         agent_config
             .as_ref()
@@ -1819,6 +1866,36 @@ fn start_leased_inner(
         model.as_ref().map(Model::as_str),
     )
     .unwrap_or_else(|| "claude".into());
+    if let Some(cli) = crate::orchestrator::models::managed_cli_backend(&backend_name) {
+        let tool = cli.tool(&orch.models_runtime().managed);
+        if let Some(reason) = tool.integration_update_reason() {
+            drop(slot);
+            let Some(kind) = held_launch_kind(&owning, &snapshot.job_id, &snapshot.reason)? else {
+                return park_prepared_launch(orch, private, cli.backend(), &reason, launch_guard);
+            };
+            super::hold_refused_launch(
+                &owning,
+                &snapshot.job_id,
+                kind,
+                Some(&snapshot.run_id),
+                Some(&snapshot.turn_id),
+                &cairn_models::supply::CapacityRefusal {
+                    subject: crate::orchestrator::wakes::integration_update_subject(&format!(
+                        "{backend_name}/{}",
+                        snapshot.model
+                    )),
+                    reason: reason.clone(),
+                    retry_at: None,
+                    retry_account: None,
+                },
+                snapshot.resume_json.as_deref(),
+            )?;
+            if tool.installed().is_some() {
+                orch.supply_changed().notify_one();
+            }
+            return Err(reason);
+        }
+    }
     let routed_provider =
         crate::credentials::RoutedProvider::for_backend(&backend_name.to_ascii_lowercase());
     let mut identity_override = match (snapshot.provider_account_id.clone(), routed_provider) {
@@ -1902,7 +1979,7 @@ fn start_leased_inner(
         )?,
         (None, _) => None,
     };
-    if let Some(metadata) = snapshot.identity_override {
+    if let Some(metadata) = snapshot.identity_override.clone() {
         let identity = identity_override.get_or_insert_with(|| {
             orch.resolve_identity_for_project(Some(&project_id), None)
                 .unwrap_or_else(|| cairn_core_base::identity::UserIdentity {
@@ -1923,8 +2000,9 @@ fn start_leased_inner(
             drop(slot);
             return readmit(
                 orch,
+                &owning,
                 private,
-                &snapshot.runtime_capability,
+                &snapshot,
                 &backend_name,
                 placement.clone(),
                 launch_guard,
@@ -1958,7 +2036,7 @@ fn start_leased_inner(
     };
     orch.process_state
         .prepare_admission_claim(snapshot.run_id.clone(), admission_claim.clone());
-    let OrdinaryLease::Private(request) = lease;
+    let request = private;
     orch.admission_renewal
         .register(super::admission_renewal::RenewedLease {
             request_id: request.request_id.clone(),
@@ -1971,7 +2049,7 @@ fn start_leased_inner(
             still_current: Some(snapshot.run_id.clone()),
         });
     let claim = orch.claim_job_launch(&snapshot.job_id, &snapshot.run_id);
-    let _admitted_slot = slot.map(|slot| orch.codex_pool.admit(&snapshot.run_id, slot));
+    let admitted_slot = slot.map(|slot| orch.codex_pool.admit(&snapshot.run_id, slot));
     let (publish_turn, prepared_turn) = crossbeam_channel::bounded(1);
     let result = start_ordinary_session(
         orch,
@@ -1982,7 +2060,7 @@ fn start_leased_inner(
         agent_config.as_ref(),
         output.as_ref(),
         Some(&snapshot.execution_id),
-        identity_override,
+        identity_override.clone(),
         super::lifecycle::prepared_launch_author(snapshot.resume_json.as_deref()),
         snapshot.launch_branch.as_ref(),
         prepared_turn,
@@ -1991,6 +2069,31 @@ fn start_leased_inner(
         .process_state
         .capture_admitted_process_identity(&snapshot.run_id, &admission_claim);
     drop(claim);
+    drop(admitted_slot);
+    if registration.is_none()
+        && result.as_ref().is_err_and(|error| {
+            error == crate::backends::codex::POOL_KEY_DRIFT
+                || (error == crate::backends::codex::pool::RESUME_OWNER_GONE && placement.is_some())
+        })
+    {
+        orch.process_state.revoke_pending_admission_claim(
+            &snapshot.run_id,
+            lease.request_id(),
+            lease.generation(),
+        );
+        let placement = crate::backends::backend_for_name(Some(&backend_name))
+            .ordinary_placement(orch, identity_override.as_ref())
+            .ok_or_else(|| "Codex pool placement is unavailable".to_string())?;
+        return readmit(
+            orch,
+            &owning,
+            private,
+            &snapshot,
+            &backend_name,
+            placement,
+            launch_guard,
+        );
+    }
     match result {
         Ok(()) => {
             let mut pending_turn = super::lifecycle::PendingLaunchTurnGuard::for_turn(
@@ -2019,29 +2122,98 @@ fn start_leased_inner(
             let _ = publish_turn.send(owner);
             Ok(true)
         }
-        Err(error)
-            if error == crate::backends::codex::pool::RESUME_OWNER_GONE
-                && registration.is_none()
-                && placement.is_some() =>
-        {
-            drop(_admitted_slot);
-            orch.process_state.revoke_pending_admission_claim(
-                &snapshot.run_id,
-                lease.request_id(),
-                lease.generation(),
-            );
-            transition(orch, lease, "starting", "leased")?;
-            readmit(
-                orch,
-                private,
-                &snapshot.runtime_capability,
-                &backend_name,
-                placement.expect("pooled resume had a placement"),
-                launch_guard,
-            )
-        }
         Err(error) => Err(error),
     }
+}
+
+fn park_prepared_launch(
+    orch: &Orchestrator,
+    lease: &cairn_core_base::storage::AdmissionRequest,
+    gate: &str,
+    reason: &str,
+    launch_guard: std::sync::MutexGuard<'_, ()>,
+) -> Result<bool, String> {
+    let db = orch.db.local.clone();
+    let request_id = lease.request_id.clone();
+    let generation = lease.lease_generation;
+    let (gate, reason) = (gate.to_owned(), reason.to_owned());
+    let parked = run_db(async move {
+        cairn_core_base::storage::park_prepared_ordinary_launch(
+            &db,
+            &request_id,
+            generation,
+            &gate,
+            &reason,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .map_err(|error| error.to_string())
+    })?;
+    drop(launch_guard);
+    if !parked {
+        return Err(format!(
+            "ordinary admission {} lease was replaced before its launch hold",
+            lease.request_id
+        ));
+    }
+    Ok(false)
+}
+
+fn refresh_prepared_cli_gates(orch: &Orchestrator, lane: &str) -> Result<(), String> {
+    let managed = orch.models_runtime().managed.clone();
+    let db = orch.db.local.clone();
+    let lane = lane.to_owned();
+    run_db(async move {
+        let gates = cairn_core_base::storage::prepared_launch_gates(&db, WORKSPACE, &lane)
+            .await
+            .map_err(|error| error.to_string())?;
+        for backend in gates {
+            let Some(cli) = crate::orchestrator::models::managed_cli_backend(&backend) else {
+                continue;
+            };
+            let tool = cli.tool(&managed);
+            let reason = tool.integration_update_reason();
+            if reason.is_some() || tool.installed().is_some() {
+                cairn_core_base::storage::refresh_prepared_cli_gates(
+                    &db,
+                    WORKSPACE,
+                    &lane,
+                    &backend,
+                    reason.as_deref(),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn prepared_launch_wait(
+    orch: &Orchestrator,
+    run_id: &str,
+) -> Result<Option<String>, String> {
+    let db = orch.db.local.clone();
+    let run_id = run_id.to_owned();
+    run_db(async move {
+        cairn_core_base::storage::prepared_launch_wait_reason(&db, WORKSPACE, &run_id)
+            .await
+            .map_err(|error| error.to_string())
+    })
+}
+
+pub(super) fn continue_parked_pool_launch(orch: &Orchestrator, run_id: &str) -> Result<(), String> {
+    let db = orch.db.local.clone();
+    let run_id = run_id.to_owned();
+    let lane = run_db(async move {
+        cairn_core_base::storage::continue_prepared_pool_launch(&db, WORKSPACE, &run_id)
+            .await
+            .map_err(|error| error.to_string())
+    })?;
+    if let Some(lane) = lane {
+        promote_private_lane(orch, &lane);
+    }
+    Ok(())
 }
 
 fn hold_for_host_network(
@@ -4569,6 +4741,7 @@ mod tests {
             name,
             warm_gc,
             Some(crate::orchestrator::provider_test_key_store()),
+            TestServicesBuilder::new(),
         )
         .await
     }
@@ -4580,13 +4753,14 @@ mod tests {
         cairn_core_base::storage::AdmissionRequest,
         cairn_core_base::storage::PreparedOrdinaryLaunch,
     ) {
-        lifecycle_fixture_on(name, None, None).await
+        lifecycle_fixture_on(name, None, None, TestServicesBuilder::new()).await
     }
 
     async fn lifecycle_fixture_on(
         name: &str,
         warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
         credentials: Option<crate::credentials::CredentialStore>,
+        services: TestServicesBuilder,
     ) -> (
         Orchestrator,
         cairn_core_base::storage::AdmissionRequest,
@@ -4610,7 +4784,7 @@ mod tests {
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let orch = Orchestrator::builder(
             Arc::new(DbState::new(db.clone(), search)),
-            Arc::new(TestServicesBuilder::new().build()),
+            Arc::new(services.build()),
             root.join("config"),
             crate::surface_testing::surface_ports(),
         )
@@ -4972,6 +5146,340 @@ mod tests {
         assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Launch);
         supply_pass(&orch).await;
         assert_released(&orch, &held.id).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepared_standalone_initial_launch_survives_admission_waits() {
+        use cairn_core_base::storage::{self, LaunchOrigin};
+        use cairn_models::managed::{claude::CLAUDE, testing::installed_release};
+
+        for pool_drift in [false, true] {
+            let (mut orch, lease, mut snapshot) = lifecycle_fixture(if pool_drift {
+                "ordinary-standalone-pool.db"
+            } else {
+                "ordinary-standalone-cli.db"
+            })
+            .await;
+            let db = orch.db.local.clone();
+            db.execute_script(
+                "UPDATE jobs SET recipe_node_id=NULL, current_turn_id='t' WHERE id='j';
+                 UPDATE turns SET start_reason='initial' WHERE id='t';",
+            )
+            .await
+            .unwrap();
+            snapshot.reason = crate::models::TurnStartReason::Initial;
+            snapshot.origin = LaunchOrigin::Operator;
+            snapshot.output_schema = Some(
+                serde_json::to_value(crate::models::OutputSchemaInfo {
+                    schema: crate::models::OutputSchema::Preset("return".into()),
+                    artifact_name: Some("return".into()),
+                    confirm_policy: crate::models::ConfirmPolicy::default(),
+                    tool_name: None,
+                    description: None,
+                })
+                .unwrap(),
+            );
+            if pool_drift {
+                snapshot.runtime_capability.pool_replacements = super::MAX_POOL_REPLACEMENTS;
+            }
+            storage::persist_prepared_ordinary_launch(&db, snapshot.clone())
+                .await
+                .unwrap();
+
+            let root = tempfile::tempdir().unwrap();
+            let tool = installed_release(&CLAUDE, root.path(), "exit 0");
+            if !pool_drift {
+                let current = tool.root().join("current.json");
+                let mut manifest: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&current).unwrap()).unwrap();
+                manifest["integration"] = serde_json::json!(CLAUDE.integration + 1);
+                std::fs::write(current, serde_json::to_vec(&manifest).unwrap()).unwrap();
+                assert!(tool.integration_update_reason().is_some());
+            }
+            let mut runtime = orch.models_runtime().clone();
+            runtime.managed.claude = Arc::new(tool);
+            orch.set_models_runtime_for_test(runtime);
+            let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = starts.clone();
+            let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+                &orch,
+                move || Box::new(CountingBackend(counted.clone())),
+            );
+            orch.run_bearers.mark_callback_socket_live();
+            set_ceiling(&orch, 1);
+            let starter = orch.clone();
+            let start_lease = lease.clone();
+            let prepared = snapshot.clone();
+            let held = tokio::task::spawn_blocking(move || {
+                if pool_drift {
+                    let lock = starter.job_launch_lock("j");
+                    super::readmit(
+                        &starter,
+                        &starter.db.local,
+                        &start_lease,
+                        &prepared,
+                        "codex",
+                        crate::backends::OrdinaryPlacement {
+                            server_instance_key: None,
+                            pool_ineligible_reason: None,
+                        },
+                        lock.lock().unwrap(),
+                    )
+                } else {
+                    super::start_leased(
+                        &starter,
+                        super::OrdinaryLease::Private(start_lease),
+                        prepared,
+                    )
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(held, Ok(false));
+            promote_and_settle(&orch);
+            let parked = storage::get_admission_request(&db, "req")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(parked.state, "queued");
+            assert!(parked.lease_owner.is_none());
+            assert_eq!(parked.enqueue_seq, lease.enqueue_seq);
+            assert_eq!(parked.lease_generation, lease.lease_generation);
+            assert_eq!(started(&starts), 0);
+            assert_eq!(
+                text(&orch, "SELECT state FROM turns WHERE id='t'").await,
+                "pending"
+            );
+            let prepared = storage::get_prepared_ordinary_launch(&db, "req")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(prepared.run_id, snapshot.run_id);
+            assert_eq!(prepared.turn_id, snapshot.turn_id);
+            assert_eq!(prepared.prompt, snapshot.prompt);
+            assert_eq!(prepared.output_schema, snapshot.output_schema);
+            assert!(
+                storage::prepared_launch_wait_reason(&db, super::WORKSPACE, "cold")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+
+            if pool_drift {
+                let continuing = orch.clone();
+                let run = tokio::task::spawn_blocking(move || {
+                    super::super::continue_job_impl(
+                        super::super::WakeCause::Operator,
+                        &continuing,
+                        "j",
+                        None,
+                        None,
+                        None,
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(run.id, "cold");
+                let prepared = storage::get_prepared_ordinary_launch(&db, "req")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(prepared.runtime_capability.pool_replacements, 0);
+            } else {
+                installed_release(&CLAUDE, root.path(), "exit 0");
+            }
+            promote_until_started(&orch, "cold").await;
+            promote_and_settle(&orch);
+            assert_eq!(started(&starts), 1);
+            assert_eq!(
+                text(&orch, "SELECT state FROM turns WHERE id='t'").await,
+                "running"
+            );
+            assert_eq!(
+                text(
+                    &orch,
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM runs WHERE job_id='j'"
+                )
+                .await,
+                "1"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cli_only_initial_job_starts_once_after_its_managed_update() {
+        use crate::effects::executor::{EffectExecutor, Workload};
+        use crate::effects::types::EffectResult;
+        use cairn_core_base::jj::tests::{init_project, jj_bin};
+        use cairn_models::managed::{claude::CLAUDE, testing::installed_release};
+
+        struct StartReadyJobs;
+
+        impl EffectExecutor for StartReadyJobs {
+            fn execute<'a>(
+                &'a self,
+                orch: &'a Orchestrator,
+                workload: Workload,
+            ) -> cairn_platform::stack::BoxFuture<'a, Result<Option<EffectResult>, String>>
+            {
+                Box::pin(async move {
+                    let Workload::AgentJobs { jobs, .. } = workload else {
+                        panic!("expected an agent launch");
+                    };
+                    assert_eq!(jobs.len(), 1);
+                    assert_eq!(jobs[0].id, "j");
+                    let orch = orch.clone();
+                    tokio::task::spawn_blocking(move || -> Result<Option<EffectResult>, String> {
+                        let prepared = super::super::lifecycle::testing::prepared(
+                            super::super::prepare_job(&orch, "j")?,
+                        );
+                        assert_eq!(
+                            prepared.start_reason,
+                            crate::models::TurnStartReason::Initial
+                        );
+                        super::super::start_prepared_job_session(&orch, *prepared, None)?;
+                        Ok(None)
+                    })
+                    .await
+                    .unwrap()
+                    .map_err(|error| panic!("released CLI launch failed during dispatch: {error}"))
+                })
+            }
+        }
+
+        assert!(
+            jj_bin().is_some(),
+            "the ordinary preparation path requires jj"
+        );
+        let (mut orch, _, _) = lifecycle_fixture_on(
+            "ordinary-managed-initial.db",
+            None,
+            None,
+            TestServicesBuilder::new().with_git(cairn_core_base::services::RealGitClient),
+        )
+        .await;
+        let repo = text(&orch, "SELECT repo_path FROM projects WHERE id='p'").await;
+        init_project(std::path::Path::new(&repo));
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "DELETE FROM runtime_admission_requests WHERE request_id='req';
+             UPDATE jobs SET current_session_id=NULL, current_turn_id=NULL,
+                 agent_config_id='builder' WHERE id='j';
+             DELETE FROM events WHERE id='ev';
+             DELETE FROM turns WHERE id='t';
+             DELETE FROM runs WHERE id='cold';
+             DELETE FROM sessions WHERE id='s';",
+        )
+        .await
+        .unwrap();
+        let snapshot = serde_json::json!({
+            "recipe": {
+                "id": "r", "name": "Fixture", "trigger": "manual",
+                "nodes": [
+                    {"id":"trigger","name":"Manual","nodeType":"trigger","position":{"x":0,"y":0}},
+                    {"id":"builder","name":"Builder","nodeType":"agent","position":{"x":0,"y":1}}
+                ],
+                "edges": [{
+                    "id":"start-builder","edgeType":"control",
+                    "sourceNodeId":"trigger","sourceHandle":"control-out",
+                    "targetNodeId":"builder","targetHandle":"control-in"
+                }]
+            },
+            "agents": {"builder": {"id":"builder","name":"Builder","description":"",
+                "prompt":"Run the fixture.","models":["claude/opus"],"fence":"ask"}},
+            "skills": {}, "tools": {},
+            "triggerContext": {"projectId":"p","issueId":"i","triggerType":"manual"},
+            "createdAt": 0
+        });
+        db.execute(
+            "UPDATE executions SET snapshot=?1 WHERE id='e'",
+            (snapshot.to_string(),),
+        )
+        .await
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let tool = installed_release(&CLAUDE, root.path(), "exit 0");
+        let current = tool.root().join("current.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&current).unwrap()).unwrap();
+        manifest["integration"] = serde_json::json!(CLAUDE.integration + 1);
+        std::fs::write(&current, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(tool.integration_update_reason().is_some());
+        let mut runtime = orch.models_runtime().clone();
+        runtime.managed.claude = Arc::new(tool);
+        orch.set_models_runtime_for_test(runtime);
+        orch.update_settings(crate::models::UpdateSettings {
+            enabled_providers: Some(vec!["claude".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        orch.edit_account_store(|store| {
+            store.add_account(
+                crate::credentials::ApiProvider::Anthropic,
+                "Fixture".into(),
+                crate::credentials::ProviderAuth::ApiKey {
+                    value: "sk-ant-hold-fixture".into(),
+                },
+                None,
+                1,
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(orch.set_executor(Arc::new(StartReadyJobs)).is_ok());
+        orch.run_bearers.mark_callback_socket_live();
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = starts.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(CountingBackend(counted.clone())),
+        );
+        let preparing = orch.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            super::super::prepare_job(&preparing, "j")
+                .err()
+                .expect("CLI is updating")
+        })
+        .await
+        .unwrap();
+        super::super::mark_job_start_failed(&orch, &db, "j", &error, true).await;
+        let held = crate::orchestrator::wakes::active_supply_hold(&db, "j")
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("selection did not persist a Launch hold: {error}"));
+        assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Launch);
+        assert_eq!(
+            text(&orch, "SELECT status FROM jobs WHERE id='j'").await,
+            "pending"
+        );
+        supply_pass(&orch).await;
+        assert_eq!(hold_standing(&orch, &held.id).await.0, "active");
+        assert_eq!(started(&starts), 0);
+
+        installed_release(&CLAUDE, root.path(), "exit 0");
+        assert!(orch.models_runtime().managed.claude.installed().is_some());
+        supply_pass(&orch).await;
+        assert_eq!(hold_standing(&orch, &held.id).await.0, "resolved");
+        for _ in 0..500 {
+            if started(&starts) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        settle(&orch).await;
+        if started(&starts) != 1 {
+            let standing = text(&orch, "SELECT status || ':' || hold_standing || ':' || COALESCE(current_turn_id, 'no turn') FROM jobs WHERE id='j'").await;
+            let advancement =
+                crate::execution::advancement::advance_execution_with_actions(&orch, "e")
+                    .await
+                    .map(|jobs| jobs.into_iter().map(|job| job.id).collect::<Vec<_>>());
+            panic!("expected one start; job standing: {standing}; advancement: {advancement:?}");
+        }
+        supply_pass(&orch).await;
+        settle(&orch).await;
+        assert_eq!(started(&starts), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]

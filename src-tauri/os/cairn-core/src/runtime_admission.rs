@@ -445,6 +445,8 @@ mod tests {
             account_id: Some("account".into()),
             provider: Some("codex".into()),
             network_wait_since_unix_ms: None,
+            launch_wait_reason: None,
+            launch_wait_requires_continue: false,
         }
     }
 

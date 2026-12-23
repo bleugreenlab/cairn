@@ -76,6 +76,16 @@ pub const SUPPLY_RECHECK_SECS: i64 = 900;
 
 pub const OUTAGE_SUBJECT_PREFIX: &str = "outage:";
 
+const INTEGRATION_UPDATE_SUBJECT_PREFIX: &str = "integration_update:";
+
+pub(crate) fn integration_update_subject(model_ref: &str) -> String {
+    format!("{INTEGRATION_UPDATE_SUBJECT_PREFIX}{model_ref}")
+}
+
+pub(crate) fn integration_update_model_ref(subject: &str) -> Option<&str> {
+    subject.strip_prefix(INTEGRATION_UPDATE_SUBJECT_PREFIX)
+}
+
 impl ProviderLimitHold {
     fn launch_backoff_until(&self) -> Option<i64> {
         let failures: Vec<serde_json::Value> =
@@ -108,7 +118,10 @@ impl ProviderLimitHold {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
             });
             at.checked_add((hash % 121) as i64)?
-        } else if self.backend == "agy" && !self.is_provider_outage() {
+        } else if self.backend == "agy"
+            && !self.is_provider_outage()
+            && !(self.kind.is_supply() && self.boundary_source == "recheck")
+        {
             return None;
         } else {
             self.updated_at.checked_add(SUPPLY_RECHECK_SECS)?
@@ -313,7 +326,7 @@ pub async fn arm_supply_hold(
     db: &LocalDb,
     refused: SupplyRefusal,
 ) -> Result<ProviderLimitHold, String> {
-    arm_job_hold(db, refused, None, None).await
+    arm_job_hold(db, refused, None, None, None).await
 }
 
 pub async fn arm_supply_resume_hold(
@@ -321,7 +334,22 @@ pub async fn arm_supply_resume_hold(
     refused: SupplyRefusal,
     resume_json: String,
 ) -> Result<ProviderLimitHold, String> {
-    arm_job_hold(db, refused, None, Some(resume_json)).await
+    arm_job_hold(db, refused, None, Some(resume_json), None).await
+}
+
+pub(crate) async fn arm_operator_supply_hold(
+    db: &LocalDb,
+    refused: SupplyRefusal,
+    resume_json: Option<String>,
+) -> Result<ProviderLimitHold, String> {
+    arm_job_hold(
+        db,
+        refused,
+        None,
+        resume_json,
+        Some(RESUME_GATE_LAUNCH_FAILED),
+    )
+    .await
 }
 
 async fn arm_job_hold(
@@ -329,6 +357,7 @@ async fn arm_job_hold(
     refused: SupplyRefusal,
     boundary: Option<&'static str>,
     resume_json: Option<String>,
+    resume_gate: Option<&'static str>,
 ) -> Result<ProviderLimitHold, String> {
     if !refused.kind.is_supply() {
         return Err("a supply hold is a launch or a resume".into());
@@ -389,7 +418,11 @@ async fn arm_job_hold(
                     id
                 }
             };
-            conn.execute("UPDATE provider_limit_holds SET resume_json=COALESCE(?2,resume_json) WHERE id=?1",params![id.as_str(),resume_json.as_deref()]).await?;
+            conn.execute(
+                "UPDATE provider_limit_holds SET resume_json=COALESCE(?2,resume_json),
+                   resume_gate=COALESCE(?3,resume_gate) WHERE id=?1",
+                params![id.as_str(),resume_json.as_deref(),resume_gate],
+            ).await?;
             if r.kind == HoldKind::Launch && boundary.is_none() {
                 conn.execute(
                     "UPDATE jobs SET
@@ -495,6 +528,7 @@ pub async fn arm_queue_hold(
         },
         Some("queue"),
         resume_json,
+        None,
     )
     .await
 }
@@ -942,6 +976,22 @@ pub async fn settle_supply_held_start(
     let _ = orch.services.emitter.emit("db-change", change);
     let change = crate::notify::job_db_change_for_id(db, job_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
+    if hold.kind == HoldKind::Launch
+        && hold.retry_not_before.is_none()
+        && hold.releasable()
+        && hold
+            .subject
+            .as_deref()
+            .and_then(integration_update_model_ref)
+            .is_some()
+        && crate::orchestrator::models::managed_cli_backend(&hold.backend).is_some_and(|cli| {
+            cli.tool(&orch.models_runtime().managed)
+                .installed()
+                .is_some()
+        })
+    {
+        orch.supply_changed().notify_one();
+    }
     Ok(true)
 }
 
@@ -2029,6 +2079,17 @@ async fn hold_can_launch(
     if provider != RoutedProvider::Agy && provider_left_empty(orch, db, hold, &hold.backend).await?
     {
         rearm(db, hold, None, None, None, now).await?;
+        return Ok(false);
+    }
+    if let Some(reason) =
+        crate::orchestrator::models::managed_cli_backend(&hold.backend).and_then(|cli| {
+            cli.tool(&orch.models_runtime().managed)
+                .integration_update_reason()
+        })
+    {
+        let future = hold.retry_not_before.filter(|at| *at > now);
+        let boundary = future.and(hold.boundary_account_id.clone());
+        rearm(db, hold, future, boundary, Some(reason), now).await?;
         return Ok(false);
     }
     let job = hold.job_id.clone();
@@ -3142,6 +3203,324 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    fn managed_hold_orch(
+        db: std::sync::Arc<LocalDb>,
+        root: &std::path::Path,
+        tool: std::sync::Arc<cairn_models::managed::ManagedTool>,
+    ) -> Orchestrator {
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
+        use std::sync::Arc;
+
+        let mut orch = Orchestrator::builder(
+            Arc::new(DbState::new(
+                db,
+                Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap()),
+            )),
+            Arc::new(TestServicesBuilder::new().build()),
+            root.to_path_buf(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        let mut runtime = orch.models_runtime().clone();
+        runtime.managed.claude = tool;
+        orch.set_models_runtime_for_test(runtime);
+        orch
+    }
+
+    fn add_managed_hold_account(orch: &Orchestrator) -> String {
+        use crate::credentials::{ApiProvider, ProviderAuth};
+
+        orch.update_settings(crate::models::UpdateSettings {
+            enabled_providers: Some(vec!["claude".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        orch.edit_account_store(|store| {
+            Ok(store
+                .add_account(
+                    ApiProvider::Anthropic,
+                    "Fixture".into(),
+                    ProviderAuth::ApiKey {
+                        value: "sk-ant-hold-fixture".into(),
+                    },
+                    None,
+                    NOW,
+                )
+                .id)
+        })
+        .unwrap()
+    }
+
+    fn stale_claude_release(root: &std::path::Path) -> cairn_models::managed::ManagedTool {
+        use cairn_models::managed::{claude::CLAUDE, testing::installed_release};
+
+        let tool = installed_release(&CLAUDE, root, "exit 0");
+        let current = tool.root().join("current.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&current).unwrap()).unwrap();
+        manifest["integration"] = serde_json::json!(CLAUDE.integration + 1);
+        std::fs::write(current, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(tool.integration_update_reason().is_some());
+        tool
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn launch_hold_settlement_notifies_only_for_cleared_integration_refusal() {
+        use cairn_models::managed::{claude::CLAUDE, testing::installed_release};
+        use std::{sync::Arc, time::Duration};
+
+        for (integration_refused, release_installed) in [(false, true), (true, false), (true, true)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let db = Arc::new(seeded("settled-launch-wake").await);
+            db.execute(
+                "UPDATE jobs SET model='opus', selection=NULL, agent_config_id='build' WHERE id='b'",
+                (),
+            )
+            .await
+            .unwrap();
+            let tool = Arc::new(stale_claude_release(root.path()));
+            let orch = managed_hold_orch(db.clone(), root.path(), tool);
+            add_managed_hold_account(&orch);
+            let probe = || {
+                let orch = orch.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::execution::jobs::probe_launch(&orch, "b")
+                })
+            };
+            let mut refused = refused("b", HoldKind::Launch, None);
+            if integration_refused {
+                refused.refusal = probe().await.unwrap().unwrap().supply.unwrap();
+            }
+            if release_installed {
+                installed_release(&CLAUDE, root.path(), "exit 0");
+                let ready = probe().await.unwrap().unwrap();
+                assert!(ready.backend.is_some() && ready.supply.is_none());
+            }
+            let error = refused.refusal.reason.clone();
+            let hold = arm_supply_hold(&db, refused).await.unwrap();
+            let changed = orch.supply_changed();
+            let _ = tokio::time::timeout(Duration::ZERO, changed.notified()).await;
+
+            assert!(settle_supply_held_start(&orch, &db, "b", &error)
+                .await
+                .unwrap());
+            assert_eq!(
+                tokio::time::timeout(Duration::ZERO, changed.notified())
+                    .await
+                    .is_ok(),
+                integration_refused && release_installed
+            );
+            assert_eq!(loaded(&db, &hold.id).await.state, "active");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_hold_wakes_from_disk_without_observing_installation() {
+        use cairn_models::managed::{claude::CLAUDE, testing::installed_release};
+        use std::sync::Arc;
+
+        for lands_before_hold in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let db = Arc::new(seeded("managed-hold-disk").await);
+            db.execute(
+                "UPDATE jobs SET model='opus', selection=NULL, agent_config_id='build' WHERE id='b'",
+                (),
+            )
+            .await
+            .unwrap();
+            let tool = Arc::new(stale_claude_release(root.path()));
+            let orch = managed_hold_orch(db.clone(), root.path(), tool);
+            add_managed_hold_account(&orch);
+            let refusal = {
+                let orch = orch.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::execution::jobs::probe_launch(&orch, "b")
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .supply
+                .expect("the stale managed CLI blocks selection")
+            };
+            if lands_before_hold {
+                installed_release(&CLAUDE, root.path(), "exit 0");
+            }
+            let hold = arm_supply_hold(
+                &db,
+                SupplyRefusal {
+                    refusal,
+                    ..refused("b", HoldKind::Launch, None)
+                },
+            )
+            .await
+            .unwrap();
+            if !lands_before_hold {
+                assert_eq!(release_holds_on_supply_change(&orch, NOW).await, 0);
+                assert_eq!(loaded(&db, &hold.id).await.state, "active");
+            }
+            drop(orch);
+            let tool = Arc::new(installed_release(&CLAUDE, root.path(), "exit 0"));
+            assert!(tool.installed().is_some());
+            let orch = managed_hold_orch(db.clone(), root.path(), tool);
+            add_managed_hold_account(&orch);
+            if lands_before_hold {
+                let persisted = loaded(&db, &hold.id).await;
+                assert!(resolve_provider_limit_hold(
+                    &orch,
+                    &persisted,
+                    persisted.next_due_at().unwrap()
+                )
+                .await
+                .unwrap());
+            } else {
+                assert_eq!(release_holds_on_supply_change(&orch, NOW + 1).await, 1);
+            }
+            assert_eq!(loaded(&db, &hold.id).await.state, "resolved");
+            assert_eq!(release_holds_on_supply_change(&orch, NOW + 2).await, 0);
+        }
+    }
+
+    struct ManagedHoldDownload {
+        package: Vec<u8>,
+        attempt: std::sync::atomic::AtomicUsize,
+        retrying: std::sync::mpsc::Sender<()>,
+        finish: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl cairn_models::managed::Fetch for ManagedHoldDownload {
+        fn download(
+            &self,
+            _url: &str,
+            dest: &std::path::Path,
+            _max_bytes: u64,
+            _stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Result<(), cairn_models::managed::FetchError> {
+            use cairn_models::managed::FetchError;
+            use std::sync::atomic::Ordering;
+
+            match self.attempt.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(FetchError::transient("fixture network offline")),
+                1 => {
+                    self.retrying.send(()).unwrap();
+                    let _ = self.finish.lock().unwrap().recv();
+                    Err(FetchError::refused("fixture download refused"))
+                }
+                _ => std::fs::write(dest, &self.package)
+                    .map_err(|error| FetchError::refused(error.to_string())),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_resume_hold_records_retrying_and_terminal_install_reasons() {
+        use cairn_models::managed::{claude::CLAUDE, testing, ManagedTool, RefusingSource};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        stale_claude_release(root.path());
+        let version = "9.1.0";
+        let package = testing::package_for(&CLAUDE, version, "echo '9.1.0 (Claude Code)'");
+        let pin = testing::pin_for(&CLAUDE, version, &package);
+        let (retrying, seen_retry) = mpsc::channel();
+        let (finish, finishing) = mpsc::channel();
+        let source = Arc::new(ManagedHoldDownload {
+            package,
+            attempt: Default::default(),
+            retrying,
+            finish: Mutex::new(finishing),
+        });
+        let tool = Arc::new(
+            ManagedTool::new(
+                &CLAUDE,
+                root.path().join("tools").join(CLAUDE.name),
+                root.path().join("bin"),
+                Arc::new(RefusingSource),
+                source,
+            )
+            .with_target(Some(
+                (CLAUDE.host_target)().unwrap_or(CLAUDE.supported_targets[0]),
+            ))
+            .with_embedded_pin(pin)
+            .with_backoff(vec![Duration::ZERO]),
+        );
+        let db = Arc::new(seeded("managed-hold-installer").await);
+        let orch = managed_hold_orch(db.clone(), root.path(), tool.clone());
+        let account = add_managed_hold_account(&orch);
+        let hold = arm_supply_hold(&db, refused("r", HoldKind::Resume, None))
+            .await
+            .unwrap();
+        let install = {
+            let tool = tool.clone();
+            tokio::task::spawn_blocking(move || tool.update())
+        };
+        tokio::task::spawn_blocking(move || seen_retry.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(release_holds_on_supply_change(&orch, NOW + 1).await, 0);
+        let retrying = loaded(&db, &hold.id).await;
+        assert_eq!(retrying.state, "active");
+        assert!(retrying
+            .observed_text
+            .unwrap()
+            .contains("fixture network offline"));
+
+        finish.send(()).unwrap();
+        assert!(install.await.unwrap().is_err());
+        assert_eq!(release_holds_on_supply_change(&orch, NOW + 2).await, 0);
+        let failed = loaded(&db, &hold.id).await;
+        assert_eq!(failed.state, "active");
+        assert!(failed
+            .observed_text
+            .unwrap()
+            .contains("fixture download refused"));
+        assert!(!provider_left_empty(&orch, &db, &hold, "claude")
+            .await
+            .unwrap());
+        db.execute(
+            "UPDATE jobs SET model='opus', selection=NULL, agent_config_id='build' WHERE id='a'",
+            (),
+        )
+        .await
+        .unwrap();
+        let launch = arm_supply_hold(&db, refused("a", HoldKind::Launch, None))
+            .await
+            .unwrap();
+        assert!(!release_on_supply_change(&orch, &launch, NOW + 2)
+            .await
+            .unwrap());
+        let stopped = arm_supply_hold(&db, refused("b", HoldKind::Launch, None))
+            .await
+            .unwrap();
+        cancel_provider_limit_holds_for_job(&db, "b").await.unwrap();
+        assert!(tool.retry_if_idle().unwrap().is_ok());
+        assert!(tool.installed().is_some());
+        assert!(release_on_supply_change(&orch, &launch, NOW + 3)
+            .await
+            .unwrap());
+        assert_eq!(loaded(&db, &launch.id).await.state, "resolved");
+
+        orch.edit_account_store(|store| store.remove_account(&account).map(drop))
+            .unwrap();
+        assert!(provider_left_empty(&orch, &db, &hold, "claude")
+            .await
+            .unwrap());
+        assert_eq!(release_holds_on_supply_change(&orch, NOW + 3).await, 0);
+        assert_eq!(loaded(&db, &hold.id).await.state, "active");
+        assert_eq!(loaded(&db, &stopped.id).await.state, "cancelled");
+        assert_eq!(
+            db.query_opt_text("SELECT current_turn_id FROM jobs WHERE id='r'", ())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("head")
+        );
     }
 
     #[tokio::test]

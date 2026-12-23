@@ -3046,6 +3046,29 @@ fn continue_job_impl_with_intent(
         context.preclaimed_retry_turn_id.is_some() || context.preclaimed_successor_turn_id.is_some()
     });
     if !owns_preclaimed_turn {
+        if let Some(active) = load_active_turn_for_continue(owning_db.clone(), job_id.to_owned())? {
+            if active.state == TurnState::Pending {
+                if let Some(run_id) = active.run_id {
+                    if let Some(reason) =
+                        super::ordinary_admission::prepared_launch_wait(orch, &run_id)?
+                    {
+                        if message.is_some()
+                            || !matches!(continuation_intent, ContinuationIntent::Normal)
+                        {
+                            return Err(reason);
+                        }
+                        if cause.releases_explicit_continue() {
+                            super::ordinary_admission::continue_parked_pool_launch(orch, &run_id)?;
+                        }
+                        return run_db(load_run(
+                            owning_db,
+                            run_id,
+                            "Run not found for held launch",
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(in_flight) = in_flight_launch(orch, job_id)? {
             if message.is_some() {
                 return Err(format!(
@@ -3791,7 +3814,37 @@ fn continue_job_launch_locked_inner(
     emit_resume_step("resume_step_restart_note", step_started, resume_id, job_id);
 
     if job.recipe_node_id.is_none() {
-        node_selection::select_job_model(orch, &owning_db, &job)?;
+        if let Err(refusal) = node_selection::select_job_model(orch, &owning_db, &job) {
+            if let (
+                crate::execution::model_selection::SelectionRefusal::NoSupply(capacity),
+                Some(turn),
+            ) = (&refusal, precreated_turn_id.as_deref())
+            {
+                if crate::orchestrator::wakes::integration_update_model_ref(&capacity.subject)
+                    .is_some()
+                {
+                    let held = HeldContinuation::capture(
+                        own_message.as_ref(),
+                        prompt_resume.as_ref(),
+                        &continuation_intent,
+                        cause,
+                    );
+                    let json = serde_json::to_string(&held).map_err(|e| e.to_string())?;
+                    super::hold_refused_launch(
+                        &owning_db,
+                        job_id,
+                        crate::orchestrator::wakes::HoldKind::Resume,
+                        None,
+                        Some(turn),
+                        capacity,
+                        Some(&json),
+                    )?;
+                    pending_launch_turn.turn_id = None;
+                    pending_launch_turn.wrote_running_job_id = None;
+                }
+            }
+            return Err(refusal.into());
+        }
     }
     if job.model.is_none() {
         job.model = run_db(load_job(
@@ -9329,6 +9382,129 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_threads_first_message_replays_after_its_managed_cli_update() {
+        use cairn_models::managed::{claude::CLAUDE, testing::installed_release};
+
+        let mut orch = idle_cold_job("first-thread-managed-update").await;
+        let agents = orch.config_dir.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("thread.md"),
+            "---\nname: Thread\ndescription: Thread test agent\n---\nRespond.\n",
+        )
+        .unwrap();
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "DELETE FROM events; DELETE FROM turns; DELETE FROM runs;
+             INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
+               VALUES('t','p','general','active','none',1,1);
+             UPDATE jobs SET issue_id=NULL, thread_id='t', uri_segment='thread',
+                             node_name='thread', agent_config_id='thread', status='idle',
+                             current_turn_id=NULL WHERE id='j';",
+        )
+        .await
+        .unwrap();
+        thread_original(&orch, VERIFIED).await;
+        let root = tempfile::tempdir().unwrap();
+        let tool = installed_release(&CLAUDE, root.path(), "exit 0");
+        let marker = tool.root().join("current.json");
+        let compatible = std::fs::read(&marker).unwrap();
+        let mut stale: serde_json::Value = serde_json::from_slice(&compatible).unwrap();
+        stale["integration"] = serde_json::json!(CLAUDE.integration + 1);
+        std::fs::write(&marker, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let reason = tool.integration_update_reason().unwrap();
+        let mut runtime = orch.models_runtime().clone();
+        runtime.managed.claude = Arc::new(tool);
+        orch.set_models_runtime_for_test(runtime);
+        orch.update_settings(crate::models::UpdateSettings {
+            enabled_providers: Some(vec!["claude".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        orch.edit_account_store(|store| {
+            store.add_account(
+                crate::credentials::ApiProvider::Anthropic,
+                "Fixture".into(),
+                crate::credentials::ProviderAuth::ApiKey {
+                    value: "sk-ant-hold-fixture".into(),
+                },
+                None,
+                1,
+            );
+            Ok(())
+        })
+        .unwrap();
+        orch.run_bearers.mark_callback_socket_live();
+        use cairn_models::types::catalog::{claude_models, ProviderModelCatalog};
+        orch.seed_model_catalog_for_test(ProviderModelCatalog {
+            backend: "claude".into(),
+            models: claude_models(),
+            options: Vec::new(),
+            refreshed_at: Some(1),
+            error: None,
+        });
+        let probe_orch = orch.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            super::node_selection::probe_launch(&probe_orch, "j")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            probe.supply.as_ref().map(|refusal| refusal.reason.as_str()),
+            Some(reason.as_str()),
+            "{probe:?}"
+        );
+
+        let stdin: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let output = stdin.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(RegisteringBackend(output.clone())),
+        );
+        let mut request = cairn_attention::runtime::DeliveryRequest::new(
+            "j",
+            "please look",
+            crate::messages::queued::DeliveryUrgency::Steer,
+            super::WakeCause::Operator,
+        );
+        request.operator_message_id = Some("thread-original");
+        let outcome = crate::orchestrator::parent_wake::deliver_direct(&orch, request).await;
+        let held_reason = db
+            .query_opt_text(
+                "SELECT observed_text FROM provider_limit_holds
+                 WHERE job_id='j' AND kind='resume' AND state='active' AND turn_id IS NOT NULL",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(held_reason.as_deref(), Some(reason.as_str()), "{outcome:?}");
+
+        use crate::orchestrator::wakes::release_holds_on_supply_change;
+        let now = chrono::Utc::now().timestamp();
+        assert_eq!(release_holds_on_supply_change(&orch, now).await, 0);
+        assert!(opened_turns(&stdin).is_empty());
+        std::fs::write(&marker, compatible).unwrap();
+        assert!(orch.models_runtime().managed.claude.installed().is_some());
+        let released = release_holds_on_supply_change(&orch, now).await;
+        let standing = db
+            .query_opt_text(
+                "SELECT json_object('state', state, 'reason', observed_text,
+                                    'failure', launch_failures_json)
+                 FROM provider_limit_holds WHERE job_id='j'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(released, 1, "hold after supply wake: {standing:?}");
+        let opened = await_opened(&stdin).await;
+        assert!(!opened.synthetic, "{}", opened.text);
+        assert!(opened.text.contains("please look"), "{}", opened.text);
+        assert_eq!(release_holds_on_supply_change(&orch, now).await, 0);
+        assert_eq!(events_carrying(&orch, "user", "please look").await, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

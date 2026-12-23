@@ -55,7 +55,7 @@ pub(crate) fn probe_launch(orch: &Orchestrator, job_id: &str) -> Result<LaunchPr
     if let Some(record) = orch.job_selection(job_id)? {
         return Ok(LaunchProbe {
             backend: Some(record.chosen.backend.as_str().to_string()),
-            supply: None,
+            supply: orch.pinned_integration_block(Some(&job.project_id), &record.chosen)?,
         });
     }
     Ok(match choose_job_model(orch, &owning_db, &job) {
@@ -175,11 +175,15 @@ fn select_host_model(
     };
     let defaults = orch.effective_models(Some(&job.project_id))?.default_models;
     let allotment = effective_allotment(None, &models, &defaults);
+    let constraints = ResolvedConstraints {
+        fork_provider: forked_provider(owning_db, &job.id)?,
+        ..ResolvedConstraints::default()
+    };
     orch.select_models(
         Some(&job.project_id),
         &allotment,
         VerbKind::Session,
-        &ResolvedConstraints::default(),
+        &constraints,
         subject,
     )
     .map(Some)
@@ -783,12 +787,18 @@ pub(super) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_forking_task_selects_on_its_forked_sessions_provider() {
+        use cairn_models::managed::{claude::CLAUDE, testing};
+
         let codex_only: &[&str] = &["codex/gpt-5.6-sol"];
-        let (orch, db, _repo) = execution(
+        let claude_only: &[&str] = &["claude/opus"];
+        let (mut orch, db, _repo) = execution(
             codex_on_top(),
             &[
                 ("task-fork", None, None),
                 ("task-codex", Some(codex_only), None),
+                ("updating-fork", None, None),
+                ("claude-only", Some(claude_only), None),
+                ("unbound", None, None),
             ],
         )
         .await;
@@ -806,7 +816,11 @@ pub(super) mod tests {
         )
         .await
         .unwrap();
-        for (job_id, session) in [("task-fork", "fs1"), ("task-codex", "fs2")] {
+        for (job_id, session) in [
+            ("task-fork", "fs1"),
+            ("task-codex", "fs2"),
+            ("updating-fork", "fs3"),
+        ] {
             db.execute(
                 "INSERT INTO sessions (id, job_id, backend, status, parent_session_id, sequence, created_at, updated_at)
                  VALUES (?1, ?2, 'claude', 'open', 'ps', 2, 1, 1)",
@@ -827,6 +841,44 @@ pub(super) mod tests {
 
         launch(&orch, &db, "task-codex").unwrap_err();
         assert_eq!(orch.job_selection("task-codex").unwrap(), None);
+
+        let release = tempfile::tempdir().unwrap();
+        let claude = testing::installed_release(&CLAUDE, release.path(), "exit 1");
+        assert!(claude.installed().is_some());
+        let marker = release
+            .path()
+            .join("tools")
+            .join(CLAUDE.name)
+            .join("current.json");
+        let mut current: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        current["integration"] = serde_json::json!(CLAUDE.integration + 1);
+        std::fs::write(marker, serde_json::to_vec(&current).unwrap()).unwrap();
+        assert!(claude.installed().is_none());
+        let mut runtime = orch.models_runtime().clone();
+        runtime.managed.claude = Arc::new(claude);
+        orch.set_models_runtime_for_test(runtime);
+
+        serve_claude_and_codex(
+            &orch,
+            ladder(&[("codex/gpt-5.6-sol", "md"), ("claude/opus", "lg")]),
+        );
+        let unbound = launch(&orch, &db, "unbound").unwrap();
+        assert_eq!(model_ref(&unbound.chosen), "codex/gpt-5.6-sol");
+
+        let refusals = ["claude-only", "updating-fork"].map(|id| {
+            match choose_job_model(&orch, &db, &job(&db, id)) {
+                Err(refusal) => refusal,
+                Ok(_) => panic!("{id} must not select while Claude Code is updating"),
+            }
+        });
+        assert!(
+            refusals.iter().all(|refusal| matches!(
+                refusal,
+                SelectionRefusal::NoSupply(hold) if hold.reason.contains("Claude Code")
+            )),
+            "CLI-only and forked work must both get recoverable Claude Code holds: {refusals:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -741,6 +741,32 @@ impl Orchestrator {
         .map_err(String::from)
     }
 
+    pub(crate) fn pinned_integration_block(
+        &self,
+        project_id: Option<&str>,
+        pin: &crate::models::ModelSelection,
+    ) -> Result<Option<cairn_models::supply::CapacityRefusal>, String> {
+        if super::models::managed_cli_backend(pin.backend.as_str()).is_none() {
+            return Ok(None);
+        }
+        let catalog = self.catalog(&ModelScope {
+            project_id: project_id.map(str::to_string),
+        })?;
+        Ok(self.catalog_integration_block(&catalog, pin))
+    }
+
+    fn catalog_integration_block(
+        &self,
+        catalog: &Catalog,
+        pin: &crate::models::ModelSelection,
+    ) -> Option<cairn_models::supply::CapacityRefusal> {
+        let provider = catalog.providers.iter().find(|provider| {
+            provider.installed && provider.descriptor.key == pin.backend.as_str()
+        })?;
+        let served = provider.admit(pin.model.as_str(), VerbKind::Session).ok()?;
+        integration_blocked_cli(&self.models_runtime().managed, pin, served.wire)
+    }
+
     pub(crate) fn pinned_selection(
         &self,
         project_id: Option<&str>,
@@ -751,6 +777,9 @@ impl Orchestrator {
             project_id: project_id.map(str::to_string),
         })?;
         let models = self.effective_models(project_id)?;
+        if let Some(block) = self.catalog_integration_block(&catalog, pin) {
+            return Err(SelectionRefusal::NoSupply(block));
+        }
         let reference = cairn_config::allotment::model_ref(pin);
         if let Some(provider) = catalog
             .providers
@@ -933,6 +962,14 @@ impl crate::execution::model_selection::LaunchRequirements for WorkspaceLaunchRe
         self.retention.rules_out(provider, model)
     }
 
+    fn integration_blocked(
+        &self,
+        model: &crate::models::ModelSelection,
+        wire: cairn_models::types::catalog::Wire,
+    ) -> Option<cairn_models::supply::CapacityRefusal> {
+        integration_blocked_cli(self.managed, model, wire)
+    }
+
     fn unready(&self, provider: &str, wire: cairn_models::types::catalog::Wire) -> Option<String> {
         unready_cli(self.managed, provider, wire)
     }
@@ -943,6 +980,32 @@ pub(crate) fn unready_cli(
     provider: &str,
     wire: cairn_models::types::catalog::Wire,
 ) -> Option<String> {
+    let tool = managed_selection_tool(managed, provider, wire)?;
+    tool.installed()
+        .is_none()
+        .then(|| format!("{} is not installed", tool.spec().display_name))
+}
+
+fn integration_blocked_cli(
+    managed: &cairn_models::managed::ManagedTools,
+    model: &crate::models::ModelSelection,
+    wire: cairn_models::types::catalog::Wire,
+) -> Option<cairn_models::supply::CapacityRefusal> {
+    let reason = managed_selection_tool(managed, model.backend.as_str(), wire)?
+        .integration_update_reason()?;
+    Some(cairn_models::supply::CapacityRefusal {
+        subject: super::wakes::integration_update_subject(&model_ref(model)),
+        reason,
+        retry_at: None,
+        retry_account: None,
+    })
+}
+
+fn managed_selection_tool<'a>(
+    managed: &'a cairn_models::managed::ManagedTools,
+    provider: &str,
+    wire: cairn_models::types::catalog::Wire,
+) -> Option<&'a cairn_models::managed::ManagedTool> {
     use cairn_models::types::catalog::Wire;
     if !matches!(
         wire,
@@ -950,10 +1013,7 @@ pub(crate) fn unready_cli(
     ) {
         return None;
     }
-    let tool = super::models::managed_cli_backend(provider)?.tool(managed);
-    tool.installed()
-        .is_none()
-        .then(|| format!("{} is not installed", tool.spec().display_name))
+    Some(super::models::managed_cli_backend(provider)?.tool(managed))
 }
 
 #[cfg(test)]

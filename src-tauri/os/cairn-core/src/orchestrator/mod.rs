@@ -1749,6 +1749,7 @@ impl Orchestrator {
         if !self.startup_readiness.mark_ready() {
             return;
         }
+        self.supply_changed().notify_one();
         let orch = self.clone();
         self.spawn_blocking_detached(move || {
             crate::execution::jobs::promote_private_lanes_blocking(&orch);

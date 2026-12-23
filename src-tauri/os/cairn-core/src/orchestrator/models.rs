@@ -299,6 +299,11 @@ impl Orchestrator {
             Ok(Some(Err(_))) => {}
             Err(error) => log::warn!("managed {name}: the update task failed: {error}"),
         }
+        self.supply_changed().notify_one();
+        let orch = self.clone();
+        self.spawn_blocking_detached(move || {
+            crate::execution::jobs::promote_private_lanes_blocking(&orch)
+        });
         let _ = self.services.emitter.emit(
             "config-changed",
             serde_json::json!({"entity_type": "managed_cli", "backend": cli.backend()}),

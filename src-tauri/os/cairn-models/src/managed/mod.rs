@@ -632,6 +632,28 @@ impl ManagedTool {
         })
     }
 
+    pub fn integration_update_reason(&self) -> Option<String> {
+        let target = self.target?;
+        let current = self.read_current()?;
+        if current.target != target || current.integration == self.spec.integration {
+            return None;
+        }
+        let label = self.spec.display_name;
+        match self.status() {
+            ManagedToolStatus::Installed { .. } => None,
+            ManagedToolStatus::NotInstalled => {
+                Some(format!("{label} is waiting for an integration update"))
+            }
+            ManagedToolStatus::Installing { last_error, .. } => Some(match last_error {
+                Some(error) => format!("{label} integration update is retrying: {error}"),
+                None => format!("{label} integration update is downloading"),
+            }),
+            ManagedToolStatus::Failed(error) => {
+                Some(format!("{label} integration update failed: {error}"))
+            }
+        }
+    }
+
     pub fn has_release_on_disk(&self) -> bool {
         self.read_current().is_some()
     }

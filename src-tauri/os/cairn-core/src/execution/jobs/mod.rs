@@ -286,10 +286,11 @@ pub(crate) fn hold_refused_launch(
     refusal: &cairn_models::supply::CapacityRefusal,
     resume_json: Option<&str>,
 ) -> Result<(), String> {
-    let backend = refusal
-        .subject
+    let subject = crate::orchestrator::wakes::integration_update_model_ref(&refusal.subject)
+        .unwrap_or(&refusal.subject);
+    let backend = subject
         .split_once('/')
-        .filter(|_| !refusal.subject.starts_with('['))
+        .filter(|_| !subject.starts_with('['))
         .map_or(crate::backends::CLAUDE_FAMILY_BACKEND, |(backend, _)| {
             backend
         })
