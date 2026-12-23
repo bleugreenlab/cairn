@@ -1219,11 +1219,10 @@ pub async fn apply_placement_profile_config(
     name: &str,
 ) -> Result<crate::fleet::FleetConfig, String> {
     let previous = crate::config::settings::load_fleet(&orch.config_dir);
-    let attached = orch.fleet.inspect_executors(unix_time_ms());
     let mut changes = Vec::new();
-    for executor in attached {
-        let executor_id = executor.health.identity.executor_id;
-        let generation = executor.health.connection_generation;
+    for machine in orch.fleet.attached_machines(unix_time_ms()) {
+        let executor_id = machine.identity.executor_id;
+        let generation = machine.generation;
         let policy_key = if executor_id == super::COLOCATED_EXECUTOR_ID {
             super::LOCAL_EXECUTOR_NAME
         } else {

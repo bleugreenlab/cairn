@@ -5,7 +5,6 @@ use cairn_common::authorization::{
     AuthorityAction, AuthorityAudience, AuthorityConstraint, AuthorityConstraintSet,
     AuthorityGrant, AuthorityLifetime, AuthorityPrincipal, AuthorityProvenance, AuthorityScope,
 };
-use cairn_common::executor_protocol::ExecutorInspection;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::*;
 use cairn_common::standing_grant::{
@@ -14,6 +13,7 @@ use cairn_common::standing_grant::{
 };
 use cairn_db::storage::authority as grants_store;
 use cairn_db::storage::requests as store;
+use cairn_fleet::connection::AttachedMachine;
 use serde_json::{json, Map, Value};
 
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
@@ -105,13 +105,12 @@ pub(crate) struct LiveExecutor {
 }
 
 impl LiveExecutor {
-    fn of(inspection: ExecutorInspection) -> Self {
-        let health = inspection.health;
+    fn of(machine: AttachedMachine) -> Self {
         Self {
-            executor_id: health.identity.executor_id.clone(),
-            device_id: health.identity.device_id.clone(),
-            name: inspection.name,
-            containment: health.advertisement.capabilities.containment,
+            executor_id: machine.identity.executor_id,
+            device_id: machine.identity.device_id,
+            name: machine.name,
+            containment: machine.advertisement.capabilities.containment.clone(),
         }
     }
 
@@ -142,9 +141,9 @@ pub(crate) fn live_executor(
     executor_id: &str,
 ) -> Result<LiveExecutor, String> {
     orch.fleet
-        .inspect_executors(cairn_fleet::unix_time_ms())
+        .attached_machines(cairn_fleet::unix_time_ms())
         .into_iter()
-        .find(|inspection| inspection.health.identity.executor_id == executor_id)
+        .find(|machine| machine.identity.executor_id == executor_id)
         .map(LiveExecutor::of)
         .ok_or_else(|| {
             format!(

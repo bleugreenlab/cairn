@@ -99,14 +99,14 @@ pub(crate) async fn sweep(orch: &Orchestrator) -> Result<(), String> {
     let local = &orch.db.local;
     let mut states = load(local).await?;
     let away = orch.fleet.unattached_enrolled_remotes();
-    let attached = orch.fleet.inspect_executors(now);
+    let attached = orch.fleet.attached_machines(now);
     let blocked = blocked(orch).await?;
     let mut machines: HashMap<String, (String, bool)> = away
         .iter()
         .map(|remote| (remote.executor_id.clone(), (remote.name.clone(), true)))
         .collect();
     for machine in &attached {
-        let id = &machine.health.identity.executor_id;
+        let id = &machine.identity.executor_id;
         if orch.fleet.is_enrolled_remote(id) {
             machines.insert(id.clone(), (machine.name.clone(), false));
         }

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use cairn_common::executor_protocol::ExecutorInspection;
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
     DeclaredAct, DeclaredCommandTarget, DeclaredLands, DeclaredParam, DeclaredPublish,
@@ -9,6 +8,7 @@ use cairn_common::requests::{
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
 use cairn_db::turso::params;
+use cairn_fleet::connection::AttachedMachine;
 
 use super::ExecutorFloor;
 use crate::config::project_settings::{
@@ -414,10 +414,10 @@ fn choose_executor(
     named: Option<&str>,
     toolchains: &[String],
 ) -> Result<ExecutorFloor, String> {
-    let inspections = orch.fleet.inspect_executors(cairn_fleet::unix_time_ms());
-    let fits = |inspection: &ExecutorInspection| -> Result<ExecutorFloor, String> {
-        let floor = super::floor_of(inspection)?;
-        let advertised = &inspection.health.advertisement.capabilities.toolchains;
+    let machines = orch.fleet.attached_machines(cairn_fleet::unix_time_ms());
+    let fits = |machine: &AttachedMachine| -> Result<ExecutorFloor, String> {
+        let floor = super::floor_of(machine)?;
+        let advertised = &machine.advertisement.capabilities.toolchains;
         let missing: Vec<&str> = toolchains
             .iter()
             .filter(|toolchain| !advertised.contains(toolchain))
@@ -434,17 +434,17 @@ fn choose_executor(
     };
     if let Some(reference) = named {
         let executor_id = crate::fleet::management::resolve_executor_reference(orch, reference)?;
-        let inspection = inspections
+        let machine = machines
             .iter()
-            .find(|inspection| inspection.health.identity.executor_id == executor_id)
+            .find(|machine| machine.identity.executor_id == executor_id)
             .ok_or_else(|| {
                 format!("fenced_command is unavailable: executor {reference} is not connected, so its credential floor has no current measurement")
             })?;
-        return fits(inspection);
+        return fits(machine);
     }
-    let candidates: Vec<ExecutorFloor> = inspections
+    let candidates: Vec<ExecutorFloor> = machines
         .iter()
-        .filter_map(|inspection| fits(inspection).ok())
+        .filter_map(|machine| fits(machine).ok())
         .filter(|floor| floor.online)
         .collect();
     match candidates.as_slice() {

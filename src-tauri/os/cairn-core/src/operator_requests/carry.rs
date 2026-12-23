@@ -65,18 +65,12 @@ fn waiting_for(orch: &Orchestrator, accepted: &RequestAcceptance) -> Option<Stri
     let executor_id = &fenced.act.executor_id;
     let ready = orch
         .fleet
-        .inspect_executors(cairn_fleet::unix_time_ms())
+        .attached_machines(cairn_fleet::unix_time_ms())
         .into_iter()
-        .find(|inspection| &inspection.health.identity.executor_id == executor_id)
-        .is_some_and(|inspection| {
-            inspection.health.status
-                == cairn_common::executor_protocol::ExecutorHealthStatus::Online
-                && inspection
-                    .health
-                    .advertisement
-                    .capabilities
-                    .containment
-                    .is_some()
+        .find(|machine| &machine.identity.executor_id == executor_id)
+        .is_some_and(|machine| {
+            machine.status == cairn_common::executor_protocol::ExecutorHealthStatus::Online
+                && machine.advertisement.capabilities.containment.is_some()
         });
     (!ready).then(|| waiting_text(orch, executor_id))
 }

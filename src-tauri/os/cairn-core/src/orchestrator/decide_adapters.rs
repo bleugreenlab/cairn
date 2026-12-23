@@ -587,16 +587,16 @@ impl Orchestrator {
     }
 
     fn head_containment(&self, head: &str) -> Result<Vec<EdgeWitness>, String> {
-        let inspection = self
+        let machine = self
             .fleet
-            .inspect_executors(cairn_fleet::unix_time_ms())
+            .attached_machines(cairn_fleet::unix_time_ms())
             .into_iter()
-            .find(|inspection| inspection.name.eq_ignore_ascii_case(head));
-        match &inspection {
+            .find(|machine| machine.name.eq_ignore_ascii_case(head));
+        match &machine {
             None => Err("it is not attached".to_string()),
-            Some(inspection) => {
-                inference_containment(&inspection.health.advertisement.capabilities.os, |edge| {
-                    containment_gate::edge_refused(inspection, edge)
+            Some(machine) => {
+                inference_containment(&machine.advertisement.capabilities.os, |edge| {
+                    containment_gate::edge_refused(machine, edge)
                 })
             }
         }

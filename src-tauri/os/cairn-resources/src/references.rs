@@ -799,9 +799,12 @@ fn epoch_seconds_from_millis(millis: i64) -> i64 {
 }
 
 fn executor_preview(orch: &Orchestrator, cite: &Cite, name: &str) -> Option<ReferenceEntry> {
-    let executors = orch.fleet.inspect_executors(cairn_fleet::unix_time_ms());
-    let executor = executors.iter().find(|executor| executor.name == name)?;
-    let capabilities = &executor.health.advertisement.capabilities;
+    let machine = orch
+        .fleet
+        .attached_machines(cairn_fleet::unix_time_ms())
+        .into_iter()
+        .find(|machine| machine.name == name)?;
+    let capabilities = &machine.advertisement.capabilities;
     Some(ReferenceEntry::Preview {
         uri: cite.uri.clone(),
         resource: cite.resource.clone(),
@@ -811,7 +814,7 @@ fn executor_preview(orch: &Orchestrator, cite: &Cite, name: &str) -> Option<Refe
             "{} / {}, {}",
             capabilities.os,
             capabilities.arch,
-            if executor.colocated {
+            if machine.colocated {
                 "colocated"
             } else {
                 "enrolled"

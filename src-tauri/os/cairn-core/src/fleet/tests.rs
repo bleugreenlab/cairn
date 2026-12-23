@@ -8339,18 +8339,27 @@ impl Fleet {
         receiver
     }
 
-    pub(crate) fn advertise_containment_for_test(&self, id: &str) {
+    pub(crate) fn advertise_capabilities_for_test(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut cairn_common::executor_protocol::ExecutorCapabilities),
+    ) {
         let mut connections = self.lock_connections();
         let connection = connections.get_mut(id).expect("the executor is attached");
-        Arc::make_mut(&mut connection.advertisement)
-            .capabilities
-            .containment = Some(cairn_common::executor_protocol::ContainmentObservations {
-            signed_in_accounts: Vec::new(),
-            executor_build_id: "build-10".into(),
-            boot_generation: "boot-2".into(),
-            platform: None,
-            current_fingerprints: Vec::new(),
-            observations: Vec::new(),
+        change(&mut Arc::make_mut(&mut connection.advertisement).capabilities);
+    }
+
+    pub(crate) fn advertise_containment_for_test(&self, id: &str) {
+        self.advertise_capabilities_for_test(id, |capabilities| {
+            capabilities.containment =
+                Some(cairn_common::executor_protocol::ContainmentObservations {
+                    signed_in_accounts: Vec::new(),
+                    executor_build_id: "build-10".into(),
+                    boot_generation: "boot-2".into(),
+                    platform: None,
+                    current_fingerprints: Vec::new(),
+                    observations: Vec::new(),
+                });
         });
     }
 
@@ -12437,6 +12446,52 @@ fn the_inspection_projection_is_name_ordered_and_per_machine() {
         Some("local")
     );
     assert_eq!(pool.executor_public_name("absent"), None);
+}
+
+#[test]
+fn attached_machines_match_the_inspection_and_share_the_stored_advertisement() {
+    const LATER: u64 = NOW + EXECUTOR_LINK_STALE_AFTER_MS + 1;
+    let pool = Fleet::default();
+    let mut local = fleet_entry_at(COLOCATED_EXECUTOR_ID, "macos", 0, &[], LATER).1;
+    local.executor_build_id = Some("build-local".into());
+    let mut stale = fleet_entry("remote-a", "linux", 0, &[]).1;
+    stale.identity.display_name = "BGLab UB".into();
+    stale.generation = 7;
+    pool.lock_connections().extend([
+        (COLOCATED_EXECUTOR_ID.to_string(), local),
+        ("remote-a".to_string(), stale),
+    ]);
+    pool.advertise_containment_for_test("remote-a");
+
+    let machines = pool.attached_machines(LATER);
+    let inspected = pool.inspect_executors(LATER);
+
+    assert_eq!(
+        machines
+            .iter()
+            .map(|machine| (machine.name.as_str(), machine.status))
+            .collect::<Vec<_>>(),
+        [
+            ("bglab-ub", ExecutorHealthStatus::Stale),
+            ("local", ExecutorHealthStatus::Online),
+        ]
+    );
+    assert!(machines[0].advertisement.capabilities.containment.is_some());
+    assert_eq!(machines.len(), inspected.len());
+    let connections = pool.lock_connections();
+    for (machine, inspection) in machines.iter().zip(&inspected) {
+        assert_eq!(machine.name, inspection.name);
+        assert_eq!(machine.identity, inspection.health.identity);
+        assert_eq!(machine.colocated, inspection.colocated);
+        assert_eq!(machine.generation, inspection.health.connection_generation);
+        assert_eq!(machine.executor_build_id, inspection.executor_build_id);
+        assert_eq!(machine.status, inspection.health.status);
+        assert_eq!(*machine.advertisement, inspection.health.advertisement);
+        assert!(Arc::ptr_eq(
+            &machine.advertisement,
+            &connections[&machine.identity.executor_id].advertisement
+        ));
+    }
 }
 
 #[test]

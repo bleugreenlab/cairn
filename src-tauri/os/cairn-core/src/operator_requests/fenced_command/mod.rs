@@ -1,8 +1,8 @@
 use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
     ContainmentDeficiency, EdgeDisposition, EdgeId, EdgeRequirement, ExecutorHealthStatus,
-    ExecutorInspection, MaximumDisposition, MutationPolicy, NodeScratchGrant, ProcessClass,
-    ProcessSandboxMode, WorkloadEnvelope,
+    MaximumDisposition, MutationPolicy, NodeScratchGrant, ProcessClass, ProcessSandboxMode,
+    WorkloadEnvelope,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{
@@ -11,6 +11,7 @@ use cairn_common::requests::{
     FencedCommandExecutorFacts, FencedCommandFacts, FencedCommandSandbox, FencedCommandTarget,
 };
 use cairn_common::run_contract::RUN_BATCH_CEILING_MS;
+use cairn_fleet::connection::AttachedMachine;
 use cairn_fleet::execution_lifetime::GrantRecord;
 use serde_json::Value;
 
@@ -205,10 +206,9 @@ fn floor_refusal(
     )
 }
 
-pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor, String> {
-    let health = &inspection.health;
-    let capabilities = &health.advertisement.capabilities;
-    let name = inspection.name.clone();
+pub(crate) fn floor_of(machine: &AttachedMachine) -> Result<ExecutorFloor, String> {
+    let capabilities = &machine.advertisement.capabilities;
+    let name = machine.name.clone();
     let os = capabilities.os.clone();
     let containment = capabilities
         .containment
@@ -228,13 +228,13 @@ pub(crate) fn floor_of(inspection: &ExecutorInspection) -> Result<ExecutorFloor,
         .positive_scope()
         .ok_or_else(|| floor_refusal(&name, &os, disposition, None))?;
     Ok(ExecutorFloor {
-        executor_id: health.identity.executor_id.clone(),
-        device_id: health.identity.device_id.clone(),
+        executor_id: machine.identity.executor_id.clone(),
+        device_id: machine.identity.device_id.clone(),
         name,
         os,
-        online: health.status == ExecutorHealthStatus::Online,
+        online: machine.status == ExecutorHealthStatus::Online,
         witness: ExecutorFloorWitness {
-            connection_generation: health.connection_generation,
+            connection_generation: machine.generation,
             executor_build_id: containment.executor_build_id.clone(),
             boot_generation: containment.boot_generation.clone(),
             floor_fingerprint: scope.invalidation_fingerprint.digest.clone(),
@@ -247,18 +247,18 @@ pub(crate) fn executor_floor(
     orch: &Orchestrator,
     executor_id: &str,
 ) -> Result<ExecutorFloor, String> {
-    let inspection = orch
+    let machine = orch
         .fleet
-        .inspect_executors(cairn_fleet::unix_time_ms())
+        .attached_machines(cairn_fleet::unix_time_ms())
         .into_iter()
-        .find(|inspection| inspection.health.identity.executor_id == executor_id)
+        .find(|machine| machine.identity.executor_id == executor_id)
         .ok_or_else(|| {
             format!(
                 "fenced_command is unavailable: executor {} is not connected, so its credential floor has no current measurement",
                 crate::fleet::management::public_name(orch, executor_id)
             )
         })?;
-    floor_of(&inspection)
+    floor_of(&machine)
 }
 
 pub(crate) fn normalize_cwd(cwd: Option<&str>) -> Result<String, String> {
@@ -1382,11 +1382,11 @@ mod tests {
                 observed_at_unix_ms: 1,
             }],
         };
-        let mut desktop = crate::resource_support::executors::testing::inspection("local", true);
-        desktop.health.advertisement.capabilities.os = "macos".into();
-
-        desktop.health.advertisement.capabilities.containment =
-            Some(floor("before the mount", "after the mount"));
+        let mut desktop =
+            crate::resource_support::executors::testing::attached_machine("local", true);
+        let capabilities = &mut std::sync::Arc::make_mut(&mut desktop.advertisement).capabilities;
+        capabilities.os = "macos".into();
+        capabilities.containment = Some(floor("before the mount", "after the mount"));
         let refused = floor_of(&desktop).unwrap_err();
         assert!(
             refused.contains("changed since that measurement")
@@ -1394,8 +1394,9 @@ mod tests {
             "{refused}"
         );
 
-        desktop.health.advertisement.capabilities.containment =
-            Some(floor("after the mount", "after the mount"));
+        std::sync::Arc::make_mut(&mut desktop.advertisement)
+            .capabilities
+            .containment = Some(floor("after the mount", "after the mount"));
         let accepted = floor_of(&desktop).unwrap();
         assert_eq!(accepted.witness.floor_fingerprint, "after the mount");
     }

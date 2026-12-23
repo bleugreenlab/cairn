@@ -5,6 +5,23 @@ pub mod testing {
 
     pub const CAPTURED_AT: u64 = 1_000_000;
 
+    #[cfg(test)]
+    pub(crate) fn attached_machine(
+        name: &str,
+        colocated: bool,
+    ) -> cairn_fleet::connection::AttachedMachine {
+        let inspection = inspection(name, colocated);
+        cairn_fleet::connection::AttachedMachine {
+            name: inspection.name,
+            identity: inspection.health.identity,
+            colocated: inspection.colocated,
+            generation: inspection.health.connection_generation,
+            executor_build_id: inspection.executor_build_id,
+            status: inspection.health.status,
+            advertisement: std::sync::Arc::new(inspection.health.advertisement),
+        }
+    }
+
     pub fn inspection(name: &str, colocated: bool) -> ExecutorInspection {
         let identity = ExecutorIdentity {
             device_id: "device-9f3c1a".into(),

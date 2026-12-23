@@ -595,15 +595,14 @@ pub fn profile_capabilities(
 }
 
 pub async fn load_view(orch: &Orchestrator) -> Result<InferenceView, String> {
-    let captured_at = cairn_fleet::unix_time_ms();
     let mut executors: BTreeMap<String, bool> = orch
         .fleet
         .unattached_enrolled_remotes()
         .into_iter()
         .map(|remote| (remote.name, false))
         .collect();
-    for executor in orch.fleet.inspect_executors(captured_at) {
-        executors.insert(executor.name, true);
+    for machine in orch.fleet.attached_machines(cairn_fleet::unix_time_ms()) {
+        executors.insert(machine.name, true);
     }
     let inventory = load_inventory(&orch.db.local).await?;
     let settings = crate::config::settings::load_inference(&orch.config_dir);

@@ -11836,6 +11836,12 @@ pub struct LearnedResourceEstimate {
 /// offers, the stream it reads and every refusal are what they were. A runner
 /// gets nothing wrong talking to an older executor, which only walks more
 /// history before the command starts.
+///
+/// No protocol bump: the runner reads an attached machine's name, identity,
+/// link status and stored advertisement without building a full inspection. The
+/// read is local to the runner's connection table: it sends no message and
+/// changes no field, so an older executor receives the same messages and its
+/// advertisement is read as before.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]

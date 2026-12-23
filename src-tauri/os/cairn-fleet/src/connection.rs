@@ -106,6 +106,17 @@ pub fn executor_public_name(entry: &ExecutorConnectionState) -> String {
         .unwrap_or_else(|| entry.identity.executor_id.clone())
 }
 
+#[derive(Debug, Clone)]
+pub struct AttachedMachine {
+    pub name: String,
+    pub identity: ExecutorIdentity,
+    pub colocated: bool,
+    pub generation: u64,
+    pub executor_build_id: Option<String>,
+    pub status: ExecutorHealthStatus,
+    pub advertisement: Arc<ExecutorAdvertisement>,
+}
+
 const SLOW_CONNECTION_LOCK: Duration = Duration::from_millis(100);
 
 pub struct ConnectionsGuard<'a> {
@@ -701,6 +712,29 @@ impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
         sender
             .send(message)
             .map_err(|_| "executor connection is closed".to_string())
+    }
+
+    pub fn attached_machines(&self, captured_at_unix_ms: u64) -> Vec<AttachedMachine> {
+        let mut machines: Vec<_> = self
+            .connections
+            .lock()
+            .values()
+            .map(|entry| AttachedMachine {
+                name: executor_public_name(entry),
+                identity: entry.identity.clone(),
+                colocated: entry.colocated,
+                generation: entry.generation,
+                executor_build_id: entry.executor_build_id.clone(),
+                status: executor_link_status(
+                    &entry.link_clock,
+                    &entry.advertisement,
+                    captured_at_unix_ms,
+                ),
+                advertisement: Arc::clone(&entry.advertisement),
+            })
+            .collect();
+        machines.sort_by(|a, b| a.name.cmp(&b.name));
+        machines
     }
 
     pub fn executor_public_name(&self, executor_id: &str) -> Option<String> {

@@ -5,16 +5,16 @@ use cairn_fleet::project_services::machine::{facade_for, MachineSource, McpToolD
 
 pub(crate) fn attached_machines(orch: &Orchestrator) -> Vec<MachineView> {
     orch.fleet
-        .inspect_executors(cairn_fleet::unix_time_ms())
+        .attached_machines(cairn_fleet::unix_time_ms())
         .into_iter()
-        .map(|executor| {
-            let capabilities = &executor.health.advertisement.capabilities;
+        .map(|machine| {
+            let capabilities = &machine.advertisement.capabilities;
             MachineView {
                 target: RemotePlatform::from_os_arch(&capabilities.os, &capabilities.arch)
                     .map(|platform| platform.target().to_string()),
                 installed: capabilities.machine_services.clone(),
                 floors_service_residents: capabilities.credential_floor_service_residents,
-                name: executor.name,
+                name: machine.name,
             }
         })
         .collect()

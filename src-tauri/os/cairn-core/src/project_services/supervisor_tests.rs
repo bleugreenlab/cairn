@@ -2299,6 +2299,27 @@ fn reporting(
         }],
     }
 }
+#[tokio::test]
+async fn a_machine_view_follows_what_the_machine_advertises() {
+    use cairn_common::executor_protocol::MachineServiceInstallOutcome::{Installed, Installing};
+    let h = harness().await;
+    let _machine = h.orch.fleet.attach_unreported_machine_for_test("fedora");
+    for outcome in [Installing, Installed] {
+        let expected = reporting("fedora", LINUX, outcome);
+        h.orch
+            .fleet
+            .advertise_capabilities_for_test("fedora", |capabilities| {
+                capabilities.arch = "x86_64".into();
+                capabilities.machine_services = expected.installed.clone();
+                capabilities.credential_floor_service_residents = true;
+            });
+        let views = super::machine::attached_machines(&h.orch);
+        assert_eq!(
+            views.iter().find(|view| view.name == "fedora"),
+            Some(&expected)
+        );
+    }
+}
 fn install_on_host(h: &Harness) -> std::path::PathBuf {
     let program = cairn_common::executor_protocol::ManagedProgram {
         pack: "kit".to_string(),

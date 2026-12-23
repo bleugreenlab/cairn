@@ -1,7 +1,8 @@
 use cairn_common::executor_protocol::{
-    EdgeId, EdgeRequirement, ExecutorInspection, MaximumDisposition, WorkloadEnvelope,
+    EdgeId, EdgeRequirement, MaximumDisposition, WorkloadEnvelope,
 };
 
+use cairn_fleet::connection::AttachedMachine;
 use cairn_fleet::model_room::{AdapterStageTarget, DedicatedStageTarget, InferenceWitnessSession};
 
 use crate::orchestrator::Orchestrator;
@@ -29,10 +30,9 @@ impl EdgeWitness {
     }
 }
 
-pub fn edge_refused(inspection: &ExecutorInspection, edge: EdgeId) -> Result<EdgeWitness, String> {
-    let name = &inspection.name;
-    let containment = inspection
-        .health
+pub fn edge_refused(machine: &AttachedMachine, edge: EdgeId) -> Result<EdgeWitness, String> {
+    let name = &machine.name;
+    let containment = machine
         .advertisement
         .capabilities
         .containment
@@ -84,17 +84,17 @@ pub async fn executor_edge_refused(
     if edge == EdgeId::ExecutorInferenceRead && orch.fleet.has_inference_binding(executor_name) {
         return paired_linux_refused(orch, executor_name).await;
     }
-    let inspection = orch
+    let machine = orch
         .fleet
-        .inspect_executors(cairn_fleet::unix_time_ms())
+        .attached_machines(cairn_fleet::unix_time_ms())
         .into_iter()
-        .find(|inspection| inspection.name == executor_name)
+        .find(|machine| machine.name == executor_name)
         .ok_or_else(|| {
             format!(
                 "{executor_name} is not connected, so its {edge:?} edge has no current measurement"
             )
         })?;
-    edge_refused(&inspection, edge)
+    edge_refused(&machine, edge)
 }
 
 const PAIRED_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -135,23 +135,22 @@ fn reader_floor(
     host: &str,
     evidence: Option<&cairn_fleet::model_room::PairedLinuxReadEvidence>,
 ) -> Result<EdgeWitness, String> {
-    let inspection = orch
+    let machine = orch
         .fleet
-        .inspect_executors(cairn_fleet::unix_time_ms())
+        .attached_machines(cairn_fleet::unix_time_ms())
         .into_iter()
-        .find(|inspection| match evidence {
+        .find(|machine| match evidence {
             Some(evidence) => {
-                inspection.health.identity.executor_id == evidence.general.executor_id
-                    && inspection.health.identity.device_id == evidence.general.device_id
-                    && inspection.executor_build_id.as_deref()
-                        == Some(evidence.general.build.as_str())
+                machine.identity.executor_id == evidence.general.executor_id
+                    && machine.identity.device_id == evidence.general.device_id
+                    && machine.executor_build_id.as_deref() == Some(evidence.general.build.as_str())
             }
-            None => inspection.name == host,
+            None => machine.name == host,
         })
         .ok_or_else(|| {
             format!("{host}: the paired reader's current containment evidence is absent")
         })?;
-    edge_refused(&inspection, EdgeId::KernelTlsAttach)
+    edge_refused(&machine, EdgeId::KernelTlsAttach)
 }
 
 pub(crate) fn spawn_paired_linux_refresh(orch: Orchestrator) {
@@ -213,8 +212,8 @@ pub(crate) async fn paired_host_containment(
     target: &DedicatedStageTarget,
 ) -> Result<Vec<EdgeWitness>, String> {
     let paired = paired_linux_witness(orch, &target.host).await;
-    let inspections = orch.fleet.inspect_executors(cairn_fleet::unix_time_ms());
-    let witnesses = host_group_containment(target, &inspections, paired)?;
+    let machines = orch.fleet.attached_machines(cairn_fleet::unix_time_ms());
+    let witnesses = host_group_containment(target, &machines, paired)?;
     match orch.fleet.adapter_stage_target(&target.host)? {
         AdapterStageTarget::Dedicated(current) if current == *target => Ok(witnesses),
         _ => Err(format!(
@@ -226,7 +225,7 @@ pub(crate) async fn paired_host_containment(
 
 pub(crate) fn host_group_containment(
     target: &DedicatedStageTarget,
-    inspections: &[ExecutorInspection],
+    machines: &[AttachedMachine],
     paired: Result<PairedReadWitness, String>,
 ) -> Result<Vec<EdgeWitness>, String> {
     let host = &target.host;
@@ -252,16 +251,15 @@ pub(crate) fn host_group_containment(
     }
     for member in &target.group {
         let id = &member.executor_id;
-        let Some(inspection) = inspections.iter().find(|inspection| {
-            inspection.health.identity.executor_id == *id
-                && inspection.health.identity.device_id == member.device_id
+        let Some(machine) = machines.iter().find(|machine| {
+            machine.identity.executor_id == *id && machine.identity.device_id == member.device_id
         }) else {
             problems.push(format!(
                 "{id} is enrolled on {host} but not attached, so its containment is unmeasured"
             ));
             continue;
         };
-        match edge_refused(inspection, EdgeId::KernelTlsAttach) {
+        match edge_refused(machine, EdgeId::KernelTlsAttach) {
             Ok(witness) => witnesses.push(witness),
             Err(problem) => problems.push(problem),
         }
@@ -386,8 +384,9 @@ mod tests {
     use cairn_common::executor_protocol::{
         ContainmentObservations, EdgeDisposition, EdgeFingerprint, EdgeObservation, EffectClass,
         Fingerprint, FingerprintAlgorithm, ObservedEffect, PositiveScope, ProbeVersion,
-        RemotePlatform, EXECUTOR_PROTOCOL_VERSION,
+        RemotePlatform,
     };
+    use std::sync::Arc;
 
     const EDGE: EdgeId = EdgeId::ExecutorInferenceRead;
 
@@ -429,11 +428,16 @@ mod tests {
         }
     }
 
-    fn head(disposition: EdgeDisposition, current: &str) -> ExecutorInspection {
-        let mut inspection =
-            crate::resource_support::executors::testing::inspection("bginf-studio", false);
-        inspection.protocol_version = Some(EXECUTOR_PROTOCOL_VERSION);
-        inspection.health.advertisement.capabilities.containment = Some(ContainmentObservations {
+    fn containment_of(machine: &mut AttachedMachine) -> &mut Option<ContainmentObservations> {
+        &mut Arc::make_mut(&mut machine.advertisement)
+            .capabilities
+            .containment
+    }
+
+    fn head(disposition: EdgeDisposition, current: &str) -> AttachedMachine {
+        let mut machine =
+            crate::resource_support::executors::testing::attached_machine("bginf-studio", false);
+        *containment_of(&mut machine) = Some(ContainmentObservations {
             signed_in_accounts: Vec::new(),
             executor_build_id: "b".into(),
             boot_generation: "g".into(),
@@ -448,7 +452,7 @@ mod tests {
                 observed_at_unix_ms: 7,
             }],
         });
-        inspection
+        machine
     }
 
     fn refused(build: &str, digest: &str) -> EdgeDisposition {
@@ -460,16 +464,9 @@ mod tests {
 
     #[test]
     fn a_linux_self_observation_is_not_a_paired_witness() {
-        let mut inspection = head(refused("b", "f"), "f");
-        inspection
-            .health
-            .advertisement
-            .capabilities
-            .containment
-            .as_mut()
-            .unwrap()
-            .platform = Some(RemotePlatform::LinuxX86_64);
-        assert!(edge_refused(&inspection, EDGE)
+        let mut machine = head(refused("b", "f"), "f");
+        containment_of(&mut machine).as_mut().unwrap().platform = Some(RemotePlatform::LinuxX86_64);
+        assert!(edge_refused(&machine, EDGE)
             .unwrap_err()
             .contains("paired dev"));
     }
@@ -508,23 +505,17 @@ mod tests {
                 "f",
             ),
         ];
-        for inspection in cases {
-            let reason = edge_refused(&inspection, EDGE).unwrap_err();
+        for machine in cases {
+            let reason = edge_refused(&machine, EDGE).unwrap_err();
             assert!(reason.starts_with("bginf-studio"), "{reason}");
         }
         let mut stale = head(refused("b", "f"), "f");
-        stale.health.advertisement.capabilities.containment = None;
+        *containment_of(&mut stale) = None;
         assert!(edge_refused(&stale, EDGE)
             .unwrap_err()
             .contains("no containment evidence"));
         let mut uncomputable = head(refused("b", "f"), "f");
-        if let Some(containment) = uncomputable
-            .health
-            .advertisement
-            .capabilities
-            .containment
-            .as_mut()
-        {
+        if let Some(containment) = containment_of(&mut uncomputable) {
             containment.current_fingerprints[0].fingerprint = None;
         }
         assert!(edge_refused(&uncomputable, EDGE).is_err());
@@ -556,13 +547,12 @@ mod tests {
         }
     }
 
-    fn member(id: &str, tls: EdgeDisposition) -> ExecutorInspection {
+    fn member(id: &str, tls: EdgeDisposition) -> AttachedMachine {
         let definition = TLS.definition();
-        let mut inspection = crate::resource_support::executors::testing::inspection(id, false);
-        inspection.health.identity.executor_id = id.into();
-        inspection.health.identity.device_id = format!("{id}-device");
-        inspection.protocol_version = Some(EXECUTOR_PROTOCOL_VERSION);
-        inspection.health.advertisement.capabilities.containment = Some(ContainmentObservations {
+        let mut machine = crate::resource_support::executors::testing::attached_machine(id, false);
+        machine.identity.executor_id = id.into();
+        machine.identity.device_id = format!("{id}-device");
+        *containment_of(&mut machine) = Some(ContainmentObservations {
             signed_in_accounts: Vec::new(),
             executor_build_id: "b".into(),
             boot_generation: "g".into(),
@@ -581,7 +571,7 @@ mod tests {
                 observed_at_unix_ms: 7,
             }],
         });
-        inspection
+        machine
     }
 
     fn enrollment(id: &str) -> cairn_fleet::model_room::ColocatedEnrollment {
@@ -733,13 +723,7 @@ mod tests {
     #[test]
     fn a_refusal_stands_however_old_until_its_build_boot_or_fingerprint_moves() {
         let mut ancient = head(refused("b", "f"), "f");
-        if let Some(containment) = ancient
-            .health
-            .advertisement
-            .capabilities
-            .containment
-            .as_mut()
-        {
+        if let Some(containment) = containment_of(&mut ancient) {
             containment.observations[0].observed_at_unix_ms = 1;
         }
         let witness = edge_refused(&ancient, EDGE).unwrap();
