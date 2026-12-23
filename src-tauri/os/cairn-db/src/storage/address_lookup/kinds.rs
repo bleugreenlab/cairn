@@ -64,6 +64,8 @@ pub fn lookup(kind: K) -> Lookup {
         K::NodeEra => node_then!(ERA_BY_SEQ),
         K::NodeBatch => node_then!(RUN_BATCH_BY_NUMBER),
         K::TaskBatch => task_then!(RUN_BATCH_BY_NUMBER),
+        K::NodeCall => node_then!(TOOL_CALL_BY_NUMBER),
+        K::TaskCall => task_then!(TOOL_CALL_BY_NUMBER),
         K::NodeWrite => node_then!(WRITE_BY_CALLBACK),
         K::TaskWrite => task_then!(WRITE_BY_CALLBACK),
         K::NodeQuestion => node_then!(QUESTION_BY_SEGMENT),
@@ -159,10 +161,12 @@ pub fn lookup(kind: K) -> Lookup {
         | K::JobTodos
         | K::HomeFeed
         | K::NodeTasks
-        | K::NodeCalls
+        | K::NodeAgentCalls
         | K::NodeWakes
         | K::NodeChecks
         | K::NodeCheckRequests
+        | K::NodeCalls
+        | K::TaskCalls
         | K::NodeBatches
         | K::TaskBatches
         | K::TaskChecks

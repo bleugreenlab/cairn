@@ -235,6 +235,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("issue_duplicate_resolutions", "issues").budget(64),
     evict("outbound_calls", Eviction::OutboundCalls).budget(64),
     evict("run_batch_payloads", Eviction::StaleBatchPayloads).budget(256),
+    evict("tool_calls", Eviction::ExpiredToolCalls).budget(512),
     evict("search_results", Eviction::SearchReads).budget(64),
     evict("js_cell_state", Eviction::IdleJsCellState).budget(256),
     evict("js_cell_state_owners", Eviction::IdleJsCellState).budget(4),
@@ -1103,6 +1104,7 @@ pub enum Eviction {
     OldMetricAlertEvents,
     ObjectGrantEvents,
     StaleBatchPayloads,
+    ExpiredToolCalls,
     SearchReads,
     IdleJsCellState,
     FilingLookups,
@@ -1120,7 +1122,7 @@ pub enum Eviction {
 }
 
 impl Eviction {
-    pub const ALL: [Eviction; 29] = [
+    pub const ALL: [Eviction; 30] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1140,6 +1142,7 @@ impl Eviction {
         Eviction::FilingLookups,
         Eviction::OutboundCalls,
         Eviction::StaleBatchPayloads,
+        Eviction::ExpiredToolCalls,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
@@ -1173,6 +1176,7 @@ impl Eviction {
             Eviction::FilingLookups => "filing_lookups",
             Eviction::OutboundCalls => "outbound_calls",
             Eviction::StaleBatchPayloads => "stale_batch_payloads",
+            Eviction::ExpiredToolCalls => "expired_tool_calls",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
@@ -1213,6 +1217,7 @@ impl Eviction {
             Eviction::FilingLookups => &["issue_filing_lookups"],
             Eviction::OutboundCalls => &["outbound_calls"],
             Eviction::StaleBatchPayloads => &["run_batch_payloads"],
+            Eviction::ExpiredToolCalls => &["tool_calls"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -1360,6 +1365,13 @@ impl Eviction {
                 "outbound_calls",
                 "SELECT id FROM outbound_calls WHERE created_at < ?1 ORDER BY created_at LIMIT ?2",
                 now - OUTBOUND_CALL_AGE_S,
+            )
+            .await?,
+            Eviction::ExpiredToolCalls => select_old_millisecond_rows(
+                db,
+                "tool_calls",
+                "SELECT rowid FROM tool_calls WHERE expires_ms < ?1 ORDER BY expires_ms LIMIT ?2",
+                now,
             )
             .await?,
             Eviction::StaleBatchPayloads => select_old_millisecond_rows(

@@ -576,6 +576,26 @@
       "uri": "cairn://p/cairn/design-review/calls"
     },
     {
+      "canonical": "cairn://p/cairn/design-review/calls/12",
+      "label": "cairn/design-review / 12",
+      "namedLabel": "cairn/design-review / 12",
+      "parse": "{\"kind\":\"node-call\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review\",\"call\":12}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"read\",\"uri\":\"cairn://p/cairn/design-review/calls/12\"}",
+      "uri": "cairn://p/cairn/design-review/calls/12"
+    },
+    {
+      "canonical": "cairn://p/cairn/design-review/agent-calls",
+      "label": "cairn/design-review / agent-calls",
+      "namedLabel": "cairn/design-review / agent-calls",
+      "parse": "{\"kind\":\"node-agent-calls\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review\"}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"read\",\"uri\":\"cairn://p/cairn/design-review/agent-calls\"}",
+      "uri": "cairn://p/cairn/design-review/agent-calls"
+    },
+    {
       "canonical": "cairn://p/cairn/design-review/batches",
       "label": "cairn/design-review / batches",
       "namedLabel": "cairn/design-review / batches",
@@ -1046,14 +1066,34 @@
       "uri": "cairn://p/cairn/design-review/task/probe/wakes"
     },
     {
+      "canonical": "cairn://p/cairn/design-review/task/probe/calls",
+      "label": "cairn/design-review / calls",
+      "namedLabel": "cairn/design-review / calls",
+      "parse": "{\"kind\":\"task-calls\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review\",\"task_name\":\"probe\"}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"read\",\"uri\":\"cairn://p/cairn/design-review/task/probe/calls\"}",
+      "uri": "cairn://p/cairn/design-review/task/probe/calls"
+    },
+    {
+      "canonical": "cairn://p/cairn/design-review/task/probe/calls/12",
+      "label": "cairn/design-review / 12",
+      "namedLabel": "cairn/design-review / 12",
+      "parse": "{\"kind\":\"task-call\",\"project\":\"cairn\",\"number\":0,\"exec_seq\":0,\"node_id\":\"design-review\",\"task_name\":\"probe\",\"call\":12}",
+      "parses": true,
+      "refusal": null,
+      "surface": "{\"surface\":\"read\",\"uri\":\"cairn://p/cairn/design-review/task/probe/calls/12\"}",
+      "uri": "cairn://p/cairn/design-review/task/probe/calls/12"
+    },
+    {
       "canonical": null,
       "label": null,
       "namedLabel": null,
       "parse": null,
       "parses": true,
-      "refusal": "A sub-agent task has no calls of its own: agent calls are spawned and owned by a node. Delegate from here with cairn:~/tasks, or return and let the node that owns you spawn the call at cairn://p/cairn/design-review/calls.",
+      "refusal": "A sub-agent task has no agent calls of its own: they are spawned and owned by a node. Delegate from here with cairn:~/tasks, or return and let the node that owns you spawn the call at cairn://p/cairn/design-review/agent-calls.",
       "surface": null,
-      "uri": "cairn://p/cairn/design-review/task/probe/calls"
+      "uri": "cairn://p/cairn/design-review/task/probe/agent-calls"
     },
     {
       "canonical": null,

@@ -519,20 +519,26 @@ fn handle_write_with_expected_hashes<'a>(
             // WHY: boxed before the scopes take it; each wrapper holds the
             // serving future by value, so an inline one is copied into every
             // wrapper's frame (see `cairn_platform::stack`).
-            replay::scope_write(replay::DELIVERY_INPUT.scope(
-                request.payload.clone(),
-                off_frame(|| async {
-                    let call = match replay::invoking_write_call(orch, request).await {
-                        Ok(call) => call,
-                        Err(unavailable) => {
-                            return refused_raw_delivery(&request.payload, &unavailable.message())
-                        }
-                    };
-                    // WHY: bound to a name, not `_`, or its teardown would end before settlement.
-                    let _registration = call.as_ref().map(|call| call.register_found(orch));
-                    serve_write(orch, request, expected_hashes).await
-                }),
-            )),
+            replay::scope_write(
+                replay::DELIVERY_INPUT.scope(
+                    crate::dispatch::replay::take()
+                        .map_or_else(|| request.payload.clone(), |replay| replay.sent),
+                    off_frame(|| async {
+                        let call = match replay::invoking_write_call(orch, request).await {
+                            Ok(call) => call,
+                            Err(unavailable) => {
+                                return refused_raw_delivery(
+                                    &request.payload,
+                                    &unavailable.message(),
+                                )
+                            }
+                        };
+                        // WHY: bound to a name, not `_`, or its teardown would end before settlement.
+                        let _registration = call.as_ref().map(|call| call.register_found(orch));
+                        serve_write(orch, request, expected_hashes).await
+                    }),
+                ),
+            ),
         )
         .await
     })
@@ -543,7 +549,7 @@ async fn serve_write(
     request: &McpCallbackRequest,
     expected_hashes: &[types::TargetHash],
 ) -> String {
-    let delivery_input = request.payload.clone();
+    let delivery_input = replay::DELIVERY_INPUT.with(Clone::clone);
     let NormalizedWrite {
         payload,
         adjustments,

@@ -8,6 +8,7 @@ use crate::runs::tool_use_correlation::answered_or_actively_owned_ids;
 use crate::transcripts::stream_store::{self, EventInsert};
 use cairn_common::ids;
 use cairn_core_base::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
+use cairn_db::storage::tool_calls::{self, StoredPayload, ToolCall};
 use cairn_session::agent_process::stream::{ToolUseInfo, TranscriptJson};
 use std::collections::{HashMap, HashSet};
 
@@ -412,6 +413,29 @@ pub(crate) fn lost_call_answer(
         }
         _ => answer_saying(loss, RESTART_OUTCOME_UNKNOWN, CallEffect::Unknown),
     }
+}
+
+pub(crate) fn resend_hint(call: &ToolCall, effect: CallEffect) -> Option<String> {
+    use cairn_db::storage::tool_calls::StoredPayload;
+    let from = format!("{}({{from:\"cairn:~/calls/{}\"", call.verb, call.number);
+    let is_cell = call.verb == "run"
+        && matches!(&call.payload, StoredPayload::Stored(sent) if sent.get("js").is_some());
+    if is_cell && effect != CallEffect::Landed {
+        return Some(format!(
+            "Once you have checked what it changed, `{from}, only:\"all\"}})` runs it again."
+        ));
+    }
+    Some(match (call.verb.as_str(), effect) {
+        (_, CallEffect::Landed) => return None,
+        (_, CallEffect::None) => format!("Re-send it whole with `{from}}})`."),
+        ("write", CallEffect::Partial) => format!(
+            "Send only the items that did not take effect with `{from}, only:\"failed\"}})`."
+        ),
+        ("write", _) => {
+            format!("Once you have checked, `{from}, only:\"all\"}})` sends all of it again.")
+        }
+        _ => format!("Once you have checked, `{from}}})` sends it again."),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -938,10 +962,17 @@ async fn lost_call_results(
                 })
                 .count()
                 > 1;
+        let recorded = tool_calls::by_tool_use(db, run_id, &tool.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let expanded = recorded.as_ref().and_then(|call| match &call.payload {
+            StoredPayload::Stored(payload) if tool.input.get("from").is_some() => Some(payload),
+            _ => None,
+        });
         let mut answer = lost_call_answer(
             loss,
             &tool.name,
-            &tool.input,
+            expanded.unwrap_or(&tool.input),
             ledger.as_ref(),
             has_identical_open_twin,
         );
@@ -962,6 +993,12 @@ async fn lost_call_results(
                     answer.effect = CallEffect::None;
                 }
             }
+        }
+        if let Some(hint) = recorded
+            .as_ref()
+            .and_then(|call| resend_hint(call, answer.effect))
+        {
+            answer.text.push_str(&format!("\n\n{hint}"));
         }
         results.push(PendingToolResult {
             tool_use_id: tool.id.clone(),
@@ -1155,6 +1192,23 @@ pub(crate) fn settle_unanswered_calls_unpublished(
                 "insert",
             ));
         }
+        run_db_blocking({
+            let owning = owning.clone();
+            let (run_id, tool_use_id) = (run_id.to_string(), pending_result.tool_use_id.clone());
+            let text = pending_result.result.clone();
+            let had_no_effect = pending_result.effect == Some(CallEffect::None);
+            move || async move {
+                crate::callback::calls::settle_interrupted(
+                    &owning,
+                    &run_id,
+                    &tool_use_id,
+                    &text,
+                    had_no_effect,
+                )
+                .await;
+                Ok::<_, String>(())
+            }
+        })?;
         if let Some(report) = pending_result.seal_report {
             let local = orch.db.local.clone();
             let (run_id, tool_use_id) = (run_id.to_string(), pending_result.tool_use_id);

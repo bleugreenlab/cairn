@@ -15,12 +15,12 @@ use super::node::{
     parse_artifact_format, ArtifactCoordinates,
 };
 use super::node::{
-    read_job_todos, read_job_write, read_node, read_node_artifact, read_node_batches,
-    read_node_calls, read_node_chat, read_node_chat_event, read_node_chat_raw, read_node_chat_turn,
-    read_node_checks, read_node_permission, read_node_permissions, read_node_tasks,
-    read_node_wakes, read_question, read_questions, read_task, read_task_artifact, read_task_chat,
-    read_task_chat_event, read_task_chat_raw, read_task_chat_turn, read_task_checks,
-    read_task_permission, read_task_permissions,
+    read_job_todos, read_job_write, read_node, read_node_agent_calls, read_node_artifact,
+    read_node_batches, read_node_chat, read_node_chat_event, read_node_chat_raw,
+    read_node_chat_turn, read_node_checks, read_node_permission, read_node_permissions,
+    read_node_tasks, read_node_wakes, read_question, read_questions, read_task, read_task_artifact,
+    read_task_chat, read_task_chat_event, read_task_chat_raw, read_task_chat_turn,
+    read_task_checks, read_task_permission, read_task_permissions,
 };
 use super::progress::read_node_progress;
 use super::rebase::read_node_rebase;
@@ -3593,16 +3593,16 @@ async fn render_resource_body(
                 .await
             }
         }).await?,
-        CairnResource::NodeCalls {
+        CairnResource::NodeAgentCalls {
             project,
             number,
             exec_seq,
             node_id,
         } => off_frame(|| async move {
-            if let Some(error) = reject_query_params("node calls", &params) {
+            if let Some(error) = reject_query_params("node agent calls", &params) {
                 Err(error)
             } else {
-                read_node_calls(
+                read_node_agent_calls(
                     db,
                     &project,
                     number,
@@ -3753,6 +3753,58 @@ async fn render_resource_body(
                     Some(&request_id),
                 )
                 .await
+            }
+        }).await?,
+        CairnResource::NodeCalls {
+            project,
+            number,
+            exec_seq,
+            node_id,
+        } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("node calls", &params) {
+                Err(error)
+            } else {
+                crate::calls::read(db, &project, number, exec_seq, &node_id, None, None).await
+            }
+        }).await?,
+        CairnResource::NodeCall {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            call,
+        } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("node call", &params) {
+                Err(error)
+            } else {
+                crate::calls::read(db, &project, number, exec_seq, &node_id, None, Some(call)).await
+            }
+        }).await?,
+        CairnResource::TaskCalls {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name,
+        } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("task calls", &params) {
+                Err(error)
+            } else {
+                crate::calls::read(db, &project, number, exec_seq, &node_id, Some(&task_name), None).await
+            }
+        }).await?,
+        CairnResource::TaskCall {
+            project,
+            number,
+            exec_seq,
+            node_id,
+            task_name,
+            call,
+        } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("task call", &params) {
+                Err(error)
+            } else {
+                crate::calls::read(db, &project, number, exec_seq, &node_id, Some(&task_name), Some(call)).await
             }
         }).await?,
         CairnResource::NodeWrite {

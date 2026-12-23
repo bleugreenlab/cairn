@@ -33,7 +33,7 @@ fn cairn_executor_name(segment: &str) -> Option<String> {
     crate::normalize_executor_name(segment)
 }
 
-fn parse_positive_i32(value: &str) -> Option<i32> {
+pub(crate) fn parse_positive_i32(value: &str) -> Option<i32> {
     value.parse::<i32>().ok().filter(|value| *value > 0)
 }
 
@@ -1019,8 +1019,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 task_name: None,
             })
         }
-        [PROJECT_SCOPE, project, number, exec_seq, node_id, "calls"] => {
-            Some(CairnResource::NodeCalls {
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "agent-calls"] => {
+            Some(CairnResource::NodeAgentCalls {
                 project: canonical_project(project),
                 number: parse_positive_i32(number)?,
                 exec_seq: parse_positive_i32(exec_seq)?,
@@ -1078,6 +1078,23 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 exec_seq: parse_positive_i32(exec_seq)?,
                 node_id: (*node_id).to_string(),
                 request_id: (*request_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "calls"] => {
+            Some(CairnResource::NodeCalls {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "calls", call] => {
+            Some(CairnResource::NodeCall {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                call: parse_positive_i32(call)?,
             })
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "writes", write_id]
@@ -1395,6 +1412,25 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 node_id: (*node_id).to_string(),
                 task_name: (*task_name).to_string(),
                 request_id: (*request_id).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "calls"] => {
+            Some(CairnResource::TaskCalls {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                task_name: (*task_name).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "calls", call] => {
+            Some(CairnResource::TaskCall {
+                project: canonical_project(project),
+                number: parse_positive_i32(number)?,
+                exec_seq: parse_positive_i32(exec_seq)?,
+                node_id: (*node_id).to_string(),
+                task_name: (*task_name).to_string(),
+                call: parse_positive_i32(call)?,
             })
         }
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, "writes", write_id]

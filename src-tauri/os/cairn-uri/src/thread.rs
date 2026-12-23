@@ -145,6 +145,11 @@ fn decode_db_segment(kind: &str, value: &str) -> Result<String, String> {
         .map_err(|error| format!("Invalid thread database {kind} segment '{value}': {error}"))
 }
 
+fn call_number(segment: &str) -> Result<i32, String> {
+    crate::parse::parse_positive_i32(segment)
+        .ok_or_else(|| format!("`calls/{segment}` names no call: a call is addressed by its number, such as `calls/12`"))
+}
+
 pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResource, String> {
     if let Some(refusal) = retired_surface(&resource) {
         return Err(refusal);
@@ -326,7 +331,7 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
         ["tasks"] => at_thread!(NodeTasks, task_name: None),
         ["checks"] => at_thread!(NodeChecks),
         ["checks", "requests"] => at_thread!(NodeCheckRequests),
-        ["calls"] => at_thread!(NodeCalls),
+        ["agent-calls"] => at_thread!(NodeAgentCalls),
         ["batches"] => at_thread!(NodeBatches),
         ["batches", request_id, "items", item, "output"] => at_thread!(
             output NodeBatchItem,
@@ -334,6 +339,8 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             item: crate::parse::parse_item_index(item).ok_or_else(|| format!("Invalid batch item index: {item}"))?,
         ),
         ["batches", request_id] => at_thread!(NodeBatch, request_id: (*request_id).to_string()),
+        ["calls"] => at_thread!(NodeCalls),
+        ["calls", call] => at_thread!(NodeCall, call: call_number(call)?),
         ["writes", write_id] if crate::is_valid_write_id(write_id) => {
             at_thread!(NodeWrite, write_id: (*write_id).to_string())
         }
@@ -409,6 +416,12 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             TaskBatch,
             task_name: (*task).to_string(),
             request_id: (*request_id).to_string(),
+        ),
+        ["task", task, "calls"] => at_thread!(TaskCalls, task_name: (*task).to_string()),
+        ["task", task, "calls", call] => at_thread!(
+            TaskCall,
+            task_name: (*task).to_string(),
+            call: call_number(call)?,
         ),
         ["task", task, "writes", write_id] if crate::is_valid_write_id(write_id) => at_thread!(
             TaskWrite,
@@ -488,8 +501,9 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             name: Some((*artifact).to_string()),
         ),
 
-        ["terminal" | "batches", _, _, ..] | ["task", _, "terminal" | "batches", _, _, ..] => {
-            return Err("Unknown terminal or batch resource".to_string());
+        ["terminal" | "batches" | "calls", _, _, ..]
+        | ["task", _, "terminal" | "batches" | "calls", _, _, ..] => {
+            return Err("Unknown terminal, batch or call resource".to_string());
         }
         _ => {
             return Ok(CairnResource::Thread {

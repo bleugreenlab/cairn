@@ -146,6 +146,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::HomeFeed
         | ResourceKind::NodeTasks
         | ResourceKind::NodeCheckRequests
+        | ResourceKind::NodeCalls
+        | ResourceKind::TaskCalls
         | ResourceKind::NodeBatches
         | ResourceKind::TaskBatches
         | ResourceKind::TaskCheckRequests
@@ -192,7 +194,7 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::IssuePreview
         | ResourceKind::NodePreview
         | ResourceKind::NodeProgress
-        | ResourceKind::NodeCalls
+        | ResourceKind::NodeAgentCalls
         | ResourceKind::NodeWakes
         | ResourceKind::NodeChecks
         | ResourceKind::TaskChecks
@@ -320,6 +322,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::TaskTerminal
         | ResourceKind::TaskBrowser
         | ResourceKind::TaskBrowserNetworkRequest
+        | ResourceKind::NodeCall
+        | ResourceKind::TaskCall
         | ResourceKind::NodeBatch
         | ResourceKind::TaskBatch
         | ResourceKind::NodePageLog

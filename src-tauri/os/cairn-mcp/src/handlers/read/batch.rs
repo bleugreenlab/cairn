@@ -44,7 +44,7 @@ pub async fn read_batch(
         Err(error) => return error,
     };
     if payload.paths.is_empty() {
-        return "read_batch requires a non-empty `paths` array.".to_string();
+        return "read requires a non-empty `paths` array, `js`, or `from`.".to_string();
     }
 
     let options = ReadOptions {

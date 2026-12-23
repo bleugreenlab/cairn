@@ -2463,7 +2463,7 @@ async fn record_parallel_resource_result(db: &LocalDb, sequence: i64, id: &str, 
     db.execute(
         "INSERT INTO events(id,run_id,session_id,turn_id,sequence,timestamp,event_type,data,created_at)
          VALUES (?1,'run-change','session-change','turn-change',?2,1,'tool_result',?3,1)",
-        params![format!("{id}-result"),sequence,json!({"toolUseId":id,"toolResult":result}).to_string()]
+        params![format!("{id}-result"),sequence,json!({"toolUseId":id,"toolResult":format!("{result}\n\nCall cairn:~/calls/{sequence}.")}).to_string()]
     ).await.unwrap();
 }
 

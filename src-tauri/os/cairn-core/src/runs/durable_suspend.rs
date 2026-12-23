@@ -2177,6 +2177,18 @@ async fn resolve_inner(
         None => answer.is_error,
     };
 
+    let line =
+        crate::callback::calls::settle_resumed(db, &r.run_id, &r.tool_use_id, result, is_error)
+            .await;
+    let with_call = match &r.condition {
+        Condition::RunBatch { .. }
+        | Condition::McpContinuation { .. }
+        | Condition::OperatorRequest { .. }
+        | Condition::ArtifactGate { .. } => line.map(|line| format!("{result}\n\n{line}")),
+        _ => None,
+    };
+    let result = with_call.as_deref().unwrap_or(result);
+
     store_result_once(orch, db, r, Answer::new(result, is_error)).await?;
 
     if let Condition::RunBatch { .. } = &r.condition {

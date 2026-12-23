@@ -153,6 +153,7 @@ pub fn read_segment_tokens(
     meter: &dyn TokenMeter,
 ) -> Vec<ReadSegmentTokens> {
     let output = extract_output(result_body);
+    let output = cairn_common::run_contract::without_call_line(&output);
     let whole = || {
         vec![ReadSegmentTokens {
             target: expected.first().cloned().unwrap_or_default(),
@@ -231,6 +232,23 @@ mod tests {
             &crate::token_meters::O200K_TOKEN_METER,
         );
         assert!(segs[0].tokens >= whole[0].tokens);
+    }
+
+    #[test]
+    fn the_call_line_is_charged_to_no_target() {
+        let body = "=== file:a.rs ===\nbody";
+        let count = |body: &str| {
+            read_segment_tokens(
+                body,
+                &["file:a.rs".into()],
+                &crate::token_meters::O200K_TOKEN_METER,
+            )[0]
+            .tokens
+        };
+        assert_eq!(
+            count(&format!("{body}\n\nCall cairn:~/calls/12.")),
+            count(body)
+        );
     }
 
     #[test]

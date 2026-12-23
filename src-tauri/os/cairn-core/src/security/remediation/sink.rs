@@ -75,6 +75,7 @@ pub enum SinkKind {
     Embedding,
     CheckResultCache,
     RunBatchPayload,
+    ToolCallPayload,
     TeamReplica,
     ExternalCopy,
 }
@@ -95,6 +96,7 @@ pub const ALL_SINKS: &[SinkKind] = &[
     SinkKind::Embedding,
     SinkKind::CheckResultCache,
     SinkKind::RunBatchPayload,
+    SinkKind::ToolCallPayload,
     SinkKind::TeamReplica,
     SinkKind::ExternalCopy,
 ];
@@ -117,6 +119,7 @@ impl SinkKind {
             Self::Embedding => "embedding",
             Self::CheckResultCache => "check_result_cache",
             Self::RunBatchPayload => cairn_db::storage::quarantine::RUN_BATCH_PAYLOAD_SINK,
+            Self::ToolCallPayload => cairn_db::storage::quarantine::TOOL_CALL_PAYLOAD_SINK,
             Self::TeamReplica => "team_replica",
             Self::ExternalCopy => "external_copy",
         }
@@ -139,6 +142,7 @@ impl SinkKind {
             Self::Embedding => "embeddings",
             Self::CheckResultCache => "check result cache",
             Self::RunBatchPayload => "stored run batch payloads",
+            Self::ToolCallPayload => "recorded tool calls",
             Self::TeamReplica => "team replica rows",
             Self::ExternalCopy => "copies off this machine",
         }
@@ -158,7 +162,8 @@ impl SinkKind {
             | Self::ArchivalBlob
             | Self::TeamReplica
             | Self::ExternalCopy
-            | Self::RunBatchPayload => RecordClass::Source,
+            | Self::RunBatchPayload
+            | Self::ToolCallPayload => RecordClass::Source,
 
             Self::SearchIndex | Self::Embedding => RecordClass::Derived,
 
@@ -182,7 +187,8 @@ impl SinkKind {
             | Self::SearchIndex
             | Self::Embedding
             | Self::CheckResultCache
-            | Self::RunBatchPayload => Reach::Automatic,
+            | Self::RunBatchPayload
+            | Self::ToolCallPayload => Reach::Automatic,
 
             Self::TeamReplica => Reach::Manual(
                 "A team replica is another machine's database. The quarantine table is \
@@ -207,7 +213,8 @@ impl SinkKind {
             Self::TranscriptEvent
             | Self::ArchivalBlob
             | Self::HistoryPack
-            | Self::RunBatchPayload => Gate::Withholds,
+            | Self::RunBatchPayload
+            | Self::ToolCallPayload => Gate::Withholds,
 
             Self::Artifact | Self::Message | Self::IssueBody | Self::ReplExchange => Gate::Reports(
                 "This store is read from many call sites rather than one funnel, so there \
@@ -273,6 +280,7 @@ mod tests {
                 cairn_db::storage::quarantine::ARCHIVAL_BLOB_SINK,
                 cairn_db::storage::quarantine::HISTORY_PACK_SINK,
                 cairn_db::storage::quarantine::RUN_BATCH_PAYLOAD_SINK,
+                cairn_db::storage::quarantine::TOOL_CALL_PAYLOAD_SINK,
             ],
             "a sink claims to withhold records without a read gate that honours it"
         );

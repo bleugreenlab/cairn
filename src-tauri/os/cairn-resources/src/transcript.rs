@@ -740,6 +740,7 @@ fn collect_results(events: &[EventRow]) -> HashMap<String, ToolOutcome> {
             .get("toolResult")
             .map(json_value_to_display)
             .unwrap_or_default();
+        let content = cairn_common::run_contract::without_call_line(&content).into_owned();
         let synthetic = data.pointer("/raw/synthetic").and_then(|v| v.as_bool()) == Some(true);
         if synthetic && real.contains(&id) {
             continue;
@@ -831,7 +832,10 @@ fn write_rows(call: &ToolCall, ctx: &RowContext) -> Vec<DigestRow> {
     let result = call.outcome.as_ref();
     let inline_diffs = ctx.inline_diffs;
     let is_error = result.map(|r| r.is_error).unwrap_or(false);
-    let report = result.and_then(|r| serde_json::from_str::<serde_json::Value>(&r.content).ok());
+    let report = result.and_then(|r| {
+        let mut content = serde_json::Deserializer::from_str(&r.content);
+        <serde_json::Value as serde::Deserialize>::deserialize(&mut content).ok()
+    });
 
     let applied: HashMap<u64, (String, String)> = report
         .as_ref()
@@ -1836,6 +1840,41 @@ mod tests {
         let lost = run_rows(&call("This run's outcome is unknown: lost."), &ctx);
         let errors: Vec<bool> = lost.iter().map(|row| row.error).collect();
         assert_eq!(errors, [true, false, false]);
+    }
+
+    #[test]
+    fn a_recorded_write_keeps_its_commit_in_the_digest() {
+        let event = EventRow {
+            run_id: "r".into(),
+            sequence: 1,
+            event_type: "tool_result".into(),
+            data: serde_json::json!({
+                "toolUseId": "t",
+                "toolResult": "{\"applied\":[],\"commit\":{\"sha\":\"0123456789abcdef\"}}\n\nChecks: \u{2713} lint\n\nCall cairn:~/calls/12.",
+            })
+            .to_string(),
+            turn_id: None,
+            created_at: 1,
+        };
+        let outcome = collect_results(&[event]).remove("t").unwrap();
+        assert!(outcome.content.ends_with("lint"), "{}", outcome.content);
+        let call = ToolCall {
+            id: "t".into(),
+            name: "write".into(),
+            input: serde_json::json!({}),
+            outcome: Some(outcome),
+        };
+        let rows = write_rows(
+            &call,
+            &RowContext {
+                inline_diffs: false,
+            },
+        );
+        assert!(rows[0]
+            .trailer
+            .as_deref()
+            .unwrap()
+            .starts_with("[committed 0123456"));
     }
 
     #[test]

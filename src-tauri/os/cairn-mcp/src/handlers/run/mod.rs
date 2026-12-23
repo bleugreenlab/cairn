@@ -55,7 +55,6 @@ use cairn_core::internal::runs::batches::output;
 mod process;
 mod read_equivalent;
 mod redact;
-mod rerun;
 mod resolve;
 mod tools;
 use cairn_core::internal::runs::batches::process_env::placed_process_env;
@@ -71,6 +70,7 @@ pub(crate) use machine_route::{
     takes_named_call as machine_service_takes_named_call,
 };
 pub(crate) use redact::redact_command;
+pub(crate) use tools::authorize_replay;
 use types::RunPayload;
 
 use cairn_core::internal::callback::answer_timeline::{self, AnswerOutcome};
@@ -1663,7 +1663,7 @@ pub async fn handle_run(orch: &Orchestrator, request: &McpCallbackRequest) -> St
     )
 }
 
-fn is_suspension_marker(text: &str) -> bool {
+pub(crate) fn is_suspension_marker(text: &str) -> bool {
     text == RUN_BATCH_SUSPENDED_MARKER
         || text == RUN_ITEM_SUSPENDED_MARKER
         || text.starts_with(crate::handlers::owned_wait::WAIT_SUSPENDED_MARKER)
@@ -1682,7 +1682,7 @@ fn with_batch_line(reply: String, handle: Option<&cairn_common::read::BatchHandl
     }
 }
 
-fn normalize_run_payload(
+pub(crate) fn normalize_run_payload(
     orch: &Orchestrator,
     raw: &serde_json::Value,
 ) -> Result<(serde_json::Value, Vec<cairn_common::adjustment::Adjustment>), String> {
@@ -1763,6 +1763,153 @@ async fn run_handler_refuses_pins_before_dispatching_progressless_items() {
     }
 }
 
+// WHY: judged over the whole call before anything runs, so one malformed item never leaves its
+// siblings run; `resolve_run_item` enforces the same rules for each item.
+fn refuse_malformed_items(payload: &RunPayload) -> Result<(), String> {
+    for (i, item) in payload.commands.iter().enumerate() {
+        if item.wait_for.is_some() {
+            continue;
+        }
+        if item.repl.is_some() {
+            if item.command.is_some() || item.target.is_some() {
+                return Err(format!(
+                    "commands[{i}] has `repl` with `command` or `target`; a REPL send takes inline `code` only"
+                ));
+            }
+            if item.code.is_none() {
+                return Err(format!(
+                    "commands[{i}] has `repl` but no `code`; a REPL send evaluates inline `code`"
+                ));
+            }
+            if item.interpreter.is_none() {
+                return Err(format!(
+                    "commands[{i}] has `repl` but no `interpreter`; set it to the REPL's language (python)"
+                ));
+            }
+        }
+        let present: Vec<&str> = [
+            item.command.as_deref().map(|_| "command"),
+            item.target.as_deref().map(|_| "target"),
+            item.code.as_deref().map(|_| "code"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        match present.as_slice() {
+            [] => {
+                return Err(format!(
+                    "commands[{i}] has none of `command`, `target`, or `code`; provide exactly one"
+                ))
+            }
+            [first, second, ..] => {
+                return Err(format!(
+                    "commands[{i}] has both `{first}` and `{second}`; provide exactly one of `command`, `target`, or `code`"
+                ))
+            }
+            _ => {}
+        }
+        if item.code.is_some() && item.interpreter.is_none() {
+            return Err(format!(
+                "commands[{i}] has `code` but no `interpreter`; set `interpreter` to one of: typescript (ts), javascript (js), python (py)"
+            ));
+        }
+        if item.interpreter.is_some() && item.code.is_none() {
+            return Err(format!(
+                "commands[{i}] has `interpreter` but no `code`; `interpreter` is only valid with inline `code`"
+            ));
+        }
+        if item.code.is_some() && item.payload.is_some() {
+            return Err(format!(
+                "commands[{i}] has both `code` and `payload`; inline code takes no payload"
+            ));
+        }
+    }
+    match &payload.executor {
+        Some(executor) if executor.name.is_some() && executor.os.is_some() => Err(
+            "`executor` states `name` or `os`, never both: naming a machine already settles its platform. Usually omit `executor` and let Cairn place the batch".into(),
+        ),
+        Some(executor) if executor.is_empty() => Err(
+            "`executor` must state at least one of `os`, `requiredToolchains`, or `name`; omit `executor` entirely to let Cairn place the batch".into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_wait_is_alone_in_its_call() {
+    use serde_json::json;
+    let wait = json!({"waitFor": {"duration": "3m"}});
+    let judged = |call: serde_json::Value| {
+        let payload: RunPayload = serde_json::from_value(call).unwrap();
+        refuse_malformed_items(&payload).unwrap();
+        wait_item(&payload).unwrap().map(drop)
+    };
+    assert!(judged(json!({"commands": [wait]})).is_ok());
+    for (call, said) in [
+        (
+            json!({"commands": [wait, {"command": "true"}]}),
+            "only item",
+        ),
+        (json!({"commands": [wait], "branch": "main"}), "branch"),
+        (json!({"commands": [wait], "commit_msg": "m"}), "commit_msg"),
+        (
+            json!({"commands": [wait], "sequential": true}),
+            "sequential",
+        ),
+    ] {
+        assert!(judged(call).unwrap_err().contains(said), "{said}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn one_malformed_item_refuses_the_whole_call_by_location() {
+    use serde_json::json;
+    for (item, said) in [
+        (
+            json!({"command": "a", "target": "b"}),
+            "both `command` and `target`",
+        ),
+        (json!({"description": "nothing"}), "none of `command`"),
+        (json!({"code": "1"}), "no `interpreter`"),
+        (
+            json!({"command": "a", "interpreter": "python"}),
+            "no `code`",
+        ),
+        (
+            json!({"code": "1", "interpreter": "python", "payload": {}}),
+            "both `code` and `payload`",
+        ),
+        (
+            json!({"repl": "r", "command": "a"}),
+            "`repl` with `command`",
+        ),
+        (
+            json!({"repl": "r", "code": "1"}),
+            "`repl` but no `interpreter`",
+        ),
+    ] {
+        let payload =
+            serde_json::from_value(json!({"commands": [{"command": "true"}, item]})).unwrap();
+        let refusal = refuse_malformed_items(&payload).unwrap_err();
+        assert!(
+            refusal.starts_with("commands[1]") && refusal.contains(said),
+            "{refusal}"
+        );
+    }
+    for (executor, said) in [
+        (json!({"name": "m", "os": "linux"}), "never both"),
+        (json!({}), "at least one"),
+    ] {
+        let payload = serde_json::from_value(
+            json!({"commands": [{"command": "true"}], "executor": executor}),
+        )
+        .unwrap();
+        assert!(refuse_malformed_items(&payload).unwrap_err().contains(said));
+    }
+}
+
 fn wait_item(payload: &RunPayload) -> Option<Result<&types::WaitFor, &'static str>> {
     let item = payload
         .commands
@@ -1816,11 +1963,6 @@ pub enum InlineChildRun {
 }
 
 fn inline_child_refusal(payload: &RunPayload) -> Option<&'static str> {
-    if payload.from.is_some() || !payload.patch.is_empty() {
-        return Some(
-            "Re-running a recorded batch (`from`) cannot be done inside a JavaScript cell. Call `run({from})` at top level.",
-        );
-    }
     if crate::handlers::workflows::detect_workflow_target(&payload.commands).is_some() {
         return Some(
             "A workflow target starts a workflow node and suspends its caller until the workflow finishes, which a JavaScript cell cannot do. Call it as a top-level `run` item.",
@@ -1842,6 +1984,11 @@ pub async fn handle_inline_child_run(
     };
     let mut normalized = child.clone();
     normalized.payload = payload;
+    if normalized.payload.get("from").is_some() {
+        return InlineChildRun::Refused(
+            "A recorded call (`from`) cannot be sent again inside a JavaScript cell. Call `run({from})` at top level.".into(),
+        );
+    }
     let parsed: RunPayload = match super::parse_payload(&normalized) {
         Ok(parsed) => parsed,
         Err(error) => return InlineChildRun::Refused(error),
@@ -2113,24 +2260,38 @@ async fn handle_normalized_run(
     nested: Option<&NestedCall>,
 ) -> String {
     let arrival = tokio::time::Instant::now();
-    let payload: RunPayload = match super::parse_payload(request) {
+    let mut payload: RunPayload = match super::parse_payload(request) {
         Ok(payload) => payload,
         Err(error) => return run_input_refusal(error),
     };
-    let rerun::Expanded {
-        mut payload,
-        rerun,
-        adjustments: expansion,
-    } = match rerun::expand(orch, request, payload).await {
-        Ok(expanded) => expanded,
-        Err(refusal) => return run_input_refusal(refusal),
+    if let Err(error) = refuse_malformed_items(&payload) {
+        return run_input_refusal(error);
+    }
+    let (mut rerun, recorded_call) = match nested {
+        Some(_) => (None, None),
+        None => (
+            crate::dispatch::replay::take(),
+            cairn_core::internal::callback::calls::current(),
+        ),
     };
-    adjustments.extend(expansion);
+    if let Some(rerun) = &mut rerun {
+        adjustments.append(&mut rerun.adjustments);
+        for (item, snapshot) in payload.commands.iter_mut().zip(rerun.snapshots.drain(..)) {
+            item.scoped_tool = snapshot;
+        }
+    }
     if let Err(error) =
         tools::expand(orch, request, &mut payload, rerun.is_some(), adjustments).await
     {
         return run_input_refusal(error);
     }
+    // WHY: the transcript holds the call as the agent sent it, so everything that finds the
+    // call there, or tells it from its source, compares that form.
+    let as_sent = rerun.as_ref().map(|rerun| McpCallbackRequest {
+        payload: rerun.sent.clone(),
+        ..request.clone()
+    });
+    let request = as_sent.as_ref().unwrap_or(request);
     if payload
         .commands
         .iter()
@@ -2330,7 +2491,7 @@ async fn handle_normalized_run(
                 &input,
                 rerun
                     .as_ref()
-                    .map(|rerun| (rerun.source_request_id.as_str(), rerun.patches.as_slice())),
+                    .map(|rerun| (rerun.source_batch.as_deref(), rerun.patches.as_slice())),
             ),
         )
         .await;
@@ -2338,9 +2499,12 @@ async fn handle_normalized_run(
         let _ = nested.handle.set(control.handle());
     }
     if control.ledger.number().is_some() {
+        if let Some(call) = &recorded_call {
+            call.link_batch(&control.request_id).await;
+        }
         *line = Some(cairn_common::read::BatchHandle {
             uri: control.handle(),
-            rerun_of: rerun.as_ref().map(|rerun| rerun.source_handle.clone()),
+            rerun_of: rerun.as_ref().map(|rerun| rerun.source_uri.clone()),
             patches: rerun.as_ref().map_or(0, |rerun| rerun.patches.len()),
         });
     }
@@ -2394,6 +2558,9 @@ async fn handle_normalized_run(
             );
         }
         let mut answer = BatchAnswer::from_envelope(envelope);
+        if let Some(call) = &recorded_call {
+            call.settle_from(&answer.envelope).await;
+        }
         // WHY: durable delivery bypasses `handle_run`'s wrapper, so this path applies the notes and
         // the handle line.
         if !answer.item_suspended {
@@ -4801,21 +4968,15 @@ fn is_this_batchs_call(
 
 fn batch_identity(input: &serde_json::Value) -> Option<serde_json::Value> {
     let (normalized, _) = cairn_common::run_grammar::normalize_run_input(input).ok()?;
-    let explicit_no_grants = normalized
-        .get("grants")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(Vec::is_empty);
-    let payload = serde_json::from_value::<RunPayload>(normalized).ok()?;
-    let rerun = payload.from.is_some();
-    let mut identity = serde_json::to_value(payload).ok()?;
-    // WHY: a re-run's explicit `grants: []` clears inherited grants, but the parsed payload
-    // serializes it as no key at all.
-    if rerun && explicit_no_grants {
-        if let Some(fields) = identity.as_object_mut() {
-            fields.insert("grants".into(), serde_json::json!([]));
-        }
+    if normalized.get("from").is_some() {
+        let mut identity = normalized;
+        identity
+            .as_object_mut()?
+            .remove(cairn_common::protocol::CALLBACK_ORIGIN_KEY);
+        return Some(identity);
     }
-    Some(identity)
+    let payload = serde_json::from_value::<RunPayload>(normalized).ok()?;
+    serde_json::to_value(payload).ok()
 }
 
 const BATCH_LABEL_MAX_CHARS: usize = 60;

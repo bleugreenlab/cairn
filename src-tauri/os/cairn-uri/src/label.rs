@@ -642,12 +642,12 @@ impl CairnResource {
                 Job::maybe_task(project, *number, *exec_seq, node_id, task_name),
                 Some("tasks".to_string()),
             ),
-            Self::NodeCalls {
+            Self::NodeAgentCalls {
                 project,
                 number,
                 exec_seq,
                 node_id,
-            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "calls"),
+            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "agent calls"),
             Self::NodeWakes {
                 project,
                 number,
@@ -689,6 +689,23 @@ impl CairnResource {
                 ctx,
                 Job::node(project, *number, *exec_seq, node_id),
                 Some(format!("batch {}", handle_label(request_id))),
+            ),
+            Self::NodeCalls {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => self.node_leaf(ctx, project, *number, *exec_seq, node_id, "calls"),
+            Self::NodeCall {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                call,
+            } => self.job(
+                ctx,
+                Job::node(project, *number, *exec_seq, node_id),
+                Some(format!("call {call}")),
             ),
             Self::NodeWrite {
                 project,
@@ -922,6 +939,29 @@ impl CairnResource {
                 ctx,
                 Job::task(project, *number, *exec_seq, node_id, task_name),
                 Some(format!("batch {}", handle_label(request_id))),
+            ),
+            Self::TaskCalls {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => self.job(
+                ctx,
+                Job::task(project, *number, *exec_seq, node_id, task_name),
+                Some("calls".to_string()),
+            ),
+            Self::TaskCall {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                call,
+            } => self.job(
+                ctx,
+                Job::task(project, *number, *exec_seq, node_id, task_name),
+                Some(format!("call {call}")),
             ),
             Self::TaskWrite {
                 project,

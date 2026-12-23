@@ -625,6 +625,13 @@ pub(crate) fn change_identity(
     home_uri: &str,
 ) -> Option<serde_json::Value> {
     let mut input = input.clone();
+    if input.get("from").is_some() {
+        cairn_common::protocol::strip_client_injected_arguments(&mut input);
+        if let Some(fields) = input.as_object_mut() {
+            fields.remove(cairn_common::protocol::CALLBACK_ORIGIN_KEY);
+        }
+        return Some(input);
+    }
     cairn_common::change_validation::normalize_change_value(&mut input);
     let mut payload = serde_json::from_value::<ChangePayload>(input).ok()?;
     for item in &mut payload.changes {

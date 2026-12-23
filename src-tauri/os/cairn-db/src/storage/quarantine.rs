@@ -12,6 +12,8 @@ pub const HISTORY_PACK_SINK: &str = "history_pack";
 
 pub const RUN_BATCH_PAYLOAD_SINK: &str = "run_batch_payload";
 
+pub const TOOL_CALL_PAYLOAD_SINK: &str = "tool_call_payload";
+
 pub const WITHHELD_PREFIX: &str = "content withheld: quarantined by disclosure incident";
 
 pub fn withheld_notice(incident_id: &str) -> String {

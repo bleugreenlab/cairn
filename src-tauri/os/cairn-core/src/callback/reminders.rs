@@ -4,6 +4,7 @@ use super::types::McpCallbackRequest;
 
 pub struct FinalDelivery {
     limit: usize,
+    reserved: usize,
     request: McpCallbackRequest,
     reminders: tokio::sync::Mutex<Option<Vec<String>>>,
     framing: std::sync::atomic::AtomicUsize,
@@ -30,10 +31,16 @@ impl FinalDelivery {
     pub fn new(limit: usize, request: McpCallbackRequest) -> Self {
         Self {
             limit,
+            reserved: 0,
             request,
             reminders: tokio::sync::Mutex::new(None),
             framing: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    pub fn reserving(mut self, bytes: usize) -> Self {
+        self.reserved = bytes;
+        self
     }
 
     pub async fn claim(
@@ -50,7 +57,10 @@ impl FinalDelivery {
         }
         if slot.is_none() {
             let mut budget = ReminderBudget {
-                available: self.limit.saturating_sub(structure_bytes),
+                available: self
+                    .limit
+                    .saturating_sub(self.reserved)
+                    .saturating_sub(structure_bytes),
                 limit: self.limit,
                 inline_ceiling: self.limit,
             };
@@ -67,7 +77,7 @@ impl FinalDelivery {
                 reminders.push(nudge);
             }
             self.framing.store(
-                cairn_common::delivery::reminder_framing_bytes(&reminders),
+                self.reserved + cairn_common::delivery::reminder_framing_bytes(&reminders),
                 Ordering::Release,
             );
             *slot = Some(reminders);

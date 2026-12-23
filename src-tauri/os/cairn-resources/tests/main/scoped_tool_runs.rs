@@ -68,7 +68,7 @@ async fn scoped_tool_arguments_are_inert_through_public_and_js_runs_and_replay()
         let req = request(&cwd, Some(run_id), payload);
         let orch = &orch;
         async move {
-            let raw = handle_run(orch, &req).await;
+            let raw = dispatch_tool(orch, &req).await.into_inner().content;
             serde_json::from_str::<RunBatchEnvelope>(&raw)
                 .unwrap_or_else(|error| panic!("{error}: {raw}"))
                 .presented()

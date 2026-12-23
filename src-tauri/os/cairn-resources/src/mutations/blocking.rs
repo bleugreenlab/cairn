@@ -61,7 +61,7 @@ pub(crate) async fn run_blocking_group(
 ) -> BlockingGroupOutcome {
     match kind {
         BlockingKind::Tasks => run_tasks_group(orch, request, changes, indices).await,
-        BlockingKind::Calls => run_calls_group(orch, request, changes, indices).await,
+        BlockingKind::AgentCalls => run_agent_calls_group(orch, request, changes, indices).await,
         BlockingKind::Requests => {
             let index = indices[0];
             let Some(payload) = changes[index].payload.as_ref() else {
@@ -589,7 +589,7 @@ async fn run_tasks_group(
     }
 }
 
-async fn run_calls_group(
+async fn run_agent_calls_group(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     changes: &[ChangeItem],
@@ -2742,7 +2742,7 @@ mod blocking_group_tests {
     fn classifies_blocking_appends_at_node_and_thread_addresses() {
         for (segment, kind) in [
             ("tasks", BlockingKind::Tasks),
-            ("calls", BlockingKind::Calls),
+            ("agent-calls", BlockingKind::AgentCalls),
             ("questions", BlockingKind::Questions),
         ] {
             for prefix in [
@@ -2880,16 +2880,16 @@ mod blocking_group_tests {
     #[test]
     fn validate_blocking_group_calls_only_and_mixes() {
         let calls = vec![
-            append("cairn://p/cairn/1/1/builder/calls"),
-            append("cairn://p/cairn/1/1/builder/calls"),
+            append("cairn://p/cairn/1/1/builder/agent-calls"),
+            append("cairn://p/cairn/1/1/builder/agent-calls"),
         ];
         assert_eq!(
             validate_blocking_group(&calls, &[0, 1]).unwrap(),
-            Some(BlockingKind::Calls)
+            Some(BlockingKind::AgentCalls)
         );
 
         let call_task = vec![
-            append("cairn://p/cairn/1/1/builder/calls"),
+            append("cairn://p/cairn/1/1/builder/agent-calls"),
             append("cairn://p/cairn/1/1/builder/tasks"),
         ];
         assert!(validate_blocking_group(&call_task, &[0, 1]).is_err());

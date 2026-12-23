@@ -761,7 +761,7 @@ pub fn push_job_coordinate(content_ref: &str) -> Option<PushJobCoordinate> {
             node_id,
             task_name: None,
         }
-        | CairnResource::NodeCalls {
+        | CairnResource::NodeAgentCalls {
             project,
             number,
             exec_seq,

@@ -284,6 +284,13 @@ pub static RUN_BATCH_BY_NUMBER: KeyStep = KeyStep::point(
     "SELECT request_id FROM run_batch_requests WHERE number = ?1 AND job_id = ?2 LIMIT 6",
 );
 
+pub static TOOL_CALL_BY_NUMBER: KeyStep = KeyStep::point(
+    "tool call by number",
+    "tool_calls",
+    &["job_id", "number"],
+    "SELECT id FROM tool_calls WHERE number = ?1 AND job_id = ?2 LIMIT 6",
+);
+
 pub static TENET_BY_NUMBER: KeyStep = KeyStep::point(
     "tenet by number",
     "tenets",

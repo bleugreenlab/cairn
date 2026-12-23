@@ -686,8 +686,8 @@ pub fn build_job_tasks_uri(
     }
 }
 
-fn build_node_calls_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
-    build_node_subresource_uri(project, number, exec_seq, node_id, "calls")
+fn build_node_agent_calls_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
+    build_node_subresource_uri(project, number, exec_seq, node_id, "agent-calls")
 }
 
 pub fn build_node_wakes_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
@@ -747,6 +747,47 @@ pub fn build_task_batch_uri(
     batch: u64,
 ) -> String {
     task_batch_path(project, number, exec_seq, node_id, task_name, batch)
+}
+
+pub fn build_node_calls_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
+    build_node_subresource_uri(project, number, exec_seq, node_id, "calls")
+}
+
+pub fn build_node_call_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    call: i32,
+) -> String {
+    format!(
+        "{}/{call}",
+        build_node_calls_uri(project, number, exec_seq, node_id)
+    )
+}
+
+pub fn build_task_calls_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    task_name: &str,
+) -> String {
+    build_task_subresource_uri(project, number, exec_seq, node_id, task_name, "calls")
+}
+
+pub fn build_task_call_uri(
+    project: &str,
+    number: i32,
+    exec_seq: i32,
+    node_id: &str,
+    task_name: &str,
+    call: i32,
+) -> String {
+    format!(
+        "{}/{call}",
+        build_task_calls_uri(project, number, exec_seq, node_id, task_name)
+    )
 }
 
 pub fn build_node_write_uri(
@@ -1706,12 +1747,12 @@ impl CairnResource {
                 node_id,
                 task_name,
             } => build_job_tasks_uri(project, *number, *exec_seq, node_id, task_name.as_deref()),
-            Self::NodeCalls {
+            Self::NodeAgentCalls {
                 project,
                 number,
                 exec_seq,
                 node_id,
-            } => build_node_calls_uri(project, *number, *exec_seq, node_id),
+            } => build_node_agent_calls_uri(project, *number, *exec_seq, node_id),
             Self::NodeWakes {
                 project,
                 number,
@@ -1760,6 +1801,34 @@ impl CairnResource {
                 task_name,
                 request_id,
             } => task_batch_path(project, *number, *exec_seq, node_id, task_name, request_id),
+            Self::NodeCalls {
+                project,
+                number,
+                exec_seq,
+                node_id,
+            } => build_node_calls_uri(project, *number, *exec_seq, node_id),
+            Self::NodeCall {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                call,
+            } => build_node_call_uri(project, *number, *exec_seq, node_id, *call),
+            Self::TaskCalls {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+            } => build_task_calls_uri(project, *number, *exec_seq, node_id, task_name),
+            Self::TaskCall {
+                project,
+                number,
+                exec_seq,
+                node_id,
+                task_name,
+                call,
+            } => build_task_call_uri(project, *number, *exec_seq, node_id, task_name, *call),
             Self::NodeWrite {
                 project,
                 number,

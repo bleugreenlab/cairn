@@ -73,6 +73,7 @@ mod agents;
 mod attachment_zip;
 pub mod browsers;
 mod buckets;
+mod calls;
 pub(crate) mod channels;
 mod check_requests;
 mod check_results;

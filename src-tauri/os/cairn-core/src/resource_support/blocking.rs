@@ -36,7 +36,7 @@ pub fn validate_blocking_group(
     for &i in indices {
         match blocking_append_kind(&changes[i]) {
             Some(BlockingKind::Tasks) => tasks += 1,
-            Some(BlockingKind::Calls) => calls += 1,
+            Some(BlockingKind::AgentCalls) => calls += 1,
             Some(BlockingKind::Questions) => questions += 1,
             Some(BlockingKind::Requests) => requests += 1,
             None => {}
@@ -62,7 +62,7 @@ pub fn validate_blocking_group(
     Ok(Some(if tasks > 0 {
         BlockingKind::Tasks
     } else if calls > 0 {
-        BlockingKind::Calls
+        BlockingKind::AgentCalls
     } else if requests > 0 {
         BlockingKind::Requests
     } else {

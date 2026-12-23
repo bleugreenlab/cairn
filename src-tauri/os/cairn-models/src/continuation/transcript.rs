@@ -169,6 +169,7 @@ impl TranscriptBuilder {
                 _ => None,
             });
         if let Some(call) = call {
+            let content = cairn_common::run_contract::without_call_line(&content).into_owned();
             call.outcome = Some(ToolOutcome { content, is_error });
         }
     }

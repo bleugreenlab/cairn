@@ -1218,16 +1218,25 @@ pub(crate) fn store_blocking_write_result_with_resolution(
 ) -> Result<(), String> {
     let db = orch.db.local.clone();
     let (run, tool) = (run_id.to_string(), tool_use_id.to_string());
-    let report = cairn_core_base::storage::run_db_blocking(move || async move {
-        crate::callback::write_replay::complete_blocking_report(&db, &run, &tool, blocking).await
+    let (shown, line) = cairn_core_base::storage::run_db_blocking(move || async move {
+        let report =
+            crate::callback::write_replay::complete_blocking_report(&db, &run, &tool, blocking)
+                .await?;
+        let shown = cairn_common::delivery::change_result_text(&report);
+        let failed = is_error || shown.is_error;
+        let line = crate::callback::calls::settle_resumed(&db, &run, &tool, &report, failed).await;
+        Ok::<_, String>((shown, line))
     })?;
-    let shown = cairn_common::delivery::change_result_text(&report);
+    let text = match line {
+        Some(line) => format!("{}\n\n{line}", shown.text),
+        None => shown.text,
+    };
     store_tool_result_event_with_resolution(
         orch,
         run_id,
         session_id,
         tool_use_id,
-        &shown.text,
+        &text,
         is_error || shown.is_error,
         now,
         turn_id,

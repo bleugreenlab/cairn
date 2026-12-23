@@ -96,6 +96,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("merge_queue_incidents", "this runner's recovery breaker over its own merge queue batches, which do not travel"),
     ("merge_queue_fixes", "this runner's queue-fix repairs of its own ejected merge queue entries, which do not travel"),
     ("executor_leases", "whole-machine holds and capacity reservations are local to this runner's executors and do not travel"),
+    ("tool_calls", "a cache of the calls the exported transcript already carries (under its disclosure quarantine), evicted within 14 days"),
     ("run_batch_payloads", "a 14-day re-run cache of the run calls the exported transcript already carries (under its disclosure quarantine)"),
     ("host_offline_relaunches", "this runner's recovery debt for starts its own network outage cut off; the successor runs and turns travel"),
     ("queue_placement_jobs", "runner-local leases and throttle state; durable results are in placements"),

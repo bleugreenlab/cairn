@@ -383,6 +383,7 @@ token_forecast_spend id:0o issue_id:0o reserved_at:0o reserved_usd:0o settled_us
 token_rollup id:0o bucket_start:0o project_id:0o run_id:0o session_id:0o job_id:0o node_name:0o model:0o agent_config_id:0o backend:0o input_tokens:0o cache_read_tokens:0o cache_create_tokens:0o output_tokens:0o thinking_tokens:0o billable_tokens:0o token_event_count:0o exact_cost:0o exact_cost_count:0o long_input_tokens:0o long_cache_read_tokens:0o long_cache_create_tokens:0o long_output_tokens:0o account_id:0o
 token_rollup_runs run_id:0o processed_through:0o updated_at:0o
 tool_analytics_hourly id:0o schema_version:0o bucket_start:0o project_id:0o run_id:0o session_id:0o verb:0o target_scheme:0o target_kind:0o target_path:0o invocation_count:0o error_count:0o duration_count:0o duration_error_count:0o duration_sum_s:0o max_duration_s:0o
+tool_calls id:0o job_id:0o run_id:0o tool_use_id:0o number:0o verb:0o payload_json:0o payload_bytes:0o withheld:0o status:0o items_json:0o changed_state:0o source_uri:0o batch_request_id:0o received_ms:0o settled_ms:0o expires_ms:0o
 tool_invocation_runs run_id:0o processed_through:0o updated_at:0o
 tool_invocations id:0o event_id:0o tool_use_id:0o run_id:0o ts:0o verb:0o tool_name:0o target_scheme:0o target_kind:0o target_path:0o is_error:0o result_ts:0o error_excerpt:0o error_shape:0o
 trigger_accumulator_state id:0o recipe_id:0o group_key:0o scope_key:0o events:0o event_count:0o seen_event_ids:0o first_event_at:0o last_event_at:0o created_at:0o

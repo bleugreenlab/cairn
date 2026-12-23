@@ -1,7 +1,16 @@
 use crate::types::{fold_task_path, PROJECT_SCOPE, TASK_PATH_SEPARATOR};
 
 pub const TASK_ABSENT_SEGMENTS: &[&str] = &[
-    "wakes", "calls", "progress", "eras", "pages", "repl", "symbols", "diff", "rebase", "preview",
+    "wakes",
+    "agent-calls",
+    "progress",
+    "eras",
+    "pages",
+    "repl",
+    "symbols",
+    "diff",
+    "rebase",
+    "preview",
     "tools",
 ];
 
@@ -13,10 +22,10 @@ pub fn task_absent_refusal(owner: &str, task: &str, segment: &str, rest: &str) -
              (a duration, a terminal's output or exit, or a check request settling), or return \
              and let the node that owns you subscribe at {owner}/wakes."
         ),
-        "calls" => format!(
-            "A sub-agent task has no calls of its own: agent calls are spawned and owned by a \
+        "agent-calls" => format!(
+            "A sub-agent task has no agent calls of its own: they are spawned and owned by a \
              node. Delegate from here with cairn:~/tasks, or return and let the node that owns \
-             you spawn the call at {owner}/calls."
+             you spawn the call at {owner}/agent-calls."
         ),
         "progress" => format!(
             "Workflow progress belongs to the workflow node, not to a sub-agent task: read it at \

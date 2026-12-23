@@ -77,8 +77,14 @@ fn the_system_prompt_becomes_instructions_not_an_input_item() {
 fn tools_are_advertised_in_this_protocols_own_wrapper() {
     let tools = tool_schemas(&crate::cairn_tool_definitions());
     assert_eq!(tools[0]["type"], json!("function"));
-    assert_eq!(tools[1]["parameters"]["required"][0], json!("items"));
-    assert_eq!(tools[2]["parameters"]["required"][0], json!("changes"));
+    assert_eq!(
+        tools[1]["parameters"]["properties"]["items"]["type"],
+        json!("array")
+    );
+    assert_eq!(
+        tools[2]["parameters"]["properties"]["from"]["type"],
+        json!("string")
+    );
     assert!(tools[0].get("function").is_none());
 
     let body = build_body("grok-4.5", &[], &config(None, None), &Map::new(), true);

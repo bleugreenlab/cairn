@@ -298,6 +298,15 @@ pub(super) fn gate_resource_change(
     if let Some(refusal) = super::library_plan::layer_refusal(resource, item.payload.as_ref()) {
         return Err(build_failure(index, item, refusal));
     }
+    if item.mode == ChangeMode::Append
+        && matches!(kind, ResourceKind::NodeCalls | ResourceKind::TaskCalls)
+    {
+        return Err(build_failure(
+            index,
+            item,
+            "Unsupported resource mutation: `calls` lists the tool calls you made, and nothing is written to it. To spawn a one-shot agent call, append the same payload to `cairn:~/agent-calls` (from a sub-agent task, delegate with `cairn:~/tasks` instead).".to_string(),
+        ));
+    }
     let candidates = candidate_specs(kind, item.mode);
     if candidates.is_empty() {
         return Err(build_failure(
@@ -466,7 +475,7 @@ fn declares_selector(kind: ResourceKind, mode: ChangeMode) -> bool {
 
 const ALLOTMENT_KINDS: &[ResourceKind] = &[
     ResourceKind::NodeTasks,
-    ResourceKind::NodeCalls,
+    ResourceKind::NodeAgentCalls,
     ResourceKind::Agents,
     ResourceKind::Agent,
     ResourceKind::ProjectAgents,

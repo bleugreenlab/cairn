@@ -175,7 +175,7 @@ pub(super) async fn dispatch(
                 ));
             }
         }
-        (CairnResource::NodeCalls { .. }, ChangeMode::Append) => {
+        (CairnResource::NodeAgentCalls { .. }, ChangeMode::Append) => {
             let payload = item
                 .payload
                 .as_ref()

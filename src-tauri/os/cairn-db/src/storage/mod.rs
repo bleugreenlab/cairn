@@ -81,6 +81,7 @@ pub mod served_api;
 pub mod skill_prompts;
 pub mod skyline_watermarks;
 pub mod snapshot;
+pub mod tool_calls;
 pub mod upstream_contribution_open;
 pub mod upstream_contributions;
 pub mod usage_readings;
