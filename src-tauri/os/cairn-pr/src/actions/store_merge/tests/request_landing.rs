@@ -90,6 +90,7 @@ fn request_delta(
         pinned_executor_id: None,
         placement_mobility: Default::default(),
         verdict_platforms: Vec::new(),
+        cross_verdict_targets: Vec::new(),
         avoided_executor_ids: Vec::new(),
         project_requirements: Default::default(),
         sealed_workspace_check: None,
