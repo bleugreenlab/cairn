@@ -23,7 +23,7 @@ use cairn_db::storage::requests as request_store;
 use cairn_platform::stack::BoxFuture;
 use serde_json::{json, Value};
 
-use super::{ActorJob, ActorState};
+use super::{ActorJob, ActorState, RebuildIngest};
 use crate::operator_requests::registry::{
     ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer,
 };
@@ -40,6 +40,8 @@ const KIND: &str = "rebuild";
 const ACTOR: &str = "devops.rebuild";
 const COMPILE_CHECK: &str = "rust-tests";
 const VERIFY_TIMEOUT_SECONDS: u64 = 600;
+// WHY: polling rather than a filesystem watch: a watch would follow an unchecked pathname, and
+// actor death leaves no final filesystem event.
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const INCOMING: &str = "incoming";
 const UPDATE_PAYLOAD: &str = "update.app.tar.gz";
@@ -884,6 +886,8 @@ fn adoption_key_parts(key: &str) -> Option<(&str, &str)> {
 
 pub(crate) struct RebuildConsumer {
     host: RebuildHost,
+    ingest: RebuildIngest,
+    concluded: tokio::sync::Mutex<std::collections::HashSet<String>>,
     launchd: Arc<dyn Launchd>,
     source: Arc<dyn SourceStore>,
     adopter: Arc<dyn TreeAdopter>,
@@ -901,6 +905,8 @@ impl RebuildConsumer {
         source: Arc<dyn SourceStore>,
     ) -> Self {
         Self {
+            ingest: RebuildIngest::new(host.rebuilds.clone()),
+            concluded: tokio::sync::Mutex::default(),
             host,
             launchd,
             source,
@@ -1039,7 +1045,7 @@ impl RebuildConsumer {
             ActorState::Exited => {
                 let owner = self.launched_owner(orch, &job).await?;
                 if let Some(owner) = owner.as_ref().filter(|row| !row_settled(row)) {
-                    super::ingest_once(&orch.db.local, &self.host.rebuilds, job.state).await?;
+                    self.ingest.pass(&orch.db.local, job.state).await?;
                     let row = ledger::get(&orch.db.local, &owner.id)
                         .await
                         .map_err(|error| error.to_string())?
@@ -1525,18 +1531,15 @@ impl RebuildConsumer {
 
     // WHY: Read launchd before ingesting, so an observed exit is paired with the actor's final journal.
     async fn reconcile_locked(&self, orch: &Orchestrator) -> Result<usize, String> {
-        self.adopt_abandoned_claims(orch).await?;
+        if let Err(error) = self.adopt_abandoned_claims(orch).await {
+            tracing::warn!(%error, "abandoned rebuild claims left to the next reconcile");
+        }
         let job = self.launchd.state().await;
         let actor = job.state;
-        super::ingest_once(&orch.db.local, &self.host.rebuilds, actor).await?;
-        let mut rows = ledger::unacknowledged_launches(&orch.db.local)
+        self.ingest.pass(&orch.db.local, actor).await?;
+        let rows = ledger::unreported(&orch.db.local, &mut *self.concluded.lock().await)
             .await
             .map_err(|error| error.to_string())?;
-        rows.extend(
-            ledger::unsettled_updates(&orch.db.local)
-                .await
-                .map_err(|error| error.to_string())?,
-        );
         self.sync_adoption(orch, &job, &rows).await;
         self.sync_relaunch_hold(orch, &rows).await;
         let mut reported = 0;
@@ -2030,12 +2033,9 @@ impl RequestConsumer for RebuildConsumer {
         operator: &PrincipalRef,
     ) -> Result<(), String> {
         let id = rebuild_id(&context.acceptance().attempt_id);
-        super::ingest_once(
-            &orch.db.local,
-            &self.host.rebuilds,
-            self.launchd.state().await.state,
-        )
-        .await?;
+        self.ingest
+            .pass(&orch.db.local, self.launchd.state().await.state)
+            .await?;
         let row = ledger::get(&orch.db.local, &id)
             .await
             .map_err(|error| error.to_string())?
@@ -2070,12 +2070,9 @@ impl RequestConsumer for RebuildConsumer {
         operator: &PrincipalRef,
     ) -> Result<(), String> {
         let id = rebuild_id(&context.acceptance().attempt_id);
-        super::ingest_once(
-            &orch.db.local,
-            &self.host.rebuilds,
-            self.launchd.state().await.state,
-        )
-        .await?;
+        self.ingest
+            .pass(&orch.db.local, self.launchd.state().await.state)
+            .await?;
         let row = ledger::get(&orch.db.local, &id)
             .await
             .map_err(|error| error.to_string())?

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Read;
@@ -384,13 +384,48 @@ fn parse_journal(bytes: &[u8], id: &str) -> (Vec<Entry>, Vec<IngestionFault>) {
     (entries, faults)
 }
 
-struct JournalRead {
-    id: String,
-    entries: Vec<Entry>,
-    faults: Vec<IngestionFault>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified: (i64, i64),
+    // WHY: a change of mode, owner or link count moves only ctime, and each must be judged again.
+    changed: (i64, i64),
 }
 
-fn scan(root: &Path, uid: u32) -> Result<Vec<JournalRead>, IngestionFault> {
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+enum Content {
+    Unchanged,
+    Read {
+        entries: Vec<Entry>,
+        faults: Vec<IngestionFault>,
+    },
+}
+
+struct JournalRead {
+    id: String,
+    stamp: Option<Stamp>,
+    content: Content,
+}
+
+fn scan(
+    root: &Path,
+    uid: u32,
+    ingested: &HashMap<String, Stamp>,
+) -> Result<Vec<JournalRead>, IngestionFault> {
     let Some(directory) = open_directory(root, uid)? else {
         return Ok(vec![]);
     };
@@ -401,14 +436,31 @@ fn scan(root: &Path, uid: u32) -> Result<Vec<JournalRead>, IngestionFault> {
             tracing::warn!(journal = %name, "rebuild journal refused: invalid filename");
             continue;
         }
-        let (entries, faults) = match read_journal(&directory, &name, uid) {
-            Ok(bytes) => parse_journal(&bytes, id),
-            Err(error) => (vec![], vec![error]),
+        // WHY: stamped before the read, so an append racing the read leaves a stale stamp and the
+        // next pass reads the journal again.
+        let stamp = Stamp::of(&root.join(&name));
+        let (stamp, content) = if stamp.is_some() && ingested.get(id) == stamp.as_ref() {
+            (stamp, Content::Unchanged)
+        } else {
+            match read_journal(&directory, &name, uid) {
+                Ok(bytes) => {
+                    let (entries, faults) = parse_journal(&bytes, id);
+                    (stamp, Content::Read { entries, faults })
+                }
+                // WHY: a failed read may be transient, so it is never remembered as ingested.
+                Err(error) => (
+                    None,
+                    Content::Read {
+                        entries: vec![],
+                        faults: vec![error],
+                    },
+                ),
+            }
         };
         journals.push(JournalRead {
             id: id.into(),
-            entries,
-            faults,
+            stamp,
+            content,
         });
     }
     Ok(journals)
@@ -624,86 +676,149 @@ pub(crate) fn observe_stall(
     })
 }
 
-pub async fn ingest_once(db: &LocalDb, root: &Path, actor: ActorState) -> Result<usize, String> {
-    ingest_with_observation(db, root, || std::future::ready(actor)).await
+struct Watermark {
+    stamp: Stamp,
+    faulted: bool,
+    finished: bool,
+    abandoned: bool,
 }
 
-async fn ingest_with_observation<F, Observation>(
-    db: &LocalDb,
-    root: &Path,
-    observe: F,
-) -> Result<usize, String>
-where
-    F: FnOnce() -> Observation,
-    Observation: std::future::Future<Output = ActorState>,
-{
-    let root = root.to_path_buf();
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let scanned = tokio::task::spawn_blocking(move || scan(&root, uid))
-        .await
-        .map_err(|e| e.to_string())?;
-    let (journals, directory_fault) = match scanned {
-        Ok(journals) => (journals, None),
-        Err(error) => {
-            tracing::warn!(fault = %error.name, detail = %error.detail, "rebuild ingestion refused directory");
-            (vec![], Some(error))
-        }
-    };
-    // WHY: liveness is observed after the scan: an absence seen before it could predate the
-    // operator bootstrapping the actor whose journal the scan then read.
-    let actor = observe().await;
-    let mut seen = HashSet::new();
-    let mut applied = 0;
-    for journal in journals {
-        seen.insert(journal.id.clone());
-        let can_infer_death = journal.faults.is_empty() && actor.actor_gone();
-        let report = ledger::ingest(
-            db,
-            &journal.id,
-            journal.entries,
-            journal.faults,
-            can_infer_death,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        applied += report.applied;
-        log_faults(&journal.id, &report.new_faults);
-        let stall = observe_stall(&report.row, actor, chrono::Utc::now());
-        if stall != report.row.stall {
-            if let Some(stall) = &stall {
-                tracing::warn!(rebuild = %journal.id, phase = %stall.phase, since = %stall.since, "rebuild actor stalled");
-            }
-            ledger::record_stall(db, &journal.id, stall)
-                .await
-                .map_err(|e| e.to_string())?;
+impl Watermark {
+    fn at_rest(&self, actor: ActorState) -> bool {
+        self.finished || (self.abandoned && actor.actor_gone())
+    }
+}
+
+#[derive(Default)]
+struct Ingested {
+    journals: HashMap<String, Watermark>,
+    missing: HashMap<String, IngestionFault>,
+}
+
+// WHY: what was ingested is remembered only in memory, so every boot reads every journal again and
+// recovery never trusts a stored watermark.
+pub struct RebuildIngest {
+    root: PathBuf,
+    ingested: tokio::sync::Mutex<Ingested>,
+}
+
+impl RebuildIngest {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self {
+            root: root.into(),
+            ingested: tokio::sync::Mutex::default(),
         }
     }
-    let mut offset = 0;
-    loop {
-        let rows = ledger::list(db, Some(256), offset)
+
+    pub async fn pass(&self, db: &LocalDb, actor: ActorState) -> Result<usize, String> {
+        self.pass_observing(db, || std::future::ready(actor)).await
+    }
+
+    async fn pass_observing<F, Observation>(
+        &self,
+        db: &LocalDb,
+        observe: F,
+    ) -> Result<usize, String>
+    where
+        F: FnOnce() -> Observation,
+        Observation: std::future::Future<Output = ActorState>,
+    {
+        let mut ingested = self.ingested.lock().await;
+        let ingested = &mut *ingested;
+        let root = self.root.clone();
+        let stamps = ingested
+            .journals
+            .iter()
+            .map(|(id, mark)| (id.clone(), mark.stamp))
+            .collect();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let scanned = tokio::task::spawn_blocking(move || scan(&root, uid, &stamps))
             .await
             .map_err(|e| e.to_string())?;
-        let count = rows.len();
-        for row in rows {
-            let unstaged = row.events.is_empty() && row.unlaunched();
-            if seen.contains(&row.id) || unstaged {
+        let (journals, directory_fault) = match scanned {
+            Ok(journals) => (journals, None),
+            Err(error) => {
+                tracing::warn!(fault = %error.name, detail = %error.detail, "rebuild ingestion refused directory");
+                (vec![], Some(error))
+            }
+        };
+        // WHY: liveness is observed after the scan: an absence seen before it could predate the
+        // operator bootstrapping the actor whose journal the scan then read.
+        let actor = observe().await;
+        let seen: HashSet<String> = journals.iter().map(|journal| journal.id.clone()).collect();
+        ingested.journals.retain(|id, _| seen.contains(id));
+        ingested.missing.retain(|id, _| !seen.contains(id));
+        let mut applied = 0;
+        for journal in journals {
+            let (entries, faults, faulted) = match journal.content {
+                Content::Read { entries, faults } => {
+                    let faulted = !faults.is_empty();
+                    (entries, faults, faulted)
+                }
+                Content::Unchanged => {
+                    let mark = &ingested.journals[&journal.id];
+                    if mark.at_rest(actor) {
+                        continue;
+                    }
+                    (vec![], vec![], mark.faulted)
+                }
+            };
+            let can_infer_death = !faulted && actor.actor_gone();
+            let report = ledger::ingest(db, &journal.id, entries, faults, can_infer_death)
+                .await
+                .map_err(|e| e.to_string())?;
+            applied += report.applied;
+            log_faults(&journal.id, &report.new_faults);
+            let stall = observe_stall(&report.row, actor, chrono::Utc::now());
+            if stall != report.row.stall {
+                if let Some(stall) = &stall {
+                    tracing::warn!(rebuild = %journal.id, phase = %stall.phase, since = %stall.since, "rebuild actor stalled");
+                }
+                ledger::record_stall(db, &journal.id, stall)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            match journal.stamp {
+                Some(stamp) => {
+                    let mark = Watermark {
+                        stamp,
+                        faulted,
+                        finished: report.row.outcome.is_some(),
+                        abandoned: faulted && actor.actor_gone(),
+                    };
+                    ingested.journals.insert(journal.id, mark);
+                }
+                None => {
+                    ingested.journals.remove(&journal.id);
+                }
+            }
+        }
+        for id in ledger::ids(db).await.map_err(|e| e.to_string())? {
+            if seen.contains(&id) {
                 continue;
             }
             let error = directory_fault
                 .clone()
-                .unwrap_or_else(|| fault("journal_missing", format!("{}.jsonl is absent", row.id)));
-            let report = ledger::ingest(db, &row.id, vec![], vec![error], false)
+                .unwrap_or_else(|| fault("journal_missing", format!("{id}.jsonl is absent")));
+            if ingested.missing.get(&id) == Some(&error) {
+                continue;
+            }
+            let unstaged = ledger::get(db, &id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_none_or(|row| row.events.is_empty() && row.unlaunched());
+            if unstaged {
+                continue;
+            }
+            let report = ledger::ingest(db, &id, vec![], vec![error.clone()], false)
                 .await
                 .map_err(|e| e.to_string())?;
-            log_faults(&row.id, &report.new_faults);
+            log_faults(&id, &report.new_faults);
+            ingested.missing.insert(id, error);
         }
-        if count < 256 {
-            break;
-        }
-        offset += count;
+        Ok(applied)
     }
-    Ok(applied)
 }
 
 fn log_faults(id: &str, faults: &[IngestionFault]) {
@@ -805,24 +920,12 @@ pub(crate) async fn actor_state() -> ActorJob {
     }
 }
 
-// WHY: polling rather than a filesystem watch: a watch would follow an unchecked pathname, and
-// actor death leaves no final filesystem event.
 #[cfg(target_os = "macos")]
-pub async fn start(db: std::sync::Arc<LocalDb>, root: PathBuf) {
+pub async fn ingest_at_boot(db: &LocalDb, root: PathBuf) {
     let observe = || async { actor_state().await.state };
-    if let Err(error) = ingest_with_observation(&db, &root, observe).await {
+    if let Err(error) = RebuildIngest::new(root).pass_observing(db, observe).await {
         tracing::warn!(%error, "rebuild boot ingestion failed");
     }
-    cairn_common::task::spawn(async move {
-        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            if let Err(error) = ingest_with_observation(&db, &root, observe).await {
-                tracing::warn!(%error, "rebuild live ingestion failed");
-            }
-        }
-    });
 }
 
 #[cfg(target_os = "macos")]

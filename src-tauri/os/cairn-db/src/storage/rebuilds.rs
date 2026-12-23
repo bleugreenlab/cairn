@@ -4,6 +4,8 @@ use crate::turso::params;
 use cairn_common::requests::RequestAttemptOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestionFault {
@@ -203,6 +205,17 @@ impl RebuildRecord {
         recorded && !self.bootstrap_requested()
     }
 
+    fn concluded(&self) -> bool {
+        match (&self.launch, &self.update) {
+            (Some(_), _) => self
+                .consumer_report
+                .as_ref()
+                .is_some_and(|report| report.acknowledged_at.is_some()),
+            (None, Some(update)) => update.settled.is_some(),
+            (None, None) => true,
+        }
+    }
+
     fn apply(&mut self, event: &Value) {
         match event["type"].as_str() {
             Some("phase") => {
@@ -333,6 +346,98 @@ fn decode(row: &crate::turso::Row) -> DbResult<Ledger> {
 
 const COLUMNS: &str = "record_json,request_id,attempt_id,authorization_event_id,old_boot_id,new_boot_id,old_commit,new_commit";
 
+struct Projection {
+    applied: usize,
+    new_faults: Vec<IngestionFault>,
+    changed: bool,
+}
+
+impl Projection {
+    fn report(self, ledger: Ledger) -> IngestionReport {
+        IngestionReport {
+            row: ledger.row,
+            applied: self.applied,
+            new_faults: self.new_faults,
+        }
+    }
+}
+
+fn project(
+    ledger: &mut Ledger,
+    entries: &[(String, String, Value)],
+    faults: &[IngestionFault],
+    actor_absent: bool,
+) -> Projection {
+    let mut applied = 0;
+    let mut new_faults = Vec::new();
+    let mut add_fault = |row: &mut RebuildRecord, fault: IngestionFault| {
+        if !row.faults.contains(&fault) {
+            row.faults.push(fault.clone());
+            new_faults.push(fault);
+        }
+    };
+    for fault in faults {
+        add_fault(&mut ledger.row, fault.clone());
+    }
+    for (event_id, raw, event) in entries {
+        if let Some(receipt) = ledger.receipts.iter().find(|r| r.id == *event_id) {
+            if receipt.raw != *raw {
+                add_fault(
+                    &mut ledger.row,
+                    IngestionFault {
+                        name: "event_id_conflict".into(),
+                        detail: format!(
+                            "event {event_id} was already ingested with different bytes"
+                        ),
+                    },
+                );
+            }
+            continue;
+        }
+        if event["type"] == "outcome" && ledger.row.events.iter().any(|e| e["type"] == "outcome") {
+            add_fault(
+                &mut ledger.row,
+                IngestionFault {
+                    name: "terminal_conflict".into(),
+                    detail: format!("event {event_id} would replace an existing terminal outcome"),
+                },
+            );
+            continue;
+        }
+        ledger.row.apply(event);
+        ledger.receipts.push(Receipt {
+            id: event_id.clone(),
+            raw: raw.clone(),
+        });
+        applied += 1;
+    }
+    let mut changed = applied > 0 || !new_faults.is_empty();
+    let row = &mut ledger.row;
+    let terminal = row.events.iter().any(|e| e["type"] == "outcome");
+    if !terminal && actor_absent && !row.unlaunched() {
+        let phase = row
+            .phases
+            .last()
+            .map(|p| p.name.as_str())
+            .unwrap_or("unknown phase");
+        let summary = Some(format!("actor died during {phase}"));
+        let failed = Some("failed".to_string());
+        changed |= row.status != "failed" || row.outcome != failed || row.summary != summary;
+        row.status = "failed".into();
+        row.outcome = failed;
+        row.summary = summary;
+    } else if !terminal && !actor_absent && applied > 0 {
+        row.status = "acting".into();
+        row.outcome = None;
+        row.summary = None;
+    }
+    Projection {
+        applied,
+        new_faults,
+        changed,
+    }
+}
+
 // WHY: Commit each receipt with its projection so replay cannot reorder or reapply an event. The ledger row write serializes ingestion.
 pub async fn ingest(
     db: &LocalDb,
@@ -341,75 +446,46 @@ pub async fn ingest(
     faults: Vec<IngestionFault>,
     actor_absent: bool,
 ) -> DbResult<IngestionReport> {
+    let stored = db
+        .query_opt(
+            format!("SELECT {COLUMNS} FROM rebuilds WHERE id=?1"),
+            (id.to_string(),),
+            decode,
+        )
+        .await?;
+    if let Some(mut ledger) = stored {
+        let projection = project(&mut ledger, &entries, &faults, actor_absent);
+        if !projection.changed {
+            return Ok(projection.report(ledger));
+        }
+    }
     let id = id.to_string();
+    let observed = Arc::new((entries, faults));
     db.write(move |conn| {
         let id = id.clone();
-        let entries = entries.clone();
-        let faults = faults.clone();
+        let observed = observed.clone();
         Box::pin(async move {
-            let mut rows = conn.query(&format!("SELECT {COLUMNS} FROM rebuilds WHERE id=?1"), (id.clone(),)).await?;
-            let existing = rows.next().await?;
+            let existing = load(conn, &id).await?;
             let existed = existing.is_some();
-            let mut ledger = match existing {
-                Some(row) => decode(&row)?,
-                None => Ledger { row: RebuildRecord::new(id.clone()), receipts: vec![] },
-            };
-            drop(rows);
-            let before = serde_json::to_string(&ledger).map_err(|e| DbError::Row(e.to_string()))?;
-            let mut report = IngestionReport { row: ledger.row.clone(), applied: 0, new_faults: vec![] };
-            let mut add_fault = |row: &mut RebuildRecord, fault: IngestionFault| {
-                if !row.faults.contains(&fault) {
-                    row.faults.push(fault.clone());
-                    report.new_faults.push(fault);
-                }
-            };
-            for fault in faults { add_fault(&mut ledger.row, fault); }
-            for (event_id, raw, event) in entries {
-                if let Some(receipt) = ledger.receipts.iter().find(|r| r.id == event_id) {
-                    if receipt.raw != raw {
-                        add_fault(&mut ledger.row, IngestionFault {
-                            name: "event_id_conflict".into(),
-                            detail: format!("event {event_id} was already ingested with different bytes"),
-                        });
-                    }
-                    continue;
-                }
-                if event["type"] == "outcome"
-                    && ledger.row.events.iter().any(|e| e["type"] == "outcome")
-                {
-                    add_fault(&mut ledger.row, IngestionFault {
-                        name: "terminal_conflict".into(),
-                        detail: format!("event {event_id} would replace an existing terminal outcome"),
-                    });
-                    continue;
-                }
-                ledger.row.apply(&event);
-                ledger.receipts.push(Receipt { id: event_id, raw });
-                report.applied += 1;
-            }
-            let terminal = ledger.row.events.iter().any(|e| e["type"] == "outcome");
-            let unlaunched = ledger.row.unlaunched();
-            if !terminal && actor_absent && !unlaunched {
-                let phase = ledger.row.phases.last().map(|p| p.name.as_str()).unwrap_or("unknown phase");
-                ledger.row.status = "failed".into();
-                ledger.row.outcome = Some("failed".into());
-                ledger.row.summary = Some(format!("actor died during {phase}"));
-            } else if !terminal && !actor_absent && report.applied > 0 {
-                ledger.row.status = "acting".into();
-                ledger.row.outcome = None;
-                ledger.row.summary = None;
-            }
-            let serialized = serde_json::to_string(&ledger).map_err(|e| DbError::Row(e.to_string()))?;
-            if !existed || before != serialized {
+            let mut ledger = existing.unwrap_or_else(|| Ledger {
+                row: RebuildRecord::new(id.clone()),
+                receipts: vec![],
+            });
+            let (entries, faults) = &*observed;
+            let projection = project(&mut ledger, entries, faults, actor_absent);
+            if !existed || projection.changed {
+                let serialized =
+                    serde_json::to_string(&ledger).map_err(|e| DbError::Row(e.to_string()))?;
                 conn.execute(
                     "INSERT INTO rebuilds (id,record_json) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET record_json=excluded.record_json",
                     params![id, serialized],
-                ).await?;
+                )
+                .await?;
             }
-            report.row = ledger.row;
-            Ok(report)
+            Ok(projection.report(ledger))
         })
-    }).await
+    })
+    .await
 }
 
 pub async fn get(db: &LocalDb, id: &str) -> DbResult<Option<RebuildRecord>> {
@@ -435,6 +511,15 @@ pub async fn list(
             offset.min(i64::MAX as usize) as i64,
         ),
         |row| Ok(decode(row)?.row),
+    )
+    .await
+}
+
+pub async fn ids(db: &LocalDb) -> DbResult<Vec<String>> {
+    db.query_all(
+        "SELECT id FROM rebuilds ORDER BY created_at DESC,id DESC",
+        (),
+        |row| row.text(0),
     )
     .await
 }
@@ -642,24 +727,6 @@ pub async fn applied_migrations(db: &LocalDb) -> DbResult<Vec<MigrationRef>> {
     .await
 }
 
-pub async fn unsettled_updates(db: &LocalDb) -> DbResult<Vec<RebuildRecord>> {
-    let rows = db
-        .query_all(
-            format!("SELECT {COLUMNS} FROM rebuilds WHERE attempt_id IS NULL AND request_id IS NULL ORDER BY created_at,id"),
-            (),
-            |row| Ok(decode(row)?.row),
-        )
-        .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|row| {
-            row.update
-                .as_ref()
-                .is_some_and(|update| update.settled.is_none())
-        })
-        .collect())
-}
-
 pub async fn latest_update(db: &LocalDb) -> DbResult<Option<RebuildRecord>> {
     let rows = db
         .query_all(
@@ -794,24 +861,26 @@ pub async fn acknowledge_report(db: &LocalDb, id: &str, receipt: &str, at: i64) 
     .await
 }
 
-pub async fn unacknowledged_launches(db: &LocalDb) -> DbResult<Vec<RebuildRecord>> {
-    let rows = db
-        .query_all(
-            format!("SELECT {COLUMNS} FROM rebuilds WHERE attempt_id IS NOT NULL ORDER BY created_at,id"),
-            (),
-            |row| Ok(decode(row)?.row),
-        )
-        .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|row| {
-            row.launch.is_some()
-                && row
-                    .consumer_report
-                    .as_ref()
-                    .is_none_or(|report| report.acknowledged_at.is_none())
-        })
-        .collect())
+// WHY: `concluded` may outlive a call because an acknowledgment or settlement is never withdrawn and
+// a row gains its launch or update only when it is created.
+pub async fn unreported(
+    db: &LocalDb,
+    concluded: &mut HashSet<String>,
+) -> DbResult<Vec<RebuildRecord>> {
+    let mut rows = Vec::new();
+    for id in ids(db).await?.into_iter().rev() {
+        if concluded.contains(&id) {
+            continue;
+        }
+        match get(db, &id).await? {
+            Some(row) if row.concluded() => {
+                concluded.insert(id);
+            }
+            Some(row) => rows.push(row),
+            None => {}
+        }
+    }
+    Ok(rows)
 }
 
 pub const RELEASE_TREE_GENERATION: i64 = 2;
@@ -997,13 +1066,17 @@ mod tests {
         )
         .await
         .unwrap();
+        let writes = db.write_attempt_count();
         ingest(&db, "r", vec![start.clone()], vec![], false)
             .await
             .unwrap();
+        assert_eq!(db.write_attempt_count(), writes);
         ingest(&db, "r", vec![start.clone()], vec![], true)
             .await
             .unwrap();
+        let writes = db.write_attempt_count();
         ingest(&db, "r", vec![start], vec![], true).await.unwrap();
+        assert_eq!(db.write_attempt_count(), writes);
         assert_eq!(
             db.query_opt_i64("SELECT updates FROM rebuild_write_probe", ())
                 .await
@@ -1147,8 +1220,8 @@ mod tests {
         assert!(record_update_launch(&db, "update-1", update_launch())
             .await
             .is_err());
-        assert!(unacknowledged_launches(&db).await.unwrap().is_empty());
-        assert_eq!(unsettled_updates(&db).await.unwrap().len(), 1);
+        let mut concluded = HashSet::new();
+        assert_eq!(unreported(&db, &mut concluded).await.unwrap().len(), 1);
 
         let report = ingest(&db, "update-1", vec![], vec![], true).await.unwrap();
         assert_eq!(report.row.status, "acting");
@@ -1174,7 +1247,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again.outcome, "failed");
-        assert!(unsettled_updates(&db).await.unwrap().is_empty());
+        assert!(unreported(&db, &mut concluded).await.unwrap().is_empty());
         assert!(record_unshown_migrations(&db, "update-1", vec![])
             .await
             .unwrap());
@@ -1243,7 +1316,12 @@ mod tests {
         .await
         .unwrap();
         let ids = |rows: Vec<RebuildRecord>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
-        assert_eq!(ids(unacknowledged_launches(&db).await.unwrap()), ["r", "s"]);
+        let mut concluded = HashSet::new();
+        assert_eq!(
+            ids(unreported(&db, &mut concluded).await.unwrap()),
+            ["r", "s"]
+        );
+        assert_eq!(concluded, HashSet::from(["plain".to_string()]));
         let first = freeze_report(&db, "r", frozen("receipt", RequestAttemptOutcome::Failed))
             .await
             .unwrap();
@@ -1256,7 +1334,8 @@ mod tests {
         acknowledge_report(&db, "r", "receipt", 4).await.unwrap();
         let row = get(&db, "r").await.unwrap().unwrap();
         assert_eq!(row.consumer_report.unwrap().acknowledged_at, Some(3));
-        assert_eq!(ids(unacknowledged_launches(&db).await.unwrap()), ["s"]);
+        assert_eq!(ids(unreported(&db, &mut concluded).await.unwrap()), ["s"]);
+        assert!(concluded.contains("r"));
     }
 
     #[tokio::test]

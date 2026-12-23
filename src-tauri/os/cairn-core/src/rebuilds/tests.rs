@@ -29,45 +29,26 @@ async fn db() -> LocalDb {
 async fn two_boots_and_live_append_are_idempotent() {
     let dir = root();
     let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
     let mut historical_phase = phase("r1", "phase");
     historical_phase["name"] = json!("preview-seed");
     write_events(dir.path(), "r1", &[historical_phase]);
-    assert_eq!(
-        ingest_once(&db, dir.path(), ActorState::Running)
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        ingest_once(&db, dir.path(), ActorState::Running)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(ingest.pass(&db, ActorState::Running).await.unwrap(), 1);
+    assert_eq!(ingest.pass(&db, ActorState::Running).await.unwrap(), 0);
     let outcome = json!({"event":"outcome","rebuild":"r1","at":"2026-11-07T13:01:00Z","type":"outcome","outcome":"done","summary":"installed"});
     let mut file = OpenOptions::new()
         .append(true)
         .open(dir.path().join("r1.jsonl"))
         .unwrap();
     writeln!(file, "{outcome}").unwrap();
-    assert_eq!(
-        ingest_once(&db, dir.path(), ActorState::Absent)
-            .await
-            .unwrap(),
-        1
-    );
+    assert_eq!(ingest.pass(&db, ActorState::Absent).await.unwrap(), 1);
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert_eq!(row.status, "done");
     assert_eq!(row.phases.len(), 1);
     assert_eq!(row.phases[0].name, "preview-seed");
     assert_eq!(row.events.len(), 2);
     assert!(row.faults.is_empty());
-    assert_eq!(
-        ingest_once(&db, dir.path(), ActorState::Absent)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(ingest.pass(&db, ActorState::Absent).await.unwrap(), 0);
 }
 
 fn private_root() -> tempfile::TempDir {
@@ -180,6 +161,7 @@ fn phase_at(id: &str, event: &str, name: &str, at: chrono::DateTime<chrono::Utc>
 async fn a_live_actor_silent_in_a_quick_phase_is_named_stalled() {
     let dir = root();
     let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
     let now = chrono::Utc::now();
     let quiet = now - chrono::Duration::minutes(7);
     write_events(
@@ -197,9 +179,7 @@ async fn a_live_actor_silent_in_a_quick_phase_is_named_stalled() {
             now - chrono::Duration::hours(2),
         )],
     );
-    ingest_once(&db, dir.path(), ActorState::Running)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Running).await.unwrap();
     let stall = ledger::get(&db, "r1")
         .await
         .unwrap()
@@ -221,9 +201,7 @@ async fn a_live_actor_silent_in_a_quick_phase_is_named_stalled() {
         .stall
         .is_none());
 
-    ingest_once(&db, dir.path(), ActorState::Unknown)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Unknown).await.unwrap();
     assert!(ledger::get(&db, "r1")
         .await
         .unwrap()
@@ -235,9 +213,7 @@ async fn a_live_actor_silent_in_a_quick_phase_is_named_stalled() {
         .open(dir.path().join("r1.jsonl"))
         .unwrap();
     writeln!(file, "{}", phase_at("r1", "e2", "tree-lock", now)).unwrap();
-    ingest_once(&db, dir.path(), ActorState::Running)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Running).await.unwrap();
     assert!(ledger::get(&db, "r1")
         .await
         .unwrap()
@@ -298,11 +274,10 @@ fn only_a_running_actor_in_an_open_quick_phase_past_the_bound_is_stalled() {
 async fn conflicting_bytes_unknown_types_and_malformed_lines_are_faults() {
     let dir = root();
     let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
     let first = phase("r1", "e1");
     write_events(dir.path(), "r1", std::slice::from_ref(&first));
-    ingest_once(&db, dir.path(), ActorState::Running)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Running).await.unwrap();
     let conflict = json!({"event":"e1","rebuild":"r1","at":"2026-11-07T13:00:00Z","type":"outcome","outcome":"done","summary":"forged"});
     let unknown =
         json!({"event":"e2","rebuild":"r1","at":"2026-11-07T13:00:00Z","type":"surprise"});
@@ -313,9 +288,7 @@ async fn conflicting_bytes_unknown_types_and_malformed_lines_are_faults() {
         .unwrap()
         .write_all(b"{torn")
         .unwrap();
-    ingest_once(&db, dir.path(), ActorState::Unknown)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Unknown).await.unwrap();
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert_eq!(row.events, vec![first]);
     assert_eq!(row.status, "acting");
@@ -326,9 +299,7 @@ async fn conflicting_bytes_unknown_types_and_malformed_lines_are_faults() {
             row.faults
         );
     }
-    ingest_once(&db, dir.path(), ActorState::Unknown)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Unknown).await.unwrap();
     assert_eq!(
         ledger::get(&db, "r1").await.unwrap().unwrap().faults,
         row.faults
@@ -339,17 +310,14 @@ async fn conflicting_bytes_unknown_types_and_malformed_lines_are_faults() {
 async fn absent_actor_fails_last_phase_but_unknown_liveness_stays_acting() {
     let dir = root();
     let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
     write_events(dir.path(), "r1", &[phase("r1", "e1")]);
-    ingest_once(&db, dir.path(), ActorState::Unknown)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Unknown).await.unwrap();
     assert_eq!(
         ledger::get(&db, "r1").await.unwrap().unwrap().status,
         "acting"
     );
-    ingest_once(&db, dir.path(), ActorState::Absent)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert_eq!(row.status, "failed");
 }
@@ -491,15 +459,14 @@ fn inode_ownership_modes_symlinks_and_hardlinks_are_checked() {
 async fn inode_refusals_are_named_on_the_ledger_row() {
     let dir = root();
     let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
     write_events(dir.path(), "r1", &[phase("r1", "e1")]);
     fs::set_permissions(
         dir.path().join("r1.jsonl"),
         fs::Permissions::from_mode(0o666),
     )
     .unwrap();
-    ingest_once(&db, dir.path(), ActorState::Unknown)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Unknown).await.unwrap();
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert!(row.events.is_empty());
     assert_eq!(row.faults[0].name, "unexpected_mode");
@@ -511,9 +478,7 @@ async fn inode_refusals_are_named_on_the_ledger_row() {
         dir.path().join("r1.jsonl"),
     )
     .unwrap();
-    ingest_once(&db, dir.path(), ActorState::Unknown)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Unknown).await.unwrap();
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert!(row.faults.iter().any(|f| f.name == "symlink_refused"));
 }
@@ -530,14 +495,11 @@ fn validates_all_outcomes_and_refuses_wrong_rebuild_or_malformed_envelopes() {
 async fn changed_directory_mode_is_refused_on_existing_rows() {
     let dir = root();
     let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
     write_events(dir.path(), "r1", &[phase("r1", "e1")]);
-    ingest_once(&db, dir.path(), ActorState::Running)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Running).await.unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
-    ingest_once(&db, dir.path(), ActorState::Absent)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert_eq!(
         row.status, "acting",
@@ -664,14 +626,17 @@ fn owner_only_umask_modes_are_valid_but_special_modes_are_not() {
 async fn observes_actor_after_snapshot_so_launch_cannot_fail_a_new_journal() {
     let dir = root();
     let db = db().await;
-    ingest_with_observation(&db, dir.path(), || async {
-        write_events(dir.path(), "r1", &[phase("r1", "e1")]);
-        ActorState::Absent
-    })
-    .await
-    .unwrap();
+    let ingest = RebuildIngest::new(dir.path());
+    ingest
+        .pass_observing(&db, || async {
+            write_events(dir.path(), "r1", &[phase("r1", "e1")]);
+            ActorState::Absent
+        })
+        .await
+        .unwrap();
     assert!(ledger::get(&db, "r1").await.unwrap().is_none());
-    ingest_with_observation(&db, dir.path(), || async { ActorState::Running })
+    ingest
+        .pass_observing(&db, || async { ActorState::Running })
         .await
         .unwrap();
     assert_eq!(
@@ -684,15 +649,14 @@ async fn observes_actor_after_snapshot_so_launch_cannot_fail_a_new_journal() {
 async fn unreadable_malformed_or_missing_journals_do_not_prove_missing_outcomes() {
     let dir = root();
     let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
     write_events(dir.path(), "r1", &[phase("r1", "e1")]);
     fs::set_permissions(
         dir.path().join("r1.jsonl"),
         fs::Permissions::from_mode(0o666),
     )
     .unwrap();
-    ingest_once(&db, dir.path(), ActorState::Absent)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert_eq!(row.status, "acting");
     assert!(row.outcome.is_none());
@@ -707,18 +671,141 @@ async fn unreadable_malformed_or_missing_journals_do_not_prove_missing_outcomes(
         .unwrap()
         .write_all(b"{torn")
         .unwrap();
-    ingest_once(&db, dir.path(), ActorState::Absent)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
     assert_eq!(
         ledger::get(&db, "r1").await.unwrap().unwrap().status,
         "acting"
     );
     fs::remove_file(dir.path().join("r1.jsonl")).unwrap();
-    ingest_once(&db, dir.path(), ActorState::Absent)
-        .await
-        .unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
     let row = ledger::get(&db, "r1").await.unwrap().unwrap();
     assert_eq!(row.status, "acting");
     assert!(row.faults.iter().any(|f| f.name == "journal_missing"));
+}
+
+fn outcome(id: &str) -> Value {
+    json!({"event":"outcome","rebuild":id,"at":"2026-11-07T13:01:00Z","type":"outcome","outcome":"done","summary":"installed"})
+}
+
+fn append(root: &Path, id: &str, event: &Value) {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .open(root.join(format!("{id}.jsonl")))
+        .unwrap();
+    writeln!(file, "{event}").unwrap();
+}
+
+#[tokio::test]
+async fn finished_unchanged_journals_are_neither_read_nor_written_however_many_there_are() {
+    let dir = root();
+    let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
+    let mut costs = Vec::new();
+    for count in [1, 20] {
+        for n in 0..count {
+            let id = format!("r{n}");
+            write_events(dir.path(), &id, &[phase(&id, "e1"), outcome(&id)]);
+        }
+        ingest.pass(&db, ActorState::Absent).await.unwrap();
+        for actor in [ActorState::Absent, ActorState::Running, ActorState::Unknown] {
+            let (writes, statements) = (db.write_attempt_count(), db.statement_count());
+            assert_eq!(ingest.pass(&db, actor).await.unwrap(), 0);
+            assert_eq!(db.write_attempt_count(), writes, "{actor:?}");
+            costs.push(db.statement_count() - statements);
+        }
+    }
+    assert!(
+        costs.iter().all(|cost| *cost == costs[0]),
+        "a quiet pass must not cost more as finished rebuilds accumulate: {costs:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_active_journal_is_not_written_but_its_actors_death_is() {
+    let dir = root();
+    let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
+    write_events(dir.path(), "r1", &[phase("r1", "e1")]);
+    ingest.pass(&db, ActorState::Running).await.unwrap();
+    let writes = db.write_attempt_count();
+    ingest.pass(&db, ActorState::Running).await.unwrap();
+    assert_eq!(db.write_attempt_count(), writes);
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    let row = ledger::get(&db, "r1").await.unwrap().unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.summary.as_deref(), Some("actor died during build"));
+
+    append(dir.path(), "r1", &outcome("r1"));
+    assert_eq!(ingest.pass(&db, ActorState::Absent).await.unwrap(), 1);
+    let row = ledger::get(&db, "r1").await.unwrap().unwrap();
+    assert_eq!(row.status, "done");
+}
+
+#[tokio::test]
+async fn appends_to_finished_journals_and_new_journals_are_ingested_warm_and_after_a_restart() {
+    let dir = root();
+    let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
+    write_events(dir.path(), "r1", &[phase("r1", "e1"), outcome("r1")]);
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    let late = |event: &str| json!({"event":event,"rebuild":"r1","at":"2026-11-07T13:02:00Z","type":"fact","facts":{event:true}});
+    append(dir.path(), "r1", &late("warm"));
+    write_events(dir.path(), "r2", &[phase("r2", "e1")]);
+    assert_eq!(ingest.pass(&db, ActorState::Running).await.unwrap(), 2);
+
+    append(dir.path(), "r1", &late("restarted"));
+    append(dir.path(), "r2", &outcome("r2"));
+    let restarted = RebuildIngest::new(dir.path());
+    assert_eq!(restarted.pass(&db, ActorState::Absent).await.unwrap(), 2);
+    let row = ledger::get(&db, "r1").await.unwrap().unwrap();
+    assert_eq!(row.facts, json!({"warm":true,"restarted":true}));
+    assert_eq!(row.events.len(), 4);
+    let row = ledger::get(&db, "r2").await.unwrap().unwrap();
+    assert_eq!(row.status, "done");
+}
+
+#[tokio::test]
+async fn a_torn_journal_rests_once_its_actor_is_gone_and_wakes_when_completed() {
+    let dir = root();
+    let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
+    write_events(dir.path(), "r1", &[phase("r1", "e1")]);
+    let line = outcome("r1").to_string();
+    let (head, tail) = line.split_at(20);
+    let path = dir.path().join("r1.jsonl");
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(head.as_bytes()).unwrap();
+    ingest.pass(&db, ActorState::Running).await.unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    let row = ledger::get(&db, "r1").await.unwrap().unwrap();
+    assert_eq!(row.status, "acting");
+    let writes = db.write_attempt_count();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    assert_eq!(db.write_attempt_count(), writes);
+    writeln!(file, "{tail}").unwrap();
+    assert_eq!(ingest.pass(&db, ActorState::Absent).await.unwrap(), 1);
+    let row = ledger::get(&db, "r1").await.unwrap().unwrap();
+    assert_eq!(row.status, "done");
+}
+
+#[tokio::test]
+async fn a_finished_journal_whose_permissions_change_or_that_vanishes_is_judged_again() {
+    let dir = root();
+    let db = db().await;
+    let ingest = RebuildIngest::new(dir.path());
+    write_events(dir.path(), "r1", &[outcome("r1")]);
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    let path = dir.path().join("r1.jsonl");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    fs::remove_file(&path).unwrap();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    let row = ledger::get(&db, "r1").await.unwrap().unwrap();
+    let names: Vec<&str> = row.faults.iter().map(|fault| fault.name.as_str()).collect();
+    assert_eq!(names, ["unexpected_mode", "journal_missing"]);
+    assert_eq!(row.status, "done");
+    let writes = db.write_attempt_count();
+    ingest.pass(&db, ActorState::Absent).await.unwrap();
+    assert_eq!(db.write_attempt_count(), writes);
 }

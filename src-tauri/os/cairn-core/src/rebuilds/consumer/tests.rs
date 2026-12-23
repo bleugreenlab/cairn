@@ -899,7 +899,9 @@ async fn a_crash_after_report_and_before_acknowledgement_replays_the_same_receip
         json!({"type":"outcome","outcome":"failed","summary":"build failed"}),
     );
     f.launchd.set(ActorState::Absent);
-    crate::rebuilds::ingest_once(&f.orch.db.local, &f.host().rebuilds, ActorState::Absent)
+    f.consumer
+        .ingest
+        .pass(&f.orch.db.local, ActorState::Absent)
         .await
         .unwrap();
     let row = ledger::get(&f.orch.db.local, &id).await.unwrap().unwrap();
