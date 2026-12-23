@@ -11868,6 +11868,10 @@ pub struct LearnedResourceEstimate {
 /// of executor, not the messages or field semantics. The redirection-stripping
 /// lexer entry point is used only by the runner. Older peers continue to
 /// receive and execute the same shell commands and existing admission fields.
+///
+/// The runner folds process peaks and OOM evidence after receiving reports.
+/// Older executors report the same measurements and interpret the same
+/// admission fields; only the runner's stored ledger and placement change.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]

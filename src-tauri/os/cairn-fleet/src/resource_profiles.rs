@@ -1648,6 +1648,7 @@ enum PeakStep {
         tree_at: u64,
         by: Supersession,
     },
+    UnsizedKill,
     Unrelated,
 }
 
@@ -1659,8 +1660,12 @@ enum Supersession {
 
 impl PlatformPeak {
     fn fold(&mut self, row: Self) {
-        self.standing = self.standing.max(row.standing);
-        self.standing_tree_at = self.standing_tree_at.max(row.standing_tree_at);
+        if row.standing > self.standing {
+            self.standing = row.standing;
+            self.standing_tree_at = row.standing_tree_at;
+        } else if row.standing.is_some() && row.standing == self.standing {
+            self.standing_tree_at = self.standing_tree_at.max(row.standing_tree_at);
+        }
         self.from_nothing = self.from_nothing.saturating_add(row.from_nothing);
         self.compiled = self.compiled.saturating_add(row.compiled);
         self.since = match (self.since, row.since) {
@@ -1676,12 +1681,21 @@ impl PlatformPeak {
     }
 
     fn step(&self, reading: &PeakReading, streak: bool) -> PeakStep {
-        if reading.killed
-            || self
-                .standing
-                .is_none_or(|standing| reading.bytes >= standing)
+        if self
+            .standing
+            .is_none_or(|standing| reading.bytes >= standing)
         {
             return PeakStep::Raised;
+        }
+        if reading.killed {
+            return if reading.bytes == 0 {
+                PeakStep::UnsizedKill
+            } else {
+                PeakStep::Lower {
+                    counts: false,
+                    compiled: false,
+                }
+            };
         }
         let Some(tree_at) = reading.tree_committed_at_unix_ms else {
             return PeakStep::Unrelated;
@@ -1872,10 +1886,13 @@ async fn fold_process_peak(
         (sql, values)
     };
     match &step {
-        PeakStep::Raised => {
+        PeakStep::Raised | PeakStep::UnsizedKill => {
             conn.execute(restart.as_str(), platform_values.clone())
                 .await?;
-            if let Some(tree_at) = reading.tree_committed_at_unix_ms {
+            if let Some(tree_at) = reading
+                .tree_committed_at_unix_ms
+                .filter(|_| matches!(step, PeakStep::Raised))
+            {
                 let (sql, values) = stand_on(tree_at);
                 conn.execute(sql.as_str(), values).await?;
             }
@@ -1921,16 +1938,18 @@ async fn fold_process_peak(
             tree_at,
             by,
         } => {
-            let mut values = platform_values.clone();
-            let (to, named) = (at(&values, 1), at(&values, 2));
+            let mut values = here_values.clone();
+            let (to, named, tree) = (at(&values, 1), at(&values, 2), at(&values, 3));
             let sql = format!(
                 "UPDATE {table} SET upper_process_peak_bytes = ?{to},
-                     process_peak_name = COALESCE(?{named}, process_peak_name)
-                 WHERE {platform} AND upper_process_peak_bytes > ?{to}"
+                     process_peak_name = COALESCE(?{named}, process_peak_name),
+                     peak_tree_committed_at_unix_ms = ?{tree}
+                 WHERE ({platform} AND upper_process_peak_bytes >= ?{to}) OR ({here})"
             );
             values.extend([
                 Value::Integer(*bytes as i64),
                 name.clone().map_or(Value::Null, Value::Text),
+                Value::Integer(*tree_at as i64),
             ]);
             conn.execute(sql.as_str(), values).await?;
             if let PeakRows::Identity(_) = rows {
@@ -1947,8 +1966,6 @@ async fn fold_process_peak(
             }
             conn.execute(restart.as_str(), platform_values.clone())
                 .await?;
-            let (sql, values) = stand_on(*tree_at);
-            conn.execute(sql.as_str(), values).await?;
             tracing::info!(
                 scope = %rows.describe(),
                 platform = %format!("{} {}", context.os, context.arch),
@@ -5719,6 +5736,148 @@ mod process_peak_tests {
         );
     }
 
+    #[test]
+    fn standing_timestamp_comes_from_rows_at_the_platform_peak() {
+        let row = |bytes, tree_at| PlatformPeak {
+            standing: Some(bytes),
+            standing_tree_at: Some(tree_at),
+            ..PlatformPeak::default()
+        };
+        for rows in [[row(4, 30), row(33, 10)], [row(33, 10), row(4, 30)]] {
+            let mut held = PlatformPeak::default();
+            for row in rows {
+                held.fold(row);
+            }
+            assert_eq!((held.standing, held.standing_tree_at), (Some(33), Some(10)));
+            held.fold(row(33, 20));
+            assert_eq!(held.standing_tree_at, Some(20));
+        }
+    }
+
+    #[test]
+    fn a_kill_at_or_above_standing_is_raised() {
+        let held = standing_at_30();
+        for bytes in [30 * GIB, 31 * GIB] {
+            let mut reading = whole(bytes, 2, true, true);
+            reading.killed = true;
+            assert_eq!(held.step(&reading, false), PeakStep::Raised);
+            assert_eq!(
+                PlatformPeak::default().step(&reading, false),
+                PeakStep::Raised
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn below_standing_class_kills_preserve_age_and_bound_the_replacement() {
+        for (kill, clean, expected) in [(4, 21, 21), (10, 2, 10), (33, 21, 33)] {
+            let db = Arc::new(
+                cairn_core_base::storage::migrated_test_db("class-kill-supersession.db").await,
+            );
+            let observe = |machine: &'static str, meta, kind, tree| {
+                let db = db.clone();
+                async move {
+                    observe_suite(
+                        db,
+                        Some("cairn/class:cargoTest"),
+                        CellCommandClass::CargoTest,
+                        &context(machine),
+                        &meta,
+                        kind,
+                        MachineAdmission::default(),
+                        dated(tree),
+                    )
+                    .await
+                }
+            };
+            let evidence = |machine: &'static str| {
+                let db = db.clone();
+                async move {
+                    db.write(move |conn| {
+                        Box::pin(async move {
+                            let mut rows = conn
+                                .query(
+                                    "SELECT upper_process_peak_bytes, peak_tree_committed_at_unix_ms,
+                                            lower_from_nothing, lower_compiled, lower_since_unix_ms,
+                                            lower_process_peak_bytes
+                                     FROM suite_memory_evidence
+                                     WHERE suite_key='cairn/class:cargoTest' AND executor_class=?1",
+                                    params![machine],
+                                )
+                                .await?;
+                            let row = rows.next().await?.unwrap();
+                            Ok((
+                                row.get::<i64>(0)?,
+                                row.get::<Option<i64>>(1)?,
+                                row.get::<i64>(2)?,
+                                row.get::<i64>(3)?,
+                                row.get::<Option<i64>>(4)?,
+                                row.get::<Option<i64>>(5)?,
+                            ))
+                        })
+                    })
+                    .await
+                    .unwrap()
+                }
+            };
+            let fedora = "fedora:fedora";
+            let small = "bgsrv-ub3:bgsrv-ub3";
+            let ok = CompletionKind::Succeeded;
+            observe(fedora, from_nothing(33 * GIB, 1), ok, 1).await;
+            observe(fedora, from_nothing(clean * GIB, 2), ok, 2).await;
+            for at in 3..=u64::from(PEAK_AGED_AFTER_COMPILES) {
+                observe(fedora, warm_compile(clean * GIB, at), ok, 2).await;
+            }
+            let before = evidence(fedora).await;
+            assert_eq!(
+                before,
+                (
+                    33 * GIB as i64,
+                    Some(1),
+                    1,
+                    9,
+                    Some(2),
+                    Some((clean * GIB) as i64)
+                )
+            );
+            observe(
+                small,
+                oom_killed_for_test(kill * GIB, Some(64 * GIB), 0, DAY_MS),
+                CompletionKind::Failed,
+                4,
+            )
+            .await;
+            if kill < 33 {
+                assert_eq!(evidence(fedora).await, before);
+                assert_eq!(
+                    evidence(small).await,
+                    (
+                        (kill * GIB) as i64,
+                        None,
+                        0,
+                        0,
+                        None,
+                        Some((kill * GIB) as i64)
+                    )
+                );
+            } else {
+                assert_eq!(
+                    evidence(fedora).await,
+                    (33 * GIB as i64, Some(1), 0, 0, None, None)
+                );
+                assert_eq!(
+                    evidence(small).await,
+                    (33 * GIB as i64, Some(4), 0, 0, None, None)
+                );
+            }
+            observe(fedora, warm_compile(clean * GIB, 8 * DAY_MS), ok, 3).await;
+            assert_eq!(evidence(fedora).await.0, (expected * GIB) as i64);
+            if kill < 33 {
+                assert_eq!(evidence(fedora).await.1, Some(4));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_kill_without_a_size_starts_a_class_suites_age_over() {
         let db = Arc::new(
@@ -5871,16 +6030,16 @@ mod process_peak_tests {
             compile(day, false).await;
         }
         let killed_at = base + 5 * DAY_MS + DAY_MS / 2;
-        killed_on(&db, &ub3, &id, 25 * GIB, killed_at, dated(killed_at)).await;
+        killed_on(&db, &ub3, &id, 31 * GIB, killed_at, dated(killed_at)).await;
         for day in 6..=9 {
             compile(day, false).await;
         }
         assert_eq!(
             judged_on(&db, &fedora, &id).await,
-            30 * GIB,
-            "ten whole compiles across nine days, but the kill started the age over"
+            31 * GIB,
+            "the above-standing kill started the age over"
         );
-        assert_eq!(kill_floor_on(&db, &ub3, &id).await, Some(25 * GIB));
+        assert_eq!(kill_floor_on(&db, &ub3, &id).await, Some(31 * GIB));
         compile(10, true).await;
         for day in 11..=15 {
             compile(day, false).await;
