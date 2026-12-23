@@ -8,6 +8,7 @@ use cairn_platform::services::process::{ChildProcess, SpawnConfig};
 use serde_json::{json, Value};
 
 pub(crate) const QUOTA_NOTICE: &str = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 60h50m27s.\n";
+#[cfg(target_os = "macos")]
 pub(crate) const QUOTA_NOTICE_SECONDS: i64 = 219_027;
 
 type Frames = Arc<Mutex<Vec<Value>>>;
@@ -133,6 +134,7 @@ pub(crate) struct AcpPipeHost {
     pub homes_out_of_quota: Mutex<Vec<String>>,
 }
 
+#[cfg(target_os = "macos")]
 impl AcpPipeHost {
     pub fn spawned_homes(&self) -> Vec<String> {
         self.spawned
