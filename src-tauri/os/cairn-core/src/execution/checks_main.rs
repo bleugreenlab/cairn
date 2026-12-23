@@ -9072,6 +9072,7 @@ mod tests {
             reuse_refusal: None,
             verdict_runtime: vec![],
             memory_class: Default::default(),
+            fixes: false,
         };
         let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
             &claim.commit_sha,

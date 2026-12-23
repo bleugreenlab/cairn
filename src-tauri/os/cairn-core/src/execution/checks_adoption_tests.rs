@@ -208,6 +208,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
             reuse_refusal: None,
             verdict_runtime: vec![],
             memory_class: Default::default(),
+            fixes: false,
         },
         related: None,
         timeout_ms: 1000,
@@ -1300,6 +1301,7 @@ fn recording_plan(
         reuse_refusal: None,
         verdict_runtime: vec![],
         memory_class: Default::default(),
+        fixes: false,
     };
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
         "original-commit",
@@ -2493,6 +2495,7 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
             check_toolchain_identity(),
         ),
         memory_class: Default::default(),
+        fixes: false,
     };
     record_fresh_check_observation(
         local.clone(),
@@ -2788,6 +2791,7 @@ async fn explicit_turn_end_producer_ignores_a_misleading_requested_stream_label(
                 duration_ms: Some(1),
                 provenance: None,
                 publication: None,
+                unapplied_changes: Vec::new(),
             }))
         },
         |_| {},

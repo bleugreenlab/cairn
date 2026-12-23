@@ -7,6 +7,8 @@ pub struct CheckExecResult {
     pub timed_out: bool,
     pub duration_ms: Option<i64>,
     pub provenance: Option<CellExecutionMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unapplied_changes: Vec<String>,
     #[serde(skip)]
     pub(crate) publication: Option<crate::fleet::PublicationCoordination>,
 }

@@ -232,6 +232,9 @@ pub(crate) fn content_identity(
         field(&mut hasher, "tree");
         field(&mut hasher, check.tree.as_str());
     }
+    if check.fixes {
+        field(&mut hasher, "fixes");
+    }
     if let Some(change) = change {
         field(&mut hasher, "change");
         field(&mut hasher, change);

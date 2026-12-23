@@ -4464,6 +4464,7 @@ impl ReviewGroupRecorder {
                             timed_out: result.timed_out,
                             duration_ms: result.duration_ms,
                             provenance: result.provenance.clone(),
+                            unapplied_changes: result.unapplied_changes.clone(),
                             publication: result.publication.clone(),
                         }),
                         Err(error) => Err(error.clone()),
@@ -6750,6 +6751,7 @@ pinBumps:
                 duration_ms: Some(7),
                 provenance: None,
                 publication: None,
+                unapplied_changes: Vec::new(),
             }),
         )])
     }
@@ -7318,6 +7320,7 @@ pinBumps:
                 reuse_refusal: None,
                 verdict_runtime: Vec::new(),
                 memory_class: Default::default(),
+                fixes: false,
             },
             format!("input-{name}"),
         )

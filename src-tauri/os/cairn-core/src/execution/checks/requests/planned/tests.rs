@@ -15,6 +15,7 @@ fn request() -> PlannedCheckRequest {
         verdict_executor_ids: None,
         config_error: None,
         memory_class: Default::default(),
+        fixes: false,
     };
     let producer = CheckProducer::new(CheckConsumer::Write, "wave");
     let coordinate = crate::execution::cache::SealedCheckCoordinate::new(
@@ -132,6 +133,7 @@ fn returned() -> Returned {
                 duration_ms: Some(1),
                 provenance: None,
                 publication: None,
+                unapplied_changes: Vec::new(),
             }),
         )]),
         identity: Some(("physical".into(), "attempt".into())),

@@ -199,6 +199,10 @@ pub(super) fn split_write_check_batch_outcome(
                                 item.tracked_modifications.as_ref(),
                             );
                             Ok(CheckExecResult {
+                                unapplied_changes: item
+                                    .tracked_modifications
+                                    .map(|evidence| evidence.paths)
+                                    .unwrap_or_default(),
                                 exit_code: item.exit_code,
                                 output,
                                 timed_out: item.timed_out,

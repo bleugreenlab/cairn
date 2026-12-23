@@ -2210,6 +2210,11 @@ where
                     other => other,
                 };
 
+                let mut exec_outcome = exec_outcome;
+                let unapplied_fix = exec_outcome
+                    .as_mut()
+                    .is_ok_and(|result| fail_unapplied_fix(plan, result));
+
                 let transient_within_grace = false;
 
                 let (
@@ -2228,6 +2233,7 @@ where
                         timed_out,
                         duration_ms,
                         provenance,
+                        unapplied_changes: _,
                         publication,
                     }) => (
                         exit_code,
@@ -2281,6 +2287,8 @@ where
                         cache_corruption: false,
                         implied_requirement: None,
                     })
+                } else if unapplied_fix {
+                    None
                 } else {
                     classify_check_failure(
                         &plan.command,
@@ -2301,6 +2309,7 @@ where
                 let failure_kind = classification.as_ref().map(|c| c.kind);
                 if producer.consumer == CheckConsumer::TurnEnd
                     && failure_kind.is_none()
+                    && !unapplied_fix
                     && exit_code.is_some_and(|code| code != 0)
                     && parsed
                         .as_ref()
@@ -2583,8 +2592,18 @@ where
                                 .and_then(|meta| meta.verdict_environment_hash.clone()),
                             transient_within_grace,
                         };
-                        let reuse =
-                            check_reuse_decision(&plan.command, failure_kind, parsed.as_ref());
+                        // WHY: a reusable red would answer the next write wave at this key from the
+                        // cache, and the fixer would never run to fold its fix.
+                        let reuse = if unapplied_fix {
+                            CheckReuseDecision {
+                                reusable: false,
+                                reason: Some(
+                                    "the fixer's changes are not in the evaluated commit".into(),
+                                ),
+                            }
+                        } else {
+                            check_reuse_decision(&plan.command, failure_kind, parsed.as_ref())
+                        };
                         let mut observation = fresh_observation_write(
                             project_id,
                             &sealed_coordinates[index],

@@ -1996,6 +1996,44 @@ pub(super) fn append_tracked_modification_evidence(
     }
 }
 
+const NAMED_UNAPPLIED_PATHS: usize = 20;
+
+pub(super) fn fail_unapplied_fix(plan: &CheckPlan, result: &mut CheckExecResult) -> bool {
+    if !plan.fixes || result.timed_out || result.unapplied_changes.is_empty() {
+        return false;
+    }
+    let Some(exit_code) = result.exit_code else {
+        return false;
+    };
+    let paths = &result.unapplied_changes;
+    let mut named = paths
+        .iter()
+        .take(NAMED_UNAPPLIED_PATHS)
+        .map(|path| format!("`{path}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > NAMED_UNAPPLIED_PATHS {
+        named.push_str(&format!(
+            " and {} more",
+            paths.len() - NAMED_UNAPPLIED_PATHS
+        ));
+    }
+    if !result.output.is_empty() {
+        result.output.push_str("\n\n");
+    }
+    result.output.push_str(&format!(
+        "`{}` fixes files, and its command (exit {exit_code}) changed {named}. The evaluated \
+         commit does not contain those changes, so the check fails: they need to be committed.",
+        plan.name,
+    ));
+    // WHY: main incidents, the compile store and the cache projection all read a failed row as a
+    // nonzero exit code.
+    if exit_code == 0 {
+        result.exit_code = Some(1);
+    }
+    true
+}
+
 pub(super) fn stopped_command_failure(
     stop: &cairn_common::executor_protocol::CommandStop,
     output: &str,
@@ -2134,6 +2172,9 @@ pub(super) fn outcome_result(
             append_sandbox_denial_evidence(&mut output, &sandbox_denials);
             append_tracked_modification_evidence(&mut output, tracked_modifications.as_ref());
             Ok(CheckExecResult {
+                unapplied_changes: tracked_modifications
+                    .map(|evidence| evidence.paths)
+                    .unwrap_or_default(),
                 exit_code,
                 output,
                 timed_out,

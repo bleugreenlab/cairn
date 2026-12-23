@@ -435,6 +435,7 @@ async fn spawn(
             declared_environment,
         )),
         publication: None,
+        unapplied_changes: Vec::new(),
     })
 }
 

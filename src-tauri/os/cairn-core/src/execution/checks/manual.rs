@@ -2581,6 +2581,7 @@ impl CheckContractSnapshot {
                 verdict_executor_ids: None,
                 config_error: None,
                 memory_class: Default::default(),
+                fixes: false,
             },
             related: None,
             timeout_ms: 1000,

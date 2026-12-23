@@ -3128,6 +3128,7 @@ fn main_health_full_tree_planning_uses_explicit_full_command() {
         verdict_executor_ids: None,
         config_error: None,
         memory_class: Default::default(),
+        fixes: false,
     };
 
     let plans = resolve_full_tree_plans(vec![planned], &checks);
@@ -5725,6 +5726,7 @@ fn a_completion_racing_slot_retirement_is_never_represented() {
             duration_ms: Some(1),
             provenance: None,
             publication: None,
+            unapplied_changes: Vec::new(),
         }),
     );
     assert_eq!(
@@ -6300,6 +6302,7 @@ async fn remote_executor_without_environment_identity_is_not_reusable() {
                     duration_ms: Some(12_345),
                     provenance: Some(provenance),
                     publication: None,
+                    unapplied_changes: Vec::new(),
                 })
             }
         },
@@ -6751,6 +6754,7 @@ fn plan(name: &str, command: &str) -> CheckPlan {
             test_expected_toolchain(),
         ),
         memory_class: Default::default(),
+        fixes: false,
     }
 }
 
@@ -6837,6 +6841,7 @@ fn exec_ok(exit_code: Option<i32>, output: impl Into<String>) -> Result<CheckExe
         duration_ms: None,
         provenance: None,
         publication: None,
+        unapplied_changes: Vec::new(),
     })
 }
 
@@ -6969,6 +6974,7 @@ fn exec_on_executor(
             build_job_processes: None,
         }),
         publication: None,
+        unapplied_changes: Vec::new(),
     })
 }
 
@@ -9478,6 +9484,7 @@ async fn evaluate_infra_suite(
                 duration_ms: None,
                 provenance: None,
                 publication: None,
+                unapplied_changes: Vec::new(),
             }),
         );
     }
@@ -10048,6 +10055,7 @@ async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
                     duration_ms: None,
                     provenance: None,
                     publication: None,
+                    unapplied_changes: Vec::new(),
                 }),
                 1 => Err("Failed to spawn command: No such file or directory".to_string()),
                 _ => Ok(CheckExecResult {
@@ -10057,6 +10065,7 @@ async fn miss_classifies_and_persists_timeout_spawn_and_signal() {
                     duration_ms: None,
                     provenance: None,
                     publication: None,
+                    unapplied_changes: Vec::new(),
                 }),
             }
         },
@@ -11492,4 +11501,241 @@ fn a_cancelled_run_carries_its_cause_to_the_reply() {
     assert!(CancelCause::Superseded.is_intentional());
     assert!(!CancelCause::RunnerStopping.is_intentional());
     assert!(!CancelCause::Unrecorded.is_intentional());
+}
+
+const NOTICES: &str = "bun run third-party-notices";
+
+fn notices_plan(fixes: bool) -> CheckPlan {
+    CheckPlan {
+        fixes,
+        ..plan("third-party-notices", NOTICES)
+    }
+}
+
+fn pure_verdict_result(exit_code: i32, modified: &[&str], batched: bool) -> CheckExecResult {
+    let metadata = exec_on_executor(
+        Some(exit_code),
+        "",
+        "bglab-ub",
+        current_check_environment_fingerprint(),
+    )
+    .unwrap()
+    .provenance
+    .unwrap();
+    let evidence = (!modified.is_empty()).then(|| {
+        cairn_common::executor_protocol::TrackedModificationEvidence {
+            paths: modified.iter().map(|path| path.to_string()).collect(),
+            files_changed: modified.len(),
+            lines_added: 1,
+            lines_deleted: 1,
+            index_restore_failure: None,
+        }
+    });
+    let completed = |output: String, tracked_modifications| CellOutcome::Completed {
+        request_id: "request".into(),
+        attempt_id: "attempt".into(),
+        exit_code: Some(exit_code),
+        output,
+        timed_out: false,
+        metadata,
+        mutation_delta: None,
+        sandbox_denials: Vec::new(),
+        tracked_modifications,
+        node_scratch: None,
+    };
+    let account = cairn_fleet::execution_lifetime::CellAccount::default();
+    if !batched {
+        return check_result_from_cell_outcome(
+            completed("regenerated".into(), evidence),
+            &account,
+            None,
+        )
+        .unwrap();
+    }
+    let item = serde_json::json!({
+        "header": "third-party-notices", "body": "regenerated", "succeeded": exit_code == 0,
+        "suspended": false, "exitCode": exit_code, "startedAtUnixMs": 1,
+        "finishedAtUnixMs": 2, "durationMs": 1, "trackedModifications": evidence,
+    });
+    let (mut results, _) = split_write_check_batch_outcome(
+        completed(serde_json::to_string(&[item]).unwrap(), None),
+        &account,
+        1,
+    );
+    results.remove(0).unwrap()
+}
+
+async fn record_notices(
+    db: &Arc<LocalDb>,
+    fixes: bool,
+    result: &CheckExecResult,
+    executions: &Arc<std::sync::atomic::AtomicUsize>,
+) -> CheckOutcome {
+    run_planned_checks(
+        db.clone(),
+        "project-a",
+        "tree-notices",
+        "job-a",
+        &[(notices_plan(fixes), "ih-notices".to_string())],
+        "tool",
+        CheckExecMode::Shared,
+        None,
+        |_, _, _| {
+            executions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let result = result.clone();
+            async move { Ok::<_, String>(result) }
+        },
+        |_| {},
+    )
+    .await
+    .remove(0)
+}
+
+async fn stored_verdict(db: &LocalDb, outcome: &CheckOutcome) -> (String, i64, i64, i64, String) {
+    let id = outcome.recorded.as_ref().expect("recorded").id.clone();
+    db.query_opt(
+        "SELECT verdict,exit_code,complete,reusable,output_tail
+           FROM check_result_observations WHERE id=?1",
+        (id,),
+        |row| {
+            Ok((
+                row.text(0)?,
+                row.i64(1)?,
+                row.i64(2)?,
+                row.i64(3)?,
+                row.text(4)?,
+            ))
+        },
+    )
+    .await
+    .unwrap()
+    .expect("the observation row")
+}
+
+#[tokio::test]
+async fn a_fixer_whose_changes_were_discarded_fails_and_runs_again() {
+    for (exit_code, batched) in [(0, false), (0, true), (3, false)] {
+        let db = cache_db().await;
+        let executions = Arc::default();
+        let result = pure_verdict_result(exit_code, &["web/inventory.json", "NOTICES"], batched);
+
+        let outcome = record_notices(&db, true, &result, &executions).await;
+        assert!(!outcome.passed);
+        assert!(outcome.is_genuine_failure(), "{:?}", outcome.failure_kind);
+        let (verdict, stored_exit, _, reusable, tail) = stored_verdict(&db, &outcome).await;
+        assert_eq!(
+            (verdict.as_str(), stored_exit, reusable),
+            ("failed", i64::from(exit_code.max(1)), 0)
+        );
+        assert!(
+            tail.contains(&format!(
+                "(exit {exit_code}) changed `web/inventory.json`, `NOTICES`"
+            )) && tail.contains("they need to be committed"),
+            "{tail}"
+        );
+
+        record_notices(&db, true, &result, &executions).await;
+        assert_eq!(
+            executions.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a stored red must not keep a later write wave from running the fixer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_nonzero_fixer_with_discarded_changes_is_never_called_infrastructure() {
+    let output = "error: could not compile `serde`: process didn't exit successfully: \
+                  `rustc` (exit status: 254)";
+    assert!(
+        classify_check_failure(NOTICES, Some(254), false, false, None, output).is_some(),
+        "without discarded changes this output is an infrastructure failure"
+    );
+    let db = cache_db().await;
+    let executions = Arc::default();
+    let mut result = pure_verdict_result(254, &["NOTICES"], false);
+    result.output = output.into();
+
+    let outcome = record_notices(&db, true, &result, &executions).await;
+    assert!(outcome.is_genuine_failure(), "{:?}", outcome.failure_kind);
+    let (verdict, exit_code, _, reusable, tail) = stored_verdict(&db, &outcome).await;
+    assert_eq!((verdict.as_str(), exit_code, reusable), ("failed", 254, 0));
+    assert!(tail.contains("changed `NOTICES`"), "{tail}");
+    assert_eq!(
+        executions.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no uncached retry"
+    );
+}
+
+#[tokio::test]
+async fn a_fixer_that_changed_nothing_passes_and_is_reused() {
+    let db = cache_db().await;
+    let executions = Arc::default();
+    let result = pure_verdict_result(0, &[], false);
+    let outcome = record_notices(&db, true, &result, &executions).await;
+    assert!(outcome.passed);
+    let (verdict, exit_code, complete, reusable, _) = stored_verdict(&db, &outcome).await;
+    assert_eq!(
+        (verdict.as_str(), exit_code, complete, reusable),
+        ("passed", 0, 1, 1)
+    );
+    let again = record_notices(&db, true, &result, &executions).await;
+    assert!(again.passed && again.cached);
+    assert_eq!(executions.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_check_that_does_not_fix_keeps_its_pass_beside_the_discard_note() {
+    for batched in [false, true] {
+        let db = cache_db().await;
+        let result = pure_verdict_result(0, &["src-tauri/Cargo.lock"], batched);
+        let outcome = record_notices(&db, false, &result, &Arc::default()).await;
+        assert!(outcome.passed);
+        let (verdict, exit_code, _, _, tail) = stored_verdict(&db, &outcome).await;
+        assert_eq!((verdict.as_str(), exit_code), ("passed", 0));
+        assert!(
+            tail.contains("note: check modified tracked paths: src-tauri/Cargo.lock")
+                && !tail.contains("fixes files"),
+            "{tail}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pass_recorded_before_fixers_were_judged_is_not_reused() {
+    let fixer: CheckCommand = serde_yaml::from_str(&format!(
+        "command: {NOTICES}\nfixes: true\nexecutor: {{requiredToolchains: [bun, rust]}}\n"
+    ))
+    .unwrap();
+    let mut keyed_without_fixes = fixer.clone();
+    keyed_without_fixes.fixes = false;
+    let selector = InputSelector::from_globs(&["**".to_string()]);
+    let key = |check: &CheckCommand| {
+        check_input_hash(check, &selector, None, "tree", CheckChange::unknown("test"))
+    };
+    let (before, now) = (key(&keyed_without_fixes), key(&fixer));
+    let db = cache_db().await;
+    record_fresh_check_observation(
+        db.clone(),
+        reusable_observation_for(
+            "third-party-notices",
+            &before,
+            current_check_environment_fingerprint(),
+        ),
+    )
+    .unwrap();
+    let revision = ConfigRevision::InTreeCommit("commit-source".into());
+    let runs = |input_hash: &str| {
+        needs_execution(
+            db.clone(),
+            "project-a",
+            &revision,
+            &notices_plan(true),
+            input_hash,
+            &[],
+        )
+    };
+    assert!(!runs(&before), "the old pass is reusable under its own key");
+    assert!(runs(&now), "and never answers a fixer keyed by this build");
 }

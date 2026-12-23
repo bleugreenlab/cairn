@@ -1351,3 +1351,65 @@ async fn a_fold_retries_a_storage_failure_and_lands_once_it_clears() {
     );
     assert!(summary.contains(&head[..12]), "{summary}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(jj)]
+async fn a_fix_withheld_for_a_pending_conflict_fails_the_commit_it_did_not_fix() {
+    let Some(bin) = jj_bin() else {
+        return;
+    };
+    let project = project(&bin, "withheld-job", &one_fixer_contract()).await;
+    let db = &project.orch.db.local;
+    db.execute_script(format!(
+        "INSERT INTO jj_reconcile_intents
+           (id,project_id,store_path,target_branch,destination_commit,status,created_at,updated_at)
+         VALUES ('intent','proj','/store','main','dest','completed',1,1);
+         INSERT INTO jj_reconcile_items
+           (intent_id,bookmark,status,updated_at,resolution_state,diagnostic_version)
+         VALUES ('intent','{BRANCH}','completed',1,'open',1);
+         INSERT INTO jj_reconcile_incoming_files
+           (intent_id,bookmark,path,status,classification)
+         VALUES ('intent','{BRANCH}','a.txt','modified','conflicting');"
+    ))
+    .await
+    .unwrap();
+    let repo = project.repo.clone();
+    let machine = answer_fixers(&project.orch, move |request, _| {
+        rewrite(&repo, &request.base_commit, "a.txt").map(|delta_commit| {
+            crate::fleet::MutationDelta {
+                base_commit: request.base_commit.clone(),
+                delta_commit,
+                upload_receipt: None,
+            }
+        })
+    });
+
+    let summary = run_wave(&project).await.expect("the wave answers");
+    machine.abort();
+
+    assert_eq!(branch_head(&project), project.sealed, "nothing folded");
+    assert!(
+        summary.contains("\u{2717} fmt-a") && summary.contains("fix skipped for `a.txt`"),
+        "{summary}"
+    );
+    let rows = db
+        .query_all(
+            "SELECT commit_sha,verdict,reusable,output_tail FROM check_result_observations
+              WHERE check_name='fmt-a'",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.text(3)?)),
+        )
+        .await
+        .unwrap();
+    let [(commit, verdict, reusable, tail)] = rows.as_slice() else {
+        panic!("one observation: {rows:?}");
+    };
+    assert_eq!(
+        (commit, verdict.as_str(), *reusable),
+        (&project.sealed, "failed", 0)
+    );
+    assert!(
+        tail.contains("changed `a.txt`") && tail.contains("pending rebase conflict"),
+        "{tail}"
+    );
+}

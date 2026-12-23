@@ -2447,6 +2447,7 @@ async fn every_move_of_a_review_waves_board_announces_a_check_change() {
         verdict_executor_ids: None,
         config_error: None,
         memory_class: Default::default(),
+        fixes: false,
     };
     let checks: std::collections::HashMap<
         String,

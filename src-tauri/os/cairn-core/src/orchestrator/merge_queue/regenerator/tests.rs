@@ -163,6 +163,7 @@ fn scripted(answer: Answer, jj: cairn_core_base::jj::JjEnv) -> Arc<ScriptedLease
                         duration_ms: None,
                         provenance: None,
                         publication: None,
+                        unapplied_changes: Vec::new(),
                     })
                 };
                 let mut request =

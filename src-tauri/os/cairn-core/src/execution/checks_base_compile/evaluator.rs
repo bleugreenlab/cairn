@@ -919,6 +919,7 @@ note: function defined here
             verdict_executor_ids: None,
             config_error: None,
             memory_class: Default::default(),
+            fixes: false,
         };
         let producer = CheckProducer::new(CheckConsumer::TurnEnd, "a1");
         let request = |name: &str, platform: &str| {
@@ -1092,6 +1093,7 @@ note: function defined here
                                 duration_ms: Some(1),
                                 provenance: None,
                                 publication: None,
+                                unapplied_changes: Vec::new(),
                             })
                         }
                     },
@@ -1236,6 +1238,7 @@ note: function defined here
                 verdict_executor_ids: None,
                 config_error: None,
                 memory_class: Default::default(),
+                fixes: false,
             },
             "input-rust-tests".to_string(),
         )];
@@ -1317,6 +1320,7 @@ note: function defined here
                                 build_job_processes: None,
                             }),
                             publication: Some(shared.clone()),
+                            unapplied_changes: Vec::new(),
                         })
                     },
                     |_| {},
@@ -1692,6 +1696,7 @@ error: script \"test:rust:full\" exited with code 101
             verdict_executor_ids: None,
             config_error: None,
             memory_class: Default::default(),
+            fixes: false,
         }
     }
 
@@ -1766,6 +1771,7 @@ error: script \"test:rust:full\" exited with code 101
                         duration_ms: Some(1),
                         provenance: Some(provenance),
                         publication: None,
+                        unapplied_changes: Vec::new(),
                     })
                 }
             },

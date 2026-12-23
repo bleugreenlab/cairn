@@ -98,6 +98,8 @@ pub struct CheckPlan {
     pub(crate) config_error: Option<String>,
     #[serde(default)]
     pub(crate) memory_class: MemoryClass,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fixes: bool,
 }
 
 impl CheckPlan {
@@ -164,6 +166,7 @@ fn unexpandable_plan(
         verdict_executor_ids: None,
         config_error: Some(error),
         memory_class: MemoryClass::Heavy,
+        fixes: check.fixes,
     }
 }
 
@@ -208,6 +211,7 @@ fn plan_one(
             verdict_executor_ids: None,
             config_error,
             memory_class: MemoryClass::Heavy,
+            fixes: check.fixes,
         }
     };
 
@@ -261,6 +265,7 @@ fn plan_one(
             verdict_executor_ids: None,
             config_error: None,
             memory_class: inputs.memory_class(check, &matched),
+            fixes: check.fixes,
         }
     } else if check.command.contains(TARGETS_PLACEHOLDER) {
         if !placeholder_is_expandable(&check.command, TARGETS_PLACEHOLDER) {
@@ -290,6 +295,7 @@ fn plan_one(
                     verdict_executor_ids: None,
                     config_error: None,
                     memory_class: MemoryClass::Heavy,
+                    fixes: check.fixes,
                 }
             }
             _ => {
@@ -311,6 +317,7 @@ fn plan_one(
                     verdict_executor_ids: None,
                     config_error: None,
                     memory_class: MemoryClass::Heavy,
+                    fixes: check.fixes,
                 }
             }
         }

@@ -578,6 +578,7 @@ fn plan(member: &str, head: &str) -> (CheckPlan, String) {
                 crate::execution::checks::check_toolchain_identity(),
             ),
             memory_class: Default::default(),
+            fixes: false,
         },
         input_hash(member, head),
     )
@@ -603,6 +604,7 @@ fn group_results(
                     duration_ms: Some(5),
                     provenance: None,
                     publication: Some(publication),
+                    unapplied_changes: Vec::new(),
                 }),
                 Kind::Stopped => {
                     let mut metadata: cairn_common::executor_protocol::CellExecutionMeta =

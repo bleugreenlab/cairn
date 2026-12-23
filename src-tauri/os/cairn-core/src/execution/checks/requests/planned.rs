@@ -286,13 +286,38 @@ struct Context {
 }
 
 impl Context {
+    fn with_withheld_fix(&self, mut outcome: PlannedCheckBatchOutcome) -> PlannedCheckBatchOutcome {
+        let Some(Ok(fold)) = &self.fold else {
+            return outcome;
+        };
+        if fold.withheld.is_empty() {
+            return outcome;
+        }
+        let Some(note) = super::super::write_wave::format_withheld_fixes(&[(
+            self.write_lane.item.name.clone(),
+            fold.withheld.clone(),
+        )]) else {
+            return outcome;
+        };
+        for result in outcome.results.values_mut().filter_map(|r| r.as_mut().ok()) {
+            if !result.output.is_empty() {
+                result.output.push_str("\n\n");
+            }
+            result.output.push_str(&note);
+            result
+                .unapplied_changes
+                .extend(fold.withheld.iter().cloned());
+        }
+        outcome
+    }
+
     fn outcome_for_wave(
         &self,
         returned: &Returned,
         orch: &Orchestrator,
         id: &str,
     ) -> PlannedCheckBatchOutcome {
-        let mut outcome = returned.outcome(orch, id, &self.write_lane);
+        let mut outcome = self.with_withheld_fix(returned.outcome(orch, id, &self.write_lane));
         if let Some(observation) = self
             .local_observation
             .as_ref()
@@ -1143,7 +1168,7 @@ async fn drive_inner(
         return Ok(());
     }
     let returned = c.returned.as_ref().unwrap();
-    let mut raw = returned.outcome(orch, id, &c.write_lane);
+    let mut raw = c.with_withheld_fix(returned.outcome(orch, id, &c.write_lane));
     let recording = c
         .final_recording
         .clone()

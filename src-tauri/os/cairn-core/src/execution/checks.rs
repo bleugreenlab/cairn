@@ -55,7 +55,7 @@ pub use failure::CheckFailureKind;
 use failure::{
     active_build_service_failure, append_sandbox_denial_evidence,
     append_tracked_modification_evidence, check_result_from_delivery, classified_output_excerpt,
-    classify_check_failure, failure_cause_and_evidence, infra_repair_domain,
+    classify_check_failure, fail_unapplied_fix, failure_cause_and_evidence, infra_repair_domain,
     infrastructure_failure_log_line, stopped_command_failure, substrate_failure_kind, tail_lines,
     with_build_service_advisory, FailureClassification,
 };

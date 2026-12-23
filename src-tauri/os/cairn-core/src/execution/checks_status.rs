@@ -6068,6 +6068,7 @@ pub(crate) mod complete_input_projection_tests {
                             TOOLS,
                         ),
                         memory_class: Default::default(),
+                        fixes: false,
                     },
                     "input".to_string(),
                 )
