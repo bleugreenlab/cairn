@@ -38,3 +38,18 @@ pub fn commit_all(dir: &Path, message: &str) -> String {
     git(dir, &["commit", "-q", "-m", message]);
     git(dir, &["rev-parse", "HEAD"]).trim().to_string()
 }
+
+pub fn encode_pack_index(
+    sorted: &[([u8; 20], u32, u64)],
+    pack_checksum: [u8; 20],
+) -> Result<Vec<u8>, String> {
+    let sorted: Vec<_> = sorted
+        .iter()
+        .map(|(oid, crc, offset)| (gix_hash::ObjectId::from_bytes_or_panic(oid), *crc, *offset))
+        .collect();
+    crate::pack_index::encode_index_v2(
+        &sorted,
+        &gix_hash::ObjectId::from_bytes_or_panic(&pack_checksum),
+    )
+    .map_err(|error| format!("{error:?}"))
+}

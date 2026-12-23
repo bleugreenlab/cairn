@@ -283,7 +283,7 @@ impl DecodeEntry for BaseCache {
     }
 }
 
-fn encode_index_v2(
+pub(crate) fn encode_index_v2(
     sorted: &[(ObjectId, u32, u64)],
     pack_checksum: &ObjectId,
 ) -> Result<Vec<u8>, IndexError> {
