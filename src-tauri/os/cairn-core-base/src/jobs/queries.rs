@@ -569,13 +569,10 @@ fn derive_node_activity(
     }
 }
 
-// WHY: the head fallback is per job; a per-execution or cross-session maximum would hand one
-// job another job's turn.
-pub const JOB_HEAD_JOIN_SQL: &str = "LEFT JOIN turns ht ON ht.id = COALESCE(
-    j.current_turn_id,
-    (SELECT t.id FROM turns t WHERE t.job_id = j.id
-     ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1)
-)";
+pub const JOB_HEAD_JOIN_SQL: &str = concat!(
+    "LEFT JOIN turns ht ON ht.id = ",
+    cairn_db::job_head_turn_id_sql!()
+);
 pub async fn get_head_turn_for_job(db: &LocalDb, job_id: &str) -> Result<Option<Turn>, DbError> {
     db.query_opt(
         format!(

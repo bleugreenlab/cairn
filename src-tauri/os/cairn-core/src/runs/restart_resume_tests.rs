@@ -1569,6 +1569,123 @@ async fn owed_resumes(orch: &Orchestrator) -> Vec<(String, String)> {
         .collect()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_selection_seeks_unresolved_jobs_and_owes_every_resting_cut() {
+    let (orch, db, _prompts, _backend) = host("restart-resume-selection").await;
+    let mut number = 0;
+    for (job, job_status, end_reason) in [
+        ("owed-restart", "pending", "host_restart"),
+        ("owed-orphan", "idle", "orphaned_pending"),
+        ("owed-crash", "running", "crash"),
+        ("owed-provider", "idle", "provider_failure"),
+        ("owed-handed", "pending", "watchdog_recovery"),
+        ("owed-refused", "pending", "host_restart"),
+        ("owed-pointerless", "idle", "crash"),
+        ("not-active-run", "idle", "crash"),
+        ("not-live-turn", "running", "crash"),
+        ("not-waiting", "running", "crash"),
+        ("not-stranded", "pending", "crash"),
+        ("not-user-stop", "idle", "user_stop"),
+        ("not-blocked", "blocked", "crash"),
+        ("resolved-1", "complete", "host_restart"),
+        ("resolved-2", "failed", "crash"),
+        ("resolved-3", "cancelled", "orphaned_pending"),
+    ] {
+        number += 1;
+        seed_node_job(&db, job, number, "active").await;
+        let run = format!("r-{job}");
+        if job == "not-live-turn" {
+            seed_turn(&db, "live", job, Some(&run), 1, "pending", "initial", None).await;
+        }
+        seed_turn(
+            &db,
+            &format!("cut-{job}"),
+            job,
+            Some(&run),
+            2,
+            "interrupted",
+            "follow_up",
+            Some(end_reason),
+        )
+        .await;
+        if job != "not-active-run" {
+            db.execute(
+                "UPDATE runs SET status = 'exited' WHERE job_id = ?1",
+                params![job],
+            )
+            .await
+            .unwrap();
+        }
+        db.execute(
+            "UPDATE jobs SET status = ?2 WHERE id = ?1",
+            params![job, job_status],
+        )
+        .await
+        .unwrap();
+    }
+    seed_turn(
+        &db,
+        "refused",
+        "owed-refused",
+        None,
+        3,
+        "cancelled",
+        "follow_up",
+        Some("launch_refused"),
+    )
+    .await;
+    db.execute_script(
+        "UPDATE turns SET predecessor_id = 'cut-owed-refused' WHERE id = 'refused';
+         UPDATE jobs SET current_turn_id = NULL WHERE id = 'owed-pointerless';
+         INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at)
+         VALUES('wait','not-waiting','r-not-waiting','s-not-waiting','cut-not-waiting','tool','{}','pending',1);",
+    )
+    .await
+    .unwrap();
+    for (job, reason) in [
+        (
+            "owed-handed",
+            cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED,
+        ),
+        (
+            "not-stranded",
+            "provider_silence_already_terminal_reconciled",
+        ),
+    ] {
+        seed_watchdog_lease(
+            &db,
+            job,
+            &format!("cut-{job}"),
+            "terminalized",
+            Some(reason),
+            BOOT_AT,
+        )
+        .await;
+    }
+
+    let expected = [
+        "owed-crash",
+        "owed-handed",
+        "owed-orphan",
+        "owed-pointerless",
+        "owed-provider",
+        "owed-refused",
+        "owed-restart",
+    ]
+    .map(|job| (job.to_string(), format!("cut-{job}")));
+    assert_eq!(owed_resumes(&orch).await, expected);
+
+    let plan = cairn_db::storage::query_plan(&db, super::OWED_RESUMES_SQL.as_str(), vec![]).await;
+    assert!(
+        plan.contains("SEARCH j USING INDEX idx_jobs_status_execution (status=?)"),
+        "{plan}"
+    );
+    let scans: Vec<_> = plan
+        .lines()
+        .filter(|step| step.starts_with("SCAN "))
+        .collect();
+    assert_eq!(scans, ["SCAN cut_heads AS c"], "{plan}");
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_clean_idle_delivery_builder_is_never_owed_a_resume() {
     let (orch, db, prompts, _backend) = host("restart-resume-idle-delivery").await;
     seed_idle_delivery_builder(&db, "j-clean", 1).await;

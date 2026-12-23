@@ -454,28 +454,40 @@ pub(crate) struct CutTurn {
     pub(crate) end_reason: String,
 }
 
-fn select_owed_resumes(
-    orch: &crate::orchestrator::Orchestrator,
-) -> Result<Vec<OwedResume>, String> {
+// WHY: this runs every 30 seconds for the life of the host. The statuses are the ones
+// OWED_RESTING_SQL admits, named first so the read seeks unresolved jobs, and the cut heads are
+// materialized so the resting test, which walks a job's runs and turns, runs only for those.
+static OWED_RESUMES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     use cairn_core_base::jobs::queries::JOB_HEAD_JOIN_SQL;
-    use cairn_core_base::storage::RowExt as _;
-    let db = orch.db.local.clone();
-    let sql = format!(
-        "SELECT j.id, ht.id, ht.end_reason, ht.predecessor_id,
+    format!(
+        "WITH cut_heads AS MATERIALIZED (
+            SELECT j.id AS job_id, ht.id AS turn_id, ht.end_reason AS end_reason,
+                   ht.predecessor_id AS predecessor_id
+              FROM jobs j {JOB_HEAD_JOIN_SQL}
+             WHERE j.status IN ('pending', 'idle', 'running')
+               AND (ht.end_reason = 'launch_refused' OR {cut})
+         )
+         SELECT j.id, c.turn_id, c.end_reason, c.predecessor_id,
                 {ACTIVE_AGENT_RUN_SQL}, j.current_session_id
-         FROM jobs j {JOB_HEAD_JOIN_SQL}
-         WHERE (ht.end_reason = 'launch_refused' OR {cut})
-           AND {resting}
+         FROM cut_heads c CROSS JOIN jobs j ON j.id = c.job_id
+         WHERE {resting}
            AND NOT {stranded}
          ORDER BY j.created_at, j.id",
         cut = cut_turn_sql("ht"),
         resting = OWED_RESTING_SQL.as_str(),
         stranded = WATCHDOG_STRANDED_JOB_SQL.as_str(),
-    );
+    )
+});
+
+fn select_owed_resumes(
+    orch: &crate::orchestrator::Orchestrator,
+) -> Result<Vec<OwedResume>, String> {
+    use cairn_core_base::storage::RowExt as _;
+    let db = orch.db.local.clone();
     let heads = cairn_core_base::storage::run_db_blocking({
         let db = db.clone();
         move || async move {
-            db.query_all(&sql, (), |row| {
+            db.query_all(OWED_RESUMES_SQL.as_str(), (), |row| {
                 Ok((
                     row.text(0)?,
                     row.text(1)?,

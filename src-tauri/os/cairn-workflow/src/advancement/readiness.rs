@@ -368,10 +368,11 @@ pub async fn job_head_cut_conn(
 ) -> DbResult<bool> {
     let mut next = crate::storage::query_opt_text_conn(
         conn,
-        "SELECT COALESCE(j.current_turn_id,
-                        (SELECT t.id FROM turns t WHERE t.job_id = j.id
-                          ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1))
-           FROM jobs j WHERE j.id = ?1",
+        concat!(
+            "SELECT ",
+            cairn_db::job_head_turn_id_sql!(),
+            " FROM jobs j WHERE j.id = ?1"
+        ),
         (job_id,),
     )
     .await?;

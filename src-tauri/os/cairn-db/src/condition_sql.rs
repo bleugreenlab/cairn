@@ -180,6 +180,20 @@ macro_rules! live_turn_sql {
     };
 }
 
+// WHY: Turso runs the fallback subquery even when COALESCE has its first argument, so without
+// the null test every read of a job's head sorts the job's whole turn history. The query plan
+// reads the same either way.
+// WHY: the fallback is per job; a per-execution or cross-session maximum would hand one job
+// another job's turn.
+#[macro_export]
+macro_rules! job_head_turn_id_sql {
+    () => {
+        "COALESCE(j.current_turn_id,
+            (SELECT t.id FROM turns t WHERE t.job_id = j.id AND j.current_turn_id IS NULL
+              ORDER BY t.created_at DESC, t.sequence DESC LIMIT 1))"
+    };
+}
+
 #[macro_export]
 macro_rules! pending_artifact_gate_sql {
     () => {

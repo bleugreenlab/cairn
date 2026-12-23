@@ -178,12 +178,12 @@ fn executions_sql() -> String {
 }
 
 fn nodes_sql() -> String {
-    use cairn_core_base::jobs::queries::JOB_PENDING_PERMISSION_SQL;
+    use cairn_core_base::jobs::queries::{JOB_HEAD_JOIN_SQL, JOB_PENDING_PERMISSION_SQL};
     format!("{ACTIVE_GRAPH_CTES} SELECT j.id,j.execution_id,j.name,j.status,
           CASE WHEN EXISTS(SELECT 1 FROM prompts p WHERE p.turn_id=j.current_turn_id AND p.response IS NULL AND p.withdrawn_at IS NULL)
                  OR {JOB_PENDING_PERMISSION_SQL} THEN 'awaitinginput'
-               WHEN t.state IN ('running','starting') THEN 'running' ELSE 'idle' END
-          FROM selected_jobs j LEFT JOIN turns t ON t.id=COALESCE(j.current_turn_id,(SELECT id FROM turns WHERE job_id=j.id ORDER BY created_at DESC,sequence DESC LIMIT 1))")
+               WHEN ht.state IN ('running','starting') THEN 'running' ELSE 'idle' END
+          FROM selected_jobs j {JOB_HEAD_JOIN_SQL}")
 }
 
 fn checks_sql() -> String {

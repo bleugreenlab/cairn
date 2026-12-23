@@ -375,28 +375,28 @@ async fn queue_packed_history(conn: &TrackedConnection) -> DbResult<()> {
     Ok(())
 }
 
-pub async fn hydrate_packed_history(db: &super::LocalDb) -> DbResult<()> {
-    use super::events::history::{EventFilter, HistoryReader, Provenance};
-    use std::collections::BTreeMap;
-
-    let pending = db
-        .query_all(
-            "SELECT p.run_id, p.turn_id,
+// WHY: CROSS JOIN keeps the queue, which is normally empty, driving. Turso otherwise walks every
+// turn to find no queued one, on a read the restart-resume pass repeats every 30 seconds.
+const QUEUED_PACKS_SQL: &str = "SELECT p.run_id, p.turn_id,
                 t.end_reason IN ('host_restart', 'orphaned_pending')
                  AND COALESCE(t.ended_at, t.updated_at) >= COALESCE((
                     SELECT applied_at - 3600 FROM cairn_schema_migrations
                      WHERE name = 'restart_resume_obligation'
                  ), 9223372036854775807)
-           FROM cut_resume_pack_backfill p JOIN turns t ON t.id = p.turn_id",
-            (),
-            |row| {
-                Ok((
-                    row.text(0)?,
-                    row.text(1)?,
-                    row.opt_i64(2)?.unwrap_or(0) != 0,
-                ))
-            },
-        )
+           FROM cut_resume_pack_backfill p CROSS JOIN turns t ON t.id = p.turn_id";
+
+pub async fn hydrate_packed_history(db: &super::LocalDb) -> DbResult<()> {
+    use super::events::history::{EventFilter, HistoryReader, Provenance};
+    use std::collections::BTreeMap;
+
+    let pending = db
+        .query_all(QUEUED_PACKS_SQL, (), |row| {
+            Ok((
+                row.text(0)?,
+                row.text(1)?,
+                row.opt_i64(2)?.unwrap_or(0) != 0,
+            ))
+        })
         .await?;
     let mut runs = BTreeMap::<String, BTreeMap<String, bool>>::new();
     for (run, turn, corrected) in pending {
@@ -520,4 +520,16 @@ async fn reconcile_packed_receipts(conn: &TrackedConnection, turn: &str) -> DbRe
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn an_empty_pack_queue_is_read_without_walking_turns() {
+        let db = crate::storage::migrated_test_db("queued-packs-plan").await;
+        let plan = crate::storage::query_plan(&db, super::QUEUED_PACKS_SQL, vec![]).await;
+        assert!(plan.contains("SCAN cut_resume_pack_backfill"), "{plan}");
+        assert!(plan.contains("SEARCH t USING"), "{plan}");
+        assert!(!plan.contains("SCAN turns"), "{plan}");
+    }
 }
