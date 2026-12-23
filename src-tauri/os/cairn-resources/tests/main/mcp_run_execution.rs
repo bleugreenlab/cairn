@@ -1842,7 +1842,7 @@ mod callback_surface {
     #[tokio::test]
     async fn javascript_full_seals_a_write_then_admits_independent_branch_and_main_runs() {
         let run_id = "run-javascript-full";
-        let (_temp, _db, orch, cwd) = setup(run_id).await;
+        let (_temp, db, orch, cwd) = setup(run_id).await;
         let source = r#"
             const changes = [{target: "file:README.md", mode: "replace", payload: {content: "from cell\n"}}];
             await cairn.write(changes, {commit_msg: "Change README from a cell"});
@@ -1865,7 +1865,7 @@ mod callback_surface {
                     bothSucceeded: branch.succeeded && main.succeeded,
                     handles: [branch.handle, main.handle].every(handle => typeof handle === "string" && handle.includes("/batches/")) && branch.handle !== main.handle,
                     distinct: !!branchCommit && !!mainCommit && branchCommit !== mainCommit,
-                    refused};
+                    refused, mainHandle: main.handle};
         "#;
         let answer = cairn_mcp::dispatch::dispatch_tool(
             &orch,
@@ -1876,10 +1876,43 @@ mod callback_surface {
         let cell: cairn_common::js_call::CellEnvelope =
             serde_json::from_str(&answer.content).unwrap();
         assert!(!cell.js_failed, "{}", cell.text);
+        let mut result: Value = serde_json::from_str(&cell.text).unwrap();
+        let handle = result
+            .as_object_mut()
+            .unwrap()
+            .remove("mainHandle")
+            .unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&cell.text).unwrap(),
+            result,
             json!({"bothSettled": true, "bothSucceeded": true, "handles": true, "distinct": true, "refused": true})
         );
+        let number: i64 = handle
+            .as_str()
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (project, request_id, verdict_branch) = db
+            .query_one(
+                "SELECT p.key, b.request_id, b.verdict_branch FROM run_batch_requests b \
+                 JOIN projects p ON p.id = b.project_id WHERE b.run_id = ?1 AND b.number = ?2",
+                params![run_id, number],
+                |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(verdict_branch.as_deref(), Some("main"));
+        let page = cairn_resources::testing::request_lifecycle::read_request(
+            &orch,
+            &project,
+            &request_id,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(page.contains("- Verdict-only against: `main`"), "{page}");
     }
 
     #[tokio::test]

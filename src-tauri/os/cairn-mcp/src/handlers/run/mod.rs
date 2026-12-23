@@ -3037,7 +3037,7 @@ async fn prepare_and_run_batch(
         item_count: resolved.len(),
         sequential,
         declared_timeout_ms: ledger::declared_timeout_ms(&timeouts, sequential),
-        verdict_branch: payload.branch.clone(),
+        verdict_branch: coordinate.branch.clone(),
         cwd: cwd.clone(),
         selector_json: payload
             .executor
