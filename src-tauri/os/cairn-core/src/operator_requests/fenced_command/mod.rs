@@ -1,4 +1,4 @@
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 use crate::fleet::OperatorActFleetInternal as _;
 use cairn_common::adjustment::Adjustment;
 use cairn_common::executor_protocol::{
