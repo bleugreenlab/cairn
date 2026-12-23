@@ -87,7 +87,7 @@ pub struct MaterializationSettings {
 use crate::models::{read_declared_check, DeclaredCheck};
 pub use crate::models::{
     CheckCommand, CheckPolicy, CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary,
-    CheckWhen, MainCadence, NarrowMemoryClass, PopulateConfig, UnsupportedCheck,
+    CheckWhen, CrossTarget, MainCadence, NarrowMemoryClass, PopulateConfig, UnsupportedCheck,
 };
 pub use cairn_domain::merge_queue::{
     BatchSizing, BreakerPolicy, ConfigDuration, MergeQueueLaneDecl, MergeQueueLaneRole,
@@ -1628,6 +1628,7 @@ fn parse_project_settings_under(
             match read_declared_check(entry, vocabulary) {
                 Ok(DeclaredCheck::Supported(check)) => {
                     validate_check_cadence(&check).map_err(|error| refused(&error))?;
+                    validate_check_cross_targets(&check).map_err(|error| refused(&error))?;
                     validate_check_merge_queue(&check).map_err(|error| refused(&error))?;
                     supported.insert(name, *check);
                 }
@@ -1757,6 +1758,65 @@ fn validate_check_cadence(check: &CheckCommand) -> Result<(), String> {
     }
     if check.policy == CheckPolicy::Gate {
         return Err(MAIN_ONLY_GATE.to_string());
+    }
+    Ok(())
+}
+
+fn validate_check_cross_targets(check: &CheckCommand) -> Result<(), String> {
+    if check.cross_targets.is_empty() {
+        return Ok(());
+    }
+    let Some(platforms) = check.verdict_platforms.as_ref() else {
+        return Err("crossTargets needs verdictPlatforms: a cross-target verdict counts only as one of its platforms".into());
+    };
+    if !platforms.iter().any(|platform| platform == "linux") {
+        return Err(format!(
+            "crossTargets needs linux in verdictPlatforms [{}]: every cross target is a Linux triple",
+            platforms.join(", ")
+        ));
+    }
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    for target in &check.cross_targets {
+        if !matches!(
+            target.triple.strip_suffix("-unknown-linux-gnu"),
+            Some("x86_64") | Some("aarch64")
+        ) {
+            return Err(format!(
+                "crossTargets triple `{}` is not a supported Linux triple: only x86_64 and aarch64 have sysroot locks",
+                target.triple
+            ));
+        }
+        if !cairn_domain::VERDICT_PLATFORMS.contains(&target.host_os.as_str()) {
+            return Err(format!(
+                "crossTargets hostOs `{}` is not one of {}",
+                target.host_os,
+                cairn_domain::VERDICT_PLATFORMS.join(", ")
+            ));
+        }
+        if target.host_os == "linux" {
+            return Err(
+                "crossTargets hostOs must not be linux: a Linux host runs the triple natively"
+                    .into(),
+            );
+        }
+        if target.sysroot_digest.len() != 64
+            || !target
+                .sysroot_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(format!(
+                "crossTargets sysrootDigest for `{}` must be 64 lowercase hex characters",
+                target.triple
+            ));
+        }
+        if seen.contains(&(target.host_os.as_str(), target.triple.as_str())) {
+            return Err(format!(
+                "crossTargets declares `{}` for hostOs `{}` twice",
+                target.triple, target.host_os
+            ));
+        }
+        seen.push((target.host_os.as_str(), target.triple.as_str()));
     }
     Ok(())
 }
@@ -4428,6 +4488,40 @@ checks:
         let (settings, _) = parse_project_settings(&content).unwrap();
         assert_eq!(settings.unsupported_checks["typecheck"].field, "mergeQueue");
         assert_eq!(settings.checks.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cross_targets_parse_and_validate_against_verdict_platforms() {
+        let digest = "a".repeat(64);
+        let declared = format!(
+            "checks:\n  rust-lint:\n    command: bun run check:rust\n    verdictPlatforms: [linux]\n    crossTargets:\n      - triple: x86_64-unknown-linux-gnu\n        hostOs: macos\n        sysrootDigest: {digest}\n"
+        );
+        let (settings, _) =
+            parse_project_settings(&declared).expect("a Linux triple for macOS parses");
+        let targets = &settings.checks.as_ref().unwrap()["rust-lint"].cross_targets;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].triple, "x86_64-unknown-linux-gnu");
+        assert_eq!(targets[0].host_os, "macos");
+        assert_eq!(targets[0].sysroot_digest, digest);
+
+        let error = |yaml: &str| parse_project_settings(yaml).expect_err("refused");
+        let without_linux =
+            declared.replace("verdictPlatforms: [linux]", "verdictPlatforms: [macos]");
+        assert!(
+            error(&without_linux).contains("needs linux in verdictPlatforms"),
+            "{without_linux}"
+        );
+        let bad_triple = declared.replace("x86_64-unknown-linux-gnu", "x86_64-apple-darwin");
+        assert!(error(&bad_triple).contains("is not a supported Linux triple"));
+        let unsupported_arch =
+            declared.replace("x86_64-unknown-linux-gnu", "arm-unknown-linux-gnueabihf");
+        assert!(error(&unsupported_arch).contains("is not a supported Linux triple"));
+        let linux_host = declared.replace("hostOs: macos", "hostOs: linux");
+        assert!(error(&linux_host).contains("hostOs must not be linux"));
+        let short_digest = declared.replace(&digest, "abcd");
+        assert!(error(&short_digest).contains("sysrootDigest"));
+        let upper_digest = declared.replace(&digest, &"A".repeat(64));
+        assert!(error(&upper_digest).contains("sysrootDigest"));
     }
 
     #[test]

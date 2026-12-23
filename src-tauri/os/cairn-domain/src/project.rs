@@ -301,6 +301,9 @@ pub struct CheckCommand {
     )]
     pub verdict_platforms: Option<Vec<String>>,
 
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cross_targets: Vec<CrossTarget>,
+
     #[serde(default, skip_serializing_if = "is_not_check_fixer")]
     pub fixes: bool,
 
@@ -318,6 +321,14 @@ pub struct CheckCommand {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<crate::merge_queue::MergeQueueLaneDecl>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CrossTarget {
+    pub triple: String,
+    pub host_os: String,
+    pub sysroot_digest: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -2119,6 +2119,7 @@ version = "0.1.0"
             executor: None,
             verdict_environment: Vec::new(),
             verdict_platforms: None,
+            cross_targets: Vec::new(),
             fixes: false,
             base_relative: false,
             main_cadence: None,

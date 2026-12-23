@@ -3047,6 +3047,18 @@ real work
     }
 
     #[test]
+    fn a_rust_lint_result_may_carry_its_target_triple() {
+        let value: serde_json::Value = serde_json::from_str(RUST_LINT_FIXTURE).unwrap();
+        let mut value = value;
+        value["targetTriple"] = serde_json::json!("x86_64-unknown-linux-gnu");
+        let parsed =
+            parse_check_output("bun run check:rust", &result_line(&value.to_string())).unwrap();
+        assert_eq!(parsed.parser, RUST_LINT_PARSER);
+        assert!(parsed.complete);
+        assert_eq!(parsed.failures.len(), 1);
+    }
+
+    #[test]
     fn a_rust_lint_result_that_cannot_vouch_for_completeness_is_incomplete() {
         for json in [
             r#"{"schemaVersion":1,"parser":"rust-lint","failures":[]}"#,

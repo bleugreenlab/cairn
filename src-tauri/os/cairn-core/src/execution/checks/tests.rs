@@ -3328,6 +3328,7 @@ fn check(command: &str, impact: Option<&[&str]>, when: CheckWhen) -> CheckComman
         executor: None,
         verdict_environment: Vec::new(),
         verdict_platforms: None,
+        cross_targets: Vec::new(),
         fixes: false,
         base_relative: false,
         main_cadence: None,

@@ -239,6 +239,21 @@ pub(crate) fn content_identity(
     if against_a_base {
         field(&mut hasher, "judged-against-a-base");
     }
+    if !check.cross_targets.is_empty() {
+        field(&mut hasher, "cross-targets");
+        let mut declared: Vec<String> = check
+            .cross_targets
+            .iter()
+            .map(|target| {
+                format!(
+                    "{}:{}:{}",
+                    target.host_os, target.triple, target.sysroot_digest
+                )
+            })
+            .collect();
+        declared.sort();
+        strings(&mut hasher, &declared);
+    }
 
     CheckContentIdentity {
         fingerprint: digest(hasher),
@@ -547,6 +562,34 @@ mod tests {
         );
         let non_rust = command("command: bunx tsc --noEmit\n");
         assert!(verdict_environment_names(&non_rust).is_empty());
+    }
+
+    #[test]
+    fn cross_targets_move_the_content_identity_and_only_when_declared() {
+        let selector = crate::execution::inputs::InputSelector::from_globs(&["a/**".to_string()]);
+        let entries = vec![("a/x".to_string(), "1".repeat(40))];
+        let identity = |yaml: &str| {
+            content_identity(
+                &command(yaml),
+                &selector,
+                Some(&entries),
+                "tree",
+                None,
+                false,
+            )
+            .fingerprint
+        };
+        let plain = identity("command: bun run x\nimpact: [a/**]\n");
+        let digest = "a".repeat(64);
+        let cross = identity(&format!(
+            "command: bun run x\nimpact: [a/**]\nverdictPlatforms: [linux]\ncrossTargets:\n  - triple: x86_64-unknown-linux-gnu\n    hostOs: macos\n    sysrootDigest: {digest}\n"
+        ));
+        let other_digest = identity(&format!(
+            "command: bun run x\nimpact: [a/**]\nverdictPlatforms: [linux]\ncrossTargets:\n  - triple: x86_64-unknown-linux-gnu\n    hostOs: macos\n    sysrootDigest: {}",
+            "b".repeat(64)
+        ));
+        assert_ne!(plain, cross);
+        assert_ne!(cross, other_digest);
     }
 
     #[test]
