@@ -38,7 +38,7 @@ use crate::output::{
 };
 use crate::panic_guard::{catch_panic, mark_dispatched};
 use crate::schemas::{
-    ChangeInput, RawChangeInput, RawReadInput, RawRunInput, RawSearchInput, ReadFileInput,
+    validate_raw_run_input, ChangeInput, RawRunInput, RawSearchInput, ReadFileInput,
 };
 use crate::sink::{CallbackSink, RequestCaller};
 
@@ -115,50 +115,60 @@ Targets:
 
 Don't guess a resource's payload: `read` the target URI first — its affordance block lists each action (mode, address, required/optional keys with their types) and its read filters, and names where every key's meaning and a copy-paste example read (`cairn://help?kind=<slug>`, or the address with `?affordance=full`). If a mutation is unsupported, missing a required key or carries an unknown one, the rejection enumerates what the resource accepts, with notes, the example and that address.
 
-Notes: `atomic` defaults to false: matching items apply, failed items are reported in `failures`, and `commit_msg` commits only files that applied; set `atomic:true` for fail-fast apply behavior. `cairn:~/...` resolves against your running node and `cairn:@/...` against its project; `preview:true` returns an `apply_uri` to re-submit with `mode=apply`; `commit_msg` names the one commit a batch with file targets makes; without one, the message is written from the targets and the report says so (`\"^\"` commits with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place). A mode synonym (`update`, `add`, `insert`, `remove`) is carried out as the mode it means, reported as an `Adjusted:` line; task and question appends (`cairn:~/tasks`, `cairn:~/questions`) and a waiting `cairn://requests` append (`fenced_command` waits by default) block until results return; a write to an operator-gated place suspends your turn until the operator answers, and that place's affordance action says so. Change reports list per-item `applied` and `failures`. To fix a refused or partly applied write, send it again rather than retyping it: `write({from:"cairn:~/calls/12", only:"failed", patch:[{old_string:"body", new_string:"note"}]})`. A write that applied anything is sent again only with `only`, or with those items in `drop`."#,
+Notes: `atomic` defaults to false: matching items apply, failed items are reported in `failures`, and `commit_msg` commits only files that applied; set `atomic:true` for fail-fast apply behavior. `cairn:~/...` resolves against your running node and `cairn:@/...` against its project; `preview:true` returns an `apply_uri` to re-submit with `mode=apply`; `commit_msg` names the one commit a batch with file targets makes; without one, the message is written from the targets and the report says so (`\"^\"` commits with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place). A mode synonym (`update`, `add`, `insert`, `remove`) is carried out as the mode it means, reported as an `Adjusted:` line; task and question appends (`cairn:~/tasks`, `cairn:~/questions`) and a waiting `cairn://requests` append (`fenced_command` waits by default) block until results return; a write to an operator-gated place suspends your turn until the operator answers, and that place's affordance action says so. Change reports list per-item `applied` and `failures`."#,
         meta = tool_result_size_meta()
     )]
     pub(crate) async fn write(
         &self,
-        params: Parameters<RawChangeInput>,
+        params: Parameters<ChangeInput>,
         meta: rmcp::model::RequestMetaObject,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let Parameters(RawChangeInput(input)) = params;
-        self.write_with_origin(input, meta, false).await
+        self.write_with_origin(params, meta, false).await
     }
 
     pub async fn write_cli(
         &self,
         params: Parameters<ChangeInput>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let input = params.0;
-        let mut raw = serde_json::to_value(&input).unwrap_or_default();
-        cairn_common::change_validation::normalize_change_value(&mut raw);
-        let errors = cairn_common::change_validation::validate_change_value(&raw);
-        if !errors.is_empty() {
-            let text = cairn_common::change_validation::render_validation_errors(&errors);
-            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
-        }
-        let resolved = match self.rewrite_change_targets(&input) {
-            Ok(resolved) => serde_json::to_value(resolved).unwrap_or_default(),
-            Err(message) => return Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
-        };
-        self.write_with_origin(resolved, rmcp::model::RequestMetaObject::default(), true)
+        self.write_with_origin(params, rmcp::model::RequestMetaObject::default(), true)
             .await
     }
 
     async fn write_with_origin(
         &self,
-        mut payload: serde_json::Value,
+        params: Parameters<ChangeInput>,
         meta: rmcp::model::RequestMetaObject,
         standalone_cli: bool,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
+        let input = params.0;
         let thread_id = self.thread_id(&meta);
+
+        let raw = serde_json::to_value(&input).unwrap_or(serde_json::Value::Null);
+        let payload_bytes = serde_json::to_vec(&input).map(|v| v.len()).unwrap_or(0);
+        let change_count = input.changes.as_ref().map(|c| c.len()).unwrap_or(0);
+        let changes_present = input.changes.is_some();
         tracing::info!(
-            "write called: {} changes, payload {} bytes",
-            payload["changes"].as_array().map_or(0, Vec::len),
-            payload.to_string().len()
+            "write called: {} changes, changes_present={}, payload {} bytes",
+            change_count,
+            changes_present,
+            payload_bytes
         );
+
+        let mut raw = raw;
+        cairn_common::change_validation::normalize_change_value(&mut raw);
+        let validation_errors = cairn_common::change_validation::validate_change_value(&raw);
+        if !validation_errors.is_empty() {
+            let text =
+                cairn_common::change_validation::render_validation_errors(&validation_errors);
+            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]));
+        }
+
+        let rewritten = match self.rewrite_change_targets(&input) {
+            Ok(rewritten) => rewritten,
+            Err(message) => return Ok(CallToolResult::success(vec![ContentBlock::text(message)])),
+        };
+
+        let mut payload = serde_json::to_value(&rewritten).unwrap_or_default();
         let origin = if standalone_cli {
             "cli"
         } else {
@@ -212,40 +222,47 @@ Per-target scoping rides in each URI's query string — append `?key=value&...`:
 - Structure: `outline` (bare flag) renders the signature skeleton of a file or directory; `ast=PATTERN` filters one file by an ast-grep pattern (real code with `$VAR`/`$$$` metavariables, e.g. `ast=console.log($$$)`). Symbol navigation lives on `cairn:~/symbols/{name}?op=definition|references|callers|implementations` (`in=GLOB` scopes it).
 - Resources: `offset`/`limit` page rendered lines, and each collection takes its own keys (e.g. `/issues?status=active&limit=20`, `/messages?since=EPOCH`); the affordance block lists them. A kept search pages at `cairn://searches/<id>` (`cairn:~/searches` lists yours). `sql=` on `cairn:~/search`, `cairn:@/search` or `cairn://search` runs read-only SQL over what search indexes (`cairn://help?kind=workspace-search`). Raw transcripts (`/chat/raw?format=json`) return JSONL, one event per line.
 
-Partial failures never abort: a failed target stays in place under an `[error]` header. A read's budget is the largest result your client delivers to the model whole, so nothing spills to a file you cannot open; it is not a ration on your context. Batch everything you might need into one read. Small targets come back whole, and each large one shows its head with its own `continue:` footer. Then follow only the continuations you still need, together in one read.
-
-Every `read`, `search`, `write` and `run` reply ends with that call's address (`Call cairn:~/calls/12.`): read it to see what the call sent and what each item did, or send it again, edited, with the same verb and `from`."#,
+Partial failures never abort: a failed target stays in place under an `[error]` header. A read's budget is the largest result your client delivers to the model whole, so nothing spills to a file you cannot open; it is not a ration on your context. Batch everything you might need into one read. Small targets come back whole, and each large one shows its head with its own `continue:` footer. Then follow only the continuations you still need, together in one read."#,
         meta = tool_result_size_meta()
     )]
     pub(crate) async fn read(
         &self,
-        params: Parameters<RawReadInput>,
+        params: Parameters<ReadFileInput>,
         meta: rmcp::model::RequestMetaObject,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let Parameters(RawReadInput(input)) = params;
-        self.read_with_origin(input, meta, false).await
+        self.read_with_origin(params.0, meta, false).await
     }
 
     pub async fn read_cli(&self, input: ReadFileInput) -> Result<CallToolResult, rmcp::ErrorData> {
-        self.read_with_origin(
-            serde_json::json!(input),
-            rmcp::model::RequestMetaObject::default(),
-            true,
-        )
-        .await
+        self.read_with_origin(input, rmcp::model::RequestMetaObject::default(), true)
+            .await
     }
 
     async fn read_with_origin(
         &self,
-        input: serde_json::Value,
+        input: ReadFileInput,
         meta: rmcp::model::RequestMetaObject,
         standalone_cli: bool,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let thread_id = self.thread_id(&meta);
-        tracing::info!(
-            "read called: {} paths",
-            input["paths"].as_array().map_or(0, Vec::len)
-        );
+        let raw = serde_json::json!(&input);
+        match cairn_common::js_call::source(&raw) {
+            Ok(Some(_)) => tracing::info!("read called: JavaScript body"),
+            Ok(None) if input.paths.as_ref().is_some_and(|paths| !paths.is_empty()) => {
+                tracing::info!(
+                    "read called: {} paths",
+                    input.paths.as_ref().map_or(0, Vec::len)
+                );
+            }
+            Ok(None) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "read requires a non-empty `paths` array or `js`.",
+                )]));
+            }
+            Err(message) => {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+            }
+        }
 
         let outcome = self
             .read_batch(
@@ -264,7 +281,7 @@ Every `read`, `search`, `write` and `run` reply ends with that call's address (`
             return Ok(crate::output::refused_callback_result(outcome, class));
         }
 
-        if is_cell(&outcome.result) {
+        if input.js.is_some() {
             return Ok(crate::output::js_cell_result(
                 &outcome.result,
                 &outcome.reminders,
@@ -288,26 +305,30 @@ Every `read`, `search`, `write` and `run` reply ends with that call's address (`
 
     async fn read_batch(
         &self,
-        input: &serde_json::Value,
+        input: &ReadFileInput,
         thread_id: Option<String>,
         tool_use_id: Option<String>,
         standalone_cli: bool,
     ) -> CallbackOutcome {
-        let mut payload = input.clone();
-        if let Some(fields) = payload.as_object_mut() {
-            // WHY: Cairn's own readers ask the host for bodies this way; it is no option of a call.
-            fields.remove("include_bodies");
-        }
-        let paths = payload.get_mut("paths").and_then(|p| p.as_array_mut());
-        for path in paths.into_iter().flatten() {
-            let resolved = path
-                .as_str()
-                .filter(|path| !path.starts_with("http://") && !path.starts_with("https://"))
-                .and_then(|path| self.resolve_read_target(path).ok());
-            if let Some(resolved) = resolved {
-                *path = resolved.into();
-            }
-        }
+        let resolved: Vec<String> = input
+            .paths
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|path| {
+                if path.starts_with("http://") || path.starts_with("https://") {
+                    path.clone()
+                } else {
+                    self.resolve_read_target(path)
+                        .unwrap_or_else(|_| path.clone())
+                }
+            })
+            .collect();
+
+        let mut payload = match &input.js {
+            Some(js) => serde_json::json!({ "js": js }),
+            None => serde_json::json!({ "paths": resolved }),
+        };
         let origin = if standalone_cli {
             "cli"
         } else {
@@ -329,7 +350,7 @@ Every `read`, `search`, `write` and `run` reply ends with that call's address (`
     }
 
     pub async fn read_envelope(&self, target: &str) -> Result<ReadBatchEnvelope, String> {
-        let input = serde_json::json!(ReadFileInput::for_paths(vec![target.to_string()]));
+        let input = ReadFileInput::for_paths(vec![target.to_string()]);
         let outcome = self.read_batch(&input, None, None, true).await;
         if !outcome.transport_ok {
             return Err(read_transport_error_text(&outcome, self.sink.describe()));
@@ -362,6 +383,9 @@ Example: `{"items":[{"query":"merge queue ejection"},{"pattern":"fn eject","path
         meta: rmcp::model::RequestMetaObject,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let Parameters(RawSearchInput(mut payload)) = params;
+        if let Err(message) = cairn_common::search_call::parse_search_call(&payload) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+        }
         stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
         let request = CallbackRequest {
             answer_bound_ms: None,
@@ -390,7 +414,7 @@ Example: `{"items":[{"query":"merge queue ejection"},{"pattern":"fn eject","path
                     envelope.images,
                     &outcome.reminders,
                 )),
-                Err(_) => CallToolResult::error(vec![ContentBlock::text(outcome.result)]),
+                Err(_) => CallToolResult::success(vec![ContentBlock::text(outcome.result)]),
             },
         )
     }
@@ -398,13 +422,13 @@ Example: `{"items":[{"query":"merge queue ejection"},{"pattern":"fn eject","path
     #[tool(
         description = r#"Execute an ordered batch of synchronous invocations, or suspend this turn on a sole `waitFor` item. Each item in `commands` is exactly one of: a shell `command`; a `target` skill-script URI (cairn://skills/<id>/scripts/<name>) with optional `payload.args`; a `target` external MCP tool (cairn://mcp/<server>/<tool>) with named arguments in `payload.args_json` (read cairn://mcp/<server> for each tool's arg shape); a `target` scoped tool (cairn:~/tools/<name>) with a named argument object in `payload.args_json` (read cairn:~/tools/<name> for its definition and example; arguments are retained with replay, so never pass secrets); or inline `code` with a required `interpreter` (`typescript`/`javascript` via bun, `python` via uv, `matlab`). Inline code is the default way to run code that isn't a CLI invocation — the interpreter execs the source directly, so there is no shell and no quoting; keep it synchronous and run-to-completion, and put long-running or background processes in a terminal resource via `write`. A long item can report progress by writing a status line or a JSON object (`phase`, `current`, `total`, `unit`, `message`, `metrics`) to `$CAIRN_BATCH_PROGRESS`, putting in `message` only what the count doesn't say; it shows live on `cairn:~/batches/<id>` and the run card, and each finite number under `metrics` charts live in the item's output. Use item-level `pinned_metrics` to choose chat charts. See cairn://skills/batch-progress for when and how. Add `repl:<slug>` to an inline item to evaluate it in a stateful REPL session created at `cairn:~/repl/<slug>`. A batch may not mix tree-bound items (shell, inline code, skill scripts) with MCP or REPL items.
 
-Instead of commands, pass `js` with an async JavaScript or TypeScript body for Cairn computation and admitted child writes, runs, and waits. See cairn://skills/js-cells for bindings, output, and cross-cell JSON state (`store` and `load`). Inline `commands[].code` runs on an executor instead.
+Instead of commands or from, pass `js` with an async JavaScript or TypeScript body for Cairn computation and admitted child writes, runs, and waits. See cairn://skills/js-cells for bindings, output, and cross-cell JSON state (`store` and `load`). Inline `commands[].code` runs on an executor instead.
 
 Items run in PARALLEL by default; `sequential:true` runs in order (fail-fast unless `stop_on_error:false`). Output composes under `=== <header> ===` headers in input order. One call in, one final result out, in the same turn whenever it can be. A batch in which every item declares a `timeout` stays open for their parallel maximum or sequential sum (at least the 120-second synchronous window, at most the 6-hour batch ceiling). Only a batch that outlives its window suspends: one with an item that omits `timeout` after 120 seconds, or a declared one past its sum; it resumes with the finished result. A batch that outlives its window but whose call cannot suspend (a call nested in another tool's cell, or one whose wait could not be recorded in time) keeps running instead of being cancelled: the call answers with a `cairn:~/batches/<id>` handle, Cairn delivers the batch's result to this job as a notice when it settles (wait on it with `{waitFor:{kind:"batch",ref:<handle>}}`), and the batch must not be re-run. For a tree-bound batch in which every item declares a timeout, those bounds also limit how long the batch waits for a busy machine (the parallel maximum or sequential sum, capped at the 6-hour batch ceiling) and tell a remote executor how long to hold its queue place; if any item omits one, the batch may wait up to that ceiling. A response item (`cairn://responses/...`) runs to its `timeout`, or without one to its definition's declared timeout, under the same ceiling, and its batch suspends past the window like a long shell batch. An MCP-tool item runs to its declared `timeout` under the same ceiling and suspends the same way. Without a `timeout` it is never cut short: it runs inline through the 120-second window, and if it is still running then, the call answers with its batch's `cairn:~/batches/<id>` handle (not an error) while the call keeps running up to the ceiling. Your turn continues, and the result arrives as a notice. Do not call the tool again, since that starts the same work twice; cancel it with `write {target:<handle>, mode:"patch", payload:{action:"cancel"}}`. `background:true` on an MCP-tool or response item answers with that handle at once, and `background:false` waits and suspends as a declared `timeout` does; one item that goes to the background takes its whole batch, whose other items report in the same notice. Stopping the run cancels an in-flight MCP request. A `cairn.run` of a response or MCP-tool item from @cairn/sdk inside a shell item has no call of its own to suspend on: one with a declared `timeout` ends at 120 seconds, and one that goes to the background answers with its handle there. REPL, decide (`cairn://models/decide`), and embed (`cairn://models/embed`) items execute on the host inside the 120-second window, and a longer `timeout` is cut to 120 seconds; a complete (`cairn://models/complete`) item runs like a response item.
 
 If a batch leaves tracked changes, `commit_msg` commits them once when the batch settles (`^` commits with the previous commit's description; on an agent branch this always creates a new commit and never rewrites the previous commit in place), whatever its items' exit codes: a failed item does not prevent the commit, and the result then opens with the failure and names the commit that landed. A committing batch is not a gate, so run checks without `commit_msg` when a verdict must come first. Without `commit_msg`, a managed batch's changes are discarded rather than published, and an ambient checkout is left as the batch left it. `branch` runs the batch against another revision — a branch name, a commit, or a node URI — to tell a regression from a failure already on the base (read `cairn:@/check-results/<base>?suite=S&environment=current` first: the ledger may already hold that verdict, and diffs and ancestry are `cairn:@/vcs/...` reads, not branch runs); it is verdict-only: tracked writes persist across its items and are discarded once when the batch ends (its `$TMPDIR` is still the node's scratch, so writes there persist), and commit_msg, MCP, and REPL items are rejected. A branch a live job owns (by name or node URI, yours or another agent's) is first carried onto its own base once, and the batch runs on that one captured commit; a conflict there installs nothing, wakes no one, and is reported as `conflicts with base` with the paths, not as a test verdict. A commit id, the default branch, and any ref no job owns are exact snapshots that are never carried, and a commit id equal to a managed branch's head is still exact. Omit `executor` by default: Cairn places the batch on the best available machine that fits, and every machine works in the node's checkout with its synced `$TMPDIR`. State a platform (`{os:"linux"}`), optionally refined by `requiredToolchains`, only when the work genuinely needs it. Pin one machine (`{name:"..."}`) only for debugging behaviour specific to that host or choosing a machine-service MCP host; a standing grant brings its own machine, and state that must stay on one host (a running server, a persistent venv, multi-step local scratch) belongs in a `cairn:~/terminal/<slug>` or `cairn:~/repl/<slug>`, not in a run of pinned batches. The batch runs on a machine that satisfies the selector or is refused naming what prevents it, never quietly elsewhere. `executor` sits beside `commands`: one batch runs on one machine, and different machines take separate calls. On a batch of machine-service MCP calls (a server many machines run, such as `cairn://mcp/axon/<tool>` for desktop automation) `executor:{name}` or `{os}` instead chooses which machine serves every call in the batch: it is required when several machines serve the server, and the node default never chooses it; read `cairn://mcp/<server>` for each machine's tools. `admission:{memory, class, exclusive}` beside `commands` states what Cairn cannot see inside inline code or a script: `memory` (`"19GiB"` or bytes) is a floor for the whole batch, `class` only raises what the commands classify as, and `exclusive:true` holds the machine alone and delays every other agent's compile work, so state it only for work Cairn cannot see; a result that ran far above its reservation names the `admission` to state next time. Every result opens with its batch's handle (`Batch cairn:~/batches/5.`); on success the next line gives the platform and duration (`macos · 12s.`), and `read` on the handle names the machine. If an item failed, the result is `isError:true`, the next line names each failed item (`1 of 2 items failed: item 2 exited 1.`), and the machine it ran on follows. A failed item is a non-zero exit, a timeout, a kill, a cancel, or a loss. Code that needs each item's `{exitCode, ended, succeeded}` calls `run` through `@cairn/sdk`, whose result carries them as typed `items`. A node may set a default platform with `write cairn:~ patch {executor:{os:"..."}}` (a default never names a machine); a call that names none inherits it (the result says `node default`), and sub-agent tasks and check lanes never do.
 
-Use `from` for one-off fix-and-retry; for a parameterized command or preamble you repeat across turns, create or patch a scoped tool at `cairn:~/tools/<name>` with typed `params` and bound `defaults` such as `executor` (a platform or toolchains, never a machine name), `grants`, `timeout`, and `pinned_metrics`, then invoke it with `{target:"cairn:~/tools/<name>", payload:{args_json:{...}}}`. `from` sends a recorded call again, by its call address or its batch handle: `run({from:"cairn:~/calls/12", patch:[{old_string:"rows[0]", new_string:"rows[1]"}]})`. A call-level `timeout` then sets every item's. It keeps the recorded options, except that a shell or code batch's machine name is dropped (pass `executor:{name:"..."}` to reproduce on that host) and it commits only when this call passes `commit_msg`; `run({from, branch:"main"})` checks the same batch against main. The source keeps running if it still is (cancel it at its handle).
+Use `from` for one-off fix-and-retry; for a parameterized command or preamble you repeat across turns, create or patch a scoped tool at `cairn:~/tools/<name>` with typed `params` and bound `defaults` such as `executor` (a platform or toolchains, never a machine name), `grants`, `timeout`, and `pinned_metrics`, then invoke it with `{target:"cairn:~/tools/<name>", payload:{args_json:{...}}}`. Replay by batch handle: `run({from:"cairn:~/batches/5", patch:[{old_string:"rows[0]", new_string:"rows[1]"}]})`. `patch` edits the recorded items' `command`/`code` text in order; each edit must match in exactly one item or name it with `item` (0-based), and an edit that does not apply refuses the call with nothing run. A call-level `timeout` sets every item's. The re-run inherits the source's `executor`, `branch`, `sequential`, `stop_on_error`, `grants` and `admission` unless the call names them (`run({from, branch:"main"})` checks the same batch against main). A shell or code batch's machine name is not inherited; pass `executor:{name:"..."}` to reproduce on that host. A re-run commits only when the call itself passes `commit_msg`. It is a new batch with its own handle; the source keeps running if it still is (cancel it at its handle). `read` a batch's handle to see the commands it ran; what a batch ran is kept 14 days.
 
 A sole `{waitFor:...}` item suspends until the thing it names happens, and resumes the moment it does. Wait on the event first: a run batch settling (`{kind:"batch",ref:"cairn:~/batches/3"}`, any node's or task's batch handle, resuming with the batch's result); check lanes settling (`{kind:"checks",ref:"cairn://p/CAIRN/123/1/builder/checks",on:"settled"}`, or `on:"verdict",suite:"..."` for one suite: any node's lanes, your own `cairn:~/checks` while a wave is in flight, or a check request's URI or `<node>/checks/requests`), resuming with the verdicts; or a terminal exiting or printing a phrase (`{kind:"terminal",ref:"cairn:~/terminal/dev",on:"output",phrase:"ready"}`). `{duration:"3m"}` is for a state that is only about time (pacing, a cooldown, an external host with nothing to name); it ends early when anything Cairn owes you arrives (a batch, check or task result, a review, a subscribed terminal match) or a steered message does, answering `superseded_by_notice` or `superseded_by_message`. A wait on your own lanes with no wave in flight is refused, because their next wave is armed by this turn ending: end the turn on `write cairn:~/wakes {subscribe:{kind:"checks"}}` instead."#,
         meta = tool_result_size_meta()
@@ -416,6 +440,9 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let Parameters(RawRunInput(input)) = params;
         let thread_id = self.thread_id(&meta);
+        if let Err(message) = validate_raw_run_input(&input) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(message)]));
+        }
 
         let commands = input.get("commands").and_then(serde_json::Value::as_array);
         let first = commands
@@ -447,7 +474,7 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
         if let Some(class) = outcome.refusal {
             return Ok(crate::output::refused_callback_result(outcome, class));
         }
-        if outcome.transport_ok && is_cell(&outcome.result) {
+        if input.get("js").is_some() && outcome.transport_ok {
             return Ok(crate::output::js_cell_result(
                 &outcome.result,
                 &outcome.reminders,
@@ -473,10 +500,6 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
         };
         Ok(run_tool_result(envelope, &outcome.reminders))
     }
-}
-
-fn is_cell(result: &str) -> bool {
-    serde_json::from_str::<cairn_common::js_call::CellEnvelope>(result).is_ok()
 }
 
 fn run_tool_result(envelope: RunBatchEnvelope, reminders: &[String]) -> CallToolResult {
@@ -1200,6 +1223,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_rejects_empty_paths() {
+        let mcp = test_server();
+        let result = mcp
+            .read(
+                Parameters(ReadFileInput::for_paths(vec![])),
+                rmcp::model::RequestMetaObject::default(),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error.unwrap_or(false));
+        assert!(get_text(&result).contains("non-empty"));
+    }
+
+    #[tokio::test]
     async fn read_returns_callback_text_byte_exact() {
         let canonical = "cairn://p/CAIRN/4297/1/builder";
         let envelope = serde_json::json!({
@@ -1224,9 +1261,9 @@ mod tests {
         );
         let result = mcp
             .read(
-                Parameters(RawReadInput(serde_json::json!({
-                    "paths": ["cairn:~/db/intent/1?format=json"]
-                }))),
+                Parameters(ReadFileInput::for_paths(vec![
+                    "cairn:~/db/intent/1?format=json".to_string(),
+                ])),
                 rmcp::model::RequestMetaObject::default(),
             )
             .await
@@ -1258,7 +1295,7 @@ mod tests {
         );
         let input = || ReadFileInput::for_paths(vec!["https://example.com/hiscores".to_string()]);
         mcp.read(
-            Parameters(RawReadInput(serde_json::json!(input()))),
+            Parameters(input()),
             rmcp::model::RequestMetaObject::default(),
         )
         .await
@@ -1297,13 +1334,9 @@ mod tests {
                 .expect("valid ChangeInput"),
             )
         };
-        let raw = serde_json::to_value(&change().0).unwrap();
-        mcp.write(
-            Parameters(RawChangeInput(raw)),
-            rmcp::model::RequestMetaObject::default(),
-        )
-        .await
-        .expect("tool write");
+        mcp.write(change(), rmcp::model::RequestMetaObject::default())
+            .await
+            .expect("tool write");
         mcp.write_cli(change()).await.expect("cli write");
         mcp.run(
             Parameters(RawRunInput(
@@ -1361,7 +1394,7 @@ mod tests {
         let input = || ReadFileInput::for_paths(vec!["cairn:~/tasks".to_string()]);
         let result = mcp
             .read(
-                Parameters(RawReadInput(serde_json::json!(input()))),
+                Parameters(input()),
                 rmcp::model::RequestMetaObject::default(),
             )
             .await
@@ -1393,7 +1426,7 @@ mod tests {
         }));
         let result = malformed
             .read(
-                Parameters(RawReadInput(serde_json::json!(input()))),
+                Parameters(input()),
                 rmcp::model::RequestMetaObject::default(),
             )
             .await
@@ -1410,13 +1443,14 @@ mod tests {
     async fn a_lost_write_answer_names_its_recovery_reads() {
         use crate::output::CallbackFailureKind::Reset;
         let mcp = server_over(RecordingSink::answering(lost_answer(Reset, 30)));
-        let change = RawChangeInput(serde_json::json!({
+        let change = serde_json::from_value::<ChangeInput>(serde_json::json!({
             "changes": [
                 {"target": "cairn:~/terminal/dev", "mode": "create", "payload": {"command": "x"}},
                 {"target": "file:src/a.rs", "mode": "create", "payload": {"content": "x"}}
             ],
             "commit_msg": "add a"
-        }));
+        }))
+        .expect("valid ChangeInput");
         let result = mcp
             .write(
                 Parameters(change),
@@ -1434,45 +1468,6 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("`add a` is not proof"), "{text}");
-    }
-
-    #[tokio::test]
-    async fn a_malformed_or_replayed_call_reaches_the_host_as_it_was_sent() {
-        let sink = RecordingSink::answering(CallbackOutcome {
-            result: "refused".to_string(),
-            transport_ok: true,
-            ..Default::default()
-        });
-        let mcp = server_over(sink.clone());
-        let meta = rmcp::model::RequestMetaObject::default;
-        let malformed = serde_json::json!({"changes": "[{\"mode\":\"bogus\"}]"});
-        let replay = serde_json::json!({
-            "from": "cairn:~/calls/3", "only": "failed",
-            "patch": [{"old_string": "body", "new_string": "note"}]
-        });
-        for payload in [&malformed, &replay] {
-            mcp.write(Parameters(RawChangeInput(payload.clone())), meta())
-                .await
-                .unwrap();
-        }
-        mcp.read(Parameters(RawReadInput(replay.clone())), meta())
-            .await
-            .unwrap();
-        mcp.search(Parameters(RawSearchInput(replay.clone())), meta())
-            .await
-            .unwrap();
-        mcp.run(Parameters(RawRunInput(replay.clone())), meta())
-            .await
-            .unwrap();
-        for (request, sent) in sink
-            .requests()
-            .iter()
-            .zip([&malformed, &replay, &replay, &replay, &replay])
-        {
-            let mut payload = request.payload.clone();
-            payload.as_object_mut().unwrap().remove("_cairn_origin");
-            assert_eq!(&payload, sent, "{}", request.tool);
-        }
     }
 
     async fn run_through_failure(

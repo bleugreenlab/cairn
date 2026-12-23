@@ -1,4 +1,3 @@
-use cairn_core::internal::callback::calls;
 use cairn_core::internal::callback::delivery::Delivery;
 use cairn_core::internal::callback::dispatch_types::DispatchOutput;
 use cairn_core::internal::callback::reminders::FinalDelivery;
@@ -8,7 +7,6 @@ use cairn_platform::stack::off_frame;
 mod answer_deadline;
 mod js;
 mod js_ask;
-pub(crate) mod replay;
 pub use answer_deadline::{answer_deadline, race_answer, DeadlineAnswer, Raced};
 
 const WRITE_STRUCTURE_BYTES: usize = 2048;
@@ -205,14 +203,6 @@ async fn admit_resolved_invocation<'a>(
     CheckedInvocation<'a, cairn_core::internal::callback::types::McpCallbackRequest>,
     DispatchOutput,
 > {
-    admit_run(orch, request).await?;
-    admit_call(orch, request).await
-}
-
-async fn admit_run(
-    orch: &cairn_core::internal::orchestrator::Orchestrator,
-    request: &cairn_core::internal::callback::types::McpCallbackRequest,
-) -> Result<(), DispatchOutput> {
     if let Err(refusal) = orch.quiesce.refuse() {
         return Err(DispatchOutput::refused(
             refusal.to_owned(),
@@ -225,29 +215,9 @@ async fn admit_run(
 
     // WHY: apart from `disowned_reason`, whose fence needs two signals against false
     // positives; the execution lifecycle column is authoritative on its own.
-    match refuse_superseded_execution(orch, request).await {
-        Some(refusal) => Err(refusal),
-        None => Ok(()),
+    if let Some(refusal) = refuse_superseded_execution(orch, request).await {
+        return Err(refusal);
     }
-}
-
-async fn admit_call<'a>(
-    orch: &cairn_core::internal::orchestrator::Orchestrator,
-    request: &'a cairn_core::internal::callback::types::McpCallbackRequest,
-) -> Result<
-    CheckedInvocation<'a, cairn_core::internal::callback::types::McpCallbackRequest>,
-    DispatchOutput,
-> {
-    // WHY: first, because a call refused by any later check is recorded with its payload.
-    let checked = match CheckedInvocation::from_model(request) {
-        Ok(checked) => checked,
-        Err(rejected) => {
-            return Err(DispatchOutput::refused(
-                rejected.refusal(),
-                cairn_common::protocol::RefusalClass::InvalidRequest,
-            ));
-        }
-    };
 
     if let Some(refusal) =
         cairn_core::internal::project_services::authority::refuse(orch, request).await
@@ -267,6 +237,16 @@ async fn admit_call<'a>(
         ));
     }
 
+    let checked = match CheckedInvocation::from_model(request) {
+        Ok(checked) => checked,
+        Err(rejected) => {
+            return Err(DispatchOutput::refused(
+                rejected.refusal(),
+                cairn_common::protocol::RefusalClass::InvalidRequest,
+            ));
+        }
+    };
+
     // WHY: a run-less write has no transcript to hold an overflowing receipt, so it is
     // refused before any effect.
     let runless_limit = cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
@@ -280,64 +260,6 @@ async fn admit_call<'a>(
         ));
     }
     Ok(checked)
-}
-
-const CALL_LINE_BYTES: usize = 48;
-
-fn with_call_line(tool: &str, content: String, line: &str) -> String {
-    use cairn_common::js_call::CellEnvelope;
-    use cairn_common::read::{ReadBatchEnvelope, RunBatchEnvelope};
-    macro_rules! into_text {
-        ($envelope:ty) => {
-            if let Ok(mut envelope) = serde_json::from_str::<$envelope>(&content) {
-                envelope.text = format!("{}\n\n{line}", envelope.text);
-                return serde_json::to_string(&envelope).unwrap_or(content);
-            }
-        };
-    }
-    match tool {
-        "read" | "read_batch" => {
-            into_text!(CellEnvelope);
-            into_text!(ReadBatchEnvelope);
-        }
-        "search" => into_text!(ReadBatchEnvelope),
-        "run" => {
-            into_text!(CellEnvelope);
-            into_text!(RunBatchEnvelope);
-        }
-        _ => {}
-    }
-    format!("{content}\n\n{line}")
-}
-
-fn is_suspended_run(tool: &str, content: &str) -> bool {
-    tool == "run"
-        && serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(content)
-            .is_ok_and(|envelope| crate::handlers::run::is_suspension_marker(&envelope.text))
-}
-
-async fn refused_call(
-    orch: &cairn_core::internal::orchestrator::Orchestrator,
-    request: &cairn_core::internal::callback::types::McpCallbackRequest,
-    source: Option<&str>,
-    mut refusal: DispatchOutput,
-) -> ObservedSafe<DispatchOutput> {
-    use cairn_db::storage::tool_calls::CallStatus;
-    // WHY: an invalid request here is one that carried a credential, which is never stored.
-    let payload = (refusal.refusal != Some(cairn_common::protocol::RefusalClass::InvalidRequest))
-        .then(|| request.payload.clone());
-    if let Some(call) = calls::open(orch, request, payload, source).await {
-        call.settle((CallStatus::Refused, Vec::new())).await;
-        refusal.content = with_call_line("", refusal.content, &call_line(&call, &[]));
-    }
-    ObservedSafe::observe(refusal, Crossing::FinalResponse)
-}
-
-fn call_line(
-    call: &calls::RecordedCall,
-    adjustments: &[cairn_common::adjustment::Adjustment],
-) -> String {
-    cairn_common::adjustment::with_summary(format!("Call {}.", call.address()), adjustments)
 }
 
 fn benchmark_model_origin(origin: Option<&cairn_common::protocol::DispatchOrigin>) -> bool {
@@ -448,51 +370,14 @@ async fn serve_tool(
         });
 
     let _in_flight = orch.quiesce.admit();
-    if let Err(refusal) = admit_run(orch, request).await {
-        return ObservedSafe::observe(refusal, Crossing::FinalResponse);
-    }
-    let replay = match off_frame(|| replay::expand(orch, request)).await {
-        Ok(replay) => replay,
-        Err(refusal) => {
-            return ObservedSafe::observe(
-                DispatchOutput::refused(
-                    refusal,
-                    cairn_common::protocol::RefusalClass::InvalidRequest,
-                ),
-                Crossing::FinalResponse,
-            )
-        }
-    };
-    let (expanded, mut replayed) = match replay {
-        Some(replay) => {
-            let mut expanded = request.clone();
-            expanded.payload = replay.payload;
-            if expanded.tool == "read" {
-                expanded.tool = "read_batch".into();
-            }
-            (Some(expanded), Some(replay.context))
-        }
-        None => (None, None),
-    };
-    let source = replayed
-        .as_ref()
-        .map(|replayed| replayed.canonical_source.clone());
-    let request = expanded.as_ref().unwrap_or(request);
-    let checked = match admit_call(orch, request).await {
+    let checked = match admit_resolved_invocation(orch, request).await {
         Ok(checked) => checked,
-        Err(refusal) => return refused_call(orch, request, source.as_deref(), refusal).await,
+        Err(refusal) => return ObservedSafe::observe(refusal, Crossing::FinalResponse),
     };
     if request.tool == cairn_common::protocol::REDEEM_TRANSFER_TICKET_TOOL {
         return crate::handlers::bucket_transfer::redeem(orch, request).await;
     }
 
-    let call = calls::open(
-        orch,
-        request,
-        Some(request.payload.clone()),
-        source.as_deref(),
-    )
-    .await;
     let js_profile = match request.tool.as_str() {
         "read_batch" => Some(crate::js_cell::Profile::ReadOnly),
         "run" => Some(crate::js_cell::Profile::Full),
@@ -502,27 +387,17 @@ async fn serve_tool(
         Some(profile) => match cairn_common::js_call::source(&request.payload) {
             Ok(source) => source.map(|source| (profile, source)),
             Err(error) => {
-                let mut refusal = DispatchOutput::refused(
-                    error.into(),
-                    cairn_common::protocol::RefusalClass::InvalidRequest,
+                return ObservedSafe::observe(
+                    DispatchOutput::refused(
+                        error.into(),
+                        cairn_common::protocol::RefusalClass::InvalidRequest,
+                    ),
+                    Crossing::FinalResponse,
                 );
-                if let Some(call) = &call {
-                    let refused = cairn_db::storage::tool_calls::CallStatus::Refused;
-                    call.settle((refused, Vec::new())).await;
-                    refusal.content = with_call_line("", refusal.content, &call_line(call, &[]));
-                }
-                return ObservedSafe::observe(refusal, Crossing::FinalResponse);
             }
         },
         None => None,
     };
-    let notes = replayed
-        .as_mut()
-        .filter(|_| request.tool != "run" || js.is_some())
-        .map(|replayed| std::mem::take(&mut replayed.adjustments))
-        .unwrap_or_default();
-    let line = call.as_ref().map(|call| call_line(call, &notes));
-    let handler_replay = replayed.filter(|_| js.is_none());
     let execute = async {
         match js {
             Some((profile, source)) => {
@@ -531,22 +406,15 @@ async fn serve_tool(
             None => execute_tool(orch, &checked).await,
         }
     };
-    let execute = calls::scope(call.clone(), replay::scope(handler_replay, execute));
 
     let final_delivery = request.is_model_facing().then(|| {
-        std::sync::Arc::new(
-            FinalDelivery::new(
-                cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
-                    orch,
-                    request.run_id.as_deref(),
-                ),
-                request.clone(),
-            )
-            .reserving(
-                line.as_ref()
-                    .map_or(0, |line| line.len().max(CALL_LINE_BYTES) + 2),
+        std::sync::Arc::new(FinalDelivery::new(
+            cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
+                orch,
+                request.run_id.as_deref(),
             ),
-        )
+            request.clone(),
+        ))
     });
     let (content, reminders) = match &final_delivery {
         Some(slot) => {
@@ -557,13 +425,6 @@ async fn serve_tool(
         }
         None => (execute.await, Vec::new()),
     };
-    let suspended_write = request.tool == "write" && calls::is_suspended_write(&content);
-    let suspended = suspended_write || is_suspended_run(&request.tool, &content);
-    match &call {
-        Some(call) if suspended_write => call.note_items(&content).await,
-        Some(call) if !suspended => call.settle_answer(&content).await,
-        _ => {}
-    }
 
     let output = ObservedSafe::observe(
         DispatchOutput {
@@ -577,20 +438,7 @@ async fn serve_tool(
         report.log();
     }
     let output = match &final_delivery {
-        Some(slot) => {
-            let limit = slot
-                .limit()
-                .saturating_sub(line.as_ref().map_or(0, |line| line.len() + 2));
-            hold_to_limit(orch, request, limit, output).await
-        }
-        None => output,
-    };
-    let output = match line.filter(|_| !suspended) {
-        Some(line) => {
-            let mut inner = output.into_inner();
-            inner.content = with_call_line(&request.tool, inner.content, &line);
-            ObservedSafe::observe(inner, Crossing::FinalResponse)
-        }
+        Some(slot) => hold_to_limit(orch, request, slot.limit(), output).await,
         None => output,
     };
     if js.is_none() && request.tool == "read_batch" && request.is_model_facing() {

@@ -130,22 +130,6 @@ fn host_answer() -> CallbackOutcome {
 }
 
 #[tokio::test]
-async fn a_read_reaches_the_host_with_the_keys_its_model_sent() {
-    let sink = RecordingSink::answering(host_answer());
-    let client = stdio_client(sink.clone()).await;
-    for sent in [
-        serde_json::json!({"path": "file:README.md"}),
-        serde_json::json!({"from": "cairn:~/calls/5", "branch": "main"}),
-    ] {
-        client.call_tool(call("read", sent.clone())).await.unwrap();
-        let forwarded = sink.requests().pop().unwrap().payload;
-        for (key, value) in sent.as_object().unwrap() {
-            assert_eq!(&forwarded[key], value, "{forwarded}");
-        }
-    }
-}
-
-#[tokio::test]
 async fn http_and_stdio_serve_identical_tools_results_and_callbacks() {
     let stdio_sink = RecordingSink::answering(host_answer());
     let http_sink = RecordingSink::answering(host_answer());

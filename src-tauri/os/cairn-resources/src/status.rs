@@ -66,8 +66,6 @@ fn status_source(kind: K) -> StatusSource {
         | K::TaskChatEvent
         | K::ProjectImage
         | K::ProjectAttachment
-        | K::NodeCall
-        | K::TaskCall
         | K::NodeWrite
         | K::TaskWrite
         | K::NodeEra
@@ -149,12 +147,10 @@ fn status_source(kind: K) -> StatusSource {
         | K::JobTodos
         | K::HomeFeed
         | K::NodeTasks
-        | K::NodeAgentCalls
+        | K::NodeCalls
         | K::NodeWakes
         | K::NodeChecks
         | K::NodeCheckRequests
-        | K::NodeCalls
-        | K::TaskCalls
         | K::NodeBatches
         | K::TaskBatches
         | K::TaskChecks

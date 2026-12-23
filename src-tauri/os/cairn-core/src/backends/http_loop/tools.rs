@@ -116,28 +116,24 @@ pub(super) fn execute_tool_call(
         payload,
     );
     let collapse_envelope = matches!(request.tool.as_str(), "read_batch" | "search" | "run");
-    let sent_js = collapse_envelope && request.payload.get("js").is_some();
+    let is_cell = collapse_envelope && request.payload.get("js").is_some();
     let observed =
         run_db_blocking(
             || async move { Ok(orch.callbacks().dispatch_tool(orch, &request).await) },
         )?;
     // WHY: Extracting only text from the sanitized envelope cannot reintroduce unsanitized content.
     let mut output = observed.into_inner();
-    let mut is_error = false;
-    if collapse_envelope {
-        (output.content, is_error) = text_only_result(output.content, sent_js);
-    }
-    Ok((output, is_error))
-}
-
-// WHY: a replayed cell is known only by its answer, since its call carries `from`, not `js`.
-pub(super) fn text_only_result(content: String, sent_js: bool) -> (String, bool) {
-    let is_cell = serde_json::from_str::<cairn_common::js_call::CellEnvelope>(&content).is_ok();
-    if sent_js || is_cell {
-        text_only_cell_result(content)
+    let is_error = if is_cell {
+        let (text, failed) = text_only_cell_result(output.content);
+        output.content = text;
+        failed
     } else {
-        (collapse_envelope_text(content), false)
-    }
+        if collapse_envelope {
+            output.content = collapse_envelope_text(output.content);
+        }
+        false
+    };
+    Ok((output, is_error))
 }
 
 // WHY: The callback delivers queued steers at the tool boundary only for model-facing calls.
@@ -152,10 +148,7 @@ pub(super) fn model_callback_request(
         &mut payload,
         cairn_common::protocol::MODEL_FACING_ORIGIN,
     );
-    let tool = if verb == "read"
-        && ["paths", "js", "from"]
-            .iter()
-            .any(|key| payload.get(key).is_some())
+    let tool = if verb == "read" && (payload.get("paths").is_some() || payload.get("js").is_some())
     {
         "read_batch".to_string()
     } else {
@@ -174,7 +167,7 @@ pub(super) fn model_callback_request(
     }
 }
 
-fn text_only_cell_result(content: String) -> (String, bool) {
+pub(super) fn text_only_cell_result(content: String) -> (String, bool) {
     match serde_json::from_str::<cairn_common::js_call::CellEnvelope>(&content) {
         Ok(cell) => (cell.text, cell.js_failed),
         Err(_) => (content, true),

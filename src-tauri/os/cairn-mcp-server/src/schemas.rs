@@ -31,6 +31,7 @@ impl schemars::JsonSchema for ChangeInput {
     fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
         serde_json::from_value::<schemars::Schema>(serde_json::json!({
             "type": "object",
+            "required": ["changes"],
             "properties": {
                 "changes": {
                     "description": "Ordered mutations to apply. By default, matching items apply and failures are reported per item; set atomic:true to stop at the first apply failure.",
@@ -78,85 +79,6 @@ impl schemars::JsonSchema for ChangeInput {
     }
 }
 
-// WHY: each raw input reaches the host as the model sent it, so a call the host refuses is
-// still recorded and can be patched; the published schema stays fully typed.
-fn replayable(schema: schemars::Schema, items: &str) -> schemars::Schema {
-    let mut schema = schema.to_value();
-    if let Some(fields) = schema.as_object_mut() {
-        fields.remove("required");
-    }
-    if let Some(properties) = schema
-        .get_mut("properties")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        properties.insert("from".into(), serde_json::json!({
-            "type": "string",
-            "description": format!("Instead of `{items}`: send a recorded call again, by its address (`cairn:~/calls/12`, or another node's). Other options replace the recorded ones.")
-        }));
-        properties.insert("patch".into(), serde_json::json!({
-            "type": "array",
-            "description": "With `from`: ordered edits to what it sends. `old_string` matches in one string, or is one whole key name (`body`).",
-            "items": {
-                "type": "object",
-                "required": ["old_string", "new_string"],
-                "properties": {
-                    "old_string": {"type": "string"},
-                    "new_string": {"type": "string"},
-                    "replace_all": {"type": "boolean"},
-                    "item": {"type": "integer", "minimum": 0}
-                }
-            }
-        }));
-        properties.insert(
-            "drop".into(),
-            serde_json::json!({
-                "type": "array",
-                "items": {"type": "integer", "minimum": 0},
-                "description": "With `from`: items to leave out, numbered from 0."
-            }),
-        );
-        properties.insert(
-            "only".into(),
-            serde_json::json!({
-                "anyOf": [
-                    {"enum": ["failed", "all"]},
-                    {"type": "array", "items": {"type": "integer", "minimum": 0}}
-                ],
-                "description": "With `from`: which items to send."
-            }),
-        );
-    }
-    schema.try_into().expect("an object is a schema")
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(transparent)]
-pub struct RawChangeInput(pub serde_json::Value);
-
-impl schemars::JsonSchema for RawChangeInput {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "RawChangeInput".into()
-    }
-
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        replayable(ChangeInput::json_schema(generator), "changes")
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(transparent)]
-pub struct RawReadInput(pub serde_json::Value);
-
-impl schemars::JsonSchema for RawReadInput {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "RawReadInput".into()
-    }
-
-    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        replayable(ReadFileInput::json_schema(generator), "paths")
-    }
-}
-
 /// Input for the always-array read tool.
 ///
 /// `paths` is a non-empty list of self-contained target URIs. All per-target
@@ -175,6 +97,25 @@ pub struct ReadFileInput {
     /// Instead of paths: an async JavaScript or TypeScript body with read-only Cairn bindings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for ReadFileInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct PathsInput {
+            paths: Vec<String>,
+        }
+        let input = serde_json::Value::deserialize(deserializer)?;
+        match cairn_common::js_call::source(&input).map_err(serde::de::Error::custom)? {
+            Some(js) => Ok(Self {
+                paths: None,
+                js: Some(js.to_owned()),
+            }),
+            None => serde_json::from_value::<PathsInput>(input)
+                .map(|input| Self::for_paths(input.paths))
+                .map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 impl ReadFileInput {
@@ -196,7 +137,7 @@ impl schemars::JsonSchema for RawSearchInput {
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        replayable(SearchInput::json_schema(generator), "items")
+        SearchInput::json_schema(generator)
     }
 }
 
@@ -260,6 +201,173 @@ struct SearchItemInput {
     local: Option<bool>,
 }
 
+pub fn validate_raw_run_input(raw: &serde_json::Value) -> Result<(), String> {
+    if cairn_common::js_call::source(raw)?.is_some() {
+        return Ok(());
+    }
+    let (normalized, adjustments) = cairn_common::run_grammar::normalize_run_input(raw)?;
+    let result = serde_json::from_value::<RunInput>(normalized)
+        .map_err(|error| error.to_string())
+        .and_then(|input| validate_normalized_run_input(&input));
+    result.map_err(|error| cairn_common::adjustment::with_summary(error, &adjustments))
+}
+
+fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
+    if input.from.is_some() {
+        if !input.commands.is_empty() {
+            return Err("a run call takes `commands` or `from`, never both: `from` re-runs a recorded batch's own items (edit them with `patch`), and `commands` names new ones".to_string());
+        }
+        for (i, edit) in input.patch.iter().enumerate() {
+            if edit.old_string.is_empty() {
+                return Err(format!(
+                    "patch[{i}].old_string is empty; name the text to replace"
+                ));
+            }
+        }
+        if let Some(executor) = &input.executor {
+            validate_executor_selector(executor)?;
+        }
+        return Ok(());
+    }
+    if !input.patch.is_empty() || input.timeout.is_some() {
+        return Err("`patch` and a call-level `timeout` go only beside `from`, which names the recorded batch they edit; on a new batch, put `timeout` on each item".to_string());
+    }
+    if input.commands.is_empty() {
+        return Err("`commands` must contain at least one item, or `from` must name a recorded batch to re-run".to_string());
+    }
+    for (i, item) in input.commands.iter().enumerate() {
+        cairn_common::run_contract::validate_run_pins(
+            item.pinned_metrics.as_deref(),
+            item.wait_for.is_some(),
+            item.repl.is_some(),
+            item.command.is_some() || item.code.is_some(),
+            item.target.as_deref(),
+        )
+        .map_err(|error| format!("commands[{i}].pinned_metrics: {error}"))?;
+    }
+    if input.commands.iter().any(|item| item.wait_for.is_some()) {
+        if input.commands.len() != 1 {
+            return Err("a waitFor item must be the only item in its run batch".to_string());
+        }
+        if input.branch.is_some() || input.commit_msg.is_some() {
+            return Err("a waitFor run cannot use branch or commit_msg".to_string());
+        }
+        if input.sequential.is_some() || input.stop_on_error.is_some() {
+            return Err("a waitFor run cannot use sequential or stop_on_error".to_string());
+        }
+        let item = &input.commands[0];
+        if item.command.is_some()
+            || item.target.is_some()
+            || item.code.is_some()
+            || item.repl.is_some()
+            || item.payload.is_some()
+            || item.interpreter.is_some()
+            || item.timeout.is_some()
+            || item.background.is_some()
+        {
+            return Err("a waitFor item cannot include command, target, code, repl, payload, interpreter, timeout, or background".to_string());
+        }
+        return Ok(());
+    }
+    // WHY: cairn-mcp's handlers/run/resolve.rs (resolve_run_item, resolve_repl_send, resolve_code_spec)
+    // enforces these item rules again for callers that skip this preflight; change both together.
+    for (i, item) in input.commands.iter().enumerate() {
+        if item.repl.is_some() {
+            if item.command.is_some() || item.target.is_some() {
+                return Err(format!(
+                    "commands[{i}] has `repl` with `command` or `target`; a REPL send takes inline `code` only"
+                ));
+            }
+            if item.code.is_none() {
+                return Err(format!(
+                    "commands[{i}] has `repl` but no `code`; a REPL send evaluates inline `code`"
+                ));
+            }
+            if item.interpreter.is_none() {
+                return Err(format!(
+                    "commands[{i}] has `repl` but no `interpreter`; set it to the REPL's language (python)"
+                ));
+            }
+        }
+        let present: Vec<&str> = [
+            item.command.as_deref().map(|_| "command"),
+            item.target.as_deref().map(|_| "target"),
+            item.code.as_deref().map(|_| "code"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        match present.as_slice() {
+            [] => {
+                return Err(format!(
+                    "commands[{i}] has none of `command`, `target`, or `code`; provide exactly one"
+                ));
+            }
+            [first, second, ..] => {
+                return Err(format!(
+                    "commands[{i}] has both `{first}` and `{second}`; provide exactly one of `command`, `target`, or `code`"
+                ));
+            }
+            _ => {}
+        }
+        if item.code.is_some() && item.interpreter.is_none() {
+            return Err(format!(
+                "commands[{i}] has `code` but no `interpreter`; set `interpreter` to one of: typescript (ts), javascript (js), python (py)"
+            ));
+        }
+        if item.interpreter.is_some() && item.code.is_none() {
+            return Err(format!(
+                "commands[{i}] has `interpreter` but no `code`; `interpreter` is only valid with inline `code`"
+            ));
+        }
+        if item.code.is_some() && item.payload.is_some() {
+            return Err(format!(
+                "commands[{i}] has both `code` and `payload`; inline code takes no payload"
+            ));
+        }
+    }
+    let mut placements = std::collections::BTreeSet::new();
+    for item in &input.commands {
+        if item.repl.is_some() {
+            placements.insert("REPL");
+        } else if item
+            .target
+            .as_deref()
+            .is_some_and(|target| target.starts_with("cairn://mcp/"))
+        {
+            placements.insert("MCP gateway");
+        } else {
+            placements.insert("tree-bound");
+        }
+    }
+    if placements.len() > 1 {
+        return Err(
+            "a run batch may not mix tree-bound shell/inline/skill items with MCP-target or REPL items; split them into separate run calls"
+                .to_string(),
+        );
+    }
+    if let Some(executor) = &input.executor {
+        validate_executor_selector(executor)?;
+    }
+    Ok(())
+}
+
+fn validate_executor_selector(selector: &RunExecutorSelectorInput) -> Result<(), String> {
+    if selector.name.is_some() && selector.os.is_some() {
+        return Err(
+            "`executor` states `name` or `os`, never both: naming a machine already settles its platform. Usually omit `executor` and let Cairn place the batch"
+                .to_string(),
+        );
+    }
+    if selector.name.is_none() && selector.os.is_none() && selector.required_toolchains.is_empty() {
+        return Err(
+            "`executor` must state at least one of `os`, `requiredToolchains`, or `name`; omit `executor` entirely to let Cairn place the batch"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(transparent)]
 pub struct RawRunInput(pub serde_json::Value);
@@ -271,21 +379,30 @@ impl schemars::JsonSchema for RawRunInput {
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         // WHY: MCP requires the input schema's root to be the object itself, not a $ref to a definition.
-        replayable(RunInput::json_schema(generator), "commands")
+        RunInput::json_schema(generator)
     }
 }
 
 /// Input for run tool: an ordered batch of invocations.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunInput {
-    /// Instead of commands: an async JavaScript or TypeScript body.
-    /// Apply command options to a nested cairn.run call, not here.
+    /// Instead of commands or from: an async JavaScript or TypeScript body.
+    /// Apply command or replay options to a nested cairn.run call, not here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js: Option<String>,
     /// Ordered invocations, each exactly one of a shell `command`, inline `code` with an
-    /// `interpreter`, or a `target`.
+    /// `interpreter`, or a `target`. Omit it when `from` names a recorded batch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<RunItemInput>,
+    /// Re-run a recorded batch by its handle, such as `cairn:~/batches/5` or another node's
+    /// `.../batches/<n>`, instead of naming `commands`. `commit_msg` and
+    /// `conflict_markers_reason` apply only when this call passes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Only with `from`: edits applied in order to the recorded items' `command`/`code`
+    /// text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch: Vec<RunPatchInput>,
     /// Only with `from`: the timeout (ms) every re-run item gets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
@@ -339,6 +456,24 @@ pub struct RunInput {
     #[serde(flatten)]
     #[schemars(skip)]
     pub(crate) unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One edit to a recorded batch's item text, applied by a re-run (`from`).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RunPatchInput {
+    /// Exact text to replace; `~~*~~` between a head and tail anchor spans
+    /// everything between them, as in a file patch.
+    pub old_string: String,
+    /// The replacement text.
+    pub new_string: String,
+    /// Replace every occurrence in the item rather than exactly one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_all: Option<bool>,
+    /// The 0-based index of the item to edit, needed when the text occurs in
+    /// more than one item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<usize>,
 }
 
 /// Which machine a batch is asking for: `os` for any machine on a platform,
@@ -645,6 +780,7 @@ mod tests {
             "commands": [{"command": "uname -m"}],
             "executor": {"name": "bglab-ub", "requiredToolchains": ["rust"]}
         }));
+        assert!(validate_raw_run_input(&serde_json::to_value(&named).unwrap()).is_ok());
         assert_eq!(
             serde_json::to_value(named).expect("serialize RunInput")["executor"],
             serde_json::json!({"name": "bglab-ub", "requiredToolchains": ["rust"]})
@@ -654,6 +790,7 @@ mod tests {
             "commands": [{"command": "uname -m"}],
             "executor": {"os": "linux"}
         }));
+        assert!(validate_raw_run_input(&serde_json::to_value(&platform).unwrap()).is_ok());
         assert_eq!(
             serde_json::to_value(platform).expect("serialize RunInput")["executor"],
             serde_json::json!({"os": "linux"})
@@ -676,6 +813,11 @@ mod tests {
                 "expected a rejection for {raw}"
             );
         }
+        let legacy = run_input(serde_json::json!({
+            "commands": [{"command": "uname -m"}],
+            "constraints": {"os": "linux"}
+        }));
+        assert!(validate_raw_run_input(&serde_json::to_value(&legacy).unwrap()).is_ok());
     }
 
     #[test]
@@ -684,6 +826,8 @@ mod tests {
             "commands": [{"command": "hostname", "executor": {"name": "fedora"}, "timout": 5}],
             "commitMsg": "m"
         });
+        let input = run_input(raw.clone());
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
         let (normalized, adjustments) =
             cairn_common::run_grammar::normalize_run_input(&raw).unwrap();
         assert_eq!(
@@ -697,10 +841,23 @@ mod tests {
     }
 
     #[test]
+    fn unmappable_keys_are_refused_by_location() {
+        let input = run_input(serde_json::json!({
+            "commands": [{"command": "true", "timout": 5, "zzqq": true}],
+            "commitMsg": "m"
+        }));
+        let error = validate_raw_run_input(&serde_json::to_value(&input).unwrap())
+            .expect_err("unmappable key is refused");
+        assert!(error.contains("commands[0].zzqq"), "{error}");
+        assert!(error.ends_with("Nothing ran."), "{error}");
+    }
+
+    #[test]
     fn background_is_forwarded() {
         let input = run_input(serde_json::json!({
             "commands": [{"target": "cairn://workflows/w", "background": true}]
         }));
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
         assert_eq!(
             serde_json::to_value(&input).expect("serialize RunInput")["commands"][0]["background"],
             serde_json::json!(true)
@@ -734,6 +891,31 @@ mod tests {
     }
 
     #[test]
+    fn the_preflight_accepts_a_string_selector_and_forwards_it_as_written() {
+        for shorthand in ["linux", " MacOS ", "bginf-studio", "not-yet-known"] {
+            let raw = serde_json::json!({
+                "commands": [{"command": "true"}],
+                "executor": shorthand
+            });
+            assert!(validate_raw_run_input(&raw).is_ok(), "{shorthand:?}");
+            assert_eq!(raw["executor"], shorthand, "the raw call is not rewritten");
+        }
+        let in_items = serde_json::json!({"commands": [
+            {"command": "a", "executor": "fedora"},
+            {"command": "b", "executor": {"name": "fedora"}}
+        ]});
+        assert!(validate_raw_run_input(&in_items).is_ok());
+        for nothing in ["", "  ", "---"] {
+            let raw = serde_json::json!({
+                "commands": [{"command": "true"}],
+                "executor": nothing
+            });
+            let refusal = validate_raw_run_input(&raw).unwrap_err();
+            assert!(refusal.contains("`executor`"), "{refusal}");
+        }
+    }
+
+    #[test]
     fn the_published_run_schema_offers_a_call_level_admission() {
         let schema = serde_json::to_value(schemars::schema_for!(RunInput)).unwrap();
         let reference = schema
@@ -754,32 +936,267 @@ mod tests {
         });
         let input = run_input(call.clone());
         assert_eq!(serde_json::to_value(&input).unwrap(), call);
+        assert!(validate_raw_run_input(&call).is_ok());
     }
 
     #[test]
-    fn every_verb_publishes_one_typed_replay_shape_and_requires_neither_form() {
-        fn published<T: schemars::JsonSchema>() -> serde_json::Value {
-            serde_json::to_value(schemars::schema_for!(T)).unwrap()
-        }
-        for (schema, items) in [
-            (published::<RawReadInput>(), "paths"),
-            (published::<RawSearchInput>(), "items"),
-            (published::<RawChangeInput>(), "changes"),
-            (published::<RawRunInput>(), "commands"),
+    fn run_input_rejects_empty_and_contradictory_executor_selectors() {
+        let empty =
+            run_input(serde_json::json!({"commands": [{"command": "true"}], "executor": {}}));
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&empty).unwrap())
+                .unwrap_err()
+                .contains("at least one")
+        );
+        let both = run_input(serde_json::json!({
+            "commands": [{"command": "true"}],
+            "executor": {"name": "bglab-ub", "os": "linux"}
+        }));
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&both).unwrap())
+                .unwrap_err()
+                .contains("never both")
+        );
+    }
+
+    #[test]
+    fn preflight_enforces_metric_pin_names_and_progress_capability() {
+        use serde_json::json;
+
+        for item in [
+            json!({"command":"true","pinned_metrics":[]}),
+            json!({"command":"true","pinnedMetrics":[" future ","loss"]}),
+            json!({"target":"cairn://skills/example/scripts/demo","pinned_metrics":["loss"]}),
         ] {
-            assert!(schema.get("required").is_none(), "{items}");
-            let properties = schema["properties"].as_object().unwrap();
-            assert!(properties[items].to_string().contains("array"), "{items}");
-            assert_eq!(properties["from"]["type"], "string");
-            assert_eq!(
-                properties["patch"]["items"]["required"],
-                serde_json::json!(["old_string", "new_string"])
-            );
-            assert_eq!(properties["drop"]["items"]["type"], "integer");
-            assert_eq!(
-                properties["only"]["anyOf"][0]["enum"],
-                serde_json::json!(["failed", "all"])
-            );
+            assert!(validate_raw_run_input(&json!({"commands":[item]})).is_ok());
         }
+        for item in [
+            json!({"command":"true","pinned_metrics":["loss"," loss "]}),
+            json!({"command":"true","pinned_metrics":[""]}),
+            json!({"command":"true","pinned_metrics":["a","b","c","d","e","f","g","h","i"]}),
+            json!({"waitFor":{"duration":"3m"},"pinned_metrics":[]}),
+            json!({"code":"1","interpreter":"python","repl":"x","pinned_metrics":[]}),
+            json!({"target":"cairn://mcp/example/tool","pinned_metrics":[]}),
+            json!({"target":"cairn://workflows/example","pinned_metrics":[]}),
+            json!({"target":"cairn://responses/example","pinned_metrics":[]}),
+        ] {
+            let error = validate_raw_run_input(&json!({"commands":[item]})).unwrap_err();
+            assert!(error.contains("commands[0].pinned_metrics"), "{error}");
+        }
+    }
+
+    #[test]
+    fn validate_run_input_accepts_each_wait_form_and_rejects_mixtures() {
+        for wait_for in [
+            serde_json::json!({"duration":"3m"}),
+            serde_json::json!({"duration":25}),
+            serde_json::json!({"kind":"terminal","ref":"cairn:~/terminal/tests","on":"exit"}),
+            serde_json::json!({"kind":"terminal","ref":"cairn:~/terminal/dev","on":"output","phrase":"ready"}),
+            serde_json::json!({"kind":"checks","ref":"cairn:~/checks","on":"settled"}),
+            serde_json::json!({"kind":"batch","ref":"cairn:~/batches/3"}),
+        ] {
+            let input = run_input(serde_json::json!({"commands":[{"waitFor":wait_for}]}));
+            assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
+        }
+        let mixed = run_input(
+            serde_json::json!({"commands":[{"waitFor":{"duration":"3m"}},{"command":"echo no"}]}),
+        );
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&mixed).unwrap())
+                .unwrap_err()
+                .contains("only item")
+        );
+        let branch = run_input(
+            serde_json::json!({"commands":[{"waitFor":{"duration":"3m"}}],"branch":"main"}),
+        );
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&branch).unwrap())
+                .unwrap_err()
+                .contains("branch")
+        );
+        let commit = run_input(
+            serde_json::json!({"commands":[{"waitFor":{"duration":"3m"}}],"commit_msg":"no"}),
+        );
+        assert!(
+            validate_raw_run_input(&serde_json::to_value(&commit).unwrap())
+                .unwrap_err()
+                .contains("commit_msg")
+        );
+    }
+
+    #[test]
+    fn javascript_shapes_preserve_the_ordinary_forms() {
+        use serde_json::json;
+
+        let read = serde_json::from_value::<ReadFileInput>(json!({
+            "js": "return 1;",
+            "toolSummary": "Compute a value"
+        }))
+        .unwrap();
+        assert_eq!(read.js.as_deref(), Some("return 1;"));
+        assert!(read.paths.is_none());
+        assert!(serde_json::from_value::<ReadFileInput>(json!({
+            "js": "return 1;",
+            "paths": []
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<ReadFileInput>(json!({"js": " "})).is_err());
+        assert!(serde_json::from_value::<ReadFileInput>(json!({"paths": ["file:x"]})).is_ok());
+
+        assert!(validate_raw_run_input(&json!({"js": "return 1;"})).is_ok());
+        for key in ["from", "commands", "branch", "timeout", "commit_msg"] {
+            let mut payload = json!({"js": "return 1;"});
+            payload[key] = serde_json::Value::Null;
+            assert!(validate_raw_run_input(&payload).is_err(), "{key}");
+        }
+        assert!(validate_raw_run_input(&json!({"js": " "})).is_err());
+        assert!(validate_raw_run_input(&json!({
+            "commands": [{"code": "console.log(1)", "interpreter": "typescript"}]
+        }))
+        .is_ok());
+    }
+
+    #[test]
+    fn a_rerun_names_from_instead_of_commands() {
+        let valid = |raw: serde_json::Value| validate_raw_run_input(&raw);
+        assert!(valid(serde_json::json!({"from": "cairn:~/batches/5"})).is_ok());
+        assert!(valid(serde_json::json!({
+            "from": "cairn:~/batches/5",
+            "patch": [{"old_string": "rows[0]", "new_string": "rows[1]", "item": 0}],
+            "timeout": 9000,
+            "executor": {"name": "bbs"},
+            "branch": "main"
+        }))
+        .is_ok());
+        assert!(valid(serde_json::json!({
+            "from": "cairn:~/batches/5",
+            "commands": [{"command": "true"}]
+        }))
+        .unwrap_err()
+        .contains("never both"));
+        assert!(valid(serde_json::json!({
+            "from": "cairn:~/batches/5",
+            "patch": [{"old_string": "", "new_string": "x"}]
+        }))
+        .is_err());
+        assert!(
+            valid(serde_json::json!({"commands": [{"command": "true"}], "patch": []})).is_err(),
+            "`patch` names an edit to a recorded batch, so it is refused beside `commands`"
+        );
+        assert!(valid(serde_json::json!({})).unwrap_err().contains("from"));
+    }
+
+    #[test]
+    fn the_published_run_schema_requires_neither_commands_nor_from() {
+        let schema = serde_json::to_value(schemars::schema_for!(RunInput)).unwrap();
+        let required = schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !required.contains(&serde_json::json!("commands")),
+            "{required:?}"
+        );
+        let properties = schema["properties"].as_object().unwrap();
+        for key in ["from", "patch", "timeout"] {
+            assert!(properties.contains_key(key), "{key} is published");
+        }
+    }
+
+    #[test]
+    fn validate_run_input_rejects_empty_commands() {
+        let input = run_input(serde_json::json!({ "commands": [] }));
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_err());
+    }
+
+    #[test]
+    fn validate_run_input_rejects_item_with_both_command_and_target() {
+        let input = run_input(serde_json::json!({
+            "commands": [{ "command": "echo hi", "target": "cairn://skills/ui/scripts/x.sh" }]
+        }));
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
+        assert!(err.contains("both"));
+    }
+
+    #[test]
+    fn validate_run_input_rejects_item_with_none_of_the_three_kinds() {
+        let input = run_input(serde_json::json!({
+            "commands": [{ "description": "nothing" }]
+        }));
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
+        assert!(err.contains("none of"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_run_input_accepts_well_formed_batch() {
+        let input = run_input(serde_json::json!({
+            "commands": [
+                { "command": "echo a" },
+                { "target": "cairn://skills/ui/scripts/x.sh" }
+            ]
+        }));
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn validate_run_input_accepts_code_item_with_interpreter() {
+        let input = run_input(serde_json::json!({
+            "commands": [{ "code": "console.log(1)", "interpreter": "typescript" }]
+        }));
+        assert!(validate_raw_run_input(&serde_json::to_value(&input).unwrap()).is_ok());
+        assert_eq!(input.commands[0].code.as_deref(), Some("console.log(1)"));
+        assert_eq!(input.commands[0].interpreter.as_deref(), Some("typescript"));
+    }
+
+    #[test]
+    fn validate_run_input_rejects_code_with_command() {
+        let input = run_input(serde_json::json!({
+            "commands": [{ "code": "print(1)", "interpreter": "python", "command": "echo hi" }]
+        }));
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
+        assert!(err.contains("both") && err.contains("code"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_run_input_rejects_code_with_target() {
+        let input = run_input(serde_json::json!({
+            "commands": [{ "code": "print(1)", "interpreter": "python", "target": "cairn://skills/ui/scripts/x.sh" }]
+        }));
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
+        assert!(err.contains("both"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_run_input_rejects_code_without_interpreter() {
+        let input = run_input(serde_json::json!({
+            "commands": [{ "code": "print(1)" }]
+        }));
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
+        assert!(err.contains("interpreter"), "got: {err}");
+    }
+
+    #[test]
+    fn validate_run_input_rejects_interpreter_without_code() {
+        let input = run_input(serde_json::json!({
+            "commands": [{ "command": "echo hi", "interpreter": "python" }]
+        }));
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
+        assert!(
+            err.contains("interpreter") && err.contains("code"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_run_input_rejects_code_with_payload() {
+        let input = run_input(serde_json::json!({
+            "commands": [{ "code": "print(1)", "interpreter": "python", "payload": { "args": ["x"] } }]
+        }));
+        let err = validate_raw_run_input(&serde_json::to_value(&input).unwrap()).unwrap_err();
+        assert!(
+            err.contains("payload") && err.contains("code"),
+            "got: {err}"
+        );
     }
 }

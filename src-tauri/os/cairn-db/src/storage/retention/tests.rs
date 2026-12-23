@@ -3248,13 +3248,6 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
                 (days(91) * 1_000,),
             ).await.unwrap();
         }
-        Eviction::ExpiredToolCalls => {
-            db.execute(
-                "INSERT INTO tool_calls (id, job_id, run_id, number, verb, payload_bytes, received_ms, expires_ms)
-                 VALUES ('call-old', 'j', 'r', 1, 'read', 0, 1, ?1)",
-                (days(1) * 1_000,),
-            ).await.unwrap();
-        }
         Eviction::StaleBatchPayloads => {
             db.execute(
                 "INSERT INTO run_batch_payloads (request_id, job_id, payload_json, payload_bytes, received_ms)

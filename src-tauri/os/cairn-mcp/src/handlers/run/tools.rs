@@ -14,7 +14,7 @@ fn address(uri: &str) -> Option<ToolAddress> {
     ToolAddress::from_resource(delegate_thread_descendant(parse_uri(uri)?).ok()?)
 }
 
-pub(crate) async fn authorize_replay(
+pub(super) async fn authorize_replay(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     stored: &RunPayload,

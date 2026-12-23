@@ -56,7 +56,6 @@ fn verify_read(
     updates: &mut Vec<EventUpdate>,
     summary: &mut ArchiveSummary,
 ) -> Result<(), String> {
-    let sections = cairn_common::run_contract::without_call_line(stored);
     let mut first: Option<(&str, String)> = None;
     for commit in candidates {
         let rendered = reconstruct::reconstruct_read(renderer, commit, paths, Some(store), report);
@@ -74,11 +73,6 @@ fn verify_read(
                 },
             });
             return Ok(());
-        }
-        if rendered == sections {
-            return try_hybrid_read(
-                renderer, event, paths, commit, store, stored, report, updates, summary,
-            );
         }
         if first.is_none() {
             first = Some((commit, rendered));

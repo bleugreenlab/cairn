@@ -619,14 +619,12 @@ impl CairnResource {
             | Self::NodePreview { .. }
             | Self::NodeMetrics { .. }
             | Self::NodeTasks { .. }
-            | Self::NodeAgentCalls { .. }
+            | Self::NodeCalls { .. }
             | Self::NodeWakes { .. }
             | Self::NodeChecks { .. }
             | Self::NodeCheckRequests { .. }
             | Self::NodeBatches { .. }
             | Self::NodeBatch { .. }
-            | Self::NodeCalls { .. }
-            | Self::NodeCall { .. }
             | Self::NodeWrite { .. }
             | Self::NodeMessages { .. }
             | Self::NodeProgress { .. }
@@ -639,8 +637,6 @@ impl CairnResource {
             | Self::TaskBrowserNetworkRequest { .. }
             | Self::TaskBatches { .. }
             | Self::TaskBatch { .. }
-            | Self::TaskCalls { .. }
-            | Self::TaskCall { .. }
             | Self::TaskWrite { .. }
             | Self::TaskChecks { .. }
             | Self::TaskCheckRequests { .. }

@@ -1346,12 +1346,6 @@ mod callback_surface {
         json!({ "commands": [{ "command": command }] })
     }
 
-    fn returned(cell: &cairn_common::js_call::CellEnvelope) -> &str {
-        cell.text
-            .split_once("\n\nCall cairn:~/calls/")
-            .map_or(cell.text.as_str(), |(returned, _)| returned)
-    }
-
     #[tokio::test]
     async fn read_shaped_items_are_served_as_labeled_reads_without_any_executor() {
         let (_temp, _db, orch, cwd) = setup_without_executor("run-read-served").await;
@@ -1544,7 +1538,7 @@ mod callback_surface {
                     });
                 assert!(!cell.js_failed, "{}", cell.text);
                 assert!(cell.text.len() < 256, "{}", cell.text.len());
-                serde_json::from_str::<Value>(returned(&cell)).unwrap()
+                serde_json::from_str::<Value>(&cell.text).unwrap()
             }
         };
 
@@ -1702,7 +1696,7 @@ mod callback_surface {
             for tool in ["read_batch", "run"] {
                 let cell = dispatch(tool, &code).await;
                 assert!(!cell.js_failed, "{tool}: {}", cell.text);
-                assert_eq!(returned(&cell), count.to_string());
+                assert_eq!(cell.text, count.to_string());
             }
 
             if count == 32 {
@@ -1751,7 +1745,7 @@ mod callback_surface {
         assert!(answer.refusal.is_none(), "{}", answer.content);
         let cell: CellEnvelope = serde_json::from_str(&answer.content).unwrap();
         assert!(!cell.js_failed, "{}", cell.text);
-        assert_eq!(returned(&cell), "true");
+        assert_eq!(cell.text, "true");
         assert_eq!(
             db.query_opt_i64(
                 "SELECT COUNT(*) FROM run_batch_requests WHERE run_id = ?1",
@@ -1804,7 +1798,7 @@ mod callback_surface {
         assert!(answer.refusal.is_none(), "{}", answer.content);
         let cell: CellEnvelope = serde_json::from_str(&answer.content).unwrap();
         assert!(!cell.js_failed, "{}", cell.text);
-        assert_eq!(returned(&cell), "1700000");
+        assert_eq!(cell.text, "1700000");
 
         let top = callback(one_command(numbered)).await;
         assert!(top.refusal.is_none(), "{}", top.content);
@@ -1826,7 +1820,7 @@ mod callback_surface {
         assert!(answer.refusal.is_none(), "{}", answer.content);
         let cell: CellEnvelope = serde_json::from_str(&answer.content).unwrap();
         assert!(!cell.js_failed, "{}", cell.text);
-        let result: Value = serde_json::from_str(returned(&cell)).unwrap();
+        let result: Value = serde_json::from_str(&cell.text).unwrap();
         assert_eq!(result["settled"], true, "{result}");
         assert_eq!(result["succeeded"], false, "{result}");
         assert_eq!(
@@ -1890,12 +1884,10 @@ mod callback_surface {
             let request = request(&cwd, Some(run_id), payload);
             let orch = &orch;
             async move {
-                let answer = cairn_mcp::dispatch::dispatch_tool(orch, &request).await;
-                serde_json::from_str::<cairn_common::read::RunBatchEnvelope>(&answer.content)
-                    .map_or_else(
-                        |_| answer.content.clone(),
-                        |envelope| envelope.presented().0,
-                    )
+                let raw = handle_run(orch, &request).await;
+                let envelope: cairn_common::read::RunBatchEnvelope =
+                    serde_json::from_str(&raw).unwrap();
+                envelope.presented().0
             }
         };
         let batches = || async {

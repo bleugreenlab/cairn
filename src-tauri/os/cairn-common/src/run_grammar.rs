@@ -14,8 +14,6 @@ pub const RUN_CALL_KEYS: &[&str] = &[
     "conflict_markers_reason",
     "from",
     "patch",
-    "drop",
-    "only",
     crate::run_admission::ADMISSION_KEY,
 ];
 
@@ -23,7 +21,7 @@ const BOTH_LEVEL_KEYS: &[&str] = &[crate::run_admission::ADMISSION_KEY];
 
 pub const RUN_PATCH_KEYS: &[&str] = &["old_string", "new_string", "replace_all", "item"];
 
-const RERUN_ONLY_KEYS: &[&str] = &["patch", "drop", "only"];
+const RERUN_ONLY_KEYS: &[&str] = &["patch"];
 
 pub const RUN_ITEM_KEYS: &[&str] = &[
     "command",
@@ -408,7 +406,7 @@ fn item_key_finding(index: usize, key: &str, value: &Value) -> String {
 
 fn rerun_only_finding(key: &str) -> String {
     format!(
-        "`{key}` goes only beside `from`, which names the recorded call it applies to: `run({{from:\"cairn:~/calls/<n>\", {key}:...}})`. Read a call's address to see what it ran."
+        "`{key}` edits a recorded batch, so it goes only beside `from`: `run({{from:\"cairn:~/batches/<n>\", {key}:[{{old_string:\"...\", new_string:\"...\"}}]}})`. Read a batch's handle to see the commands it ran."
     )
 }
 

@@ -156,7 +156,6 @@ const SESSION_UNRESOLVABLE_BOUNDARY_REASON: &str = "session_unresolvable";
 const PROVIDER_REFUSAL_BOUNDARY_REASON: &str = "provider_refusal";
 
 const CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON: &str = "transcript_missing";
-const AGY_ACCOUNT_CHANGED_BOUNDARY_REASON: &str = "Antigravity account changed";
 
 pub const SYSTEM_PROMPT_CHANGED_BOUNDARY_REASON: &str = "system_prompt_changed";
 
@@ -761,7 +760,7 @@ pub fn push_job_coordinate(content_ref: &str) -> Option<PushJobCoordinate> {
             node_id,
             task_name: None,
         }
-        | CairnResource::NodeAgentCalls {
+        | CairnResource::NodeCalls {
             project,
             number,
             exec_seq,
@@ -3851,77 +3850,71 @@ fn continue_job_launch_locked_inner(
                 && !answers_open_tool_call
                 && identity_override.is_none() =>
         {
-            let source = session.account_id.as_deref();
-            let unopened_or_warm = source.is_none()
-                && (session.backend_id.is_none()
-                    || orch
-                        .process_state
-                        .find_process_by_session(&session.id)
-                        .is_some());
-            if unopened_or_warm {
-                None
-            } else {
-                let source_refused = if let (Some(source), Some(turn)) =
-                    (source, preclaimed_successor_turn_id.as_deref())
-                {
-                    run_db_borrowed(crate::orchestrator::wakes::agy_successor_source_refused(
+            match session.account_id.as_deref() {
+                Some(source) => {
+                    let source_refused = if let Some(turn) = preclaimed_successor_turn_id.as_deref()
+                    {
+                        run_db_borrowed(crate::orchestrator::wakes::agy_successor_source_refused(
+                            orch,
+                            &owning_db,
+                            turn,
+                            Some(&project_id),
+                            job.model.as_deref(),
+                            source,
+                            i64::from(now),
+                        ))?
+                    } else {
+                        false
+                    };
+                    use crate::orchestrator::session::{agy_residence, AgyResidence};
+                    match agy_residence(
                         orch,
-                        &owning_db,
-                        turn,
+                        job_id,
                         Some(&project_id),
                         job.model.as_deref(),
                         source,
+                        source_refused,
                         i64::from(now),
-                    ))?
-                } else {
-                    false
-                };
-                use crate::orchestrator::session::{agy_residence, AgyResidence};
-                match agy_residence(
-                    orch,
-                    job_id,
-                    Some(&project_id),
-                    job.model.as_deref(),
-                    source,
-                    source_refused,
-                    i64::from(now),
-                )? {
-                    AgyResidence::Resume => None,
-                    AgyResidence::Replace(account) => Some(account),
-                    AgyResidence::Wait => {
-                        let reason = "The Antigravity conversation cannot resume on an available account yet.";
-                        if let Some(turn) = precreated_turn_id.as_deref() {
-                            let held = HeldContinuation::capture(
-                                message.as_ref(),
-                                prompt_resume.as_ref(),
-                                &continuation_intent,
-                                cause,
-                            );
-                            let json = serde_json::to_string(&held).map_err(|e| e.to_string())?;
-                            let refusal = cairn_models::supply::CapacityRefusal {
-                                subject: format!(
-                                    "agy/{}",
-                                    job.model.as_deref().unwrap_or("the requested model")
-                                ),
-                                reason: reason.into(),
-                                retry_at: None,
-                                retry_account: None,
-                            };
-                            super::hold_refused_launch(
-                                &owning_db,
-                                job_id,
-                                crate::orchestrator::wakes::HoldKind::Resume,
-                                None,
-                                Some(turn),
-                                &refusal,
-                                Some(&json),
-                            )?;
-                            pending_launch_turn.turn_id = None;
-                            pending_launch_turn.wrote_running_job_id = None;
+                    )? {
+                        AgyResidence::Resume => None,
+                        AgyResidence::Replace(account) => Some(account),
+                        AgyResidence::Wait => {
+                            let reason = "The Antigravity conversation cannot resume on an available account yet.";
+                            if let Some(turn) = precreated_turn_id.as_deref() {
+                                let held = HeldContinuation::capture(
+                                    message.as_ref(),
+                                    prompt_resume.as_ref(),
+                                    &continuation_intent,
+                                    cause,
+                                );
+                                let json =
+                                    serde_json::to_string(&held).map_err(|e| e.to_string())?;
+                                let refusal = cairn_models::supply::CapacityRefusal {
+                                    subject: format!(
+                                        "agy/{}",
+                                        job.model.as_deref().unwrap_or("the requested model")
+                                    ),
+                                    reason: reason.into(),
+                                    retry_at: None,
+                                    retry_account: None,
+                                };
+                                super::hold_refused_launch(
+                                    &owning_db,
+                                    job_id,
+                                    crate::orchestrator::wakes::HoldKind::Resume,
+                                    None,
+                                    Some(turn),
+                                    &refusal,
+                                    Some(&json),
+                                )?;
+                                pending_launch_turn.turn_id = None;
+                                pending_launch_turn.wrote_running_job_id = None;
+                            }
+                            return Err(reason.into());
                         }
-                        return Err(reason.into());
                     }
                 }
+                None => None,
             }
         }
         _ => None,
@@ -3962,7 +3955,7 @@ fn continue_job_launch_locked_inner(
             turn_adopted_in_rotation = true;
             session_boundary = Some(
                 SessionBoundary::digest_reseed(session.backend.clone(), seed.len())
-                    .with_reason(AGY_ACCOUNT_CHANGED_BOUNDARY_REASON),
+                    .with_reason("Antigravity account changed"),
             );
             reseed_outcome = Some(ReseedOutcome {
                 new_session_id: new_id.clone(),
@@ -4296,7 +4289,7 @@ fn continue_job_launch_locked_inner(
                                         .filter(|_| parent.backend == session.backend);
                                     let transcript_missing =
                                         fork_source.as_deref().is_some_and(|source| {
-                                            !fork_source_present(orch, &job, &parent, source)
+                                            !fork_source_present(orch, &parent, source)
                                         });
                                     if transcript_missing {
                                         warn_fork_transcript_missing(&parent, &session.id);
@@ -6408,31 +6401,7 @@ impl From<ComposeRefusal> for String {
     }
 }
 
-fn fork_source_present(
-    orch: &Orchestrator,
-    job: &DbJob,
-    parent: &Session,
-    source_backend_id: &str,
-) -> bool {
-    if parent.backend == crate::backends::agy::AGY_BACKEND_KEY {
-        use crate::orchestrator::session::{agy_residence, AgyResidence};
-        return agy_residence(
-            orch,
-            &job.id,
-            Some(&job.project_id),
-            job.model.as_deref(),
-            parent.account_id.as_deref(),
-            false,
-            chrono::Utc::now().timestamp(),
-        )
-        .unwrap_or_else(|error| {
-            log::warn!(
-                "Could not place Antigravity session {} before forking it: {error}",
-                parent.id
-            );
-            AgyResidence::Wait
-        }) == AgyResidence::Resume;
-    }
+fn fork_source_present(orch: &Orchestrator, parent: &Session, source_backend_id: &str) -> bool {
     if parent.backend != crate::backends::CLAUDE_FAMILY_BACKEND {
         return true;
     }
@@ -6444,8 +6413,7 @@ fn fork_source_present(
 
 fn warn_fork_transcript_missing(parent: &Session, successor_id: &str) {
     log::warn!(
-        "The {} conversation of session {} cannot be forked here; reseeding {successor_id} from its digest instead",
-        parent.backend,
+        "Claude transcript for session {} is missing; reseeding {successor_id} from its digest instead of forking",
         parent.id
     );
 }
@@ -6472,14 +6440,9 @@ fn closed_work_boundary(
     outcome: &ReseedOutcome,
     transcript_missing: bool,
 ) -> SessionBoundary {
-    let reason = if backend == crate::backends::agy::AGY_BACKEND_KEY {
-        AGY_ACCOUNT_CHANGED_BOUNDARY_REASON
-    } else {
-        CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON
-    };
     let boundary = SessionBoundary::digest_reseed(backend, outcome.seed_content.len());
     if transcript_missing {
-        boundary.with_reason(reason)
+        boundary.with_reason(CLAUDE_TRANSCRIPT_MISSING_BOUNDARY_REASON)
     } else {
         boundary
     }
@@ -6549,7 +6512,7 @@ fn first_launch_fork_fallback(
         let db = owning_db.clone();
         run_db(async move { crate::sessions::queries::get(db.as_ref(), &parent_id).await })?
     };
-    if fork_source_present(orch, job, &parent, source_backend_id) {
+    if fork_source_present(orch, &parent, source_backend_id) {
         return Ok((session_start, None, None));
     }
     warn_fork_transcript_missing(&parent, &session.id);
@@ -8068,25 +8031,15 @@ mod tests {
             .await
             .unwrap();
 
-        db.execute_script(
-            "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
-             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
-             INSERT INTO jobs(id,project_id,status,created_at,updated_at) VALUES('j','p','running',1,1);",
-        )
-        .await
-        .unwrap();
-        let job = super::load_job(db.clone(), "j".into(), "the job")
-            .await
-            .unwrap();
-        assert!(!super::fork_source_present(&orch, &job, &claude, SOURCE));
-        assert!(super::fork_source_present(&orch, &job, &codex, SOURCE));
+        assert!(!super::fork_source_present(&orch, &claude, SOURCE));
+        assert!(super::fork_source_present(&orch, &codex, SOURCE));
 
         let root = orch.credential_store_handle().config_dir().to_path_buf();
         assert!(!root.as_os_str().is_empty());
         let project = cairn_common::claude_stores::claude_transcript_stores(&root)[0].join("-work");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join(format!("{SOURCE}.jsonl")), "{}\n").unwrap();
-        assert!(super::fork_source_present(&orch, &job, &claude, SOURCE));
+        assert!(super::fork_source_present(&orch, &claude, SOURCE));
 
         let outcome = super::ReseedOutcome {
             new_session_id: "successor".into(),
@@ -8670,202 +8623,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(carrying_turn, Some(turn_id));
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_sweep_delivers_a_conflict_notice_once_its_launch_backoff_ends() {
-        use crate::orchestrator::conflict_wake as wake;
-        let orch = idle_cold_job("conflict-backoff-sweep").await;
-        let db = orch.db.local.clone();
-        let failed_at = chrono::Utc::now().timestamp() + 5;
-        db.execute_script(format!(
-            "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,failure_reason,start_reason,created_at,ended_at,updated_at)
-               VALUES('turn-failed','sess-a','run-0','j',2,'failed','account gone','initial',{failed_at},{failed_at},{failed_at});
-             UPDATE jobs SET branch='agent/p-1-builder-0', current_turn_id='turn-failed', head_turn='idle' WHERE id='j';"
-        ))
-        .await
-        .unwrap();
-        let _backend =
-            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
-                Box::new(RegisteringBackend::default())
-            });
-        wake::observe(
-            &orch,
-            &db,
-            wake::Observation {
-                project_id: "p",
-                branch: "agent/p-1-builder-0",
-                source_head: "source",
-                base_head: "base",
-                paths: &[],
-                detail: None,
-            },
-        )
-        .await
-        .unwrap();
-        db.execute_script(
-            "CREATE TABLE episode_updates(id TEXT);
-             CREATE TRIGGER count_episode_updates AFTER UPDATE ON branch_conflict_episodes
-             BEGIN INSERT INTO episode_updates VALUES (NEW.id); END;",
-        )
-        .await
-        .unwrap();
-        let state = || async {
-            db.query_opt_text("SELECT delivery FROM branch_conflict_episodes", ())
-                .await
-                .unwrap()
-        };
-        for _ in 0..3 {
-            wake::sweep_undelivered_in(&orch, &db).await;
-        }
-        assert_eq!(state().await.as_deref(), Some("queued"));
-        assert_eq!(
-            db.query_opt_i64("SELECT COUNT(*) FROM episode_updates", ())
-                .await
-                .unwrap(),
-            Some(0),
-            "a notice inside its backoff is left alone"
-        );
-
-        db.execute(
-            "UPDATE turns SET ended_at=ended_at-3600, updated_at=updated_at-3600 WHERE id='turn-failed'",
-            (),
-        )
-        .await
-        .unwrap();
-        // WHY: a push newer than the failure would lift the backoff on its own.
-        db.execute("UPDATE attention_pushes SET created_at=1", ())
-            .await
-            .unwrap();
-        wake::sweep_undelivered_in(&orch, &db).await;
-        assert_eq!(state().await.as_deref(), Some("delivered"));
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_sweep_leaves_a_conflict_notice_alone_while_its_owner_is_suspended() {
-        use crate::merge_requests::merge_metrics::{measured, MergeAttempt};
-        use crate::orchestrator::conflict_wake as wake;
-        let orch = idle_cold_job("conflict-suspended-sweep").await;
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "UPDATE turns SET state='yielded', yield_reason='user_input' WHERE id='turn-0';
-             UPDATE jobs SET branch='agent/p-1-builder-0', current_turn_id='turn-0', head_turn='idle' WHERE id='j';",
-        )
-        .await
-        .unwrap();
-        let _backend =
-            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
-                Box::new(RegisteringBackend::default())
-            });
-        wake::observe(
-            &orch,
-            &db,
-            wake::Observation {
-                project_id: "p",
-                branch: "agent/p-1-builder-0",
-                source_head: "source",
-                base_head: "base",
-                paths: &[],
-                detail: None,
-            },
-        )
-        .await
-        .unwrap();
-        db.execute_script(
-            "UPDATE branch_conflict_episodes SET reason='kept';
-             CREATE TABLE episode_updates(id TEXT);
-             CREATE TRIGGER count_episode_updates AFTER UPDATE ON branch_conflict_episodes
-             BEGIN INSERT INTO episode_updates VALUES (NEW.id); END;",
-        )
-        .await
-        .unwrap();
-        let state = || async {
-            db.query_opt_text("SELECT delivery FROM branch_conflict_episodes", ())
-                .await
-                .unwrap()
-        };
-        for reason in crate::messages::delivery::SELF_SUSPEND_REASONS {
-            db.execute(
-                "UPDATE turns SET yield_reason=?1 WHERE id='turn-0'",
-                (reason,),
-            )
-            .await
-            .unwrap();
-            let attempt = MergeAttempt::begin("j");
-            measured(attempt.clone(), wake::sweep_undelivered_in(&orch, &db)).await;
-            let writes = db
-                .query_opt_i64("SELECT COUNT(*) FROM episode_updates", ())
-                .await
-                .unwrap();
-            assert_eq!(
-                (attempt.record(Ok(()))["wake_requests"].as_i64(), writes),
-                (Some(0), Some(0)),
-                "(nudges, writes) while suspended on {reason}"
-            );
-            assert_eq!(state().await.as_deref(), Some("queued"), "{reason}");
-        }
-
-        db.execute(
-            "UPDATE turns SET state='complete', yield_reason=NULL WHERE id='turn-0'",
-            (),
-        )
-        .await
-        .unwrap();
-        wake::sweep_undelivered_in(&orch, &db).await;
-        assert_eq!(state().await.as_deref(), Some("delivered"));
-    }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_conflict_noticed_mid_turn_is_delivered_by_the_turn_end_flush() {
-        use crate::orchestrator::conflict_wake as wake;
-        let orch = idle_cold_job("conflict-turn-end-flush").await;
-        let db = orch.db.local.clone();
-        db.execute_script(
-            "UPDATE jobs SET branch='agent/p-1-builder-0', current_turn_id='turn-0' WHERE id='j';
-             UPDATE turns SET state='running', ended_at=NULL WHERE id='turn-0';",
-        )
-        .await
-        .unwrap();
-        let _backend =
-            crate::orchestrator::session::install_orchestrator_test_session_backend(&orch, || {
-                Box::new(RegisteringBackend::default())
-            });
-        wake::observe(
-            &orch,
-            &db,
-            wake::Observation {
-                project_id: "p",
-                branch: "agent/p-1-builder-0",
-                source_head: "source",
-                base_head: "base",
-                paths: &[],
-                detail: None,
-            },
-        )
-        .await
-        .unwrap();
-        let state = || async {
-            db.query_opt_text("SELECT delivery FROM branch_conflict_episodes", ())
-                .await
-                .unwrap()
-        };
-        assert_eq!(state().await.as_deref(), Some("queued"));
-
-        db.execute(
-            "UPDATE turns SET state='complete', ended_at=3 WHERE id='turn-0'",
-            (),
-        )
-        .await
-        .unwrap();
-        let flusher = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::messages::delivery::flush_pending_directs_after_turn(
-                &flusher,
-                "run-0",
-                Some("turn-0"),
-            )
-        })
-        .await
-        .unwrap()
-        .expect("the flush resumes the idle job");
-        assert_eq!(state().await.as_deref(), Some("delivered"));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_idle_flush_delivers_a_pending_rousing_push_to_the_warm_process() {

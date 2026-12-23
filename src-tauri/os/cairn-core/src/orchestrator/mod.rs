@@ -3755,7 +3755,6 @@ impl Orchestrator {
                 crate::execution::handoff_followup::sweep_stranded_yields(&orch).await;
                 crate::authorization::containment_grants::prune_ended_sessions(&orch).await;
                 crate::orchestrator::merge_queue::repair::sweep(&orch).await;
-                crate::orchestrator::conflict_wake::sweep_undelivered(&orch).await;
                 let orch = orch.clone();
                 if let Err(error) = tokio::task::spawn_blocking(move || {
                     let _span = tracing::info_span!(target: "profiler", "process_sweep").entered();

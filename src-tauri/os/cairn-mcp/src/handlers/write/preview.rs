@@ -31,9 +31,6 @@ pub(super) fn input_is_preview_shaped(input: &serde_json::Value) -> bool {
     if let Some(explicit) = input.get("preview").and_then(|value| value.as_bool()) {
         return explicit;
     }
-    if input.get("from").is_some() {
-        return true;
-    }
     input
         .get("changes")
         .and_then(|changes| changes.as_array())
@@ -885,8 +882,7 @@ pub(super) async fn handle_apply_change(
         Ok(None) => return Some("Preview tool result is not available yet".to_string()),
         Err(error) => return Some(format!("Failed to load preview result: {error}")),
     };
-    let mut report = serde_json::Deserializer::from_str(&result.data);
-    let preview_report = match <ChangeReport as serde::Deserialize>::deserialize(&mut report) {
+    let preview_report: ChangeReport = match serde_json::from_str(&result.data) {
         Ok(report) => report,
         Err(error) => return Some(format!("Preview result is not a change report: {error}")),
     };
@@ -910,28 +906,7 @@ pub(super) async fn handle_apply_change(
         return Some(format!("Preview is not pending (status: {status})"));
     }
 
-    let previewed = &event.data["toolUses"][event.call - 1];
-    let mut original_input = previewed["input"].clone();
-    if original_input.get("from").is_some() {
-        let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id).await;
-        let recorded = match (tool_id(previewed), db) {
-            (Some(id), Ok(db)) => cairn_db::storage::tool_calls::by_tool_use(&db, run_id, id)
-                .await
-                .ok()
-                .flatten(),
-            _ => None,
-        };
-        match recorded.map(|call| call.payload) {
-            Some(cairn_db::storage::tool_calls::StoredPayload::Stored(payload)) => {
-                original_input = payload;
-            }
-            _ => {
-                return Some(
-                    "What this preview sent is no longer recorded; preview it again.".to_string(),
-                )
-            }
-        }
-    }
+    let original_input = event.data["toolUses"][event.call - 1]["input"].clone();
     let mut original_payload: ChangePayload = match serde_json::from_value(original_input) {
         Ok(payload) => payload,
         Err(error) => return Some(format!("Stored preview payload is invalid: {error}")),

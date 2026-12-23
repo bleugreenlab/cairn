@@ -195,13 +195,6 @@ const RUN_BATCH_PAYLOADS: TextColumns = TextColumns {
     text_columns: &["payload_json", "patches_json"],
 };
 
-const TOOL_CALL_PAYLOADS: TextColumns = TextColumns {
-    sink: SinkKind::ToolCallPayload,
-    table: "tool_calls",
-    id_column: "id",
-    text_columns: &["payload_json"],
-};
-
 const SCANNED_TABLES: &[TextColumns] = &[
     ARTIFACTS,
     MESSAGES,
@@ -211,7 +204,6 @@ const SCANNED_TABLES: &[TextColumns] = &[
     STREAM_CHUNKS,
     CHECK_RESULTS,
     RUN_BATCH_PAYLOADS,
-    TOOL_CALL_PAYLOADS,
 ];
 
 async fn scan_text_column(

@@ -1613,7 +1613,7 @@ pub(super) async fn read_task_checks(
     Ok(out)
 }
 
-pub(super) async fn read_node_agent_calls(
+pub(super) async fn read_node_calls(
     db: &LocalDb,
     project_key: &str,
     number: i32,
@@ -1663,9 +1663,9 @@ pub(super) async fn read_node_agent_calls(
         Err(error) => return Err(error),
     };
 
-    let mut output = format!("# Agent calls — {}\n\n", node_name);
+    let mut output = format!("# Calls — {}\n\n", node_name);
     if calls.is_empty() {
-        output.push_str("No agent calls yet.\n\n");
+        output.push_str("No ephemeral calls yet.\n\n");
     } else {
         output.push_str(&format!("{} call(s)\n\n", calls.len()));
         let call_ids: Vec<String> = calls.iter().map(|call| call.job_id.clone()).collect();

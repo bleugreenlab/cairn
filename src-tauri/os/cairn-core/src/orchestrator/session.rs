@@ -536,34 +536,18 @@ pub(crate) fn agy_residence(
     job_id: &str,
     project_id: Option<&str>,
     model: Option<&str>,
-    source: Option<&str>,
+    source: &str,
     source_refused: bool,
     now: i64,
 ) -> Result<AgyResidence, String> {
     let provider = crate::credentials::RoutedProvider::Agy;
-    let snapshot = snapshot_account_override_for_job(orch, job_id)?;
-    let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot.as_deref());
-    // WHY: a conversation with no account lives in the legacy home, so it can
-    // resume there whenever no signed-in account takes it over.
-    let unmoved = if source.is_none() && policy.explicit_id().is_none() {
-        AgyResidence::Resume
-    } else {
-        AgyResidence::Wait
-    };
     let Some(mut store) = orch.get_credential_store() else {
-        return Ok(unmoved);
+        return Ok(AgyResidence::Wait);
     };
-    if !store
-        .accounts
-        .iter()
-        .any(|account| account.serves_backend(provider.backend()))
-    {
-        return Ok(unmoved);
-    }
     if !orch.agy_routing_recovered() {
         return Ok(AgyResidence::Wait);
     }
-    if let Some(source) = source.filter(|source| !orch.agy_profile_removal_pending(source)) {
+    if !orch.agy_profile_removal_pending(source) {
         if let Some(account) = store.accounts.iter().find(|account| account.id == source) {
             if orch.acquire_agy_profile(source).is_err()
                 || account
@@ -584,8 +568,10 @@ pub(crate) fn agy_residence(
             }
         }
     }
+    let snapshot = snapshot_account_override_for_job(orch, job_id)?;
+    let policy = AccountPolicy::resolve(orch, provider, project_id, snapshot.as_deref());
     store.accounts.retain(|account| {
-        account.serves_backend(provider.backend())
+        account.serves_backend("agy")
             && cairn_common::paths::resolve_agy_profile_home(&account.id).is_ok()
             && orch.acquire_agy_profile(&account.id).is_ok()
     });
@@ -594,12 +580,14 @@ pub(crate) fn agy_residence(
             provider,
             project_id,
             policy.explicit_id(),
-            source,
+            Some(source),
             model,
             &[],
             now,
         )
-        .map_or(unmoved, |account| AgyResidence::Replace(account.id.clone())))
+        .map_or(AgyResidence::Wait, |account| {
+            AgyResidence::Replace(account.id.clone())
+        }))
 }
 
 pub(crate) fn resolve_routed_session_identity(
@@ -3983,7 +3971,8 @@ pub(crate) fn start_agent_session(
         )
     };
 
-    let routed_provider = crate::credentials::RoutedProvider::for_backend(&spawning_backend);
+    let routed_provider =
+        crate::credentials::RoutedProvider::for_backend(&backend.name().to_ascii_lowercase());
     let requested_model = effective_model.as_ref().map(|model| model.as_str());
     let resolved_identity = if let Some(identity) = identity_override {
         Some(identity)
@@ -4029,17 +4018,6 @@ pub(crate) fn start_agent_session(
     } else {
         None
     };
-    if let (
-        Some(provider @ crate::credentials::RoutedProvider::Agy),
-        None,
-        SessionStart::New { .. },
-    ) = (
-        routed_provider,
-        resolved_account_id.as_deref(),
-        &session_start,
-    ) {
-        return Err(no_credential_cure(provider).to_string());
-    }
     if let (Some(provider), Some(account_id)) = (routed_provider, resolved_account_id.as_deref()) {
         match account_selection_diagnostic(
             orch,
@@ -6726,7 +6704,7 @@ mod tests {
         let policy = AccountPolicy::resolve(&orch, provider, Some("p"), Some(missing));
         assert_eq!(policy.explicit_id(), Some(missing));
         assert_eq!(
-            agy_residence(&orch, "j", Some("p"), None, Some(missing), true, 0).unwrap(),
+            agy_residence(&orch, "j", Some("p"), None, missing, true, 0).unwrap(),
             AgyResidence::Wait,
         );
 
@@ -6783,16 +6761,12 @@ mod tests {
             id
         });
         orch.save_credential_store(store).unwrap();
-        let residence = |refused| {
-            agy_residence(&orch, "j", Some("p"), None, Some(&first), refused, now).unwrap()
-        };
-        let legacy = || agy_residence(&orch, "j", Some("p"), None, None, false, now).unwrap();
+        let residence =
+            |refused| agy_residence(&orch, "j", Some("p"), None, &first, refused, now).unwrap();
         assert_eq!(residence(false), AgyResidence::Wait);
-        assert_eq!(legacy(), AgyResidence::Wait);
         orch.recover_agy_profiles().await.unwrap();
         assert_eq!(residence(false), AgyResidence::Resume);
         assert!(matches!(residence(true), AgyResidence::Replace(_)));
-        assert!(matches!(legacy(), AgyResidence::Replace(_)));
 
         let mut store = orch.get_credential_store().unwrap();
         store
@@ -6850,20 +6824,6 @@ mod tests {
             .resolve_available_routed_account(provider, Some("p"), &third, None)
             .is_some());
         assert_eq!(residence(false), AgyResidence::Wait);
-        assert_eq!(
-            legacy(),
-            AgyResidence::Wait,
-            "the project names an account that cannot serve"
-        );
-        let named = orch.get_credential_store().unwrap();
-        let mut store = named.clone();
-        store.project_overrides.clear();
-        orch.save_credential_store(store).unwrap();
-        assert_eq!(legacy(), AgyResidence::Replace(third.clone()));
-        orch.record_agy_quota_block(&third, now + 3600, now)
-            .unwrap();
-        assert_eq!(legacy(), AgyResidence::Resume);
-        orch.save_credential_store(named).unwrap();
 
         db.execute_script("UPDATE sessions SET account_id=NULL WHERE id='sess'")
             .await

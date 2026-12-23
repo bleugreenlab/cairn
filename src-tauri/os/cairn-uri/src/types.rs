@@ -14,7 +14,6 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "eras",
     "feed",
     "tasks",
-    "agent-calls",
     "calls",
     "wakes",
     "checks",
@@ -955,7 +954,7 @@ pub enum CairnResource {
         task_name: Option<String>,
     },
     /// Ephemeral agent calls owned by a node job (collection, CAIRN-2481).
-    NodeAgentCalls {
+    NodeCalls {
         project: String,
         number: i32,
         exec_seq: i32,
@@ -1014,34 +1013,6 @@ pub enum CairnResource {
         node_id: String,
         task_name: String,
         request_id: String,
-    },
-    NodeCalls {
-        project: String,
-        number: i32,
-        exec_seq: i32,
-        node_id: String,
-    },
-    NodeCall {
-        project: String,
-        number: i32,
-        exec_seq: i32,
-        node_id: String,
-        call: i32,
-    },
-    TaskCalls {
-        project: String,
-        number: i32,
-        exec_seq: i32,
-        node_id: String,
-        task_name: String,
-    },
-    TaskCall {
-        project: String,
-        number: i32,
-        exec_seq: i32,
-        node_id: String,
-        task_name: String,
-        call: i32,
     },
     /// The recorded outcome of one `write` call of a node job whose answer
     /// may not have reached it, by the id that answer named. Item-only: there
@@ -1964,7 +1935,7 @@ impl CairnResource {
             Self::NodeSearches { .. } => ResourceKind::NodeSearches,
             Self::HomeFeed { .. } => ResourceKind::HomeFeed,
             Self::NodeTasks { .. } => ResourceKind::NodeTasks,
-            Self::NodeAgentCalls { .. } => ResourceKind::NodeAgentCalls,
+            Self::NodeCalls { .. } => ResourceKind::NodeCalls,
             Self::NodeWakes { .. } => ResourceKind::NodeWakes,
             Self::NodeChecks { .. } => ResourceKind::NodeChecks,
             Self::NodeCheckRequests { .. } => ResourceKind::NodeCheckRequests,
@@ -1972,10 +1943,6 @@ impl CairnResource {
             Self::NodeBatch { .. } => ResourceKind::NodeBatch,
             Self::TaskBatches { .. } => ResourceKind::TaskBatches,
             Self::TaskBatch { .. } => ResourceKind::TaskBatch,
-            Self::NodeCalls { .. } => ResourceKind::NodeCalls,
-            Self::NodeCall { .. } => ResourceKind::NodeCall,
-            Self::TaskCalls { .. } => ResourceKind::TaskCalls,
-            Self::TaskCall { .. } => ResourceKind::TaskCall,
             Self::NodeWrite { .. } => ResourceKind::NodeWrite,
             Self::TaskWrite { .. } => ResourceKind::TaskWrite,
             Self::TaskChecks { .. } => ResourceKind::TaskChecks,

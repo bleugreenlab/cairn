@@ -65,7 +65,7 @@ impl CairnResource {
             | NodeSearches { project, .. }
             | HomeFeed { project, .. }
             | NodeTasks { project, .. }
-            | NodeAgentCalls { project, .. }
+            | NodeCalls { project, .. }
             | NodeWakes { project, .. }
             | NodeChecks { project, .. }
             | NodeCheckRequests { project, .. }
@@ -73,10 +73,6 @@ impl CairnResource {
             | NodeBatch { project, .. }
             | TaskBatches { project, .. }
             | TaskBatch { project, .. }
-            | NodeCalls { project, .. }
-            | NodeCall { project, .. }
-            | TaskCalls { project, .. }
-            | TaskCall { project, .. }
             | NodeWrite { project, .. }
             | TaskWrite { project, .. }
             | TaskChecks { project, .. }
@@ -234,7 +230,7 @@ impl CairnResource {
             | Self::NodeSearches { project, .. }
             | Self::HomeFeed { project, .. }
             | Self::NodeTasks { project, .. }
-            | Self::NodeAgentCalls { project, .. }
+            | Self::NodeCalls { project, .. }
             | Self::NodeWakes { project, .. }
             | Self::NodeChecks { project, .. }
             | Self::NodeCheckRequests { project, .. }
@@ -242,10 +238,6 @@ impl CairnResource {
             | Self::NodeBatch { project, .. }
             | Self::TaskBatches { project, .. }
             | Self::TaskBatch { project, .. }
-            | Self::NodeCalls { project, .. }
-            | Self::NodeCall { project, .. }
-            | Self::TaskCalls { project, .. }
-            | Self::TaskCall { project, .. }
             | Self::NodeWrite { project, .. }
             | Self::TaskWrite { project, .. }
             | Self::TaskChecks { project, .. }
@@ -464,7 +456,7 @@ impl CairnResource {
             | Self::NodeSearches { number, .. }
             | Self::HomeFeed { number, .. }
             | Self::NodeTasks { number, .. }
-            | Self::NodeAgentCalls { number, .. }
+            | Self::NodeCalls { number, .. }
             | Self::NodeWakes { number, .. }
             | Self::NodeChecks { number, .. }
             | Self::NodeCheckRequests { number, .. }
@@ -472,10 +464,6 @@ impl CairnResource {
             | Self::NodeBatch { number, .. }
             | Self::TaskBatches { number, .. }
             | Self::TaskBatch { number, .. }
-            | Self::NodeCalls { number, .. }
-            | Self::NodeCall { number, .. }
-            | Self::TaskCalls { number, .. }
-            | Self::TaskCall { number, .. }
             | Self::NodeWrite { number, .. }
             | Self::TaskWrite { number, .. }
             | Self::TaskChecks { number, .. }
@@ -732,7 +720,7 @@ impl CairnResource {
             | Self::NodeSearches { node_id, .. }
             | Self::HomeFeed { node_id, .. }
             | Self::NodeTasks { node_id, .. }
-            | Self::NodeAgentCalls { node_id, .. }
+            | Self::NodeCalls { node_id, .. }
             | Self::NodeTools { node_id, .. }
             | Self::NodeTool { node_id, .. }
             | Self::NodeQuestions { node_id, .. }

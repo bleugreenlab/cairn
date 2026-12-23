@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 pub struct RunPayload {
     #[serde(default)]
     pub commands: Vec<RunItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patch: Vec<RunPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<u32>,
     #[serde(default)]
     pub sequential: Option<bool>,
     #[serde(default)]
@@ -28,13 +34,10 @@ pub struct RunPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct RunPatch {
-    #[serde(alias = "oldString")]
     pub old_string: String,
-    #[serde(alias = "newString")]
     pub new_string: String,
-    #[serde(default, alias = "replaceAll", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_all: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<usize>,

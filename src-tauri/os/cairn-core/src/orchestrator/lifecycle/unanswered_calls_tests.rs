@@ -1,6 +1,6 @@
 use super::unanswered_calls::{
-    lost_calls_note, render_lost_calls, resend_hint, CallEffect, CALL_ANSWERS_SQL,
-    HOST_RESTART_REASON, PROCESS_LOST_REASON, TURN_ASSISTANT_EVENTS_SQL, USER_STOP_REASON,
+    lost_calls_note, render_lost_calls, CALL_ANSWERS_SQL, HOST_RESTART_REASON, PROCESS_LOST_REASON,
+    TURN_ASSISTANT_EVENTS_SQL, USER_STOP_REASON,
 };
 use crate::agent_process::stream::TranscriptEvent;
 use cairn_core_base::storage::{LocalDb, RowExt};
@@ -50,54 +50,6 @@ async fn seed_long_turn(db: &LocalDb, run: &str, turn: &str, calls: usize) {
     ))
     .await
     .unwrap();
-}
-
-#[tokio::test]
-async fn an_interrupted_calls_notice_names_the_replay_that_is_safe() {
-    use cairn_db::storage::tool_calls::{self, NewCall, Verb};
-    let db = cairn_core_base::storage::migrated_test_db("resend-hint.db").await;
-    let call = |verb| {
-        let db = &db;
-        async move {
-            let id = format!("{verb:?}");
-            let new = NewCall {
-                id: id.clone(),
-                job_id: id.clone(),
-                run_id: "r".into(),
-                tool_use_id: None,
-                verb,
-                payload: Some(serde_json::json!({})),
-                source_uri: None,
-                received_ms: 1,
-            };
-            tool_calls::open(db, &new).await.unwrap();
-            tool_calls::by_number(db, &id, 1).await.unwrap().unwrap()
-        }
-    };
-    let (write, run) = (call(Verb::Write).await, call(Verb::Run).await);
-    for (call, effect, said) in [
-        (
-            &write,
-            CallEffect::None,
-            "write({from:\"cairn:~/calls/1\"})",
-        ),
-        (&write, CallEffect::Partial, "only:\"failed\""),
-        (&write, CallEffect::Unknown, "Once you have checked"),
-        (
-            &run,
-            CallEffect::Unknown,
-            "Once you have checked, `run({from:\"cairn:~/calls/1\"})`",
-        ),
-    ] {
-        let hint = resend_hint(call, effect).unwrap();
-        assert!(hint.contains(said), "{hint}");
-    }
-    assert_eq!(resend_hint(&write, CallEffect::Landed), None);
-    let mut cell = run;
-    cell.payload = tool_calls::StoredPayload::Stored(serde_json::json!({"js": "return 1;"}));
-    for effect in [CallEffect::None, CallEffect::Unknown] {
-        assert!(resend_hint(&cell, effect).unwrap().contains("only:\"all\""));
-    }
 }
 
 #[tokio::test]

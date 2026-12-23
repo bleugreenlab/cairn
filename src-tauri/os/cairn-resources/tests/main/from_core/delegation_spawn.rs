@@ -179,7 +179,7 @@ async fn blocking_write_envelope_preserves_journal_replay_without_spawning() {
             tool_use_id: None,
             payload: serde_json::json!({
                 "changes": [{
-                    "target": "cairn://p/prj/7/1/flow/agent-calls",
+                    "target": "cairn://p/prj/7/1/flow/calls",
                     "mode": "append",
                     "payload": { "prompt": prompt, "background": true, "ordinal": ordinal }
                 }]

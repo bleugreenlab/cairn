@@ -50,7 +50,6 @@ pub const RESERVED_PROJECT_SEGMENTS: &[&str] = &[
 ];
 
 pub const RESERVED_THREAD_SEGMENTS: &[&str] = &[
-    "agent-calls",
     "annotations",
     "arc",
     "artifact",

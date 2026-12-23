@@ -122,32 +122,6 @@ pub fn without_batch_line(text: &str) -> &str {
     }
 }
 
-const CALL_LINE_OPENING: &str = "\n\nCall cairn:~/calls/";
-
-pub fn without_call_line(text: &str) -> std::borrow::Cow<'_, str> {
-    let reminder = crate::delivery::REMINDER_OPEN.trim();
-    text.rmatch_indices(CALL_LINE_OPENING)
-        .find_map(|(start, opening)| {
-            let rest = &text[start + opening.len()..];
-            let digits = rest
-                .find(|c: char| !c.is_ascii_digit())
-                .filter(|digits| *digits > 0)?;
-            let mut tail = rest[digits..].strip_prefix('.')?;
-            while let Some(note) = tail.strip_prefix("\nAdjusted: ") {
-                tail = note.find('\n').map_or("", |end| &note[end..]);
-            }
-            let after = tail.trim_start();
-            if after.is_empty() {
-                Some(text[..start].into())
-            } else {
-                after
-                    .starts_with(reminder)
-                    .then(|| format!("{}{tail}", &text[..start]).into())
-            }
-        })
-        .unwrap_or(text.into())
-}
-
 pub fn is_control_flow_batch(payload: &serde_json::Value) -> bool {
     let Some(commands) = payload
         .get("commands")
@@ -342,36 +316,6 @@ mod tests {
             );
         }
         assert!(!is_host_clamped_item(false, Some("cairn://models/catalog")));
-    }
-
-    #[test]
-    fn only_the_reply_s_own_call_line_is_removed() {
-        let reminder = "\n\n<system-reminder>\nnote\n</system-reminder>";
-        for (reply, body) in [
-            ("{}\n\nCall cairn:~/calls/12.", "{}".to_string()),
-            (
-                "{}\n\nCall cairn:~/calls/12.\nAdjusted: `patch` a \u{2192} b (c).\nAdjusted: `only` d \u{2192} e (f).",
-                "{}".to_string(),
-            ),
-            (
-                &format!("{{}}\n\nCall cairn:~/calls/12.{reminder}"),
-                format!("{{}}{reminder}"),
-            ),
-            (
-                "quoted\n\nCall cairn:~/calls/3.\n\nCall cairn:~/calls/12.",
-                "quoted\n\nCall cairn:~/calls/3.".to_string(),
-            ),
-        ] {
-            assert_eq!(without_call_line(reply), body, "{reply}");
-        }
-        for kept in [
-            "plain",
-            "quoted\n\nCall cairn:~/calls/3.\nmore output",
-            "\n\nCall cairn:~/calls/.",
-            "\n\nCall cairn:~/calls/12",
-        ] {
-            assert_eq!(without_call_line(kept), kept);
-        }
     }
 
     #[test]

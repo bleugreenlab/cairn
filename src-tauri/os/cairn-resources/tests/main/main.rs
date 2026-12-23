@@ -76,7 +76,6 @@ mod queued_direct_messages;
 #[path = "../../../cairn-core/tests/main/queued_direct_messages_fixtures.rs"]
 mod queued_direct_messages_fixtures;
 mod read_fence_grep_parity;
-mod recorded_calls;
 mod repeat_reads;
 mod run_fence_suspend_resume;
 mod run_fence_suspend_resume_fixtures;

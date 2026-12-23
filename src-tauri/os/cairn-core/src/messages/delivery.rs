@@ -1449,26 +1449,12 @@ enum FlushDecline {
 // WHY: a gated supply hold is never woken by provider_limits; explicit_continue_gate owns it so operator input can release it.
 fn releasable_supply_hold_sync(db: &LocalDb, job_id: &str) -> Result<Option<Hold>, String> {
     let job_id = job_id.to_string();
-    run_db_blocking(move || async move { releasable_supply_hold(db, &job_id).await })
-}
-
-async fn releasable_supply_hold(db: &LocalDb, job_id: &str) -> Result<Option<Hold>, String> {
-    Ok(crate::orchestrator::wakes::active_supply_hold(db, job_id)
-        .await?
-        .filter(|hold| hold.releasable())
-        .and_then(|hold| Hold::no_supply(&hold)))
-}
-
-pub(crate) async fn can_resume_for_notice(db: &LocalDb, job_id: &str) -> Result<bool, String> {
-    if head_turn(db, job_id).await?.is_self_suspended()
-        || releasable_supply_hold(db, job_id).await?.is_some()
-        || crate::execution::jobs::lifecycle::explicit_continue_gate(db, job_id)
+    run_db_blocking(move || async move {
+        Ok(crate::orchestrator::wakes::active_supply_hold(db, &job_id)
             .await?
-            .is_some()
-    {
-        return Ok(false);
-    }
-    Ok(!launch_retry_waits(db, job_id, chrono::Utc::now().timestamp()).await?)
+            .filter(|hold| hold.releasable())
+            .and_then(|hold| Hold::no_supply(&hold)))
+    })
 }
 
 const LAUNCH_RETRY_FIRST_SECS: i64 = 60;

@@ -139,28 +139,6 @@ pub(crate) const NODE_BATCH_CONTRACT: ResourceContract = ResourceContract {
     }],
 };
 
-pub(crate) const NODE_CALLS_CONTRACT: ResourceContract = ResourceContract {
-    kind: ResourceKind::NodeCalls,
-    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/calls",
-    name: "Node calls",
-    description: "The `read`, `search`, `write` and `run` calls this node made (not those of its tasks), newest first: number, verb, status and what each asked for. One-shot agent calls are spawned at cairn:~/agent-calls",
-    read_projections: NO_PROJECTIONS,
-    related: NO_RELATED,
-    cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
-};
-
-pub(crate) const NODE_CALL_CONTRACT: ResourceContract = ResourceContract {
-    kind: ResourceKind::NodeCall,
-    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/calls/{n}",
-    name: "Node call",
-    description: "One recorded `read`, `search`, `write` or `run` call of this node, by the number it took within the node's job: its verb, status, payload, what each item did, the batch it became and the call it replayed. Send it again with the same verb and `from`: `write({from:\"cairn:~/calls/12\", patch:[{old_string, new_string}]})`; `drop` and `only` pick its items. A call whose items all succeeded is kept 2 days, any other 14",
-    read_projections: NO_PROJECTIONS,
-    related: NO_RELATED,
-    cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
-};
-
 pub(crate) const NODE_WRITE_CONTRACT: ResourceContract = ResourceContract {
     kind: ResourceKind::NodeWrite,
     uri_template: "cairn://p/{project}/{number}/{exec}/{node}/writes/{id}",
@@ -267,10 +245,10 @@ pub(crate) const NODE_TASKS_CONTRACT: ResourceContract =
         }],
     };
 
-pub(crate) const NODE_AGENT_CALLS_CONTRACT: ResourceContract = ResourceContract {
-    kind: ResourceKind::NodeAgentCalls,
-    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/agent-calls",
-    name: "Node agent calls",
+pub(crate) const NODE_CALLS_CONTRACT: ResourceContract = ResourceContract {
+    kind: ResourceKind::NodeCalls,
+    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/calls",
+    name: "Node calls",
     description:
         "Ephemeral agent calls owned by a node job — one prompt in, schema-validated JSON out (read; spawn via change append)",
     read_projections: NO_PROJECTIONS,
@@ -314,7 +292,7 @@ pub(crate) const NODE_AGENT_CALLS_CONTRACT: ResourceContract = ResourceContract 
         ],
         authority: Authority::Anyone,
         label: "spawn call",
-        example: "write({changes:[{target:\"cairn:~/agent-calls\",mode:\"append\",payload:{prompt:\"Summarize X as JSON\",outputSchema:\"return\"}}]})",
+        example: "write({changes:[{target:\"cairn:~/calls\",mode:\"append\",payload:{prompt:\"Summarize X as JSON\",outputSchema:\"return\"}}]})",
     }],
 };
 
@@ -583,28 +561,6 @@ pub(crate) const TASK_BATCH_CONTRACT: ResourceContract = ResourceContract {
         label: "cancel this run batch",
         example: "write({changes:[{target:\"cairn://p/PROJ/1/1/builder/task/review/batches/3\",mode:\"patch\",payload:{action:\"cancel\"}}]})",
     }],
-};
-
-pub(crate) const TASK_CALLS_CONTRACT: ResourceContract = ResourceContract {
-    kind: ResourceKind::TaskCalls,
-    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/task/{task}/calls",
-    name: "Task calls",
-    description: "The `read`, `search`, `write` and `run` calls this task made (not those of its own tasks), newest first: number, verb, status and what each asked for. One-shot agent calls are spawned at cairn:~/agent-calls",
-    read_projections: NO_PROJECTIONS,
-    related: NO_RELATED,
-    cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
-};
-
-pub(crate) const TASK_CALL_CONTRACT: ResourceContract = ResourceContract {
-    kind: ResourceKind::TaskCall,
-    uri_template: "cairn://p/{project}/{number}/{exec}/{node}/task/{task}/calls/{n}",
-    name: "Task call",
-    description: "One recorded `read`, `search`, `write` or `run` call of this task, by the number it took within the task's job: its verb, status, payload, what each item did, the batch it became and the call it replayed. Send it again with the same verb and `from`: `write({from:\"cairn:~/calls/12\", patch:[{old_string, new_string}]})`; `drop` and `only` pick its items. A call whose items all succeeded is kept 2 days, any other 14",
-    read_projections: NO_PROJECTIONS,
-    related: NO_RELATED,
-    cross_actions: NO_CROSS_ACTIONS,
-    mutations: NO_MUTATIONS,
 };
 
 pub(crate) const TASK_WRITE_CONTRACT: ResourceContract = ResourceContract {

@@ -160,7 +160,7 @@ impl Recorded {
     pub fn of(
         payload: &super::types::RunPayload,
         input: &serde_json::Value,
-        rerun: Option<(Option<&str>, &[super::types::RunPatch])>,
+        rerun: Option<(&str, &[super::types::RunPatch])>,
     ) -> Self {
         let pins: std::collections::BTreeMap<_, _> = payload
             .commands
@@ -171,6 +171,9 @@ impl Recorded {
         let mut stored = payload.clone();
         stored.commit_msg = None;
         stored.conflict_markers_reason = None;
+        stored.from = None;
+        stored.patch = Vec::new();
+        stored.timeout = None;
         let json = serde_json::to_string(&stored).unwrap_or_default();
         let payload_bytes = i64::try_from(json.len()).unwrap_or(i64::MAX);
         let scoped_tool = payload
@@ -191,7 +194,7 @@ impl Recorded {
             patches_json: rerun
                 .filter(|(_, patches)| !patches.is_empty())
                 .and_then(|(_, patches)| serde_json::to_string(patches).ok()),
-            replayed_from: rerun.and_then(|(source, _)| source.map(str::to_owned)),
+            replayed_from: rerun.map(|(source, _)| source.to_owned()),
             input_bytes: serde_json::to_string(input)
                 .ok()
                 .and_then(|text| i64::try_from(text.len()).ok()),
@@ -1445,7 +1448,7 @@ pub(crate) mod tests {
             replace_all: None,
             item: None,
         }];
-        let recorded = Recorded::of(&payload, &input, Some((Some("source"), &patches)));
+        let recorded = Recorded::of(&payload, &input, Some(("source", &patches)));
         testing::seed_recorded(&db, "rerun", "tool", "job-1", "run-1", "p", 100, recorded).await;
         let StoredPayload::Stored {
             payload: stored,

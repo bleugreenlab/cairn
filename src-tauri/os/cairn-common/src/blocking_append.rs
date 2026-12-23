@@ -4,7 +4,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockingKind {
     Tasks,
-    AgentCalls,
+    Calls,
     Questions,
     Requests,
 }
@@ -62,7 +62,7 @@ pub fn blocking_append_kind(
     }
     match cairn_uri::delegate_thread_descendant(resource).ok()? {
         CairnResource::NodeTasks { .. } => Some(BlockingKind::Tasks),
-        CairnResource::NodeAgentCalls { .. } => Some(BlockingKind::AgentCalls),
+        CairnResource::NodeCalls { .. } => Some(BlockingKind::Calls),
         CairnResource::NodeQuestions { .. }
         | CairnResource::ThreadQuestions { .. }
         | CairnResource::TaskQuestions { .. } => Some(BlockingKind::Questions),
@@ -77,7 +77,7 @@ pub fn append_waits(kind: BlockingKind, payload: Option<&Value>) -> bool {
             .and_then(Value::as_bool)
     };
     match kind {
-        BlockingKind::Tasks | BlockingKind::AgentCalls => !flag("background")
+        BlockingKind::Tasks | BlockingKind::Calls => !flag("background")
             .or_else(|| flag("runInBackground"))
             .or_else(|| flag("run_in_background"))
             .unwrap_or(false),
@@ -182,12 +182,7 @@ mod tests {
                 Some((Tasks, true)),
             ),
             ("cairn:~/tasks", "append", task.clone(), Some((Tasks, true))),
-            (
-                "cairn:~/agent-calls",
-                "append",
-                task.clone(),
-                Some((AgentCalls, true)),
-            ),
+            ("cairn:~/calls", "append", task.clone(), Some((Calls, true))),
             (
                 "cairn://p/cairn/1/1/builder/questions",
                 "append",
@@ -285,10 +280,10 @@ mod tests {
                 Some((Tasks, false)),
             ),
             (
-                "cairn:~/agent-calls",
+                "cairn:~/calls",
                 "append",
                 json!({"prompt": "p", "background": true}),
-                Some((AgentCalls, false)),
+                Some((Calls, false)),
             ),
             (
                 "cairn:~/questions",

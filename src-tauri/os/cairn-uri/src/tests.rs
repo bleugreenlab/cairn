@@ -2824,25 +2824,3 @@ fn merge_queue_is_a_single_project_address() {
     assert!(parse_uri(&format!("{uri}/entry")).is_none());
     assert!(parse_uri(&format!("{uri}/batches/1")).is_none());
 }
-
-#[test]
-fn a_call_is_addressed_by_a_positive_number_only() {
-    let node = build_node_call_uri("CAIRN", 42, 2, "builder", 12);
-    let task = build_task_call_uri("CAIRN", 42, 2, "builder", "probe", 12);
-    assert_eq!(node, "cairn://p/cairn/42/2/builder/calls/12");
-    assert_eq!(task, "cairn://p/cairn/42/2/builder/task/probe/calls/12");
-    for uri in [&node, &task] {
-        assert_eq!(parse_uri(uri).unwrap().to_uri(), *uri);
-    }
-    for bad in ["abc", "0", "-1", "1/2"] {
-        for home in ["42/2/builder", "42/2/builder/task/probe"] {
-            let uri = format!("cairn://p/cairn/{home}/calls/{bad}");
-            assert_eq!(parse_uri(&uri), None, "{uri}");
-        }
-        for home in ["design-review", "design-review/task/probe"] {
-            let uri = format!("cairn://p/cairn/{home}/calls/{bad}");
-            let thread = parse_uri(&uri).unwrap();
-            assert!(crate::delegate_thread_descendant(thread).is_err(), "{uri}");
-        }
-    }
-}

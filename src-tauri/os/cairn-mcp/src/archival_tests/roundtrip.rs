@@ -478,35 +478,10 @@ async fn live_read_batch_round_trips_through_archival() {
         &read_result("r2", &dirty_text),
     )
     .await;
-    let recorded_text = format!("{clean_text}\n\nCall cairn:~/calls/12.");
-    insert_event(
-        &db,
-        "a-r3",
-        "run",
-        5,
-        5,
-        "assistant",
-        &assistant_read("r3", &batch_paths),
-    )
-    .await;
-    insert_event(
-        &db,
-        "e-r3",
-        "run",
-        6,
-        6,
-        "tool_result",
-        &read_result("r3", &recorded_text),
-    )
-    .await;
 
     let summary = archive(&db, Some(branch_range(&clone, "main")))
         .await
         .unwrap();
-    assert_eq!(
-        summary.hybrid_read, 1,
-        "a read that ends with its call line still keeps its files as coordinates"
-    );
     assert_eq!(
         summary.gitcoord_read, 1,
         "the clean multi-target live read archives to a git coordinate, not mismatch_fallback"
@@ -524,7 +499,6 @@ async fn live_read_batch_round_trips_through_archival() {
         clean_text,
         "reconstruction is byte-identical to the live multi-target read"
     );
-    assert_eq!(tool_result_of(by_id["e-r3"]), recorded_text);
     assert_eq!(
         tool_result_of(by_id["e-r2"]),
         dirty_text,

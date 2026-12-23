@@ -1,12 +1,4 @@
 use super::{admit_resolved_invocation, CheckedInvocation, Crossing, ObservedSafe};
-use cairn_core::internal::callback::calls;
-use cairn_db::storage::tool_calls::{ItemOutcome, Verb};
-
-async fn note_cell_change() {
-    if let Some(call) = calls::current() {
-        call.note_change().await;
-    }
-}
 
 pub(super) async fn execute_js_cell(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
@@ -239,10 +231,8 @@ fn mutation_payload(
                     "commit_msg" | "atomic" | "preview" | "conflict_markers_reason"
                 ),
                 Binding::Run => {
-                    !matches!(
-                        key.as_str(),
-                        "commands" | "from" | "patch" | "drop" | "only"
-                    ) && cairn_common::run_grammar::RUN_CALL_KEYS.contains(&key.as_str())
+                    !matches!(key.as_str(), "commands" | "from" | "patch")
+                        && cairn_common::run_grammar::RUN_CALL_KEYS.contains(&key.as_str())
                 }
                 _ => false,
             };
@@ -477,14 +467,6 @@ async fn execute_js_binding(
                     deadline.into_std(),
                 )
                 .await;
-                let outcome = calls::outcome_of(Verb::Write, &report);
-                if outcome.is_some_and(|(_, items)| {
-                    items
-                        .iter()
-                        .any(|item| matches!(item, ItemOutcome::Applied | ItemOutcome::Unconfirmed))
-                }) {
-                    note_cell_change().await;
-                }
                 let status = cairn_common::delivery::change_result_text(&report);
                 if status.is_error {
                     return Err(js_safe_text(status.text));
@@ -495,9 +477,6 @@ async fn execute_js_binding(
             } else {
                 use crate::handlers::run::{handle_inline_child_run, InlineChildRun};
                 use cairn_core::internal::runs::inline_child::InlineChild;
-                if child.payload.get("commit_msg").is_some() {
-                    note_cell_change().await;
-                }
                 let (envelope, detached) = match handle_inline_child_run(
                     orch,
                     checked.request(),

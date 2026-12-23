@@ -22,7 +22,7 @@ use cairn_models::types::catalog::{
     is_agy_model, DiscoveredModel, DiscoveredReasoningEffort, ServedVerb, Verb, Wire,
     AGY_MODEL_SPECS,
 };
-use cairn_models::wire::agy_acp::{ProviderRefusal, QuotaReset};
+use cairn_models::wire::agy_acp::ProviderRefusal;
 pub use cairn_session::backends::agy::AGY_BACKEND_NAME;
 use cairn_session::backends::agy::{AgyHost, AgyRuntime, AgyTurnEnd};
 use std::collections::BTreeMap;
@@ -31,12 +31,8 @@ use std::thread;
 
 pub const AGY_BACKEND_KEY: &str = cairn_models::session::agy::AGY_PROVIDER;
 
-#[cfg(all(test, unix))]
-mod acp_pipe;
 #[cfg(target_os = "macos")]
 mod keychain;
-#[cfg(all(test, target_os = "macos"))]
-mod launch_tests;
 
 pub struct AgyBackend;
 
@@ -525,7 +521,8 @@ fn hold_run_for_refusal(
             log::warn!("Could not record Antigravity account quota block: {error}");
         }
     }
-    let recheck_supply = !tool_in_flight && matches!(refusal, ProviderRefusal::Quota { .. });
+    let recheck_supply =
+        account_id.is_some() && !tool_in_flight && matches!(refusal, ProviderRefusal::Quota { .. });
     let observation = ProviderLimitObservation {
         job_id: job_id.clone(),
         run_id: run_id.to_string(),
@@ -561,21 +558,6 @@ fn hold_run_for_refusal(
 }
 
 impl AgyReaderHost {
-    fn wait_for_launch_lock(&self) {
-        let job_id = self
-            .orch
-            .process_state
-            .processes
-            .lock()
-            .ok()
-            .and_then(|procs| procs.get(&self.run_id).and_then(|p| p.job_id.clone()))
-            .or_else(|| run_job_id(AGY_BACKEND_NAME, &self.run_db, &self.run_id));
-        if let Some(job_id) = job_id {
-            let lock = self.orch.job_launch_lock(&job_id);
-            let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-    }
-
     fn host_owns_the_end(&self) -> bool {
         was_host_interrupted(&self.orch, &self.run_id)
             || self
@@ -676,7 +658,19 @@ impl AgyHost for AgyReaderHost {
             } => {
                 if host_requested {
                     // WHY: An ACP cancel acknowledgement can beat the host's transition to warm.
-                    self.wait_for_launch_lock();
+                    // Synchronize on the launch lock before classifying the process.
+                    let job_id = self
+                        .orch
+                        .process_state
+                        .processes
+                        .lock()
+                        .ok()
+                        .and_then(|procs| procs.get(&self.run_id).and_then(|p| p.job_id.clone()))
+                        .or_else(|| run_job_id(AGY_BACKEND_NAME, &self.run_db, &self.run_id));
+                    if let Some(job_id) = job_id {
+                        let lock = self.orch.job_launch_lock(&job_id);
+                        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
                     if was_host_interrupted(&self.orch, &self.run_id) {
                         apply_claude_turn_completion(
                             &self.orch,
@@ -723,8 +717,6 @@ impl AgyHost for AgyReaderHost {
                 message,
                 tool_in_flight,
             } => {
-                // WHY: agy can refuse before admission attaches the turn the hold yields.
-                self.wait_for_launch_lock();
                 if let Err(error) = self.hold(&refusal, &evidence, tool_in_flight) {
                     log::warn!("Could not hold Antigravity run {}: {error}", self.run_id);
                     self.error(&format!(
@@ -818,15 +810,12 @@ struct RefusalHold {
 
 fn refusal_hold(refusal: &ProviderRefusal, now: i64) -> RefusalHold {
     match refusal {
-        ProviderRefusal::Quota { reset } => {
-            let reset = match reset {
-                Some(QuotaReset::At(text)) => chrono::DateTime::parse_from_rfc3339(text)
-                    .ok()
-                    .map(|at| at.timestamp()),
-                Some(QuotaReset::InSeconds(seconds)) => now.checked_add(*seconds),
-                None => None,
-            }
-            .filter(|at| *at > now);
+        ProviderRefusal::Quota { resets_at } => {
+            let reset = resets_at
+                .as_deref()
+                .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+                .map(|at| at.timestamp())
+                .filter(|at| *at > now);
             match reset {
                 Some(at) => RefusalHold {
                     retry_not_before: Some(at),
@@ -1169,31 +1158,22 @@ mod tests {
     fn a_quota_waits_only_on_a_future_reset_agy_printed() {
         let hold = refusal_hold(
             &ProviderRefusal::Quota {
-                reset: Some(QuotaReset::At("2026-12-08T19:53:36Z".to_string())),
+                resets_at: Some("2026-12-08T19:53:36Z".to_string()),
             },
             NOW,
         );
         assert_eq!(hold.retry_not_before, Some(1_796_759_616));
         assert_eq!(hold.gate, None);
-        let hold = refusal_hold(
-            &ProviderRefusal::Quota {
-                reset: Some(QuotaReset::InSeconds(219_027)),
-            },
-            NOW,
-        );
-        assert_eq!(hold.retry_not_before, Some(NOW + 219_027));
-        assert_eq!(hold.gate, None);
 
-        for reset in [
-            None,
-            Some(QuotaReset::At("2020-01-01T00:00:00Z".to_string())),
-            Some(QuotaReset::At("not a time".to_string())),
-            Some(QuotaReset::InSeconds(0)),
-        ] {
-            let refusal = ProviderRefusal::Quota { reset };
-            let hold = refusal_hold(&refusal, NOW);
-            assert_eq!(hold.retry_not_before, None, "{refusal:?}");
-            assert_eq!(hold.gate, Some(HoldGate::UndeclaredReset), "{refusal:?}");
+        for resets_at in [None, Some("2020-01-01T00:00:00Z"), Some("not a time")] {
+            let hold = refusal_hold(
+                &ProviderRefusal::Quota {
+                    resets_at: resets_at.map(str::to_string),
+                },
+                NOW,
+            );
+            assert_eq!(hold.retry_not_before, None, "{resets_at:?}");
+            assert_eq!(hold.gate, Some(HoldGate::UndeclaredReset), "{resets_at:?}");
         }
     }
 
@@ -1289,9 +1269,9 @@ mod tests {
             .expect("the hold table");
         for refusal in [
             ProviderRefusal::Quota {
-                reset: Some(QuotaReset::At("2026-12-08T19:53:36Z".to_string())),
+                resets_at: Some("2026-12-08T19:53:36Z".to_string()),
             },
-            ProviderRefusal::Quota { reset: None },
+            ProviderRefusal::Quota { resets_at: None },
             ProviderRefusal::AuthenticationRequired,
         ] {
             let source = refusal_hold(&refusal, NOW).boundary_source;
@@ -1806,8 +1786,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovered_replacement_reaches_agy_as_one_prompt_leading_seed_and_correction() {
-        use super::acp_pipe::{is_real_prompt, AcpPipeHost};
-        use serde_json::Value;
+        use cairn_models::interface::session::{Cli, CodexModels, SessionHost};
+        use cairn_platform::services::process::{ChildProcess, SpawnConfig};
+        use serde_json::{json, Value};
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
 
         const SAFE: &str = "SAFE_PREFIX_CANARY: the operator asked for the parser fix";
         const CORRECTION: &str = "CORRECTED_MESSAGE_CANARY: fix the lexer instead";
@@ -1817,6 +1800,147 @@ mod tests {
             "ABANDONED_CONVERSATION_CANARY",
         ];
         const RUN: &str = "run-rep";
+
+        type Frames = Arc<Mutex<Vec<Value>>>;
+        type Placed = Arc<Mutex<Vec<(String, String)>>>;
+
+        struct PipeChild {
+            stdin: Option<UnixStream>,
+            stdout: Option<UnixStream>,
+        }
+        impl ChildProcess for PipeChild {
+            fn id(&self) -> u32 {
+                3_999_999
+            }
+            fn take_stdout(&mut self) -> Option<Box<dyn BufRead + Send>> {
+                self.stdout
+                    .take()
+                    .map(|out| Box::new(BufReader::new(out)) as Box<dyn BufRead + Send>)
+            }
+            fn take_stderr(&mut self) -> Option<Box<dyn BufRead + Send>> {
+                None
+            }
+            fn take_stdin(&mut self) -> Option<Box<dyn Write + Send>> {
+                self.stdin
+                    .take()
+                    .map(|input| Box::new(input) as Box<dyn Write + Send>)
+            }
+            fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+                Ok(None)
+            }
+            fn kill(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn respond(out: &mut UnixStream, id: &Value, result: Value) {
+            let mut line =
+                serde_json::to_string(&json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                    .unwrap();
+            line.push('\n');
+            let _ = out.write_all(line.as_bytes());
+        }
+
+        fn serve(stream: UnixStream, frames: Frames, placed: Placed) {
+            let mut out = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut warmup: Option<Value> = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+                let Ok(frame) = serde_json::from_str::<Value>(line.trim()) else {
+                    continue;
+                };
+                frames.lock().unwrap().push(frame.clone());
+                let id = frame.get("id").cloned().unwrap_or(Value::Null);
+                match frame["method"].as_str().unwrap_or_default() {
+                    "initialize" => respond(&mut out, &id, json!({"protocolVersion": 1})),
+                    "session/new" | "session/resume" | "session/fork" | "session/load" => respond(
+                        &mut out,
+                        &id,
+                        json!({
+                            "sessionId": "conv-successor",
+                            "_meta": {"antigravity": {"tier": {
+                                "id": "g1-ultra-lite-tier", "name": "Google AI Ultra"
+                            }}}
+                        }),
+                    ),
+                    "session/set_config_option" => {
+                        respond(&mut out, &id, json!({"configOptions": []}))
+                    }
+                    "session/prompt" if frame["params"]["prompt"][0]["text"] == "." => {
+                        warmup = Some(id);
+                        for (path, contents) in placed.lock().unwrap().iter() {
+                            if !path.ends_with("mcp_config.json") {
+                                continue;
+                            }
+                            let config: Value = serde_json::from_str(contents).unwrap();
+                            for server in config["mcpServers"].as_object().unwrap().values() {
+                                let file = server["env"]
+                                    [cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV]
+                                    .as_str()
+                                    .expect("every server is named a readiness file");
+                                std::fs::write(file, b"").unwrap();
+                            }
+                        }
+                    }
+                    "session/cancel" => {
+                        if let Some(warmup) = warmup.take() {
+                            respond(&mut out, &warmup, json!({"stopReason": "cancelled"}));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        struct AcpPipeHost {
+            frames: Frames,
+            spawned: Mutex<Vec<SpawnConfig>>,
+            placed: Placed,
+        }
+        impl SessionHost for AcpPipeHost {
+            fn name(&self) -> &str {
+                "acp-pipe-host"
+            }
+            fn resolve_cli(&self, _cli: Cli) -> Result<String, SessionError> {
+                Err(SessionError::CliNotFound("no other CLI here".to_string()))
+            }
+            fn resolve_agy(&self) -> Result<String, SessionError> {
+                Ok("/nonexistent/acp-pipe/agy".to_string())
+            }
+            fn prepare_agy(&self, _home: &str, residence: &str) -> Result<(), SessionError> {
+                cairn_models::session::agy::launch::prepare_tools_listed_dir(std::path::Path::new(
+                    residence,
+                ))
+                .map_err(SessionError::Setup)
+            }
+            fn spawn(&self, config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
+                self.spawned.lock().unwrap().push(config);
+                let (cairn_end, agy_end) = UnixStream::pair().map_err(|e| e.to_string())?;
+                let frames = Arc::clone(&self.frames);
+                let placed = Arc::clone(&self.placed);
+                thread::spawn(move || serve(agy_end, frames, placed));
+                Ok(Box::new(PipeChild {
+                    stdin: Some(cairn_end.try_clone().map_err(|e| e.to_string())?),
+                    stdout: Some(cairn_end),
+                }))
+            }
+            fn place_file(&self, dir: &str, name: &str, contents: &[u8]) -> Result<String, String> {
+                self.placed.lock().unwrap().push((
+                    format!("{dir}/{name}"),
+                    String::from_utf8_lossy(contents).into_owned(),
+                ));
+                Ok(format!("{dir}/{name}"))
+            }
+            fn prepare_codex_home(&self, _models: CodexModels<'_>) -> Result<String, SessionError> {
+                Err(SessionError::Setup("no Codex here".to_string()))
+            }
+        }
 
         cairn_common::scratch::testing::pin_private_root();
         let root = tempfile::tempdir().unwrap().keep();
@@ -1835,7 +1959,11 @@ mod tests {
         ));
         let services =
             Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
-        let host = Arc::new(AcpPipeHost::default());
+        let host = Arc::new(AcpPipeHost {
+            frames: Arc::new(Mutex::new(Vec::new())),
+            spawned: Mutex::new(Vec::new()),
+            placed: Arc::new(Mutex::new(Vec::new())),
+        });
         let base_runtime = crate::orchestrator::models::ModelRuntime::local(
             services.process.clone(),
             cairn_models::managed::ManagedTools::for_host(),
@@ -1942,6 +2070,9 @@ mod tests {
         .unwrap()
         .expect("the recovered replacement opens and dispatches its turn");
 
+        let is_real_prompt = |frame: &Value| {
+            frame["method"] == "session/prompt" && frame["params"]["prompt"][0]["text"] != "."
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !host.frames.lock().unwrap().iter().any(is_real_prompt) {
             assert!(

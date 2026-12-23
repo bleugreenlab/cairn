@@ -68,9 +68,6 @@ fn search_field(name: &str) -> Option<&'static str> {
 }
 
 pub fn shape_search_arguments(raw_name: &str, mut arguments: Value) -> Value {
-    if arguments.get("from").is_some() {
-        return arguments;
-    }
     let name = clean_name(raw_name);
     let Some(meant) = search_field(&name) else {
         return arguments;
