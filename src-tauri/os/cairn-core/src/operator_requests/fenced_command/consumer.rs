@@ -1,8 +1,3 @@
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt2 as _;
-#[cfg(test)]
-use crate::fleet::OperatorActFleetExt as _;
-use crate::fleet::OperatorActFleetInternal as _;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2680,7 +2675,7 @@ mod tests {
             }]
         }])
         .to_string();
-        let mut metadata = crate::fleet::open_test_fleet().execution_meta_for_test();
+        let mut metadata = crate::fleet::Fleet::default().execution_meta_for_test();
         metadata.executor_device_id = "device-1".into();
         metadata.executor_connection_generation = 4;
         let outcome = CellOutcome::Completed {
@@ -2873,14 +2868,10 @@ mod tests {
             action: None,
         });
         assert!(lands(&accepted.act));
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = crate::fleet::Fleet::default();
         let cell = |attempt: &str, cell: &str| {
             let act = OperatorAct::for_test_cell(accepted.act.clone(), &receipt_id(attempt), cell);
-            fleet.register_operator_act(
-                act.cell_request_id(),
-                act.cell_attempt_id(),
-                &act.act().executor_id,
-            );
+            fleet.register_operator_act(&act);
             (receipt_id(attempt), cell.to_string())
         };
         let channel_closed = || CellOutcome::Unavailable {

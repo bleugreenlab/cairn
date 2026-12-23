@@ -1,3 +1,4 @@
+use cairn_fleet::eligibility::publisher_ineligibility;
 #[cfg(test)]
 use cairn_fleet::eligibility::ENVIRONMENT_LEASE_GRACE_MS;
 use cairn_fleet::placement_record::executor_unavailable;
@@ -5,21 +6,21 @@ use cairn_fleet::placement_record::executor_unavailable;
 use cairn_fleet::placement_record::placement_decision;
 pub mod absence;
 mod assignments;
-pub use cairn_fleet::placement_dispatch::ParkedRequest;
-#[cfg(test)]
+pub mod batch_progress;
+pub use assignments::ParkedRequest;
 mod check_adoptions;
-pub(crate) use cairn_fleet::check_adoptions::RETAINED_RESULT_RETRY;
-pub(crate) type CheckConsumerGuard = cairn_fleet::check_adoptions::CheckConsumerGuard<()>;
+mod operator_adoptions;
 use cairn_fleet::coalescing;
-pub(crate) use cairn_fleet::operator_adoptions::OperatorActRecovery;
-pub use cairn_fleet::operator_adoptions::OperatorActStanding;
+pub(crate) use check_adoptions::{CheckConsumerGuard, RETAINED_RESULT_RETRY};
+pub(crate) use operator_adoptions::OperatorActRecovery;
+pub use operator_adoptions::OperatorActStanding;
 pub mod containment_gate;
 
-#[cfg(test)]
 use cairn_fleet::counters;
 use cairn_fleet::dispatcher;
 mod drain_projection;
 pub mod executor_hosts;
+pub(crate) mod inference;
 pub mod initialization;
 pub mod leases;
 pub(crate) mod lift_drain;
@@ -31,9 +32,7 @@ mod merge_queue_readiness;
 pub mod models;
 mod narrow_compile;
 mod object_mirrors;
-mod run_batch_adapter;
 use cairn_fleet::occupancy;
-pub use run_batch_adapter::submit_run_batch;
 pub(crate) mod operator_act;
 use cairn_fleet::output_guard;
 pub mod placement_default;
@@ -41,6 +40,9 @@ pub mod placement_default;
 use cairn_fleet::placement_facts;
 #[cfg(test)]
 use cairn_fleet::placement_facts::unresolved_rationale;
+pub mod pools;
+#[cfg(test)]
+use cairn_fleet::preparation::is_preparation_rejection;
 use cairn_fleet::preparation::runs_project_setup;
 use cairn_fleet::profile_reads;
 use cairn_fleet::reservation_plan::ReservationPlan;
@@ -91,8 +93,6 @@ pub(crate) use cairn_common::executor_protocol::PublicationCustody;
 #[cfg(any(test, feature = "test-utils"))]
 pub(crate) use cairn_common::executor_protocol::PublicationKind;
 use cairn_common::executor_protocol::PublishIsolationEvidence;
-#[cfg(test)]
-use cairn_common::executor_protocol::PublishIsolationVerdict;
 use cairn_common::executor_protocol::SandboxCapabilityEvidence;
 #[cfg(test)]
 use cairn_common::executor_protocol::ScratchSyncEstimate;
@@ -113,11 +113,14 @@ use cairn_common::executor_protocol::{
 };
 use cairn_common::executor_protocol::{
     ExecutorMessage, ExecutorSelector, ObjectTransferCoordinate, PlacementDecision,
-    PlacementOutcome, PlacementRejection, PlacementRejectionReason, ProcessBatchItem,
-    RemoteConnectionTransition, RepositoryLocator, ResidencyAcquireRequest, ResidencyFailureKind,
-    ResidencyFence, ResidencyHolder, ResidencyOperation, ResidencyResult, ResidencyRuntimeConfig,
-    EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME, RESIDENCY_ACQUIRE_ATTEMPT_ID,
+    PlacementOutcome, PlacementPolicyEvidence, PlacementRejection, PlacementRejectionReason,
+    ProcessBatchItem, RemoteConnectionTransition, RepositoryLocator, ResidencyAcquireRequest,
+    ResidencyFailureKind, ResidencyFence, ResidencyHolder, ResidencyOperation, ResidencyResult,
+    ResidencyRuntimeConfig, EXECUTOR_PROGRESS_FRESHNESS_MS, LOCAL_EXECUTOR_NAME,
+    RESIDENCY_ACQUIRE_ATTEMPT_ID,
 };
+#[cfg(test)]
+use cairn_common::executor_protocol::{PublishIsolationVerdict, PUBLISH_ISOLATION_STALE_AFTER_MS};
 #[cfg(test)]
 use cairn_common::pipe_health::PipeFloorWork;
 use cairn_common::wire_vocabulary::CellAdmissionKind;
@@ -127,7 +130,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 #[cfg(test)]
 use tokio::time::Instant;
 
@@ -155,48 +158,63 @@ mod requirements;
 mod residency_routes;
 mod selection;
 
-pub(crate) use cairn_fleet::candidate_survey::UnplaceableReason;
 pub(crate) use selection::PlacementStall;
+pub(crate) use selection::UnplaceableReason;
 
+use cairn_fleet::callback_sink::lock_through_poison;
 #[cfg(test)]
 use cairn_fleet::callback_sink::{BatchLink, RunnerContextExecutorBinding};
 use cairn_fleet::callback_sink::{RunnerCallbackContext, RunnerContextEntry};
 use cairn_fleet::candidate::HostedWork;
 #[cfg(test)]
-use cairn_fleet::candidate_survey::no_matching_executor_diagnostic;
-#[cfg(test)]
 use cairn_fleet::candidate_survey::survey_candidates;
+#[cfg(test)]
+use cairn_fleet::candidate_survey::{no_matching_executor_diagnostic, own_label_refusal};
+#[cfg(test)]
+use cairn_fleet::connection::judge_link;
+#[cfg(test)]
+use cairn_fleet::connection::model_room_rejection;
 use cairn_fleet::connection::{candidate_rejection, selected_executor, SelectedExecutor};
 use cairn_fleet::connection::{matches_selector, selector_shortfall};
 #[cfg(test)]
 use cairn_fleet::eligibility::matches_sandbox_capability;
+use cairn_fleet::eligibility::pipe_floor_work;
 use cairn_fleet::eligibility::PlacementScope;
 use cairn_fleet::eligibility::SelectorShortfall;
 #[cfg(test)]
 use cairn_fleet::eligibility::{
-    account_from_journal, placement_rejection_line, PLACEMENT_REJECTION_REPORT_INTERVAL,
+    account_from_journal, aggregate_batch_learned_estimates, clamp_declared_concurrency,
+    placement_rejection_line, PLACEMENT_REJECTION_REPORT_INTERVAL,
 };
 #[cfg(test)]
 use cairn_fleet::eligibility::{containment_deficiency, nested_sandbox_fit, NestedSandboxFit};
 #[cfg(test)]
 use cairn_fleet::eligibility::{waits_on_machine, PlacementRejectionLog};
-#[cfg(test)]
-use cairn_fleet::execution_lifetime::outcome_matches;
+use cairn_fleet::enrollment::enrolled_artifact_target;
 #[cfg(test)]
 use cairn_fleet::execution_lifetime::residency_queue_entry_id;
 use cairn_fleet::execution_lifetime::CellStanding;
 #[cfg(test)]
 use cairn_fleet::execution_lifetime::ExecutedRequest;
 #[cfg(test)]
+use cairn_fleet::execution_lifetime::MaterializationReadCandidate;
+#[cfg(test)]
 use cairn_fleet::execution_lifetime::PlacementStop;
 #[cfg(test)]
 use cairn_fleet::execution_lifetime::RequestReport;
 #[cfg(test)]
 use cairn_fleet::execution_lifetime::WithdrawalCause;
+#[cfg(test)]
+use cairn_fleet::execution_lifetime::{
+    outcome_matches, ClaimedAttemptSilence, ClaimedAttemptWatch,
+};
 use cairn_fleet::execution_lifetime::{selected_link_dispatch_error, withdraw_claim};
-pub use cairn_fleet::health_snapshot::evidence_context;
 #[cfg(test)]
 use cairn_fleet::preparation::batch_runs_javascript;
+#[cfg(test)]
+use cairn_fleet::preparation::github_probe_repositories;
+#[cfg(test)]
+use cairn_fleet::preparation::preparation_environment_identity;
 #[cfg(test)]
 use cairn_fleet::preparation::require_colocated_population;
 #[cfg(test)]
@@ -212,29 +230,35 @@ use cairn_fleet::residency_store::{EnvironmentEviction, EvictionCause};
 #[cfg(test)]
 use cairn_fleet::residency_store::{HomePrices, ResidencyRoute};
 #[cfg(test)]
-use cairn_fleet::rollout_evidence::EXECUTOR_LINK_STALE_AFTER_MS;
+use cairn_fleet::rollout_evidence::join_runner_work;
 #[cfg(test)]
 use cairn_fleet::rollout_evidence::EXECUTOR_TELEMETRY_STALE_AFTER_MS;
 #[cfg(test)]
-use cairn_fleet::{coalescing::restamp_outcome, preparation::with_cell_client_env};
-pub use coalescing::CancelOutcome;
+use cairn_fleet::rollout_evidence::{held_request_key, EXECUTOR_LINK_STALE_AFTER_MS};
 #[cfg(test)]
-use dispatch::scrub_cell_outcome;
-use dispatch::EntryDropGuard;
+use cairn_fleet::{coalescing::restamp_outcome, preparation::with_cell_client_env};
+pub use dispatch::CancelOutcome;
 pub(crate) use dispatch::RunBatchHold;
 #[cfg(test)]
+use dispatch::{scrub_cell_outcome, serialize_process_batch, CoalescedLeaderCompletionGuard};
+use dispatch::{Detachment, EntryDropGuard};
+pub use health::evidence_context;
+#[cfg(test)]
 use health::executor_link_status;
+#[cfg(test)]
+use health::snapshot_work;
 pub use listener::{
     ExecutorDisconnectOrigin, ExecutorHello, LinkRemediation, LinkStallBounds, LinkStallCause,
     ListenerRotationControl, ListenerRotationPendingMachine, ListenerRotationStatus,
     StalledLinkAbandonment,
 };
+#[cfg(test)]
+use placement_facts::judge_process_evidence;
 pub use purpose::default_wait_horizon_unix_ms;
 pub use purpose::BlockedQuestion;
+use purpose::{PurposeDebtsLoaded, PurposeJoiners};
 #[cfg(test)]
 pub(crate) use residency_routes::residency_placement_request_for_test;
-#[cfg(test)]
-use run_batch_adapter::serialize_process_batch;
 #[cfg(test)]
 use selection::pipe_health_rejection;
 
@@ -243,19 +267,20 @@ use cairn_common::executor_protocol::{
     CellExecutionMeta, ClaimedAttemptAccount, ExecutingCellRequest, ExecutorHealthStatus,
     ExecutorListenerAdvertisement, PersistentCellLifecycle, ProcessBatchExecution,
     ProjectCapability, RemoteAttachAttempt, ResidentProcessEventKind, RunnerCallback,
-    RunnerCallbackResult,
+    RunnerCallbackResult, EXECUTOR_TELEMETRY_STALL_REMEDIATION_MS,
 };
 #[cfg(test)]
 use cairn_config::fleet::PlacementStance;
 #[cfg(test)]
 use cairn_fleet::connection::kernel_kills_for_memory;
 #[cfg(test)]
+use cairn_fleet::connection::substrate_deadline_evidence;
+#[cfg(test)]
 use cairn_fleet::execution_lifetime::residency_core_failure;
 #[cfg(test)]
 use cairn_fleet::rollout_evidence::TELEMETRY_STALL_BOUNCE_SPACING_MS;
 #[cfg(test)]
-#[cfg(test)]
-use purpose::PurposeGate;
+use purpose::{PurposeAdmissionGuard, PurposeGate};
 
 use cairn_fleet::callback_sink::check_index_from_stream_id;
 
@@ -263,12 +288,22 @@ use cairn_fleet::RequestIdentity;
 
 #[cfg(test)]
 use cairn_fleet::execution_lifetime::{PendingDrainResult, PendingLifetimeResult};
+use cairn_fleet::execution_lifetime::{PendingMemoryDiagnosticResult, PendingPolicyResult};
 
 use cairn_domain::CheckResultIdentity;
 #[cfg(test)]
 use coalescing::{CoalescingKey, PlacementDemand};
 
 type CoalescedSubscriber = coalescing::CoalescedSubscriber<CoalescedDelivery>;
+type InFlightRegistry = coalescing::InFlightRegistry<CoalescedDelivery, PublicationCoordination>;
+
+type InFlightExecution = coalescing::InFlightExecution<CoalescedDelivery, PublicationCoordination>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckDispatch {
+    pub(crate) phase: CheckDispatchPhase,
+    pub(crate) joined: Option<String>,
+}
 
 use cairn_fleet::placement_state::CheckDispatchPhase;
 #[cfg(test)]
@@ -281,14 +316,66 @@ use cairn_fleet::placement_state::{CheckDispatchDecline, CheckPlacementAccount};
 pub(crate) type PublicationCoordination = coalescing::PublicationCoordination<CheckConsumerGuard>;
 pub(crate) type PublicationRole = coalescing::PublicationRole<CheckConsumerGuard>;
 
-pub(crate) type CoalescedCellOutcome = coalescing::CoalescedCellOutcome<()>;
-pub(crate) type CoalescedDelivery = coalescing::CoalescedDelivery<()>;
-pub(crate) use coalescing::CoalescedWaitError;
+#[derive(Clone)]
+pub(crate) struct CoalescedCellOutcome {
+    pub outcome: CellOutcome,
+    pub publication: PublicationCoordination,
+    pub account: CellAccount,
+}
+
+pub(crate) type CoalescedDelivery = Result<CoalescedCellOutcome, CoalescedWaitError>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CoalescedWaitError {
+    Refused(Box<CellOutcome>),
+    Cancelled(CancelCause),
+    LeaderVanished,
+    Orphaned,
+}
+
+impl CoalescedWaitError {
+    fn refused(outcome: CellOutcome) -> Self {
+        Self::Refused(Box::new(outcome))
+    }
+}
+
+// WHY: unboxed, because one is built per settlement and cloned per subscriber, so boxing would
+// only add an allocation.
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+enum LeaderSettlement {
+    Settled {
+        outcome: CellOutcome,
+        account: CellAccount,
+    },
+    Vanished,
+}
+
+impl From<CellOutcome> for LeaderSettlement {
+    fn from(outcome: CellOutcome) -> Self {
+        Self::Settled {
+            outcome,
+            account: CellAccount::default(),
+        }
+    }
+}
 
 use cairn_fleet::execution_lifetime::{CancelCause, CellAccount};
 
-#[cfg(test)]
-pub(crate) use cairn_fleet::check_recovery::AdoptionOwner;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdoptionOwner {
+    MainCadence,
+    CheckRequest,
+    OperatorAct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MeasurementBlindness {
+    pub executor_id: String,
+    pub name: String,
+    pub reason: String,
+    pub blind_for_ms: Option<u64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KnownMachinePlatform {
@@ -340,8 +427,75 @@ async fn register_manual_check_publications(
     .map_err(|error| error.to_string())
 }
 
-pub use cairn_fleet::model_room::{build_presence, BuildPresence};
-pub(crate) use cairn_fleet::node_scratch::NodeScratchEvent;
+#[cfg(test)]
+use cairn_fleet::resident_relay::ResidentProcessSubscription;
+
+type JobResidencyObserver = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Default)]
+struct JobResidencyObservers {
+    observers: Vec<JobResidencyObserver>,
+    reported: HashMap<String, HashSet<String>>,
+}
+
+impl Fleet {
+    pub(crate) fn subscribe_job_residency_observed(
+        &self,
+        observer: impl Fn(String) + Send + Sync + 'static,
+    ) {
+        self.job_residency_observers
+            .lock()
+            .unwrap()
+            .observers
+            .push(Arc::new(observer));
+    }
+
+    pub(super) fn note_reported_job_residencies(&self, executor_id: &str, jobs: HashSet<String>) {
+        let (appeared, observers) = {
+            let mut state = self.job_residency_observers.lock().unwrap();
+            let previous = state
+                .reported
+                .insert(executor_id.to_string(), jobs.clone())
+                .unwrap_or_default();
+            let appeared = jobs.difference(&previous).cloned().collect::<Vec<_>>();
+            (appeared, state.observers.clone())
+        };
+        for job in appeared {
+            for observer in &observers {
+                observer(job.clone());
+            }
+        }
+    }
+}
+
+type HomeGrantObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+impl Fleet {
+    pub(crate) fn subscribe_home_granted(
+        &self,
+        observer: impl Fn(&str, &str) + Send + Sync + 'static,
+    ) {
+        self.home_grant_observers
+            .lock()
+            .unwrap()
+            .push(Arc::new(observer));
+    }
+
+    pub(crate) fn note_home_granted(&self, job_id: &str, request_id: &str) {
+        let observers = self.home_grant_observers.lock().unwrap().clone();
+        for observer in &observers {
+            observer(job_id, request_id);
+        }
+    }
+
+    pub(crate) async fn runner_stopped(&self) {
+        self.runner_stop.stopped().await;
+    }
+}
+
+pub(crate) mod node_scratch;
+pub use inference::{build_presence, BuildPresence};
+pub(crate) use node_scratch::NodeScratchEvent;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "application")]
@@ -351,72 +505,398 @@ pub enum DrainApplication {
     HeldWithoutMachine { reason: String },
 }
 
-pub(crate) use cairn_fleet::purpose::PURPOSE_OWES_DEATH;
+const RETIREMENT_CONFIRMATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
-pub use cairn_fleet::runtime::ExecutorEnrollmentGate;
+// WHY: the main cadence recognises a purpose hold by this text.
+pub(crate) const PURPOSE_OWES_DEATH: &str = "still owes a confirmed death";
 
-pub type Fleet = cairn_fleet::Fleet<()>;
-
-#[cfg(test)]
-pub(crate) fn open_test_fleet() -> Fleet {
-    Arc::new(FleetRuntime::default().open_admission_for_test())
+#[derive(Clone)]
+struct ExecutorEnrollmentAdmission {
+    sealed: Arc<std::sync::atomic::AtomicBool>,
+    gate: Arc<tokio::sync::Mutex<ExecutorEnrollmentGate>>,
 }
 
-pub(crate) struct FleetHooks<'a>(pub(crate) &'a Fleet);
-
-impl std::ops::Deref for FleetHooks<'_> {
-    type Target = Fleet;
-
-    fn deref(&self) -> &Fleet {
-        self.0
+impl Default for ExecutorEnrollmentAdmission {
+    fn default() -> Self {
+        let gate = ExecutorEnrollmentGate::default();
+        Self {
+            sealed: gate.sealed.clone(),
+            gate: Arc::new(tokio::sync::Mutex::new(gate)),
+        }
     }
 }
 
-pub type DeferredResultAck = cairn_fleet::check_adoptions::DeferredResultAck<()>;
+#[derive(Default)]
+pub struct ExecutorEnrollmentGate {
+    sealed: Arc<std::sync::atomic::AtomicBool>,
+    colocated_sealed: bool,
+    enrollment_mutations_sealed: bool,
+    refusal_deadline: Option<tokio::time::Instant>,
+    revoked_for_teardown: std::collections::BTreeSet<(String, String)>,
+    refusal_delivered: std::collections::BTreeSet<(String, String)>,
+    delivery_changed: Arc<tokio::sync::Notify>,
+}
+
+impl ExecutorEnrollmentGate {
+    pub fn seal(&mut self) {
+        self.sealed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.seal_enrollment_mutations();
+    }
+
+    pub fn seal_enrollment_mutations(&mut self) {
+        self.enrollment_mutations_sealed = true;
+    }
+
+    pub fn enrollment_mutations_sealed(&self) -> bool {
+        self.enrollment_mutations_sealed
+    }
+
+    pub fn seal_colocated(&mut self) {
+        self.colocated_sealed = true;
+    }
+
+    pub fn is_colocated_sealed(&self) -> bool {
+        self.is_sealed() || self.colocated_sealed
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.sealed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn open_refusal_window(&mut self, deadline: tokio::time::Instant) {
+        if self.is_sealed() {
+            self.refusal_deadline = Some(deadline);
+        }
+    }
+
+    pub fn refusal_deadline(&self) -> Option<tokio::time::Instant> {
+        self.refusal_deadline
+            .filter(|deadline| tokio::time::Instant::now() < *deadline)
+    }
+
+    pub fn record_teardown_revocation(&mut self, identity: (String, String)) {
+        self.revoked_for_teardown.insert(identity);
+    }
+
+    pub fn was_revoked_for_teardown(&self, identity: &(String, String)) -> bool {
+        self.revoked_for_teardown.contains(identity)
+    }
+
+    pub fn record_refusal_delivery(&mut self, identity: (String, String)) {
+        if self.was_revoked_for_teardown(&identity) && self.refusal_delivered.insert(identity) {
+            self.delivery_changed.notify_one();
+        }
+    }
+
+    pub fn refusal_deliveries(&self) -> &std::collections::BTreeSet<(String, String)> {
+        &self.refusal_delivered
+    }
+
+    pub fn delivery_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.delivery_changed.clone()
+    }
+
+    pub fn close_refusal_window(&mut self) {
+        self.refusal_deadline = None;
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Fleet {
+    pending_exact_scratch: Arc<Mutex<HashMap<String, PendingExactScratchProbe>>>,
+    runtime: Arc<FleetRuntime<{ cfg!(test) }, assignments::SnapshotHook>>,
+    listener_rotation_control: Arc<Mutex<Option<Arc<dyn ListenerRotationControl>>>>,
+    disconnect_origins: Arc<Mutex<HashMap<(String, u64), ExecutorDisconnectOrigin>>>,
+    merge_queue_room: merge_queue_readiness::MergeQueueRoomChanges,
+    publisher_changes: publishers::PublisherChanges,
+    // WHY: a coalesced leader answers for every joiner, so it runs on the fleet's runtime
+    // rather than its opener's, which a `run_db_blocking`-style caller ends with the call.
+    host_runtime: Option<tokio::runtime::Handle>,
+    object_mirror_settings: Arc<Mutex<Option<BTreeMap<String, object_mirrors::MirrorOptIn>>>>,
+    pub models: Arc<models::ModelPlacement>,
+    job_residency_observers: Arc<Mutex<JobResidencyObservers>>,
+    home_grant_observers: Arc<Mutex<Vec<HomeGrantObserver>>>,
+    node_scratch_subscribers: Arc<Mutex<Vec<node_scratch::NodeScratchSubscriber>>>,
+    purposes: Arc<Mutex<purpose::PurposeRegistry>>,
+    purpose_quiesced: Arc<tokio::sync::Notify>,
+    purpose_joiners: Arc<Mutex<PurposeJoiners>>,
+    purpose_debts_loaded: PurposeDebtsLoaded,
+    purpose_debt_journal_error: Arc<Mutex<Option<String>>>,
+    in_flight: Arc<Mutex<InFlightRegistry>>,
+    enrollment_gate_changed: Arc<tokio::sync::Notify>,
+    enrollment_admission: ExecutorEnrollmentAdmission,
+    management: Arc<management::ExecutorManagementState>,
+    check_adoptions: Arc<Mutex<check_adoptions::CheckAdoptions>>,
+    operator_adoptions: Arc<Mutex<operator_adoptions::OperatorAdoptions>>,
+    deferred_acks: Arc<Mutex<HashMap<String, DeferredAttempts>>>,
+    request_publication: Arc<Mutex<HashMap<String, ObservedPublication>>>,
+
+    #[cfg(test)]
+    result_ack_probe: Arc<Mutex<Option<ResultAckProbe>>>,
+    #[cfg(test)]
+    reseat_waiting_probe: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+}
+
+impl std::ops::Deref for Fleet {
+    type Target = FleetRuntime<{ cfg!(test) }, assignments::SnapshotHook>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+
+type DeferredAttempts = Vec<(String, String)>;
+#[cfg(test)]
+type ResultAckProbe = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+pub struct DeferredResultAck {
+    fleet: Fleet,
+    request_id: String,
+    retain: bool,
+}
+
+impl DeferredResultAck {
+    pub(crate) fn retain(mut self) {
+        self.retain = true;
+    }
+}
+
+impl Drop for DeferredResultAck {
+    fn drop(&mut self) {
+        if self.retain || std::thread::panicking() {
+            return;
+        }
+        if self
+            .fleet
+            .check_adoptions
+            .lock()
+            .unwrap()
+            .claims
+            .keys()
+            .any(|identity| identity.0 == self.request_id)
+        {
+            return;
+        }
+        let delivered = self
+            .fleet
+            .deferred_acks
+            .lock()
+            .unwrap()
+            .remove(&self.request_id)
+            .unwrap_or_default();
+        if delivered.is_empty() {
+            self.fleet.settle_request_publication(&self.request_id);
+        }
+        for (attempt_id, executor_id) in delivered {
+            self.fleet
+                .send_result_ack(&executor_id, &self.request_id, &attempt_id);
+        }
+    }
+}
 
 use cairn_fleet::placement_dispatch::OfferAnswer;
 
-pub use cairn_fleet::runtime::ObservedPublication;
-
-pub(crate) trait CoreFleetInternal {
-    fn with_publication_observer(self, observer: fn(&str, &ObservedPublication)) -> Self;
-    fn with_facts_observer(self, observer: fn(cairn_fleet::host::FleetFactsChange<'_>)) -> Self;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedPublication {
+    pub attempt_id: String,
+    pub delta_bytes: Option<u64>,
+    pub since_ms: i64,
 }
 
-impl CoreFleetInternal for Fleet {
-    fn with_publication_observer(self, observer: fn(&str, &ObservedPublication)) -> Self {
-        self.install_publication_observer(observer);
-        self
-    }
-
-    fn with_facts_observer(self, observer: fn(cairn_fleet::host::FleetFactsChange<'_>)) -> Self {
-        self.install_facts_observer(observer);
-        self
-    }
-}
-
-pub(crate) trait CoreFleetInternal2 {
-    #[track_caller]
-    fn lock_connections(&self) -> ConnectionsGuard<'_>;
-    fn advance_self_update_rollout(
+impl Fleet {
+    pub fn observe_result_upload(
         &self,
-        now_unix_ms: u64,
-        persist: impl FnOnce(&[rollout::SelfUpdateDrain]) -> Result<(), String>,
-    ) -> Result<Vec<rollout::OwnerNotice>, String>;
+        request_id: &str,
+        attempt_id: &str,
+        delta_bytes: Option<u64>,
+    ) {
+        if self.replaced_attempt(request_id, attempt_id) {
+            return;
+        }
+        let fresh = || ObservedPublication {
+            attempt_id: attempt_id.to_owned(),
+            delta_bytes,
+            since_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let observed = {
+            let mut requests = self.request_publication.lock().unwrap();
+            let observed = requests.entry(request_id.to_owned()).or_insert_with(fresh);
+            if observed.attempt_id != attempt_id {
+                *observed = fresh();
+            } else if delta_bytes.is_some() {
+                observed.delta_bytes = delta_bytes;
+            }
+            observed.clone()
+        };
+        crate::runs::batches::detached::note_publishing(request_id, &observed);
+    }
+
+    pub fn observed_publication(&self, request_id: &str) -> Option<ObservedPublication> {
+        let observed = self
+            .request_publication
+            .lock()
+            .unwrap()
+            .get(request_id)
+            .cloned()?;
+        (!self.replaced_attempt(request_id, &observed.attempt_id)).then_some(observed)
+    }
+
+    pub fn request_is_publishing(&self, request_id: &str) -> bool {
+        self.observed_publication(request_id).is_some()
+    }
+
+    pub fn retire_attempt_publication(&self, request_id: &str, attempt_id: &str) {
+        let mut requests = self.request_publication.lock().unwrap();
+        if requests
+            .get(request_id)
+            .is_some_and(|observed| observed.attempt_id == attempt_id)
+        {
+            requests.remove(request_id);
+        }
+    }
+
+    pub(crate) fn settle_request_publication(&self, request_id: &str) {
+        self.request_publication.lock().unwrap().remove(request_id);
+    }
+
+    pub(crate) fn attach_queue_journal(
+        &self,
+        db: Arc<cairn_core_base::storage::LocalDb>,
+        runner_incarnation: String,
+    ) {
+        queue::spawn_queue_journal(db, runner_incarnation, self.queue.clone());
+    }
+
+    pub fn placement_counters(&self) -> &counters::FleetCounters {
+        &self.counters
+    }
+
+    pub(crate) fn spawn_placement_counter_log(&self) {
+        counters::spawn_minute_log(&self.counters);
+    }
+
+    pub(crate) fn attach_runner_event_journal(
+        &self,
+        db: Arc<cairn_core_base::storage::LocalDb>,
+        runner_incarnation: String,
+    ) {
+        if let Err(error) = self
+            .runner_events
+            .attach_journal(db.clone(), &runner_incarnation)
+        {
+            log::error!("runner event journal did not attach: {error}");
+        }
+        let _ = self.runner_incarnation.set(runner_incarnation);
+    }
+
+    pub fn runner_events(&self) -> &runner_events::RunnerEvents {
+        &self.runner_events
+    }
+
+    pub fn runner_incarnation(&self) -> Option<&str> {
+        self.runner_incarnation.get().map(String::as_str)
+    }
+
+    pub fn queue_journal_error(&self) -> Option<String> {
+        self.queue.journal_error()
+    }
 }
 
-impl CoreFleetInternal2 for Fleet {
+pub(crate) struct CapacityMemoryReading {
+    pub machine: String,
+    pub remaining_bytes: Option<u64>,
+    pub ceiling_bytes: Option<u64>,
+}
+
+impl Fleet {
     #[track_caller]
     fn lock_connections(&self) -> ConnectionsGuard<'_> {
         self.connections.lock()
     }
 
-    fn advance_self_update_rollout(
+    pub(crate) fn capacity_memory_readings(&self) -> Vec<CapacityMemoryReading> {
+        use cairn_fleet::connection::{
+            capacity_memory_ceiling, capacity_memory_room_for_inference,
+        };
+
+        self.lock_connections()
+            .values()
+            .filter(|entry| entry.capacity_reservation.memory_bytes > 0)
+            .map(|entry| CapacityMemoryReading {
+                machine: cairn_fleet::connection::executor_public_name(entry),
+                remaining_bytes: capacity_memory_room_for_inference(entry),
+                ceiling_bytes: capacity_memory_ceiling(
+                    entry,
+                    entry.capacity_reservation.memory_bytes,
+                ),
+            })
+            .collect()
+    }
+
+    fn occupancy_for_at(
+        &self,
+        scope: PlacementScope<'_>,
+        now_unix_ms: u64,
+    ) -> occupancy::MachineOccupancy {
+        let connections = self.lock_connections();
+        connections
+            .values()
+            .filter(|connection| candidate_rejection(connection, scope, now_unix_ms).is_none())
+            .map(|connection| {
+                occupancy::MachineOccupancy::read(
+                    &connection.snapshot.executing_requests,
+                    connection.health.predicted_relief_ms,
+                )
+            })
+            .reduce(occupancy::MachineOccupancy::or_earlier)
+            .unwrap_or(occupancy::MachineOccupancy::Unforecastable)
+    }
+
+    pub fn set_expected_executor_build_id(&self, executor_id: impl Into<String>, build_id: String) {
+        self.expected_executor_build_ids
+            .lock()
+            .unwrap()
+            .insert(executor_id.into(), build_id);
+    }
+
+    pub fn record_executor_artifact_build(
+        &self,
+        target: &str,
+        build: Result<String, ArtifactUnavailable>,
+    ) {
+        self.executor_artifact_builds.lock().unwrap().insert(
+            target.to_string(),
+            match build {
+                Ok(build_id) => rollout::ArtifactBuild::Resolved(build_id),
+                Err(unavailable) => rollout::ArtifactBuild::Unavailable(unavailable),
+            },
+        );
+    }
+
+    pub fn remote_executor_targets(&self) -> std::collections::BTreeSet<&'static str> {
+        let mut targets: std::collections::BTreeSet<&'static str> = self
+            .lock_connections()
+            .values()
+            .filter(|entry| !entry.colocated)
+            .filter_map(executor_artifact_target)
+            .collect();
+        targets.extend(
+            self.enrolled_remotes
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(|record| enrolled_artifact_target(&record.os, &record.arch)),
+        );
+        targets
+    }
+
+    pub(crate) fn advance_self_update_rollout(
         &self,
         now_unix_ms: u64,
         persist: impl FnOnce(&[rollout::SelfUpdateDrain]) -> Result<(), String>,
     ) -> Result<Vec<rollout::OwnerNotice>, String> {
-        self.as_ref().advance_self_update_rollout(
+        self.runtime.advance_self_update_rollout(
             now_unix_ms,
             persist,
             |executor_id| {
@@ -432,8 +912,10 @@ impl CoreFleetInternal2 for Fleet {
 
 // WHY: test modules keep their pre-split names, because the per-test outcome ledger and open
 // incidents key tests by full module path.
+#[cfg(test)]
+mod process_fit_tests;
 
-use cairn_fleet::rollout_runtime::rollout_candidate;
+use cairn_fleet::rollout_runtime::{executor_artifact_target, rollout_candidate};
 
 use cairn_fleet::runner_events;
 use cairn_fleet::runtime::FleetRuntime;
@@ -444,11 +926,11 @@ const NOW: u64 = 1_000_000_000;
 
 #[cfg(test)]
 mod publication_gate_tests {
-    use super::*;
+    use super::Fleet;
 
     #[tokio::test]
     async fn an_observed_upload_lives_until_its_result_is_acknowledged_or_lost() {
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = Fleet::default();
         fleet.observe_result_upload("publishing", "a1", None);
         let first = fleet.observed_publication("publishing").unwrap();
         fleet.observe_result_upload("publishing", "a1", Some(12_000_000));
@@ -485,55 +967,27 @@ mod publication_gate_tests {
         let settlement = fleet.defer_result_ack("no-result");
         fleet.observe_result_upload("no-result", "attempt", None);
         drop(settlement);
-        assert!(fleet.observed_publication("no-result").is_none());
+        assert!(fleet.request_publication.lock().unwrap().is_empty());
 
         fleet.observe_result_upload("offline", "attempt", None);
         fleet.send_result_ack("disconnected", "offline", "attempt");
-        assert!(fleet.observed_publication("offline").is_none());
+        assert!(fleet.request_publication.lock().unwrap().is_empty());
 
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         fleet.attach_executor(sender);
         fleet.observe_result_upload("colocated", "attempt", None);
         fleet.send_result_ack(super::COLOCATED_EXECUTOR_ID, "colocated", "attempt");
-        assert!(fleet.observed_publication("colocated").is_none());
+        assert!(fleet.request_publication.lock().unwrap().is_empty());
     }
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub trait CoreFleetExt {
-    fn announce_room_for_test(&self, id: &str, generation: u64);
-    fn attach_announced_executor(
-        &self,
-        sender: tokio::sync::mpsc::UnboundedSender<
-            cairn_common::executor_protocol::ExecutorMessage,
-        >,
-    ) -> u64;
-    fn attach_reported_remote_for_test(
-        &self,
-        id: &str,
-        project: &str,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>;
-    fn attach_reported_remote_on_os_for_test(
-        &self,
-        id: &str,
-        project: &str,
-        os: &str,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<cairn_common::executor_protocol::ExecutorMessage>;
-    fn announce_room_with_memory_for_test(
-        &self,
-        id: &str,
-        generation: u64,
-        memory: Option<(u64, u64)>,
-    );
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl CoreFleetExt for Fleet {
-    fn announce_room_for_test(&self, id: &str, generation: u64) {
+impl Fleet {
+    pub fn announce_room_for_test(&self, id: &str, generation: u64) {
         self.announce_room_with_memory_for_test(id, generation, None);
     }
 
-    fn attach_announced_executor(
+    pub fn attach_announced_executor(
         &self,
         sender: tokio::sync::mpsc::UnboundedSender<
             cairn_common::executor_protocol::ExecutorMessage,
@@ -544,7 +998,7 @@ impl CoreFleetExt for Fleet {
         generation
     }
 
-    fn attach_reported_remote_for_test(
+    pub fn attach_reported_remote_for_test(
         &self,
         id: &str,
         project: &str,
@@ -553,7 +1007,7 @@ impl CoreFleetExt for Fleet {
         self.attach_reported_remote_on_os_for_test(id, project, std::env::consts::OS)
     }
 
-    fn attach_reported_remote_on_os_for_test(
+    pub fn attach_reported_remote_on_os_for_test(
         &self,
         id: &str,
         project: &str,
@@ -616,7 +1070,7 @@ impl CoreFleetExt for Fleet {
         receiver
     }
 
-    fn announce_room_with_memory_for_test(
+    pub fn announce_room_with_memory_for_test(
         &self,
         id: &str,
         generation: u64,
@@ -681,16 +1135,14 @@ mod tests;
 mod loop_regressions;
 
 #[cfg(test)]
+mod dispatcher_properties;
+
+#[cfg(test)]
 mod handoff_tests;
 
 #[cfg(any(test, feature = "test-utils"))]
-pub trait CoreFleetExt2 {
-    fn execution_meta_for_test(&self) -> cairn_common::executor_protocol::CellExecutionMeta;
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl CoreFleetExt2 for Fleet {
-    fn execution_meta_for_test(&self) -> cairn_common::executor_protocol::CellExecutionMeta {
+impl Fleet {
+    pub fn execution_meta_for_test(&self) -> cairn_common::executor_protocol::CellExecutionMeta {
         cairn_common::executor_protocol::CellExecutionMeta {
             stop: None,
             ..resource_profiles::oom_killed_for_test(0, None, 0, 1)
@@ -702,67 +1154,83 @@ impl CoreFleetExt2 for Fleet {
 use cairn_fleet::residency_store::PredictedJobHome;
 
 #[cfg(test)]
+use cairn_fleet::execution_lifetime::LinkBoundResponse;
+
+#[cfg(test)]
+use cairn_fleet::execution_lifetime::RESIDENCY_RESPONSE_FLOOR_MS;
+
+#[cfg(test)]
 use cairn_fleet::placement_record::RECENT_PLACEMENT_DECISIONS;
 
 use cairn_fleet::placement_dispatch::Placement;
 
 use cairn_fleet::preparation::ActivePlacementPolicy;
 
-#[cfg(any(test, feature = "test-utils"))]
-pub use assignments::AssignmentsFleetExt;
-pub(crate) use assignments::AssignmentsFleetInternal;
-#[cfg(test)]
-pub(crate) use assignments::AssignmentsFleetInternal2;
-#[cfg(test)]
-pub(crate) use check_adoptions::CheckAdoptionsFleetInternal;
-pub use colocated::ColocatedFleetExt;
-pub use dispatch::DispatchFleetExt;
-pub(crate) use dispatch::DispatchFleetInternal;
-pub use drain_projection::DrainProjectionFleetExt;
-pub(crate) use drain_projection::DrainProjectionFleetInternal;
-#[cfg(test)]
-pub(crate) use executor_hosts::ExecutorHostsFleetInternal;
-pub use health::HealthFleetExt;
-pub use health::HealthFleetExt2;
-#[cfg(test)]
-pub(crate) use health::HealthFleetInternal;
-pub(crate) use health::HealthFleetInternal2;
-pub use leases::LeasesFleetExt;
-pub use leases::LeasesFleetExt2;
-pub use leases::LeasesFleetExt3;
-#[cfg(test)]
-pub(crate) use leases::LeasesFleetInternal;
-#[cfg(test)]
-pub(crate) use leases::LeasesFleetInternal2;
-#[cfg(test)]
-pub(crate) use leases::LeasesFleetInternal3;
-pub use listener::ListenerFleetExt;
-pub(crate) use management::ManagementFleetInternal;
-pub(crate) use merge_queue_readiness::MergeQueueReadinessFleetInternal;
-#[cfg(test)]
-pub(crate) use merge_queue_readiness::MergeQueueReadinessFleetInternal2;
-pub use models::ModelsFleetExt;
-pub(crate) use models::ModelsFleetInternal;
-pub use operator_act::OperatorActFleetExt;
-pub(crate) use operator_act::OperatorActFleetInternal;
-pub use publishers::PublishersFleetExt;
-pub(crate) use publishers::PublishersFleetInternal;
-pub(crate) use purpose::PurposeFleetInternal2;
-#[cfg(any(test, feature = "test-utils"))]
-pub use queue_testing::QueueTestingFleetExt;
-pub use relay_authority::RelayAuthorityFleetExt;
-pub(crate) use relay_authority::RelayAuthorityFleetInternal;
-pub(crate) use requirements::RequirementsFleetInternal;
-pub use residency_routes::ResidencyRoutesFleetExt;
-pub(crate) use residency_routes::ResidencyRoutesFleetInternal;
-pub(crate) use residency_routes::ResidencyRoutesFleetInternal2;
-pub use selection::SelectionFleetExt;
-pub(crate) use selection::SelectionFleetInternal;
-#[cfg(any(test, feature = "test-utils"))]
-pub use testing::TestingFleetExt;
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) use testing::TestingFleetInternal;
-#[cfg(any(test, feature = "test-utils"))]
-pub(crate) use testing::TestingFleetInternal2;
-#[cfg(test)]
-pub(crate) use tests::TestsFleetInternal;
+struct PendingExactScratchProbe {
+    executor_id: String,
+    generation: u64,
+    scratch_id: String,
+    waiter: oneshot::Sender<Result<Vec<String>, String>>,
+}
+
+impl Fleet {
+    pub(crate) async fn probe_exact_scratch(
+        &self,
+        executor_id: &str,
+        device_id: &str,
+        scratch_id: &str,
+    ) -> Result<Vec<String>, String> {
+        let (generation, sender) = {
+            let connections = self.lock_connections();
+            let entry = connections
+                .get(executor_id)
+                .ok_or("reconnect the executor and file again")?;
+            if entry.identity.device_id != device_id {
+                return Err(
+                    "the executor changed devices; resolve its identity and file again".into(),
+                );
+            }
+            (entry.generation, entry.sender.clone())
+        };
+        let correlation_id = uuid::Uuid::new_v4().to_string();
+        let (waiter, rx) = oneshot::channel();
+        self.pending_exact_scratch
+            .lock()
+            .unwrap()
+            .retain(|_, probe| !probe.waiter.is_closed());
+        self.pending_exact_scratch.lock().unwrap().insert(
+            correlation_id.clone(),
+            PendingExactScratchProbe {
+                executor_id: executor_id.into(),
+                generation,
+                scratch_id: scratch_id.into(),
+                waiter,
+            },
+        );
+        let sent = sender.send(ExecutorMessage::ExactScratchProbe {
+            correlation_id: correlation_id.clone(),
+            executor_id: executor_id.into(),
+            generation,
+            scratch_id: scratch_id.into(),
+        });
+        let result = if sent.is_ok() {
+            // WHY: the executor compares the scratch with its synced head, which reads every file
+            // changed since its last snapshot.
+            tokio::time::timeout(std::time::Duration::from_secs(30), rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    "the executor did not answer; check its connection and file again".to_string()
+                })
+                .and_then(|result| result)
+        } else {
+            Err("the executor disconnected; reconnect it and file again".into())
+        };
+        self.pending_exact_scratch
+            .lock()
+            .unwrap()
+            .remove(&correlation_id);
+        result
+    }
+}

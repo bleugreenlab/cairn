@@ -1,4 +1,3 @@
-use cairn_core::internal::fleet::ModelsFleetExt as _;
 use serde::Serialize;
 
 use cairn_common::executor_protocol::{

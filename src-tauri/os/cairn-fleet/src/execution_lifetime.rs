@@ -248,13 +248,13 @@ pub struct RunBatchHolds {
 
 // WHY: The next runner adopts the batch's result through its durable row. Take the hold
 // before writing that row, so no stop can land between a committed row and its hold.
-pub struct RunBatchHold<H> {
-    fleet: Arc<FleetRuntime<H>>,
+pub struct RunBatchHold<const START_OPEN: bool, H> {
+    fleet: Arc<FleetRuntime<START_OPEN, H>>,
     request_id: String,
     released: bool,
 }
 
-impl<H> RunBatchHold<H> {
+impl<const START_OPEN: bool, H> RunBatchHold<START_OPEN, H> {
     pub fn withdraw_unrecorded(mut self) {
         self.released = true;
         let kept = {
@@ -293,7 +293,7 @@ fn release_count(counts: &mut HashMap<String, usize>, request_id: &str) {
     }
 }
 
-impl<H> Drop for RunBatchHold<H> {
+impl<const START_OPEN: bool, H> Drop for RunBatchHold<START_OPEN, H> {
     fn drop(&mut self) {
         if self.released || self.fleet.runner_stop.at().is_some() {
             return;
@@ -305,8 +305,8 @@ impl<H> Drop for RunBatchHold<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
-    pub fn hold_run_batch(self: &Arc<Self>, request_id: &str) -> RunBatchHold<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn hold_run_batch(self: &Arc<Self>, request_id: &str) -> RunBatchHold<START_OPEN, H> {
         *self
             .run_batch_holds
             .lock()
@@ -372,7 +372,7 @@ pub struct WitnessedAccount<'a> {
     pub snapshot: &'a FleetSnapshot,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn claimed_attempt_account(
         &self,
         key: &RequestIdentity,
@@ -614,19 +614,7 @@ pub fn residency_core_failure(
     }
 }
 
-impl<H: Send + 'static> FleetRuntime<H> {
-    pub fn abandon_held_executions(self: &Arc<Self>, executor_id: &str, diagnostic: &str) {
-        self.unreconciled_executions
-            .lock()
-            .unwrap()
-            .remove(executor_id);
-        self.queue
-            .fail_claims_for(executor_id, diagnostic, unix_time_ms());
-        self.settle_purpose_debts_for_lost_machine(executor_id, diagnostic);
-    }
-}
-
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn hold_executions_across_link_gap(
         &self,
         executor_id: &str,
@@ -1076,7 +1064,7 @@ pub enum ResidencyGrantAnswer {
     Rebound { generation: u64 },
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn select_materialization_read_candidate(
         &self,
         run_id: &str,
@@ -1479,8 +1467,8 @@ pub fn selected_link_dispatch_error(
         )
     })
 }
-pub struct ResidencyDispatchGuard<'a, H> {
-    pub pool: &'a FleetRuntime<H>,
+pub struct ResidencyDispatchGuard<'a, const START_OPEN: bool, H> {
+    pub pool: &'a FleetRuntime<START_OPEN, H>,
     pub correlation_id: String,
     pub route: Option<ResidencyRoute>,
     pub authority: Option<(
@@ -1491,7 +1479,7 @@ pub struct ResidencyDispatchGuard<'a, H> {
         u64,
     )>,
 }
-impl<H> Drop for ResidencyDispatchGuard<'_, H> {
+impl<const START_OPEN: bool, H> Drop for ResidencyDispatchGuard<'_, START_OPEN, H> {
     fn drop(&mut self) {
         self.pool
             .pending_residency
@@ -1516,7 +1504,7 @@ pub struct PreparedResidencyDispatch {
     pub object_plane: Option<Arc<cairn_core_base::object_plane::ObjectPlaneState>>,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub async fn await_link_bound_response<T>(
         &self,
         mut rx: oneshot::Receiver<T>,
@@ -1933,17 +1921,17 @@ pub struct AcquisitionDispatch<'a> {
     pub needs_objects: bool,
 }
 
-pub struct GrantedAcquisition<'a, H> {
-    pub guard: ResidencyDispatchGuard<'a, H>,
+pub struct GrantedAcquisition<'a, const START_OPEN: bool, H> {
+    pub guard: ResidencyDispatchGuard<'a, START_OPEN, H>,
     pub receiver: oneshot::Receiver<ResidencyResult>,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn dispatch_acquisition(
         &self,
         orch: &dyn ResidencyHost,
         input: AcquisitionDispatch<'_>,
-    ) -> Result<Option<GrantedAcquisition<'_, H>>, Box<ResidencyResult>> {
+    ) -> Result<Option<GrantedAcquisition<'_, START_OPEN, H>>, Box<ResidencyResult>> {
         let AcquisitionDispatch {
             selected,
             placement,
@@ -2049,7 +2037,7 @@ impl<H> FleetRuntime<H> {
     pub fn redispatch_rebound_acquisition(
         &self,
         (orch, request): (&dyn ResidencyHost, &CellRequest),
-        dispatch: &mut ResidencyDispatchGuard<'_, H>,
+        dispatch: &mut ResidencyDispatchGuard<'_, START_OPEN, H>,
         entry_id: &str,
         (executor_id, generation): (&str, u64),
         acquisition: &ResidencyAcquireRequest,
@@ -2123,11 +2111,11 @@ pub enum AcquisitionAnswer {
     },
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub async fn settle_acquisition(
         &self,
         host: &dyn ResidencyHost,
-        mut granted: GrantedAcquisition<'_, H>,
+        mut granted: GrantedAcquisition<'_, START_OPEN, H>,
         input: AcquisitionSettlement<'_>,
         entry_rx: &mut oneshot::Receiver<CellOutcome>,
     ) -> AcquisitionAnswer {
@@ -2244,7 +2232,7 @@ pub enum CellStanding {
     },
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn claimed_executor_of(&self, request_id: &str) -> Option<String> {
         let (attempt_id, _, _) = self.queue.attempt_binding_of(request_id)?;
         self.queue
@@ -2403,7 +2391,7 @@ pub enum RequestReport {
     Gone { inventoried: bool },
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn request_report(&self, request_id: &str, holder: Option<&str>) -> RequestReport {
         let restoring = self.link_restoration() == crate::placement::LinkRestoration::Restoring;
         let away: Vec<(String, String)> = self
@@ -2562,8 +2550,8 @@ pub trait WithdrawalHost: Send + Sync {
         stopped_at: Option<u64>,
     ) -> bool;
 }
-pub struct EntryDropGuard<'a, H> {
-    pub runtime: &'a FleetRuntime<H>,
+pub struct EntryDropGuard<'a, const START_OPEN: bool, H> {
+    pub runtime: &'a FleetRuntime<START_OPEN, H>,
     pub host: &'a dyn WithdrawalHost,
     pub request_id: String,
     pub attempt_id: String,
@@ -2582,13 +2570,13 @@ pub fn withdraw_claim(selected: &SelectedExecutor, entry_id: &str) {
     });
 }
 
-impl<H> EntryDropGuard<'_, H> {
+impl<const START_OPEN: bool, H> EntryDropGuard<'_, START_OPEN, H> {
     pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
 
-impl<H> Drop for EntryDropGuard<'_, H> {
+impl<const START_OPEN: bool, H> Drop for EntryDropGuard<'_, START_OPEN, H> {
     fn drop(&mut self) {
         // WHY: a residency acquisition retries unplaced under one deterministic
         // request id, so forgetting on every drop restates every rejection on
@@ -2655,7 +2643,7 @@ impl<H> Drop for EntryDropGuard<'_, H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn withdrawal_phase(&self, identity: &RequestIdentity, granted_to: Option<&str>) -> String {
         let state = self
             .queue
@@ -2682,7 +2670,7 @@ pub fn describe_runner_stop(stopped_at_unix_ms: u64) -> String {
         .unwrap_or_else(|| format!("unix ms {stopped_at_unix_ms}"))
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn handle_execution_response(
         &self,
         executor_id: &str,
@@ -3045,10 +3033,21 @@ pub fn outcome_matches(outcome: &CellOutcome, request_id: &str, attempt_id: &str
     }
 }
 
-impl<H: Send + 'static> FleetRuntime<H> {
-    fn receive_execution_result(
-        self: &Arc<Self>,
-        scrub_outcome: impl Fn(&mut CellOutcome),
+pub trait ResultDurability: Send + Sync {
+    fn is_operator_result(&self, key: &RequestIdentity, executor_id: &str) -> bool;
+    fn hold_operator_result(&self, key: &RequestIdentity, executor_id: &str, outcome: &CellOutcome);
+    fn is_direct_result(&self, key: &RequestIdentity, executor_id: &str) -> bool;
+    fn receive_direct_result(&self, key: &RequestIdentity, executor_id: &str);
+    fn is_check_adoption(&self, key: &RequestIdentity, executor_id: &str) -> bool;
+    fn hold_check_result(&self, result: UnboundResult);
+    fn acknowledge_bound(&self, executor_id: &str, key: &RequestIdentity);
+    fn scrub_outcome(&self, outcome: &mut CellOutcome);
+}
+
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn receive_execution_result(
+        &self,
+        host: &dyn ResultDurability,
         executor_id: &str,
         generation: u64,
         request_id: String,
@@ -3059,8 +3058,8 @@ impl<H: Send + 'static> FleetRuntime<H> {
             return false;
         }
         let key = (request_id, attempt_id);
-        if self.operator_act_executor(&key).as_deref() == Some(executor_id) {
-            scrub_outcome(&mut outcome);
+        if host.is_operator_result(&key, executor_id) {
+            host.scrub_outcome(&mut outcome);
             if let CellOutcome::Completed { metadata, .. } = &mut outcome {
                 let connections = self.connections.lock();
                 let Some(connection) = connections.get(executor_id) else {
@@ -3071,28 +3070,23 @@ impl<H: Send + 'static> FleetRuntime<H> {
                 metadata.executor_connection_generation = connection.generation;
                 metadata.executor_protocol_version = self.queue.placed_protocol_of(&key);
             }
-            self.hold_operator_act_result(&key, executor_id, &outcome);
+            host.hold_operator_result(&key, executor_id, &outcome);
             if self.queue.binding_of(&key).is_none() {
                 return false;
             }
         }
         if self.queue.binding_of(&key).is_none()
-            && self.is_direct_check_result(&key, executor_id)
+            && host.is_direct_result(&key, executor_id)
             && self
                 .link_generation(executor_id)
                 .is_some_and(|current| current >= generation)
         {
-            self.receive_direct_check_result(&key, executor_id);
+            host.receive_direct_result(&key, executor_id);
             return false;
         }
-        if self.adoption_owner(&key).is_some()
-            && self
-                .check_claim(&key)
-                .is_some_and(|claim| claim.executor_id == executor_id)
-            && self.queue.binding_of(&key).is_none()
-        {
-            scrub_outcome(&mut outcome);
-            self.hold_check_adoption(UnboundResult {
+        if host.is_check_adoption(&key, executor_id) && self.queue.binding_of(&key).is_none() {
+            host.scrub_outcome(&mut outcome);
+            host.hold_check_result(UnboundResult {
                 executor_id: executor_id.to_owned(),
                 machine: self.executor_name_for_text(executor_id),
                 request_id: key.0,
@@ -3120,7 +3114,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
                     key.0,
                     key.1,
                 );
-                scrub_outcome(&mut outcome);
+                host.scrub_outcome(&mut outcome);
                 let machine = self.executor_name_for_text(executor_id);
                 self.offer_unbound_result(UnboundResult {
                     executor_id: executor_id.to_string(),
@@ -3140,7 +3134,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             );
         }
         let _ = self.settle_runner_contexts_for_request(&key.0, &key.1);
-        scrub_outcome(&mut outcome);
+        host.scrub_outcome(&mut outcome);
         if let CellOutcome::Completed { metadata, .. } = &mut outcome {
             let canonical = self
                 .connections
@@ -3167,9 +3161,9 @@ impl<H: Send + 'static> FleetRuntime<H> {
             metadata.executor_protocol_version = self.queue.placed_protocol_of(&key);
         }
         self.shared_attempt_ended(&key, executor_id, bound_generation);
-        let direct = self.is_direct_check_result(&key, executor_id);
+        let direct = host.is_direct_result(&key, executor_id);
         if direct {
-            self.receive_direct_check_result(&key, executor_id);
+            host.receive_direct_result(&key, executor_id);
         }
         self.queue.settle(
             &key,
@@ -3179,7 +3173,7 @@ impl<H: Send + 'static> FleetRuntime<H> {
             unix_time_ms(),
         );
         if !direct {
-            self.acknowledge_settled_result(executor_id, &key);
+            host.acknowledge_bound(executor_id, &key);
         }
         false
     }
@@ -3195,7 +3189,7 @@ pub(crate) struct UnboundResults {
     pending: Vec<UnboundResult>,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn install_unbound_result_sink(
         &self,
         sink: tokio::sync::mpsc::UnboundedSender<UnboundResult>,
@@ -3249,32 +3243,32 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
-    fn durable_waiting_request_ids(&self, executor_id: &str) -> Vec<String> {
-        let mut ids = self.operator_act_request_ids(executor_id);
-        ids.extend(
-            self.check_claims_for_machine(executor_id)
-                .into_iter()
-                .map(|(key, _)| key.0),
-        );
-        ids
-    }
-
-    pub fn waiting_request_ids(&self, executor_id: &str, generation: u64) -> Vec<String> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn waiting_request_ids(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        durable_ids: impl FnOnce() -> Vec<String>,
+    ) -> Vec<String> {
         // WHY: Release the placing lock before taking the queue lock.
         let reserved = self.reserved_on_link(executor_id, generation);
         let mut ids = self
             .queue
             .waiting_request_ids(executor_id, generation, &reserved);
         ids.extend(self.adopting.lock().unwrap().iter().cloned());
-        ids.extend(self.durable_waiting_request_ids(executor_id));
+        ids.extend(durable_ids());
         ids.sort();
         ids.dedup();
         ids
     }
 
-    pub fn report_waiting_requests(&self, executor_id: &str, generation: u64) {
-        let request_ids = self.waiting_request_ids(executor_id, generation);
+    pub fn report_waiting_requests(
+        &self,
+        executor_id: &str,
+        generation: u64,
+        durable_ids: impl FnOnce() -> Vec<String>,
+    ) {
+        let request_ids = self.waiting_request_ids(executor_id, generation, durable_ids);
         let _ = self.send_to(
             executor_id,
             generation,
@@ -3286,7 +3280,7 @@ impl<H> FleetRuntime<H> {
         );
     }
 
-    pub(crate) fn send_result_ack_frame(
+    pub fn send_result_ack(
         &self,
         executor_id: &str,
         request_id: &str,
@@ -3319,10 +3313,11 @@ pub struct LeaderPreparation {
     pub last_progress_unix_ms: u64,
 }
 
-impl<H> FleetRuntime<H> {
-    pub(crate) fn request_dispatch_state(
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub fn request_dispatch_state(
         &self,
         identity: &RequestIdentity,
+        precedence: impl FnOnce() -> queue::CadencePrecedence,
     ) -> Option<(CheckDispatchPhase, Option<String>)> {
         let queued = self.queue.with_entry_by_identity(identity, |entry| {
             (
@@ -3374,9 +3369,7 @@ impl<H> FleetRuntime<H> {
                 let now = unix_time_ms();
                 let placement =
                     self.placement_account(&entry_id, &raw_declines, state.executor_id(), now);
-                let takes_room_on = self.room_taken_first_on(identity, now, || {
-                    self.purposes.lock().unwrap().main_cadence_holders()
-                });
+                let takes_room_on = self.room_taken_first_on(identity, now, precedence);
                 let turn = (!takes_room_on.is_empty())
                     .then(|| crate::eligibility::describe_room_taken_first(&takes_room_on));
                 let mut declines: Vec<_> = raw_declines
@@ -3422,7 +3415,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn leader_substrate_hold(
         &self,
         leader: &RequestIdentity,
@@ -3535,14 +3528,15 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub async fn await_claimed_result(
         &self,
         key: &RequestIdentity,
         granted_at_unix_ms: u64,
+        durable_operator_act: bool,
         mut rx: oneshot::Receiver<CellOutcome>,
     ) -> ClaimedWait {
-        if self.owns_operator_act(key) {
+        if durable_operator_act {
             return match rx.await {
                 Ok(outcome) => ClaimedWait::Answered(Box::new(outcome)),
                 Err(_) => ClaimedWait::ChannelClosed,
@@ -3629,7 +3623,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub async fn retired_or_stopped(&self, key: &RequestIdentity, stop: Option<&PlacementStop>) {
         tokio::select! {
             () = self.retired(key) => {}
@@ -3669,7 +3663,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     fn command_enqueue_refusal(
         &self,
         key: &RequestIdentity,
@@ -3725,7 +3719,7 @@ pub struct PreflightedCommand {
     pub message: ExecutorMessage,
 }
 
-impl<H> EntryDropGuard<'_, H> {
+impl<const START_OPEN: bool, H> EntryDropGuard<'_, START_OPEN, H> {
     pub fn preflight_command(
         &mut self,
         key: &RequestIdentity,
@@ -3815,18 +3809,19 @@ pub struct CommandWaitOutcome {
     pub abandoned_grant: Option<String>,
 }
 
-impl<H> EntryDropGuard<'_, H> {
+impl<const START_OPEN: bool, H> EntryDropGuard<'_, START_OPEN, H> {
     pub async fn wait_for_command_result(
         &mut self,
         key: &RequestIdentity,
         granted_at_unix_ms: u64,
         rx: oneshot::Receiver<CellOutcome>,
         placement: &mut CellPlacement,
+        durable_operator_act: impl FnOnce() -> bool,
         binding: Option<&dyn crate::host::GrantBinding>,
     ) -> CommandWaitOutcome {
         let waited = tokio::select! {
             biased;
-            waited = async { self.runtime.await_claimed_result(key, granted_at_unix_ms, rx).await } => Ok(waited),
+            waited = async { self.runtime.await_claimed_result(key, granted_at_unix_ms, durable_operator_act(), rx).await } => Ok(waited),
             stopped_at = self.runtime.runner_stop.stopped() => Err(stopped_at),
         };
         // WHY: A reconnect can carry a claim to a later link generation before it answers.
@@ -3923,7 +3918,7 @@ pub struct CommandSettlement<'a> {
     pub stated_admission: Option<&'a crate::resource_profiles::StatedBatchAdmission>,
 }
 
-impl<H> EntryDropGuard<'_, H> {
+impl<const START_OPEN: bool, H> EntryDropGuard<'_, START_OPEN, H> {
     pub async fn finish_command(
         &mut self,
         settlement: CommandSettlement<'_>,
@@ -4009,7 +4004,7 @@ pub struct CompletionObservation<'a> {
     pub batch_items_share_the_machine: bool,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     async fn learn_command_completion(
         &self,
         input: CompletionObservation<'_>,
@@ -4295,13 +4290,13 @@ use crate::placement_dispatch::{
 };
 use crate::preparation::{takes_build_service_env, with_cell_client_env};
 
-pub struct ClaimedCommand<'a, H> {
+pub struct ClaimedCommand<'a, const START_OPEN: bool, H> {
     pub selected: SelectedExecutor,
     pub request: cairn_common::executor_protocol::CellRequest,
     pub batch: Option<cairn_common::executor_protocol::ProcessBatch>,
     pub profile_context: crate::resource_profiles::ProfileContext,
     pub claimed_above_ceiling: Option<AboveMemoryCeiling>,
-    pub shared_grant: PendingSharedGrant<'a, H>,
+    pub shared_grant: PendingSharedGrant<'a, START_OPEN, H>,
 }
 
 fn command_offer_repository(
@@ -4359,7 +4354,7 @@ struct CommandAttempt<'a, J> {
     join_host: &'a J,
 }
 
-impl<'a, H> EntryDropGuard<'a, H> {
+impl<'a, const START_OPEN: bool, H> EntryDropGuard<'a, START_OPEN, H> {
     async fn claim_command(
         &mut self,
         attempt: &CommandAttempt<'_, impl PlacementJoinHost>,
@@ -4368,7 +4363,7 @@ impl<'a, H> EntryDropGuard<'a, H> {
         plan: &Arc<crate::reservation_plan::ReservationPlan>,
         cell_client_env: &[(String, String)],
         observer: &impl PlacementOfferObserver,
-    ) -> Result<ClaimedCommand<'a, H>, Box<ExecutedRequest>> {
+    ) -> Result<ClaimedCommand<'a, START_OPEN, H>, Box<ExecutedRequest>> {
         let &CommandAttempt {
             key,
             stop,
@@ -4642,7 +4637,7 @@ pub struct GrantMarker {
 pub const GRANT_MARK_BUDGET: Duration = Duration::from_secs(5);
 pub const STOPPING_MARK_FENCE: Duration = Duration::from_secs(1);
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub async fn take_back_operator_grant<F>(
         &self,
         host: &dyn crate::host::FleetHost,
@@ -4683,7 +4678,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<'a, H> EntryDropGuard<'a, H> {
+impl<'a, const START_OPEN: bool, H> EntryDropGuard<'a, START_OPEN, H> {
     // WHY: Record before sending so an unmarked durable operator attempt can be carried safely.
     async fn record_command_grant(
         &mut self,
@@ -4692,8 +4687,14 @@ impl<'a, H> EntryDropGuard<'a, H> {
         request: &CellRequest,
         selected: &SelectedExecutor,
         observer: &impl CommandExecutionObserver,
-        shared_grant: PendingSharedGrant<'a, H>,
-    ) -> Result<(PendingSharedGrant<'a, H>, Option<(GrantMarker, i64)>), Box<ExecutedRequest>> {
+        shared_grant: PendingSharedGrant<'a, START_OPEN, H>,
+    ) -> Result<
+        (
+            PendingSharedGrant<'a, START_OPEN, H>,
+            Option<(GrantMarker, i64)>,
+        ),
+        Box<ExecutedRequest>,
+    > {
         let &CommandAttempt {
             key,
             stop,
@@ -4823,7 +4824,7 @@ pub trait CommandGrantObserver: Sync {
     ) -> futures_util::future::BoxFuture<'a, ()>;
 }
 
-pub struct CommandGrantDelivery<'a, 'runtime, H> {
+pub struct CommandGrantDelivery<'a, 'runtime, const START_OPEN: bool, H> {
     pub key: &'a RequestIdentity,
     pub db: &'a cairn_core_base::storage::LocalDb,
     pub object_plane: &'a Arc<cairn_core_base::object_plane::ObjectPlaneState>,
@@ -4835,15 +4836,15 @@ pub struct CommandGrantDelivery<'a, 'runtime, H> {
     pub stop: Option<&'a PlacementStop>,
     pub binding: Option<&'a dyn crate::host::GrantBinding>,
     pub grant_mark: Option<(GrantMarker, i64)>,
-    pub shared_grant: PendingSharedGrant<'runtime, H>,
+    pub shared_grant: PendingSharedGrant<'runtime, START_OPEN, H>,
 }
 
-impl<'runtime, H> EntryDropGuard<'runtime, H> {
+impl<'runtime, const START_OPEN: bool, H> EntryDropGuard<'runtime, START_OPEN, H> {
     async fn deliver_command_grant(
         &mut self,
         orch: &dyn crate::host::FleetHost,
         observer: &dyn CommandGrantObserver,
-        delivery: CommandGrantDelivery<'_, 'runtime, H>,
+        delivery: CommandGrantDelivery<'_, 'runtime, START_OPEN, H>,
     ) -> Result<CellPlacement, Box<ExecutedRequest>> {
         let CommandGrantDelivery {
             key,
@@ -4968,17 +4969,18 @@ pub trait CommandExecutionObserver: CommandGrantObserver + WithdrawalHost {
     fn operator_grant_record(&self, key: &RequestIdentity) -> Option<GrantRecord>;
     fn grant_mark_gate(&self) -> Option<Arc<tokio::sync::Semaphore>>;
     fn operator_act_granted(&self, key: &RequestIdentity, generation: u64);
+    fn owns_operator_act(&self, key: &RequestIdentity) -> bool;
     fn retire_attempt_publication(&self, request_id: &str, attempt_id: &str);
     fn left_running_attempt(&self, key: &RequestIdentity) -> Option<LeftRunningAttempt>;
 }
 
-struct CommandPlacementGuard<'a, H> {
-    runtime: &'a FleetRuntime<H>,
+struct CommandPlacementGuard<'a, const START_OPEN: bool, H> {
+    runtime: &'a FleetRuntime<START_OPEN, H>,
     entry_id: &'a str,
     host: &'a dyn PlacementJoinHost,
 }
 
-impl<H> Drop for CommandPlacementGuard<'_, H> {
+impl<const START_OPEN: bool, H> Drop for CommandPlacementGuard<'_, START_OPEN, H> {
     fn drop(&mut self) {
         self.runtime
             .leave_dispatcher(self.entry_id, |rooms| self.host.room_refused(rooms));
@@ -4991,8 +4993,8 @@ pub struct PreparedCommand {
     pub preparation: crate::preparation::PreparedExecution,
 }
 
-impl<H> FleetRuntime<H> {
-    async fn execute_entry(
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
+    pub async fn execute_entry(
         &self,
         orch: &dyn crate::host::FleetHost,
         command: PreparedCommand,
@@ -5188,9 +5190,16 @@ impl<H> FleetRuntime<H> {
             ended_by_runner,
             abandoned_grant,
         } = guard
-            .wait_for_command_result(&key, granted_at_unix_ms, rx, &mut placement, binding)
+            .wait_for_command_result(
+                &key,
+                granted_at_unix_ms,
+                rx,
+                &mut placement,
+                || observer.owns_operator_act(&key),
+                binding,
+            )
             .await;
-        if abandoned_grant.is_some() && !self.owns_operator_act(&key) {
+        if abandoned_grant.is_some() && !observer.owns_operator_act(&key) {
             observer.retire_attempt_publication(&key.0, &key.1);
             revoke_command_objects(&object_plane, &selected, &key, placement.generation);
         }
@@ -5233,892 +5242,5 @@ impl<H> FleetRuntime<H> {
                 || observer.left_running_attempt(&key),
             )
             .await
-    }
-}
-
-impl<H> FleetRuntime<H> {
-    pub async fn release_workspace_residencies(
-        &self,
-        host: &dyn ResidencyHost,
-        executor_id: &str,
-        generation: u64,
-    ) -> bool {
-        use cairn_common::executor_protocol::{ResidencyFence, ResidencyOperation};
-
-        let (selected, fences) = {
-            let connections = self.connections.lock();
-            let Some(entry) = connections
-                .get(executor_id)
-                .filter(|entry| entry.generation == generation)
-            else {
-                return false;
-            };
-            let fences: Vec<_> = entry
-                .occupancy()
-                .cells
-                .iter()
-                .filter_map(|cell| {
-                    let residency = cell.residency.as_ref()?;
-                    Some(ResidencyFence {
-                        holder: residency.holder.clone(),
-                        incarnation_id: residency.incarnation_id.clone(),
-                        cell_epoch: cell.cell_epoch,
-                    })
-                })
-                .collect();
-            (selected_executor(entry), fences)
-        };
-        let releases = fences.into_iter().map(|fence| {
-            self.dispatch_prepared_residency(
-                host,
-                PreparedResidencyDispatch {
-                    selected: selected.clone(),
-                    executor_config: ResidencyRuntimeConfig::NotRequired,
-                    operation: ResidencyOperation::Release { fence },
-                    admission_request: None,
-                    object_request: None,
-                    object_plane: None,
-                },
-            )
-        });
-        futures_util::future::join_all(releases)
-            .await
-            .into_iter()
-            .all(|result| {
-                matches!(
-                    result,
-                    ResidencyResult::Released { .. }
-                        | ResidencyResult::Failed {
-                            kind: ResidencyFailureKind::NotFound,
-                            ..
-                        }
-                )
-            })
-    }
-}
-
-#[cfg(test)]
-mod materialization_selection_tests {
-    use super::*;
-    use crate::testing::{dev_instance_request, fleet_entry_at, materialization_read_cell};
-    use cairn_common::executor_protocol::ResidencyFence;
-
-    fn connection() -> crate::connection::ExecutorConnectionState {
-        fleet_entry_at("executor", "macos", 0, &[], 1_000_000_000).1
-    }
-
-    #[test]
-    fn materialization_read_selection_is_stable_across_snapshot_order() {
-        let repository = dev_instance_request("identity").repository.identity();
-        let select = |reverse: bool| {
-            let pool = FleetRuntime::<()>::default().open_admission_for_test();
-            let mut connection = connection();
-            Arc::make_mut(&mut connection.snapshot).cells = vec![
-                materialization_read_cell("cell-b", "job"),
-                materialization_read_cell("cell-a", "job"),
-            ];
-            if reverse {
-                Arc::make_mut(&mut connection.snapshot).cells.reverse();
-            }
-            pool.connections
-                .lock()
-                .insert("executor".into(), connection);
-            pool.select_materialization_read_candidate("run", "job", "p", &repository, "base")
-                .unwrap()
-                .cell_id
-        };
-        assert_eq!(select(false), "cell-a");
-        assert_eq!(select(true), "cell-a");
-    }
-
-    #[test]
-    fn materialization_read_selection_rejects_owner_mismatch() {
-        let pool = FleetRuntime::<()>::default().open_admission_for_test();
-        let mut connection = connection();
-        Arc::make_mut(&mut connection.snapshot).cells =
-            vec![materialization_read_cell("cell", "different-job")];
-        let repository = dev_instance_request("identity").repository.identity();
-        pool.connections
-            .lock()
-            .insert("executor".into(), connection);
-        assert!(matches!(
-            pool.select_materialization_read_candidate("run", "job", "p", &repository, "base"),
-            Err(MaterializationReadFailureKind::NoActiveMaterializationLease)
-        ));
-    }
-
-    fn same_id_cell_in_other_project(
-        held_by: Option<&str>,
-    ) -> cairn_common::executor_protocol::PersistentCellState {
-        let mut cell = materialization_read_cell("slot-1", held_by.unwrap_or("idle"));
-        cell.project_id = "other".into();
-        match held_by {
-            Some(_) => {
-                cell.residency.as_mut().unwrap().incarnation_id = "incarnation-other".into();
-            }
-            None => {
-                cell.lifecycle = cairn_common::executor_protocol::PersistentCellLifecycle::Idle;
-                cell.residency = None;
-            }
-        }
-        cell
-    }
-
-    fn select_with_colliding_cell(
-        colliding: cairn_common::executor_protocol::PersistentCellState,
-    ) -> Result<MaterializationReadCandidate, MaterializationReadFailureKind> {
-        let repository = dev_instance_request("identity").repository.identity();
-        let pool = FleetRuntime::<()>::default().open_admission_for_test();
-        let mut connection = connection();
-        Arc::make_mut(&mut connection.snapshot).cells =
-            vec![colliding, materialization_read_cell("slot-1", "job")];
-        pool.connections
-            .lock()
-            .insert("executor".into(), connection);
-        pool.select_materialization_read_candidate("run", "job", "p", &repository, "base")
-    }
-
-    fn expected_fence() -> ResidencyFence {
-        ResidencyFence {
-            holder: ResidencyHolder::Job {
-                job_id: "job".into(),
-            },
-            incarnation_id: "incarnation-slot-1".into(),
-            cell_epoch: 7,
-        }
-    }
-
-    #[test]
-    fn materialization_read_survives_an_idle_cell_sharing_its_id_in_another_project() {
-        let candidate = select_with_colliding_cell(same_id_cell_in_other_project(None)).unwrap();
-        assert_eq!(candidate.cell_id, "slot-1");
-        assert_eq!(candidate.fence, expected_fence());
-    }
-
-    #[test]
-    fn materialization_read_fences_its_own_holder_not_another_projects() {
-        let candidate =
-            select_with_colliding_cell(same_id_cell_in_other_project(Some("other-job"))).unwrap();
-        assert_eq!(candidate.fence, expected_fence());
-    }
-}
-
-impl<H: Send> FleetRuntime<H> {
-    pub async fn execute_prepared_command(
-        &self,
-        host: &dyn crate::host::FleetHost,
-        command: PreparedCommand,
-        stop: Option<&PlacementStop>,
-        binding: Option<&dyn GrantBinding>,
-        observer: &(impl CommandExecutionObserver + PlacementOfferObserver),
-        join_host: &impl PlacementJoinHost,
-    ) -> ExecutedRequest {
-        let key = (
-            command.request.request_id.clone(),
-            command.request.attempt_id.clone(),
-        );
-        let mut executed = cairn_platform::stack::off_frame(|| {
-            self.execute_entry(host, command, stop, binding, observer, join_host)
-        })
-        .await;
-        if stop.is_some() {
-            self.cancelled_leaders.lock().unwrap().remove(&key);
-        }
-        executed.account.cancel_cause = self.cancel_causes.lock().unwrap().take(&key);
-        if executed.account.left_running.is_none()
-            && !self.has_deferred_result_acknowledgements(&key.0)
-        {
-            self.settle_request_publication(&key.0);
-        }
-        // WHY: each annotation counts one display of a notice, which holds only because no caller
-        // re-presents a `NoMatchingExecutor` it got from here: placement classifies it structural,
-        // so neither the run loop nor a check lane retries it.
-        host.annotate_placement_refusal(&mut executed.outcome).await;
-        executed
-    }
-}
-
-pub trait ExecutorIngressHost: Send + Sync {
-    fn scrub_outcome(&self, outcome: &mut CellOutcome);
-    fn machine_facts_posted(&self, executor_id: &str);
-    fn publisher_facts_posted(&self, executor_id: &str);
-    fn memory_facts_posted(&self, executor_id: &str);
-    fn placement_room_changed(&self, executor_id: &str);
-    fn dispatch_room_refusals(&self, machines: Vec<String>);
-}
-
-impl<H: Send + 'static> FleetRuntime<H> {
-    pub fn handle_executor_message_with_host(
-        self: &Arc<Self>,
-        host: &impl ExecutorIngressHost,
-        executor_id: &str,
-        generation: u64,
-        message: ExecutorMessage,
-    ) -> bool {
-        if !matches!(message, ExecutorMessage::Result { .. })
-            && self
-                .connections
-                .lock()
-                .get(executor_id)
-                .is_none_or(|entry| entry.generation != generation)
-        {
-            return false;
-        }
-        match message {
-            ExecutorMessage::Result {
-                request_id,
-                attempt_id,
-                outcome,
-            } => {
-                if outcome_matches(&outcome, &request_id, &attempt_id) {
-                    self.confirm_merge_queue_attempt(
-                        &(request_id.clone(), attempt_id.clone()),
-                        Some(executor_id),
-                    );
-                }
-                self.receive_execution_result(
-                    |outcome| host.scrub_outcome(outcome),
-                    executor_id,
-                    generation,
-                    request_id,
-                    attempt_id,
-                    outcome,
-                )
-            }
-            ExecutorMessage::ResidentProcessEvent { event } => {
-                if self.resident_event_is_current(executor_id, generation, &event) {
-                    self.end_relay_of_exited_process(executor_id, &event);
-                    for event in self.settle_resident_event(executor_id, event) {
-                        self.publish_resident_process_event(event);
-                    }
-                }
-                false
-            }
-            ExecutorMessage::SnapshotResponse { .. } => false,
-            ExecutorMessage::HealthUpdated { health } => {
-                self.apply_executor_health_observed(executor_id, generation, health, || {
-                    host.memory_facts_posted(executor_id)
-                });
-                false
-            }
-            ExecutorMessage::SnapshotUpdated { snapshot, health } => self
-                .apply_executor_snapshot_observed(
-                    executor_id,
-                    generation,
-                    snapshot,
-                    health,
-                    || host.memory_facts_posted(executor_id),
-                ),
-            ExecutorMessage::WorkPolicyApplied {
-                generation: reported,
-                revision,
-                status,
-            } => {
-                let accepted = generation == reported
-                    && self
-                        .connections
-                        .lock()
-                        .get_mut(executor_id)
-                        .filter(|entry| entry.generation == generation)
-                        .and_then(|entry| entry.work_policy.as_mut())
-                        .is_some_and(|policy| policy.acknowledge(revision, status));
-                if accepted {
-                    self.connection_ready.notify_waiters();
-                    host.machine_facts_posted(executor_id);
-                }
-                accepted
-            }
-            ExecutorMessage::Heartbeat {
-                advertisement,
-                health,
-                last_update,
-                machine,
-            } => {
-                // WHY: the report is paced off the executor's own beat rather than a runner-side
-                // timer, so both sides size the reap window from one constant.
-                self.report_waiting_requests(executor_id, generation);
-                let changes = self.update_advertisement_and_health(
-                    executor_id,
-                    generation,
-                    advertisement,
-                    health,
-                    last_update,
-                    machine,
-                );
-                self.publish_advertisement_changes_with_host(host, executor_id, generation, changes)
-            }
-            ExecutorMessage::AdvertisementUpdated { advertisement } => {
-                let changes =
-                    self.update_advertisement_with(executor_id, generation, advertisement, |_| {});
-                self.publish_advertisement_changes_with_host(host, executor_id, generation, changes)
-            }
-            ExecutorMessage::WarmRootsChanged { revision, change } => {
-                self.apply_warm_roots(executor_id, generation, revision, change);
-                false
-            }
-            ExecutorMessage::MachineSampled { sample } => {
-                self.record_machine_sample(executor_id, generation, sample, || {
-                    host.memory_facts_posted(executor_id)
-                });
-                false
-            }
-            ExecutorMessage::Room { seq, room } => {
-                if self.post_placement_room(
-                    executor_id,
-                    generation,
-                    seq,
-                    room,
-                    |rooms| host.dispatch_room_refusals(rooms),
-                    || self.note_merge_queue_room_changed(),
-                ) {
-                    host.placement_room_changed(executor_id);
-                }
-                false
-            }
-            ExecutorMessage::InfrastructureDiagnostic { diagnostic } => {
-                self.queue
-                    .fail_claims_for(executor_id, &diagnostic, unix_time_ms());
-                self.settle_purpose_debts_for_lost_machine(executor_id, &diagnostic);
-                self.fail_calls_for_executor(executor_id, &diagnostic);
-                false
-            }
-            ExecutorMessage::ExactScratchProbeResult {
-                correlation_id,
-                scratch_id,
-                result,
-            } => {
-                self.complete_exact_scratch_probe(
-                    executor_id,
-                    generation,
-                    &correlation_id,
-                    &scratch_id,
-                    result,
-                );
-                false
-            }
-            ExecutorMessage::NodeScratchDeleted { scratch_id } => {
-                self.emit_node_scratch_event(crate::node_scratch::NodeScratchEvent::Deleted {
-                    executor_id: executor_id.to_owned(),
-                    scratch_id,
-                });
-                false
-            }
-            other => self.handle_execution_response(
-                executor_id,
-                generation,
-                other,
-                |machines| host.dispatch_room_refusals(machines),
-                |executor_id| host.machine_facts_posted(executor_id),
-            ),
-        }
-    }
-
-    pub fn publish_advertisement_changes_with_host(
-        self: &Arc<Self>,
-        host: &impl ExecutorIngressHost,
-        executor_id: &str,
-        generation: u64,
-        changes: Option<crate::connection::AdvertisementChanges>,
-    ) -> bool {
-        let Some(changes) = changes else {
-            return false;
-        };
-        if changes.isolation_changed || changes.recovered {
-            self.publisher_changes.bump();
-            host.publisher_facts_posted(executor_id);
-        }
-        if changes.containment_changed || changes.recovered {
-            self.observe_facts_change(crate::host::FleetFactsChange::Executor(executor_id));
-        }
-        if let Some(replicas) = changes.replicas {
-            self.emit_node_scratch_event(crate::node_scratch::NodeScratchEvent::Advertised {
-                executor_id: executor_id.to_owned(),
-                generation,
-                replicas,
-            });
-        }
-        host.memory_facts_posted(executor_id);
-        true
-    }
-}
-
-#[cfg(test)]
-mod waiting_report_tests {
-    use super::*;
-    use crate::dispatcher::Dispatcher;
-    use crate::testing::targeted_request;
-    use cairn_common::wire_vocabulary::CellAdmissionKind;
-    use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
-
-    fn with_dispatcher<T>(pool: &FleetRuntime<()>, act: impl FnOnce(&mut Dispatcher) -> T) -> T {
-        act(&mut pool.placing.lock().unwrap().core)
-    }
-
-    pub(super) fn claim_entry(
-        pool: &FleetRuntime<()>,
-        key: &RequestIdentity,
-        executor_id: &str,
-        generation: u64,
-        requesting_job_id: Option<&str>,
-    ) -> oneshot::Receiver<CellOutcome> {
-        let (entry_id, receiver) = enqueue_entry(pool, key, requesting_job_id);
-        assert!(
-            pool.queue.offer(
-                &entry_id,
-                executor_id,
-                executor_id,
-                generation,
-                unix_time_ms()
-            ),
-            "a freshly queued entry can be offered"
-        );
-        assert_eq!(
-            pool.queue
-                .claim(&entry_id, executor_id, generation, unix_time_ms()),
-            queue::ClaimVerdict::Granted,
-            "the machine the entry was offered to can claim it"
-        );
-        receiver
-    }
-
-    pub(super) fn enqueue_entry(
-        pool: &FleetRuntime<()>,
-        key: &RequestIdentity,
-        requesting_job_id: Option<&str>,
-    ) -> (String, oneshot::Receiver<CellOutcome>) {
-        let mut request = targeted_request("linux");
-        request.request_id.clone_from(&key.0);
-        request.attempt_id.clone_from(&key.1);
-        request.requesting_job_id = requesting_job_id.map(str::to_string);
-        request.wait_horizon_unix_ms = unix_time_ms() + 60_000;
-        pool.queue
-            .enqueue(
-                queue::NewEntry {
-                    request,
-                    admission_kind: CellAdmissionKind::Command,
-                    interactive: false,
-                    execution_residency: None,
-                    hosted_work: None,
-                    seat: crate::seat::Seat::Ordinary,
-                },
-                unix_time_ms(),
-            )
-            .expect("a fresh request identity enqueues")
-    }
-
-    #[test]
-    fn the_waiting_report_names_exactly_the_requests_with_a_live_waiter() {
-        let pool = FleetRuntime::<()>::default();
-        let (live_tx, _live_rx) = oneshot::channel::<CellOutcome>();
-        let (abandoned_tx, abandoned_rx) = oneshot::channel::<CellOutcome>();
-        drop(abandoned_rx);
-        drop((live_tx, abandoned_tx));
-        let live_key = ("live".to_string(), "attempt".to_string());
-        let abandoned_key = ("abandoned".to_string(), "attempt".to_string());
-        let _live_holder = claim_entry(&pool, &live_key, COLOCATED_EXECUTOR_ID, 1, None);
-        drop(claim_entry(
-            &pool,
-            &abandoned_key,
-            COLOCATED_EXECUTOR_ID,
-            1,
-            None,
-        ));
-        assert_eq!(
-            pool.waiting_request_ids(COLOCATED_EXECUTOR_ID, 1),
-            vec!["live".to_string()]
-        );
-
-        let holder = ResidencyHolder::Job {
-            job_id: "job-1".into(),
-        };
-        let _acquire_rx = claim_entry(
-            &pool,
-            &(
-                residency_queue_entry_id(&holder),
-                RESIDENCY_ACQUIRE_ATTEMPT_ID.into(),
-            ),
-            COLOCATED_EXECUTOR_ID,
-            1,
-            None,
-        );
-        assert_eq!(
-            pool.waiting_request_ids(COLOCATED_EXECUTOR_ID, 1),
-            vec!["live".to_string(), residency_queue_entry_id(&holder)]
-        );
-
-        drop(_live_holder);
-        pool.queue
-            .fail_claims_for(COLOCATED_EXECUTOR_ID, "test teardown", unix_time_ms());
-        pool.pending_residency.lock().unwrap().clear();
-        assert!(pool
-            .waiting_request_ids(COLOCATED_EXECUTOR_ID, 1)
-            .is_empty());
-    }
-
-    #[test]
-    fn a_waiting_report_never_asserts_liveness_for_another_link() {
-        let pool = FleetRuntime::<()>::default();
-        let holder = ResidencyHolder::Job {
-            job_id: "shared-job".into(),
-        };
-        let shared_entry_id = residency_queue_entry_id(&holder);
-
-        let _remote_rx = claim_entry(
-            &pool,
-            &(shared_entry_id.clone(), "remote".into()),
-            "remote-executor",
-            1,
-            None,
-        );
-        let _stale_rx = claim_entry(
-            &pool,
-            &(shared_entry_id.clone(), "stale".into()),
-            COLOCATED_EXECUTOR_ID,
-            1,
-            None,
-        );
-
-        assert_eq!(
-            pool.waiting_request_ids("remote-executor", 1),
-            vec![shared_entry_id.clone()],
-            "the link that owns the waiter is told about it"
-        );
-        assert!(
-            pool.waiting_request_ids(COLOCATED_EXECUTOR_ID, 2)
-                .is_empty(),
-            "a live waiter on another link, and on a bounced generation of this one, must not \
-                 assert liveness for an entry queued here"
-        );
-        assert_eq!(
-            pool.waiting_request_ids(COLOCATED_EXECUTOR_ID, 1),
-            vec![shared_entry_id],
-            "the generation that does own a waiter still hears about it"
-        );
-    }
-
-    #[test]
-    fn a_waiting_report_names_a_reserved_entry_until_its_hold_ends() {
-        use crate::dispatcher::{Candidate, Waiting};
-        use cairn_common::executor_protocol::{
-            Allowance, AnnouncedRoom, CellCommandClass, CompileSlots, DiskRoom, MemoryRoom, Need,
-            ResourceReservation, ResourceReservationSource,
-        };
-        const GIB: u64 = 1 << 30;
-        let now = unix_time_ms();
-        let need = Need::of(
-            &ResourceReservation {
-                memory_bytes: 8 * GIB,
-                disk_growth_bytes: GIB,
-                concurrency_units: 8,
-                source: ResourceReservationSource::Learned,
-                ..ResourceReservation::default()
-            },
-            CellCommandClass::Other,
-            cairn_common::wire_vocabulary::CellAdmissionKind::Command,
-            false,
-            cairn_common::pipe_health::PipeFloorWork::Process,
-            true,
-            None,
-            CompileSlots::of(8),
-        );
-        let busy = AnnouncedRoom {
-            slots: CompileSlots::of(32),
-            compiling: 0,
-            test_cores: 0,
-            standing: Default::default(),
-            cores: Allowance {
-                limit: 32,
-                committed: 32,
-            },
-            memory: Some(MemoryRoom {
-                available_bytes: 64 * GIB,
-                owed_bytes: 0,
-                total_bytes: 64 * GIB,
-            }),
-            memory_budget: None,
-            disk: Some(DiskRoom {
-                free_bytes: 1_000 * GIB,
-                watermark_bytes: 10 * GIB,
-                reserved_bytes: 0,
-                inodes: None,
-            }),
-            disk_budget: None,
-            reclaimable_memory_bytes: 0,
-            alone: None,
-            cell_room: None,
-            provisioning: Vec::new(),
-            holds: Vec::new(),
-            closures: Vec::new(),
-            transient_work: None,
-        };
-        let candidates = |machines: &[&str]| {
-            machines
-                .iter()
-                .map(|machine| {
-                    (
-                        machine.to_string(),
-                        Candidate {
-                            need: need.clone(),
-                            warm: false,
-                            preference: Default::default(),
-                            key: Default::default(),
-                            away: false,
-                            idle_fallback: Default::default(),
-                            hosted: None,
-                        },
-                    )
-                })
-                .collect::<HashMap<_, _>>()
-        };
-        let reserved = |machines: &[&str]| {
-            let pool = FleetRuntime::<()>::default();
-            let key = ("held".to_string(), "attempt".to_string());
-            let (entry_id, waiter) = enqueue_entry(&pool, &key, None);
-            let waiting = Waiting {
-                entry_id: entry_id.clone(),
-                seat: crate::seat::Seat::cadence(now),
-                priority: cairn_common::wire_vocabulary::CellPriority::ReviewCheck,
-                queued_at_unix_ms: now,
-                sequence: 0,
-                horizon_unix_ms: now + 3_600_000,
-                reserve_from_unix_ms: now,
-                pinned_interactive_compile: None,
-                candidates: candidates(machines),
-                warm_home: None,
-                may_spill: true,
-            };
-            with_dispatcher(&pool, |core| {
-                let mut admit = |_: &str, _: &str| true;
-                for machine in machines {
-                    core.attach_link(machine, 1, now, &mut admit);
-                    core.set_room(machine, 1, 1, busy.clone(), now, &mut admit);
-                }
-                let joined = core.enqueue(waiting, now, &mut admit);
-                assert_eq!(joined.assigned.len(), 1);
-                assert!(joined.assigned[0].reserve);
-                assert_eq!(joined.assigned[0].executor_id, "exec");
-                core.decline(&entry_id, "exec", 1, now, &mut admit);
-                assert_eq!(core.reserved_on(&entry_id), Some("exec"));
-            });
-            (pool, entry_id, waiter)
-        };
-        let named = |pool: &FleetRuntime<()>, executor_id: &str, generation: u64| {
-            pool.waiting_request_ids(executor_id, generation)
-        };
-        let held = vec!["held".to_string()];
-
-        let (pool, entry_id, _waiter) = reserved(&["exec", "other"]);
-        assert_eq!(named(&pool, "exec", 1), held);
-        assert!(named(&pool, "other", 1).is_empty(), "another link");
-        assert!(named(&pool, "exec", 2).is_empty(), "another generation");
-        with_dispatcher(&pool, |core| {
-            core.claimed(&entry_id, "other", now, &mut |_, _| true)
-        });
-        assert!(named(&pool, "exec", 1).is_empty(), "claimed elsewhere");
-
-        let (pool, entry_id, _waiter) = reserved(&["exec"]);
-        with_dispatcher(&pool, |core| {
-            core.withdraw(&entry_id, now, &mut |_, _| true)
-        });
-        assert!(named(&pool, "exec", 1).is_empty(), "withdrawn");
-
-        let (pool, _, waiter) = reserved(&["exec"]);
-        drop(waiter);
-        assert!(named(&pool, "exec", 1).is_empty(), "its waiter went away");
-
-        let (pool, entry_id, _waiter) = reserved(&["exec", "other"]);
-        with_dispatcher(&pool, |core| {
-            let moved =
-                core.set_candidates(&entry_id, candidates(&["other"]), now, &mut |_, _| true);
-            assert!(moved.assigned[0].reserve);
-        });
-        assert!(
-            named(&pool, "exec", 1).is_empty(),
-            "moved to another machine"
-        );
-        assert_eq!(
-            named(&pool, "other", 1),
-            held,
-            "asked of the machine it moved to"
-        );
-
-        let (pool, entry_id, _waiter) = reserved(&["exec"]);
-        let read_first = pool.reserved_on_link("exec", 1);
-        assert!(pool.queue.offer(&entry_id, "exec", "exec", 1, now));
-        assert_eq!(
-            pool.queue.waiting_request_ids("exec", 1, &read_first),
-            held,
-            "re-offered between the two reads"
-        );
-        assert_eq!(named(&pool, "exec", 1), held, "offered");
-
-        let (pool, _, _waiter) = reserved(&["exec"]);
-        with_dispatcher(&pool, |core| core.detach("exec", 1, now, &mut |_, _| true));
-        assert!(named(&pool, "exec", 1).is_empty(), "its link ended");
-    }
-}
-
-#[cfg(test)]
-mod link_lifetime_tests;
-
-#[cfg(test)]
-mod terminal_identity_tests {
-    use super::*;
-
-    #[test]
-    fn mismatched_terminal_identity_is_rejected() {
-        let outcome = CellOutcome::Cancelled {
-            request_id: "r".into(),
-            attempt_id: "old".into(),
-        };
-        assert!(!outcome_matches(&outcome, "r", "new"));
-    }
-}
-
-impl<H: Send + 'static> FleetRuntime<H> {
-    pub fn preempt_execution(
-        self: &Arc<Self>,
-        request: RequestIdentity,
-        preemption: Preemption,
-    ) -> bool {
-        if self.queue.binding_of(&request).is_none() {
-            return false;
-        }
-        log::info!(
-            "inference: preempting request {} attempt {}: {}",
-            request.0,
-            request.1,
-            preemption.sentence()
-        );
-        self.retire_item(&request, CancelCause::Preempted(Arc::new(preemption)));
-        true
-    }
-}
-
-struct QueuedCheckWithdrawal<'a, H: Send + 'static> {
-    fleet: &'a FleetRuntime<H>,
-    entry_id: queue::EntryId,
-}
-
-impl<H: Send + 'static> Drop for QueuedCheckWithdrawal<'_, H> {
-    fn drop(&mut self) {
-        if let Some((executor, generation, verdict)) = self
-            .fleet
-            .queue
-            .finish_queued_withdrawal(&self.entry_id, unix_time_ms())
-        {
-            self.fleet
-                .answer_claim(&self.entry_id, &executor, generation, verdict, |machines| {
-                    self.fleet.note_dispatch_room_refusals(machines)
-                });
-        }
-    }
-}
-
-impl<H: Send + 'static> FleetRuntime<H> {
-    pub async fn withdraw_queued_check_request(
-        self: &Arc<Self>,
-        row_id: &str,
-        persist: impl std::future::Future<Output = Result<bool, String>> + Send + 'static,
-    ) -> Result<bool, String> {
-        let fleet = self.clone();
-        let row_id = row_id.to_string();
-        let (send, receive) = oneshot::channel();
-        self.spawn_placement_task(async move {
-            let result = fleet.withdraw_queued_check_consumer(row_id, persist).await;
-            let _ = send.send(result);
-        });
-        receive
-            .await
-            .map_err(|_| "fleet queued check withdrawal ended without a decision".to_string())?
-    }
-
-    async fn withdraw_queued_check_consumer(
-        self: &Arc<Self>,
-        row_id: String,
-        persist: impl std::future::Future<Output = Result<bool, String>> + Send,
-    ) -> Result<bool, String> {
-        let gate = self.check_adoption_mutation();
-        let _adoption = gate.lock().await;
-        let (subscriber, leader, reservation) = {
-            let subscribers = self.requested_subscribers(&row_id);
-            let registry = self.in_flight.lock().unwrap();
-            let mut candidates = subscribers.iter().filter_map(|subscriber| {
-                let key = registry.subscriber_keys.get(subscriber)?;
-                Some((subscriber, key))
-            });
-            let Some((subscriber, key)) = candidates.next() else {
-                return Ok(false);
-            };
-            if candidates.next().is_some() {
-                return Ok(false);
-            }
-            let Some(entry_id) = self.queue.reserve_queued_withdrawal(&key.leader) else {
-                return Ok(false);
-            };
-            (
-                subscriber.clone(),
-                key.leader.clone(),
-                QueuedCheckWithdrawal {
-                    fleet: self,
-                    entry_id,
-                },
-            )
-        };
-        if !persist.await? {
-            return Ok(false);
-        }
-        self.retire_queued_adoption_consumer(&subscriber);
-        let retired = match self
-            .detach_coalesced_subscriber(&subscriber, Some(CancelCause::Superseded))
-        {
-            crate::coalescing::Detachment::Retired { .. } => true,
-            crate::coalescing::Detachment::Released { .. } => {
-                self.reseat_leader(&leader, |machines| {
-                    self.note_dispatch_room_refusals(machines)
-                });
-                false
-            }
-            crate::coalescing::Detachment::Unknown => !self
-                .in_flight
-                .lock()
-                .unwrap()
-                .by_key
-                .iter()
-                .any(|(key, execution)| key.leader == leader && !execution.subscribers.is_empty()),
-        };
-        if retired {
-            self.queue.withdraw(
-                &leader,
-                "withdrawn: superseded before any machine claimed it".into(),
-                unix_time_ms(),
-            );
-        }
-        drop(reservation);
-        Ok(true)
-    }
-}
-
-#[cfg(test)]
-mod dispatch_connection_generation_tests {
-    use super::*;
-    use crate::testing::{fleet_entry, NOW};
-
-    #[test]
-    fn residency_dispatch_fences_the_selected_connection_generation() {
-        let (id, entry) = fleet_entry("fedora", "linux", 0, &[]);
-        let selected = SelectedExecutor {
-            executor_id: id.clone(),
-            device_id: entry.identity.device_id.clone(),
-            generation: entry.generation,
-            capacity_revision: entry.capacity_revision,
-            sender: entry.sender.clone(),
-            colocated: false,
-            capabilities: entry.advertisement.capabilities.clone(),
-            peer_protocol: entry.peer_protocol,
-        };
-        let mut reconnected = entry;
-        reconnected.generation += 1;
-        selected_link_dispatch_error(&HashMap::from([(id, reconnected)]), &selected, NOW).unwrap();
     }
 }

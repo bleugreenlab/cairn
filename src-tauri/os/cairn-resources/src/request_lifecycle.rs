@@ -1,4 +1,3 @@
-use cairn_core::internal::fleet::DispatchFleetExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_db::turso::params;
@@ -1151,7 +1150,7 @@ impl Context {
         let progress = observed_progress
             .as_ref()
             .map(|progress| progress.describe(now_ms));
-        let executing = orch.executing_command(request_id);
+        let executing = orch.fleet.executing_command(request_id);
         let in_flight = executing.is_some()
             || orch.fleet.is_request_in_flight(request_id)
             || observed_progress.as_ref().is_some_and(|progress| {

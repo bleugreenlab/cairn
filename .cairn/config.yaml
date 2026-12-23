@@ -490,10 +490,7 @@ checks:
     - src-tauri/cairn-orch/src/executor_distribution.rs
     - src-tauri/os/cairn-core/src/execution/**
     - src-tauri/os/cairn-core/src/fleet/mod.rs
-    - src-tauri/os/cairn-fleet/src/colocated.rs
-    - src-tauri/os/cairn-core/src/fleet/run_batch_adapter.rs
     - src-tauri/os/cairn-fleet/src/connection.rs
-    - src-tauri/os/cairn-fleet/src/health_snapshot.rs
     - src-tauri/os/cairn-fleet/src/runtime.rs
     - src-tauri/os/cairn-fleet/src/placement_state.rs
     - src-tauri/os/cairn-fleet/src/placement_dispatch.rs
@@ -531,12 +528,12 @@ checks:
     - src-tauri/os/cairn-core/src/fleet/health.rs
     - src-tauri/os/cairn-core/src/fleet/requirements.rs
     - src-tauri/os/cairn-core/src/fleet/operator_act.rs
-    - src-tauri/os/cairn-fleet/src/operator_adoptions.rs
+    - src-tauri/os/cairn-core/src/fleet/operator_adoptions.rs
     - src-tauri/os/cairn-core/src/fleet/check_adoptions.rs
-    - src-tauri/os/cairn-fleet/src/check_adoptions.rs
     - src-tauri/os/cairn-core/src/fleet/drain_projection.rs
     - src-tauri/os/cairn-fleet/src/admission_policy.rs
     - src-tauri/os/cairn-fleet/src/drain_projection.rs
+    - src-tauri/os/cairn-core/src/fleet/inference.rs
     - src-tauri/os/cairn-fleet/src/model_room.rs
     - src-tauri/os/cairn-core/src/fleet/residency.rs
     - src-tauri/os/cairn-fleet/src/resident_relay.rs
@@ -2257,7 +2254,3 @@ publish:
 # stamped runner boot whose build contains the merge. Read from the target
 # before a merge, so the merge that adds this line still starts at merge.
 liveAt: runnerBoot
-
-# Detached shadow-mode Tier-1 compilation prediction on sealed agent writes
-# (docs/impact.md). Resident-only; never loads a model or changes write checks.
-instinctShadow: {}

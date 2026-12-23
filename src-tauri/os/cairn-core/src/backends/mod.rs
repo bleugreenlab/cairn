@@ -9,8 +9,6 @@ pub(crate) mod claude_transcript_retention;
 pub mod codex;
 pub mod custom;
 mod http_loop;
-#[cfg(test)]
-pub(crate) use http_loop::scripted as http_loop_scripted;
 pub mod inference;
 pub mod launch;
 pub use launch::Admitted;

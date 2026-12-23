@@ -1,4 +1,3 @@
-use crate::fleet::SelectionFleetInternal as _;
 use uuid::Uuid;
 
 use super::super::{branch, durable_suspend};

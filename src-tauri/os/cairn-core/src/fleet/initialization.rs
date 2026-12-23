@@ -1,4 +1,3 @@
-use crate::fleet::*;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
@@ -84,7 +83,7 @@ pub fn start(orch: &Orchestrator) {
 }
 
 struct InitializationSource {
-    fleet: Weak<cairn_fleet::runtime::FleetRuntime<()>>,
+    fleet: Weak<Fleet>,
     config_dir: PathBuf,
     emitter: Arc<dyn EventEmitter>,
     opened_at: i64,
@@ -196,7 +195,7 @@ mod tests {
     #[test]
     fn malformed_settings_close_admission_and_surface_an_operator_hold_until_repaired() {
         let temp = tempfile::tempdir().unwrap();
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = Arc::new(Fleet::default());
         let emitter = Arc::new(CapturingEmitter::new());
         let source = InitializationSource {
             fleet: Arc::downgrade(&fleet),

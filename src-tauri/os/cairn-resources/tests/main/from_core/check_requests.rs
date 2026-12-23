@@ -1,11 +1,5 @@
 use cairn_core::internal::execution::checks::requests::testing::*;
 use cairn_core::internal::execution::checks::requests::*;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::AssignmentsFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::CoreFleetExt as _;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

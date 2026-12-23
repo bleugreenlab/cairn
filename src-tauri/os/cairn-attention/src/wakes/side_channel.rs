@@ -102,7 +102,7 @@ pub async fn claim_pending_live_side_channel_for_job_async(
                      WHERE job_id = ?2 AND delivered_at IS NULL
                        AND subscription_id IS NULL AND content IS NOT NULL
                        AND fact_kind = 'message'
-                       AND (created_at > ?3 OR replay_pending = 1)",
+                       AND created_at > ?3",
                     params![now, job_id.as_str(), cutoff],
                 )
                 .await?;
@@ -136,7 +136,7 @@ pub async fn claim_pending_live_side_channel_by_id_async(
                      WHERE id = ?2 AND job_id = ?3 AND delivered_at IS NULL
                        AND subscription_id IS NULL AND content IS NOT NULL
                        AND fact_kind = 'message'
-                       AND (created_at > ?4 OR replay_pending = 1)",
+                       AND created_at > ?4",
                     params![now, id.as_str(), job_id.as_str(), cutoff],
                 )
                 .await?;
@@ -173,12 +173,12 @@ async fn select_pending_live_side_channel(
     let mut rows = conn
         .query(
             "SELECT id, subscription_id, job_id, source_kind, source_ref, fact_kind,
-                    occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at, late_tool_result_json, replay_pending
+                    occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at, late_tool_result_json
              FROM suppressed_wakes
              WHERE job_id = ?1 AND delivered_at IS NULL
                AND subscription_id IS NULL AND content IS NOT NULL
                AND fact_kind = 'message'
-               AND (created_at > ?2 OR replay_pending = 1)
+               AND created_at > ?2
              ORDER BY created_at ASC, id ASC",
             params![job_id, cutoff],
         )
@@ -186,7 +186,6 @@ async fn select_pending_live_side_channel(
     let mut notices = Vec::new();
     while let Some(row) = rows.next().await? {
         let mut notice = suppressed_from_row(&row)?;
-        notice.replay_pending = row.i64(13)? != 0;
         notice.late_tool_result = row.opt_text(12)?.and_then(|json| {
             serde_json::from_str(&json)
                 .inspect_err(|error| log::warn!("Could not load late result metadata: {error}"))

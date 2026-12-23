@@ -1,6 +1,3 @@
-use crate::fleet::DispatchFleetInternal as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::TestingFleetExt as _;
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
@@ -1543,7 +1540,7 @@ async fn jobs_with_waiting_notices(db: &LocalDb, source_kinds: &[&str]) -> Vec<S
         .collect::<Vec<_>>()
         .join(",");
     db.query_all(
-        format!("SELECT DISTINCT job_id FROM suppressed_wakes WHERE source_kind IN ({kinds}) AND delivered_at IS NULL AND (created_at > ?1 OR replay_pending = 1)"),
+        format!("SELECT DISTINCT job_id FROM suppressed_wakes WHERE source_kind IN ({kinds}) AND delivered_at IS NULL AND created_at > ?1"),
         params![cutoff],
         |row| row.text(0),
     )

@@ -1,8 +1,5 @@
 use crate::common;
 use crate::common::{enqueue_steer, pending};
-use cairn_core::internal::fleet::ListenerFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::QueueTestingFleetExt as _;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};

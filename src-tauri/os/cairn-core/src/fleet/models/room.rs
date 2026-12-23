@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 
-use crate::model_room::RunningBatch;
 #[cfg(test)]
 use cairn_common::executor_protocol::{
     EngineMemoryReading, EngineMemoryState, GpuMemory, HostHealth, MachineModelResident,
@@ -8,6 +7,7 @@ use cairn_common::executor_protocol::{
 };
 #[cfg(test)]
 use cairn_common::wire_vocabulary::{Measurement, MeasurementReading};
+use cairn_fleet::model_room::RunningBatch;
 use cairn_inference::control::gib;
 
 pub const DRAIN_BOUND_SECS: u64 = 300;
@@ -263,7 +263,7 @@ fn duration(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_room::{
+    use cairn_fleet::model_room::{
         apple_driver_gpu, deployment_held, gpu_allocated_bytes, model_held_bytes, resident_misfit,
         resident_room, unmeasured_misfit, Attributed, ResidentRoom,
     };

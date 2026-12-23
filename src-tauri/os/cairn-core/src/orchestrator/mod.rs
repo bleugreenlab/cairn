@@ -1,9 +1,3 @@
-use crate::fleet::CoreFleetInternal as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::DispatchFleetInternal as _;
-use crate::fleet::DrainProjectionFleetExt as _;
-use crate::fleet::PurposeFleetInternal2 as _;
-use crate::fleet::ResidencyRoutesFleetInternal as _;
 use cairn_common::task::spawn_onto;
 pub mod account_events;
 pub mod account_manager;
@@ -702,18 +696,9 @@ impl OrchestratorBuilder {
                     },
                 )),
         );
-        let fleet = crate::fleet::Fleet::with_residency_route_path(
+        let fleet = Arc::new(crate::fleet::Fleet::with_residency_route_path(
             self.config_dir.join("build-slot-residency-routes.json"),
-        )
-        .with_publication_observer(crate::runs::batches::detached::note_publishing)
-        .with_facts_observer(|change| {
-            use crate::operator_requests::republish::{signal, FactsInput};
-            use cairn_fleet::host::FleetFactsChange;
-            signal(match change {
-                FleetFactsChange::Executor(id) => FactsInput::Executor(id.to_owned()),
-                FleetFactsChange::Drains => FactsInput::Drains,
-            });
-        });
+        ));
         // WHY: the runner-event journal attaches first so its `runner_started` row
         // opens the incarnation, where its connection generations begin.
         let runner_incarnation = format!("runner-{}", cairn_fleet::unix_time_ms());
@@ -1514,7 +1499,7 @@ pub struct Orchestrator {
     pub(crate) hold_sources: Arc<crate::notifications::HoldRegistry>,
     pub(crate) operator_requests: Arc<crate::operator_requests::registry::RequestRegistry>,
     invoke_authority: Arc<std::sync::Mutex<Option<crate::operator_requests::InvokeAuthority>>>,
-    pub fleet: crate::fleet::Fleet,
+    pub fleet: Arc<crate::fleet::Fleet>,
     residency_ports: Arc<ResidencyPorts>,
     pub(crate) object_grant_signer: Arc<object_plane::grant_signer::GrantSigner>,
     pub object_plane: Arc<cairn_core_base::object_plane::ObjectPlaneState>,
@@ -1726,7 +1711,7 @@ impl Orchestrator {
     }
 
     #[cfg(test)]
-    pub(crate) fn replace_fleet_for_test(&mut self, fleet: crate::fleet::Fleet) {
+    pub(crate) fn replace_fleet_for_test(&mut self, fleet: Arc<crate::fleet::Fleet>) {
         Arc::make_mut(&mut self.residency_ports).fleet = fleet.clone();
         self.fleet = fleet;
     }

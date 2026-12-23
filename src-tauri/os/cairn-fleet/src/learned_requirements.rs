@@ -190,7 +190,7 @@ pub async fn record(db: &LocalDb, requirement: &LearnedRequirement) -> Result<()
     .map_err(|error| format!("record learned project requirement: {error}"))
 }
 
-impl<H> crate::runtime::FleetRuntime<H> {
+impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     pub fn attach_learned_requirements_store(
         &self,
         db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
@@ -233,7 +233,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
     }
 }
 
-impl<H> crate::runtime::FleetRuntime<H> {
+impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     pub fn learned_project_requirements(&self) -> Vec<LearnedRequirement> {
         self.learned_requirements.all()
     }

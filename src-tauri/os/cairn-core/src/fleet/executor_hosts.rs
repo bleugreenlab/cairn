@@ -1,5 +1,3 @@
-use crate::fleet::Fleet;
-use crate::fleet::*;
 use cairn_common::authorization::AuthorityPlace;
 use cairn_common::standing_grant::SSH_PROVIDER;
 use cairn_core_base::account::device_enrollment::remote_client;
@@ -8,11 +6,7 @@ use std::net::IpAddr;
 
 use crate::orchestrator::Orchestrator;
 
-pub(crate) trait ExecutorHostsFleetInternal {
-    fn executor_link_addresses(&self) -> Vec<IpAddr>;
-}
-
-impl ExecutorHostsFleetInternal for Fleet {
+impl super::Fleet {
     fn executor_link_addresses(&self) -> Vec<IpAddr> {
         self.lock_connections()
             .values()

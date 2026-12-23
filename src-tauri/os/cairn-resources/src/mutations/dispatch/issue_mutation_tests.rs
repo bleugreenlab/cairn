@@ -1,7 +1,4 @@
 use super::*;
-use cairn_core::internal::fleet::ListenerFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::TestingFleetExt as _;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core::issues::crud as issue_crud;
 use cairn_core::models::{CommentSource, CreateComment, CreateIssue, CreateProject, IssueStatus};

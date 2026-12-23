@@ -1,8 +1,6 @@
 use super::super::authority;
 pub use super::testing::*;
 use super::*;
-#[cfg(test)]
-use crate::fleet::TestsFleetInternal as _;
 use cairn_common::protocol::CallbackRequest;
 use cairn_fleet::project_services::boot::{crashed, restart, start, stop};
 use cairn_fleet::project_services::calls::settle_answer;

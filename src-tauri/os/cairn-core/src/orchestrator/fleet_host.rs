@@ -1,6 +1,3 @@
-use crate::fleet::DispatchFleetInternal as _;
-use crate::fleet::ResidencyRoutesFleetExt as _;
-use crate::fleet::SelectionFleetInternal as _;
 use cairn_common::protocol::CallbackRequest;
 use cairn_domain::{Fence, NarrowMemoryClass};
 use futures_util::future::BoxFuture;
@@ -105,7 +102,7 @@ impl FleetHost for Orchestrator {
 
 #[derive(Clone)]
 pub struct ResidencyPorts {
-    pub(crate) fleet: crate::fleet::Fleet,
+    pub(crate) fleet: std::sync::Arc<crate::fleet::Fleet>,
     pub(super) db: std::sync::Arc<cairn_core_base::db::DbState>,
     pub(super) config_dir: std::path::PathBuf,
     pub(super) mcp_auth: std::sync::Arc<crate::callback::auth::McpAuthState>,

@@ -31,14 +31,16 @@ struct PersistentResidencyRoutes {
     routes: Vec<ResidencyRoute>,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn with_residency_route_path(path: PathBuf) -> Self {
         // WHY: Old lease-shaped routes cannot be addressed, and adoption retires their cells.
         if let Some(parent) = path.parent() {
             let _ = std::fs::remove_file(parent.join("build-slot-lifetime-routes.json"));
         }
-        let mut pool = Self::default();
-        pool.residency_route_path = Arc::new(Some(path.clone()));
+        let pool = Self {
+            residency_route_path: Arc::new(Some(path.clone())),
+            ..Self::default()
+        };
         match load_residency_routes(&path) {
             Ok(routes) => *pool.residency_routes.lock().unwrap() = routes,
             Err(error) => *pool.residency_route_store_error.lock().unwrap() = Some(error),
@@ -247,7 +249,7 @@ pub fn describe_quiet_ms(ms: u64) -> String {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn reserve_pending_residency_route(&self, route: ResidencyRoute) -> Result<(), String> {
         debug_assert!(route.pending);
         self.update_residency_routes(|routes| {
@@ -509,7 +511,7 @@ pub struct PreviousHome {
     pub recorded_at_unix_ms: u64,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn record_residency_result(
         &self,
         executor_id: &str,
@@ -944,7 +946,7 @@ pub fn live_resident_process_labels(
         .map(|process| crate::rollout_evidence::resident_process_label(&process.kind))
         .collect()
 }
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn take_environment_eviction(
         &self,
         holder: &ResidencyHolder,
@@ -1310,7 +1312,7 @@ impl DrainedHome {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn machine_other_than(&self, home: &str, mut request: CellRequest) -> Option<String> {
         if !repository_is_transferable(&request.repository) {
             return None;
@@ -1478,7 +1480,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn home_candidate_remains(&self, placement: &CellRequest, refused_by: &str) -> bool {
         let mut request = placement.clone();
         request.avoided_executor_ids.push(refused_by.to_owned());
@@ -1519,7 +1521,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn thread_home_affinity(&self, holder: &ResidencyHolder) -> HomeAffinity {
         HomeAffinity {
             runner_os: std::env::consts::OS.to_owned(),
@@ -1533,7 +1535,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn home_reattachment(&self, holder: &ResidencyHolder) -> Option<HomeReattachment> {
         let Reattaching {
             executor_id,
@@ -1592,7 +1594,7 @@ pub struct ReattachingGuard {
     token: u64,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn begin_reattachment(
         &self,
         holder: &ResidencyHolder,
@@ -1629,7 +1631,7 @@ impl Drop for ReattachingGuard {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn machine_lost_past_grace(&self, executor_id: &str) -> bool {
         if self.executor_link_restoration(executor_id)
             == crate::placement::LinkRestoration::Restoring
@@ -1677,93 +1679,5 @@ impl<H> FleetRuntime<H> {
         } else {
             crate::placement::LinkRestoration::NotRestoring
         }
-    }
-}
-
-#[cfg(test)]
-mod residency_store_policy_tests {
-    use super::*;
-
-    #[test]
-    fn a_home_withdrawal_lapses_with_the_session_or_the_window() {
-        let home = WithdrawnHome {
-            executor_id: "bgsrv-win".into(),
-            generation: 3,
-            withdrawn_at_unix_ms: 1_000,
-        };
-        assert!(home.stands(Some(3), 1_000 + HOME_WITHDRAWAL_MS - 1));
-        assert!(!home.stands(Some(3), 1_000 + HOME_WITHDRAWAL_MS));
-        assert!(
-            !home.stands(Some(4), 1_000),
-            "a reattached machine is re-measured"
-        );
-        assert!(
-            !home.stands(None, 1_000),
-            "an absent machine is placed nowhere anyway"
-        );
-    }
-}
-
-#[cfg(test)]
-mod residency_policy_tests {
-    use super::*;
-    use crate::testing::{fleet_residency_request, materialization_read_cell};
-    use cairn_common::executor_protocol::{
-        FleetSnapshot, PlacementMobility, RepositoryLocator, ResidencyHolder,
-    };
-
-    #[test]
-    fn unpinned_job_residency_uses_transferable_placement_identity() {
-        let acquisition = fleet_residency_request(ResidencyHolder::Job {
-            job_id: "job".into(),
-        });
-        let placement = residency_placement_request(&acquisition);
-        assert!(matches!(
-            placement.repository,
-            RepositoryLocator::ManagedObjects { .. }
-        ));
-        assert_eq!(
-            placement.placement_mobility,
-            PlacementMobility::SpillEligible
-        );
-        assert!(matches!(
-            acquisition.repository,
-            RepositoryLocator::ColocatedPath { .. }
-        ));
-    }
-
-    #[test]
-    fn drain_residents_count_every_environment_and_name_the_held_ones() {
-        let mut snapshot = FleetSnapshot::default();
-        let idle = materialization_read_cell("idle", "cadence");
-        let mut terminal = materialization_read_cell("terminal", "builder");
-        terminal.occupancy.processes.insert(
-            "terminal:dev".into(),
-            cairn_common::executor_protocol::ResidentProcess {
-                recorded_descendants: Vec::new(),
-                generation: 1,
-                kind: cairn_common::executor_protocol::ResidentProcessKind::Terminal {
-                    slug: "dev".into(),
-                },
-                spec: None,
-                status: cairn_common::executor_protocol::ResidentProcessStatus::Starting,
-                reservation: None,
-                live_usage: None,
-                charge: None,
-            },
-        );
-        let mut unowned = materialization_read_cell("unowned", "nobody");
-        unowned.residency = None;
-        snapshot.cells = vec![idle, terminal, unowned];
-
-        let residents = DrainResidents::of(&snapshot);
-        assert_eq!(residents.environments, 2);
-        assert_eq!(
-            residents.held,
-            vec![HeldEnvironment {
-                owner: "job builder".into(),
-                held_by: vec!["terminal `dev`".into()],
-            }]
-        );
     }
 }

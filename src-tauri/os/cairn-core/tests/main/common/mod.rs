@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use cairn_core::internal::fleet::{DispatchFleetExt as _, ListenerFleetExt as _};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

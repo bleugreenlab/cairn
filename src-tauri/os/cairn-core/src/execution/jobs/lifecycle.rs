@@ -40,18 +40,12 @@ pub(super) fn deliver_prepared_warm_continuation(
     project_id: &str,
 ) -> Result<(), String> {
     let turn_id = launch.turn_id.as_str();
-    let mut pending_launch_turn =
-        PendingLaunchTurnGuard::for_turn(orch, owning_db.clone(), turn_id);
-    let mut pending_delivery = PendingContinuationDelivery {
-        db: owning_db.clone(),
-        turn_id: Some(turn_id.to_string()),
-        unstamped_notice_ids: Vec::new(),
-        delivery: crate::orchestrator::attention_push::TurnDelivery::NeverSent,
-    };
     let identity = orch
         .process_state
         .capture_process_identity(run_id)
         .ok_or_else(|| format!("process {run_id} disappeared before prepared turn attachment"))?;
+    let mut pending_launch_turn =
+        PendingLaunchTurnGuard::for_turn(orch, owning_db.clone(), turn_id);
     pending_launch_turn.run_id = Some(super::start_prepared_turn_and_publish(
         orch,
         turn_id,
@@ -81,19 +75,17 @@ pub(super) fn deliver_prepared_warm_continuation(
     })?;
     resolved.record_note(orch, run_id, Some(&launch.session_id), Some(turn_id));
     let author = prepared_launch_author(launch.resume_json.as_deref());
-    let delivered = crate::backends::stdin::send_user_message(
-        &orch.process_state,
-        run_id,
-        &resolved.content,
-        &launch.session_id,
-        None,
-        author,
-    );
-    pending_delivery.observe_warm_send(&delivered);
     pending_launch_turn.check_delivery(
         &launch.session_id,
         prepared_launch_reports_refusal(launch.origin, launch.resume_json.as_deref()),
-        delivered,
+        crate::backends::stdin::send_user_message(
+            &orch.process_state,
+            run_id,
+            &resolved.content,
+            &launch.session_id,
+            None,
+            author,
+        ),
     )?;
     crate::backends::rewind_checkpoint::bind_delivered_turn(
         owning_db,
@@ -4803,12 +4795,6 @@ fn continue_job_launch_locked_inner(
         } else {
             None
         };
-    let mut pending_delivery = PendingContinuationDelivery {
-        db: owning_db.clone(),
-        turn_id: Some(turn_id.clone()),
-        unstamped_notice_ids: Vec::new(),
-        delivery: crate::orchestrator::attention_push::TurnDelivery::NeverSent,
-    };
     let side_channel_notices =
         match crate::messages::side_channel::claim_pending_side_channel_for_job(&owning_db, job_id)
         {
@@ -4846,10 +4832,6 @@ fn continue_job_launch_locked_inner(
         }
     }
     if !side_channel_notices.is_empty() {
-        pending_delivery.unstamped_notice_ids = side_channel_notices
-            .iter()
-            .map(|notice| notice.id.clone())
-            .collect();
         crate::messages::transcript::insert_side_channel_events_sync(
             orch,
             &run_id,
@@ -4857,7 +4839,6 @@ fn continue_job_launch_locked_inner(
             Some(&turn_id),
             &side_channel_notices,
         )?;
-        pending_delivery.unstamped_notice_ids.clear();
     }
     let mut spoken_queue = SpokenPrompt::default();
     for queued in &queued_messages {
@@ -4973,24 +4954,30 @@ fn continue_job_launch_locked_inner(
         session_boundary.as_ref(),
         reseed_outcome.as_ref(),
     )?;
+    let mut stamped_pushes = UndeliveredPushes {
+        db: owning_db.clone(),
+        carrying_event_id: None,
+    };
     if let Some(text) = &push_summary {
         let receipts: Vec<crate::orchestrator::attention_push::PushReceipt> =
             drained_pushes.iter().map(Into::into).collect();
-        snapshots::store_attention_push_event(
-            orch,
-            &run_id,
-            &session_id,
-            snapshots::AttentionDelivery {
-                content: text,
-                items: &crate::messages::transcript::push_delivery_items(
-                    &drained_pushes,
-                    &push_items,
-                ),
-            },
-            &receipts,
-            now,
-            Some(&turn_id),
-        )?;
+        stamped_pushes.carrying_event_id = Some(
+            crate::execution::jobs::snapshots::store_attention_push_event(
+                orch,
+                &run_id,
+                &session_id,
+                crate::execution::jobs::snapshots::AttentionDelivery {
+                    content: text,
+                    items: &crate::messages::transcript::push_delivery_items(
+                        &drained_pushes,
+                        &push_items,
+                    ),
+                },
+                &receipts,
+                now,
+                Some(&turn_id),
+            )?,
+        );
     }
     if has_queued {
         for queued in &queued_messages {
@@ -5143,7 +5130,6 @@ fn continue_job_launch_locked_inner(
                 None,
                 author,
             );
-            pending_delivery.observe_warm_send(&delivered);
             pending_launch_turn.check_delivery(&session_id, reports_refusal, delivered)?;
         } else {
             let delivered = crate::backends::stdin::send_user_message_reactivating_goal(
@@ -5156,7 +5142,6 @@ fn continue_job_launch_locked_inner(
                 job_runnable,
                 goal_intent,
             );
-            pending_delivery.observe_warm_send(&delivered);
             let recorded = match pending_launch_turn.check_delivery(
                 &session_id,
                 reports_refusal,
@@ -5215,12 +5200,11 @@ fn continue_job_launch_locked_inner(
         stdin_event.turn_id = Some(&turn_id);
         stdin_event.bytes = Some(message_content.text.len());
         stdin_event.emit();
-        pending_delivery.turn_id = None;
+        stamped_pushes.delivered();
         super::stale_plan::confirm_delivered(orch, &turn_id, &run_id);
         true
     } else {
         drop(pending_launch_turn.launch_guard.take());
-        pending_delivery.delivery = crate::orchestrator::attention_push::TurnDelivery::Unknown;
         let started = super::start_prepared_job_session(
             orch,
             PreparedJob {
@@ -5259,7 +5243,7 @@ fn continue_job_launch_locked_inner(
             },
             identity_override,
         )?;
-        pending_delivery.turn_id = None;
+        stamped_pushes.delivered();
         pending_launch_turn.adopted();
         started
     };
@@ -5276,52 +5260,34 @@ fn continue_job_launch_locked_inner(
     })
 }
 
-struct PendingContinuationDelivery {
+struct UndeliveredPushes {
     db: Arc<LocalDb>,
-    turn_id: Option<String>,
-    unstamped_notice_ids: Vec<String>,
-    delivery: crate::orchestrator::attention_push::TurnDelivery,
+    carrying_event_id: Option<String>,
 }
 
-impl PendingContinuationDelivery {
-    fn observe_warm_send<T>(
-        &mut self,
-        result: &Result<T, crate::backends::stdin::InputDeliveryError>,
-    ) {
-        if !matches!(
-            result,
-            Err(crate::backends::stdin::InputDeliveryError::BeforeSend(_))
-        ) {
-            self.turn_id = None;
-        }
+impl UndeliveredPushes {
+    fn delivered(&mut self) {
+        self.carrying_event_id = None;
     }
 }
 
-impl Drop for PendingContinuationDelivery {
+impl Drop for UndeliveredPushes {
     fn drop(&mut self) {
-        let Some(turn_id) = self.turn_id.take() else {
+        let Some(event_id) = self.carrying_event_id.take() else {
             return;
         };
         let db = self.db.clone();
-        let delivery = self.delivery;
-        let unstamped_notice_ids = std::mem::take(&mut self.unstamped_notice_ids);
-        let result = cairn_core_base::storage::run_db_blocking(move || async move {
-            db.write(|conn| {
-                let turn_id = turn_id.clone();
-                let ids = unstamped_notice_ids.clone();
-                Box::pin(async move {
-                    use crate::orchestrator::attention_push;
-                    for id in ids {
-                        attention_push::return_side_channel_claim_conn(conn, &turn_id, &id).await?;
-                    }
-                    attention_push::revert_turn_deliveries_conn(conn, &turn_id, delivery).await
-                })
-            })
-            .await
-            .map_err(|error| error.to_string())
-        });
-        if let Err(error) = result {
-            log::error!("could not return undelivered continuation input: {error}");
+        match cairn_core_base::storage::run_db_blocking(move || async move {
+            crate::orchestrator::attention_push::revert_delivery(&db, &event_id)
+                .await
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(restored) => log::warn!(
+                "launch failed after recording an attention delivery; reverted it and returned {restored} push(es) to the pending queue for redelivery"
+            ),
+            Err(error) => log::error!(
+                "launch failed after recording an attention delivery, and reverting it failed ({error}); those wakes will not be redelivered"
+            ),
         }
     }
 }
@@ -7692,7 +7658,6 @@ pub mod testing {
 
     #[cfg(test)]
     pub(crate) struct RefusingControl {
-        pub(crate) failed_send_author: Option<cairn_models::interface::session::InputAuthor>,
         pub open_error: &'static str,
         pub next_send_error: Option<&'static str>,
         pub delivered: Arc<Mutex<Vec<String>>>,
@@ -7715,17 +7680,14 @@ pub mod testing {
             &mut self,
             input: &cairn_models::interface::session::SessionInput<'_>,
         ) -> Result<(), String> {
-            assert_eq!(
-                input.author,
-                self.failed_send_author.take().unwrap_or(self.author)
-            );
+            assert_eq!(input.author, self.author);
+            if let Some(reason) = self.next_send_error.take() {
+                return Err(reason.into());
+            }
             self.delivered
                 .lock()
                 .unwrap()
                 .push(input.content.text.clone());
-            if let Some(reason) = self.next_send_error.take() {
-                return Err(reason.into());
-            }
             Ok(())
         }
 
@@ -9086,7 +9048,6 @@ mod tests {
             let mut handle = RunHandle::new(
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(Some(Box::new(RefusingControl {
-                    failed_send_author: Some(InputAuthor::Cairn),
                     open_error: "unexpected cold open",
                     next_send_error: Some(reason),
                     delivered: delivered.clone(),
@@ -9107,14 +9068,6 @@ mod tests {
                 .capture_process_identity("run-0")
                 .unwrap();
 
-            crate::messages::queued::enqueue_async(
-                db,
-                "j",
-                "queued across an uncertain warm send",
-                crate::messages::queued::DeliveryUrgency::Queue,
-            )
-            .await
-            .unwrap();
             let attempt = |message: &'static str| {
                 let orch = orch.clone();
                 tokio::task::spawn_blocking(move || {
@@ -9147,24 +9100,7 @@ mod tests {
                 .expect("the operator prompt has an exact turn");
             assert_exact_delivery_refusal(&orch, "run-0", &refused, reason).await;
             assert_eq!(receipt_reads.load(Ordering::SeqCst), 0);
-            assert!(delivered.lock().unwrap()[0].contains("queued across an uncertain warm send"));
-            assert_eq!(
-                events_carrying(
-                    &orch,
-                    crate::transcripts::RELAYED_EVENT_TYPE,
-                    "queued across an uncertain warm send",
-                )
-                .await,
-                1
-            );
-            assert!(db
-                .query_opt_text(
-                    "SELECT id FROM queued_messages WHERE job_id='j' AND delivered_at IS NULL",
-                    (),
-                )
-                .await
-                .unwrap()
-                .is_none());
+            assert!(delivered.lock().unwrap().is_empty());
             assert_eq!(
                 orch.process_state.get_occupancy("run-0"),
                 Some(RunOccupancy::Idle)
@@ -9184,8 +9120,7 @@ mod tests {
                 Some(identity)
             );
             assert_eq!(receipt_reads.load(Ordering::SeqCst), 1);
-            assert!(delivered.lock().unwrap()[1].contains("try again"));
-            assert!(!delivered.lock().unwrap()[1].contains("queued across an uncertain warm send"));
+            assert!(delivered.lock().unwrap()[0].contains("try again"));
             assert_exact_delivery_refusal(&orch, "run-0", &refused, reason).await;
         }
     }

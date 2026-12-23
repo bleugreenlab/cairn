@@ -661,10 +661,6 @@ pub(crate) fn insert_side_channel_events_sync(
     for notice in notices {
         let event_id = ids::mint_child(run_id);
         let summary = notice.render();
-        let mut raw = side_channel_raw(notice);
-        if turn_id.is_some() {
-            raw["continuation_queue_claim"] = serde_json::json!(true);
-        }
         let transcript_event = TranscriptEvent {
             event_type: "system:message".to_string(),
             session_id: session_id.map(|s| s.to_string()),
@@ -679,7 +675,7 @@ pub(crate) fn insert_side_channel_events_sync(
             is_error: false,
             thinking_ms: None,
             queued_message_id: None,
-            raw: Some(raw),
+            raw: Some(side_channel_raw(notice)),
         };
         let data = transcript_event.observed().to_event_json();
         insert_system_event_sync(
@@ -1099,7 +1095,6 @@ mod tests {
             late_tool_result: None,
             created_at: 1,
             delivered_at: None,
-            replay_pending: false,
         };
         insert_side_channel_event(&orch, "run-1", Some("session-1"), &notice, false).await;
 
@@ -1573,7 +1568,6 @@ mod tests {
             }),
             created_at: 1,
             delivered_at: None,
-            replay_pending: false,
         };
         assert!(
             insert_side_channel_event(&orch, "run-1", Some("session-1"), &notice, false)
@@ -1623,7 +1617,6 @@ mod tests {
             late_tool_result: None,
             created_at: 1,
             delivered_at: None,
-            replay_pending: false,
         };
         insert_side_channel_events_sync(&orch, "run-1", Some("session-1"), None, &[notice])
             .unwrap();

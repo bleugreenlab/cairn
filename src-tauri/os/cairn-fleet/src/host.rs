@@ -4,12 +4,6 @@ use futures_util::future::BoxFuture;
 
 use super::callback_sink::CallbackSink;
 
-pub type RecordCheckInterruptions = for<'a> fn(
-    &'a cairn_core_base::storage::LocalDb,
-    &'a cairn_core_base::storage::check_lane_adoptions::Claim,
-    &'a [String],
-) -> BoxFuture<'a, Result<(), String>>;
-
 pub trait DeclaredCheckPolicy: Send + Sync {
     fn declares(&self, command: &str) -> bool;
     fn narrow_memory_class(&self) -> Option<NarrowMemoryClass>;
@@ -110,10 +104,4 @@ pub trait GrantBinding: Send + Sync {
     fn discard_ungranted(&self) -> BoxFuture<'_, Result<(), String>>;
     fn accept_grant(&self);
     fn record_release(&self, alone_waited_ms: Option<u64>);
-}
-
-#[derive(Clone, Copy)]
-pub enum FleetFactsChange<'a> {
-    Executor(&'a str),
-    Drains,
 }

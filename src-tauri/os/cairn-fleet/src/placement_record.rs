@@ -376,7 +376,7 @@ use std::collections::HashMap;
 
 pub const RECENT_PLACEMENT_DECISIONS: usize = 32;
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub(crate) fn record_admission_refusal(
         &self,
         executor_id: &str,

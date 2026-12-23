@@ -1978,7 +1978,7 @@ impl Act for Live {
     fn declare_capabilities(&self, profile: &mut InferenceProfile) {
         let settings = crate::config::settings::load_inference(&self.orch.config_dir);
         if let Some(declared) = settings.profiles.get(profile.id.as_str()) {
-            cairn_fleet::models::rules::declare_profile(profile, declared);
+            super::inference_route::declare_profile(profile, declared);
         }
     }
 

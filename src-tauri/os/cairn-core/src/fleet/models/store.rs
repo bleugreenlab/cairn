@@ -6,8 +6,8 @@ use cairn_inference::DeploymentId;
 use super::requests::{Request, RequestId, RequestState};
 use super::rules::{Pin, Preference};
 use super::settings::Ms;
-use crate::pools::PoolKey;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_fleet::pools::PoolKey;
 
 pub const ANSWERED_KEPT_MS: Ms = 7 * 24 * 3_600_000;
 

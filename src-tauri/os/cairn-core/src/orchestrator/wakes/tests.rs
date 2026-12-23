@@ -3882,7 +3882,6 @@ async fn digest_render_names_lifted_scope_and_live_wake() {
         occurrences: 3,
         latest_detail_uri: Some("latest".to_string()),
         late_tool_result: None,
-        replay_pending: false,
         content: None,
         created_at: 1,
         updated_at: 1,

@@ -414,7 +414,7 @@ pub fn lock_through_poison<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGu
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl<H> crate::runtime::FleetRuntime<H> {
+impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     pub fn authorize_mcp_relay(
         &self,
         executor_id: &str,
@@ -640,7 +640,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
 
 use crate::host::FleetHost;
 
-impl<H> crate::runtime::FleetRuntime<H> {
+type OperatorOutput<'a> = dyn Fn(&str, &str) + Sync + 'a;
+
+impl<const START_OPEN: bool, H> crate::runtime::FleetRuntime<START_OPEN, H> {
     // WHY: Sending output through the task lane would deadlock a run waiting for its result on that lane.
     fn handle_process_output(
         &self,
@@ -648,6 +650,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
         context_id: &str,
         stream_id: &str,
         payload: String,
+        note_operator_output: &OperatorOutput<'_>,
     ) -> RunnerCallbackResult {
         let Some(context) = self
             .runner_contexts
@@ -673,6 +676,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
             context.check_status_board.as_deref(),
             stream_id,
             &payload,
+            note_operator_output,
         );
         RunnerCallbackResult::Completed
     }
@@ -683,6 +687,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
         executor_id: &str,
         generation: u64,
         callback: RunnerCallback,
+        note_operator_output: &OperatorOutput<'_>,
     ) -> RunnerCallbackResult {
         let RunnerCallback::ProcessEvent {
             runner_context_id,
@@ -730,7 +735,13 @@ impl<H> crate::runtime::FleetRuntime<H> {
             }
         }
         if !payload.is_empty() {
-            return self.handle_process_output(orch, &runner_context_id, &stream_id, payload);
+            return self.handle_process_output(
+                orch,
+                &runner_context_id,
+                &stream_id,
+                payload,
+                note_operator_output,
+            );
         }
         RunnerCallbackResult::Completed
     }
@@ -742,8 +753,9 @@ impl<H> crate::runtime::FleetRuntime<H> {
         check_status_board: Option<&dyn crate::CheckProgress>,
         stream_id: &str,
         payload: &str,
+        note_operator_output: &OperatorOutput<'_>,
     ) {
-        self.note_operator_output(stream_id, payload);
+        note_operator_output(stream_id, payload);
         if !payload.is_empty() {
             if let Some(board) = check_status_board {
                 board.note_output(payload);
@@ -769,6 +781,7 @@ impl<H> crate::runtime::FleetRuntime<H> {
         &self,
         orch: &dyn CallbackSink,
         callback: RunnerCallback,
+        note_operator_output: &OperatorOutput<'_>,
     ) -> RunnerCallbackResult {
         if let RunnerCallback::ProcessEvent {
             runner_context_id,
@@ -777,7 +790,13 @@ impl<H> crate::runtime::FleetRuntime<H> {
             ..
         } = callback
         {
-            return self.handle_process_output(orch, &runner_context_id, &stream_id, payload);
+            return self.handle_process_output(
+                orch,
+                &runner_context_id,
+                &stream_id,
+                payload,
+                note_operator_output,
+            );
         }
         let context_id = match &callback {
             RunnerCallback::SandboxDenied {
@@ -807,209 +826,5 @@ impl<H> crate::runtime::FleetRuntime<H> {
             };
         };
         dispatch_batch_callback(orch, context, closed, callback).await
-    }
-}
-
-#[cfg(test)]
-mod relay_binding_tests {
-    use super::*;
-    use crate::enrollment::ExecutorHello;
-    use crate::testing::{
-        announced, authorize, fleet_entry, insert_bound_relay_context, relay_request,
-    };
-    use cairn_config::fleet::COLOCATED_EXECUTOR_ID;
-
-    fn attach_colocated(pool: &std::sync::Arc<crate::runtime::FleetRuntime<()>>) -> u64 {
-        let (_, link) = fleet_entry(COLOCATED_EXECUTOR_ID, "linux", 0, &[]);
-        pool.attach_advertised_executor_observed(
-            ExecutorHello::simulated(Arc::unwrap_or_clone(link.advertisement)),
-            link.sender,
-            true,
-            |_| {},
-            |_| {},
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn mcp_relay_authorization_binds_context_executor_generation_and_run() {
-        let pool = crate::runtime::FleetRuntime::<()>::default();
-        insert_bound_relay_context(&pool);
-
-        assert!(pool
-            .authorize_mcp_relay("executor-1", 7, "context", &relay_request(Some("run-1")))
-            .is_ok());
-        for (executor, generation, context, run_id) in [
-            ("executor-2", 7, "context", Some("run-1")),
-            ("executor-1", 8, "context", Some("run-1")),
-            ("executor-1", 7, "unknown", Some("run-1")),
-            ("executor-1", 7, "context", Some("run-2")),
-            ("executor-1", 7, "context", None),
-        ] {
-            assert!(pool
-                .authorize_mcp_relay(executor, generation, context, &relay_request(run_id))
-                .is_err());
-        }
-
-        let mut foreign_thread = relay_request(Some("run-1"));
-        foreign_thread.thread_id = Some("thread-owned-by-another-run".into());
-        assert!(pool
-            .authorize_mcp_relay("executor-1", 7, "context", &foreign_thread)
-            .unwrap_err()
-            .contains("thread identity"));
-    }
-
-    #[test]
-    fn an_overlapping_redial_rebinds_a_batch_still_bound_to_the_old_link() {
-        let pool = crate::runtime::FleetRuntime::<()>::default();
-        insert_bound_relay_context(&pool);
-        pool.reattach_relays(
-            "executor-1",
-            8,
-            &[announced("context", "request-1", "attempt-1")],
-        );
-        pool.relay_link_closed("executor-1", 7);
-        assert!(authorize(&pool, 8).is_ok());
-    }
-
-    #[test]
-    fn a_late_announcement_from_a_superseded_link_neither_rebinds_nor_revokes() {
-        let pool = std::sync::Arc::new(crate::runtime::FleetRuntime::<()>::default());
-        let old = attach_colocated(&pool);
-        let authorize_at = |generation| {
-            pool.authorize_mcp_relay(
-                COLOCATED_EXECUTOR_ID,
-                generation,
-                "context",
-                &relay_request(Some("run-1")),
-            )
-        };
-        insert_bound_relay_context(&pool);
-        {
-            let mut contexts = pool.runner_contexts.lock().unwrap();
-            let binding = contexts
-                .get_mut("context")
-                .unwrap()
-                .context
-                .executor_binding
-                .as_mut()
-                .unwrap();
-            binding.executor_id = COLOCATED_EXECUTOR_ID.into();
-            binding.link = BatchLink::Bound(old);
-        }
-        let new = attach_colocated(&pool);
-        assert!(new > old);
-        let batch = announced("context", "request-1", "attempt-1");
-        pool.reattach_relays(COLOCATED_EXECUTOR_ID, new, std::slice::from_ref(&batch));
-        assert!(authorize_at(new).is_ok());
-
-        pool.reattach_relays(COLOCATED_EXECUTOR_ID, old, std::slice::from_ref(&batch));
-        assert!(authorize_at(new).is_ok(), "a stale naming does not rebind");
-        pool.reattach_relays(COLOCATED_EXECUTOR_ID, old, &[]);
-        assert!(
-            pool.holds_runner_context("context"),
-            "a stale omission does not revoke"
-        );
-        assert!(authorize_at(new).is_ok());
-    }
-
-    #[test]
-    fn a_batch_binding_never_moves_to_an_older_link() {
-        let pool = crate::runtime::FleetRuntime::<()>::default();
-        insert_bound_relay_context(&pool);
-        pool.reattach_relays(
-            "executor-1",
-            9,
-            &[announced("context", "request-1", "attempt-1")],
-        );
-        pool.relay_link_closed("executor-1", 9);
-        pool.reattach_relays(
-            "executor-1",
-            8,
-            &[announced("context", "request-1", "attempt-1")],
-        );
-        pool.reattach_relays("executor-1", 8, &[]);
-        assert!(pool.holds_runner_context("context"));
-        assert!(authorize(&pool, 8)
-            .unwrap_err()
-            .starts_with("relay detached"));
-        pool.reattach_relays(
-            "executor-1",
-            10,
-            &[announced("context", "request-1", "attempt-1")],
-        );
-        assert!(authorize(&pool, 10).is_ok());
-    }
-
-    #[test]
-    fn a_batch_relay_not_reannounced_for_its_attempt_is_revoked_by_name() {
-        for (executor, announcement) in [
-            ("executor-1", announced("context", "request-2", "attempt-1")),
-            ("executor-1", announced("context", "request-1", "attempt-2")),
-            ("executor-1", announced("other", "request-1", "attempt-1")),
-            ("executor-2", announced("context", "request-1", "attempt-1")),
-        ] {
-            let pool = crate::runtime::FleetRuntime::<()>::default();
-            insert_bound_relay_context(&pool);
-            pool.relay_link_closed("executor-1", 7);
-            pool.reattach_relays(executor, 8, std::slice::from_ref(&announcement));
-            if executor == "executor-2" {
-                assert!(
-                    pool.holds_runner_context("context"),
-                    "another executor's reattach says nothing about this batch"
-                );
-                pool.reattach_relays("executor-1", 8, &[]);
-            }
-            assert!(!pool.holds_runner_context("context"), "{announcement:?}");
-            let refused = authorize(&pool, 8).unwrap_err();
-            assert!(
-                refused.starts_with("relay revoked: executor executor-1 reattached at ")
-                    && refused.ends_with(" (link 8) without announcing this batch"),
-                "{refused}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_batch_bound_to_the_reattaching_link_is_kept_unannounced() {
-        let pool = crate::runtime::FleetRuntime::<()>::default();
-        insert_bound_relay_context(&pool);
-        pool.runner_contexts
-            .lock()
-            .unwrap()
-            .get_mut("context")
-            .unwrap()
-            .context
-            .executor_binding
-            .as_mut()
-            .unwrap()
-            .link = BatchLink::Bound(8);
-        pool.reattach_relays("executor-1", 8, &[]);
-        assert!(authorize(&pool, 8).is_ok());
-    }
-
-    #[test]
-    fn the_closed_context_ledger_keys_by_digest_only() {
-        let pool = crate::runtime::FleetRuntime::<()>::default();
-        insert_bound_relay_context(&pool);
-        pool.cancel_runner_contexts_for_request("request-1", "attempt-1");
-        let keys = pool.closed_runner_context_keys();
-        assert_eq!(keys, [ClosedRunnerContexts::key("context")]);
-        assert!(keys.iter().all(|key| {
-            !key.windows("context".len())
-                .any(|window| window == b"context")
-        }));
-        assert!(authorize(&pool, 7)
-            .unwrap_err()
-            .starts_with("the batch that held this relay was cancelled at "));
-        assert!(pool
-            .authorize_mcp_relay(
-                "executor-1",
-                7,
-                "never-issued",
-                &relay_request(Some("run-1"))
-            )
-            .unwrap_err()
-            .starts_with("unknown runner callback context: not issued by this runner process"));
     }
 }

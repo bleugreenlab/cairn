@@ -1,4 +1,3 @@
-use crate::fleet::DispatchFleetExt as _;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

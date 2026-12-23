@@ -1,33 +1,8 @@
-use crate::fleet::Fleet;
-use crate::fleet::*;
 use cairn_fleet::queue::*;
 
 #[cfg(any(test, feature = "test-utils"))]
-pub trait QueueTestingFleetExt {
-    fn claim_job_command_for_test(
-        &self,
-        request_id: &str,
-        job_id: &str,
-        generation: u64,
-    ) -> tokio::sync::oneshot::Receiver<super::CellOutcome>;
-    fn claim_job_work_for_test(
-        &self,
-        request_id: &str,
-        job_id: &str,
-        generation: u64,
-        priority: super::CellPriority,
-    ) -> tokio::sync::oneshot::Receiver<super::CellOutcome>;
-    fn decline_for_provisioning_for_test(
-        &self,
-        request_id: &str,
-        holder: &str,
-        generation: u64,
-    ) -> tokio::sync::oneshot::Receiver<super::CellOutcome>;
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl QueueTestingFleetExt for Fleet {
-    fn claim_job_command_for_test(
+impl super::Fleet {
+    pub fn claim_job_command_for_test(
         &self,
         request_id: &str,
         job_id: &str,
@@ -41,7 +16,7 @@ impl QueueTestingFleetExt for Fleet {
         )
     }
 
-    fn claim_job_work_for_test(
+    pub fn claim_job_work_for_test(
         &self,
         request_id: &str,
         job_id: &str,
@@ -122,7 +97,7 @@ impl QueueTestingFleetExt for Fleet {
         receiver
     }
 
-    fn decline_for_provisioning_for_test(
+    pub fn decline_for_provisioning_for_test(
         &self,
         request_id: &str,
         holder: &str,

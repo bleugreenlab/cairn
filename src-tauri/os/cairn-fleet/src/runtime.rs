@@ -22,37 +22,12 @@ use cairn_common::executor_protocol::{
     MachineRole, PlacementDecision, ProjectPlacementRequirements,
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
-pub struct FleetRuntime<H = ()> {
-    pub(crate) check_adoptions: Arc<Mutex<crate::check_adoptions::CheckAdoptions<H>>>,
-    pub in_flight: Mutex<crate::coalescing::FleetInFlight<H>>,
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) reseat_waiting_probe: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-    pub host_runtime: Option<tokio::runtime::Handle>,
-
-    deferred_acks: Mutex<HashMap<String, Vec<(String, String)>>>,
-    pub(crate) test_admission_open: bool,
-    pub models: Arc<crate::models::state::ModelPlacement>,
-    pub(crate) listener_rotation_control:
-        Arc<Mutex<Option<Arc<dyn crate::enrollment::ListenerRotationControl>>>>,
-    pub(crate) disconnect_origins:
-        Arc<Mutex<HashMap<(String, u64), crate::enrollment::ExecutorDisconnectOrigin>>>,
-    pub(crate) management: Arc<crate::management::ExecutorManagementState>,
-    job_residency_observers: Arc<Mutex<JobResidencyObservers>>,
-    home_grant_observers: Arc<Mutex<Vec<HomeGrantObserver>>>,
-    enrollment_gate_changed: Arc<tokio::sync::Notify>,
-    enrollment_admission: ExecutorEnrollmentAdmission,
+pub struct FleetRuntime<const START_OPEN: bool, H = ()> {
     pub executor_listener: Arc<ExecutorListenerPublication>,
-    pub(crate) operator_adoptions: Arc<Mutex<crate::operator_adoptions::OperatorAdoptions>>,
-    request_publication: Arc<Mutex<HashMap<String, ObservedPublication>>>,
-    publication_observer: std::sync::OnceLock<PublicationObserver>,
-    facts_observer: std::sync::OnceLock<fn(crate::host::FleetFactsChange<'_>)>,
-    #[cfg(any(test, feature = "test-utils"))]
-    result_ack_probe: Arc<Mutex<Option<ResultAckProbe>>>,
-    pending_exact_scratch: Arc<Mutex<HashMap<String, PendingExactScratchProbe>>>,
     // WHY: lock order: always after `connections` where both are held.
     pub enrolled_remotes: Arc<Mutex<HashMap<String, EnrolledRemoteRecord>>>,
     pub connections: Arc<ConnectionTable>,
@@ -65,23 +40,15 @@ pub struct FleetRuntime<H = ()> {
     pub placing: Arc<Mutex<PlacementState<H>>>,
     pub placing_deadline: Arc<tokio::sync::Notify>,
     pub placing_task: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) merge_queue_room: crate::merge_queue_readiness::MergeQueueRoomChanges,
     pub queue: Arc<queue::ExecutionQueue>,
     pub desired_runtime_policies:
         Arc<Mutex<HashMap<String, cairn_common::executor_protocol::ExecutorRuntimePolicy>>>,
-    pub drain_projection: Arc<Mutex<drain_projection::DrainProjection>>,
+    pub drain_projection: Arc<Mutex<drain_projection::DrainProjection<START_OPEN>>>,
     pub machine_roles: Arc<Mutex<HashMap<String, MachineRole>>>,
-    pub(crate) object_mirror_refresh: Arc<Mutex<()>>,
-    pub object_mirror_settings: Mutex<Option<BTreeMap<String, crate::object_link::MirrorOptIn>>>,
+    pub object_mirror_refresh: Arc<Mutex<()>>,
     pub publish_kinds:
         Arc<Mutex<HashMap<String, Vec<cairn_common::executor_protocol::PublicationKind>>>>,
     pub publisher_hosts: Arc<Mutex<HashMap<String, String>>>,
-    pub publisher_changes: crate::publishers::PublisherChanges,
-    pub purposes: Arc<Mutex<crate::purpose::PurposeRegistry>>,
-    pub purpose_quiesced: Arc<tokio::sync::Notify>,
-    pub purpose_joiners: Arc<Mutex<crate::purpose::PurposeJoiners>>,
-    pub purpose_debts_loaded: crate::purpose::PurposeDebtsLoaded,
-    pub purpose_debt_journal_error: Arc<Mutex<Option<String>>>,
     pub(crate) inference_routes: Mutex<crate::model_room::InferenceRoutes>,
     pub(crate) inference_witness_waiters: Mutex<crate::model_room::InferenceWitnessWaiters>,
     pub(crate) paired_linux_observations:
@@ -104,7 +71,6 @@ pub struct FleetRuntime<H = ()> {
     // WHY: A reader holding both locks acquires context history after live contexts, never before.
     pub closed_runner_contexts: Arc<Mutex<crate::callback_sink::ClosedRunnerContexts>>,
     pub(crate) resident_process_subscribers: Arc<Mutex<resident_relay::ResidentProcessSubscribers>>,
-    pub(crate) node_scratch_subscribers: Mutex<Vec<crate::node_scratch::NodeScratchSubscriber<H>>>,
     pub resident_output: output_guard::SharedRelayedOutput,
     pub expected_executor_build_ids: Arc<Mutex<HashMap<String, String>>>,
     // WHY: lock order: locked last wherever it is locked with anything else.
@@ -167,18 +133,9 @@ pub struct FleetRuntime<H = ()> {
     pub adopting: Arc<Mutex<HashSet<String>>>,
 }
 
-impl<H> Default for FleetRuntime<H> {
+impl<const START_OPEN: bool, H> Default for FleetRuntime<START_OPEN, H> {
     fn default() -> Self {
         Self {
-            test_admission_open: false,
-            models: Default::default(),
-            listener_rotation_control: Default::default(),
-            disconnect_origins: Default::default(),
-            management: Default::default(),
-            job_residency_observers: Default::default(),
-            home_grant_observers: Default::default(),
-            enrollment_gate_changed: Default::default(),
-            enrollment_admission: Default::default(),
             executor_listener: Default::default(),
             enrolled_remotes: Default::default(),
             connections: Default::default(),
@@ -190,34 +147,13 @@ impl<H> Default for FleetRuntime<H> {
             placing: Default::default(),
             placing_deadline: Default::default(),
             placing_task: Default::default(),
-            merge_queue_room: Default::default(),
             queue: Default::default(),
             drain_projection: Default::default(),
-            pending_exact_scratch: Default::default(),
-            operator_adoptions: Default::default(),
-            deferred_acks: Default::default(),
-            check_adoptions: Default::default(),
-            in_flight: Default::default(),
-            #[cfg(any(test, feature = "test-utils"))]
-            reseat_waiting_probe: Default::default(),
-            host_runtime: Default::default(),
-            request_publication: Default::default(),
-            publication_observer: Default::default(),
-            facts_observer: Default::default(),
-            #[cfg(any(test, feature = "test-utils"))]
-            result_ack_probe: Default::default(),
             machine_roles: Default::default(),
             publish_kinds: Default::default(),
             desired_runtime_policies: Default::default(),
             object_mirror_refresh: Default::default(),
-            object_mirror_settings: Default::default(),
             publisher_hosts: Default::default(),
-            publisher_changes: Default::default(),
-            purposes: Default::default(),
-            purpose_quiesced: Default::default(),
-            purpose_joiners: Default::default(),
-            purpose_debts_loaded: Default::default(),
-            purpose_debt_journal_error: Default::default(),
             inference_routes: Default::default(),
             inference_witness_waiters: Default::default(),
             paired_linux_observations: Default::default(),
@@ -236,7 +172,6 @@ impl<H> Default for FleetRuntime<H> {
             runner_contexts: Default::default(),
             closed_runner_contexts: Default::default(),
             resident_process_subscribers: Default::default(),
-            node_scratch_subscribers: Default::default(),
             resident_output: Default::default(),
             expected_executor_build_ids: Default::default(),
             executor_artifact_builds: Default::default(),
@@ -293,7 +228,7 @@ pub struct AdmissionSendError {
     pub reason: PlacementRejectionReason,
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn send_new_admission(
         &self,
         selected: &crate::connection::SelectedExecutor,
@@ -442,7 +377,10 @@ impl<H> FleetRuntime<H> {
 
     // WHY: lock order: the caller holds projection before connections,
     // including enqueue, on every path.
-    pub fn stamp_drain_projection(&self, projection: &drain_projection::DrainProjection) {
+    pub fn stamp_drain_projection(
+        &self,
+        projection: &drain_projection::DrainProjection<START_OPEN>,
+    ) {
         let mut connections = self.connections.lock();
         for (executor_id, entry) in connections.iter_mut() {
             let stamp = projection.link_stamp(executor_id, Some(&entry.drain_blockers));
@@ -475,7 +413,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn lock_placing(&self) -> std::sync::MutexGuard<'_, PlacementState<H>> {
         self.placing
             .lock()
@@ -505,7 +443,7 @@ impl<H> FleetRuntime<H> {
     }
 }
 
-impl<H> FleetRuntime<H> {
+impl<const START_OPEN: bool, H> FleetRuntime<START_OPEN, H> {
     pub fn bind_runner_context(
         &self,
         batch: Option<&cairn_common::executor_protocol::ProcessBatch>,
@@ -528,487 +466,5 @@ impl<H> FleetRuntime<H> {
             attempt_id: request.attempt_id.clone(),
         });
         Ok(())
-    }
-}
-
-impl<H> FleetRuntime<H> {
-    pub fn attach_queue_journal(
-        &self,
-        db: Arc<cairn_core_base::storage::LocalDb>,
-        runner_incarnation: String,
-    ) {
-        crate::queue::spawn_queue_journal(db, runner_incarnation, self.queue.clone());
-    }
-
-    pub fn placement_counters(&self) -> &counters::FleetCounters {
-        &self.counters
-    }
-
-    pub fn spawn_placement_counter_log(&self) {
-        counters::spawn_minute_log(&self.counters);
-    }
-
-    pub fn attach_runner_event_journal(
-        &self,
-        db: Arc<cairn_core_base::storage::LocalDb>,
-        runner_incarnation: String,
-    ) {
-        if let Err(error) = self
-            .runner_events
-            .attach_journal(db.clone(), &runner_incarnation)
-        {
-            log::error!("runner event journal did not attach: {error}");
-        }
-        let _ = self.runner_incarnation.set(runner_incarnation);
-    }
-
-    pub fn runner_events(&self) -> &crate::runner_events::RunnerEvents {
-        &self.runner_events
-    }
-
-    pub fn runner_incarnation(&self) -> Option<&str> {
-        self.runner_incarnation.get().map(String::as_str)
-    }
-
-    pub fn queue_journal_error(&self) -> Option<String> {
-        self.queue.journal_error()
-    }
-}
-
-struct PendingExactScratchProbe {
-    executor_id: String,
-    generation: u64,
-    scratch_id: String,
-    waiter: tokio::sync::oneshot::Sender<Result<Vec<String>, String>>,
-}
-
-impl<H> FleetRuntime<H> {
-    pub async fn probe_exact_scratch(
-        &self,
-        executor_id: &str,
-        device_id: &str,
-        scratch_id: &str,
-    ) -> Result<Vec<String>, String> {
-        let (generation, sender) = {
-            let connections = self.connections.lock();
-            let entry = connections
-                .get(executor_id)
-                .ok_or("reconnect the executor and file again")?;
-            if entry.identity.device_id != device_id {
-                return Err(
-                    "the executor changed devices; resolve its identity and file again".into(),
-                );
-            }
-            (entry.generation, entry.sender.clone())
-        };
-        let correlation_id = uuid::Uuid::new_v4().to_string();
-        let (waiter, rx) = tokio::sync::oneshot::channel();
-        self.pending_exact_scratch
-            .lock()
-            .unwrap()
-            .retain(|_, probe| !probe.waiter.is_closed());
-        self.pending_exact_scratch.lock().unwrap().insert(
-            correlation_id.clone(),
-            PendingExactScratchProbe {
-                executor_id: executor_id.into(),
-                generation,
-                scratch_id: scratch_id.into(),
-                waiter,
-            },
-        );
-        let sent = sender.send(ExecutorMessage::ExactScratchProbe {
-            correlation_id: correlation_id.clone(),
-            executor_id: executor_id.into(),
-            generation,
-            scratch_id: scratch_id.into(),
-        });
-        let result = if sent.is_ok() {
-            // WHY: the executor compares the scratch with its synced head, which reads every file
-            // changed since its last snapshot.
-            tokio::time::timeout(std::time::Duration::from_secs(30), rx)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or_else(|| {
-                    "the executor did not answer; check its connection and file again".to_string()
-                })
-                .and_then(|result| result)
-        } else {
-            Err("the executor disconnected; reconnect it and file again".into())
-        };
-        self.pending_exact_scratch
-            .lock()
-            .unwrap()
-            .remove(&correlation_id);
-        result
-    }
-
-    pub fn complete_exact_scratch_probe(
-        &self,
-        executor_id: &str,
-        generation: u64,
-        correlation_id: &str,
-        scratch_id: &str,
-        result: Result<Vec<String>, String>,
-    ) {
-        let mut pending = self.pending_exact_scratch.lock().unwrap();
-        if pending.get(correlation_id).is_some_and(|probe| {
-            probe.executor_id == executor_id
-                && probe.generation == generation
-                && probe.scratch_id == scratch_id
-        }) {
-            if let Some(probe) = pending.remove(correlation_id) {
-                let _ = probe.waiter.send(result);
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ObservedPublication {
-    pub attempt_id: String,
-    pub delta_bytes: Option<u64>,
-    pub since_ms: i64,
-}
-
-type PublicationObserver = fn(&str, &ObservedPublication);
-
-#[cfg(any(test, feature = "test-utils"))]
-type ResultAckProbe = Arc<dyn Fn(&str, &str) + Send + Sync>;
-
-impl<H> FleetRuntime<H> {
-    pub fn install_facts_observer(&self, observer: fn(crate::host::FleetFactsChange<'_>)) {
-        let _ = self.facts_observer.set(observer);
-    }
-
-    pub fn observe_facts_change(&self, change: crate::host::FleetFactsChange<'_>) {
-        if let Some(observer) = self.facts_observer.get() {
-            observer(change);
-        }
-    }
-
-    pub fn install_publication_observer(&self, observer: PublicationObserver) {
-        let _ = self.publication_observer.set(observer);
-    }
-
-    pub fn observe_result_upload(
-        &self,
-        request_id: &str,
-        attempt_id: &str,
-        delta_bytes: Option<u64>,
-    ) {
-        if self.replaced_attempt(request_id, attempt_id) {
-            return;
-        }
-        let fresh = || ObservedPublication {
-            attempt_id: attempt_id.to_owned(),
-            delta_bytes,
-            since_ms: chrono::Utc::now().timestamp_millis(),
-        };
-        let observed = {
-            let mut requests = self.request_publication.lock().unwrap();
-            let observed = requests.entry(request_id.to_owned()).or_insert_with(fresh);
-            if observed.attempt_id != attempt_id {
-                *observed = fresh();
-            } else if delta_bytes.is_some() {
-                observed.delta_bytes = delta_bytes;
-            }
-            observed.clone()
-        };
-        if let Some(observer) = self.publication_observer.get() {
-            observer(request_id, &observed);
-        }
-    }
-
-    pub fn observed_publication(&self, request_id: &str) -> Option<ObservedPublication> {
-        let observed = self
-            .request_publication
-            .lock()
-            .unwrap()
-            .get(request_id)
-            .cloned()?;
-        (!self.replaced_attempt(request_id, &observed.attempt_id)).then_some(observed)
-    }
-
-    pub fn request_is_publishing(&self, request_id: &str) -> bool {
-        self.observed_publication(request_id).is_some()
-    }
-
-    pub fn retire_attempt_publication(&self, request_id: &str, attempt_id: &str) {
-        let mut requests = self.request_publication.lock().unwrap();
-        if requests
-            .get(request_id)
-            .is_some_and(|observed| observed.attempt_id == attempt_id)
-        {
-            requests.remove(request_id);
-        }
-    }
-
-    pub fn settle_request_publication(&self, request_id: &str) {
-        self.request_publication.lock().unwrap().remove(request_id);
-    }
-    #[cfg(any(test, feature = "test-utils"))]
-    pub fn set_result_ack_probe_for_test(&self, probe: ResultAckProbe) {
-        *self.result_ack_probe.lock().unwrap() = Some(probe);
-    }
-
-    pub fn send_result_ack(&self, executor_id: &str, request_id: &str, attempt_id: &str) {
-        self.retire_attempt_publication(request_id, attempt_id);
-        self.send_result_ack_frame(executor_id, request_id, attempt_id, || {
-            #[cfg(any(test, feature = "test-utils"))]
-            if let Some(probe) = self.result_ack_probe.lock().unwrap().clone() {
-                probe(request_id, attempt_id);
-            }
-        });
-    }
-}
-
-#[cfg(any(test, feature = "test-utils"))]
-impl<H> FleetRuntime<H> {
-    pub fn open_admission_for_test(mut self) -> Self {
-        self.test_admission_open = true;
-        self.drain_projection.lock().unwrap().initialized = true;
-        self
-    }
-}
-
-type JobResidencyObserver = Arc<dyn Fn(String) + Send + Sync>;
-
-#[derive(Default)]
-struct JobResidencyObservers {
-    observers: Vec<JobResidencyObserver>,
-    reported: HashMap<String, HashSet<String>>,
-}
-
-impl<H> FleetRuntime<H> {
-    pub fn subscribe_job_residency_observed(
-        &self,
-        observer: impl Fn(String) + Send + Sync + 'static,
-    ) {
-        self.job_residency_observers
-            .lock()
-            .unwrap()
-            .observers
-            .push(Arc::new(observer));
-    }
-
-    pub fn note_reported_job_residencies(&self, executor_id: &str, jobs: HashSet<String>) {
-        let (appeared, observers) = {
-            let mut state = self.job_residency_observers.lock().unwrap();
-            let previous = state
-                .reported
-                .insert(executor_id.to_string(), jobs.clone())
-                .unwrap_or_default();
-            let appeared = jobs.difference(&previous).cloned().collect::<Vec<_>>();
-            (appeared, state.observers.clone())
-        };
-        for job in appeared {
-            for observer in &observers {
-                observer(job.clone());
-            }
-        }
-    }
-}
-
-type HomeGrantObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
-
-impl<H> FleetRuntime<H> {
-    pub fn subscribe_home_granted(&self, observer: impl Fn(&str, &str) + Send + Sync + 'static) {
-        self.home_grant_observers
-            .lock()
-            .unwrap()
-            .push(Arc::new(observer));
-    }
-
-    pub fn note_home_granted(&self, job_id: &str, request_id: &str) {
-        let observers = self.home_grant_observers.lock().unwrap().clone();
-        for observer in &observers {
-            observer(job_id, request_id);
-        }
-    }
-
-    pub async fn runner_stopped(&self) {
-        self.runner_stop.stopped().await;
-    }
-}
-
-#[derive(Clone)]
-struct ExecutorEnrollmentAdmission {
-    sealed: Arc<std::sync::atomic::AtomicBool>,
-    gate: Arc<tokio::sync::Mutex<ExecutorEnrollmentGate>>,
-}
-
-impl Default for ExecutorEnrollmentAdmission {
-    fn default() -> Self {
-        let gate = ExecutorEnrollmentGate::default();
-        Self {
-            sealed: gate.sealed.clone(),
-            gate: Arc::new(tokio::sync::Mutex::new(gate)),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct ExecutorEnrollmentGate {
-    sealed: Arc<std::sync::atomic::AtomicBool>,
-    colocated_sealed: bool,
-    enrollment_mutations_sealed: bool,
-    refusal_deadline: Option<tokio::time::Instant>,
-    revoked_for_teardown: std::collections::BTreeSet<(String, String)>,
-    refusal_delivered: std::collections::BTreeSet<(String, String)>,
-    delivery_changed: Arc<tokio::sync::Notify>,
-}
-
-impl ExecutorEnrollmentGate {
-    pub fn seal(&mut self) {
-        self.sealed
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.seal_enrollment_mutations();
-    }
-
-    pub fn seal_enrollment_mutations(&mut self) {
-        self.enrollment_mutations_sealed = true;
-    }
-
-    pub fn enrollment_mutations_sealed(&self) -> bool {
-        self.enrollment_mutations_sealed
-    }
-
-    pub fn seal_colocated(&mut self) {
-        self.colocated_sealed = true;
-    }
-
-    pub fn is_colocated_sealed(&self) -> bool {
-        self.is_sealed() || self.colocated_sealed
-    }
-
-    pub fn is_sealed(&self) -> bool {
-        self.sealed.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub fn open_refusal_window(&mut self, deadline: tokio::time::Instant) {
-        if self.is_sealed() {
-            self.refusal_deadline = Some(deadline);
-        }
-    }
-
-    pub fn refusal_deadline(&self) -> Option<tokio::time::Instant> {
-        self.refusal_deadline
-            .filter(|deadline| tokio::time::Instant::now() < *deadline)
-    }
-
-    pub fn record_teardown_revocation(&mut self, identity: (String, String)) {
-        self.revoked_for_teardown.insert(identity);
-    }
-
-    pub fn was_revoked_for_teardown(&self, identity: &(String, String)) -> bool {
-        self.revoked_for_teardown.contains(identity)
-    }
-
-    pub fn record_refusal_delivery(&mut self, identity: (String, String)) {
-        if self.was_revoked_for_teardown(&identity) && self.refusal_delivered.insert(identity) {
-            self.delivery_changed.notify_one();
-        }
-    }
-
-    pub fn refusal_deliveries(&self) -> &std::collections::BTreeSet<(String, String)> {
-        &self.refusal_delivered
-    }
-
-    pub fn delivery_changed(&self) -> Arc<tokio::sync::Notify> {
-        self.delivery_changed.clone()
-    }
-
-    pub fn close_refusal_window(&mut self) {
-        self.refusal_deadline = None;
-    }
-}
-
-impl<H> FleetRuntime<H> {
-    pub fn enrollment_gate_changed(&self) -> Arc<tokio::sync::Notify> {
-        self.enrollment_gate_changed.clone()
-    }
-
-    pub async fn enrollment_admission(
-        &self,
-    ) -> tokio::sync::OwnedMutexGuard<ExecutorEnrollmentGate> {
-        self.enrollment_admission.gate.clone().lock_owned().await
-    }
-
-    pub fn executor_admission_sealed(&self) -> bool {
-        self.enrollment_admission
-            .sealed
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    pub fn notify_enrollment_gate_changed(&self) {
-        self.enrollment_gate_changed.notify_waiters();
-    }
-}
-
-impl<H> FleetRuntime<H> {
-    pub fn defer_result_acknowledgements(&self, request_id: &str) {
-        self.deferred_acks
-            .lock()
-            .unwrap()
-            .entry(request_id.into())
-            .or_default();
-    }
-
-    pub fn has_deferred_result_acknowledgements(&self, request_id: &str) -> bool {
-        self.deferred_acks.lock().unwrap().contains_key(request_id)
-    }
-
-    pub fn defer_acknowledgement_if_pending(
-        &self,
-        executor_id: &str,
-        key: &crate::RequestIdentity,
-        has_claim: bool,
-    ) -> bool {
-        let mut deferred = self.deferred_acks.lock().unwrap();
-        if has_claim {
-            deferred.entry(key.0.clone()).or_default();
-        }
-        let Some(delivered) = deferred.get_mut(&key.0) else {
-            return false;
-        };
-        let attempt = (key.1.clone(), executor_id.to_string());
-        if !delivered.contains(&attempt) {
-            delivered.push(attempt);
-        }
-        true
-    }
-
-    pub fn take_deferred_result_acknowledgements(&self, request_id: &str) -> Vec<(String, String)> {
-        self.deferred_acks
-            .lock()
-            .unwrap()
-            .remove(request_id)
-            .unwrap_or_default()
-    }
-
-    pub fn take_settled_check_acknowledgements(
-        &self,
-        identity: &crate::RequestIdentity,
-        other_claims_remain: bool,
-    ) -> HashSet<(String, String)> {
-        let mut deferred = self.deferred_acks.lock().unwrap();
-        let mut delivered = HashSet::new();
-        if let Some(pending) = deferred.get_mut(&identity.0) {
-            pending.retain(|(attempt, executor)| {
-                if attempt == &identity.1 {
-                    delivered.insert((attempt.clone(), executor.clone()));
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        if other_claims_remain {
-            deferred.entry(identity.0.clone()).or_default();
-        } else if let Some(pending) = deferred.remove(&identity.0) {
-            delivered.extend(pending);
-        }
-        delivered
     }
 }

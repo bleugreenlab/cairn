@@ -1,6 +1,5 @@
 use super::requests::seat::RequestedSeat;
 use super::*;
-use crate::fleet::SelectionFleetExt as _;
 use cairn_config::project_source::ConfigRevision;
 
 #[derive(Debug, Clone, serde::Serialize)]

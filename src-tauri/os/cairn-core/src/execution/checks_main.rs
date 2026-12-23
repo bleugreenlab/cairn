@@ -10,13 +10,6 @@ mod pass_failure;
 pub(crate) mod promotion;
 mod restart_streaks;
 
-#[cfg(test)]
-use crate::fleet::CheckAdoptionsFleetInternal as _;
-#[cfg(test)]
-use crate::fleet::DrainProjectionFleetExt as _;
-#[cfg(test)]
-use crate::fleet::HealthFleetExt as _;
-use crate::fleet::SelectionFleetInternal as _;
 use promotion::MERGE_QUEUE_CADENCE;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -8412,7 +8405,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_debt_waiter_wakes_only_when_the_question_owes_nothing() {
-        let fleet = crate::fleet::open_test_fleet();
+        let fleet = crate::fleet::Fleet::default();
         let key = cairn_fleet::purpose::PurposeKey::main_cadence("p", "rust-tests", "linux");
         let old = ("old".to_string(), "old-attempt".to_string());
         fleet.admit_purpose_for_test(&key, &old, 10);
@@ -8429,7 +8422,7 @@ mod tests {
                 .is_err(),
             "an owed question does not wake its waiter"
         );
-        fleet.settle_leader_purpose(&old, None);
+        fleet.finish_purpose_for_test(&old);
         tokio::time::timeout(Duration::from_secs(5), cleared)
             .await
             .expect("settlement wakes the waiter")

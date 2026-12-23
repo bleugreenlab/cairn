@@ -1,10 +1,6 @@
 use super::*;
 use crate::execution::checks::requests::{load_request, subscribe_settlements};
 use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::ListenerFleetExt as _;
 
 const AGENT_BRANCH: &str = "agent/proj-7-builder-0";
 const HOME: &str = "cairn://p/proj/7/1/builder";

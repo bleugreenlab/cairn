@@ -318,7 +318,7 @@ impl DispatchNarrator {
 
     pub(super) fn next(
         &mut self,
-        dispatch: &cairn_fleet::coalescing::CheckDispatch,
+        dispatch: &crate::fleet::CheckDispatch,
         now_unix_ms: u64,
     ) -> Option<CheckPhaseStatus> {
         let status = self.render(dispatch, now_unix_ms);
@@ -331,7 +331,7 @@ impl DispatchNarrator {
 
     pub(super) fn render(
         &mut self,
-        dispatch: &cairn_fleet::coalescing::CheckDispatch,
+        dispatch: &crate::fleet::CheckDispatch,
         now_unix_ms: u64,
     ) -> CheckPhaseStatus {
         use cairn_fleet::placement_state::CheckDispatchPhase;
@@ -425,14 +425,14 @@ impl DispatchNarrator {
 pub(super) fn check_dispatch(
     fleet: &crate::fleet::Fleet,
     subscriber: &(String, String),
-) -> Option<cairn_fleet::coalescing::CheckDispatch> {
+) -> Option<crate::fleet::CheckDispatch> {
     fleet.check_dispatch_phase(subscriber)
 }
 
 pub(super) async fn narrate_dispatch<T>(
     submission: impl std::future::Future<Output = T>,
     wait: &GroupWait,
-    read_dispatch: impl Fn() -> Option<cairn_fleet::coalescing::CheckDispatch>,
+    read_dispatch: impl Fn() -> Option<crate::fleet::CheckDispatch>,
     refresh_wait: impl Fn() -> GroupWait,
     show: impl Fn(CheckPhaseStatus),
 ) -> T {

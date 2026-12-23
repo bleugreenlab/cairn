@@ -426,13 +426,12 @@ async fn arm_job_hold(
             if r.kind == HoldKind::Launch && boundary.is_none() {
                 conn.execute(
                     "UPDATE jobs SET
-                       model = CASE WHEN ?3 IS NULL AND selection IS NOT NULL
+                       model = CASE WHEN selection IS NOT NULL
                                      AND COALESCE(json_extract(selection, '$.requirement.source.kind'), '') <> 'pinned'
                                     THEN NULL ELSE model END,
-                       selection = CASE WHEN ?3 IS NULL THEN NULL ELSE selection END,
-                       status = 'pending', updated_at = ?2
+                       selection = NULL, status = 'pending', updated_at = ?2
                      WHERE id = ?1 AND status IN ('pending', 'running')",
-                    params![r.job_id.as_str(), r.now, resume_gate],
+                    params![r.job_id.as_str(), r.now],
                 )
                 .await?;
             }
@@ -1088,12 +1087,6 @@ pub(crate) async fn record_supply_held_start_conn(
     };
     drop(cancelled);
     if let Some(turn_id) = cancelled_turn {
-        crate::orchestrator::attention_push::revert_turn_deliveries_conn(
-            conn,
-            &turn_id,
-            crate::orchestrator::attention_push::TurnDelivery::Unknown,
-        )
-        .await?;
         let _ = cairn_db::stored_status::notifications::turn_state_written(
             conn,
             &turn_id,
@@ -2094,11 +2087,9 @@ async fn hold_can_launch(
                 .integration_update_reason()
         })
     {
-        let reset = hold.retry_not_before.filter(|at| {
-            *at > now || (provider == RoutedProvider::Agy && hold.kind == HoldKind::Yield)
-        });
-        let boundary = reset.and(hold.boundary_account_id.clone());
-        rearm(db, hold, reset, boundary, Some(reason), now).await?;
+        let future = hold.retry_not_before.filter(|at| *at > now);
+        let boundary = future.and(hold.boundary_account_id.clone());
+        rearm(db, hold, future, boundary, Some(reason), now).await?;
         return Ok(false);
     }
     let job = hold.job_id.clone();
@@ -2956,15 +2947,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn holds_on_legacy_agy_conversations_release_by_residence() {
         use crate::execution::queue::tests::{seed_project, seed_turn_job};
-        use cairn_models::managed::{agy::AGY, testing::installed_release};
-        use std::{os::unix::fs::DirBuilderExt, sync::Arc};
+        use std::os::unix::fs::DirBuilderExt;
 
-        let mut orch = crate::orchestrator::models::testing::bare_orchestrator().await;
-        let root = tempfile::tempdir().unwrap();
-        let tool = Arc::new(installed_release(&AGY, root.path(), "exit 0"));
-        let mut runtime = orch.models_runtime().clone();
-        runtime.managed.agy = tool.clone();
-        orch.set_models_runtime_for_test(runtime);
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
         let db = orch.db.local.clone();
         seed_project(&db).await;
         seed_turn_job(&db, 1, "running", "complete").await;
@@ -3050,20 +3035,6 @@ mod tests {
         assert!(hold_can_launch(&orch, &db, &held, NOW + 3600)
             .await
             .unwrap());
-        let current = tool.root().join("current.json");
-        let ready_manifest = std::fs::read(&current).unwrap();
-        let mut stale_manifest: serde_json::Value =
-            serde_json::from_slice(&ready_manifest).unwrap();
-        stale_manifest["integration"] = serde_json::json!(AGY.integration + 1);
-        std::fs::write(&current, serde_json::to_vec(&stale_manifest).unwrap()).unwrap();
-        assert!(tool.integration_update_reason().is_some());
-        let reset = NOW + 3600;
-        assert!(!hold_can_launch(&orch, &db, &held, reset).await.unwrap());
-        let held = loaded(&db, &armed.id).await;
-        assert_eq!(held.retry_not_before, Some(reset));
-        std::fs::write(&current, ready_manifest).unwrap();
-        assert!(hold_can_launch(&orch, &db, &held, reset).await.unwrap());
-
         orch.save_credential_store(healthy).unwrap();
         assert!(
             hold_can_launch(&orch, &db, &held, NOW).await.unwrap(),

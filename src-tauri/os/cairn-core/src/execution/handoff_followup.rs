@@ -446,7 +446,7 @@ static UNDELIVERED_ARMS: std::sync::LazyLock<String> = std::sync::LazyLock::new(
     format!(
         "(EXISTS (SELECT 1 FROM queued_messages WHERE job_id = ?1 AND delivered_at IS NULL)
        OR EXISTS (SELECT 1 FROM suppressed_wakes WHERE job_id = ?1 AND delivered_at IS NULL
-                   AND (created_at > ?2 OR replay_pending = 1) AND source_kind IN ({owed})))"
+                   AND created_at > ?2 AND source_kind IN ({owed})))"
     )
 });
 

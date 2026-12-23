@@ -3,12 +3,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use cairn_common::executor_protocol::MachineRole;
 use cairn_inference::control::Phase;
 use cairn_inference::{DeploymentId, Inventory};
-use cairn_models_types::catalog::VerbKind;
+use cairn_models::types::catalog::VerbKind;
 use serde::{Deserialize, Serialize};
 
 use super::requests::{Hold, HoldCause, Request, RequestId, RequestState, Wait};
 use super::settings::{relative, EffectiveSettings, Ms};
-use crate::pools::{Pool, PoolKey};
+use cairn_fleet::pools::{Pool, PoolKey};
 
 pub const RESTOP_AFTER_MS: Ms = 60_000;
 
@@ -671,7 +671,7 @@ fn release(
     }
 }
 
-pub fn plan_with_workspace_fence(
+pub(super) fn plan_with_workspace_fence(
     state: &State,
     input: Input<'_>,
     fenced: &BTreeSet<String>,
@@ -1228,45 +1228,5 @@ pub fn plan_with_workspace_fence(
         starts,
         holds,
         evictable_at,
-    }
-}
-
-pub fn declare_profile(
-    profile: &mut cairn_inference::InferenceProfile,
-    declared: &cairn_config::inference::InferenceProfileDeclaration,
-) {
-    if let Some(verbs) = &declared.verbs {
-        profile.verbs = Some(verbs.clone());
-    }
-    if let (Some(input), Some(output)) = (&declared.input_modalities, &declared.output_modalities) {
-        profile.modalities = Some(cairn_models_types::catalog::Modalities {
-            input: input.clone(),
-            output: output.clone(),
-        });
-    }
-}
-
-pub fn overlay_catalog_verbs(
-    catalog: &mut BTreeMap<DeploymentId, Acquirable>,
-    inventory: &Inventory,
-    declarations: &BTreeMap<String, cairn_config::inference::InferenceProfileDeclaration>,
-) {
-    for (id, deployment) in catalog {
-        let Some(profile) = inventory
-            .deployments
-            .get(id)
-            .and_then(|record| inventory.profiles.get(&record.profile))
-        else {
-            continue;
-        };
-        if let Some(declared) = declarations.get(profile.id.as_str()) {
-            let mut effective = profile.clone();
-            declare_profile(&mut effective, declared);
-            deployment.verbs =
-                cairn_inference::resolve_capabilities(&effective, Some(inventory)).verbs;
-        } else {
-            deployment.verbs =
-                cairn_inference::resolve_capabilities(profile, Some(inventory)).verbs;
-        }
     }
 }

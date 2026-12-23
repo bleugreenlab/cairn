@@ -1,13 +1,4 @@
 use super::*;
-use crate::fleet::ColocatedFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt2 as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::OperatorActFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::TestingFleetExt as _;
-#[cfg(test)]
-use crate::fleet::TestsFleetInternal as _;
 use crate::orchestrator::OrchestratorBuilder;
 use crate::runs::branch::CommitRefusal;
 use async_trait::async_trait;

@@ -1,17 +1,6 @@
 use super::*;
 use crate::execution::check_placement::EffectiveCheckPlacement;
 use crate::execution::selection::CheckScope;
-use crate::fleet::ColocatedFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::CoreFleetExt2 as _;
-use crate::fleet::DispatchFleetExt as _;
-use crate::fleet::DispatchFleetInternal as _;
-use crate::fleet::HealthFleetExt as _;
-use crate::fleet::PurposeFleetInternal2 as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::TestingFleetExt as _;
-#[cfg(test)]
-use crate::fleet::TestsFleetInternal as _;
 use crate::runs::batches::adopted::{adopt, Adoption};
 use cairn_common::executor_protocol::{ExecutorMessage, ProcessBatchItemOutcome};
 use cairn_core_base::db::DbState;

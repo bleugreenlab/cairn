@@ -2367,13 +2367,6 @@ pub(super) mod background_completion_tests {
             ).await.unwrap();
         }
         let orch = test_orchestrator(db);
-        orch.seed_model_catalog_for_test(cairn_models::types::catalog::ProviderModelCatalog {
-            backend: "codex".into(),
-            models: Vec::new(),
-            options: Vec::new(),
-            refreshed_at: Some(1),
-            error: None,
-        });
         let (stdin, requests, provider_turn) =
             crate::backends::codex::scripted_delegated_wait_stdin_for_test(
                 "native-thread",

@@ -607,6 +607,3 @@ impl ReservationPlan {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

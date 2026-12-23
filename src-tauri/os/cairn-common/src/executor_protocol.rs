@@ -11880,11 +11880,6 @@ pub struct LearnedResourceEstimate {
 /// uses the existing busy response and fields; older peers interpret it the
 /// same way. Node scratch retains locks on unanswered probes, and packed-refs
 /// reports unknown holders as contention using the existing failure kind.
-///
-/// The Fleet crate owns runner-side dispatch, listener, and execution accounting.
-/// Moving those operations leaves frame encoding, feature gates, and generation
-/// checks unchanged. Older executors receive the same grants, policy requests,
-/// and acknowledgements for their negotiated protocol.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]

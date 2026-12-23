@@ -142,8 +142,6 @@ pub struct SideChannelNotice {
     pub(crate) late_tool_result: Option<crate::orchestrator::wakes::LateToolResult>,
     pub(crate) created_at: i64,
     pub(crate) delivered_at: Option<i64>,
-    #[serde(skip)]
-    pub(crate) replay_pending: bool,
 }
 
 impl SideChannelNotice {
@@ -319,7 +317,6 @@ fn notice_from_wake(wake: crate::orchestrator::wakes::SuppressedWake) -> SideCha
         late_tool_result: wake.late_tool_result,
         created_at: wake.created_at,
         delivered_at: wake.delivered_at,
-        replay_pending: wake.replay_pending,
     }
 }
 
@@ -396,7 +393,6 @@ async fn record_issue_side_channel_async(
             content: content.to_string(),
             origin: kind.origin(normalized_source.to_string()),
             late_tool_result: None,
-            replay_pending: false,
             created_at: 0,
             delivered_at: None,
         };
@@ -701,7 +697,6 @@ mod tests {
             occurrences: 1,
             latest_detail_uri: Some(child_uri.to_string()),
             late_tool_result: None,
-            replay_pending: false,
             content: Some(rendered),
             created_at,
             updated_at: created_at,

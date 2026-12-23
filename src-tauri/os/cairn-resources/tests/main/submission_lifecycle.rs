@@ -5,10 +5,6 @@ use crate::pr_actions_fixtures::{
 };
 use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, ProcessBatchItemOutcome};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::CoreFleetExt as _;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-use cairn_core::internal::fleet::DrainProjectionFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::resolution::PrResolutionAttribution;
 use cairn_core::models::{

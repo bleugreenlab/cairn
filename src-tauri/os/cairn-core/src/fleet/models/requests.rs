@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_inference::DeploymentId;
-use cairn_models_types::catalog::VerbKind;
+use cairn_models::types::catalog::VerbKind;
 use serde::{Deserialize, Serialize};
 
 use super::rules::{Acquirable, Resident};
 use super::settings::{relative, Ms};
-use crate::pools::PoolKey;
+use cairn_fleet::pools::PoolKey;
 
 pub type RequestId = i64;
 

@@ -3,10 +3,6 @@ pub use cairn_attention::direct::{
     insert_system_direct_push_with_key_conn,
 };
 
-#[cfg(test)]
-use crate::fleet::ListenerFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use crate::fleet::QueueTestingFleetExt as _;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::routing::{owning_db_for_job, owning_db_for_run};
@@ -443,7 +439,6 @@ pub enum Hold {
     Continue,
     NoSupply {
         subject: String,
-        integration_update_reason: Option<String>,
         retry_not_before: Option<i64>,
         account: Option<String>,
         recheck_at: Option<i64>,
@@ -574,15 +569,10 @@ impl Hold {
                 "it is waiting for its Codex thread to become available, and reads this once it resumes".into()
             }
             Hold::NoSupply {
-                integration_update_reason: Some(reason),
-                ..
-            } => format!("{reason}; it reads this message once it can launch"),
-            Hold::NoSupply {
                 subject,
                 retry_not_before,
                 account,
                 recheck_at,
-                ..
             } => {
                 let retry = match (retry_not_before, account) {
                     (Some(at), Some(account)) => format!(
@@ -624,21 +614,8 @@ impl Hold {
             .subject
             .clone()
             .unwrap_or_else(|| format!("its {} model", hold.backend));
-        let (subject, integration_update_reason) =
-            match crate::orchestrator::wakes::integration_update_model_ref(&subject) {
-                Some(model) => (
-                    model.to_owned(),
-                    Some(
-                        hold.observed_text
-                            .clone()
-                            .unwrap_or_else(|| format!("the {} CLI is updating", hold.backend)),
-                    ),
-                ),
-                None => (subject, None),
-            };
         Some(Hold::NoSupply {
             subject,
-            integration_update_reason,
             retry_not_before: hold.retry_not_before,
             account: hold.boundary_account_id.clone(),
             recheck_at: hold.next_due_at(),
@@ -687,10 +664,6 @@ impl Hold {
             {
                 "held: waiting for Codex thread".into()
             }
-            Hold::NoSupply {
-                integration_update_reason: Some(reason),
-                ..
-            } => format!("held: {reason}"),
             Hold::NoSupply {
                 retry_not_before: Some(at),
                 ..
@@ -4353,22 +4326,6 @@ mod tests {
                 "{kind}: {held:?}"
             );
             assert_eq!(count(&db, turns).await, 1, "{kind}: nothing relaunched");
-            if kind == "launch" {
-                crate::orchestrator::lifecycle::stop_job(&orch, "job-thread").unwrap();
-                assert_eq!(count(&db, turns).await, 1, "stop must not start a turn");
-                assert_eq!(
-                    db.query_opt_text(
-                        "SELECT content FROM queued_messages
-                         WHERE job_id='job-thread' AND delivered_at IS NULL",
-                        (),
-                    )
-                    .await
-                    .unwrap()
-                    .as_deref(),
-                    Some("steer while held"),
-                );
-                continue;
-            }
 
             db.execute(
                 "UPDATE provider_limit_holds SET state = 'resolved', resolved_at = 2",
@@ -4377,48 +4334,15 @@ mod tests {
             .await
             .unwrap();
             assert!(collect_pending_for_flush(&db, "run-1").is_ok(), "{kind}");
-            assert_eq!(
-                nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Queue).unwrap(),
-                NudgeOutcome::Resumed,
-                "a resolved hold resumes normally"
-            );
-            assert_eq!(count(&db, turns).await, 2);
+            if kind == "resume" {
+                assert_eq!(
+                    nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Queue).unwrap(),
+                    NudgeOutcome::Resumed,
+                    "a resolved hold resumes normally"
+                );
+                assert_eq!(count(&db, turns).await, 2);
+            }
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn senders_see_the_cli_update_reason() {
-        let orch = test_orchestrator(migrated_db().await);
-        let db = orch.db.local.clone();
-        seed_thread_head(&db).await;
-        seed_supply_hold(
-            &db,
-            "job-thread",
-            "resume",
-            Some("run-1"),
-            Some("turn-1"),
-            None,
-        )
-        .await;
-        let reason = "Codex CLI is updating";
-        db.execute(
-            "UPDATE provider_limit_holds SET subject = ?1, observed_text = ?2 WHERE id = 'hold-1'",
-            params![
-                crate::orchestrator::wakes::integration_update_subject("codex/model"),
-                reason
-            ],
-        )
-        .await
-        .unwrap();
-
-        let NudgeOutcome::Held(hold) =
-            nudge_job_for_urgency(&orch, "job-thread", DeliveryUrgency::Steer).unwrap()
-        else {
-            panic!("the update should hold the message");
-        };
-        let rendered = hold.render();
-        assert!(rendered.contains(reason), "{rendered}");
-        assert!(!rendered.contains("integration_update:"), "{rendered}");
     }
 
     async fn seed_supply_hold(

@@ -4,7 +4,7 @@ mod tools;
 pub(in crate::backends) mod transcript;
 
 #[cfg(test)]
-pub(crate) mod scripted;
+pub(in crate::backends) mod scripted;
 #[cfg(test)]
 mod tests;
 
@@ -214,6 +214,9 @@ where
     if let Err(error) = set_session_backend_id(&backend_name, &run_db, &session_id, &session_id) {
         log::warn!("Failed to set {backend_name} backend id: {error}");
     }
+    if let Err(error) = transition_run_to_live(&backend_name, orch, &run_db, &config.run_id) {
+        log::warn!("Failed to transition {backend_name} run to live: {error}");
+    }
 
     let process_job_id = run_job_id(&backend_name, &run_db, &config.run_id);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -274,8 +277,6 @@ where
             &error_session_id,
             &backend_name,
             || {
-                transition_run_to_live(&backend_name, &orch_clone, &run_db, &run_id)?;
-                orch_clone.start_attempts.delivering_input(&run_id);
                 run_http_turn(
                     &orch_clone,
                     run_db,

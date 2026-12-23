@@ -1,7 +1,4 @@
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::fleet::DispatchFleetExt as _;
-#[cfg(any(test, feature = "test-utils"))]
-use cairn_core::internal::fleet::QueueTestingFleetExt as _;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::testing::{carried_by_codex, env};
 use cairn_core::internal::runs::batches::{detached, BatchControl};

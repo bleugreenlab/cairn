@@ -71,7 +71,7 @@ pub async fn update_execution_agent(
         .as_ref()
         .map(|s| s.model.to_string());
 
-    let job_ids = load_agent_job_ids(db, execution_id, agent_id, &normalized_snapshot).await?;
+    let job_ids = load_agent_job_ids(db, execution_id, agent_id).await?;
 
     let mut thread_pins = Vec::new();
     if let Some(selection) = normalized_snapshot.selection.as_ref() {
@@ -96,11 +96,11 @@ pub async fn update_execution_agent(
     drop(snapshot_guard);
 
     if let Some(selection) = normalized_snapshot.selection.as_ref() {
-        for job_id in &job_ids {
+        for job_id in job_ids {
             crate::execution::provider_change::apply_for_job(
                 orch,
                 db,
-                job_id,
+                &job_id,
                 &selection.backend,
                 model.as_deref(),
             )
@@ -108,14 +108,7 @@ pub async fn update_execution_agent(
         }
     }
 
-    propagate_agent_changes_to_processes(
-        orch,
-        execution_id,
-        agent_id,
-        &normalized_snapshot,
-        &job_ids,
-    )
-    .await;
+    propagate_agent_changes_to_processes(orch, execution_id, agent_id, &normalized_snapshot).await;
 
     let change = crate::notify::execution_db_change_for_id(db, execution_id, "update").await;
     let _ = orch.services.emitter.emit("db-change", change);
@@ -182,30 +175,24 @@ async fn load_agent_job_ids(
     db: &LocalDb,
     execution_id: &str,
     agent_id: &str,
-    agent: &AgentSnapshot,
 ) -> Result<Vec<String>, String> {
     let execution_id = execution_id.to_string();
     let agent_id = agent_id.to_string();
-    let jobs = db
+    let jobs: Vec<(String, String, Option<String>)> = db
         .read(|conn| {
             let execution_id = execution_id.clone();
             let agent_id = agent_id.clone();
             Box::pin(async move {
                 let mut rows = conn
                     .query(
-                        "SELECT id, status, current_session_id, recipe_node_id FROM jobs
+                        "SELECT id, status, current_session_id FROM jobs
                              WHERE execution_id = ?1 AND agent_config_id = ?2",
                         params![execution_id.as_str(), agent_id.as_str()],
                     )
                     .await?;
                 let mut result = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    result.push((
-                        row.text(0)?,
-                        row.text(1)?,
-                        row.opt_text(2)?,
-                        row.opt_text(3)?,
-                    ));
+                    result.push((row.text(0)?, row.text(1)?, row.opt_text(2)?));
                 }
                 Ok(result)
             })
@@ -214,11 +201,7 @@ async fn load_agent_job_ids(
         .map_err(|error| format!("Failed to load jobs for provider change: {error}"))?;
 
     let mut applicable = Vec::new();
-    for (job_id, status, session_id, node) in jobs {
-        let packet = task_packet(db, &execution_id, node.as_deref()).await?;
-        if agent.selection_for_node(packet.as_ref()).is_none() {
-            continue;
-        }
+    for (job_id, status, session_id) in jobs {
         if status != "complete" && status != "failed" {
             applicable.push(job_id);
             continue;
@@ -242,7 +225,6 @@ async fn propagate_agent_changes_to_processes(
     execution_id: &str,
     agent_id: &str,
     agent_snapshot: &AgentSnapshot,
-    model_jobs: &[String],
 ) {
     if agent_snapshot.selection.is_none() && agent_snapshot.fence.is_none() {
         return;
@@ -275,7 +257,6 @@ async fn propagate_agent_changes_to_processes(
         if let Some(selection) = agent_snapshot
             .selection
             .as_ref()
-            .filter(|_| model_jobs.contains(&job_id))
             .filter(|selection| session_backend.as_deref() == Some(selection.backend.as_str()))
         {
             let model_str = selection.model.to_string();
@@ -303,77 +284,6 @@ async fn propagate_agent_changes_to_processes(
             );
         }
     }
-}
-
-async fn task_packet(
-    db: &LocalDb,
-    execution_id: &str,
-    node: Option<&str>,
-) -> Result<Option<cairn_domain::DelegatedWorkPacket>, String> {
-    let Some(node) = node else {
-        return Ok(None);
-    };
-    let execution_id = execution_id.to_string();
-    let node = node.to_string();
-    db.read(|conn| {
-        let execution_id = execution_id.clone();
-        let node = node.clone();
-        Box::pin(async move {
-            cairn_workflow::delegated_packets::find_by_node(conn, &execution_id, &node).await
-        })
-    })
-    .await
-    .map_err(|error| format!("Failed to read delegated task: {error}"))
-}
-
-pub async fn sync_pending_recipe_models(
-    db: &LocalDb,
-    execution_id: &str,
-    snapshot: &crate::models::ExecutionSnapshot,
-) -> Result<(), String> {
-    let execution_id = execution_id.to_string();
-    let agents = snapshot.agents.clone();
-    db.write(|conn| {
-        let execution_id = execution_id.clone();
-        let agents = agents.clone();
-        Box::pin(async move {
-            let mut jobs = Vec::new();
-            {
-                let mut rows = conn
-                    .query(
-                        "SELECT id, agent_config_id, recipe_node_id FROM jobs
-                         WHERE execution_id = ?1 AND status = 'pending' AND agent_config_id IS NOT NULL",
-                        params![execution_id.as_str()],
-                    )
-                    .await?;
-                while let Some(row) = rows.next().await? {
-                    jobs.push((row.text(0)?, row.text(1)?, row.opt_text(2)?));
-                }
-            }
-            for (job_id, agent_id, node_id) in jobs {
-                let Some(agent) = agents.get(&agent_id) else {
-                    continue;
-                };
-                if agent.selection.is_none() {
-                    continue;
-                }
-                let packet = match node_id {
-                    Some(node) => cairn_workflow::delegated_packets::find_by_node(conn, &execution_id, &node).await?,
-                    None => None,
-                };
-                if let Some(selection) = agent.selection_for_node(packet.as_ref()) {
-                    conn.execute(
-                        "UPDATE jobs SET model = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'pending'",
-                        params![selection.model.as_str(), chrono::Utc::now().timestamp(), job_id.as_str()],
-                    )
-                    .await?;
-                }
-            }
-            Ok(())
-        })
-    })
-    .await
-    .map_err(|error| format!("Failed to sync pending recipe models: {error}"))
 }
 
 pub(crate) async fn load_execution_snapshot(

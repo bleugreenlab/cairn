@@ -44,30 +44,3 @@ pub struct SampledProgress {
     pub received_at_ms: u64,
     pub items: Vec<BatchItemProgress>,
 }
-
-impl<H> crate::runtime::FleetRuntime<H> {
-    pub fn reported_progress_requests(&self) -> Vec<String> {
-        let connections = self.connections.lock();
-        let mut requests: Vec<String> = connections
-            .values()
-            .flat_map(|entry| entry.batch_progress.request_ids())
-            .map(str::to_owned)
-            .collect();
-        requests.sort();
-        requests.dedup();
-        requests
-    }
-
-    pub fn batch_progress(&self, request_id: &str) -> Option<SampledProgress> {
-        let connections = self.connections.lock();
-        connections.values().find_map(|entry| {
-            entry.batch_progress.sample(request_id, || {
-                entry
-                    .snapshot
-                    .executing_requests
-                    .iter()
-                    .any(|request| request.request_id == request_id)
-            })
-        })
-    }
-}

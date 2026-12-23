@@ -41,45 +41,19 @@ pub mod projection {
 
 pub type AnnouncementHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
-pub type DbChangeHook = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
-
 #[derive(Default)]
-pub struct AnnouncementRoute {
-    projection: RwLock<Option<AnnouncementHook>>,
-    db_change: RwLock<Option<DbChangeHook>>,
-}
+pub struct AnnouncementRoute(RwLock<Option<AnnouncementHook>>);
 
 impl AnnouncementRoute {
     pub fn set(&self, hook: AnnouncementHook) {
-        *self
-            .projection
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(hook);
     }
 
     pub fn hook(&self) -> Option<AnnouncementHook> {
-        self.projection
+        self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    pub fn set_db_change(&self, hook: DbChangeHook) {
-        *self
-            .db_change
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(hook);
-    }
-
-    pub(crate) fn deliver_db_change(&self, payload: serde_json::Value) {
-        let hook = self
-            .db_change
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = hook {
-            hook(payload);
-        }
     }
 
     pub(crate) fn deliver(&self, projection: &str, project_id: &str) {

@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use cairn_common::executor_protocol::{ExecutorMessage, NodeScratchReplica, ResidencyHolder};
 
-use crate::{connection::executor_public_name, runtime::FleetRuntime};
+use super::Fleet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NodeScratchEvent {
+pub(crate) enum NodeScratchEvent {
     Advertised {
         executor_id: String,
         generation: u64,
@@ -17,19 +17,18 @@ pub enum NodeScratchEvent {
     },
 }
 
+pub(crate) type NodeScratchSubscriber = Arc<dyn Fn(&Fleet, NodeScratchEvent) + Send + Sync>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdvertisedReplica {
+pub(crate) struct AdvertisedReplica {
     pub executor_id: String,
     pub replica: NodeScratchReplica,
 }
 
-pub(crate) type NodeScratchSubscriber<H> =
-    Arc<dyn Fn(&Arc<FleetRuntime<H>>, NodeScratchEvent) + Send + Sync>;
-
-impl<H> FleetRuntime<H> {
-    pub fn subscribe_node_scratch_events(
+impl Fleet {
+    pub(crate) fn subscribe_node_scratch_events(
         &self,
-        subscriber: impl Fn(&Arc<Self>, NodeScratchEvent) + Send + Sync + 'static,
+        subscriber: impl Fn(&Fleet, NodeScratchEvent) + Send + Sync + 'static,
     ) {
         self.node_scratch_subscribers
             .lock()
@@ -37,27 +36,23 @@ impl<H> FleetRuntime<H> {
             .push(Arc::new(subscriber));
     }
 
-    pub fn emit_node_scratch_event(self: &Arc<Self>, event: NodeScratchEvent) {
+    pub(super) fn emit_node_scratch_event(&self, event: NodeScratchEvent) {
         let subscribers = self.node_scratch_subscribers.lock().unwrap().clone();
         for subscriber in subscribers {
             subscriber(self, event.clone());
         }
     }
-}
 
-impl<H> FleetRuntime<H> {
-    pub fn send_to_connected(&self, executor_id: &str, message: ExecutorMessage) -> bool {
+    pub(crate) fn send_to_connected(&self, executor_id: &str, message: ExecutorMessage) -> bool {
         let sender = self
-            .connections
-            .lock()
+            .lock_connections()
             .get(executor_id)
             .map(|entry| entry.sender.clone());
         sender.is_some_and(|sender| sender.send(message).is_ok())
     }
 
-    pub fn node_scratch_replicas(&self, scratch_id: &str) -> Vec<AdvertisedReplica> {
-        self.connections
-            .lock()
+    pub(crate) fn node_scratch_replicas(&self, scratch_id: &str) -> Vec<AdvertisedReplica> {
+        self.lock_connections()
             .iter()
             .filter(|(_, entry)| !entry.sender.is_closed())
             .filter_map(|(executor_id, entry)| {
@@ -74,18 +69,16 @@ impl<H> FleetRuntime<H> {
             .collect()
     }
 
-    pub fn connected_executors(&self) -> Vec<(String, bool)> {
-        self.connections
-            .lock()
+    pub(crate) fn connected_executors(&self) -> Vec<(String, bool)> {
+        self.lock_connections()
             .iter()
             .filter(|(_, entry)| !entry.sender.is_closed())
             .map(|(executor_id, entry)| (executor_id.clone(), entry.colocated))
             .collect()
     }
 
-    pub fn colocated_storage_lines(&self) -> Option<(u64, u64)> {
-        self.connections
-            .lock()
+    pub(crate) fn colocated_storage_lines(&self) -> Option<(u64, u64)> {
+        self.lock_connections()
             .values()
             .find(|entry| entry.colocated && !entry.sender.is_closed())
             .map(|entry| {
@@ -97,14 +90,13 @@ impl<H> FleetRuntime<H> {
             .filter(|(pressure, critical)| *pressure > 0 && *critical > 0)
     }
 
-    pub fn executor_display_name(&self, executor_id: &str) -> Option<String> {
-        self.connections
-            .lock()
+    pub(crate) fn executor_display_name(&self, executor_id: &str) -> Option<String> {
+        self.lock_connections()
             .get(executor_id)
-            .map(executor_public_name)
+            .map(super::executor_public_name)
     }
 
-    pub fn scratch_holder_can_take(&self, executor_id: &str, job: &ResidencyHolder) -> bool {
+    pub(crate) fn scratch_holder_can_take(&self, executor_id: &str, job: &ResidencyHolder) -> bool {
         self.connected_executors()
             .iter()
             .any(|(id, _)| id == executor_id)

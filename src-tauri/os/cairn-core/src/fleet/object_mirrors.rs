@@ -1,27 +1,406 @@
 #[cfg(test)]
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
 
-#[cfg(test)]
 use base64::Engine as _;
-#[cfg(test)]
 use cairn_common::executor_protocol::{
-    BlobServing, GitObjectFormat, ObjectServeOutcome, EXECUTOR_PROGRESS_FRESHNESS_MS,
+    BlobServing, ExecutorMessage, GitObjectFormat, ObjectServeOutcome, RepositoryIdentity,
+    EXECUTOR_PROGRESS_FRESHNESS_MS,
 };
-use cairn_common::executor_protocol::{ExecutorMessage, RepositoryIdentity};
 use cairn_common::identity::PrincipalRef;
-#[cfg(test)]
-use cairn_common::object_grant::{ObjectGrantRefusal, ALG_ED25519};
-#[cfg(test)]
+use cairn_common::object_grant::{proof_key_thumbprint, ObjectGrantRefusal, ALG_ED25519};
 use cairn_config::fleet::{FleetConfig, ObjectMirrorSettings};
 
-#[cfg(test)]
-use super::Fleet;
+use super::{link_clock, ExecutorConnectionState, Fleet};
 use crate::orchestrator::Orchestrator;
-#[cfg(test)]
-use cairn_fleet::{
-    object_link::{Mirror, MirrorOptIn, Replication},
-    unix_time_ms,
-};
+use cairn_core_base::object_plane::{ObjectPlaneState, REPLICATION_TTL};
+use cairn_fleet::connection::judge_link;
+use cairn_fleet::unix_time_ms;
+
+const COALESCE_FOR: Duration = Duration::from_millis(250);
+use cairn_fleet::object_link::{revoke_pull, Mirror, Replication};
+
+#[derive(Clone)]
+pub(super) struct MirrorOptIn {
+    caps: ObjectMirrorSettings,
+    device_id: String,
+    projects: Vec<String>,
+}
+
+impl MirrorOptIn {
+    fn matches(&self, entry: &ExecutorConnectionState) -> bool {
+        entry.identity.device_id == self.device_id
+    }
+
+    fn permits(&self, entry: &ExecutorConnectionState, repository: &RepositoryIdentity) -> bool {
+        self.matches(entry)
+            && cairn_fleet::eligibility::projects_serve(&self.projects, &repository.project_id)
+    }
+}
+
+fn valid_commit(repository: &RepositoryIdentity, commit: &str) -> bool {
+    repository.object_format == GitObjectFormat::Sha1
+        && commit.len() == 40
+        && commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) struct RouteTarget {
+    pub(crate) audience: PrincipalRef,
+    pub(crate) kid: String,
+    pub(crate) serving: BlobServing,
+    pub(crate) principal: PrincipalRef,
+    pub(crate) jkt: String,
+}
+
+fn supports(entry: &ExecutorConnectionState) -> bool {
+    !entry.colocated
+}
+
+fn machine(entry: &ExecutorConnectionState) -> PrincipalRef {
+    PrincipalRef::Machine {
+        device_id: entry.identity.device_id.clone(),
+    }
+}
+
+fn live(entry: &ExecutorConnectionState) -> bool {
+    supports(entry)
+        && !entry.sender.is_closed()
+        && matches!(
+            judge_link(entry, unix_time_ms(), EXECUTOR_PROGRESS_FRESHNESS_MS),
+            link_clock::LinkJudgement::Fresh
+        )
+}
+
+fn valid_serving(serving: &BlobServing) -> bool {
+    !serving.endpoints.is_empty()
+        && serving.endpoints.len() <= 32
+        && serving.endpoints.iter().all(|endpoint| {
+            endpoint
+                .parse::<SocketAddr>()
+                .is_ok_and(|address| address.port() != 0)
+        })
+        && base64::engine::general_purpose::STANDARD
+            .decode(&serving.spki_sha256)
+            .is_ok_and(|pin| pin.len() == 32)
+}
+
+impl Fleet {
+    pub(super) fn hydrate_object_mirrors(&self, config: &FleetConfig) {
+        *self.object_mirror_settings.lock().unwrap() = Some(
+            config
+                .object_mirrors
+                .iter()
+                .filter_map(|(id, caps)| {
+                    let enrolled = config.remote_executors.get(id)?;
+                    Some((
+                        id.clone(),
+                        MirrorOptIn {
+                            caps: *caps,
+                            device_id: enrolled.device_id.clone(),
+                            projects: enrolled.project_ids.clone(),
+                        },
+                    ))
+                })
+                .collect(),
+        );
+    }
+
+    pub(super) fn revoke_object_link(&self, executor_id: &str, generation: u64) {
+        let connections = self.lock_connections();
+        if let Some(entry) = connections
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation)
+        {
+            let mut link = entry.object_link.0.lock().unwrap();
+            if link.mirror.take().is_some() {
+                let _ = entry.sender.send(ExecutorMessage::ObjectMirrorRevoked {});
+            }
+            link.proof_jkt = None;
+            link.revoked = true;
+        }
+    }
+
+    pub(crate) fn route_for(
+        &self,
+        repository: &RepositoryIdentity,
+        commit: &str,
+        requester: &str,
+        generation: u64,
+    ) -> Option<RouteTarget> {
+        let connections = self.lock_connections();
+        let requester = connections.get(requester).filter(|entry| {
+            entry.generation == generation && supports(entry) && !entry.sender.is_closed()
+        })?;
+        let principal = machine(requester);
+        let jkt = requester.object_link.0.lock().unwrap().proof_jkt.clone()?;
+        let settings = self.object_mirror_settings.lock().unwrap();
+        let settings = settings.as_ref()?;
+        connections
+            .values()
+            .filter(|entry| {
+                live(entry)
+                    && machine(entry) != principal
+                    && settings
+                        .get(&entry.identity.executor_id)
+                        .is_some_and(|setting| setting.permits(entry, repository))
+            })
+            .filter_map(|entry| {
+                let link = entry.object_link.0.lock().unwrap();
+                let mirror = link.mirror.as_ref()?;
+                let serving = mirror.serving.as_ref()?;
+                let kid = &mirror.keys.first()?.kid;
+                mirror.holds(repository, commit).then(|| {
+                    (
+                        entry.identity.executor_id.as_str(),
+                        machine(entry),
+                        serving.clone(),
+                        kid.clone(),
+                    )
+                })
+            })
+            .min_by_key(|(id, ..)| *id)
+            .map(|(_, audience, serving, kid)| RouteTarget {
+                audience,
+                serving,
+                principal,
+                jkt,
+                kid,
+            })
+    }
+
+    fn queue_replication(
+        &self,
+        repository: &RepositoryIdentity,
+        commit: &str,
+    ) -> Vec<(String, u64)> {
+        if !valid_commit(repository, commit) {
+            return Vec::new();
+        }
+        let connections = self.lock_connections();
+        let settings = self.object_mirror_settings.lock().unwrap();
+        let Some(settings) = settings.as_ref() else {
+            return Vec::new();
+        };
+        connections
+            .iter()
+            .filter(|(id, entry)| {
+                live(entry)
+                    && settings
+                        .get(*id)
+                        .is_some_and(|setting| setting.permits(entry, repository))
+            })
+            .filter_map(|(id, entry)| {
+                let mut link = entry.object_link.0.lock().unwrap();
+                let mirror = link.mirror.as_mut()?;
+                mirror.serving.as_ref()?;
+                mirror
+                    .enqueue(repository, commit)
+                    .then(|| (id.clone(), entry.generation))
+            })
+            .collect()
+    }
+
+    fn send_replication(&self, plane: &ObjectPlaneState, id: &str, generation: u64) {
+        let connections = self.lock_connections();
+        let Some(entry) = connections
+            .get(id)
+            .filter(|entry| entry.generation == generation)
+        else {
+            return;
+        };
+        let settings = self.object_mirror_settings.lock().unwrap();
+        let Some(settings) = settings.as_ref() else {
+            return;
+        };
+        let mut link = entry.object_link.0.lock().unwrap();
+        let Some(mirror) = link.mirror.as_mut() else {
+            return;
+        };
+        mirror.flush_scheduled = false;
+        let live = live(entry);
+        for (repository, pending) in &mut mirror.pending {
+            let can_send = live
+                && settings
+                    .get(id)
+                    .is_some_and(|setting| setting.permits(entry, repository));
+            let mut sends = Vec::new();
+            pending.retain(|commit, state| {
+                if !matches!(state, Replication::Queued) {
+                    return true;
+                }
+                let Some(coordinate) = can_send
+                    .then(|| {
+                        plane.authorize_replication(id, generation, repository.clone(), commit)
+                    })
+                    .flatten()
+                else {
+                    return false;
+                };
+                sends.push(commit.clone());
+                *state = Replication::InFlight {
+                    coordinate,
+                    expires: Instant::now() + REPLICATION_TTL,
+                };
+                true
+            });
+            if !sends.is_empty()
+                && entry
+                    .sender
+                    .send(ExecutorMessage::ReplicateCommits {
+                        repository: repository.clone(),
+                        commits: sends.clone(),
+                    })
+                    .is_err()
+            {
+                for commit in sends {
+                    if let Some(Replication::InFlight { coordinate, .. }) = pending.remove(&commit)
+                    {
+                        revoke_pull(plane, &coordinate);
+                    }
+                }
+            }
+        }
+        mirror.pending.retain(|_, commits| !commits.is_empty());
+    }
+
+    fn handle_object_message(
+        &self,
+        orch: &Orchestrator,
+        executor_id: &str,
+        generation: u64,
+        message: &ExecutorMessage,
+    ) -> bool {
+        if !matches!(
+            message,
+            ExecutorMessage::ObjectProofKey { .. }
+                | ExecutorMessage::ObjectMirrorReady { .. }
+                | ExecutorMessage::MirrorHoldings { .. }
+                | ExecutorMessage::ObjectServeReport { .. }
+        ) {
+            return false;
+        }
+        let connections = self.lock_connections();
+        let Some(entry) = connections
+            .get(executor_id)
+            .filter(|entry| entry.generation == generation && supports(entry))
+        else {
+            return true;
+        };
+        let mut link = entry.object_link.0.lock().unwrap();
+        if link.revoked {
+            return true;
+        }
+        let plane = &orch.object_plane;
+        match message {
+            ExecutorMessage::ObjectProofKey { alg, public_key }
+                if alg == ALG_ED25519 && public_key.len() == 32 =>
+            {
+                let jkt = proof_key_thumbprint(public_key);
+                if link.proof_jkt.as_deref() != Some(jkt.as_str()) {
+                    link.proof_jkt = plane
+                        .grant_events
+                        .record_proof_key(&machine(entry), &jkt)
+                        .then_some(jkt);
+                }
+            }
+            ExecutorMessage::ObjectMirrorReady { serving } if valid_serving(serving) => {
+                if let Some(mirror) = &mut link.mirror {
+                    mirror.serving = Some(serving.clone());
+                }
+            }
+            ExecutorMessage::MirrorHoldings {
+                repository,
+                added,
+                removed,
+                full,
+            } => {
+                if let Some(mirror) = &mut link.mirror {
+                    let holdings = mirror.holdings.entry(repository.clone()).or_default();
+                    if *full {
+                        holdings.clear();
+                    }
+                    for commit in removed {
+                        holdings.remove(commit);
+                    }
+                    holdings.extend(
+                        added
+                            .iter()
+                            .filter(|commit| valid_commit(repository, commit))
+                            .cloned(),
+                    );
+                    for commit in added {
+                        mirror.acknowledge(plane, repository, commit);
+                    }
+                }
+            }
+            ExecutorMessage::ObjectServeReport { events }
+                if events.len() <= 256 && link.drains_reports =>
+            {
+                let principal = machine(entry);
+                plane.grant_events.record_serve_report(&principal, events);
+                let Some(mirror) = &mut link.mirror else {
+                    return true;
+                };
+                let mut misses = Vec::new();
+                for event in events {
+                    if matches!(
+                        event.outcome,
+                        ObjectServeOutcome::Refused {
+                            reason: ObjectGrantRefusal::NotHeld
+                        }
+                    ) {
+                        if let Some((repository, commit)) = plane
+                            .grant_events
+                            .take_reported_miss(&principal, &event.grant_id)
+                        {
+                            if let Some(held) = mirror.holdings.get_mut(&repository) {
+                                held.remove(&commit);
+                            }
+                            misses.push((repository, commit));
+                        }
+                    }
+                }
+                drop(link);
+                drop(connections);
+                for (repository, commit) in misses {
+                    orch.replicate_object_commit(&repository, &commit);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+impl Fleet {
+    pub(crate) fn schedule_object_replication(
+        &self,
+        plane: &std::sync::Arc<ObjectPlaneState>,
+        runtime: Option<&tokio::runtime::Handle>,
+        repository: &RepositoryIdentity,
+        commit: &str,
+    ) {
+        let queued = self.queue_replication(repository, commit);
+        if !queued.is_empty() {
+            let fleet = self.clone();
+            let plane = plane.clone();
+            cairn_common::task::spawn_onto(
+                runtime,
+                async move {
+                    tokio::time::sleep(COALESCE_FOR).await;
+                    for (id, generation) in queued {
+                        fleet.send_replication(&plane, &id, generation);
+                    }
+                },
+                || {},
+            );
+        }
+    }
+}
 
 impl Orchestrator {
     pub fn replicate_object_commit(&self, repository: &RepositoryIdentity, commit: &str) {
@@ -34,8 +413,21 @@ impl Orchestrator {
         captured_at_unix_ms: u64,
     ) -> Vec<cairn_common::executor_protocol::ExecutorInspection> {
         let mut inspections = self.fleet.inspect_executors(captured_at_unix_ms);
-        self.fleet
-            .inspect_object_mirrors(&self.object_plane, &mut inspections);
+        let mirrors = self.fleet.object_mirror_settings.lock().unwrap().clone();
+        for inspection in &mut inspections {
+            let Some(opt_in) = mirrors
+                .as_ref()
+                .and_then(|mirrors| mirrors.get(&inspection.health.identity.executor_id))
+                .filter(|opt_in| opt_in.device_id == inspection.health.identity.device_id)
+            else {
+                continue;
+            };
+            inspection.object_mirror = Some(self.object_plane.grant_events.mirror_counters(
+                &PrincipalRef::Machine {
+                    device_id: opt_in.device_id.clone(),
+                },
+            ));
+        }
         inspections
     }
 
@@ -51,26 +443,97 @@ impl Orchestrator {
         generation: u64,
         message: &ExecutorMessage,
     ) -> bool {
-        self.fleet.handle_object_message(
-            &self.object_plane,
-            executor_id,
-            generation,
-            message,
-            |repository, commit| self.replicate_object_commit(repository, commit),
-        )
+        self.fleet
+            .handle_object_message(self, executor_id, generation, message)
     }
 
     pub fn refresh_object_mirror_assignments(&self, only: Option<(&str, u64)>) {
-        self.fleet
-            .refresh_object_mirror_assignments(&self.object_plane, only, || {
-                match self.object_grant_signer.keys(&self.object_grant_issuer()) {
-                    Ok(keys) => Some(keys),
-                    Err(error) => {
-                        log::warn!("Object mirror signing is unavailable: {error}");
-                        None
+        let _refresh = self.fleet.object_mirror_refresh.lock().unwrap();
+        let configured_mirrors = match self.fleet.object_mirror_settings.lock().unwrap().as_ref() {
+            Some(settings) => !settings.is_empty(),
+            None => return,
+        };
+        let keys = if configured_mirrors {
+            match self.object_grant_signer.keys(&self.object_grant_issuer()) {
+                Ok(keys) => Some(keys),
+                Err(error) => {
+                    log::warn!("Object mirror signing is unavailable: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let connections = self.fleet.lock_connections();
+        let settings = self.fleet.object_mirror_settings.lock().unwrap();
+        let Some(settings) = settings.as_ref() else {
+            return;
+        };
+        for (id, entry) in connections.iter() {
+            if !supports(entry)
+                || only.is_some_and(|(id_now, gen)| id != id_now || entry.generation != gen)
+            {
+                continue;
+            }
+            let mut link = entry.object_link.0.lock().unwrap();
+            if link.revoked {
+                continue;
+            }
+            match settings.get(id).filter(|setting| setting.matches(entry)) {
+                Some(setting) => {
+                    let Some(keys) = keys.as_ref() else {
+                        continue;
+                    };
+                    let caps = setting.caps;
+                    if link
+                        .mirror
+                        .as_ref()
+                        .is_some_and(|mirror| mirror.caps == caps && mirror.keys == *keys)
+                    {
+                        continue;
+                    }
+                    if entry
+                        .sender
+                        .send(ExecutorMessage::ObjectMirrorAssigned {
+                            verifying_keys: keys.clone(),
+                            store_cap_bytes: caps.store_cap_bytes,
+                            pack_cache_cap_bytes: caps.pack_cache_cap_bytes,
+                        })
+                        .is_ok()
+                    {
+                        link.opt_out_sent = false;
+                        link.drains_reports = true;
+                        match &mut link.mirror {
+                            Some(mirror) => {
+                                mirror.caps = caps;
+                                mirror.keys.clone_from(keys);
+                            }
+                            None => {
+                                link.mirror = Some(Mirror {
+                                    caps,
+                                    keys: keys.clone(),
+                                    serving: None,
+                                    holdings: HashMap::new(),
+                                    pending: HashMap::new(),
+                                    flush_scheduled: false,
+                                })
+                            }
+                        }
                     }
                 }
-            });
+                None => {
+                    if link.mirror.take().is_some() {
+                        self.object_plane.clear_replication(id, entry.generation);
+                    }
+                    if !link.opt_out_sent {
+                        link.opt_out_sent = entry
+                            .sender
+                            .send(ExecutorMessage::ObjectMirrorRevoked {})
+                            .is_ok();
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -80,14 +543,13 @@ mod tests {
     use crate::fleet::{
         selected_executor,
         tests::{fleet_entry_at, targeted_request, test_orchestrator},
-        CoreFleetInternal2,
     };
     use cairn_common::executor_protocol::{
         ObjectServeEvent, RepositoryLocator, ResidencyFence, ResidencyHolder, ResidencyOperation,
         ResidencyRuntimeConfig,
     };
-    use cairn_common::object_grant::{proof_key_thumbprint, VerifyingKey};
-    use cairn_core_base::object_plane::{grant_events::GrantEventJournal, ObjectPlaneState};
+    use cairn_common::object_grant::VerifyingKey;
+    use cairn_core_base::object_plane::grant_events::GrantEventJournal;
     use tokio::sync::mpsc;
 
     const MIRROR: &str = "mirror";

@@ -1,6 +1,5 @@
 use crate::execution::checks::requests::NOT_PLACED_BOUND_MS;
 use crate::fleet::PlacementStall;
-use crate::fleet::SelectionFleetInternal as _;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{LocalDb, RowExt};
 use std::sync::Arc;
