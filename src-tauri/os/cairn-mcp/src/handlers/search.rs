@@ -188,7 +188,7 @@ fn should_walk_entry(entry_path: &Path, walk_root: &Path, deny_read: &[PathBuf])
         return true;
     }
 
-    !cairn_core_base::git::file_targets::path_within_any(entry_path, deny_read)
+    !cairn_common::paths::path_within_any(entry_path, deny_read)
 }
 
 const WALK_TIMEOUT: Duration = Duration::from_secs(30);

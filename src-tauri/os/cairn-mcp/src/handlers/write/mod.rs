@@ -1646,7 +1646,8 @@ async fn handle_write_attempt(
                         fence_mode @ (Fence::Ask | Fence::Deny),
                     ) => {
                         let residence = std::path::Path::new(&request.cwd);
-                        let in_sandbox = in_sandbox_write_roots(residence);
+                        let in_sandbox =
+                            cairn_core_base::services::sandbox::in_sandbox_write_roots(residence);
                         let mut any_escape = false;
                         for (index, item) in payload.changes.iter().enumerate() {
                             if scratch.items.contains_key(&index)
@@ -1681,10 +1682,7 @@ async fn handle_write_attempt(
                             if !full.is_absolute() {
                                 continue;
                             }
-                            if cairn_core_base::git::file_targets::path_within_any(
-                                &full,
-                                &in_sandbox,
-                            ) {
+                            if cairn_common::paths::path_within_any(&full, &in_sandbox) {
                                 any_escape = true;
                                 continue;
                             }
@@ -3905,17 +3903,6 @@ fn settle_deferred_pr_sync(applied: &mut [AppliedChange], index: usize, outcome:
     }
 }
 
-fn in_sandbox_write_roots(residence: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut roots = cairn_core_base::services::sandbox::default_direct_write_extra();
-    if residence
-        .parent()
-        .is_some_and(cairn_core_base::services::sandbox::scratch_refusal::is_scratch_root_write)
-    {
-        roots.push(residence.to_path_buf());
-    }
-    roots
-}
-
 #[cfg(test)]
 mod pr_action_item_tests {
     use super::pr_action_item_index;
@@ -3954,55 +3941,6 @@ mod pr_action_item_tests {
         ];
         assert_eq!(pr_action_item_index(&changes), Some(4));
         assert_eq!(pr_action_item_index(&changes[..4]), None);
-    }
-}
-
-#[cfg(test)]
-mod in_sandbox_write_tests {
-    use super::in_sandbox_write_roots;
-    use cairn_core_base::git::file_targets::path_within_any;
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn metal_cache_absolute_targets_and_aliases_are_not_in_sandbox() {
-        let leaf = cairn_core_base::services::sandbox::account_metal_cache_grant().unwrap();
-        let roots = in_sandbox_write_roots(std::path::Path::new("/project/wt"));
-        let target = leaf.join("cairn-absent-classifier-test/deeper/data");
-        assert!(!path_within_any(&target, &roots));
-        if let Ok(suffix) = target.strip_prefix("/private/var") {
-            assert!(!path_within_any(
-                &std::path::Path::new("/var").join(suffix),
-                &roots
-            ));
-        }
-        let alias = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(leaf.parent().unwrap(), alias.path().join("cache")).unwrap();
-        assert!(!path_within_any(
-            &alias
-                .path()
-                .join("cache/com.apple.metal/cairn-absent-classifier-test/data"),
-            &roots,
-        ));
-    }
-
-    #[test]
-    fn a_jobs_own_scratch_dir_is_in_sandbox_and_its_siblings_are_not() {
-        let root = cairn_common::scratch::scratch_root();
-        let own = root.join(format!("P.1.1.builder-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&own).unwrap();
-        let roots = in_sandbox_write_roots(&own);
-        assert!(path_within_any(&own.join("notes.md"), &roots));
-        assert!(!roots.contains(&root));
-        assert!(!roots.contains(&root.join("triome-45-measure")));
-
-        assert_eq!(
-            in_sandbox_write_roots(&root),
-            cairn_core_base::services::sandbox::default_direct_write_extra()
-        );
-        assert_eq!(
-            in_sandbox_write_roots(std::path::Path::new("/project/live")),
-            cairn_core_base::services::sandbox::default_direct_write_extra()
-        );
     }
 }
 

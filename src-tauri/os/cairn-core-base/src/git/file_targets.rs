@@ -287,8 +287,6 @@ pub fn target_crosses_logical_root(target: &str) -> Result<bool, String> {
     }
 }
 
-pub use cairn_symbols::search_util::path_within_any;
-
 // WHY: The denylist must run before any existence check to avoid leaking denied path existence.
 pub fn resolve_file_path_lenient(root_path: &Path, target: &str) -> Result<PathBuf, String> {
     resolve_file_target_internal(root_path, target, false, false, true).map(|t| t.full_path)

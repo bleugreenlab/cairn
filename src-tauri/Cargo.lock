@@ -1337,7 +1337,6 @@ dependencies = [
  "cairn-sandbox",
  "cairn-session",
  "cairn-storage",
- "cairn-symbols",
  "cairn-tls",
  "cairn-uri",
  "cairn-vcs",

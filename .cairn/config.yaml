@@ -1270,8 +1270,7 @@ checks:
   # macOS: the lib tests of cairn-procmem (the Darwin census), cairn-sandbox
   # (the Seatbelt profile) and cairn-common (launchd, process identity), and
   # the macOS-gated lib tests of cairn-core (including the operator's
-  # self-rebuild path) and cairn-mcp (the write sandbox classifier).
-  # The --os-gated arguments select those
+  # self-rebuild path). The --os-gated argument selects those
   # mechanically each run: every module and #[test] fn whose cfg requires
   # target_os = "macos" (the cairn-cfg-gates walk, held by its tests). A Linux
   # verdict does not speak for them (tenet 1525). Measured 12-11:
@@ -1280,7 +1279,7 @@ checks:
   # cairn-core's lib test binary, which no other main lane builds on macOS.
   macos-tests:
     mergeQueue: { lane: heavy, platform: { os: macos, cfg: true } }
-    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core --os-gated macos:cairn-mcp
+    command: bun run test:rust suite -p cairn-procmem -p cairn-sandbox -p cairn-common --lib --no-fail-fast --os-gated macos:cairn-core
     executor:
       os: macos
       requiredToolchains:
@@ -1296,7 +1295,6 @@ checks:
     - rust:cairn-sandbox
     - rust:cairn-common
     - rust:cairn-core
-    - rust:cairn-mcp
     impact:
     - scripts/test-rust-nextest.ts
     - scripts/rust-cache-env.ts

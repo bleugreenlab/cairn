@@ -1495,7 +1495,7 @@ pub(crate) async fn produce_file_query(
         }
         if cairn_core_base::git::file_targets::target_crosses_logical_root(&identity)
             .unwrap_or(true)
-            && cairn_core_base::git::file_targets::path_within_any(&full, &orch.sandbox_deny_read())
+            && cairn_common::paths::path_within_any(&full, &orch.sandbox_deny_read())
         {
             use cairn_core::internal::authorization::fence;
             match fence::resolve_run_fence(orch, request).await {

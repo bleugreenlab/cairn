@@ -971,6 +971,17 @@ fn is_selinux_creation_context_warning(line: &str) -> bool {
     line.contains("failed to set default file creation context")
 }
 
+pub fn in_sandbox_write_roots(residence: &Path) -> Vec<PathBuf> {
+    let mut roots = default_direct_write_extra();
+    if residence
+        .parent()
+        .is_some_and(scratch_refusal::is_scratch_root_write)
+    {
+        roots.push(residence.to_path_buf());
+    }
+    roots
+}
+
 pub fn default_writable_extra() -> Vec<PathBuf> {
     let mut dirs = default_direct_write_extra();
     dirs.extend(account_metal_cache_grant());
@@ -2018,6 +2029,55 @@ mod tests {
         assert_eq!(
             policy.socket_resolvable_paths(),
             vec![PathBuf::from("/work/wt")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod in_sandbox_write_tests {
+    use super::in_sandbox_write_roots;
+    use cairn_common::paths::path_within_any;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_cache_absolute_targets_and_aliases_are_not_in_sandbox() {
+        let leaf = super::account_metal_cache_grant().unwrap();
+        let roots = in_sandbox_write_roots(std::path::Path::new("/project/wt"));
+        let target = leaf.join("cairn-absent-classifier-test/deeper/data");
+        assert!(!path_within_any(&target, &roots));
+        if let Ok(suffix) = target.strip_prefix("/private/var") {
+            assert!(!path_within_any(
+                &std::path::Path::new("/var").join(suffix),
+                &roots
+            ));
+        }
+        let alias = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(leaf.parent().unwrap(), alias.path().join("cache")).unwrap();
+        assert!(!path_within_any(
+            &alias
+                .path()
+                .join("cache/com.apple.metal/cairn-absent-classifier-test/data"),
+            &roots,
+        ));
+    }
+
+    #[test]
+    fn a_jobs_own_scratch_dir_is_in_sandbox_and_its_siblings_are_not() {
+        let root = cairn_common::scratch::scratch_root();
+        let own = root.join(format!("P.1.1.builder-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&own).unwrap();
+        let roots = in_sandbox_write_roots(&own);
+        assert!(path_within_any(&own.join("notes.md"), &roots));
+        assert!(!roots.contains(&root));
+        assert!(!roots.contains(&root.join("triome-45-measure")));
+
+        assert_eq!(
+            in_sandbox_write_roots(&root),
+            super::default_direct_write_extra()
+        );
+        assert_eq!(
+            in_sandbox_write_roots(std::path::Path::new("/project/live")),
+            super::default_direct_write_extra()
         );
     }
 }

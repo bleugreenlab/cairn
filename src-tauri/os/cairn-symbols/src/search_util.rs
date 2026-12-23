@@ -1,26 +1,3 @@
-use std::path::{Path, PathBuf};
-
-pub fn path_within_any(full_path: &Path, dirs: &[PathBuf]) -> bool {
-    if dirs.is_empty() {
-        return false;
-    }
-    let resolved = if full_path.exists() {
-        full_path.canonicalize().ok()
-    } else {
-        full_path
-            .ancestors()
-            .find(|ancestor| ancestor.exists())
-            .and_then(|ancestor| ancestor.canonicalize().ok())
-    };
-    let Some(resolved) = resolved else {
-        return false;
-    };
-    dirs.iter().any(|dir| {
-        let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-        resolved.starts_with(&dir_canon)
-    })
-}
-
 pub fn build_glob_matcher(pattern: &str) -> Result<globset::GlobSet, String> {
     // WHY: literal_separator(false) lets * cross /, matching the ripgrep grep handler and the warm index.
     let glob = globset::GlobBuilder::new(pattern)
@@ -187,7 +164,6 @@ fn format_grep_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
 
     fn line(path: &str, number: u64, is_match: bool, text: &str) -> GrepLine {
         GrepLine {
@@ -310,21 +286,5 @@ mod tests {
             render_grep_lines(lines, "content", true, false, true),
             "2:needle\n3-after"
         );
-    }
-
-    #[test]
-    fn path_within_any_matches_only_listed_subtrees() {
-        let temp = tempdir().unwrap();
-        let secrets = temp.path().join("secrets");
-        std::fs::create_dir_all(&secrets).unwrap();
-        std::fs::write(secrets.join("creds"), "x").unwrap();
-        let public = temp.path().join("public.txt");
-        std::fs::write(&public, "y").unwrap();
-
-        let dirs = vec![secrets.clone()];
-        assert!(path_within_any(&secrets.join("creds"), &dirs));
-        assert!(!path_within_any(&public, &dirs));
-        assert!(path_within_any(&secrets.join("new/deep"), &dirs));
-        assert!(!path_within_any(&public, &[]));
     }
 }

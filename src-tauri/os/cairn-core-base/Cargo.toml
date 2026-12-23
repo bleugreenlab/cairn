@@ -24,7 +24,6 @@ base64 = "0.22"
 hostname = "0.4"
 cairn-models = { path = "../cairn-models" }
 thiserror = "2"
-cairn-symbols = { path = "../cairn-symbols" }
 ignore = "0.4"
 tracing = "0.1"
 cairn-codec = { path = "../cairn-codec" }

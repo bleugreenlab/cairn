@@ -1,5 +1,26 @@
 use std::path::{Path, PathBuf};
 
+pub fn path_within_any(full_path: &Path, dirs: &[PathBuf]) -> bool {
+    if dirs.is_empty() {
+        return false;
+    }
+    let resolved = if full_path.exists() {
+        full_path.canonicalize().ok()
+    } else {
+        full_path
+            .ancestors()
+            .find(|ancestor| ancestor.exists())
+            .and_then(|ancestor| ancestor.canonicalize().ok())
+    };
+    let Some(resolved) = resolved else {
+        return false;
+    };
+    dirs.iter().any(|dir| {
+        let dir_canon = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        resolved.starts_with(&dir_canon)
+    })
+}
+
 // WHY: axum's default 2 MiB extractor limit rejects large file payloads with 413 before any handler
 // runs; every MCP callback router raises it to this.
 pub const MCP_CALLBACK_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -239,6 +260,22 @@ pub fn validate_bundle_file_path(path: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
+
+    #[test]
+    fn path_within_any_matches_only_listed_subtrees() {
+        let temp = tempfile::tempdir().unwrap();
+        let secrets = temp.path().join("secrets");
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("creds"), "x").unwrap();
+        let public = temp.path().join("public.txt");
+        std::fs::write(&public, "y").unwrap();
+
+        let dirs = vec![secrets.clone()];
+        assert!(path_within_any(&secrets.join("creds"), &dirs));
+        assert!(!path_within_any(&public, &dirs));
+        assert!(path_within_any(&secrets.join("new/deep"), &dirs));
+        assert!(!path_within_any(&public, &[]));
+    }
 
     #[test]
     fn a_test_finds_its_checkout_from_the_runtime_manifest_dir() {
