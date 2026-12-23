@@ -2254,3 +2254,7 @@ publish:
 # stamped runner boot whose build contains the merge. Read from the target
 # before a merge, so the merge that adds this line still starts at merge.
 liveAt: runnerBoot
+
+# Detached shadow-mode Tier-1 compilation prediction on sealed agent writes
+# (docs/impact.md). Resident-only; never loads a model or changes write checks.
+instinctShadow: {}
