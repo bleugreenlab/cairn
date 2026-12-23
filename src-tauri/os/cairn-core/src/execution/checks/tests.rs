@@ -6599,7 +6599,9 @@ fn lost_contact_is_said_only_of_a_machine_that_held_the_check() {
 #[tokio::test]
 async fn a_lost_link_records_the_machine_that_held_the_check() {
     let db = cache_db().await;
-    let plans = vec![(plan("cargo-test", "cargo test"), "ih-link".to_string())];
+    let mut check_plan = plan("cargo-test", "cargo test");
+    check_plan.verdict_platforms = vec!["plan9".into()];
+    let plans = vec![(check_plan, "ih-link".to_string())];
     let placed = cairn_fleet::execution_lifetime::CellAccount {
         placement: Some(cairn_fleet::execution_lifetime::CellPlacement {
             verdict_target: None,
