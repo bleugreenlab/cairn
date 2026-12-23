@@ -1,15 +1,15 @@
 {
-  "integration": 1,
-  "version": "0.179.0",
-  "tag": "rust-v0.179.0",
-  "reason": "Upstream stable bump from 0.178.0 with integration 1 unchanged; lands automatically only through the pinBump merge precondition, which requires codex-pin and codex-contract (macOS, Linux) passed on the PR head.",
+  "integration": 2,
+  "version": "0.180.0",
+  "tag": "rust-v0.180.0",
+  "reason": "Upstream stable bump from 0.179.0 with integration 2 (was 1): Cairn names the user as approvals reviewer, which 0.180.0 otherwise gives to its own automatic reviewer. Merges by review, after managed-pins and codex-contract pass on macOS and Linux.",
   "skip": [],
   "packages": {
-    "aarch64-apple-darwin": { "sha256": "f5ddaf7d46079c0129c96a7f338aaa45720dc01ff0c27354c211e7beeecc9333", "size": 175895402 },
-    "x86_64-apple-darwin": { "sha256": "5010d99ff76640592280ef1a9af4b784ea7dd035baddca03894bc32892c03f61", "size": 190376738 },
-    "aarch64-unknown-linux-musl": { "sha256": "2e03124a73bd05e332fca1d82beccdcdc05890ec3629fba919aa4044bec7d179", "size": 199794820 },
-    "x86_64-unknown-linux-musl": { "sha256": "415bdd1152999b6d54c36986fb8f0b6fcf0ed6dfd1fdeab6f3137273cf1eb3cf", "size": 197932681 },
-    "aarch64-pc-windows-msvc": { "sha256": "0e5247554fdec87255c6c3d660e9f73ed5ed2d5728480d93fc808a7c3778ce6c", "size": 191446397 },
-    "x86_64-pc-windows-msvc": { "sha256": "8de841b1c6a3615a95f573ea20825d8b1f7f3c545a8dc6ebc5c1e0fcb0c1cf16", "size": 207424517 }
+    "aarch64-apple-darwin": { "sha256": "5f97f7d00c22de7823bfd2da5561a0f76c444749b7b0917fd6ffaa33831934b1", "size": 177929905 },
+    "x86_64-apple-darwin": { "sha256": "e3f772f590c2faf3bfee44c96b3c24f6491cc5b142356a32a567110afede27de", "size": 192443768 },
+    "aarch64-unknown-linux-musl": { "sha256": "bb96fb69894e0047233cb116a231cb14048c48245dd3a78cc4133925e5c580d8", "size": 201463014 },
+    "x86_64-unknown-linux-musl": { "sha256": "2cb8bcc392ab7d5a18e767bbd7350fbd88d499ada25d6ba7baaf33dc10b70cb2", "size": 199672769 },
+    "aarch64-pc-windows-msvc": { "sha256": "9cffd269f31e71f7910ce3f1517a272a931cd9a57fedc087a6e31dbae67130bd", "size": 193367123 },
+    "x86_64-pc-windows-msvc": { "sha256": "d2a45511115ca306fe7827d55e202af3ac25a200962a6ac4cdbb35a621dcfa8b", "size": 209374184 }
   }
 }

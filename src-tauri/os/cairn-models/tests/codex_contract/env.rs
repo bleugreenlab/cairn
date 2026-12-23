@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +35,8 @@ use crate::fake_responses::FakeResponses;
 pub const ROOT_ENV: &str = "CAIRN_CODEX_CONTRACT_ROOT";
 
 pub const FAKE_MODEL: &str = "fake-model";
+
+pub const MCP_ELICITATION: &str = "mcpServer/elicitation/request";
 
 const PROVIDER_KEY_ENV: &str = "CONTRACT_PROVIDER_KEY";
 
@@ -122,6 +124,8 @@ pub enum Surface {
     RefreshNeverSent,
     ProjectTrustRemoved,
     ThreadProjectTrustRemoved,
+    ApprovalsReviewerDropped,
+    FeatureGatesUnset,
 }
 
 impl Surface {
@@ -143,6 +147,8 @@ impl Surface {
             Self::RefreshNeverSent => "refresh-never-sent",
             Self::ProjectTrustRemoved => "project-trust-removed",
             Self::ThreadProjectTrustRemoved => "thread-project-trust-removed",
+            Self::ApprovalsReviewerDropped => "approvals-reviewer-dropped",
+            Self::FeatureGatesUnset => "feature-gates-unset",
         }
     }
 }
@@ -271,9 +277,14 @@ pub fn expired_chatgpt_login() -> Secret<Value> {
     }))
 }
 
+pub fn api_key_login() -> Secret<Value> {
+    Secret::new(json!({"type": "apiKey", "apiKey": "contract"}))
+}
+
 #[derive(Clone, Default)]
 struct Tap {
     sent: Arc<Mutex<Vec<String>>>,
+    received: Arc<Mutex<Vec<String>>>,
     stderr: Arc<Mutex<Vec<String>>>,
 }
 
@@ -304,7 +315,11 @@ impl ChildProcess for TapChild {
     }
 
     fn take_stdout(&mut self) -> Option<Box<dyn BufRead + Send>> {
-        self.inner.take_stdout()
+        let inner = self.inner.take_stdout()?;
+        Some(Box::new(BufReader::new(TapReader {
+            inner,
+            lines: TapLines::new(&self.tap.received),
+        })))
     }
 
     fn take_stderr(&mut self) -> Option<Box<dyn BufRead + Send>> {
@@ -327,8 +342,7 @@ impl ChildProcess for TapChild {
         let inner = self.inner.take_stdin()?;
         Some(Box::new(TapWriter {
             inner,
-            pending: Vec::new(),
-            sent: self.tap.sent.clone(),
+            lines: TapLines::new(&self.tap.sent),
         }))
     }
 
@@ -341,23 +355,53 @@ impl ChildProcess for TapChild {
     }
 }
 
+struct TapLines {
+    pending: Vec<u8>,
+    into: Arc<Mutex<Vec<String>>>,
+}
+
+impl TapLines {
+    fn new(into: &Arc<Mutex<Vec<String>>>) -> Self {
+        Self {
+            pending: Vec::new(),
+            into: into.clone(),
+        }
+    }
+
+    fn extend(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=end).collect();
+            self.into
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&line).trim().to_string());
+        }
+    }
+}
+
+struct TapReader {
+    inner: Box<dyn BufRead + Send>,
+    lines: TapLines,
+}
+
+impl Read for TapReader {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(into)?;
+        self.lines.extend(&into[..read]);
+        Ok(read)
+    }
+}
+
 struct TapWriter {
     inner: Box<dyn Write + Send>,
-    pending: Vec<u8>,
-    sent: Arc<Mutex<Vec<String>>>,
+    lines: TapLines,
 }
 
 impl Write for TapWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(data)?;
-        self.pending.extend_from_slice(&data[..written]);
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
-            self.sent
-                .lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&line).trim().to_string());
-        }
+        self.lines.extend(&data[..written]);
         Ok(written)
     }
 
@@ -415,10 +459,15 @@ impl SessionHost for ContractHost {
         let rendered = std::fs::read_to_string(&path)
             .map_err(|error| SessionError::Setup(error.to_string()))?;
         *self.rendered.lock().unwrap() = Some(rendered.clone());
-        if let Some((top, tables)) = &self.provider {
-            std::fs::write(&path, format!("{top}{rendered}{tables}"))
-                .map_err(|error| SessionError::Setup(error.to_string()))?;
-        }
+        let (top, tables) = self.provider.clone().unwrap_or_default();
+        let rendered = match self.broken {
+            Some((Surface::FeatureGatesUnset, _)) => {
+                rendered.replace("\nstatsig_gates = false\n", "\n")
+            }
+            _ => rendered,
+        };
+        std::fs::write(&path, format!("{top}{rendered}{tables}"))
+            .map_err(|error| SessionError::Setup(error.to_string()))?;
         Ok(home)
     }
 }
@@ -432,6 +481,7 @@ pub struct Open {
     pub cwd: Option<PathBuf>,
     pub shared: bool,
     pub scope: CodexToolScope,
+    pub approval: ApprovalMode,
 }
 
 impl Open {
@@ -447,7 +497,21 @@ impl Open {
             cwd: None,
             shared: false,
             scope: CodexToolScope::Ordinary,
+            approval: ApprovalMode::Allow,
         }
+    }
+
+    pub fn ask(mut self) -> Self {
+        self.approval = ApprovalMode::Ask;
+        self
+    }
+
+    pub fn fork(mut self, source_backend_id: &str) -> Self {
+        self.start = SessionStart::Fork {
+            source_backend_id: source_backend_id.to_string(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+        };
+        self
     }
 
     pub fn scope(mut self, scope: CodexToolScope) -> Self {
@@ -514,6 +578,7 @@ pub struct Stream {
     client: Arc<AppServerClient>,
     pub seen: Vec<Value>,
     pub requests: Vec<String>,
+    pub accept_elicitations: bool,
 }
 
 impl Stream {
@@ -523,6 +588,7 @@ impl Stream {
             client: client.clone(),
             seen: Vec::new(),
             requests: Vec::new(),
+            accept_elicitations: false,
         }
     }
 
@@ -544,9 +610,15 @@ impl Stream {
                 }
                 Notification::ServerRequest { id, method } => {
                     self.requests.push(method.to_string());
-                    let _ = self
-                        .client
-                        .respond_error(id, -32601, "codex-contract declines");
+                    let _ = if self.accept_elicitations && method == MCP_ELICITATION {
+                        self.client.respond(
+                            id,
+                            json!({"action": "accept", "content": null, "_meta": null}),
+                        )
+                    } else {
+                        self.client
+                            .respond_error(id, -32601, "codex-contract declines")
+                    };
                 }
                 _ => {}
             }
@@ -591,6 +663,7 @@ pub struct ContractEnv {
     retries: u32,
     chatgpt_provider: bool,
     websocket_overload: bool,
+    openai_ca: Option<PathBuf>,
     servers: Mutex<Vec<Server>>,
 }
 
@@ -647,6 +720,7 @@ impl ContractEnv {
             retries: 0,
             chatgpt_provider: false,
             websocket_overload: false,
+            openai_ca: None,
             servers: Mutex::new(Vec::new()),
         })
     }
@@ -665,6 +739,17 @@ impl ContractEnv {
     pub fn chatgpt_provider(mut self) -> Self {
         self.chatgpt_provider = true;
         self.fake.reject_auth();
+        self
+    }
+
+    pub fn openai_provider(mut self) -> Self {
+        let ca = self
+            .fake
+            .answer_for_openai()
+            .expect("minting the fake OpenAI certificate");
+        let path = self.dir.path().join("openai-ca.pem");
+        std::fs::write(&path, ca).expect("writing the fake OpenAI certificate");
+        self.openai_ca = Some(path);
         self
     }
 
@@ -713,6 +798,33 @@ impl ContractEnv {
         self.tap.sent.lock().unwrap().clone()
     }
 
+    pub fn forget_traffic(&self) {
+        self.tap.sent.lock().unwrap().clear();
+        self.tap.received.lock().unwrap().clear();
+    }
+
+    pub fn reviewers_reported(&self, method: &str) -> Vec<Value> {
+        let parsed = |lines: &Mutex<Vec<String>>| -> Vec<Value> {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect()
+        };
+        let received = parsed(&self.tap.received);
+        parsed(&self.tap.sent)
+            .iter()
+            .filter(|request| method_of(request) == Some(method))
+            .filter_map(|request| {
+                received
+                    .iter()
+                    .find(|answer| answer.get("method").is_none() && answer["id"] == request["id"])
+            })
+            .map(|answer| answer["result"]["approvalsReviewer"].clone())
+            .collect()
+    }
+
     pub fn host(&self) -> ContractHost {
         let base = self.fake.base_url();
         let retries = self.retries;
@@ -738,7 +850,7 @@ impl ContractEnv {
                     )),
                 },
             ),
-            provider: Some({
+            provider: self.openai_ca.is_none().then(|| {
                 let auth = if self.chatgpt_provider {
                     "requires_openai_auth = true\nsupports_websockets = true\n".to_string()
                 } else {
@@ -793,6 +905,12 @@ impl ContractEnv {
         ] {
             env.insert(name.to_string(), proxy.clone());
         }
+        if let Some(ca) = &self.openai_ca {
+            env.insert(
+                "CODEX_CA_CERTIFICATE".to_string(),
+                ca.to_string_lossy().into_owned(),
+            );
+        }
         let secrets = SecretEnv::new().with(PROVIDER_KEY_ENV, "contract");
         let none = McpServers::new(Vec::new()).expect("an empty server set is valid");
         let started = Instant::now();
@@ -843,7 +961,7 @@ impl ContractEnv {
             start: open.start,
             model: open.model,
             effort: open.effort,
-            approval: ApprovalMode::Allow,
+            approval: open.approval,
             output_schema: None,
             cwd: open
                 .cwd

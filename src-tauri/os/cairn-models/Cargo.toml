@@ -51,6 +51,9 @@ cairn-procmem = { path = "../cairn-procmem" }
 libc = "0.2"
 # The agy-contract suite draws the PNGs its image probes paste.
 png = "0.18"
+# The codex-contract suite's proxy answers for api.openai.com over TLS.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 

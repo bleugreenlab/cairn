@@ -23,8 +23,8 @@ use cairn_models::wire::MessageContent;
 use serde_json::{json, Value};
 
 use crate::env::{
-    expired_chatgpt_login, fixture_mcp, method_of, thread_of, CaseResult, Check, ContractEnv, Open,
-    Session, Stream, FAKE_MODEL,
+    api_key_login, expired_chatgpt_login, fixture_mcp, method_of, thread_of, CaseResult, Check,
+    ContractEnv, Open, Session, Stream, FAKE_MODEL, MCP_ELICITATION,
 };
 use crate::fake_responses::{Mode, FAKE_TEXT};
 use crate::surface::{sent_requests, Fixture, KnownDead, Schema};
@@ -1205,6 +1205,118 @@ pub fn no_ignored_config_warnings(env: &ContractEnv) -> CaseResult {
     c.that(ignored.is_empty(), || {
         format!("Codex warns about keys Cairn's hardening config sets, so a hardening is not in effect: {ignored:?}")
     })?;
+    env.no_egress(c)
+}
+
+pub fn ask_names_the_user_as_reviewer(env: &ContractEnv) -> CaseResult {
+    let c = Check("ask_names_the_user_as_reviewer");
+    let mcp = fixture_mcp();
+    let login = api_key_login();
+    let client = c.setup(
+        env.launch(Some(&mcp), Some(&login)),
+        "starting the app-server on Codex's own OpenAI provider",
+    )?;
+    let mut session = c.ok(
+        env.open(&client, Open::new().ask().mcp(mcp.clone())),
+        "opening an Ask thread",
+    )?;
+    let mut stream = env.stream(&client);
+    run_turn(c, &mut stream, &mut session, "hello")?;
+    let thread = session.thread_id.clone();
+    c.ok(
+        env.open(&client, Open::new().ask().mcp(mcp.clone()).fork(&thread)),
+        "forking the Ask thread",
+    )?;
+    let started = env.reviewers_reported("thread/start");
+    let forked = env.reviewers_reported("thread/fork");
+    client.shutdown();
+    c.that(
+        crate::pool_probes::exits_within(&client, Duration::from_secs(10)),
+        || "the first app-server did not exit within 10 s of being stopped".to_string(),
+    )?;
+    env.forget_traffic();
+    let fresh = c.setup(
+        env.launch(Some(&mcp), Some(&login)),
+        "starting a second app-server for the cold resume",
+    )?;
+    let resumed = c.ok(
+        env.open(&fresh, Open::new().ask().mcp(mcp).resume(&thread)),
+        "resuming the Ask thread",
+    )?;
+    c.that(resumed.thread_id == thread, || {
+        format!("the resume of {thread} fell back to {}", resumed.thread_id)
+    })?;
+    let resumed = env.reviewers_reported("thread/resume");
+    let user = [json!("user")];
+    c.that(started == user && resumed == user && forked == user, || {
+        format!("Codex reports approval reviewers start={started:?} resume={resumed:?} fork={forked:?}, so an Ask thread's prompts do not all come to Cairn")
+    })?;
+    env.no_egress(c)
+}
+
+pub fn ask_approval_prompt_reaches_cairn(env: &ContractEnv) -> CaseResult {
+    let c = Check("ask_approval_prompt_reaches_cairn");
+    let (mcp, log) = env.logged_fixture("ask-approval");
+    let client = c.setup(
+        env.launch(Some(&mcp), Some(&api_key_login())),
+        "starting the app-server on Codex's own OpenAI provider",
+    )?;
+    let mut session = c.ok(
+        env.open(&client, Open::new().ask().mcp(mcp)),
+        "opening an Ask thread",
+    )?;
+    let mut stream = env.stream(&client);
+    stream.accept_elicitations = true;
+    env.fake.queue([
+        Mode::Tool {
+            needle: "echo",
+            arguments: r#"{"text":"pong"}"#,
+        },
+        Mode::Normal,
+    ]);
+    let (_, messages) = run_turn(c, &mut stream, &mut session, "call echo")?;
+    let prompt = messages
+        .iter()
+        .find(|message| method_of(message) == Some(MCP_ELICITATION));
+    let Some(prompt) = prompt else {
+        let seen: Vec<&str> = messages.iter().filter_map(method_of).collect();
+        return Err(c.fail(format!(
+            "the tool call's approval prompt never reached Cairn's client; the turn carried {seen:?} over {} model requests",
+            env.fake.served().len()
+        )));
+    };
+    c.that(
+        prompt["params"]["serverName"] == "fixture"
+            && prompt["params"]["mode"] == "form"
+            && prompt["params"]["_meta"]["codex_approval_kind"] == "mcp_tool_call",
+        || format!("the prompt is not the MCP tool approval Cairn answers: {prompt}"),
+    )?;
+    let calls = log.named("call");
+    c.that(calls.len() == 1, || {
+        format!("the accepted tool ran {} times: {calls:?}", calls.len())
+    })?;
+    env.no_egress(c)
+}
+
+pub fn remote_feature_gates_stay_off(env: &ContractEnv) -> CaseResult {
+    let c = Check("remote_feature_gates_stay_off");
+    let mcp = fixture_mcp();
+    let client = c.setup(
+        env.launch(Some(&mcp), Some(&api_key_login())),
+        "starting the app-server on Codex's own OpenAI provider",
+    )?;
+    c.ok(
+        env.open(&client, Open::new().mcp(mcp)),
+        "opening an idle thread",
+    )?;
+    env.stream(&client).drain(Duration::from_secs(5));
+    // WHY: Codex's network policy can refuse the gate fetch before it dials, which only its log shows.
+    let logged = env.stderr_tail();
+    let dialed = env.fake.egress();
+    c.that(
+        !dialed.iter().any(|to| to.contains("ab.chatgpt.com")) && !logged.contains("statsig_client"),
+        || format!("Codex fetched remote feature gates under Cairn's config: egress {dialed:?}\ncodex stderr:\n{logged}"),
+    )?;
     env.no_egress(c)
 }
 

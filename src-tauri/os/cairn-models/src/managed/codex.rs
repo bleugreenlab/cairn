@@ -1,7 +1,7 @@
 use super::pin::ToolPin;
 use super::spec::{Artifact, ToolSpec};
 
-pub const CODEX_INTEGRATION: u32 = 1;
+pub const CODEX_INTEGRATION: u32 = 2;
 
 const CODEX_RELEASES: &str = "https://github.com/openai/codex/releases/download";
 
@@ -97,11 +97,11 @@ mod tests {
     }
 
     #[test]
-    fn the_codex_pin_is_published_where_older_runners_follow_it() {
+    fn the_codex_pin_is_published_under_its_own_integration() {
         std::env::remove_var("CAIRN_RELEASE_BASE_URL");
         assert_eq!(
             CODEX.published_pin_url(),
-            "https://github.com/bleugreenlab/cairn/releases/download/codex-integration-v1/codex-pin.json"
+            "https://github.com/bleugreenlab/cairn/releases/download/codex-integration-v2/codex-pin.json"
         );
     }
 }

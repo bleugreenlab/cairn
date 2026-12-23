@@ -790,6 +790,7 @@ mod tests {
             requests[0]["params"],
             json!({
                 "model": "gpt-test", "cwd": "/work", "approvalPolicy": "on-request",
+                "approvalsReviewer": "user",
                 "sandbox": "workspace-write", "serviceName": "cairn", "baseInstructions": "BASE",
                 "config": {
                     "projects": super::super::home::project_config_overrides("/work")["projects"],

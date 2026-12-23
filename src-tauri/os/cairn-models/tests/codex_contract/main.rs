@@ -131,6 +131,37 @@ fn refresh_request_is_sent_with_expired_token() {
     ));
 }
 
+macro_rules! on_openai_provider {
+    ($($case:ident, $negative:ident under $surface:ident showing $evidence:expr;)*) => {$(
+        #[test]
+        fn $case() {
+            pass(cases::$case(&env().openai_provider()));
+        }
+
+        #[test]
+        fn $negative() {
+            let result = cases::$case(&env().openai_provider().broken(Surface::$surface));
+            if let Err(failure) = &result {
+                eprintln!("GATE_NEGATIVE {failure}");
+                assert!(
+                    failure.detail.contains($evidence),
+                    "the negative failed for an unrelated reason: {failure}"
+                );
+            }
+            red(stringify!($case), result);
+        }
+    )*};
+}
+
+on_openai_provider! {
+    ask_names_the_user_as_reviewer, negative_ask_names_the_user_as_reviewer under ApprovalsReviewerDropped
+        showing r#"start=[String("auto_review")] resume=[String("auto_review")] fork=[String("auto_review")]"#;
+    ask_approval_prompt_reaches_cairn, negative_ask_approval_prompt_reaches_cairn under ApprovalsReviewerDropped
+        showing "item/autoApprovalReview/completed";
+    remote_feature_gates_stay_off, negative_remote_feature_gates_stay_off under FeatureGatesUnset
+        showing "Codex fetched remote feature gates";
+}
+
 macro_rules! negative {
     ($($test:ident: $case:ident under $surface:ident $(with $adjust:ident $(($arg:expr))?)?;)*) => {$(
         #[test]

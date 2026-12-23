@@ -165,6 +165,11 @@ image_generation = false
 # (codex `core-plugins/src/manager.rs`, maybe_start_plugin_startup_tasks_for_config).
 # MCP servers passed through `-c mcp_servers` are not plugins and still load.
 plugins = false
+# Disable Codex's remote feature gates (Statsig), on by default in packaged
+# builds since 0.180.0. They are fetched at every app-server start and
+# refreshed while it runs, and would let OpenAI change a pinned release's
+# behavior from its side. Off, every gate reads false.
+statsig_gates = false
 
 # Disable Codex's native subagent tools (spawn_agent, wait_agent,
 # send_message). Cairn's task delegation (cairn:~/tasks -> child jobs with
@@ -386,6 +391,19 @@ mod tests {
                 .and_then(toml::Value::as_bool),
             Some(false),
             "config must set `plugins = false` under [features], got:\n{config}"
+        );
+    }
+
+    #[test]
+    fn test_codex_config_disables_remote_feature_gates() {
+        let config = render_codex_config_toml("");
+        let parsed: toml::Table = toml::from_str(&config).expect("config is TOML");
+        assert_eq!(
+            parsed["features"]
+                .get("statsig_gates")
+                .and_then(toml::Value::as_bool),
+            Some(false),
+            "config must set `statsig_gates = false` under [features], got:\n{config}"
         );
     }
 

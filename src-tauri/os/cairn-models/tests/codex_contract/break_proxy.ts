@@ -109,6 +109,10 @@ function upstream(line: string): string[] {
     delete message.params.config.projects;
     line = JSON.stringify(message);
   }
+  if (surface === "approvals-reviewer-dropped" && message.params?.approvalsReviewer) {
+    delete message.params.approvalsReviewer;
+    line = JSON.stringify(message);
+  }
   if (message.method && message.id !== undefined) pending.set(message.id, message.method);
   if (!message.method && message.id !== undefined) {
     if (message.id === INJECTED_ID) return [];

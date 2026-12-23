@@ -4,7 +4,10 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{json, Value};
+
+const OPENAI_API: &str = "api.openai.com";
 
 pub const FAKE_TEXT: &str = "Hello from fake";
 const FAKE_CHUNKS: [&str; 3] = ["Hello", " from", " fake"];
@@ -70,6 +73,7 @@ struct State {
     reject_auth: bool,
     websocket_overload: bool,
     split_overload_body: bool,
+    openai_tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 pub struct FakeResponses {
@@ -87,7 +91,7 @@ impl FakeResponses {
             for stream in listener.incoming().flatten() {
                 let state = shared.clone();
                 std::thread::spawn(move || {
-                    let _ = serve(stream, &state);
+                    let _ = serve(Box::<TcpStream>::new(stream), &state);
                 });
             }
         });
@@ -129,12 +133,72 @@ impl FakeResponses {
         self.state.lock().unwrap().split_overload_body = true;
     }
 
+    pub fn answer_for_openai(&self) -> Result<String, String> {
+        let (tls, ca) = openai_identity()?;
+        self.state.lock().unwrap().openai_tls = Some(Arc::new(tls));
+        Ok(ca)
+    }
+
     pub fn served(&self) -> Vec<Served> {
         self.state.lock().unwrap().served.clone()
     }
 
     pub fn egress(&self) -> Vec<String> {
         self.state.lock().unwrap().egress.clone()
+    }
+}
+
+fn openai_identity() -> Result<(rustls::ServerConfig, String), String> {
+    let text = |error: rcgen::Error| error.to_string();
+    let ca_key = rcgen::KeyPair::generate().map_err(text)?;
+    let mut ca = rcgen::CertificateParams::new(Vec::new()).map_err(text)?;
+    ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let ca_pem = ca.self_signed(&ca_key).map_err(text)?.pem();
+    let issuer = rcgen::Issuer::new(ca, ca_key);
+    let key = rcgen::KeyPair::generate().map_err(text)?;
+    let certificate = rcgen::CertificateParams::new(vec![OPENAI_API.to_string()])
+        .and_then(|params| params.signed_by(&key, &issuer))
+        .map_err(text)?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok((config, ca_pem))
+}
+
+trait Duplex: Read + Write {}
+
+impl<T: Read + Write> Duplex for T {}
+
+struct TlsStream(rustls::StreamOwned<rustls::ServerConnection, Box<dyn Duplex>>);
+
+impl Read for TlsStream {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(into)
+    }
+}
+
+impl Write for TlsStream {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+// WHY: a TLS client reads a body that ends without close_notify as truncated.
+impl Drop for TlsStream {
+    fn drop(&mut self) {
+        self.0.conn.send_close_notify();
+        let _ = self.0.flush();
     }
 }
 
@@ -172,7 +236,7 @@ fn tool_names(tools: &Value, namespace: Option<&str>, into: &mut Vec<String>) {
     }
 }
 
-fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
+fn respond(stream: &mut dyn Write, status: u16, reason: &str, body: &str) -> std::io::Result<()> {
     // WHY: the client's tungstenite reader sees only body bytes buffered with the refused upgrade's headers.
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -182,8 +246,8 @@ fn respond(stream: &mut TcpStream, status: u16, reason: &str, body: &str) -> std
     stream.flush()
 }
 
-fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+fn serve(stream: Box<dyn Duplex>, state: &Mutex<State>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
@@ -205,17 +269,30 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         }
     }
 
+    let openai_tls = state.lock().unwrap().openai_tls.clone();
+    if let Some(tls) = openai_tls
+        .clone()
+        .filter(|_| method == "CONNECT" && target == format!("{OPENAI_API}:443"))
+    {
+        let mut stream = reader.into_inner();
+        stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+        stream.flush()?;
+        let connection = rustls::ServerConnection::new(tls).map_err(std::io::Error::other)?;
+        let stream = TlsStream(rustls::StreamOwned::new(connection, stream));
+        return serve(Box::new(stream), state);
+    }
     if method == "CONNECT" || target.starts_with("http://") || target.starts_with("https://") {
         state
             .lock()
             .unwrap()
             .egress
             .push(format!("{method} {target}"));
-        return respond(&mut stream, 403, "Forbidden", "");
+        return respond(&mut reader.into_inner(), 403, "Forbidden", "");
     }
 
     let mut body = vec![0u8; content_length];
     reader.read_exact(&mut body)?;
+    let mut stream = reader.into_inner();
     if state.lock().unwrap().reject_auth {
         state.lock().unwrap().served.push(Served {
             body: Value::Null,
@@ -252,6 +329,10 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             stream.write_all(response.as_bytes())?;
         }
         return stream.flush();
+    }
+    // WHY: Codex falls back from its WebSocket to HTTP at once on 426, but retries other refusals first.
+    if openai_tls.is_some() && websocket_upgrade {
+        return respond(&mut stream, 426, "Upgrade Required", "");
     }
     if method != "POST" || !target.trim_end_matches('/').ends_with("/responses") {
         return respond(

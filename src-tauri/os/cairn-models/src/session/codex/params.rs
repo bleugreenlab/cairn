@@ -4,6 +4,9 @@ use serde_json::Value;
 use crate::interface::rewind::CodexHistoryMode;
 use crate::interface::session::{ApprovalMode, CodexNativeTools, CodexToolScope};
 
+// WHY: from 0.180.0 Codex answers approval prompts with its own reviewer when none is named.
+const APPROVALS_REVIEWER: &str = "user";
+
 pub fn codex_approval_policy(approval: ApprovalMode) -> &'static str {
     match approval {
         ApprovalMode::Allow => "never",
@@ -39,6 +42,7 @@ pub fn build_thread_start_params(
         "model": model.unwrap_or(Model::GPT_5_6_LUNA),
         "cwd": cwd,
         "approvalPolicy": approval_policy,
+        "approvalsReviewer": APPROVALS_REVIEWER,
         "sandbox": sandbox_mode,
         "serviceName": "cairn",
         "baseInstructions": base_instructions,
@@ -152,6 +156,7 @@ pub fn build_thread_resume_params(
         "threadId": thread_id,
         "cwd": cwd,
         "approvalPolicy": approval_policy,
+        "approvalsReviewer": APPROVALS_REVIEWER,
         "sandbox": sandbox_mode,
         "baseInstructions": base_instructions,
     });
@@ -526,6 +531,56 @@ mod tests {
     }
 
     #[test]
+    fn every_thread_open_names_the_user_as_reviewer_under_every_fence() {
+        for approval in [ApprovalMode::Allow, ApprovalMode::Ask, ApprovalMode::Deny] {
+            let (policy, sandbox) = (
+                codex_approval_policy(approval),
+                codex_sandbox_mode(approval),
+            );
+            let start = |tool_free| {
+                build_thread_start_params(
+                    "/tmp/worktree",
+                    policy,
+                    sandbox,
+                    None,
+                    None,
+                    None,
+                    "BASE",
+                    None,
+                    tool_free,
+                    &[],
+                    CodexNativeTools::None,
+                )
+            };
+            let resume = build_thread_resume_params(
+                "thread-1",
+                "/tmp/worktree",
+                policy,
+                sandbox,
+                None,
+                None,
+                None,
+                "BASE",
+                None,
+            );
+            let fork = build_thread_fork_params(
+                "thread-1",
+                "/tmp/worktree",
+                policy,
+                sandbox,
+                None,
+                None,
+                None,
+                "BASE",
+                None,
+            );
+            for params in [start(false), start(true), resume, fork] {
+                assert_eq!(params["approvalsReviewer"], "user", "{params}");
+            }
+        }
+    }
+
+    #[test]
     fn empty_developer_instructions_are_omitted() {
         let developer: Option<&str> = None;
         let params = build_thread_start_params(
@@ -632,6 +687,7 @@ mod tests {
             key_names(&params),
             [
                 "approvalPolicy",
+                "approvalsReviewer",
                 "baseInstructions",
                 "config",
                 "cwd",
@@ -666,6 +722,7 @@ mod tests {
             key_names(&params),
             [
                 "approvalPolicy",
+                "approvalsReviewer",
                 "baseInstructions",
                 "config",
                 "cwd",
