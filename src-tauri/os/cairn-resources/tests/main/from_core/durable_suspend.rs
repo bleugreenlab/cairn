@@ -316,6 +316,39 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
     );
     assert!(text.contains(&format!("is now at {landed}")), "{text}");
 
+    let carried = |output: &str| {
+        let mut outcome = completed(&orch, output, None);
+        if let CellOutcome::Completed { metadata, .. } = &mut outcome {
+            metadata.checkout_commit = Some(fx.delta.delta_commit.clone());
+        }
+        outcome
+    };
+    let mut on_head = fx.request.clone();
+    on_head.base_commit = landed.clone();
+    let ahead = PersistedSettlement::for_test(None, Some(on_head), None).publishing_to_for_test(
+        "p",
+        &fx.repository,
+        fx.store(),
+        "feature",
+        &landed,
+    );
+    let (text, _) = settle_adopted_result(
+        &orch,
+        &fx.request.request_id,
+        &ahead,
+        0,
+        carried("carried verdict"),
+        "exec-a",
+    )
+    .await;
+    assert!(
+        text.contains(&format!(
+            "Ran against {}, which the cell's checkout carried instead of the requested {landed}, the head of the branch `feature`.",
+            fx.delta.delta_commit
+        )),
+        "{text}"
+    );
+
     settle_adopted_result(
         &orch,
         &fx.request.request_id,
@@ -343,5 +376,18 @@ async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again(
     )
     .await;
     assert!(pinned_text.contains(&fx.base), "{pinned_text}");
+    let (pinned_text, _) = settle_adopted_result(
+        &orch,
+        &fx.request.request_id,
+        &pinned,
+        0,
+        carried("pinned carried verdict"),
+        "exec-a",
+    )
+    .await;
+    assert!(
+        pinned_text.contains(&format!("ran against {}", fx.delta.delta_commit)),
+        "{pinned_text}"
+    );
     assert_eq!(fx.bookmark(), landed, "comparison never changes the branch");
 }

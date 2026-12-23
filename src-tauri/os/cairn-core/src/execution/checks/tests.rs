@@ -5219,6 +5219,7 @@ async fn merge_gate_classifies_all_substrate_failures_as_infrastructure() {
             containment: None,
             stop: None,
             cell_origin: None,
+            checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
         },
@@ -6218,6 +6219,7 @@ fn a_macos_row_records_the_lanes_attested_nested_seatbelt_state() {
             containment: None,
             stop: None,
             cell_origin: None,
+            checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
         }
@@ -6274,6 +6276,7 @@ async fn remote_executor_without_environment_identity_is_not_reusable() {
         containment: None,
         stop: None,
         cell_origin: None,
+        checkout_commit: None,
         test_phase: None,
         build_job_processes: None,
     };
@@ -6960,6 +6963,7 @@ fn exec_on_executor(
             containment: None,
             stop: None,
             cell_origin: None,
+            checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
         }),

@@ -11822,6 +11822,13 @@ pub struct LearnedResourceEstimate {
 /// executor already uploads with those coordinates on its current link, so an
 /// older one gets nothing wrong; only the refusal's free text changes. No
 /// frame or field changes.
+///
+/// cairn/10622 does not move the number. An executor makes a sealed delta its
+/// cell's HEAD only after the runner has it, and parks one it could not upload
+/// under a rescue ref. [`CellExecutionMeta`] gains an optional, defaulted
+/// `checkout_commit`: the commit the cell's checkout was at when the batch
+/// opened. An older executor omits it, so the runner names the requested base,
+/// as it did before; an older runner ignores it.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
@@ -17019,6 +17026,8 @@ pub struct CellExecutionMeta {
     pub warmth: Option<ExecutionWarmth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell_origin: Option<CellOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_context: Option<ExecutionLoadContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -32683,6 +32692,7 @@ mod tests {
                         containment: None,
                         stop: None,
                         cell_origin: None,
+                        checkout_commit: None,
                         test_phase: None,
                         build_job_processes: None,
                     }),
@@ -35118,6 +35128,7 @@ mod tests {
                 containment: None,
                 stop: None,
                 cell_origin: None,
+                checkout_commit: None,
                 test_phase: None,
                 build_job_processes: None,
             },

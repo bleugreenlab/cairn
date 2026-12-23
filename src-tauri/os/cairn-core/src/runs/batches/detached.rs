@@ -2719,6 +2719,7 @@ mod tests {
                 ran_commit: "abc123".into(),
                 branch: "agent/test".into(),
                 current_commit: Some("abc123".into()),
+                requested_commit: None,
             },
         )
         .await
@@ -2986,6 +2987,7 @@ mod tests {
             ran_commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             branch: "feature".into(),
             current_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
+            requested_commit: None,
         };
         record_snapshot(db, "req-1", &attribution).await.unwrap();
         let (settled, _) = finish(

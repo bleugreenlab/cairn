@@ -634,7 +634,7 @@ pub async fn settle_routed_run_batch(
             routed_tracked_modifications,
             publication_request.as_ref(),
             Some(&notes),
-            metadata.cell_origin.as_ref(),
+            Some(&metadata),
         )
     })
     .await;
@@ -972,14 +972,33 @@ mod refusal_under_default_tests {
     }
 }
 
+fn carried_commit<'a>(
+    execution: Option<&'a cairn_common::executor_protocol::CellExecutionMeta>,
+    request: Option<&CellRequest>,
+) -> Option<&'a str> {
+    let requested = request?.base_commit.as_str();
+    execution?
+        .checkout_commit
+        .as_deref()
+        .filter(|commit| *commit != requested)
+}
+
 fn ran_against_line(
     label: &str,
+    carried: Option<&str>,
     cell_origin: Option<&cairn_common::executor_protocol::CellOrigin>,
 ) -> String {
-    match cell_origin {
-        Some(origin) => format!("ran against {label}, {}", origin.describe()),
+    let mut line = match carried {
+        Some(commit) => format!(
+            "ran against {commit}, which the cell's checkout carried instead of the requested {label}"
+        ),
         None => format!("ran against {label}"),
+    };
+    if let Some(origin) = cell_origin {
+        line.push_str(", ");
+        line.push_str(&origin.describe());
     }
+    line
 }
 
 fn environment_rebuild_note(orch: &Orchestrator, s: &RunBatchSettlement) -> Option<String> {
@@ -1150,7 +1169,7 @@ pub async fn settle_run_batch(
     >,
     publication_request: Option<&CellRequest>,
     notes: Option<&PlacementNotes>,
-    cell_origin: Option<&cairn_common::executor_protocol::CellOrigin>,
+    execution: Option<&cairn_common::executor_protocol::CellExecutionMeta>,
 ) -> SettledRunBatch {
     if batch_is_suspended(&outcomes) {
         return SettledRunBatch::suspended();
@@ -1179,7 +1198,12 @@ pub async fn settle_run_batch(
     let over_ceiling = composed.over_ceiling;
     cairn_core_base::durable_content::images::cite_stored_images(&mut result);
     if let Some(label) = &s.revision_label {
-        result.prepend(&format!("{}\n\n", ran_against_line(label, cell_origin)));
+        let line = ran_against_line(
+            label,
+            carried_commit(execution, s.routed_request.as_ref()),
+            execution.and_then(|execution| execution.cell_origin.as_ref()),
+        );
+        result.prepend(&format!("{line}\n\n"));
     }
     if !s.verdict_only
         && s.commit_msg.is_none()
@@ -1198,8 +1222,10 @@ pub async fn settle_run_batch(
                     if let Err(error) = &current {
                         log::warn!("could not resolve batch settlement head: {error}");
                     }
+                    let carried = carried_commit(execution, Some(request));
                     SnapshotAttribution {
-                        ran_commit: request.base_commit.clone(),
+                        ran_commit: carried.unwrap_or(&request.base_commit).to_string(),
+                        requested_commit: carried.map(|_| request.base_commit.clone()),
                         branch: captured.rev.clone(),
                         current_commit: current.ok(),
                     }

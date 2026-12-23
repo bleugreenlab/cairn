@@ -7,22 +7,29 @@ pub struct SnapshotAttribution {
     pub(crate) ran_commit: String,
     pub(crate) branch: String,
     pub(crate) current_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requested_commit: Option<String>,
 }
 
 impl SnapshotAttribution {
     pub(crate) fn line(&self) -> String {
-        let mut line = format!("Ran against {}.", self.ran_commit);
+        let ran = match self.requested_commit.as_deref() {
+            Some(requested) => format!(
+                "Ran against {}, which the cell's checkout carried instead of the requested {requested}",
+                self.ran_commit
+            ),
+            None => format!("Ran against {}", self.ran_commit),
+        };
         match self.current_commit.as_deref() {
-            Some(current) if current != self.ran_commit => {
-                line = format!(
-                    "Ran against {}; the branch `{}` is now at {}.",
-                    self.ran_commit, self.branch, current
-                );
+            Some(current) if current == self.ran_commit => format!("{ran}."),
+            Some(current) if Some(current) == self.requested_commit.as_deref() => {
+                format!("{ran}, the head of the branch `{}`.", self.branch)
             }
-            None => line.push_str(" The branch head at settlement could not be resolved."),
-            _ => {}
+            Some(current) => {
+                format!("{ran}; the branch `{}` is now at {current}.", self.branch)
+            }
+            None => format!("{ran}. The branch head at settlement could not be resolved."),
         }
-        line
     }
 }
 

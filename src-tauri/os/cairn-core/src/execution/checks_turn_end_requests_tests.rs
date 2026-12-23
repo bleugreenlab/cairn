@@ -108,6 +108,7 @@ fn passed_batch(request: &CellRequest, header: &str, generation: u64) -> CellOut
             containment: None,
             stop: None,
             cell_origin: None,
+            checkout_commit: None,
             test_phase: None,
             build_job_processes: None,
         },

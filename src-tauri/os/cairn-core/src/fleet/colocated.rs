@@ -518,6 +518,7 @@ pub(super) fn adopted_release_metadata(
         measurement_quality: Some(measured.measurement_quality.clone()),
         warmth: None,
         cell_origin: None,
+        checkout_commit: None,
         load_context: None,
         allocation: None,
         cpu: None,

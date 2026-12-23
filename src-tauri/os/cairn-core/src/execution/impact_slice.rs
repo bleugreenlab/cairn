@@ -474,6 +474,7 @@ fn runner_account(
         warmth: None,
         load_context: None,
         cell_origin: None,
+        checkout_commit: None,
         executor_id: crate::fleet::COLOCATED_EXECUTOR_ID.to_string(),
         executor_device_id: String::new(),
         executor_connection_generation: 0,
