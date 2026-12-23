@@ -1557,10 +1557,11 @@ checks:
     - ts:scripts
   # The self-skip census audits every `.rs` under src-tauri against the skip
   # manifest. Neither is a frontend-tests input, so there its verdict was reused
-  # across the very change that broke or fixed it (cairn/5645). `suite` reports
-  # the run as this lane's whole suite, which a main-cadence row needs.
+  # across the very change that broke or fixed it (cairn/5645). bun-suite.ts
+  # reports the run as this lane's whole suite, which a main-cadence row needs,
+  # and starts no Vite or Vitest, which the suite does not use.
   skip-census:
-    command: bun run test:frontend suite scripts/lib/skip-ledger.test.ts
+    command: bun run scripts/bun-suite.ts bun test scripts/lib/skip-ledger.test.ts
     executor:
       requiredToolchains:
       - bun
@@ -1572,19 +1573,23 @@ checks:
     impact:
     - src-tauri/**/*.rs
     - src-tauri/skip-manifest.toml
-    # The runner and its import closure, and the vitest config and setup every
-    # test file loads.
-    - scripts/test-frontend.ts
-    - scripts/lib/**
-    - vitest.config.ts
-    - src/test/setup.ts
-    - src/test/browserPolyfills.ts
-    # setup.ts imports @cairn/ui/transport; vite reads the test's tsconfig chain.
-    - packages/ui/src/transport/**
+    # The suite, the runner and their import closures, held whole by
+    # input-reads.test.ts.
+    - scripts/bun-suite.ts
+    - scripts/lib/bun-runtime-pin.ts
+    - scripts/lib/bun-suite-result.ts
+    - scripts/lib/check-base.ts
+    - scripts/lib/findings.ts
+    - scripts/lib/rust-process-outcome.ts
+    - scripts/lib/skip-ledger.test.ts
+    - scripts/lib/skip-ledger.ts
+    - scripts/lib/structured-test-result.ts
+    - scripts/lib/vitest-failures.ts
+    # The Bun pin, and the config `bun test` reads.
+    - package.json
+    - bunfig.toml
     - tsconfig.json
     - scripts/tsconfig.json
-    - package.json
-    - bun.lock
     mainCadence:
       platforms:
       - linux
@@ -1596,7 +1601,7 @@ checks:
   # any narrower key would reuse its verdict across the very change that adds
   # an undeclared read.
   input-reads:
-    command: bun run test:frontend suite scripts/lib/input-reads.test.ts
+    command: bun run scripts/bun-suite.ts bun test scripts/lib/input-reads.test.ts
     executor:
       requiredToolchains:
       - bun

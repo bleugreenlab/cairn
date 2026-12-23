@@ -425,7 +425,7 @@ async fn process_lifetime_failed_fact_query_preserves_process() {
     register(&orch, 7200);
     orch.db
         .local
-        .execute("DROP TABLE events", ())
+        .execute("DROP TABLE codex_watchdog_leases", ())
         .await
         .unwrap();
     sweep_process_lifetimes(&orch);

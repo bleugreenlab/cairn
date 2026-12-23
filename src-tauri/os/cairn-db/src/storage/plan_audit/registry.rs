@@ -469,4 +469,9 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
         "events",
         "inserts the event's (run_id, minute) pair, ignoring a duplicate; reads no table",
     ),
+    trigger(
+        "session_model_request_after_event_insert",
+        "events",
+        "advances the event's session by its id primary key",
+    ),
 ];

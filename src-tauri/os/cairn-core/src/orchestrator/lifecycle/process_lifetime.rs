@@ -139,6 +139,19 @@ fn lifetime_verdict(
     }
 }
 
+fn lifetime_facts_sql() -> String {
+    format!(
+        "SELECT r.id, s.id, s.status, s.backend, j.id, j.status,
+                {WORK_IN_PROCESS_SQL},
+                s.last_model_request_at,
+                j.parent_job_id IS NOT NULL AND j.status IN ('complete', 'failed')
+         FROM runs r
+         JOIN sessions s ON s.id = r.session_id
+         JOIN jobs j ON j.id = r.job_id
+         WHERE r.id IN (SELECT value FROM json_each(?1))"
+    )
+}
+
 async fn load_lifetime_facts(dbs: &DbState, run_ids: &[String]) -> HashMap<String, LifetimeFacts> {
     let mut groups: Vec<(Arc<LocalDb>, Vec<String>)> = Vec::new();
     for run_id in run_ids {
@@ -160,45 +173,21 @@ async fn load_lifetime_facts(dbs: &DbState, run_ids: &[String]) -> HashMap<Strin
     for (db, runs) in groups {
         let ids = serde_json::to_string(&runs).expect("run ids serialize");
         let result = db
-            .query_all(
-                format!(
-                    "WITH candidates AS (
-                SELECT r.id, r.session_id, r.job_id FROM runs r
-                WHERE r.id IN (SELECT value FROM json_each(?1))
-             ), last_requests AS (
-                SELECT e.session_id, MAX(e.created_at) AS requested_at FROM events e
-                WHERE e.session_id IN (SELECT session_id FROM candidates)
-                  AND e.parent_tool_use_id IS NULL
-                  AND (e.input_tokens IS NOT NULL OR e.output_tokens IS NOT NULL
-                    OR e.cache_read_tokens IS NOT NULL OR e.cache_create_tokens IS NOT NULL)
-                GROUP BY e.session_id
-             )
-             SELECT r.id, s.id, s.status, s.backend, j.id, j.status,
-                    {WORK_IN_PROCESS_SQL},
-                    p.requested_at,
-                    j.parent_job_id IS NOT NULL AND j.status IN ('complete', 'failed')
-             FROM candidates r
-             JOIN sessions s ON s.id = r.session_id
-             JOIN jobs j ON j.id = r.job_id
-             LEFT JOIN last_requests p ON p.session_id = s.id"
-                ),
-                (ids,),
-                |row| {
-                    Ok((
-                        row.text(0)?,
-                        LifetimeFacts {
-                            session_id: row.text(1)?,
-                            session_status: row.text(2)?,
-                            backend: row.text(3)?,
-                            job_id: row.text(4)?,
-                            job_status: row.text(5)?,
-                            work_in_process: row.i64(6)? != 0,
-                            last_provider_request_at: row.opt_i64(7)?,
-                            returned_task: row.i64(8)? != 0,
-                        },
-                    ))
-                },
-            )
+            .query_all(lifetime_facts_sql(), (ids,), |row| {
+                Ok((
+                    row.text(0)?,
+                    LifetimeFacts {
+                        session_id: row.text(1)?,
+                        session_status: row.text(2)?,
+                        backend: row.text(3)?,
+                        job_id: row.text(4)?,
+                        job_status: row.text(5)?,
+                        work_in_process: row.i64(6)? != 0,
+                        last_provider_request_at: row.opt_i64(7)?,
+                        returned_task: row.i64(8)? != 0,
+                    },
+                ))
+            })
             .await;
         match result {
             Ok(rows) => facts.extend(rows),
@@ -437,6 +426,25 @@ mod tests {
             returned_task,
             last_provider_request_at: None,
         }
+    }
+
+    #[tokio::test]
+    async fn lifetime_facts_seek_by_key_and_read_no_events() {
+        let db = cairn_core_base::storage::migrated_test_db("lifetime-facts-plan").await;
+        let plan = cairn_core_base::storage::query_plan(
+            &db,
+            &lifetime_facts_sql(),
+            vec![r#"["a","b"]"#.to_string().into()],
+        )
+        .await;
+        for key in [
+            "SEARCH r USING INDEX sqlite_autoindex_runs_1 (id=?)",
+            "SEARCH s USING INDEX sqlite_autoindex_sessions_1 (id=?)",
+            "SEARCH j USING INDEX sqlite_autoindex_jobs_1 (id=?)",
+        ] {
+            assert!(plan.contains(key), "{key} missing from:\n{plan}");
+        }
+        assert!(!plan.contains("events"), "{plan}");
     }
 
     #[test]

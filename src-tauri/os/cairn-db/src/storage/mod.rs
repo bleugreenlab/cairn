@@ -29,6 +29,8 @@ mod queue_metrics_sql_tests;
 mod recipe_rename_migration_tests;
 mod runtime_admission;
 mod search_index;
+#[cfg(test)]
+mod session_last_model_request_tests;
 mod statement_cache;
 #[cfg(test)]
 mod tenet_retirement_migration_tests;

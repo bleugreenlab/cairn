@@ -3202,18 +3202,12 @@ fn provisioned_runtime_pins_and_their_runner_enter_repository_check_keys() {
     let contract = crate::config::project_settings::checks_contract_from(settings).unwrap();
     for (names, path) in [
         (
-            &[
-                "frontend-tests",
-                "skip-census",
-                "input-reads",
-                "benchmark-ladder",
-            ][..],
+            &["frontend-tests", "input-reads", "benchmark-ladder"][..],
             "scripts/lib/pinned-tools.ts",
         ),
-        (
-            &["frontend-tests", "skip-census", "input-reads"][..],
-            "scripts/test-frontend.ts",
-        ),
+        (&["frontend-tests"][..], "scripts/test-frontend.ts"),
+        (&["skip-census", "input-reads"][..], "scripts/bun-suite.ts"),
+        (&["skip-census", "input-reads"][..], "package.json"),
     ] {
         let key = |name: &str, version| {
             let fixture = real_workspace().source(path, version);
