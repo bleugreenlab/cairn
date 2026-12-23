@@ -1227,6 +1227,7 @@ checks:
       platforms:
       - macos
       notify: testing
+      minInterval: 60m
   # Keep the desktop app in its own non-test invocation: --all-targets enables
   # dev-dependency features, and selecting cairn-core alongside it can unify
   # tokio/macros into the app and hide a dependency the rebuild cannot compile.
@@ -1310,6 +1311,7 @@ checks:
       platforms:
       - macos
       notify: testing
+      minInterval: 30m
   # Windows: cairn-procmem's native census and cairn-common's scheduled-task
   # service and process identity (209 s on bgsrv-win for the three crates' whole
   # lib suites). Not those whole suites: about 34 cairn-sandbox and cairn-common
