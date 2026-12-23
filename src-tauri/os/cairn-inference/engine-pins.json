@@ -43,15 +43,15 @@
       "program": "mlx_lm.server"
     },
     "omlx-metal": {
-      "reason": "Upstream oMLX 0.8.8 CPython 3.12 wheel, pinned to GitHub's asset digest with PyPI dependencies resolved at the pin's cutoff. A short follow-up to 0.8.7: faster Mistral 5 NemoChonk decode (Lightning MTP shared by concurrent requests, about 30 GB less memory for NemoChonk Flash), faster Muse Glimmer prefill and DFlash decode, per-request LoRA adapter switching on one loaded model, and bug fixes, among them answers keeping literal <s>/<pad> text and streamed requests releasing their model lease on disconnect. Serve flags, OMLX_* variables, /health, model settings version 4 and the 5 s shutdown cap are unchanged from 0.8.7; it does not carry the tuned branch's V41_* controls.",
+      "reason": "Upstream oMLX 0.8.9 CPython 3.12 wheel pinned to GitHub's asset digest, with PyPI dependencies resolved at the pin cutoff. Prefill Accelerator V2 streams layers through helpers; Muse Glimmer and Qwen4 decode faster with DFlash, and long concurrent sessions use less peak KV-cache memory. The wheel retains Cairn's serve flags and OMLX environment handling, /health loaded_count, model settings version 4 with version 3 still read, and the fixed 5 s request drain on TERM. The managed omlx stop command still verifies that the app listener stopped; Cairn signals the foreground process directly.",
       "artifact": {
-        "url": "https://github.com/jundot/omlx/releases/download/v0.8.8/omlx-0.8.8-cp312-cp312-macosx_15_0_universal2.whl",
-        "version": "0.8.8",
-        "sha256": "93dad182762a12e8a756d4c28f3a04929bbc722c925b129d799f432b7f1b2d48",
+        "url": "https://github.com/jundot/omlx/releases/download/v0.8.9/omlx-0.8.9-cp312-cp312-macosx_15_0_universal2.whl",
+        "version": "0.8.9",
+        "sha256": "2483ead24e549df4f30262b856c5433b15f6e4a0330f8b024879a1f47aac410d",
         "packaging": {
           "kind": "wheel",
           "python": "3.12",
-          "resolvedBefore": "2026-12-21T16:47:28Z"
+          "resolvedBefore": "2026-12-23T11:47:34Z"
         }
       },
       "program": "omlx"

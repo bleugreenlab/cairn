@@ -135,11 +135,12 @@
     linked to the pinned snapshot, so the served name is one folder name
     (the repository's name without its owner), and on a base path of the
     deployment's own, never the account's ~/.omlx, whose settings pin that
-    model. oMLX 0.8.8 expects model settings version 4 and still reads
+    model. oMLX 0.8.9 expects model settings version 4 and still reads
     Cairn's version 3 file with a warning, retaining the pin, default model
     and context limit. The optional TLS listener is not enabled. oMLX loads a pinned model at startup and answers /health 503
     until it has, so a deployment's healthPath is /health: /v1/models
-    answers before any model is loaded. A load that does not fit answers
+    answers before any model is loaded. /health reports loaded_count in
+    its engine pool status. A load that does not fit answers
     507 and leaves the server answering with nothing loaded, which the
     start reports as a failed load. oMLX binds an address beyond loopback
     only with an API key (--api-key or OMLX_API_KEY), which Cairn gives it
@@ -153,20 +154,18 @@
     client's connection closes, so before TERM Cairn takes the deployment
     out of routing and cuts off its own calls to it; a client outside
     Cairn then holds a stop open for at most those 5 s. Cairn waits for the
-    process to exit and never kills it (a killed process holding a large
+    process to exit rather than using the managed omlx stop command,
+    which verifies the app listener has stopped. Cairn never kills it (a killed process holding a large
     wired model can strand that memory until a reboot, oMLX issue 2184).
     Thinking is on by default
     and chosen per request (chat_template_kwargs {thinking_mode: chat}
     turns it off). Passing chat_template itself in chat_template_kwargs
     returns 400. Reasoning arrives as reasoning_content, and usage adds
     timings such as time_to_first_token. It takes 8 concurrent requests
-    unless the profile passes --max-concurrent-requests. oMLX 0.8.8 includes
-    oQh v2 trellis weights, shared prefill for concurrent requests, and faster
-    DeepSeek V4.1 DSpark and DFlash decoding. It decodes Mistral 5 NemoChonk
-    faster, sharing Lightning MTP across concurrent requests, loads
-    NemoChonk Flash in about 30 GB less memory, prefills Muse Glimmer faster,
-    and switches LoRA adapters per request on one loaded model when profiles
-    differ only by adapter.
+    unless the profile passes --max-concurrent-requests. oMLX 0.8.9 adds layer streaming for Prefill Accelerator V2,
+    faster Muse Glimmer and Qwen4 DFlash decoding, and lower peak KV-cache
+    memory for long concurrent sessions. Cairn does not configure a prefill
+    helper.
     DFlash drafts load in 4-bit by default when DFlash is enabled; Cairn's
     generated model settings do not enable it. The experimental Transformers
     engine stays off unless enabled in oMLX's own settings. The
