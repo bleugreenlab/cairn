@@ -96,7 +96,17 @@ pub(crate) use cairn_common::lock_proof::packed_refs_lock_error;
 pub(crate) const CONTENTION_DIAGNOSIS: &str = "packed-refs lock: contention";
 pub(crate) const STALE_DIAGNOSIS: &str = "packed-refs lock: stale";
 
-fn give_up_diagnosis(scope: PackedRefs<'_>, refusal: Option<&str>) -> String {
+fn give_up_diagnosis(
+    scope: PackedRefs<'_>,
+    refusal: Option<&str>,
+    holder: impl FnOnce(&Path) -> Result<Option<lock_proof::LockHolder>, lock_proof::LockProofError>,
+) -> String {
+    let unknown = |reason: &str| {
+        format!("{CONTENTION_DIAGNOSIS} — lock holder unknown; lock not removed: {reason}")
+    };
+    if let Some(reason) = refusal {
+        return unknown(reason);
+    }
     let waited = LOCK_WAIT.as_secs();
     let burst = |what: &str| {
         format!(
@@ -116,19 +126,16 @@ fn give_up_diagnosis(scope: PackedRefs<'_>, refusal: Option<&str>) -> String {
             "{STALE_DIAGNOSIS} — older than {waited}s with no live holder, not removed: {reason}"
         )
     };
-    match lock_proof::lock_holder(&lock) {
+    match holder(&lock) {
         Ok(Some(holder)) => format!(
             "{CONTENTION_DIAGNOSIS} — held by live process {} ({}) after {waited}s",
             holder.pid, holder.command
         ),
-        Ok(None) if old => stale(refusal.unwrap_or(
-            "it outlived the wait only after removal was considered; the next attempt removes it",
-        )),
+        Ok(None) if old => stale(
+            "it outlived the wait only after removal was considered; the next attempt considers it again",
+        ),
         Ok(None) => burst("a fresh lock with no live holder"),
-        Err(reason) if old => stale(refusal.unwrap_or(&reason)),
-        Err(reason) => burst(&format!(
-            "a fresh lock whose holder could not be read ({reason})"
-        )),
+        Err(reason) => unknown(&reason.to_string()),
     }
 }
 
@@ -140,7 +147,9 @@ fn heal_stale_lock(
     let Some(lock) = scope.lock_path() else {
         return Ok(false);
     };
-    let Some(identity) = lock_proof::prove_abandoned(&lock, stale_after)? else {
+    let Some(identity) =
+        lock_proof::prove_abandoned(&lock, stale_after).map_err(|error| error.to_string())?
+    else {
         return Ok(false);
     };
     if !lock_proof::remove_proven(&lock, identity)? {
@@ -257,8 +266,8 @@ impl Patience {
                     self.ctx
                 ));
             }
-            // WHY: the stale-lock proof runs `lsof` without a timeout, so a deadline-bound
-            // caller only waits; unbudgeted maintenance owns abandonment proof and removal.
+            // WHY: even the bounded `lsof` probe can exceed the remaining operation budget.
+            // A deadline-bound caller only waits; unbudgeted maintenance owns proof and removal.
             return Ok(Recovery::Wait(RETRY_DELAY.min(remaining)));
         }
         if !self.probed && self.started.elapsed() >= STALE_PROBE_AFTER {
@@ -300,7 +309,7 @@ impl Patience {
     }
 
     fn give_up(&self, error: String, refusal: Option<&str>) -> String {
-        let diagnosis = give_up_diagnosis(self.scope.borrowed(), refusal);
+        let diagnosis = give_up_diagnosis(self.scope.borrowed(), refusal, lock_proof::lock_holder);
         log::warn!(
             "{}: gave up after {} attempts and {:.1}s: {diagnosis}",
             self.ctx,
@@ -806,7 +815,7 @@ mod tests {
         let (_temp, checkout, lock) = checkout_with_lock();
         let scope = PackedRefs::Checkout(&checkout);
 
-        let burst = give_up_diagnosis(scope, None);
+        let burst = give_up_diagnosis(scope, None, |_| panic!("no lock to probe"));
         assert!(burst.starts_with(CONTENTION_DIAGNOSIS), "{burst}");
 
         std::fs::write(&lock, "fresh\n").unwrap();
@@ -818,15 +827,29 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        #[cfg(unix)]
-        {
-            let held = std::fs::File::open(&lock).unwrap();
-            let live = give_up_diagnosis(scope, None);
-            assert!(live.starts_with(CONTENTION_DIAGNOSIS), "{live}");
-            drop(held);
-        }
-        let stale = give_up_diagnosis(scope, Some("the lock was replaced after proof"));
+        let live = give_up_diagnosis(scope, None, |_| {
+            Ok(Some(lock_proof::LockHolder {
+                pid: "42".into(),
+                command: "git".into(),
+            }))
+        });
+        assert!(live.contains("held by live process 42 (git)"), "{live}");
+        let stale = give_up_diagnosis(scope, None, |_| Ok(None));
         assert!(stale.starts_with(STALE_DIAGNOSIS), "{stale}");
+
+        let timeout = lock_proof::LockProofError::TimedOut(lock);
+        let refusal = give_up_diagnosis(scope, Some(&timeout.to_string()), |_| {
+            panic!("a failed proof must not start another holder probe")
+        });
+        let unanswered = give_up_diagnosis(scope, None, |_| Err(timeout));
+        for diagnosis in [refusal, unanswered] {
+            assert!(diagnosis.contains("lock holder unknown"), "{diagnosis}");
+            assert!(!diagnosis.contains("no live holder"), "{diagnosis}");
+            assert_eq!(
+                crate::jj::reconcile_failure_kind(&diagnosis),
+                crate::jj::REF_LOCK_CONTENTION
+            );
+        }
     }
 
     #[tokio::test]
@@ -872,7 +895,7 @@ mod operation_budget_tests {
     }
 
     #[test]
-    fn operation_budget_does_not_start_unbounded_lock_holder_proof() {
+    fn operation_budget_does_not_start_lock_holder_proof() {
         let temp = tempfile::tempdir().unwrap();
         let mut patience = Patience::new(PackedRefs::Checkout(temp.path()), "proof");
         patience.started -= Duration::from_secs(6);

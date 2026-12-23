@@ -11875,6 +11875,11 @@ pub struct LearnedResourceEstimate {
 ///
 /// The executor reach and resident-link tests share an in-memory TLS fixture.
 /// Production peers see the same certificate pin format and link messages.
+///
+/// The Git lock holder probe has a local timeout. An unanswered proof still
+/// uses the existing busy response and fields; older peers interpret it the
+/// same way. Node scratch retains locks on unanswered probes, and packed-refs
+/// reports unknown holders as contention using the existing failure kind.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 219;
 
 #[cfg(test)]
