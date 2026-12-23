@@ -7,7 +7,9 @@ use crate::wire::codex_app_server::goal::{
     parse_response, GoalClearResponse, GoalResponse, GoalStatus,
 };
 
-use crate::wire::codex_app_server::errors::{is_missing_thread_error, is_no_active_turn_error};
+use crate::wire::codex_app_server::errors::{
+    is_missing_thread_error, is_no_active_turn_error, json_rpc_error_message,
+};
 use crate::wire::codex_app_server::thread::{
     ThreadLoadedListResponse, ThreadReadResponse, ThreadTurnStatus, ThreadUnsubscribeResponse,
     ThreadUnsubscribeStatus,
@@ -232,7 +234,14 @@ pub fn release_thread_owing(
     superseded: &dyn Fn() -> bool,
     owes_spawn_search: bool,
 ) -> ReleaseOutcome {
-    let goal_paused = pause_active_goal(client, thread_id, step);
+    let mut goal_paused = pause_active_goal(client, thread_id, step);
+    let ephemeral = goal_paused.as_ref().is_err_and(|error| {
+        json_rpc_error_message(error)
+            == format!("ephemeral thread does not support goals: {thread_id}")
+    });
+    if ephemeral {
+        goal_paused = Ok(false);
+    }
     let mut live_turn_unresolved = false;
     let mut interrupted = Vec::new();
     if let Some(turn) = live_turn {
@@ -244,7 +253,8 @@ pub fn release_thread_owing(
     }
     let pause_outcome_unknown = goal_paused.is_err();
     let mut search_unresolved = pause_outcome_unknown;
-    if (goal_paused == Ok(true) || pause_outcome_unknown || owes_spawn_search)
+    if !ephemeral
+        && (goal_paused == Ok(true) || pause_outcome_unknown || owes_spawn_search)
         && interrupted.is_empty()
     {
         let (spawned, confirmed) = stop_spawned_goal_turn(client, thread_id, step, superseded);
@@ -252,6 +262,15 @@ pub fn release_thread_owing(
         search_unresolved |= !confirmed;
     }
     let unsubscribed = unsubscribe_thread_within(client, thread_id, Instant::now() + step);
+    if matches!(unsubscribed, Ok(ThreadUnsubscribeStatus::NotLoaded)) {
+        live_turn_unresolved = false;
+        search_unresolved = false;
+        if goal_paused.as_ref().is_err_and(|error| {
+            json_rpc_error_message(error) == format!("thread not found: {thread_id}")
+        }) {
+            goal_paused = Ok(false);
+        }
+    }
     ReleaseOutcome {
         control_confirmed: goal_paused.is_ok() && !live_turn_unresolved && !search_unresolved,
         goal_paused,

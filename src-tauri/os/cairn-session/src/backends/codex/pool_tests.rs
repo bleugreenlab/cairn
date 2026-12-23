@@ -1032,6 +1032,129 @@ fn a_probe_blocked_on_an_unread_pipe_still_times_out() {
     assert_eq!(lock(&host.lost).len(), 1);
 }
 
+fn invalid_request(message: impl Into<String>) -> String {
+    let message: String = message.into();
+    serde_json::json!({ "code": -32600, "message": message }).to_string()
+}
+
+#[test]
+fn ephemeral_releases_free_slots_without_retrying_or_draining() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let server = PooledAppServer::for_test(Arc::new(AppServerClient::for_test_responding(
+        |request| match request["method"].as_str() {
+            Some("thread/goal/get") => Err(invalid_request(format!(
+                "ephemeral thread does not support goals: {}",
+                request["params"]["threadId"].as_str().unwrap()
+            ))),
+            Some("thread/read") => Err(invalid_request(
+                "ephemeral threads do not support includeTurns",
+            )),
+            Some("turn/interrupt") => Ok(serde_json::json!({ "result": {} })),
+            Some("thread/unsubscribe") => {
+                Ok(serde_json::json!({ "result": { "status": "unsubscribed" } }))
+            }
+            other => Err(format!("unexpected request {other:?}")),
+        },
+        requests.clone(),
+    )));
+    let attachments: Vec<_> = (0..UNCERTAIN_DRAIN_AT)
+        .map(|index| {
+            server
+                .attach_for_test(
+                    &format!("ephemeral-{index}"),
+                    AttachmentKind::OneShot,
+                    Some("run"),
+                    None,
+                    if index == 0 { turn("live") } else { no_turn() },
+                )
+                .unwrap()
+                .0
+        })
+        .collect();
+    for attachment in &attachments {
+        attachment.release();
+    }
+    assert!(server.settle_releases(Duration::from_secs(5)));
+    assert!(lock(&server.threads).is_empty());
+    assert!(server.snapshot(false).release_uncertain.is_empty());
+    assert!(!server.snapshot(false).retiring);
+    server.retry_uncertain_releases();
+    assert!(server.settle_releases(Duration::from_secs(5)));
+    let mut expected = vec!["thread/goal/get", "turn/interrupt", "thread/unsubscribe"];
+    expected.extend(["thread/goal/get", "thread/unsubscribe"].repeat(UNCERTAIN_DRAIN_AT - 1));
+    assert_eq!(methods(&requests), expected);
+    assert_eq!(sent_turns(&requests)[1].1.as_deref(), Some("live"));
+}
+
+#[test]
+fn release_settles_when_the_server_no_longer_has_the_thread() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let server = PooledAppServer::for_test(Arc::new(AppServerClient::for_test_responding(
+        |request| match request["method"].as_str() {
+            Some("thread/goal/get") => Err(invalid_request("thread not found: thread-gone")),
+            Some("thread/read") => Err(invalid_request("thread not loaded: thread-gone")),
+            Some("thread/unsubscribe") => {
+                Ok(serde_json::json!({ "result": { "status": "notLoaded" } }))
+            }
+            other => Err(format!("unexpected request {other:?}")),
+        },
+        requests.clone(),
+    )));
+    let (attachment, _rx) = call(&server, "thread-gone", "run");
+    attachment.release();
+    assert!(server.settle_releases(Duration::from_secs(5)));
+    assert!(lock(&server.threads).is_empty());
+    assert!(server.snapshot(false).release_uncertain.is_empty());
+    assert_eq!(
+        methods(&requests),
+        ["thread/goal/get", "thread/read", "thread/unsubscribe"]
+    );
+}
+
+#[test]
+fn unloaded_durable_thread_still_owes_a_timed_out_goal_pause() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let pauses = AtomicUsize::new(0);
+    let server = PooledAppServer::for_test(Arc::new(AppServerClient::for_test_responding(
+        move |request| match request["method"].as_str() {
+            Some("thread/goal/get") => {
+                Ok(serde_json::json!({ "result": { "goal": active_goal("durable") } }))
+            }
+            Some("thread/goal/set") if pauses.fetch_add(1, Ordering::SeqCst) == 0 => {
+                Err("codex app-server request timed out: thread/goal/set".to_string())
+            }
+            Some("thread/goal/set") => Ok(serde_json::json!({ "result": {} })),
+            Some("thread/read") => Err(invalid_request("thread not loaded: durable")),
+            Some("thread/unsubscribe") => {
+                Ok(serde_json::json!({ "result": { "status": "notLoaded" } }))
+            }
+            other => Err(format!("unexpected request {other:?}")),
+        },
+        requests.clone(),
+    )));
+    let (attachment, _rx) = call(&server, "durable", "run");
+    attachment.release();
+    assert!(server.settle_releases(Duration::from_secs(5)));
+    assert_eq!(
+        server.snapshot(false).release_uncertain,
+        vec!["durable".to_string()]
+    );
+    server.retry_uncertain_releases();
+    assert!(server.settle_releases(Duration::from_secs(5)));
+    assert!(lock(&server.threads).is_empty());
+    assert!(server.snapshot(false).release_uncertain.is_empty());
+    assert_eq!(
+        methods(&requests),
+        [
+            "thread/goal/get",
+            "thread/goal/set",
+            "thread/read",
+            "thread/unsubscribe"
+        ]
+        .repeat(2)
+    );
+}
+
 #[test]
 fn recurring_unconfirmed_releases_drain_the_server_without_touching_neighbours() {
     let pool = Arc::new(CodexAppServerPool::default());
