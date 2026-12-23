@@ -366,7 +366,10 @@ pub async fn preview_execution(
     project_id: &str,
 ) -> Result<Vec<StepPreview>, String> {
     let (snapshot, jobs) = load_snapshot_and_jobs(db, execution_id).await?;
-    preview_with_jobs(orch, &snapshot, &jobs, project_id)
+    let packets = cairn_workflow::delegated_packets::list_db(db, execution_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    preview_with_jobs(orch, &snapshot, &jobs, &packets, project_id)
 }
 
 pub(crate) fn preview_snapshot(
@@ -374,16 +377,32 @@ pub(crate) fn preview_snapshot(
     snapshot: &ExecutionSnapshot,
     project_id: &str,
 ) -> Result<Vec<StepPreview>, String> {
-    preview_with_jobs(orch, snapshot, &HashMap::new(), project_id)
+    preview_with_jobs(
+        orch,
+        snapshot,
+        &HashMap::new(),
+        &snapshot.inline_delegated_packets,
+        project_id,
+    )
 }
 
 fn preview_with_jobs(
     orch: &Orchestrator,
     snapshot: &ExecutionSnapshot,
     jobs: &HashMap<String, NodeJob>,
+    packets: &[cairn_domain::DelegatedWorkPacket],
     project_id: &str,
 ) -> Result<Vec<StepPreview>, String> {
     let defaults = orch.effective_models(Some(project_id))?.default_models;
+    let delegation: HashMap<_, _> = packets
+        .iter()
+        .flat_map(|packet| {
+            packet
+                .materialized_node_ids
+                .iter()
+                .map(move |id| (id.as_str(), packet))
+        })
+        .collect();
     let steps: Vec<StepInput> = snapshot
         .recipe
         .nodes
@@ -399,7 +418,9 @@ fn preview_with_jobs(
                 Some(_) => None,
                 None => crate::execution::jobs::pinned(
                     job.and_then(|job| job.model.as_deref()),
-                    agent.and_then(|agent| agent.selection.as_ref()),
+                    agent.and_then(|agent| {
+                        agent.selection_for_node(delegation.get(node.id.as_str()).copied())
+                    }),
                 ),
             };
             Some(StepInput {
