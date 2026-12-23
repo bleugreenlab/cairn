@@ -3163,6 +3163,7 @@ fn repository_checks_declare_only_the_toolchains_their_lanes_require() {
             | "rust-lint"
             | "rust-lint-macos"
             | "rust-tests"
+            | "spec-mutation"
             | "source-audits"
             | "external-host"
             | "managed-pins"
