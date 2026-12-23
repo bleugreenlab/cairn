@@ -11842,6 +11842,12 @@ pub struct LearnedResourceEstimate {
 /// read is local to the runner's connection table: it sends no message and
 /// changes no field, so an older executor receives the same messages and its
 /// advertisement is read as before.
+///
+/// cairn/10644 does not move the number. An executor's guarded git and
+/// preparation children are waited on through the operating system's exit
+/// notification instead of a fixed 25 ms sleep. The wait is local to the
+/// executor and no frame, field or outcome changes; an older executor returns
+/// the same results, each short child up to 25 ms later.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]
