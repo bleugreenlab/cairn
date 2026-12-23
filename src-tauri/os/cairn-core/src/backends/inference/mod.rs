@@ -91,11 +91,19 @@ fn decision_offer(served: &ServedModel) -> Option<Result<ServedVerb, String>> {
         supports_segments: first.decide_supports_segments,
         supports_images: first.decide_supports_images,
         supports_post_context_adapters: first.decide_supports_post_context_adapters,
+        segment_codecs: first.decide_segment_codecs.clone(),
+        segment_frames: first.decide_segment_frames.clone(),
     };
     for other in deployments {
         capabilities.supports_segments &= other.decide_supports_segments;
         capabilities.supports_images &= other.decide_supports_images;
         capabilities.supports_post_context_adapters &= other.decide_supports_post_context_adapters;
+        capabilities
+            .segment_codecs
+            .retain(|codec| other.decide_segment_codecs.contains(codec));
+        capabilities
+            .segment_frames
+            .retain(|frame| other.decide_segment_frames.contains(frame));
         if (first.decide_wire, first.decide_measured_by)
             != (other.decide_wire, other.decide_measured_by)
         {

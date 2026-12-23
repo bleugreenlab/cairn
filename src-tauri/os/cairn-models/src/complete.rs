@@ -73,10 +73,15 @@ fn send(call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
                 systemone::segments::post_segment(endpoint, &body, timeout)
                     .map(CompletionReply::Segment)
             }
+            (CompletionWire::SegmentCheck(endpoint), Delivery::Whole { timeout }) => {
+                systemone::segments::post_segment_check(endpoint, &body, timeout)
+                    .map(CompletionReply::SegmentCheck)
+            }
             (
                 CompletionWire::Decisions(endpoint)
                 | CompletionWire::SystemOne(endpoint)
-                | CompletionWire::Segments(endpoint),
+                | CompletionWire::Segments(endpoint)
+                | CompletionWire::SegmentCheck(endpoint),
                 Delivery::Stream { .. },
             ) => Err(CompletionError::InvalidRequest(format!(
                 "{} answers a decision as one whole reply; a decision is never streamed",

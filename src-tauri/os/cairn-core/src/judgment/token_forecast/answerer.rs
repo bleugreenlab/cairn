@@ -24,6 +24,8 @@ pub(crate) fn fast_zdr_request(
         questions,
         requirements: Requirements::zero_data_retention(),
         segments: Vec::new(),
+        segment_codec: None,
+        segment_frame: None,
         images: Vec::new(),
         adapter: None,
     }

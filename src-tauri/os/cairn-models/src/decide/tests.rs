@@ -1004,6 +1004,8 @@ fn omlx_route() -> DecisionRoute {
             supports_segments: true,
             supports_images: true,
             supports_post_context_adapters: true,
+            segment_codecs: vec!["codec-a".into(), "codec-b".into()],
+            segment_frames: vec!["frame/1".into(), "frame/2".into()],
             ..cairn_models_types::decision::DecideCapabilities::measured(MeasuredBy::Logprobs)
         },
     }
@@ -1102,6 +1104,103 @@ fn segments_are_built_once_and_reused_by_id() {
 }
 
 #[test]
+fn one_content_is_a_separate_segment_under_each_codec_and_frame() {
+    let route = omlx_route();
+    let questions = [predicate("damaged")];
+    let segments = &sources()[..1];
+    let ids = super::segments::SegmentIds::default();
+    let formats = [
+        (None, None),
+        (Some("codec-a"), Some("frame/1")),
+        (Some("codec-b"), Some("frame/1")),
+        (Some("codec-a"), Some("frame/2")),
+    ];
+    let ask = |complete: &Scripted, (segment_codec, segment_frame)| {
+        decide(
+            complete,
+            DecisionCall {
+                segments,
+                segment_codec,
+                segment_frame,
+                segment_ids: Some(&ids),
+                ..call(&route, &questions)
+            },
+        )
+        .unwrap();
+    };
+    for (index, format) in formats.into_iter().enumerate() {
+        let id = format!("seg-{index}");
+        let complete = Scripted::replying(vec![built(&id), answered(1, 0)]);
+        ask(&complete, format);
+        let requests = complete.requests();
+        let mut build = json!({"model": "m", "content": "fn a() {}", "path": "src/a.rs"});
+        let mut state = json!({"segments": [id], "text": "The package arrived broken."});
+        if let (Some(codec), Some(frame)) = format {
+            build["codec"] = json!(codec);
+            build["frame"] = json!(frame);
+            state["frame"] = json!(frame);
+        }
+        assert_eq!(requests[0].1, build);
+        assert_eq!(requests[1].1["state"], state);
+    }
+    assert_eq!(ids.len(), formats.len());
+
+    let evicting = Scripted::replying(vec![evicted(&[]), built("seg-1b"), answered(1, 0)]);
+    ask(&evicting, formats[1]);
+    assert_eq!(evicting.requests()[1].1["codec"], "codec-a");
+    for (index, id) in ["seg-0", "seg-1b", "seg-2", "seg-3"]
+        .into_iter()
+        .enumerate()
+    {
+        let complete = Scripted::replying(vec![answered(1, 0)]);
+        ask(&complete, formats[index]);
+        assert_eq!(complete.requests()[0].1["state"]["segments"], json!([id]));
+    }
+}
+
+#[test]
+fn segments_are_checked_through_the_completion_seam() {
+    let DecisionRoute::SystemOne { endpoint, .. } = omlx_route() else {
+        unreachable!()
+    };
+    let target = super::segments::SegmentTarget {
+        endpoint: &endpoint,
+        model: "m",
+        codec: Some("codec-a"),
+        frame: Some("frame/1"),
+    };
+    let check = |reply| {
+        let complete = Scripted::answering(vec![reply]);
+        let result = super::segments::check_segments(
+            &complete,
+            target,
+            &["seg-a".to_string(), "seg-b".to_string()],
+            Duration::from_secs(5),
+        );
+        (result, complete.requests())
+    };
+    let (reply, requests) = check(CompletionReply::SegmentCheck(
+        serde_json::from_value(
+            json!({"present": ["seg-a"], "missing": ["seg-b"], "hits": 1, "total": 2}),
+        )
+        .unwrap(),
+    ));
+    assert_eq!(reply.unwrap().missing, ["seg-b"]);
+    assert_eq!(
+        requests,
+        [(
+            "systemone-segments-check",
+            json!({"model": "m", "segments": ["seg-a", "seg-b"], "frame": "frame/1"})
+        )]
+    );
+    let (mismatched, _) = check(built("seg-a").unwrap());
+    assert!(matches!(
+        mismatched,
+        Err(DecideError::Completion(CompletionError::InvalidResponse(_)))
+    ));
+}
+
+#[test]
 fn an_evicted_segment_is_rebuilt_alone_and_the_decision_resent() {
     let route = omlx_route();
     let questions = [predicate("damaged")];
@@ -1181,7 +1280,24 @@ fn inputs_a_route_does_not_declare_are_refused_before_sending() {
     let systemone = systemone_route();
     let native = native_route();
     let logprobs = logprobs_route();
+    let omlx = omlx_route();
     let cases: Vec<(DecisionCall<'_>, &str)> = vec![
+        (
+            DecisionCall {
+                segments: &segments,
+                segment_codec: Some("codec-z"),
+                ..call(&omlx, &questions)
+            },
+            "'codec-z' in segmentCodecs (it lists codec-a, codec-b)",
+        ),
+        (
+            DecisionCall {
+                segments: &segments,
+                segment_frame: Some("frame/9"),
+                ..call(&omlx, &questions)
+            },
+            "'frame/9' in segmentFrames",
+        ),
         (
             DecisionCall {
                 segments: &segments,

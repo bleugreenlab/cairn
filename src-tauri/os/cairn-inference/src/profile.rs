@@ -30,6 +30,10 @@ pub struct InferenceProfile {
     pub decide_supports_images: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decide_supports_post_context_adapters: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decide_segment_codecs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decide_segment_frames: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modalities: Option<Modalities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -919,23 +923,46 @@ impl InferenceProfile {
             supports_post_context_adapters: self
                 .decide_supports_post_context_adapters
                 .unwrap_or(false),
+            segment_codecs: self.decide_segment_codecs.clone(),
+            segment_frames: self.decide_segment_frames.clone(),
         }
     }
 
     pub fn problems(&self) -> Vec<ValidationError> {
         let mut problems = Vec::new();
         let profile = || self.id.clone();
-        for (claimed, feature) in [
+        let formats = [
+            (&self.decide_segment_codecs, "decideSegmentCodecs"),
+            (&self.decide_segment_frames, "decideSegmentFrames"),
+        ];
+        for (listed, feature) in formats {
+            if !listed.is_empty() && self.decide_supports_segments != Some(true) {
+                problems.push(ValidationError::DecideSegmentFormatWithoutSegments {
+                    profile: profile(),
+                    feature,
+                });
+            }
+            if listed.iter().any(|value| value.trim().is_empty()) {
+                problems.push(ValidationError::BlankDecideSegmentFormat {
+                    profile: profile(),
+                    feature,
+                });
+            }
+        }
+        let flags = [
             (self.decide_supports_segments, "decideSupportsSegments"),
             (self.decide_supports_images, "decideSupportsImages"),
             (
                 self.decide_supports_post_context_adapters,
                 "decideSupportsPostContextAdapters",
             ),
-        ] {
-            if claimed == Some(true)
-                && self.decide_wire.unwrap_or_default() != DecideWire::SystemOne
-            {
+        ];
+        for (claimed, feature) in flags
+            .into_iter()
+            .map(|(claimed, feature)| (claimed == Some(true), feature))
+            .chain(formats.map(|(listed, feature)| (!listed.is_empty(), feature)))
+        {
+            if claimed && self.decide_wire.unwrap_or_default() != DecideWire::SystemOne {
                 problems.push(ValidationError::DecideFeatureWithoutSystemOne {
                     profile: profile(),
                     feature,
@@ -1130,6 +1157,8 @@ mod tests {
             decide_supports_segments: None,
             decide_supports_images: None,
             decide_supports_post_context_adapters: None,
+            decide_segment_codecs: vec![],
+            decide_segment_frames: vec![],
             id: "r".into(),
             source: RecordSource::Cairn,
             model: ModelRef {
@@ -1331,6 +1360,63 @@ mod tests {
             output: vec![Modality::Text],
         });
         assert!(profile.problems().is_empty());
+    }
+
+    #[test]
+    fn segment_formats_leave_older_records_unchanged_and_need_segments() {
+        let legacy = r#"{"id":"r","source":"cairn","model":{"name":"m"},"servedName":"m","decideWire":"systemone","decideSupportsSegments":true,"engine":{"kind":"command","start":"./serve"},"requirements":{"machines":1}}"#;
+        let mut profile: InferenceProfile = serde_json::from_str(legacy).unwrap();
+        assert_eq!(crate::verify::canonical(&profile), legacy);
+        assert!(profile.problems().is_empty());
+
+        profile.decide_segment_codecs = vec!["codec-a".into(), "codec-b".into()];
+        profile.decide_segment_frames = vec!["frame/1".into()];
+        assert!(profile.problems().is_empty());
+        let yaml = serde_yaml::to_string(&profile).unwrap();
+        assert!(
+            yaml.contains("decideSegmentCodecs:") && yaml.contains("decideSegmentFrames:"),
+            "{yaml}"
+        );
+        assert_eq!(
+            serde_yaml::from_str::<InferenceProfile>(&yaml).unwrap(),
+            profile
+        );
+        let capabilities = profile.decide_capabilities();
+        assert_eq!(capabilities.segment_codecs, ["codec-a", "codec-b"]);
+        assert_eq!(capabilities.segment_frames, ["frame/1"]);
+
+        let problems = |profile: &InferenceProfile| -> Vec<String> {
+            profile.problems().iter().map(ToString::to_string).collect()
+        };
+        let mut blank = profile.clone();
+        blank.decide_segment_codecs.push("  ".into());
+        blank.decide_segment_frames = vec![String::new()];
+        assert_eq!(
+            problems(&blank),
+            [
+                "profile r lists a blank entry in decideSegmentCodecs",
+                "profile r lists a blank entry in decideSegmentFrames"
+            ]
+        );
+        let mut unsegmented = profile.clone();
+        unsegmented.decide_supports_segments = None;
+        assert_eq!(
+            problems(&unsegmented),
+            [
+                "profile r declares decideSegmentCodecs without decideSupportsSegments: true",
+                "profile r declares decideSegmentFrames without decideSupportsSegments: true"
+            ]
+        );
+        profile.decide_wire = None;
+        let refused = problems(&profile).join("\n");
+        for feature in ["decideSegmentCodecs", "decideSegmentFrames"] {
+            assert!(
+                refused.contains(&format!(
+                    "declares {feature}, which only a systemone decide wire serves"
+                )),
+                "{refused}"
+            );
+        }
     }
 
     fn weight(sha256: &str) -> WeightFile {

@@ -20,7 +20,7 @@ use crate::wire::merge_extras;
 use crate::wire::systemone::adapters::{self, AdapterListing, AdapterReload};
 use crate::wire::systemone::http::{build_body as systemone_body, segment_state, SystemOneOptions};
 use crate::wire::systemone::wire::SystemOneUsage;
-use segments::{ensure_segments, SegmentIds};
+use segments::{ensure_segments, SegmentIds, SegmentTarget};
 
 const MAX_SEGMENT_REBUILDS: usize = 2;
 
@@ -231,6 +231,12 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
             let questions = native::wire_questions(call.questions);
             let this_call = SegmentIds::default();
             let ids = call.segment_ids.unwrap_or(&this_call);
+            let target = SegmentTarget {
+                endpoint,
+                model: call.model,
+                codec: call.segment_codec,
+                frame: call.segment_frame,
+            };
             let mut rebuilds = 0;
             let mut carried: Option<ReplyUsage> = None;
             let timeout = || call.request_timeout();
@@ -238,15 +244,8 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 let state = if call.segments.is_empty() {
                     call.input.into()
                 } else {
-                    let built = ensure_segments(
-                        complete,
-                        endpoint,
-                        call.model,
-                        call.segments,
-                        ids,
-                        &timeout,
-                    )?;
-                    segment_state(&built, call.input)
+                    let built = ensure_segments(complete, target, call.segments, ids, &timeout)?;
+                    segment_state(&built, call.input, target.frame)
                 };
                 let mut body = systemone_body(call.model, state, &questions, &options);
                 merge_extras(&mut body, &endpoint.extras);
@@ -278,7 +277,7 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                             )));
                         }
                         rebuilds += 1;
-                        ids.invalidate(endpoint, call.model, call.segments, &missing);
+                        ids.invalidate(target, call.segments, &missing);
                     }
                     result => break result?,
                 }
@@ -348,7 +347,7 @@ fn unsupported_inputs(call: &DecisionCall<'_>) -> Option<DecideError> {
     if !needs.any() {
         return None;
     }
-    let unmet: Vec<&str> = match call.route {
+    let unmet: Vec<String> = match call.route {
         DecisionRoute::SystemOne { capabilities, .. } => capabilities.needs_unmet(&needs),
         _ => cairn_models_types::decision::DecideCapabilities::measured(call.route.measured_by())
             .needs_unmet(&needs),

@@ -12,6 +12,8 @@ pub(crate) fn command_profile(id: &str, machines: u32) -> InferenceProfile {
         decide_supports_segments: None,
         decide_supports_images: None,
         decide_supports_post_context_adapters: None,
+        decide_segment_codecs: vec![],
+        decide_segment_frames: vec![],
         id: id.into(),
         source: RecordSource::Cairn,
         model: ModelRef {

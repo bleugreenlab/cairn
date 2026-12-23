@@ -57,8 +57,8 @@ pub(super) fn decision_route(
                 capabilities: DecideCapabilities {
                     measured_by: route.decide_measured_by,
                     ..offered
-                        .copied()
-                        .unwrap_or(DecideCapabilities::measured(route.decide_measured_by))
+                        .cloned()
+                        .unwrap_or_else(|| DecideCapabilities::measured(route.decide_measured_by))
                 },
                 endpoint: DecisionsEndpoint {
                     provider_name: INFERENCE_BACKEND_NAME.to_string(),

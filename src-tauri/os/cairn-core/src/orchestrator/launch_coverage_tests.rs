@@ -2974,7 +2974,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     };
     seed_inference_declaring(
         &orch,
-        "\n    decideWire: systemone\n    decideSupportsSegments: true\n    decideSupportsImages: true\n    decideSupportsPostContextAdapters: true\n    verbs: [complete, session, decide]\n    modalities: {input: [text, image], output: [text, decisions]}",
+        "\n    decideWire: systemone\n    decideSupportsSegments: true\n    decideSupportsImages: true\n    decideSupportsPostContextAdapters: true\n    decideSegmentCodecs: [codec-a]\n    decideSegmentFrames: [frame/1]\n    verbs: [complete, session, decide]\n    modalities: {input: [text, image], output: [text, decisions]}",
     )
     .await;
     let warm = orch.clone();
@@ -3043,4 +3043,33 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     assert_eq!(reply["cachedInputTokens"], 900);
     assert_eq!(reply["inputTokens"], 1000);
     assert_eq!(reply["offer"]["wire"], "systemone");
+
+    let formatted = |codec: &str| super::decide::DecideRequest {
+        segment_codec: Some(codec.into()),
+        segment_frame: Some("frame/1".into()),
+        ..request()
+    };
+    let refused = orch
+        .decide_named(None, formatted("codec-z"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("'codec-z' in segmentCodecs (it lists codec-a)"),
+        "{refused}"
+    );
+    assert_eq!(
+        server.sent.lock().unwrap().len(),
+        sent.len(),
+        "nothing was sent"
+    );
+    orch.decide_named(None, formatted("codec-a")).await.unwrap();
+    let sent = server.sent.lock().unwrap()[sent.len()..].to_vec();
+    assert_eq!(sent.len(), 2, "another format is another segment");
+    assert_eq!(sent[0].2["codec"], "codec-a");
+    assert_eq!(sent[0].2["frame"], "frame/1");
+    assert_eq!(
+        sent[1].2["state"],
+        json!({"segments": ["seg-2"], "text": "Did the layout break?", "frame": "frame/1"})
+    );
 }

@@ -321,7 +321,7 @@ pub struct SelectedOffer {
 
 impl SelectedOffer {
     pub fn measured_by(&self) -> Option<MeasuredBy> {
-        match self.served.verb {
+        match &self.served.verb {
             Verb::Decide(capabilities) => Some(capabilities.measured_by),
             Verb::Complete | Verb::Session | Verb::Image(_) | Verb::Speak(_) | Verb::Embed(_) => {
                 None

@@ -1118,6 +1118,8 @@ mod tests {
             verb: Verb::Decide(DecideCapabilities {
                 supports_segments: true,
                 supports_post_context_adapters: true,
+                segment_codecs: vec!["codec-a".into()],
+                segment_frames: vec!["frame/1".into()],
                 ..DecideCapabilities::measured(MeasuredBy::Logprobs)
             }),
             wire: Wire::SystemOne,
@@ -1126,13 +1128,15 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({"verb": "decide", "measuredBy": "logprobs",
-                "supportsSegments": true, "supportsPostContextAdapters": true, "wire": "systemone"})
+                "supportsSegments": true, "supportsPostContextAdapters": true,
+                "segmentCodecs": ["codec-a"], "segmentFrames": ["frame/1"], "wire": "systemone"})
         );
         assert_eq!(serde_json::from_value::<ServedVerb>(json).unwrap(), capable);
         let needs = crate::decision::DecideNeeds {
             segments: true,
             images: true,
             adapters: true,
+            ..Default::default()
         };
         assert_eq!(
             capable.verb.decide().unwrap().needs_unmet(&needs),

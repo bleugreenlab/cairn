@@ -410,6 +410,10 @@ fn profile_section(out: &mut String, view: &InferenceView, profile: &InferencePr
             "- decide measured by: {}",
             profile.decision_measurement().as_str()
         );
+        let inputs = profile.decide_capabilities().supported_inputs();
+        if !inputs.is_empty() {
+            let _ = writeln!(out, "- decide inputs: {}", inputs.join(", "));
+        }
     }
     let _ = writeln!(out, "- engine: {}", profile.engine.kind());
     match &profile.engine {
@@ -1521,9 +1525,24 @@ machines:
         assert!(render_profiles(&view, &[])
             .unwrap()
             .contains("- decide measured by: logprobs"));
+        assert!(!render_profiles(&view, &[])
+            .unwrap()
+            .contains("- decide inputs:"));
+        let profile = view
+            .inventory
+            .profiles
+            .get_mut(&"dsv4f-tp2".into())
+            .unwrap();
+        profile.decide_supports_segments = Some(true);
+        profile.decide_segment_codecs = vec!["codec-a".into()];
+        profile.decide_segment_frames = vec!["frame/1".into()];
         let profiles = render_profiles(&view, &[]).unwrap();
         assert!(
             profiles.contains("    ./start.sh --port 8888"),
+            "{profiles}"
+        );
+        assert!(
+            profiles.contains("- decide inputs: segments [codecs codec-a; frames frame/1]"),
             "{profiles}"
         );
         let deployments = render_deployments(&view, &[]).unwrap();

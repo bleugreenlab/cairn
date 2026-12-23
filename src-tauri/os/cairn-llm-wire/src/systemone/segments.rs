@@ -12,6 +12,10 @@ pub struct SegmentRequest {
     pub content: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
 }
 
 impl SegmentRequest {
@@ -29,6 +33,32 @@ pub struct SegmentReply {
     pub bytes: Option<i64>,
     #[serde(default)]
     pub built: bool,
+    #[serde(default)]
+    pub codec: Option<String>,
+    #[serde(default)]
+    pub frame: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SegmentCheckRequest {
+    pub model: String,
+    pub segments: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<String>,
+}
+
+impl SegmentCheckRequest {
+    pub fn body(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SegmentCheckReply {
+    pub present: Vec<String>,
+    pub missing: Vec<String>,
+    pub hits: u64,
+    pub total: u64,
 }
 
 pub fn post_segment(
@@ -40,5 +70,17 @@ pub fn post_segment(
     let text = post_whole(&segments, body, timeout)?.into_body_for(&segments, "segment build")?;
     serde_json::from_str(&text).map_err(|error| {
         CompletionError::InvalidResponse(format!("unreadable segment reply: {error}: {text}"))
+    })
+}
+
+pub fn post_segment_check(
+    endpoint: &DecisionsEndpoint,
+    body: &Value,
+    timeout: Duration,
+) -> Result<SegmentCheckReply, CompletionError> {
+    let check = endpoint.sibling("segments/check");
+    let text = post_whole(&check, body, timeout)?.into_body_for(&check, "segment check")?;
+    serde_json::from_str(&text).map_err(|error| {
+        CompletionError::InvalidResponse(format!("unreadable segment check reply: {error}: {text}"))
     })
 }

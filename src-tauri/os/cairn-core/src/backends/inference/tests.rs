@@ -833,13 +833,16 @@ fn decide_inputs_are_offered_only_when_every_deciding_deployment_takes_them() {
     model.deployments[0].decide_supports_segments = true;
     model.deployments[0].decide_supports_images = true;
     model.deployments[0].decide_supports_post_context_adapters = true;
+    model.deployments[0].decide_segment_codecs = vec!["codec-a".into(), "codec-b".into()];
+    model.deployments[0].decide_segment_frames = vec!["frame/1".into()];
     let offered = |model: &cairn_inference::ServedModel| {
-        *decision_offer(model)
+        decision_offer(model)
             .unwrap()
             .unwrap()
             .verb
             .decide()
             .unwrap()
+            .clone()
     };
     let alone = offered(&model);
     assert!(
@@ -849,10 +852,16 @@ fn decide_inputs_are_offered_only_when_every_deciding_deployment_takes_them() {
     let mut other = model.deployments[0].clone();
     other.deployment = "second".into();
     other.decide_supports_images = false;
+    other.decide_segment_codecs = vec!["codec-c".into(), "codec-b".into()];
+    other.decide_segment_frames = vec!["frame/2".into()];
     model.deployments.push(other);
     let both = offered(&model);
     assert!(both.supports_segments && both.supports_post_context_adapters);
     assert!(!both.supports_images, "one deployment takes no images");
+    assert_eq!(alone.segment_codecs, ["codec-a", "codec-b"]);
+    assert_eq!(alone.segment_frames, ["frame/1"]);
+    assert_eq!(both.segment_codecs, ["codec-b"]);
+    assert!(both.segment_frames.is_empty(), "no frame is shared");
 
     let mut ready = embedder_ready();
     ready.decide_wire = DecideWire::SystemOne;

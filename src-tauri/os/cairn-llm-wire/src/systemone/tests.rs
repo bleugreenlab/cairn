@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::adapters::{list_adapters, reload_adapters};
 use super::http::{build_body, post_systemone, read, segment_state, SystemOneOptions};
-use super::segments::{post_segment, SegmentRequest};
+use super::segments::{post_segment, post_segment_check, SegmentCheckRequest, SegmentRequest};
 use super::wire::*;
 use crate::decisions::http::DecisionsEndpoint;
 use crate::decisions::wire::{WireChoice, WireLevel, WireQuestion};
@@ -770,7 +770,7 @@ fn images_and_adapters_are_sent_only_where_set() {
     };
     for state in [
         json!("what changed?"),
-        segment_state(&["seg-1".into()], "what changed?"),
+        segment_state(&["seg-1".into()], "what changed?", None),
     ] {
         let body = build_body(
             "m",
@@ -801,15 +801,19 @@ fn images_and_adapters_are_sent_only_where_set() {
         ["model", "questions", "state"]
     );
     assert_eq!(
-        segment_state(&["x".into(), "y".into()], "t"),
+        segment_state(&["x".into(), "y".into()], "t", None),
         json!({"segments": ["x", "y"], "text": "t"})
+    );
+    assert_eq!(
+        segment_state(&["x".into()], "t", Some("frame/1")),
+        json!({"segments": ["x"], "text": "t", "frame": "frame/1"})
     );
 }
 
 fn segmented(names: &[&str]) -> Value {
     build_body(
         "m",
-        segment_state(&["seg-a".into(), "seg-b".into()], "text"),
+        segment_state(&["seg-a".into(), "seg-b".into()], "text", None),
         &names.iter().map(|name| predicate(name)).collect::<Vec<_>>(),
         &SystemOneOptions::default(),
     )
@@ -882,7 +886,7 @@ fn a_sibling_route_replaces_the_last_path_segment_and_drops_decision_extras() {
 fn a_segment_is_built_at_the_segments_sibling_with_the_bearer_key() {
     let (url, request) = serve_once(
         "200 OK",
-        r#"{"segment":"seg-9","tokens":1200,"bytes":4810,"built":true}"#,
+        r#"{"segment":"seg-9","tokens":1200,"bytes":4810,"built":true,"codec":"codec-a","frame":"frame/1"}"#,
     );
     let reply = post_segment(
         &omlx(url),
@@ -890,6 +894,8 @@ fn a_segment_is_built_at_the_segments_sibling_with_the_bearer_key() {
             model: "inkling".into(),
             content: "fn main() {}".into(),
             path: "src/main.rs".into(),
+            codec: Some("codec-a".into()),
+            frame: Some("frame/1".into()),
         }
         .body(),
         Duration::from_secs(5),
@@ -898,6 +904,10 @@ fn a_segment_is_built_at_the_segments_sibling_with_the_bearer_key() {
     assert_eq!(
         (reply.segment.as_str(), reply.tokens, reply.built),
         ("seg-9", Some(1200), true)
+    );
+    assert_eq!(
+        (reply.codec.as_deref(), reply.frame.as_deref()),
+        (Some("codec-a"), Some("frame/1"))
     );
     let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(request.starts_with("POST /v1/segments "), "{request}");
@@ -911,14 +921,52 @@ fn a_segment_is_built_at_the_segments_sibling_with_the_bearer_key() {
         serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
     assert_eq!(
         sent,
-        json!({"model": "inkling", "content": "fn main() {}", "path": "src/main.rs"})
+        json!({"model": "inkling", "content": "fn main() {}", "path": "src/main.rs",
+               "codec": "codec-a", "frame": "frame/1"})
     );
     let unnamed = SegmentRequest {
         model: "m".into(),
         content: "c".into(),
         path: String::new(),
+        codec: None,
+        frame: None,
     };
     assert_eq!(unnamed.body(), json!({"model": "m", "content": "c"}));
+}
+
+#[test]
+fn segments_are_checked_at_their_sibling_without_building() {
+    for (frame, expected) in [
+        (None, json!({"model": "m", "segments": ["seg-1", "seg-2"]})),
+        (
+            Some("frame/1".to_string()),
+            json!({"model": "m", "segments": ["seg-1", "seg-2"], "frame": "frame/1"}),
+        ),
+    ] {
+        let (url, request) = serve_once(
+            "200 OK",
+            r#"{"present":["seg-1"],"missing":["seg-2"],"hits":1,"total":2}"#,
+        );
+        let reply = post_segment_check(
+            &omlx(url),
+            &SegmentCheckRequest {
+                model: "m".into(),
+                segments: vec!["seg-1".into(), "seg-2".into()],
+                frame,
+            }
+            .body(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(reply.present, ["seg-1"]);
+        assert_eq!(reply.missing, ["seg-2"]);
+        assert_eq!((reply.hits, reply.total), (1, 2));
+        let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(request.starts_with("POST /v1/segments/check "), "{request}");
+        let sent: Value =
+            serde_json::from_str(&request[request.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(sent, expected);
+    }
 }
 
 #[test]

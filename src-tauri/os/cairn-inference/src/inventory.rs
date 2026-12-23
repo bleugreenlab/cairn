@@ -65,6 +65,14 @@ pub enum ValidationError {
         index: usize,
         problem: &'static str,
     },
+    DecideSegmentFormatWithoutSegments {
+        profile: InferenceProfileId,
+        feature: &'static str,
+    },
+    BlankDecideSegmentFormat {
+        profile: InferenceProfileId,
+        feature: &'static str,
+    },
     BadImageDigest {
         profile: InferenceProfileId,
         image: String,
@@ -174,6 +182,13 @@ impl fmt::Display for ValidationError {
                 f,
                 "profile {profile} declares {feature}, which only a systemone decide wire serves"
             ),
+            Self::DecideSegmentFormatWithoutSegments { profile, feature } => write!(
+                f,
+                "profile {profile} declares {feature} without decideSupportsSegments: true"
+            ),
+            Self::BlankDecideSegmentFormat { profile, feature } => {
+                write!(f, "profile {profile} lists a blank entry in {feature}")
+            }
             Self::DecideImagesWithoutImageInput { profile } => write!(
                 f,
                 "profile {profile} declares decideSupportsImages, but its modalities.input does not include image"

@@ -101,6 +101,18 @@ const MODELS_DECIDE_SEGMENTS: KeySpec = KeySpec::new(
     "[{content, path?}] — context read before input, in order; the server builds each once and later calls reuse it by content, rebuilt automatically if evicted. Needs an offer declaring supportsSegments",
 );
 
+const MODELS_DECIDE_SEGMENT_CODEC: KeySpec = KeySpec::new(
+    "segmentCodec",
+    KeyType::Str,
+    "NAME — the codec `segments` are stored in, one the offer's segmentCodecs lists (cairn://models/catalog); absent means the server's default",
+);
+
+const MODELS_DECIDE_SEGMENT_FRAME: KeySpec = KeySpec::new(
+    "segmentFrame",
+    KeyType::Str,
+    "NAME — the prompt frame `segments` are built and read under, one the offer's segmentFrames lists; absent means the server's default",
+);
+
 const MODELS_DECIDE_IMAGES: KeySpec = KeySpec::new(
     "images",
     KeyType::Array(&KeyType::Str),
@@ -131,6 +143,8 @@ pub(crate) const MODELS_DECIDE_RUN_TARGET: RunTargetSpec = RunTargetSpec {
         MODELS_DECIDE_PROVIDER,
         MODELS_REQUIREMENTS,
         MODELS_DECIDE_SEGMENTS,
+        MODELS_DECIDE_SEGMENT_CODEC,
+        MODELS_DECIDE_SEGMENT_FRAME,
         MODELS_DECIDE_IMAGES,
         MODELS_DECIDE_ADAPTER,
     ],

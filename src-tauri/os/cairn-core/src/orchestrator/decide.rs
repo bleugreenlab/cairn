@@ -278,9 +278,28 @@ pub struct DecideRequest {
     #[serde(default)]
     pub segments: Vec<SegmentSource>,
     #[serde(default)]
+    pub segment_codec: Option<String>,
+    #[serde(default)]
+    pub segment_frame: Option<String>,
+    #[serde(default)]
     pub images: Vec<String>,
     #[serde(default)]
     pub adapter: Option<String>,
+}
+
+impl DecideRequest {
+    fn needs(&self) -> DecideNeeds<'_> {
+        DecideNeeds {
+            segment_codec: self.segment_codec.as_deref(),
+            segment_frame: self.segment_frame.as_deref(),
+            ..decide_needs(
+                &self.segments,
+                &self.images,
+                self.adapter.as_deref(),
+                &self.questions,
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -288,19 +307,25 @@ struct DecideAsk<'a> {
     questions: &'a [DecisionQuestion],
     input: &'a str,
     segments: &'a [SegmentSource],
+    segment_codec: Option<&'a str>,
+    segment_frame: Option<&'a str>,
     images: &'a [String],
     adapter: Option<&'a str>,
     deadline: Option<Instant>,
     bucket: Option<&'a BucketAdapters>,
 }
 
-impl DecideAsk<'_> {
-    fn needs(&self) -> DecideNeeds {
-        decide_needs(self.segments, self.images, self.adapter, self.questions)
+impl<'a> DecideAsk<'a> {
+    fn needs(&self) -> DecideNeeds<'a> {
+        DecideNeeds {
+            segment_codec: self.segment_codec,
+            segment_frame: self.segment_frame,
+            ..decide_needs(self.segments, self.images, self.adapter, self.questions)
+        }
     }
 }
 
-fn question_needs(questions: &[DecisionQuestion]) -> DecideNeeds {
+fn question_needs(questions: &[DecisionQuestion]) -> DecideNeeds<'static> {
     decide_needs(&[], &[], None, questions)
 }
 
@@ -309,6 +334,21 @@ fn input_problems(request: &DecideRequest) -> Vec<String> {
     for (index, segment) in request.segments.iter().enumerate() {
         if segment.content.is_empty() {
             problems.push(format!("segment {index} has no content"));
+        }
+    }
+    for (key, value) in [
+        ("segmentCodec", &request.segment_codec),
+        ("segmentFrame", &request.segment_frame),
+    ] {
+        let Some(value) = value else { continue };
+        if value.trim().is_empty() {
+            problems.push(format!(
+                "{key} is empty; name one the offer lists, or leave it out for the server's default"
+            ));
+        } else if request.segments.is_empty() {
+            problems.push(format!(
+                "{key} is given without segments, the only input it applies to"
+            ));
         }
     }
     for (index, image) in request.images.iter().enumerate() {
@@ -813,12 +853,7 @@ impl Orchestrator {
                 ..OfferQuery::new(VerbKind::Decide)
             },
             &request.questions,
-            &decide_needs(
-                &request.segments,
-                &request.images,
-                request.adapter.as_deref(),
-                &request.questions,
-            ),
+            &request.needs(),
         )
         .map(|_| ())
         .map_err(DecisionFailure::Unanswerable)
@@ -870,6 +905,8 @@ impl Orchestrator {
                 questions: &request.questions,
                 input: &request.input,
                 segments: &request.segments,
+                segment_codec: request.segment_codec.as_deref(),
+                segment_frame: request.segment_frame.as_deref(),
                 images: &request.images,
                 adapter: request.adapter.as_deref(),
                 deadline,
@@ -978,6 +1015,8 @@ impl Orchestrator {
                 transport,
                 DecisionCall {
                     segments: ask.segments,
+                    segment_codec: ask.segment_codec,
+                    segment_frame: ask.segment_frame,
                     images: ask.images,
                     adapter: ask.adapter,
                     segment_ids: Some(self.decision_segment_ids.as_ref()),
@@ -1486,7 +1525,7 @@ pub(crate) mod tests {
         let plain = DecideCapabilities::measured(MeasuredBy::Native);
         let catalog = Catalog {
             providers: vec![
-                deciding_provider("openrouter", plain),
+                deciding_provider("openrouter", plain.clone()),
                 deciding_provider(
                     "typesafe",
                     DecideCapabilities {
@@ -1563,6 +1602,22 @@ pub(crate) mod tests {
             );
             assert!(refused.contains(flag), "{refused}");
             assert!(refused.contains("cairn://models/catalog"), "{refused}");
+        }
+        for (codec, frame, expected) in [
+            (
+                Some("codec-a"),
+                None,
+                "segmentCodec is given without segments",
+            ),
+            (None, Some(" "), "segmentFrame is empty"),
+        ] {
+            let request = DecideRequest {
+                segment_codec: codec.map(str::to_string),
+                segment_frame: frame.map(str::to_string),
+                ..jev(Requirements::default())
+            };
+            let refused = unanswerable(orch.decide_named(None, request).await.unwrap_err());
+            assert!(refused.contains(expected), "{refused}");
         }
         let malformed = DecideRequest {
             images: vec!["https://example.com/a.png".into()],

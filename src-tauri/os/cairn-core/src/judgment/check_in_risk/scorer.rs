@@ -160,6 +160,8 @@ pub fn build_rep_s_decide_request(unit: &RepSUnit, answerer_model: &str) -> Deci
         questions: rep_s_decision_questions(),
         requirements: Requirements::zero_data_retention(),
         segments: Vec::new(),
+        segment_codec: None,
+        segment_frame: None,
         images: Vec::new(),
         adapter: None,
     }

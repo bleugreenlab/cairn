@@ -1077,6 +1077,8 @@ mod tests {
             decide_supports_segments: None,
             decide_supports_images: None,
             decide_supports_post_context_adapters: None,
+            decide_segment_codecs: vec![],
+            decide_segment_frames: vec![],
             id: "dsv4".into(),
             source: Default::default(),
             model: ModelRef {

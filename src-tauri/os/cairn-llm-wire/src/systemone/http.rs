@@ -50,8 +50,12 @@ pub struct SystemOneOptions {
     pub question_adapters: BTreeMap<String, String>,
 }
 
-pub fn segment_state(ids: &[String], text: &str) -> Value {
-    json!({ "segments": ids, "text": text })
+pub fn segment_state(ids: &[String], text: &str, frame: Option<&str>) -> Value {
+    let mut state = json!({ "segments": ids, "text": text });
+    if let Some(frame) = frame {
+        state["frame"] = Value::String(frame.to_string());
+    }
+    state
 }
 
 fn question(question: &WireQuestion) -> (String, Value) {

@@ -63,6 +63,8 @@ pub struct DecisionCall<'a> {
     pub questions: &'a [DecisionQuestion],
     pub timeout: Duration,
     pub segments: &'a [SegmentSource],
+    pub segment_codec: Option<&'a str>,
+    pub segment_frame: Option<&'a str>,
     pub images: &'a [String],
     pub adapter: Option<&'a str>,
     pub segment_ids: Option<&'a crate::decide::segments::SegmentIds>,
@@ -84,6 +86,8 @@ impl<'a> DecisionCall<'a> {
             questions,
             timeout,
             segments: &[],
+            segment_codec: None,
+            segment_frame: None,
             images: &[],
             adapter: None,
             segment_ids: None,
@@ -105,8 +109,12 @@ impl<'a> DecisionCall<'a> {
         }
     }
 
-    pub fn needs(&self) -> DecideNeeds {
-        decide_needs(self.segments, self.images, self.adapter, self.questions)
+    pub fn needs(&self) -> DecideNeeds<'a> {
+        DecideNeeds {
+            segment_codec: self.segment_codec,
+            segment_frame: self.segment_frame,
+            ..decide_needs(self.segments, self.images, self.adapter, self.questions)
+        }
     }
 }
 
@@ -115,11 +123,12 @@ pub fn decide_needs(
     images: &[String],
     adapter: Option<&str>,
     questions: &[DecisionQuestion],
-) -> DecideNeeds {
+) -> DecideNeeds<'static> {
     DecideNeeds {
         segments: !segments.is_empty(),
         images: !images.is_empty(),
         adapters: adapter.is_some() || questions.iter().any(|question| question.adapter.is_some()),
+        ..DecideNeeds::default()
     }
 }
 
