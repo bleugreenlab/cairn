@@ -25,6 +25,8 @@ pub const BUCKET_BLOBS_DIR: &str = "bucket-blobs";
 
 pub const IMPACT_GRAPHS_DIR: &str = "impact-graphs";
 
+pub const INSTINCT_SEGMENT_IDS_FILE: &str = "instinct-segment-ids-v1.json";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeRule {
     Window {
@@ -435,6 +437,15 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
             enforcer: "each refresh replaces its project's one file and removes those of projects \
                        that no longer exist; a missing or unreadable one is rebuilt from the \
                        repository",
+        },
+    ),
+    file(
+        INSTINCT_SEGMENT_IDS_FILE,
+        "cairn-core orchestrator::decide: content-digest-to-segment-id cache for Instinct shadow scoring",
+        "harness",
+        Replaced {
+            enforcer: "persist replaces the single file with at most MAX_ENTRIES (4,096) mappings; \
+                       a missing or unreadable cache is rebuilt via /v1/segments",
         },
     ),
     dir(

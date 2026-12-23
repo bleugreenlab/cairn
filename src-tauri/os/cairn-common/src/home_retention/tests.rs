@@ -14,6 +14,7 @@ fn the_registry_is_well_formed() {
         crate::executor_paths::BUILD_ROOT_MARKER,
         crate::imports::IMPORTS_ROOT_DIR,
         BUCKET_BLOBS_DIR,
+        INSTINCT_SEGMENT_IDS_FILE,
     ] {
         assert!(classify(name, None).is_some(), "{name} is not registered");
     }

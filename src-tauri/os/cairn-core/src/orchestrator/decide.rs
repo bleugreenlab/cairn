@@ -6,6 +6,7 @@ use crate::models::decision::{
     question_problems, Decision, DecisionNode, DecisionQuestion, MeasuredBy, SegmentSource,
 };
 use crate::models::RecipeNode;
+use cairn_common::home_retention::INSTINCT_SEGMENT_IDS_FILE;
 use cairn_models::interface::decide::{decide_needs, read_from_chat, DecisionCall, DecisionRoute};
 use cairn_models::interface::retention::{CostSource, Requirements, ZeroDataRetention};
 use cairn_models::interface::{
@@ -447,7 +448,7 @@ impl Orchestrator {
         deadline: Instant,
     ) -> Result<(Decision, cairn_models::decide::segments::SegmentStats), DecisionFailure> {
         let stats = std::cell::Cell::default();
-        let path = self.config_dir.join("instinct-segment-ids-v1.json");
+        let path = self.config_dir.join(INSTINCT_SEGMENT_IDS_FILE);
         self.decision_segment_ids.restore(&path);
         self.decide_blocking(
             Some(project_id),
@@ -474,7 +475,7 @@ impl Orchestrator {
     }
 
     pub(crate) fn persist_shadow_segment_ids(&self) {
-        let path = self.config_dir.join("instinct-segment-ids-v1.json");
+        let path = self.config_dir.join(INSTINCT_SEGMENT_IDS_FILE);
         let _ = self.decision_segment_ids.persist(&path);
     }
 
