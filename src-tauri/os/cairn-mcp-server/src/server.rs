@@ -349,6 +349,8 @@ Each item looks for one thing:
 - `ast`: an ast-grep pattern (real code with `$VAR`/`$$$` metavariables). Returns every match.
 - `glob` alone: files by name. Returns every match.
 
+"Every match" is found, counted and kept; a reply shows the first 30 matches or 50 files unless you give `limit`, states the total, and names the address that continues.
+
 Where to look: `scope` is `project` (the default), `here` (your thread or issue), `workspace`, `web`, `files`, or the address of a project, issue or thread. `path` and `glob` narrow the search to files. `pattern`, `ast` and `glob` search your branch at its current commit, or `revision`; a ranked `query` sees files as indexed from the default branch.
 
 Each reply names the address that keeps the search, `cairn://searches/<id>`: `read` it for the next page or to hand it on. To filter one file or resource you already hold, `read` it with `grep=`.

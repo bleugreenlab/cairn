@@ -497,14 +497,24 @@ a record whose scope it could not search (a web search, for one); a file search
 is read only by the operator or a run of the project it searched; and a record
 whose project has been deleted reads as gone.
 
+### An exhaustive reply is one page
+
+A `pattern`, `ast` or `glob` search always runs to the end, and its reply states
+the full count of matches and files. What it shows is one page: 30 matches when
+results are lines (`content`, `ast`), 50 files when they are files. The sizes
+live in `SearchItem::exhaustive_page` (`cairn_common::search_call`), and the kept
+record pages by the same ones. A `limit` replaces the default, and a search from
+code that names none shows everything.
+
 ### Kept searches
 
 Every search is kept as a dated, addressed record,
 `cairn://searches/<id>`, and the reply names it. A ranked search ranks at least 100 places deep whatever page it
 shows, and keeps those top 100 as an ordered list of addresses with their kind.
 A `pattern`, `ast` or `glob` search keeps every match up to 10,000
-(`MAX_KEPT_MATCHES`), each address naming the commit that was searched, so a
-kept line number points at the text it matched. The reply counts every match
+(`MAX_KEPT_MATCHES`), each as its path and line offset. The commit searched is
+held once, in `search_reads.revision`, so a kept line number points at the text
+it matched; a kept address with its own `?branch=` is read at that commit. The reply counts every match
 whatever was kept, and a record that stopped at the bound says so. A search that
 listed or counted files keeps one entry per file, so its pages continue in the
 unit its reply showed. A search asked to start past the bound keeps the 10,000
@@ -523,8 +533,11 @@ is the section's first), so an open of a file, help page or table found there
 is recorded. They are not part of the kept list: a kept search reads and
 counts the positive ranks only.
 
-No result text is kept: a file match's line is read from the commit its
-address names. A ranked result's address is its only identity: reading a
+No result text is kept: a file match's line is read from the commit searched,
+and `around=N` (50 at most) adds the lines beside it. File matches render as
+a live reply does, `line:text` under one `file:` heading per file, with the short
+commit in the header. Each match is one unit of paging, so a page that starts
+partway through a file repeats its heading. A ranked result's address is its only identity: reading a
 kept search renders each address with its title and date as they are now,
 found from the address alone with keyed lookups: a post or post comment by the
 index key its id determines, anything else by its project key, at most two
@@ -540,7 +553,10 @@ under the old name reads as gone. There is no excerpt: the record is a list to
 navigate, and the reader opens an address for its text. Its header names the
 query, scope, mode, when it ran and by which home ("the operator" for a
 run-less read), and how many of its ranked places were kept; `offset` and
-`limit` page the kept rows with a live search's defaults.
+`limit` page the kept rows with a live search's defaults. Every reader gets one
+page, because a record can hold 10,000 matches: a read from code may name any
+`limit`, and an agent's is 100 at most. In the app, a kept file search opens 100
+results at a time, and a line number expands the lines around it in place.
 
 A web-scope search keeps result URLs, not the query or provider text. A
 search that sends its query to the web automatically omits the query from

@@ -206,6 +206,10 @@ pub(crate) fn query_key(query: &str) -> String {
         .join(" ")
 }
 
+pub(super) fn short_commit(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
 const VIEW_KEYS: &[&str] = &["offset", "limit", "format", "char_offset"];
 
 pub(crate) fn normalise_for_match(uri: &str) -> String {
@@ -365,7 +369,7 @@ impl SearchRecords {
     }
 
     pub(crate) fn remember(&self, run_id: &str, id: i64, results: &[StoredResult]) {
-        self.remember_from(run_id, id, 0, results);
+        self.remember_from(run_id, id, 0, results, None);
     }
 
     pub(crate) fn remember_from(
@@ -374,6 +378,7 @@ impl SearchRecords {
         id: i64,
         first: usize,
         results: &[StoredResult],
+        revision: Option<&str>,
     ) {
         let mut ranks = HashMap::new();
         for (position, result) in results.iter().enumerate() {
@@ -384,6 +389,13 @@ impl SearchRecords {
                 .filter(|_| result.kind == super::grant::FILE_KIND)
             {
                 ranks.entry(path.to_string()).or_insert(rank);
+            }
+            if let Some(revision) = revision {
+                for commit in [revision, short_commit(revision)] {
+                    ranks
+                        .entry(format!("{address}?branch={commit}"))
+                        .or_insert(rank);
+                }
             }
             ranks.entry(address).or_insert(rank);
         }
@@ -840,6 +852,33 @@ mod tests {
             records.remember("run", id, &[]);
         }
         assert_eq!(records.note_open("run", "cairn://p/a/1", 5), None);
+    }
+
+    #[test]
+    fn a_file_result_is_opened_with_or_without_the_commit_searched() {
+        let commit = "8cb642f6c8e3cacab731c6e4d115a772d9d86ada";
+        let records = SearchRecords::default();
+        let result = StoredResult {
+            uri: "file:src/a.rs?offset=6".to_string(),
+            kind: "file".to_string(),
+        };
+        records.remember_from("run", 1, 4, &[result], Some(commit));
+        records.committed("run", 1);
+        for read in [
+            "file:src/a.rs?offset=2&limit=9".to_string(),
+            format!("file:src/a.rs?branch={commit}"),
+            "file:src/a.rs?branch=8cb642f6c8e3&offset=6".to_string(),
+        ] {
+            assert_eq!(
+                records.note_open("run", &normalise_for_match(&read), 5),
+                Some((1, 5)),
+                "{read}"
+            );
+        }
+        assert_eq!(
+            records.note_open("run", "file:src/a.rs?branch=main", 5),
+            None
+        );
     }
 
     #[test]

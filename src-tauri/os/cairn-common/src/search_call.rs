@@ -167,7 +167,22 @@ pub struct SearchItem {
     pub adjustments: Vec<Adjustment>,
 }
 
+const MATCHES_PAGE: u32 = 30;
+const FILES_PAGE: u32 = 50;
+
 impl SearchItem {
+    pub fn exhaustive_page(&self) -> Option<u32> {
+        match &self.sought {
+            Sought::Words { .. } => None,
+            Sought::Structure { .. }
+            | Sought::Pattern {
+                output_mode: OutputMode::Content,
+                ..
+            } => Some(MATCHES_PAGE),
+            Sought::Pattern { .. } | Sought::Names { .. } => Some(FILES_PAGE),
+        }
+    }
+
     pub fn contract(&self) -> Contract {
         match self.sought {
             Sought::Words { .. } => Contract::Ranked,
@@ -629,6 +644,21 @@ mod tests {
         ] {
             let parsed = item(raw);
             assert_eq!(item(parsed.to_json()), parsed);
+        }
+    }
+
+    #[test]
+    fn an_exhaustive_page_is_sized_by_what_a_result_is() {
+        for (raw, page) in [
+            (json!({"pattern": "a", "output_mode": "content"}), Some(30)),
+            (json!({"pattern": "a", "context": 2}), Some(30)),
+            (json!({"ast": "f($$$)"}), Some(30)),
+            (json!({"pattern": "a"}), Some(50)),
+            (json!({"pattern": "a", "output_mode": "count"}), Some(50)),
+            (json!({"glob": "*.rs"}), Some(50)),
+            (json!({"query": "a"}), None),
+        ] {
+            assert_eq!(item(raw.clone()).exhaustive_page(), page, "{raw}");
         }
     }
 

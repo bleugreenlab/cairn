@@ -1176,12 +1176,11 @@ async fn a_file_search_is_kept_and_paged_and_an_old_read_is_carried_out_as_one()
     .await;
     let page: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&page).unwrap();
     assert!(
-        page.text
-            .contains(&format!("3. file:{root}/b.txt?offset=0&limit=20")),
+        page.text.contains(&format!("\nfile:{root}/b.txt\n1:")),
         "{}",
         page.text
     );
-    assert!(!page.text.contains("\n1. "), "{}", page.text);
+    assert!(!page.text.contains("a.txt"), "{}", page.text);
     assert!(page.text.contains("run afresh"), "{}", page.text);
 
     let read = |uri: String, run: Option<&str>| {
@@ -1204,7 +1203,7 @@ async fn a_file_search_is_kept_and_paged_and_an_old_read_is_carried_out_as_one()
         for reader in [Some("run-rb"), None] {
             let page = read(next.clone(), reader).await.text;
             assert!(page.contains("2 of 2 kept"), "{mode}: {page}");
-            assert!(page.contains(&format!("2. file:{root}/b.txt")), "{page}");
+            assert!(page.contains(&format!("\nfile:{root}/b.txt\n")), "{page}");
             assert!(!page.contains("a.txt"), "{page}");
         }
     }
@@ -1220,7 +1219,10 @@ async fn a_file_search_is_kept_and_paged_and_an_old_read_is_carried_out_as_one()
     let next = deep.segments[0].continuation.clone().unwrap();
     assert!(next.ends_with("?offset=10020"), "{next}");
     let page = read(next, Some("run-rb")).await.text;
-    assert!(page.contains("\n10021. file:"), "{page}");
+    assert!(
+        page.contains(&format!("\nfile:{root}/long.log\n10021:\n")),
+        "{page}"
+    );
     assert!(page.contains("10001 to 10050 of 10050"), "{page}");
 
     let mixed = searched(
@@ -1336,4 +1338,87 @@ async fn a_file_search_is_kept_and_paged_and_an_old_read_is_carried_out_as_one()
         )
     };
     assert_eq!(rows, [row("read", "directory_grep"), row("search", "")]);
+}
+
+#[tokio::test]
+async fn an_exhaustive_search_shows_one_page_and_still_counts_everything() {
+    use serde_json::json;
+
+    let orch = seeded_orch().await;
+    seed_home_run(&orch).await;
+    let tree = tempfile::tempdir().unwrap();
+    for file in 0..60 {
+        std::fs::write(
+            tree.path().join(format!("f{file:02}.ts")),
+            "needle(1);\nneedle(2);\n",
+        )
+        .unwrap();
+    }
+    let root = tree.path().display().to_string();
+    let mut kept = false;
+    for _ in 0..100 {
+        let probe = searched(&orch, json!({"items": [{"glob": "*.ts", "path": root}]})).await;
+        kept = probe.text.contains("Kept at cairn://searches/");
+        if kept {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(kept, "the fixture did not reserve search IDs");
+
+    let matches = "120 matches in 60 files; 30 of 120 matches shown";
+    for (item, header, next) in [
+        (
+            json!({"pattern": "needle", "output_mode": "content"}),
+            matches,
+            "?offset=30",
+        ),
+        (json!({"ast": "needle($A)"}), matches, "?offset=30"),
+        (
+            json!({"pattern": "needle"}),
+            "60 files; 50 of 60 files shown",
+            "?offset=50",
+        ),
+        (
+            json!({"pattern": "needle", "output_mode": "count"}),
+            "120 matches in 60 files; 50 of 60 files shown",
+            "?offset=50",
+        ),
+        (json!({"glob": "*.ts"}), "50 of 60 files", "?offset=50"),
+    ] {
+        let mut item = item;
+        item["path"] = json!(root);
+        let found = searched(&orch, json!({"items": [item.clone()]})).await;
+        assert!(found.text.contains(header), "{item}: {}", found.text);
+        let continuation = found.segments[0].continuation.clone().unwrap();
+        assert!(continuation.ends_with(next), "{item}: {continuation}");
+
+        item["limit"] = json!(200);
+        let whole = searched(&orch, json!({"items": [item.clone()]})).await;
+        assert_eq!(
+            whole.segments[0].continuation, None,
+            "{item}: {}",
+            whole.text
+        );
+
+        item.as_object_mut().unwrap().remove("limit");
+        let mut code = agent_call("search", json!({}));
+        code.payload = json!({"items": [item.clone()]});
+        let code = cairn_mcp::handlers::search_verb::handle_search(&orch, &code).await;
+        let code: cairn_common::read::ReadBatchEnvelope = serde_json::from_str(&code).unwrap();
+        assert!(code.text.contains("f59.ts"), "{item}: {}", code.text);
+    }
+
+    let contents = searched(
+        &orch,
+        json!({"items": [{"glob": "*.ts", "path": root, "output_mode": "content"}]}),
+    )
+    .await;
+    assert!(
+        contents.text.contains(
+            "Files 1–50 of 60 were selected; for more, search again with \"offset\": 50."
+        ),
+        "{}",
+        contents.text
+    );
 }

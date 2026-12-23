@@ -234,7 +234,7 @@ struct SearchItemInput {
     context: Option<u32>,
     /// `files_with_matches` (default), `content` or `count`.
     output_mode: Option<String>,
-    /// The most results to show. Counts always cover every match.
+    /// The most results to show: by default 30 matches, 50 files, or 20 ranked hits. Counts always cover every match.
     limit: Option<u32>,
     offset: Option<u32>,
     /// Show only the matched text.

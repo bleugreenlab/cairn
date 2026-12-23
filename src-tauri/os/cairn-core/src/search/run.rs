@@ -177,7 +177,7 @@ pub fn keep_tree_search(
         })
         .collect();
     if let Some(run_id) = request.run_id.as_deref() {
-        records.remember_from(run_id, id, first, &results);
+        records.remember_from(run_id, id, first, &results, found.revision.as_deref());
     }
     let mut timing = SearchTiming::starting_at(found.started);
     timing.web.redirect = take_redirect();

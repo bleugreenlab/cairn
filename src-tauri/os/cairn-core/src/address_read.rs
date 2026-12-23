@@ -27,6 +27,8 @@ pub struct AddressRead {
     pub body: String,
     pub affordances: Vec<String>,
     pub failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
 }
 
 fn gate(uri: &str) -> Result<&str, AddressReadError> {
@@ -70,6 +72,10 @@ pub async fn read_address(orch: &Orchestrator, uri: &str) -> Result<AddressRead,
         .segments
         .first()
         .is_some_and(|segment| segment.kind == SegmentKind::Error);
+    let continuation = envelope
+        .segments
+        .first()
+        .and_then(|segment| segment.continuation.clone());
     let mut body = envelope
         .bodies
         .and_then(|bodies| bodies.into_iter().next())
@@ -91,6 +97,7 @@ pub async fn read_address(orch: &Orchestrator, uri: &str) -> Result<AddressRead,
         body,
         affordances,
         failed,
+        continuation,
     })
 }
 

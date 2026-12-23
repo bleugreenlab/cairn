@@ -143,7 +143,11 @@ const STORED_SEARCH_PROJECTIONS: &[ProjectionSpec] = &[
     },
     ProjectionSpec {
         key: "limit",
-        values: "kept results per page (default 20, max 100)",
+        values: "kept results per page (default: the search's own page, 30 matches, 50 files or 20 ranked hits; max 100)",
+    },
+    ProjectionSpec {
+        key: "around",
+        values: "N lines before and after each file match, from the commit searched (max 50)",
     },
 ];
 
@@ -154,8 +158,9 @@ pub(crate) const STORED_SEARCH_CONTRACT: ResourceContract = ResourceContract {
     description: "One search as it ran: its query, scope, mode, time and searcher, then its \
          result addresses in their kept order: the top 100 of a ranked search, or a pattern, \
          ast or glob search's matches up to 10,000, saying so if it stopped there. A ranked result's title and date are read now, so one whose \
-         document is gone keeps its rank and says so; a file match opens the commit that was \
-         searched. Open an address for its text. Running the same search again is a new search \
+         document is gone keeps its rank and says so. File matches are grouped under their file \
+         with their lines, as they were in the commit the header names; add ?branch=COMMIT to a \
+         file's address to open it as it was. Running the same search again is a new search \
          with a new address. A web search is kept as its URLs alone, with no provider text. \
          Kept 30 days.",
     read_projections: STORED_SEARCH_PROJECTIONS,

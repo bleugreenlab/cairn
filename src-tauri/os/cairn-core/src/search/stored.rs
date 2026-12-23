@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use cairn_common::query::{parse_query_params, QueryParam};
-use cairn_common::search_call::parse_search_item;
+use cairn_common::search_call::{parse_search_item, SearchItem};
 use cairn_db::storage::{DocumentAddress, SearchDocumentMeta};
 use cairn_db::turso::Value;
 use cairn_uri::{build_stored_search_uri, CairnResource};
@@ -19,7 +19,9 @@ const MAX_RESULTS: usize = 100;
 const DEFAULT_SEARCHES: usize = 50;
 const MAX_SEARCHES: usize = 200;
 
-const STORED_KEYS: &[&str] = &["offset", "limit"];
+const MAX_AROUND: usize = 50;
+
+const STORED_KEYS: &[&str] = &["offset", "limit", "around"];
 const LISTING_KEYS: &[&str] = &["project", "node", "contains", "offset", "limit"];
 const NODE_LISTING_KEYS: &[&str] = &["offset", "limit"];
 
@@ -55,7 +57,7 @@ pub async fn page(
             }
             if let Some(node) = param(params, "node") {
                 let listing = format!("{}/searches", node.trim().trim_end_matches('/'));
-                match cairn_uri::parse_uri(&listing) {
+                match addressed(&listing) {
                     Some(node @ CairnResource::NodeSearches { .. }) => {
                         filter.job_id = Some(job_of(db, &node).await?);
                     }
@@ -76,11 +78,26 @@ pub async fn page(
     }
 }
 
+fn addressed(uri: &str) -> Option<CairnResource> {
+    cairn_uri::delegate_thread_descendant(cairn_uri::parse_uri(uri)?).ok()
+}
+
 fn param<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
     params
         .iter()
         .find(|p| p.key == key)
         .map(|p| p.value.as_str())
+}
+
+fn parse_around(params: &[QueryParam]) -> Result<usize, String> {
+    let Some(raw) = param(params, "around") else {
+        return Ok(0);
+    };
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|around| *around <= MAX_AROUND)
+        .ok_or_else(|| format!("around must be a whole number of lines from 0 to {MAX_AROUND}"))
 }
 
 async fn job_of(db: &LocalDb, resource: &CairnResource) -> Result<String, String> {
@@ -117,10 +134,11 @@ struct Kept {
     query: Option<String>,
     filters: Option<String>,
     stored: Option<i64>,
+    revision: Option<String>,
 }
 
 const KEPT_COLUMNS: &str = "id, created_at, scope_kind, mode, hits, run_id, project_id, \
-     scope_uri, query, filters, stored";
+     scope_uri, query, filters, stored, revision";
 
 fn kept_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Kept> {
     Ok(Kept {
@@ -135,6 +153,7 @@ fn kept_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Ke
         query: row.opt_text(8)?,
         filters: row.opt_text(9)?,
         stored: row.opt_i64(10)?,
+        revision: row.opt_text(11)?,
     })
 }
 
@@ -145,9 +164,20 @@ impl Kept {
             .filter(|filters| filters.starts_with('{'))
     }
 
+    fn item(&self) -> Option<SearchItem> {
+        parse_search_item(&serde_json::from_str(self.call()?).ok()?).ok()
+    }
+
+    fn default_page(&self) -> usize {
+        self.item()
+            .and_then(|item| item.exhaustive_page())
+            .and_then(|page| usize::try_from(page).ok())
+            .unwrap_or(DEFAULT_RESULTS)
+    }
+
     fn afresh(&self, offset: usize) -> Option<String> {
         let mut item = match self.call() {
-            Some(call) => parse_search_item(&serde_json::from_str(call).ok()?).ok()?,
+            Some(_) => self.item()?,
             None => {
                 let scope = self.scope_uri.as_deref()?;
                 let (address, narrowed) = scope.split_once('?').unwrap_or((scope, ""));
@@ -158,7 +188,7 @@ impl Kept {
                 for query in [narrowed, self.filters.as_deref().unwrap_or_default()] {
                     params.extend(parse_query_params(query).ok()?);
                 }
-                super::address::item_for(&cairn_uri::parse_uri(address)?, &params)?
+                super::address::item_for(&addressed(address)?, &params)?
             }
         };
         item.offset = u32::try_from(offset).ok()?;
@@ -219,7 +249,7 @@ async fn stored(
 ) -> Result<RecordPage, String> {
     let db = &orch.db.local;
     let address = build_stored_search_uri(id);
-    let limit = parse_limit(params, limits, DEFAULT_RESULTS, MAX_RESULTS)?;
+    let around = parse_around(params)?;
     let offset = parse_offset(params, None, "")?;
     orch.search_records().settled(id).await;
     let kept = db
@@ -235,6 +265,8 @@ async fn stored(
     let Some(kept) = kept else {
         return Err(missing(db, orch, id).await);
     };
+    let default_page = kept.default_page();
+    let limit = parse_limit(params, limits, default_page, MAX_RESULTS)?.unwrap_or(default_page);
     let Some(scope_uri) = kept.scope_uri.clone() else {
         return Err(format!(
             "search #{id} was recorded before searches were kept: it has timings but no \
@@ -266,13 +298,17 @@ async fn stored(
     reads::count_reread(db.clone(), id);
 
     let in_tree = kept.scope_kind == "files";
+    if around > 0 && !in_tree {
+        return Err(format!(
+            "around shows lines of a file match, and search #{id} did not search files by pattern"
+        ));
+    }
     let first = if in_tree {
         first_kept(db, id).await?
     } else {
         0
     };
     let offset = offset.max(first);
-    let wanted = limit.map_or(i64::MAX, |limit| limit as i64);
     let rows = db
         .query_all(
             "SELECT rank, uri, kind, opened_at FROM search_results \
@@ -280,7 +316,7 @@ async fn stored(
             vec![
                 Value::Integer(id),
                 Value::Integer(offset as i64),
-                Value::Integer(wanted),
+                Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
             ],
             |row| {
                 Ok(Row {
@@ -318,16 +354,32 @@ async fn stored(
             ));
         }
     }
-    let documents = if in_tree {
-        HashMap::new()
+    let commit = in_tree
+        .then(|| {
+            rows.iter()
+                .find_map(|row| TreeHit::of(&row.uri).commit)
+                .or(kept.revision.as_deref())
+        })
+        .flatten();
+    let mut text_gone = false;
+    let units: Vec<String> = if in_tree {
+        let mut texts = TreeTexts::open(orch, request, commit, &grant).await;
+        let units = texts.render(&rows, around, &grant);
+        text_gone = texts.gone;
+        units
     } else {
-        current_documents(orch, &rows).await?
+        let documents = current_documents(orch, &rows).await?;
+        rows.iter()
+            .map(|row| render_row(row, documents.get(&row.uri), &grant))
+            .collect()
     };
-    let mut texts = TreeTexts::open(orch, request, in_tree, &grant).await;
 
     let who = searcher(db, kept.run_id.as_deref()).await;
+    let at = commit
+        .map(|commit| format!(" at commit {}", reads::short_commit(commit)))
+        .unwrap_or_default();
     let mut out = format!(
-        "search #{id} · \"{}\" in {scope_uri} · {} · taken {} ({} ago) by {who} · {stored} of {} kept",
+        "search #{id} · \"{}\" in {scope_uri}{at} · {} · taken {} ({} ago) by {who} · {stored} of {} kept",
         kept.query.as_deref().unwrap_or_default(),
         kept.mode,
         format_time(kept.created_at / 1_000),
@@ -357,22 +409,32 @@ async fn stored(
             "\nThis lists the files that matched; their counts are in the search's own reply.",
         );
     }
-    out.push_str(if in_tree && (stored as i64) < kept.hits {
-        "\nEach is as it was in the commit searched, and its address opens that commit."
-    } else if in_tree {
-        "\nEvery match, as it was in the commit searched; each address opens that commit."
-    } else if kept.scope_kind == "web" {
-        "\nThe ranking is the engine's, as it was then; each result is kept as its URL alone."
-    } else {
-        "\nThe ranking is as it was then; titles and dates are as they are now."
-    });
-    let mut unit_ends = Vec::with_capacity(rows.len());
-    for row in &rows {
-        out.push('\n');
-        out.push_str(&match &mut texts {
-            Some(texts) => texts.render(row, &grant),
-            None => render_row(row, documents.get(&row.uri), &grant),
+    if in_tree {
+        out.push_str(if (stored as i64) < kept.hits {
+            "\nEach match"
+        } else {
+            "\nEvery match"
         });
+        out.push_str(&match commit.map(reads::short_commit) {
+            Some(commit) => format!(
+                ", as it was in that commit. To open a file as it was, add ?branch={commit} to its address."
+            ),
+            None => "; these files were searched outside any commit.".to_string(),
+        });
+        if text_gone {
+            out.push_str("\nA match whose text cannot be read back shows its line number alone.");
+        }
+    } else if kept.scope_kind == "web" {
+        out.push_str(
+            "\nThe ranking is the engine's, as it was then; each result is kept as its URL alone.",
+        );
+    } else {
+        out.push_str("\nThe ranking is as it was then; titles and dates are as they are now.");
+    }
+    let mut unit_ends = Vec::with_capacity(rows.len());
+    for unit in &units {
+        out.push('\n');
+        out.push_str(unit);
         unit_ends.push(record_end(&out));
     }
     if rows.is_empty() && stored > 0 && offset >= first + stored {
@@ -399,7 +461,7 @@ async fn stored(
         body: out,
         noun: "results",
         offset,
-        limit,
+        limit: Some(limit),
         shown: rows.len(),
         total: Some(first + stored),
         more: false,
@@ -433,79 +495,158 @@ struct Row {
 
 const MAX_LINE_CHARS: usize = 300;
 
+fn clipped(line: &str) -> String {
+    match line.char_indices().nth(MAX_LINE_CHARS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line.to_string(),
+    }
+}
+
+struct TreeHit<'a> {
+    path: &'a str,
+    commit: Option<&'a str>,
+    line: Option<usize>,
+}
+
+impl<'a> TreeHit<'a> {
+    fn of(uri: &'a str) -> Self {
+        let address = uri.strip_prefix("file:").unwrap_or(uri);
+        let (path, query) = address.split_once('?').unwrap_or((address, ""));
+        let key = |name: &str| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        };
+        Self {
+            path,
+            commit: key("branch"),
+            line: key("offset").and_then(|offset| offset.parse().ok()),
+        }
+    }
+}
+
 struct TreeTexts {
     repository: Option<std::path::PathBuf>,
-    files: HashMap<(String, String), Option<String>>,
+    commit: Option<String>,
+    files: HashMap<String, Option<String>>,
     scrubber: super::resource::Scrubber,
+    gone: bool,
 }
 
 impl TreeTexts {
     async fn open(
         orch: &Orchestrator,
         request: &McpCallbackRequest,
-        in_tree: bool,
+        commit: Option<&str>,
         grant: &SearchGrant,
-    ) -> Option<Self> {
-        if !in_tree {
-            return None;
-        }
+    ) -> Self {
         let own = crate::runs::branch::resolve_current_for_read(orch, request)
             .await
             .ok()
             .map(|coordinate| coordinate.object_repository_path);
-        Some(Self {
+        Self {
             repository: own.or_else(|| grant.files.as_ref().map(|files| files.checkout.clone())),
+            commit: commit.map(str::to_string),
             files: HashMap::new(),
             scrubber: super::resource::Scrubber::new(),
-        })
+            gone: false,
+        }
     }
 
-    fn render(&mut self, row: &Row, grant: &SearchGrant) -> String {
-        let rank = row.rank;
-        let opened = if row.opened { " · opened" } else { "" };
-        let address = row.uri.strip_prefix("file:").unwrap_or(&row.uri);
-        let (path, query) = address.split_once('?').unwrap_or((address, ""));
-        if grant
-            .files
-            .as_ref()
-            .is_some_and(|files| files.refuses(path))
-        {
-            return format!("{rank}. (hidden: this path is not readable)");
-        }
-        let key = |name: &str| {
-            query
-                .split('&')
-                .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
-        };
-        let line = key("offset").and_then(|offset| offset.parse::<usize>().ok());
-        let text = match (key("branch"), line) {
-            (Some(commit), Some(line)) => self
-                .file(commit, path)
-                .and_then(|text| text.lines().nth(line).map(str::to_string)),
-            _ => None,
-        };
-        match (line, text) {
-            (Some(line), Some(text)) => {
-                let shown: String = text.trim().chars().take(MAX_LINE_CHARS).collect();
-                format!(
-                    "{rank}. {}{opened}\n   {}: {}",
-                    row.uri,
-                    line + 1,
-                    self.scrubber.scrub(&shown)
-                )
+    fn render(&mut self, rows: &[Row], around: usize, grant: &SearchGrant) -> Vec<String> {
+        let hits: Vec<TreeHit> = rows.iter().map(|row| TreeHit::of(&row.uri)).collect();
+        let mut units = Vec::with_capacity(rows.len());
+        let mut unprinted: Option<usize> = None;
+        for (index, hit) in hits.iter().enumerate() {
+            if grant
+                .files
+                .as_ref()
+                .is_some_and(|files| files.refuses(hit.path))
+            {
+                units.push("(hidden: this path is not readable)".to_string());
+                unprinted = None;
+                continue;
             }
-            _ => format!("{rank}. {}{opened}", row.uri),
+            let same_file = |other: &&TreeHit| other.path == hit.path;
+            let heading = || {
+                let run = hits[index..].iter().take_while(same_file).count();
+                let opened = rows[index..index + run].iter().any(|row| row.opened);
+                let opened = if opened { " · opened" } else { "" };
+                format!("file:{}{opened}", hit.path)
+            };
+            let Some(line) = hit.line else {
+                units.push(heading());
+                unprinted = None;
+                continue;
+            };
+            let from = index
+                .checked_sub(1)
+                .and_then(|previous| hits.get(previous))
+                .filter(same_file)
+                .and(unprinted);
+            let mut unit = String::new();
+            if from.is_none() {
+                if index > 0 {
+                    unit.push('\n');
+                }
+                unit.push_str(&heading());
+                unit.push('\n');
+            }
+            let start = line.saturating_sub(around).max(from.unwrap_or(0)).min(line);
+            let end = hits
+                .get(index + 1)
+                .filter(same_file)
+                .and_then(|next| next.line)
+                .map_or(line + around, |next| {
+                    (line + around).min(next.saturating_sub(1))
+                })
+                .max(line);
+            if around > 0 && from.is_some_and(|from| start > from) {
+                unit.push_str("--\n");
+            }
+            unit.push_str(&self.lines(hit.path, start, line, end));
+            units.push(unit);
+            unprinted = Some(end + 1);
         }
+        units
     }
 
-    fn file(&mut self, commit: &str, path: &str) -> Option<&str> {
+    fn lines(&mut self, path: &str, start: usize, matched: usize, end: usize) -> String {
+        let window: Vec<String> = self
+            .file(path)
+            .map(|text| {
+                text.lines()
+                    .skip(start)
+                    .take(end - start + 1)
+                    .map(clipped)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if window.len() <= matched - start {
+            self.gone = true;
+            return format!("{}:", matched + 1);
+        }
+        window
+            .iter()
+            .enumerate()
+            .map(|(position, text)| {
+                let line = start + position;
+                let mark = if line == matched { ':' } else { '-' };
+                format!("{}{mark}{}", line + 1, self.scrubber.scrub(text))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn file(&mut self, path: &str) -> Option<&str> {
         let repository = self.repository.clone()?;
+        let commit = self.commit.clone()?;
         self.files
-            .entry((commit.to_string(), path.to_string()))
+            .entry(path.to_string())
             .or_insert_with(|| {
                 let bytes = cairn_core_base::git::object_read::ObjectReadService::new(
                     repository,
-                    commit.to_string(),
+                    commit,
                     path.to_string(),
                 )
                 .ok()?
@@ -1397,6 +1538,213 @@ mod tests {
             read.contains("1. https://example.com/a · web · external text"),
             "{read}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_threads_kept_searches_are_listed_and_run_afresh_at_its_address() {
+        let config = tempfile::tempdir().unwrap();
+        let db = LocalDb::open_migrated_for_test(config.path().join("thread.db"))
+            .await
+            .unwrap();
+        db.execute_script(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('pa', 'w', 'A', 'a', '/tmp/a', 1, 1);
+             INSERT INTO threads(id, project_id, name, created_at, updated_at)
+               VALUES ('th', 'pa', 'topic', 1, 1);
+             INSERT INTO jobs(id, project_id, status, thread_id, created_at, updated_at)
+               VALUES ('job', 'pa', 'running', 'th', 1, 1);
+             UPDATE threads SET session_job_id = 'job' WHERE id = 'th';
+             INSERT INTO search_reads (id, created_at, scope_kind, mode, total_ms, cold, \
+               background_in_flight, hits, job_id, project_id, scope_uri, query, query_key, \
+               filters, stored)
+             VALUES (1, 1, 'thread', 'lexical', 1, 0, 0, 0, 'job', 'pa', \
+                     'cairn://p/a/topic/search', 'quill', 'quill', '', 0);",
+        )
+        .await
+        .unwrap();
+        let index = Arc::new(SearchIndex::open_or_create(config.path().join("index")).unwrap());
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(Arc::new(db), index)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config.path().to_path_buf(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        let listed = page(
+            &orch,
+            &request("run-1"),
+            &CairnResource::Searches,
+            &params("node=cairn://p/a/topic"),
+        )
+        .await
+        .unwrap()
+        .body;
+        assert!(listed.contains("cairn://searches/1 "), "{listed}");
+        let kept = page(
+            &orch,
+            &request("run-1"),
+            &CairnResource::StoredSearch { id: 1 },
+            &[],
+        )
+        .await
+        .unwrap()
+        .body;
+        assert!(
+            kept.contains(r#"search {"items":[{"query":"quill","scope":"cairn://p/a/topic"}]}"#),
+            "{kept}"
+        );
+    }
+
+    fn git(repo: &std::path::Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_kept_file_search_names_its_commit_once_and_groups_matches_by_file() {
+        let config = tempfile::tempdir().unwrap();
+        let repo = config.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let numbered: String = (1..=60).map(|line| format!("  line {line}\n")).collect();
+        std::fs::write(repo.join("a.rs"), &numbered).unwrap();
+        std::fs::write(repo.join("b.rs"), &numbered).unwrap();
+        git(&repo, &["init", "-b", "main", "-q"]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        let commit = git(&repo, &["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("a.rs"), "changed since\n").unwrap();
+
+        let db = LocalDb::open_migrated_for_test(config.path().join("tree.db"))
+            .await
+            .unwrap();
+        db.execute_script(format!(
+            "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
+             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
+               VALUES ('pa', 'w', 'A', 'a', '{}', 1, 1);",
+            repo.display()
+        ))
+        .await
+        .unwrap();
+        let hits: Vec<(&str, usize)> = (0..32)
+            .map(|line| ("a.rs", line))
+            .chain([("b.rs", 9), ("b.rs", 11), ("b.rs", 39)])
+            .collect();
+        for (id, old) in [(1, true), (2, false)] {
+            db.execute_script(format!(
+                "INSERT INTO search_reads (id, created_at, scope_kind, mode, total_ms, cold, \
+                   background_in_flight, hits, project_id, scope_uri, query, query_key, filters, \
+                   stored, revision)
+                 VALUES ({id}, 1, 'files', 'pattern', 1, 0, 0, 35, 'pa', 'file:', 'line', 'line', \
+                   '{{\"output_mode\":\"content\",\"pattern\":\"line\"}}', 35, '{commit}');"
+            ))
+            .await
+            .unwrap();
+            for (index, (path, line)) in hits.iter().enumerate() {
+                let uri = if old {
+                    format!("file:{path}?branch={commit}&offset={line}&limit=20")
+                } else {
+                    format!("file:{path}?offset={line}")
+                };
+                db.execute(
+                    "INSERT INTO search_results (search_id, rank, uri, kind, opened_at) \
+                     VALUES (?1, ?2, ?3, 'file', ?4)",
+                    vec![
+                        Value::Integer(id),
+                        Value::Integer(index as i64 + 1),
+                        Value::Text(uri),
+                        if index == 32 {
+                            Value::Integer(5)
+                        } else {
+                            Value::Null
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let index = Arc::new(SearchIndex::open_or_create(config.path().join("index")).unwrap());
+        let orch = Orchestrator::builder(
+            Arc::new(DbState::new(Arc::new(db), index)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config.path().to_path_buf(),
+            crate::surface_testing::surface_ports(),
+        )
+        .build();
+        let mut operator = request("unused");
+        operator.run_id = None;
+        let read = |id: i64, query: &'static str| {
+            let (orch, operator) = (&orch, &operator);
+            async move {
+                page(
+                    orch,
+                    operator,
+                    &CairnResource::StoredSearch { id },
+                    &params(query),
+                )
+                .await
+            }
+        };
+        let matches = |body: &str| -> String {
+            let start = body.find("\nfile:").unwrap() + 1;
+            body[start..body.find("\n\nrun afresh").unwrap()].to_string()
+        };
+
+        for id in [1, 2] {
+            let first = read(id, "").await.unwrap();
+            assert_eq!(
+                (first.shown, first.limit, first.total),
+                (30, Some(30), Some(35)),
+                "an unpaged reader still gets one page"
+            );
+            assert!(!first.body.contains(&commit), "{}", first.body);
+            assert!(
+                first
+                    .body
+                    .contains(&format!("in file: at commit {} · pattern", &commit[..12])),
+                "{}",
+                first.body
+            );
+            let listed = matches(&first.body);
+            assert_eq!(listed.matches("file:a.rs").count(), 1, "{listed}");
+            assert!(listed.starts_with("file:a.rs\n1:  line 1\n2:  line 2\n"));
+
+            let second = read(id, "offset=30").await.unwrap();
+            assert_eq!(
+                matches(&second.body),
+                "file:a.rs\n31:  line 31\n32:  line 32\n\n\
+                 file:b.rs · opened\n10:  line 10\n12:  line 12\n40:  line 40"
+            );
+            let ends = second.unit_ends.unwrap();
+            let lines: Vec<&str> = second.body.lines().collect();
+            assert_eq!(
+                ends.iter().map(|end| lines[end - 1]).collect::<Vec<_>>(),
+                [
+                    "31:  line 31",
+                    "32:  line 32",
+                    "10:  line 10",
+                    "12:  line 12",
+                    "40:  line 40"
+                ],
+                "each match ends its own unit"
+            );
+
+            let around = read(id, "offset=32&around=2").await.unwrap();
+            assert_eq!(
+                matches(&around.body),
+                "file:b.rs · opened\n8-  line 8\n9-  line 9\n10:  line 10\n11-  line 11\n\
+                 12:  line 12\n13-  line 13\n14-  line 14\n--\n38-  line 38\n39-  line 39\n\
+                 40:  line 40\n41-  line 41\n42-  line 42"
+            );
+        }
+        assert!(read(1, "around=51").await.is_err());
     }
 
     #[test]

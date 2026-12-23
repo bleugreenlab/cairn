@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use serde_json::{Map, Value};
 
 use super::read::batch::read_admission_refusal;
-use super::read::file::{produce_file_query, FileQuery, ReadProjection, SearchShape, TreeFound};
+use super::read::file::{produce_file_query, FileQuery, ReadProjection, SearchShape};
 use super::read::{error_segment, view, FenceAsk, Produced};
 use super::search::{GrepPayload, PathLabel};
 
@@ -176,6 +176,7 @@ async fn search_one(
     }
     .to_json()
     .to_string();
+    let default_page = item.exhaustive_page().filter(|_| request.is_model_facing());
     let SearchItem {
         sought,
         place,
@@ -183,6 +184,7 @@ async fn search_one(
         offset,
         ..
     } = item;
+    let limit = limit.or(default_page);
     let mut answer = match (sought, place) {
         (Sought::Words { query, filters }, Place::Files(tree)) => Produced::Segment(
             ranked_files(orch, request, query, filters, &tree, limit, offset, &replay).await,
@@ -616,6 +618,12 @@ async fn exhaustive(
         segment.meta.shown_units = shown;
         segment.meta.limit = limit.map(|limit| limit as usize);
         segment.meta.unit_ends = Some((1..=shown).collect());
+    } else if engine == TreeEngine::Names {
+        segment.meta.notes.extend(files_cut(
+            found.files,
+            offset as usize,
+            limit.map(|limit| limit as usize),
+        ));
     }
     if found.hits.is_empty() {
         segment.body.push_str(if engine == TreeEngine::Names {
@@ -637,7 +645,7 @@ async fn exhaustive(
             revision: revision.clone(),
             offset: offset as usize,
             files: found.files,
-            uris: hit_uris(&found),
+            uris: hit_uris(&found.hits),
             started,
         },
     )
@@ -654,24 +662,23 @@ async fn exhaustive(
     answer
 }
 
-fn hit_uris(found: &TreeFound) -> Vec<String> {
-    found
-        .hits
-        .iter()
+fn files_cut(total: usize, offset: usize, limit: Option<usize>) -> Option<String> {
+    let next = limit.map(|limit| offset.saturating_add(limit))?;
+    (next < total).then(|| {
+        format!(
+            "Files {}\u{2013}{next} of {total} were selected; for more, search again with \"offset\": {next}.",
+            offset + 1
+        )
+    })
+}
+
+fn hit_uris(hits: &[(String, Option<u64>)]) -> Vec<String> {
+    hits.iter()
         .map(|(address, line)| {
             let address = address.split('?').next().unwrap_or(address);
-            let mut keys = Vec::new();
-            if let Some(commit) = &found.commit {
-                keys.push(format!("branch={commit}"));
-            }
-            if let Some(line) = line {
-                keys.push(format!("offset={}", line.saturating_sub(1)));
-                keys.push("limit=20".to_string());
-            }
-            if keys.is_empty() {
-                address.to_string()
-            } else {
-                format!("{address}?{}", keys.join("&"))
+            match line {
+                Some(line) => format!("{address}?offset={}", line.saturating_sub(1)),
+                None => address.to_string(),
             }
         })
         .collect()
@@ -682,24 +689,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_hit_opens_at_its_line_in_the_commit_it_was_found_in() {
+    fn a_hit_is_kept_as_its_path_and_line_alone() {
         let label = PathLabel {
             root: "src/".to_string(),
             suffix: "?branch=main".to_string(),
         };
-        let found = TreeFound {
-            commit: Some("abc123".to_string()),
-            hits: vec![(label.join("a/b.rs"), Some(7)), (label.join("c.rs"), None)],
-            ..TreeFound::default()
-        };
-        assert_eq!(found.hits[1].0, "file:src/c.rs?branch=main");
+        let hits = [(label.join("a/b.rs"), Some(7)), (label.join("c.rs"), None)];
+        assert_eq!(hits[1].0, "file:src/c.rs?branch=main");
         assert_eq!(
-            hit_uris(&found),
-            [
-                "file:src/a/b.rs?branch=abc123&offset=6&limit=20",
-                "file:src/c.rs?branch=abc123"
-            ]
+            hit_uris(&hits),
+            ["file:src/a/b.rs?offset=6", "file:src/c.rs"]
         );
+    }
+
+    #[test]
+    fn file_contents_say_when_more_files_were_named() {
+        assert_eq!(
+            files_cut(312, 50, Some(50)).as_deref(),
+            Some("Files 51\u{2013}100 of 312 were selected; for more, search again with \"offset\": 100.")
+        );
+        assert_eq!(files_cut(100, 50, Some(50)), None);
+        assert_eq!(files_cut(100, 0, None), None);
     }
 
     #[test]
