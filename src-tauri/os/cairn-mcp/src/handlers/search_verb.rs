@@ -242,42 +242,47 @@ async fn resolved(
     address: &str,
 ) -> Result<CairnResource, String> {
     let canonical = resolve_home_relative_resource_uri(&orch.db, request, address).await?;
-    cairn_uri::parse_uri(&canonical).ok_or_else(|| format!("`{address}` is not a Cairn address"))
+    let resource = cairn_uri::parse_uri(&canonical)
+        .ok_or_else(|| format!("`{address}` is not a Cairn address"))?;
+    cairn_uri::delegate_thread_descendant(resource)
+}
+
+struct NamedScope {
+    resource: CairnResource,
+    narrowed: Option<QueryParam>,
+    address: String,
 }
 
 async fn named_scope(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     address: &str,
-) -> Result<(CairnResource, Option<QueryParam>), String> {
+) -> Result<NamedScope, String> {
     let canonical = resolve_home_relative_resource_uri(&orch.db, request, address).await?;
-    let resource = cairn_uri::parse_uri(&canonical)
+    let named = cairn_uri::parse_uri(&canonical)
         .ok_or_else(|| format!("scope `{address}` is not a Cairn address"))?;
-    if let Some((project, _)) = cairn_uri::thread_root(&resource) {
-        return Ok((
-            CairnResource::ProjectSearch { project },
-            Some(param("thread", resource.to_uri())),
-        ));
-    }
-    if let CairnResource::Issue { project, number } = &resource {
-        return Ok((
-            CairnResource::ProjectSearch {
-                project: project.clone(),
-            },
-            Some(param("issue", number.to_string())),
-        ));
-    }
-    match resource.project_key() {
-        Some(project) if resource.to_uri() == cairn_uri::build_project_uri(project) => Ok((
-            CairnResource::ProjectSearch {
-                project: project.to_string(),
-            },
-            None,
-        )),
-        _ => Err(format!(
-            "scope `{address}` is not a project, issue or thread address"
-        )),
-    }
+    let uri = named.to_uri();
+    let (project, narrowed) = if let Some((project, _)) = cairn_uri::thread_root(&named) {
+        (project, Some(param("thread", uri.as_str())))
+    } else if let CairnResource::Issue { project, number } = &named {
+        (project.clone(), Some(param("issue", number.to_string())))
+    } else {
+        match named.project_key() {
+            Some(project) if uri == cairn_uri::build_project_uri(project) => {
+                (project.to_string(), None)
+            }
+            _ => {
+                return Err(format!(
+                    "scope `{address}` is not a project, issue or thread address"
+                ))
+            }
+        }
+    };
+    Ok(NamedScope {
+        resource: CairnResource::ProjectSearch { project },
+        narrowed,
+        address: uri,
+    })
 }
 
 async fn ranked(
@@ -290,24 +295,25 @@ async fn ranked(
     offset: u32,
 ) -> ReadSegment {
     let mut params = ranked_params(&query, filters, limit, offset);
+    let mut named = None;
     let resource = match place {
         Place::Here => resolved(orch, request, "cairn:~/search").await,
         Place::Project => Ok(resolved(orch, request, "cairn:@/search")
             .await
             .unwrap_or(CairnResource::WorkspaceSearch)),
         Place::Web => Ok(CairnResource::SearchWeb),
-        Place::Address(address) => {
-            named_scope(orch, request, &address)
-                .await
-                .map(|(scope, narrowed)| {
-                    params.extend(narrowed);
-                    scope
-                })
-        }
+        Place::Address(address) => named_scope(orch, request, &address).await.map(|scope| {
+            params.extend(scope.narrowed);
+            named = Some(scope.address);
+            scope.resource
+        }),
         Place::Workspace | Place::Files(_) => Ok(CairnResource::WorkspaceSearch),
     };
     match resource {
-        Ok(resource) => ranked_in(orch, request, &query, &resource, &params, None).await,
+        Ok(resource) => {
+            let named = named.as_deref();
+            ranked_in(orch, request, &query, &resource, named, &params, None).await
+        }
         Err(refusal) => error_segment(label(&query, "the named scope"), refusal),
     }
 }
@@ -334,7 +340,7 @@ async fn ranked_files(
     match resolved(orch, request, "cairn:@/search").await {
         Ok(project) => {
             let files = Some((tree, replay));
-            ranked_in(orch, request, &query, &project, &params, files).await
+            ranked_in(orch, request, &query, &project, None, &params, files).await
         }
         Err(refusal) => error_segment(label(&query, "files"), refusal),
     }
@@ -349,6 +355,7 @@ async fn ranked_in(
     request: &McpCallbackRequest,
     query: &str,
     resource: &CairnResource,
+    named: Option<&str>,
     params: &[QueryParam],
     files: Option<(&Tree, &str)>,
 ) -> ReadSegment {
@@ -356,7 +363,7 @@ async fn ranked_in(
     let place = match resource {
         CairnResource::SearchWeb => "the web",
         CairnResource::WorkspaceSearch => "the workspace",
-        _ => address.trim_end_matches("/search"),
+        _ => named.unwrap_or_else(|| address.trim_end_matches("/search")),
     };
     let label = match files {
         Some((tree, _)) => label(query, &format!("files of {place} {}", describe(tree))),
