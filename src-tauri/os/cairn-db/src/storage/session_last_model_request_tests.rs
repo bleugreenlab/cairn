@@ -91,7 +91,7 @@ async fn every_event_insert_keeps_the_newest_model_request() {
     .enumerate()
     {
         db.execute(
-            &format!(
+            format!(
                 "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
                      created_at, parent_tool_use_id, {column})
                  VALUES ('e{sequence}', 'r', 's', {sequence}, {at}, 'assistant', '{{}}', {at}, {parent}, 0)"
