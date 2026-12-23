@@ -510,7 +510,8 @@ async fn a_status_in_a_thread_seed_is_never_rewritten_when_its_target_changes() 
         "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at, closed_at)
            VALUES('tracked','p',77,'Tracked work','closed','none',1,1,1704067200);
          UPDATE runs SET status = 'exited' WHERE id = 'r1';
-         UPDATE events SET created_at = -7200 WHERE id = 'e-request';",
+         UPDATE events SET created_at = -7200 WHERE id = 'e-request';
+         UPDATE sessions SET last_model_request_at = -7200 WHERE id = 's1';",
     )
     .await
     .unwrap();
@@ -1403,9 +1404,9 @@ async fn changed_instructions_refresh_only_agy_threads() {
 #[tokio::test(flavor = "current_thread")]
 async fn next_delivery_after_the_lifetime_sweep_takes_the_cold_reseed_path() {
     let (orch, db) = node_with_a_rebuildable_prefix("cold-after-lifetime-sweep").await;
-    db.execute(
-        "UPDATE events SET created_at=-7200 WHERE id='e-request'",
-        (),
+    db.execute_script(
+        "UPDATE events SET created_at = -7200 WHERE id = 'e-request';
+         UPDATE sessions SET last_model_request_at = -7200 WHERE id = 's1';",
     )
     .await
     .unwrap();
