@@ -4006,8 +4006,7 @@ mod tests {
         use crate::backends::http_loop_scripted::{chat_text, ScriptedComplete};
         use crate::credentials::{ApiProvider, ProviderAuth};
 
-        let (mut orch, lease, mut snapshot) =
-            lifecycle_fixture("http-activation-replay.db").await;
+        let (mut orch, lease, mut snapshot) = lifecycle_fixture("http-activation-replay.db").await;
         let (complete, bodies) = ScriptedComplete::new(vec![chat_text("successor answer")]);
         let mut runtime = orch.models_runtime().clone();
         runtime.complete = Arc::new(complete);
@@ -4015,7 +4014,9 @@ mod tests {
         orch.add_account(
             ApiProvider::OpenRouter,
             "Replay fixture".into(),
-            ProviderAuth::ApiKey { value: "sk-or-replay-fixture".into() },
+            ProviderAuth::ApiKey {
+                value: "sk-or-replay-fixture".into(),
+            },
             None,
         )
         .unwrap();
@@ -4062,7 +4063,12 @@ mod tests {
         let launching = orch.clone();
         tokio::task::spawn_blocking(move || {
             super::super::lifecycle::continue_job_impl(
-                super::super::WakeCause::Operator, &launching, "j", None, None, None,
+                super::super::WakeCause::Operator,
+                &launching,
+                "j",
+                None,
+                None,
+                None,
             )
         })
         .await

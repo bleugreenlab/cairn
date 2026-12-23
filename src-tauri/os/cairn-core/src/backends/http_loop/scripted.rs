@@ -28,9 +28,7 @@ pub(crate) struct ScriptedComplete {
 }
 
 impl ScriptedComplete {
-    pub(crate) fn new(
-        replies: Vec<CompletionReply>,
-    ) -> (Self, Arc<Mutex<Vec<Value>>>) {
+    pub(crate) fn new(replies: Vec<CompletionReply>) -> (Self, Arc<Mutex<Vec<Value>>>) {
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let complete = Self {
             replies: Mutex::new(replies.into()),
@@ -51,9 +49,7 @@ impl Complete for ScriptedComplete {
     }
 }
 
-pub(crate) async fn orchestrator(
-    complete: Arc<dyn Complete>,
-) -> (Orchestrator, tempfile::TempDir) {
+pub(crate) async fn orchestrator(complete: Arc<dyn Complete>) -> (Orchestrator, tempfile::TempDir) {
     use crate::orchestrator::OrchestratorBuilder;
     use cairn_core_base::db::DbState;
     use cairn_core_base::services::testing::TestServicesBuilder;
@@ -166,7 +162,7 @@ pub(crate) fn session_config(model: &str) -> SessionConfig {
     }
 }
 
-pub(crate) async fn record_turn<A>(
+pub(in crate::backends) async fn record_turn<A>(
     config: SessionConfig,
     replies: Vec<CompletionReply>,
     make_adapter: impl FnOnce(&Orchestrator) -> A,
