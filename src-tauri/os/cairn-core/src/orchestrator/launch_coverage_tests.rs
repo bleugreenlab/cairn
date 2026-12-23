@@ -2934,9 +2934,9 @@ struct SystemOneServer {
 impl Complete for SystemOneServer {
     fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
         let (family, url) = match call.wire {
-            CompletionWire::SystemOne(endpoint) | CompletionWire::Segments(endpoint) => {
-                (call.wire.family(), endpoint.url.clone())
-            }
+            CompletionWire::SystemOne(endpoint)
+            | CompletionWire::Segments(endpoint)
+            | CompletionWire::SegmentCheck(endpoint) => (call.wire.family(), endpoint.url.clone()),
             other => panic!("expected System One, got {}", other.family()),
         };
         let mut sent = self.sent.lock().unwrap();
@@ -2952,6 +2952,15 @@ impl Complete for SystemOneServer {
                 )
                 .unwrap(),
             ),
+            CompletionWire::SegmentCheck(_) => {
+                let ids = sent.last().unwrap().2["segments"].as_array().unwrap();
+                CompletionReply::SegmentCheck(
+                    serde_json::from_value(json!({
+                        "present": ids, "missing": [], "hits": ids.len(), "total": ids.len()
+                    }))
+                    .unwrap(),
+                )
+            }
             _ => CompletionReply::SystemOne(
                 serde_json::from_value(json!({
                     "model": INFERENCE_SERVED_NAME,
@@ -3012,7 +3021,12 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
     let sent = server.sent.lock().unwrap().clone();
     assert_eq!(
         sent.iter().map(|(family, ..)| *family).collect::<Vec<_>>(),
-        ["systemone-segments", "systemone", "systemone"],
+        [
+            "systemone-segments",
+            "systemone",
+            "systemone-segments-check",
+            "systemone"
+        ],
         "the segment is built once"
     );
     assert!(sent
@@ -3022,7 +3036,7 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
         sent[0].2,
         json!({"model": INFERENCE_SERVED_NAME, "content": "<main>hello</main>", "path": "index.html"})
     );
-    for (_, _, body) in &sent[1..] {
+    for (_, _, body) in [&sent[1], &sent[3]] {
         assert_eq!(body["model"], INFERENCE_SERVED_NAME);
         assert_eq!(
             body["state"],
@@ -3072,4 +3086,86 @@ async fn a_system_one_inference_decision_sends_segments_images_and_adapters() {
         sent[1].2["state"],
         json!({"segments": ["seg-2"], "text": "Did the layout break?", "frame": "frame/1"})
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shadow_decide_does_not_request_a_load_when_residency_is_lost() {
+    use cairn_core_base::storage::RowExt;
+
+    let mut orch = seeded_orchestrator().await;
+    let server = Arc::new(SystemOneServer::default());
+    orch.models_runtime = ModelRuntime {
+        complete: server.clone(),
+        ..orch.models_runtime.clone()
+    };
+    let project = "project-coverage";
+    assert!(orch
+        .resident_shadow_offer(project, INFERENCE_MODEL, "codec-a", "frame/1")
+        .is_none());
+    seed_inference_declaring(
+        &orch,
+        "\n    decideWire: systemone\n    decideSupportsSegments: true\n    decideSegmentCodecs: [codec-a]\n    decideSegmentFrames: [frame/1]\n    verbs: [complete, session, decide]",
+    )
+    .await;
+    let warm = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        super::inference_route::ready_blocking(
+            &warm,
+            INFERENCE_MODEL,
+            VerbKind::Decide,
+            "shadow test setup",
+            Some(Duration::from_secs(10)),
+            || false,
+            |_| {},
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(orch
+        .resident_shadow_offer(project, INFERENCE_MODEL, "unsupported", "frame/1")
+        .is_none());
+    let offer = orch
+        .resident_shadow_offer(project, INFERENCE_MODEL, "codec-a", "frame/1")
+        .expect("test setup makes the segment offer resident");
+    orch.db
+        .local
+        .execute(
+            "DELETE FROM inference_deployment_state WHERE deployment_id = 'coverage-deployment'",
+            (),
+        )
+        .await
+        .unwrap();
+    let count = || async {
+        orch.db
+            .local
+            .query_one("SELECT COUNT(*) FROM inference_requests", (), |row| {
+                row.i64(0)
+            })
+            .await
+            .unwrap()
+    };
+    let before = count().await;
+    let request = serde_json::from_value::<super::decide::DecideRequest>(json!({
+        "input": "Check this sealed change",
+        "questions": [{"name": "broken", "type": "predicate", "instructions": "Does it break?"}],
+        "segments": [{"content": "fn main() {}", "path": "src/main.rs"}],
+        "segmentCodec": "codec-a",
+        "segmentFrame": "frame/1"
+    }))
+    .unwrap();
+    let worker = orch.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        worker.decide_shadow_blocking(
+            project,
+            &offer,
+            &request,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(server.sent.lock().unwrap().is_empty());
+    assert_eq!(count().await, before, "lost residency never files a load");
 }

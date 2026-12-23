@@ -69,6 +69,7 @@ pub struct DecisionCall<'a> {
     pub adapter: Option<&'a str>,
     pub segment_ids: Option<&'a crate::decide::segments::SegmentIds>,
     pub deadline: Option<std::time::Instant>,
+    pub segment_stats: Option<&'a std::cell::Cell<crate::decide::segments::SegmentStats>>,
 }
 
 impl<'a> DecisionCall<'a> {
@@ -91,6 +92,7 @@ impl<'a> DecisionCall<'a> {
             images: &[],
             adapter: None,
             segment_ids: None,
+            segment_stats: None,
             deadline: None,
         }
     }

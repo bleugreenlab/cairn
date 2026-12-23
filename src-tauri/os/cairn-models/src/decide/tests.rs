@@ -1018,6 +1018,17 @@ fn built(id: &str) -> Result<CompletionReply, CompletionError> {
     ))
 }
 
+fn checked(present: &[&str], missing: &[&str]) -> Result<CompletionReply, CompletionError> {
+    Ok(CompletionReply::SegmentCheck(
+        crate::wire::systemone::segments::SegmentCheckReply {
+            present: present.iter().map(|id| id.to_string()).collect(),
+            missing: missing.iter().map(|id| id.to_string()).collect(),
+            hits: present.len() as u64,
+            total: (present.len() + missing.len()) as u64,
+        },
+    ))
+}
+
 fn answered(input_tokens: i64, cached: i64) -> Result<CompletionReply, CompletionError> {
     Ok(systemone_reply(json!({
         "answers": {"damaged": {"type": "noul", "noul": 0.9}},
@@ -1062,6 +1073,7 @@ fn segments_are_built_once_and_reused_by_id() {
         built("seg-a"),
         built("seg-b"),
         answered(500, 0),
+        checked(&["seg-a", "seg-b"], &[]),
         answered(500, 480),
     ]);
     for _ in 0..2 {
@@ -1083,6 +1095,7 @@ fn segments_are_built_once_and_reused_by_id() {
             "systemone-segments",
             "systemone-segments",
             "systemone",
+            "systemone-segments-check",
             "systemone"
         ]
     );
@@ -1091,7 +1104,11 @@ fn segments_are_built_once_and_reused_by_id() {
         requests[0].1,
         json!({"model": "m", "content": "fn a() {}", "path": "src/a.rs"})
     );
-    for (_, body) in &requests[2..] {
+    assert_eq!(
+        requests[3].1,
+        json!({"model": "m", "segments": ["seg-a", "seg-b"]})
+    );
+    for (_, body) in [&requests[2], &requests[4]] {
         assert_eq!(
             body["state"],
             json!({"segments": ["seg-a", "seg-b"], "text": "The package arrived broken."})
@@ -1101,6 +1118,51 @@ fn segments_are_built_once_and_reused_by_id() {
         assert_eq!(body["questions"]["damaged"]["adapter"], "severity-v1");
     }
     assert_eq!(ids.len(), 2);
+}
+
+#[test]
+fn restored_segment_ids_are_checked_without_uploading() {
+    let route = omlx_route();
+    let questions = [predicate("damaged")];
+    let segments = sources();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ids.json");
+    let initial = super::segments::SegmentIds::default();
+    let cold = Scripted::replying(vec![built("seg-a"), built("seg-b"), answered(1, 0)]);
+    let stats = std::cell::Cell::default();
+    let ask = |wire: &Scripted, ids: &super::segments::SegmentIds| {
+        decide(
+            wire,
+            DecisionCall {
+                segments: &segments,
+                segment_ids: Some(ids),
+                segment_stats: Some(&stats),
+                ..call(&route, &questions)
+            },
+        )
+    };
+    ask(&cold, &initial).unwrap();
+    assert_eq!(stats.take().built, 2);
+    initial.persist(&path).unwrap();
+
+    let restored = super::segments::SegmentIds::default();
+    restored.restore(&path);
+    let offline = Scripted::replying(vec![Err(CompletionError::Timeout)]);
+    assert!(ask(&offline, &restored).is_err());
+    assert_eq!(families(&offline), ["systemone-segments-check"]);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(stats.take().built, 0);
+
+    let malformed = Scripted::replying(vec![checked(&["seg-a"], &[])]);
+    assert!(ask(&malformed, &restored).is_err());
+    assert_eq!(families(&malformed), ["systemone-segments-check"]);
+    assert_eq!(restored.len(), 2);
+
+    let warm = Scripted::replying(vec![checked(&["seg-a", "seg-b"], &[]), answered(1, 0)]);
+    ask(&warm, &restored).unwrap();
+    assert_eq!(families(&warm), ["systemone-segments-check", "systemone"]);
+    assert_eq!(stats.get().checked_hits, 2);
+    assert_eq!(stats.get().built, 0);
 }
 
 #[test]
@@ -1145,16 +1207,20 @@ fn one_content_is_a_separate_segment_under_each_codec_and_frame() {
     }
     assert_eq!(ids.len(), formats.len());
 
-    let evicting = Scripted::replying(vec![evicted(&[]), built("seg-1b"), answered(1, 0)]);
+    let evicting = Scripted::replying(vec![
+        checked(&[], &["seg-1"]),
+        built("seg-1b"),
+        answered(1, 0),
+    ]);
     ask(&evicting, formats[1]);
     assert_eq!(evicting.requests()[1].1["codec"], "codec-a");
     for (index, id) in ["seg-0", "seg-1b", "seg-2", "seg-3"]
         .into_iter()
         .enumerate()
     {
-        let complete = Scripted::replying(vec![answered(1, 0)]);
+        let complete = Scripted::replying(vec![checked(&[id], &[]), answered(1, 0)]);
         ask(&complete, formats[index]);
-        assert_eq!(complete.requests()[0].1["state"]["segments"], json!([id]));
+        assert_eq!(complete.requests()[1].1["state"]["segments"], json!([id]));
     }
 }
 
@@ -1209,6 +1275,7 @@ fn an_evicted_segment_is_rebuilt_alone_and_the_decision_resent() {
         built("seg-a"),
         built("seg-b"),
         evicted(&["seg-b"]),
+        checked(&["seg-a"], &[]),
         built("seg-b2"),
         answered(500, 120),
     ]);
@@ -1226,14 +1293,15 @@ fn an_evicted_segment_is_rebuilt_alone_and_the_decision_resent() {
             "systemone-segments",
             "systemone-segments",
             "systemone",
+            "systemone-segments-check",
             "systemone-segments",
             "systemone"
         ]
     );
     let requests = complete.requests();
-    assert_eq!(requests[3].1["path"], "src/b.rs");
+    assert_eq!(requests[4].1["path"], "src/b.rs");
     assert_eq!(
-        requests[4].1["state"]["segments"],
+        requests[5].1["state"]["segments"],
         json!(["seg-a", "seg-b2"])
     );
     assert_eq!(decision.input_tokens(), Some(500));
@@ -1252,6 +1320,7 @@ fn repeated_evictions_fail_after_two_rebuilds() {
         built("seg-a"),
         built("seg-b"),
         evicted(&["seg-a"]),
+        checked(&["seg-b"], &[]),
         built("seg-a"),
         evicted(&["seg-a"]),
     ]);
@@ -1263,7 +1332,7 @@ fn repeated_evictions_fail_after_two_rebuilds() {
         },
     )
     .unwrap_err();
-    assert_eq!(complete.requests().len(), 8);
+    assert_eq!(complete.requests().len(), 9);
     assert_eq!(
         error.to_string(),
         "completion provider failed: Cairn inference evicted segments seg-a again after 2 rebuilds"
@@ -1356,6 +1425,7 @@ fn usage_reported_before_an_eviction_is_metered_with_the_answer() {
                 serde_json::from_value(json!({"input_tokens": 300, "cached_tokens": 200})).unwrap(),
             ),
         }),
+        checked(&["seg-a"], &[]),
         built("seg-b2"),
         answered(500, 120),
     ]);

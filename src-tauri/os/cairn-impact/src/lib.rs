@@ -4,6 +4,9 @@ mod history;
 mod manifests;
 mod preflight;
 mod query;
+mod shadow;
+
+pub use shadow::{shadow_context, shadow_unit, ShadowContext, ShadowSegment};
 
 pub use graph::ImpactGraph;
 pub use preflight::{preflight, Declaration, Finding, Preflight};

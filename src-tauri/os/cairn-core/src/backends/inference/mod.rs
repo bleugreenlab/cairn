@@ -323,6 +323,30 @@ fn attach_availability(models: &mut Vec<DiscoveredModel>, view: &crate::fleet::m
     });
 }
 
+pub(crate) fn resident_segment_decision_route(
+    orch: &Orchestrator,
+    offer: &SelectedOffer,
+    _admitted: &crate::backends::Admitted,
+    codec: Option<&str>,
+    frame: Option<&str>,
+) -> Result<Option<(DecisionRoute, String)>, String> {
+    let (Some(codec), Some(frame)) = (codec, frame) else {
+        return Ok(None);
+    };
+    if offer.provider != cairn_models::types::catalog::INFERENCE_BACKEND_KEY {
+        return Ok(None);
+    }
+    let route = run_db_blocking(|| {
+        inference_route::resident_segment_route(orch, &offer.model, codec, frame)
+    })?;
+    Ok(route.map(|route| {
+        (
+            adapter::decision_route(&route, offer.served.verb.decide()),
+            route.served_name,
+        )
+    }))
+}
+
 fn availability(
     view: &crate::fleet::models::ModelsView,
     model: &str,

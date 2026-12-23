@@ -1,6 +1,7 @@
 use cairn_config::project_source::ConfigRevision;
 use cairn_fleet::placement_state::clock_utc;
 mod durable;
+mod shadow;
 
 pub(super) async fn rearm_at_boot(orch: &Orchestrator) {
     durable::rearm(orch).await;
@@ -531,6 +532,9 @@ pub async fn run_write_checks_after_seal(
     tool_use_id: &str,
     target: WriteCheckTarget<'_>,
 ) -> Option<String> {
+    if let (Some(run), WriteCheckTarget::Sealed { branch, commit }) = (run_context, &target) {
+        shadow::start(orch, run, branch, commit);
+    }
     run_write_checks_after_seal_for_suite(orch, run_context, cwd, tool_use_id, target, None).await
 }
 

@@ -1272,6 +1272,7 @@ dependencies = [
  "hostname",
  "iana-time-zone",
  "ignore",
+ "instinct-ir-core",
  "json5",
  "jsonschema",
  "jsonwebtoken",
@@ -5362,8 +5363,8 @@ dependencies = [
 
 [[package]]
 name = "instinct-ir-bloom"
-version = "0.1.0"
-source = "git+https://github.com/bleugreen/instinct-ir?rev=268db266a8027e9792878f16121ebe4e53b5cc76#268db266a8027e9792878f16121ebe4e53b5cc76"
+version = "0.2.0"
+source = "git+https://github.com/bleugreen/instinct-ir?rev=978ba90616127693f45bcaee94238e86843eb309#978ba90616127693f45bcaee94238e86843eb309"
 dependencies = [
  "serde",
  "serde_json",
@@ -5371,8 +5372,8 @@ dependencies = [
 
 [[package]]
 name = "instinct-ir-core"
-version = "0.1.0"
-source = "git+https://github.com/bleugreen/instinct-ir?rev=268db266a8027e9792878f16121ebe4e53b5cc76#268db266a8027e9792878f16121ebe4e53b5cc76"
+version = "0.2.0"
+source = "git+https://github.com/bleugreen/instinct-ir?rev=978ba90616127693f45bcaee94238e86843eb309#978ba90616127693f45bcaee94238e86843eb309"
 dependencies = [
  "serde",
  "serde_json",
@@ -5381,8 +5382,8 @@ dependencies = [
 
 [[package]]
 name = "instinct-ir-extract"
-version = "0.1.0"
-source = "git+https://github.com/bleugreen/instinct-ir?rev=268db266a8027e9792878f16121ebe4e53b5cc76#268db266a8027e9792878f16121ebe4e53b5cc76"
+version = "0.2.0"
+source = "git+https://github.com/bleugreen/instinct-ir?rev=978ba90616127693f45bcaee94238e86843eb309#978ba90616127693f45bcaee94238e86843eb309"
 dependencies = [
  "instinct-ir-core",
  "regex",

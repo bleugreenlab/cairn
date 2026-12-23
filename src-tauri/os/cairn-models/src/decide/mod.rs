@@ -244,7 +244,13 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 let state = if call.segments.is_empty() {
                     call.input.into()
                 } else {
-                    let built = ensure_segments(complete, target, call.segments, ids, &timeout)?;
+                    let (built, stats) =
+                        ensure_segments(complete, target, call.segments, ids, &timeout)?;
+                    if let Some(output) = call.segment_stats {
+                        let mut total = output.get();
+                        total.add(stats);
+                        output.set(total);
+                    }
                     segment_state(&built, call.input, target.frame)
                 };
                 let mut body = systemone_body(call.model, state, &questions, &options);

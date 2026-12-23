@@ -423,6 +423,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     )
     .budget(1_024),
     evict("check_result_cache", Eviction::OldCheckCache).budget(1_400),
+    evict("instinct_shadow_predictions", Eviction::OldInstinctPredictions).budget(64),
     evict("check_result_observations", Eviction::OldCheckObservations).budget(256),
     evict("check_requests", Eviction::SettledCheckRequests).budget(64),
     evict("write_check_waves", Eviction::SettledCheckRequests).budget(32),
@@ -1105,6 +1106,7 @@ pub enum Eviction {
     ObjectGrantEvents,
     StaleBatchPayloads,
     ExpiredToolCalls,
+    OldInstinctPredictions,
     SearchReads,
     IdleJsCellState,
     FilingLookups,
@@ -1122,7 +1124,7 @@ pub enum Eviction {
 }
 
 impl Eviction {
-    pub const ALL: [Eviction; 30] = [
+    pub const ALL: [Eviction; 31] = [
         Eviction::WatchdogLifecycle,
         Eviction::DoneOutbox,
         Eviction::TerminalStreams,
@@ -1143,6 +1145,7 @@ impl Eviction {
         Eviction::OutboundCalls,
         Eviction::StaleBatchPayloads,
         Eviction::ExpiredToolCalls,
+        Eviction::OldInstinctPredictions,
         Eviction::FinishedRunQueueEntries,
         Eviction::GoneResolutionCleanups,
         Eviction::EndedPinMoves,
@@ -1177,6 +1180,7 @@ impl Eviction {
             Eviction::OutboundCalls => "outbound_calls",
             Eviction::StaleBatchPayloads => "stale_batch_payloads",
             Eviction::ExpiredToolCalls => "expired_tool_calls",
+            Eviction::OldInstinctPredictions => "old_instinct_predictions",
             Eviction::FinishedRunQueueEntries => "finished_run_queue_entries",
             Eviction::GoneResolutionCleanups => "gone_resolution_cleanups",
             Eviction::EndedPinMoves => "ended_pin_moves",
@@ -1218,6 +1222,7 @@ impl Eviction {
             Eviction::OutboundCalls => &["outbound_calls"],
             Eviction::StaleBatchPayloads => &["run_batch_payloads"],
             Eviction::ExpiredToolCalls => &["tool_calls"],
+            Eviction::OldInstinctPredictions => &["instinct_shadow_predictions"],
             Eviction::FinishedRunQueueEntries => &["run_queue"],
             Eviction::GoneResolutionCleanups => &["resolution_cleanups"],
             Eviction::EndedPinMoves => &["inference_pin_moves"],
@@ -1365,6 +1370,13 @@ impl Eviction {
                 "outbound_calls",
                 "SELECT id FROM outbound_calls WHERE created_at < ?1 ORDER BY created_at LIMIT ?2",
                 now - OUTBOUND_CALL_AGE_S,
+            )
+            .await?,
+            Eviction::OldInstinctPredictions => select_old_millisecond_rows(
+                db,
+                "instinct_shadow_predictions",
+                "SELECT rowid FROM instinct_shadow_predictions WHERE created_at < ?1 ORDER BY created_at LIMIT ?2",
+                now - 30 * DAY_S,
             )
             .await?,
             Eviction::ExpiredToolCalls => select_old_millisecond_rows(

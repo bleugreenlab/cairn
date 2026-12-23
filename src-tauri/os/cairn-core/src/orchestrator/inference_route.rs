@@ -236,6 +236,63 @@ fn deployment_serves(inventory: &Inventory, deployment: &DeploymentId, verb: Ver
         })
 }
 
+pub(crate) async fn resident_segment_route(
+    orch: &Orchestrator,
+    model: &str,
+    codec: &str,
+    frame: &str,
+) -> Result<Option<Route>, String> {
+    let inventory = served_inventory(orch).await?;
+    let view = models::view(orch).await?;
+    let Some(deployment) = view
+        .routes
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(model))
+        .and_then(|(_, verbs)| verbs.get(&VerbKind::Decide))
+    else {
+        return Ok(None);
+    };
+    let Some(pool) = view.pools.iter().find(|pool| {
+        pool.residents.iter().any(|resident| {
+            &resident.deployment == deployment
+                && matches!(resident.phase.as_ref(), Some(Phase::Healthy { .. }))
+        })
+    }) else {
+        return Ok(None);
+    };
+    let Some(profile) = inventory
+        .deployments
+        .get(deployment)
+        .and_then(|record| inventory.profiles.get(&record.profile))
+    else {
+        return Ok(None);
+    };
+    let capabilities = resolve_capabilities(profile, Some(&inventory));
+    if !capabilities.verbs.contains(&VerbKind::Decide)
+        || profile.decide_wire != Some(cairn_inference::profile::DecideWire::SystemOne)
+        || profile.decide_supports_segments != Some(true)
+        || !profile
+            .decide_segment_codecs
+            .iter()
+            .any(|item| item == codec)
+        || !profile
+            .decide_segment_frames
+            .iter()
+            .any(|item| item == frame)
+    {
+        return Ok(None);
+    }
+    route(
+        &inventory,
+        &orch.fleet.network(),
+        deployment,
+        &pool.key,
+        None,
+    )
+    .await
+    .map(Some)
+}
+
 pub(crate) async fn ask(
     orch: &Orchestrator,
     model: &str,

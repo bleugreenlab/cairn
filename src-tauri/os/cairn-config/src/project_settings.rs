@@ -451,9 +451,36 @@ pub fn validate_project_caches(caches: &ProjectCaches) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstinctShadowConfig {
+    #[serde(default)]
+    pub model: InstinctShadowModel,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub enum InstinctShadowModel {
+    #[default]
+    #[serde(rename = "bglab/instinct-c1-oQ4e")]
+    Oq4e,
+    #[serde(rename = "bglab/instinct-c1-oQ2.5e")]
+    Oq2_5e,
+}
+
+impl InstinctShadowModel {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Oq4e => "bglab/instinct-c1-oQ4e",
+            Self::Oq2_5e => "bglab/instinct-c1-oQ2.5e",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSettingsFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instinct_shadow: Option<InstinctShadowConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<crate::settings::SearchSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1197,6 +1224,7 @@ impl LandingMergeRule {
 
 impl ProjectSettingsFile {
     pub fn without_commands(mut self) -> Self {
+        self.instinct_shadow = None;
         self.setup_commands = None;
         self.terminal_commands = None;
         self.checks = None;
@@ -1239,6 +1267,8 @@ struct LegacyProjectSettingsFile {
     terminal_commands: Option<Vec<LegacyTerminalCommand>>,
     #[serde(default)]
     checks: Option<BTreeMap<String, serde_yaml::Value>>,
+    #[serde(default)]
+    instinct_shadow: Option<InstinctShadowConfig>,
     #[serde(default)]
     extra_inputs: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
@@ -1643,6 +1673,7 @@ fn parse_project_settings_under(
 
     let mut settings = ProjectSettingsFile {
         search: legacy.search,
+        instinct_shadow: legacy.instinct_shadow,
         setup_commands: legacy.setup_commands,
         caches: legacy.caches,
         terminal_commands: legacy.terminal_commands.map(|cmds| {
@@ -2774,6 +2805,27 @@ pub fn create_default_project_config(project_path: &Path) -> Result<(), String> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn instinct_shadow_is_opt_in_and_removed_without_trust() {
+        let parse = |yaml| super::parse_project_settings(yaml).unwrap().0;
+        assert!(parse("{}").instinct_shadow.is_none());
+        let enabled = parse("instinctShadow: {}");
+        assert_eq!(
+            enabled.instinct_shadow.unwrap().model.id(),
+            "bglab/instinct-c1-oQ4e"
+        );
+        assert!(enabled.without_commands().instinct_shadow.is_none());
+        assert_eq!(
+            parse("instinctShadow: { model: bglab/instinct-c1-oQ2.5e }")
+                .instinct_shadow
+                .unwrap()
+                .model
+                .id(),
+            "bglab/instinct-c1-oQ2.5e"
+        );
+        assert!(super::parse_project_settings("instinctShadow: { model: other }").is_err());
+    }
+
     use super::*;
     use tempfile::TempDir;
 

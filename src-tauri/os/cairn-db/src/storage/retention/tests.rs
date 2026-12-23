@@ -3248,6 +3248,10 @@ async fn seed_past_age(db: &LocalDb, eviction: Eviction) {
                 (days(91) * 1_000,),
             ).await.unwrap();
         }
+        Eviction::OldInstinctPredictions => {
+            seed_owners(db).await;
+            insert_shadow_prediction(db, "expired", days(31) * 1_000).await;
+        }
         Eviction::ExpiredToolCalls => {
             db.execute(
                 "INSERT INTO tool_calls (id, job_id, run_id, number, verb, payload_bytes, received_ms, expires_ms)
@@ -3441,6 +3445,55 @@ async fn run_observation_retention(db: &LocalDb) -> PassReport {
         &[Eviction::OldCheckObservations],
     )
     .await
+}
+
+async fn insert_shadow_prediction(db: &LocalDb, commit: &str, created_at: i64) {
+    db.execute(
+        "INSERT INTO instinct_shadow_predictions
+            (project_id, commit_sha, base_sha, tree_hash, branch, job_id, run_id, model_id,
+             segment_codec, segment_frame, calibrator_preset, operating_point, scoring_version,
+             latency_ms, units_json, status, created_at)
+         VALUES ('p', ?1, 'base', 't', 'branch', 'j', 'r', 'model', 'midloop_k322_v2',
+                 'frame/2.4', 'model', 'recall_95', 1, 1, '[]', 'scored', ?2)",
+        (commit.to_string(), created_at),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn instinct_shadow_predictions_join_checks_and_expire_at_thirty_days() {
+    let (_temp, db) = private_db().await;
+    seed_owners(&db).await;
+    insert_retention_observation(&db, "observed", "write", 1, "passed").await;
+    for (commit, days) in [("expired", 31), ("boundary", 30), ("c", 1)] {
+        insert_shadow_prediction(&db, commit, (OBS_NOW - days * DAY_S) * 1_000).await;
+    }
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT o.id FROM instinct_shadow_predictions p
+             JOIN check_result_observations o USING (project_id, commit_sha)",
+        )
+        .await,
+        ["observed"]
+    );
+    run_rules(
+        &db,
+        OBS_NOW,
+        UNBOUNDED,
+        &mut EvictorState::default(),
+        &[Eviction::OldInstinctPredictions],
+    )
+    .await;
+    assert_eq!(
+        ids(
+            &db,
+            "SELECT commit_sha FROM instinct_shadow_predictions ORDER BY commit_sha",
+        )
+        .await,
+        ["boundary", "c"]
+    );
 }
 
 #[tokio::test]

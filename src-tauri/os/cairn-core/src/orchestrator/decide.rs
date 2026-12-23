@@ -313,6 +313,8 @@ struct DecideAsk<'a> {
     adapter: Option<&'a str>,
     deadline: Option<Instant>,
     bucket: Option<&'a BucketAdapters>,
+    resident_only: bool,
+    segment_stats: Option<&'a std::cell::Cell<cairn_models::decide::segments::SegmentStats>>,
 }
 
 impl<'a> DecideAsk<'a> {
@@ -394,6 +396,82 @@ pub struct DecideOutcome {
 }
 
 impl Orchestrator {
+    pub(crate) fn resident_shadow_offer(
+        &self,
+        project_id: &str,
+        model: &str,
+        codec: &str,
+        frame: &str,
+    ) -> Option<SelectedOffer> {
+        use cairn_models::types::catalog::{ModelAvailability, INFERENCE_BACKEND_KEY};
+
+        let catalog = self
+            .catalog(&ModelScope {
+                project_id: Some(project_id.to_string()),
+            })
+            .ok()?;
+        let needs = DecideNeeds {
+            segments: true,
+            segment_codec: Some(codec),
+            segment_frame: Some(frame),
+            ..DecideNeeds::default()
+        };
+        catalog
+            .models()
+            .into_iter()
+            .flat_map(|entry| entry.offers)
+            .filter(|offer| offer.model == model && offer.provider == INFERENCE_BACKEND_KEY)
+            .filter(|offer| {
+                matches!(
+                    offer.availability_for(VerbKind::Decide),
+                    Some(ModelAvailability::Loaded { .. })
+                )
+            })
+            .filter_map(|offer| offer.selected(VerbKind::Decide))
+            .find(|offer| {
+                offer.served.wire == Wire::SystemOne && unsupported_by(offer, &needs).is_none()
+            })
+    }
+
+    pub(crate) fn decide_shadow_blocking(
+        &self,
+        project_id: &str,
+        offer: &SelectedOffer,
+        request: &DecideRequest,
+        deadline: Instant,
+    ) -> Result<(Decision, cairn_models::decide::segments::SegmentStats), DecisionFailure> {
+        let stats = std::cell::Cell::default();
+        let path = self.config_dir.join("instinct-segment-ids-v1.json");
+        self.decision_segment_ids.restore(&path);
+        self.decide_blocking(
+            Some(project_id),
+            OfferQuery {
+                requested: Some(&offer.model),
+                provider: Some(&offer.provider),
+                ..OfferQuery::new(VerbKind::Decide)
+            },
+            DecideAsk {
+                questions: &request.questions,
+                input: &request.input,
+                segments: &request.segments,
+                segment_codec: request.segment_codec.as_deref(),
+                segment_frame: request.segment_frame.as_deref(),
+                deadline: Some(deadline),
+                resident_only: true,
+                segment_stats: Some(&stats),
+                ..DecideAsk::default()
+            },
+            &request.requirements,
+            None,
+        )
+        .map(|(decision, _, _, _)| (decision, stats.get()))
+    }
+
+    pub(crate) fn persist_shadow_segment_ids(&self) {
+        let path = self.config_dir.join("instinct-segment-ids-v1.json");
+        let _ = self.decision_segment_ids.persist(&path);
+    }
+
     pub(crate) fn decision_offer(
         &self,
         project_id: Option<&str>,
@@ -408,6 +486,7 @@ impl Orchestrator {
             &question_needs(questions),
             requirements,
             None,
+            false,
         )
     }
     fn decision_offer_bounded(
@@ -418,6 +497,7 @@ impl Orchestrator {
         needs: &DecideNeeds,
         requirements: &Requirements,
         budget: Option<&DecisionBudget>,
+        resident_only: bool,
     ) -> Result<(SelectedOffer, Admitted), DecisionFailure> {
         let scope = ModelScope {
             project_id: project_id.map(str::to_string),
@@ -426,11 +506,17 @@ impl Orchestrator {
             let catalog = self.catalog(&scope).map_err(DecisionFailure::Failed)?;
             let offer =
                 select(&catalog, query, questions, needs).map_err(DecisionFailure::Unanswerable)?;
+            if resident_only && offer.served.wire != Wire::SystemOne {
+                return Err(DecisionFailure::Unanswerable(
+                    "no healthy resident SystemOne offer".into(),
+                ));
+            }
             let admitted = admit_route(self, &offer, requirements, project_id, VerbKind::Decide)
                 .map_err(DecisionFailure::Unanswerable)?;
-            if self
-                .confirm_offer(project_id, &offer, budget)
-                .map_err(DecisionFailure::Failed)?
+            if resident_only
+                || self
+                    .confirm_offer(project_id, &offer, budget)
+                    .map_err(DecisionFailure::Failed)?
             {
                 return Ok((offer, admitted));
             }
@@ -911,6 +997,8 @@ impl Orchestrator {
                 adapter: request.adapter.as_deref(),
                 deadline,
                 bucket,
+                resident_only: false,
+                segment_stats: None,
             },
             &request.requirements,
             budget,
@@ -962,10 +1050,22 @@ impl Orchestrator {
             &ask.needs(),
             requirements,
             budget,
+            ask.resident_only,
         )?;
-        let (route, sent) = self
-            .decision_route(project_id, &offer, &admitted)
-            .map_err(DecisionFailure::Failed)?;
+        let (route, sent) = if ask.resident_only {
+            crate::backends::inference::resident_segment_decision_route(
+                self,
+                &offer,
+                &admitted,
+                ask.segment_codec,
+                ask.segment_frame,
+            )
+            .map_err(DecisionFailure::Failed)?
+            .ok_or_else(|| DecisionFailure::Unanswerable("no healthy resident offer".into()))?
+        } else {
+            self.decision_route(project_id, &offer, &admitted)
+                .map_err(DecisionFailure::Failed)?
+        };
         let mut call_budget = budget.cloned();
         if let Some(budget) = call_budget.as_mut() {
             budget.zero_data_retention = admitted.zero_data_retention().map(|a| a.report.clone());
@@ -1020,6 +1120,7 @@ impl Orchestrator {
                     images: ask.images,
                     adapter: ask.adapter,
                     segment_ids: Some(self.decision_segment_ids.as_ref()),
+                    segment_stats: ask.segment_stats,
                     deadline: ask.deadline,
                     ..DecisionCall::new(&route, &sent, ask.input, ask.questions, DECISION_TIMEOUT)
                 },
