@@ -1378,7 +1378,9 @@ pub async fn sweep_unreported(orch: &Orchestrator) -> usize {
     use cairn_fleet::execution_lifetime::RequestReport;
     let mut settled = 0;
     for db in orch.db.all_dbs().await {
-        if let Ok(rows) = all_running(&db).await {
+        if let Ok(rows) = all_running(&db).await.inspect_err(|error| {
+            log::warn!("could not list live run batches to settle unreported ones: {error}")
+        }) {
             for batch in rows {
                 let id = batch.request_id.as_str();
                 if has_live_resolver(id) || batch_is_live(orch, id) {
@@ -1790,16 +1792,19 @@ pub(crate) async fn all_running(db: &LocalDb) -> Result<Vec<DetachedBatch>, Stri
     Ok(with_owner_homes(db, batches).await)
 }
 
-pub(crate) async fn all_running_unhomed(db: &LocalDb) -> Result<Vec<DetachedBatch>, String> {
-    db.query_all(
-        format!(
-            "SELECT {SELECT_COLUMNS} FROM run_batch_detached WHERE state IN ('parked','running')"
-        ),
-        (),
-        from_row,
+// WHY: Turso passes over a partial index whose key the query leaves unconstrained, so without the
+// name this walks every settled batch. The index holds only live rows, so walking it whole is cheap.
+fn all_running_sql() -> String {
+    format!(
+        "SELECT {SELECT_COLUMNS} FROM run_batch_detached INDEXED BY idx_run_batch_detached_running \
+         WHERE state IN ('parked','running')"
     )
-    .await
-    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn all_running_unhomed(db: &LocalDb) -> Result<Vec<DetachedBatch>, String> {
+    db.query_all(all_running_sql(), (), from_row)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 enum Finish<'a> {
@@ -2516,6 +2521,37 @@ pub mod testing {
 mod tests {
     pub use super::testing::*;
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn listing_live_batches_reads_only_the_live_index() {
+        let db = db_with_job().await;
+        for state in [
+            DetachedState::Parked,
+            DetachedState::Running,
+            DetachedState::Settled,
+            DetachedState::Lost,
+        ] {
+            let row = DetachedBatch {
+                request_id: state.as_str().into(),
+                ..batch(state, false, None)
+            };
+            insert(&db, &row).await.unwrap();
+        }
+        let mut listed: Vec<String> = all_running_unhomed(&db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|batch| batch.request_id)
+            .collect();
+        listed.sort();
+        assert_eq!(listed, ["parked", "running"]);
+
+        let plan = cairn_core_base::storage::query_plan(&db, &all_running_sql(), vec![]).await;
+        assert!(
+            plan.contains("run_batch_detached USING INDEX idx_run_batch_detached_running"),
+            "{plan}"
+        );
+    }
 
     #[test]
     fn a_handle_is_relative_only_beneath_a_home_with_batches() {

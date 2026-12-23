@@ -1240,7 +1240,9 @@ pub(crate) async fn judge_unheard(orch: &Orchestrator) {
                 }
             }
         }
-        if let Ok(rows) = detached::all_running(&db).await {
+        if let Ok(rows) = detached::all_running(&db).await.inspect_err(|error| {
+            log::warn!("could not list live run batches to judge unheard results: {error}")
+        }) {
             claimed.extend(
                 rows.into_iter()
                     .filter(|batch| !heard_here(orch, &batch.request_id))
