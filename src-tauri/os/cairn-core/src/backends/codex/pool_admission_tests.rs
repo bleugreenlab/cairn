@@ -539,7 +539,22 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
            VALUES ('run-cut', 'project-pool', 'job-pool', 'crashed', 'session-pool', 'runner_shutdown', 1, 1);
          INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, end_reason, created_at, started_at, ended_at, updated_at)
            VALUES ('turn-cut', 'session-pool', 'run-cut', 'job-pool', 0, 'interrupted', 'initial', 'host_restart', 1, 1, 1, 1);
-         UPDATE turns SET predecessor_id='turn-cut', start_reason='follow_up', started_at=NULL WHERE id='turn-pool';",
+         UPDATE turns SET predecessor_id='turn-cut', start_reason='follow_up', started_at=NULL WHERE id='turn-pool';
+         INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at, operator_author_provenance)
+           VALUES('queued-pool','job-pool','save my changes','queue',1,2,
+                  json_object('kind','operator','principal',json_object('kind','machine','device_id','fixture')));
+         INSERT INTO events(id, run_id, turn_id, sequence, event_type, data, timestamp, created_at)
+           VALUES('queued-pool-event','run-pool','turn-pool',2,'user',
+                  json_object('eventType','user','content','save my changes','queuedMessageId','queued-pool',
+                              'raw',json_object('continuation_queue_claim',json('true'))),2,2);
+         INSERT INTO suppressed_wakes(id, job_id, source_kind, source_ref, fact_kind, content, created_at, updated_at, delivered_at)
+           VALUES('notice-pool','job-pool','issue','cairn://p/pool/1','message','child finished its checks',
+                  unixepoch()-90000,unixepoch(),unixepoch());
+         INSERT INTO events(id, run_id, turn_id, sequence, event_type, data, timestamp, created_at)
+           VALUES('notice-pool-event','run-pool','turn-pool',3,'system:message',
+                  json_object('eventType','system:message','content','child finished its checks',
+                              'raw',json_object('continuation_queue_claim',json('true'),
+                                                'side_channel_notice_id','notice-pool')),2,2);",
     ).await.unwrap();
     orch.mark_startup_recovery_ready();
     crate::execution::jobs::promote_private_lane(&orch, "codex-session-process");
@@ -581,6 +596,18 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
         .as_deref()
         .is_some_and(|reason| reason.contains("Codex")));
     assert_eq!(scripted.servers_started(), 0);
+    assert!(orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT id FROM queued_messages WHERE id='queued-pool' AND delivered_at IS NULL
+             AND EXISTS (SELECT 1 FROM suppressed_wakes WHERE id='notice-pool' AND delivered_at IS NULL)
+             AND NOT EXISTS (SELECT 1 FROM events WHERE id IN ('queued-pool-event','notice-pool-event'))",
+            (),
+        )
+        .await
+        .unwrap()
+        .is_some());
 
     testing::installed_release(&CODEX, dir.path(), "exit 1");
     assert!(tool.installed().is_some());
@@ -616,6 +643,10 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
                 .as_deref()
                 == Some(new_key.as_str())
                 && opens(&scripted, 0).contains(&pair("thread/resume", "thread-s"))
+                && scripted
+                    .sent_to(0)
+                    .iter()
+                    .any(|request| request["method"] == "turn/start")
             {
                 break;
             }
@@ -625,6 +656,151 @@ async fn a_pooled_restart_resume_waits_for_the_managed_integration_update() {
     .await
     .expect("the held resume must start on a newly admitted Codex slot");
     assert_only_open(&scripted, "thread/resume", "thread-s");
+    let input = scripted
+        .sent_to(0)
+        .into_iter()
+        .filter(|request| request["method"] == "turn/start")
+        .map(|request| request["params"]["input"].to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(input.matches("save my changes").count(), 1);
+    assert_eq!(input.matches("child finished its checks").count(), 1);
+    let reached_turn = orch
+        .db
+        .local
+        .query_text(
+            "SELECT turn_id FROM events WHERE json_extract(data, '$.queuedMessageId')='queued-pool'",
+            (),
+        )
+        .await
+        .unwrap()
+        .expect("the replayed input has a carrying turn");
+    use crate::orchestrator::attention_push::{revert_turn_deliveries, TurnDelivery};
+    assert_eq!(
+        revert_turn_deliveries(&orch.db.local, &reached_turn, TurnDelivery::Unknown)
+            .await
+            .unwrap(),
+        0,
+    );
+    assert!(orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT id FROM queued_messages WHERE id='queued-pool' AND delivered_at IS NULL
+             UNION ALL
+             SELECT id FROM suppressed_wakes WHERE id='notice-pool' AND delivered_at IS NULL",
+            (),
+        )
+        .await
+        .unwrap()
+        .is_none());
+    let deliveries = orch
+        .db
+        .local
+        .query_all(
+            "SELECT e.event_type, t.state FROM events e JOIN turns t ON t.id=e.turn_id
+             WHERE json_extract(e.data, '$.queuedMessageId')='queued-pool'",
+            (),
+            |row| {
+                use cairn_db::storage::RowExt as _;
+                Ok((row.text(0)?, row.text(1)?))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(deliveries, [("user".to_string(), "running".to_string())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_codex_turn_with_a_lost_reply_does_not_replay_queued_input() {
+    let (orch, _, scripted) = pooled_fixture().await;
+    let db = &orch.db.local;
+    orch.run_bearers.mark_callback_socket_live();
+    let key = current_pool_key(&orch).await;
+    leased_launch(&orch, Some(&key)).await;
+    set_prepared_start(&orch, prepared_resume()).await;
+    db.execute_script(
+        r#"
+        UPDATE runtime_admission_requests SET state='queued', lease_generation=0 WHERE request_id='req-pool';
+        UPDATE prepared_ordinary_launches SET reason='follow_up', prompt='queued payload before disconnect'
+          WHERE request_id='req-pool';
+        UPDATE jobs SET model='gpt-5.4' WHERE id='job-pool';
+        UPDATE sessions SET backend_id='thread-s' WHERE id='session-pool';
+        UPDATE turns SET start_reason='follow_up', started_at=NULL WHERE id='turn-pool';
+        INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at, operator_author_provenance)
+          VALUES('disconnect-input','job-pool','queued payload before disconnect','queue',1,2,
+                 '{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}');
+        INSERT INTO events(id, run_id, turn_id, sequence, event_type, data, timestamp, created_at)
+          VALUES('disconnect-event','run-pool','turn-pool',1,'user',
+                 '{"queuedMessageId":"disconnect-input","raw":{"continuation_queue_claim":true}}',1,1);
+        "#,
+    )
+    .await
+    .unwrap();
+    scripted
+        .lose_turn_reply
+        .store(true, std::sync::atomic::Ordering::Release);
+    orch.mark_startup_recovery_ready();
+    crate::execution::jobs::promote_private_lane(&orch, "codex-session-process");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while admission_row(&orch).await.0 != "failed" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the launch fails after writing turn/start");
+    assert!(db
+        .query_opt_text(
+            "SELECT q.id FROM queued_messages q JOIN runs r ON r.job_id=q.job_id
+             WHERE q.id='disconnect-input' AND q.delivered_at IS NOT NULL
+               AND r.id='run-pool' AND r.started_at IS NOT NULL",
+            (),
+        )
+        .await
+        .unwrap()
+        .is_some());
+
+    let launcher = orch.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::execution::jobs::continue_job_impl(
+            crate::execution::jobs::WakeCause::Operator,
+            &launcher,
+            "job-pool",
+            Some(crate::execution::jobs::ResumeMessage::operator(
+                "continue after disconnect",
+            )),
+            None,
+            None,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let inputs = || {
+        (0..scripted.servers_started())
+            .flat_map(|ordinal| scripted.sent_to(ordinal))
+            .filter(|request| request["method"] == "turn/start")
+            .map(|request| request["params"]["input"].to_string())
+            .collect::<Vec<_>>()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !inputs()
+            .iter()
+            .any(|input| input.contains("continue after disconnect"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the successor starts a provider turn");
+    assert_eq!(
+        inputs()
+            .iter()
+            .map(|input| input.matches("queued payload before disconnect").count())
+            .sum::<usize>(),
+        1,
+    );
 }
 
 struct DriftingPoolHost {

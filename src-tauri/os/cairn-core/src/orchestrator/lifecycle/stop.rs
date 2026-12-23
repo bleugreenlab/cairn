@@ -1833,6 +1833,12 @@ async fn cancelled_turns_written(
 ) -> cairn_core_base::storage::DbResult<()> {
     use cairn_db::stored_status::notifications as stored;
     for turn_id in turn_ids {
+        crate::orchestrator::attention_push::revert_turn_deliveries_conn(
+            conn,
+            turn_id,
+            crate::orchestrator::attention_push::TurnDelivery::Unknown,
+        )
+        .await?;
         let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
     }
     Ok(())

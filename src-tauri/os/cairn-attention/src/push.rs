@@ -1155,20 +1155,43 @@ pub async fn revert_turn_deliveries_conn(
         turn_id,
     )
     .await?;
+    let mut restored = restored;
     let mut snapshots = Vec::new();
     {
         let mut rows = conn
             .query(
-                "SELECT id FROM events WHERE turn_id = ?1 AND event_type IN ('attention:briefing', 'attention:delivery')",
+                "SELECT id, CASE WHEN json_extract(data, '$.raw.continuation_queue_claim') = 1
+                                 THEN json_extract(data, '$.queuedMessageId') END,
+                            CASE WHEN event_type = 'system:message'
+                                      AND json_extract(data, '$.raw.continuation_queue_claim') = 1
+                                 THEN json_extract(data, '$.raw.side_channel_notice_id') END
+                   FROM events WHERE turn_id = ?1 AND (
+                       event_type IN ('attention:briefing', 'attention:delivery')
+                       OR json_extract(data, '$.raw.continuation_queue_claim') = 1
+                   )",
                 params![turn_id],
             )
             .await?;
         let mut ids = Vec::new();
         while let Some(row) = rows.next().await? {
-            ids.push(row.text(0)?);
+            ids.push((row.text(0)?, row.opt_text(1)?, row.opt_text(2)?));
         }
         drop(rows);
-        for id in ids {
+        for (id, queued_id, notice_id) in ids {
+            announce_reverted_event_conn(conn, &id).await?;
+            if let Some(notice_id) = notice_id {
+                restored += return_side_channel_claim_conn(conn, turn_id, &notice_id).await?;
+            }
+            if let Some(queued_id) = queued_id {
+                restored += conn
+                    .execute(
+                        "UPDATE queued_messages SET delivered_at = NULL
+                           WHERE id = ?1 AND delivered_at IS NOT NULL
+                             AND job_id = (SELECT job_id FROM turns WHERE id = ?2)",
+                        params![queued_id, turn_id],
+                    )
+                    .await? as usize;
+            }
             conn.execute(
                 "DELETE FROM operator_deliveries WHERE event_id = ?1 AND current_revision = 0",
                 params![id.as_str()],
@@ -1180,17 +1203,61 @@ pub async fn revert_turn_deliveries_conn(
             {
                 snapshots.push(snapshot);
             }
+            conn.execute("DELETE FROM events WHERE id = ?1", params![id.as_str()])
+                .await?;
         }
     }
-    conn.execute(
-        "DELETE FROM events WHERE turn_id = ?1 AND event_type IN ('attention:briefing', 'attention:delivery')",
-        params![turn_id],
-    )
-    .await?;
     for snapshot in snapshots {
         cairn_db::storage::skyline_watermarks::record_event_delete(conn, &snapshot).await?;
     }
     Ok(restored)
+}
+
+async fn announce_reverted_event_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    event_id: &str,
+) -> DbResult<()> {
+    let mut rows = conn
+        .query(
+            "SELECT e.run_id, e.session_id, r.issue_id, j.thread_id, r.job_id,
+                    COALESCE(r.project_id, j.project_id)
+             FROM events e JOIN runs r ON r.id = e.run_id
+             LEFT JOIN jobs j ON j.id = r.job_id WHERE e.id = ?1",
+            params![event_id],
+        )
+        .await?;
+    if let Some(row) = rows.next().await? {
+        let scope = cairn_db::changes::EventRunScope {
+            issue_id: row.opt_text(2)?,
+            thread_id: row.opt_text(3)?,
+            job_id: row.opt_text(4)?,
+            project_id: row.opt_text(5)?,
+        };
+        conn.db_change_on_commit(cairn_db::changes::event_db_change_scoped(
+            &row.text(0)?,
+            row.opt_text(1)?.as_deref(),
+            &scope,
+            "delete",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn return_side_channel_claim_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    turn_id: &str,
+    notice_id: &str,
+) -> DbResult<usize> {
+    conn.execute(
+        "UPDATE suppressed_wakes SET delivered_at = NULL, replay_pending = 1
+         WHERE id = ?1 AND delivered_at IS NOT NULL AND fact_kind = 'message'
+           AND subscription_id IS NULL
+           AND job_id = (SELECT job_id FROM turns WHERE id = ?2)",
+        params![notice_id, turn_id],
+    )
+    .await
+    .map(|changed| changed as usize)
+    .map_err(Into::into)
 }
 
 // WHY: a reverted row whose key already has a pending row is deleted, not
@@ -1271,7 +1338,7 @@ pub async fn return_withdrawn_delivery_conn(
     match revert_turn_deliveries_conn(conn, turn_id, TurnDelivery::Unknown).await {
         Ok(0) => {}
         Ok(restored) => log::info!(
-            "withdrawn launch {} returned {restored} push(es) from turn {turn_id} to the pending queue",
+            "withdrawn launch {} returned {restored} input(s) from turn {turn_id} to the pending queue",
             withdrawn.request_id
         ),
         Err(error) => log::warn!(
@@ -3345,18 +3412,58 @@ mod tests {
             .is_some()
     }
 
+    async fn add_claimed_queue_input(db: &LocalDb) {
+        db.execute_script(
+            r#"
+            INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at)
+              VALUES('queued-q','child-job','operator input','queue',1,2);
+            INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data, created_at)
+              VALUES('input-q','run-1','sess2','turn-q',3,1,'user',
+                     '{"queuedMessageId":"queued-q","raw":{"continuation_queue_claim":true}}',1);
+            "#,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn queue_input_is_pending(db: &LocalDb) -> bool {
+        db.query_opt_text(
+            "SELECT id FROM queued_messages WHERE id='queued-q' AND delivered_at IS NULL",
+            (),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    }
+
     #[tokio::test]
     async fn a_turn_that_never_reached_a_process_returns_its_delivery() {
         let db = migrated_db().await;
         seed(&db).await;
         let id = deliver_on_queued_turn(&db).await;
+        add_claimed_queue_input(&db).await;
+        let changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = changes.clone();
+        db.announcements()
+            .set_db_change(std::sync::Arc::new(move |payload| {
+                recorded.lock().unwrap().push(payload);
+            }));
 
         assert_eq!(
             revert_turn_deliveries(&db, "turn-q", TurnDelivery::Unknown)
                 .await
                 .unwrap(),
-            1
+            2
         );
+        assert!(queue_input_is_pending(&db).await);
+        assert!(!event_exists(&db, "input-q").await);
+        {
+            let changes = changes.lock().unwrap();
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0]["table"], "events");
+            assert_eq!(changes[0]["action"], "delete");
+            assert_eq!(changes[0]["sessionId"], "sess2");
+        }
 
         assert_eq!(delivered_event(&db, &id).await, None);
         assert_eq!(list_pending(&db, "watcher").await.unwrap().len(), 1);
@@ -3372,6 +3479,7 @@ mod tests {
         let db = migrated_db().await;
         seed(&db).await;
         let id = deliver_on_queued_turn(&db).await;
+        add_claimed_queue_input(&db).await;
         db.execute("UPDATE runs SET started_at=5 WHERE id='run-1'", ())
             .await
             .unwrap();
@@ -3386,6 +3494,8 @@ mod tests {
         assert_eq!(delivered_event(&db, &id).await.as_deref(), Some("brief-q"));
         assert!(list_pending(&db, "watcher").await.unwrap().is_empty());
         assert!(event_exists(&db, "brief-q").await);
+        assert!(!queue_input_is_pending(&db).await);
+        assert!(event_exists(&db, "input-q").await);
     }
 
     #[tokio::test]

@@ -166,15 +166,7 @@ fn resume_warm_race(
         drop(launch_guard);
         return Ok(false);
     };
-    if let Err(error) = delivered {
-        return_undelivered_attention(
-            orch,
-            &snapshot.run_id,
-            &snapshot.turn_id,
-            TurnDelivery::NeverSent,
-        );
-        return Err(error);
-    }
+    delivered?;
     let db = owning;
     let cold_run_id = snapshot.run_id.clone();
     run_db(async move {
@@ -1429,16 +1421,8 @@ fn start_leased_on(
     let turn_id = snapshot.turn_id.clone();
     let replay = snapshot.clone();
     let mut registration = None;
-    let mut delivery = TurnDelivery::Unknown;
     orch.start_attempts.open(&run_id);
-    let result = start_leased_inner(
-        orch,
-        &lease,
-        snapshot,
-        slot,
-        &mut registration,
-        &mut delivery,
-    );
+    let result = start_leased_inner(orch, &lease, snapshot, slot, &mut registration);
     let attempt = orch.start_attempts.take(&run_id);
     if let Err(error) = &result {
         let launch_lock = orch.job_launch_lock(&job_id);
@@ -1513,7 +1497,7 @@ fn start_leased_on(
             &job_id,
             &turn_id,
             error,
-            delivery,
+            TurnDelivery::Unknown,
             None,
             attempt.as_ref(),
         );
@@ -1611,7 +1595,11 @@ fn terminalize_failed_start(
     let launch_guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    return_undelivered_attention(orch, run_id, turn_id, delivery);
+    match attempt.map(|attempt| attempt.phase) {
+        Some(crate::backends::start_attempt::StartPhase::InputDelivery) => {}
+        Some(_) => return_undelivered_attention(orch, run_id, turn_id, TurnDelivery::NeverSent),
+        None => return_undelivered_attention(orch, run_id, turn_id, delivery),
+    }
     if orch
         .claimed_launch_run(job_id)
         .is_some_and(|claimed| claimed != run_id)
@@ -1733,7 +1721,6 @@ fn start_leased_inner(
     mut snapshot: cairn_core_base::storage::PreparedOrdinaryLaunch,
     slot: Option<crate::backends::codex::pool::SlotTicket>,
     registration: &mut Option<crate::agent_process::process::ProcessIdentity>,
-    delivery: &mut TurnDelivery,
 ) -> Result<bool, String> {
     let launch_lock = orch.job_launch_lock(&snapshot.job_id);
     let launch_guard = launch_lock
@@ -2101,7 +2088,6 @@ fn start_leased_inner(
                 owning.clone(),
                 &snapshot.turn_id,
             );
-            *delivery = TurnDelivery::NeverSent;
             let owner = super::start_prepared_turn_and_publish(
                 orch,
                 &snapshot.turn_id,
@@ -2111,7 +2097,6 @@ fn start_leased_inner(
                 })?,
             )?;
             pending_turn.adopted();
-            *delivery = TurnDelivery::Unknown;
             super::stale_plan::confirm_delivered(orch, &snapshot.turn_id, &snapshot.run_id);
             crate::orchestrator::lifecycle::notify_watchdog_successor_started(
                 owning,
@@ -3152,6 +3137,7 @@ mod tests {
             orch.start_attempts.delivering_input(&config.run_id);
             use cairn_models::interface::session::SessionControl as _;
             let mut control = super::super::lifecycle::testing::RefusingControl {
+                failed_send_author: None,
                 open_error: self.reason,
                 next_send_error: None,
                 delivered: Arc::default(),
@@ -3937,6 +3923,34 @@ mod tests {
             (),
         ).await.unwrap();
 
+        orch.db.local.execute_script(
+            r#"
+            UPDATE jobs SET model='opus', current_turn_id='t' WHERE id='j';
+            INSERT INTO runs(id, project_id, issue_id, job_id, session_id, status, start_mode, started_at, created_at, updated_at)
+              VALUES('prior','p','i','j','s','exited','fresh',1,1,1);
+            INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, started_at, created_at, updated_at)
+              VALUES('prior-turn','s','prior','j',0,'complete','initial',1,1,1);
+            UPDATE turns SET predecessor_id='prior-turn' WHERE id='t';
+            INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at, operator_author_provenance)
+              VALUES('stop-input','j','keep this queued input','queue',1,2,
+                     '{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}');
+            INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data, created_at)
+              VALUES('stop-event','cold','s','t',2,2,'user',
+                     '{"eventType":"user","content":"keep this queued input","queuedMessageId":"stop-input",
+                       "raw":{"continuation_queue_claim":true}}',2);
+            "#,
+        ).await.unwrap();
+        orch.db
+            .local
+            .write(|conn| {
+                Box::pin(async move {
+                    cairn_db::storage::skyline_watermarks::record_event_insert(conn, "stop-event")
+                        .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
         crate::orchestrator::lifecycle::stop_job(&orch, "j").unwrap();
 
         assert_eq!(request_state(&orch, "req").await.0, "cancelled");
@@ -3951,6 +3965,128 @@ mod tests {
         assert!(
             !crate::messages::delivery::head_turn_active_sync(&orch.db.local, "j"),
             "a stopped queued launch must not leave the job reading as mid-turn"
+        );
+
+        seed_builder_execution_snapshot(&orch).await;
+        let stdin: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let captured = stdin.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || {
+                Box::new(super::super::lifecycle::testing::RegisteringBackend(
+                    captured.clone(),
+                ))
+            },
+        );
+        super::super::lifecycle::continue_job_impl(
+            super::super::WakeCause::Operator,
+            &orch,
+            "j",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let input = String::from_utf8(stdin.lock().unwrap().clone()).unwrap();
+                if !input.is_empty() {
+                    assert_eq!(input.matches("keep this queued input").count(), 1);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the successor opens a provider turn");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_http_activation_returns_queued_input_for_one_successor_delivery() {
+        use crate::backends::http_loop_scripted::{chat_text, ScriptedComplete};
+        use crate::credentials::{ApiProvider, ProviderAuth};
+
+        let (mut orch, lease, mut snapshot) =
+            lifecycle_fixture("http-activation-replay.db").await;
+        let (complete, bodies) = ScriptedComplete::new(vec![chat_text("successor answer")]);
+        let mut runtime = orch.models_runtime().clone();
+        runtime.complete = Arc::new(complete);
+        orch.set_models_runtime_for_test(runtime);
+        orch.add_account(
+            ApiProvider::OpenRouter,
+            "Replay fixture".into(),
+            ProviderAuth::ApiKey { value: "sk-or-replay-fixture".into() },
+            None,
+        )
+        .unwrap();
+        seed_builder_execution_snapshot(&orch).await;
+        snapshot.model = "openrouter/auto".into();
+        orch.db.local.execute_script(
+            r#"
+            UPDATE jobs SET model='openrouter/auto', current_turn_id='t' WHERE id='j';
+            UPDATE sessions SET backend='openrouter' WHERE id='s';
+            UPDATE turns SET start_reason='follow_up' WHERE id='t';
+            INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at, operator_author_provenance)
+              VALUES('http-input','j','operator replay marker','queue',1,2,
+                     '{"kind":"operator","principal":{"kind":"machine","device_id":"fixture"}}');
+            UPDATE events SET data='{"eventType":"user","content":"operator replay marker","queuedMessageId":"http-input",
+                                     "raw":{"continuation_queue_claim":true}}' WHERE id='ev';
+            "#,
+        ).await.unwrap();
+        let push = brief(&orch, "cold", "t", "j").await;
+        exclusive_ddl(
+            &orch,
+            "CREATE TRIGGER refuse_http_activation BEFORE UPDATE ON runtime_admission_requests
+             WHEN OLD.request_id='req' AND OLD.state='starting' AND NEW.state='active'
+             BEGIN SELECT RAISE(ABORT, 'fixture refused HTTP activation'); END",
+        )
+        .await;
+        snapshot.prompt = "operator replay marker".into();
+
+        let launching = orch.clone();
+        let error = tokio::task::spawn_blocking(move || {
+            super::start_leased_for_test(&launching, lease, snapshot, None)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.contains("fixture refused HTTP activation"), "{error}");
+        assert!(bodies.lock().unwrap().is_empty());
+        assert!(delivery_returned(&orch, "j", "t").await);
+        assert_eq!(
+            text(&orch, "SELECT CASE WHEN delivered_at IS NULL THEN 'pending' ELSE 'delivered' END FROM queued_messages WHERE id='http-input'").await,
+            "pending"
+        );
+
+        orch.mark_startup_recovery_ready();
+        let launching = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            super::super::lifecycle::continue_job_impl(
+                super::super::WakeCause::Operator, &launching, "j", None, None, None,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let successor = text(&orch, "SELECT current_turn_id FROM jobs WHERE id='j'").await;
+        assert_ne!(successor, "t");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while bodies.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the successor reaches the HTTP completion boundary");
+        let requests = serde_json::to_string(&*bodies.lock().unwrap()).unwrap();
+        assert_eq!(requests.matches("operator replay marker").count(), 1);
+        assert_eq!(requests.matches("cairn://p/P/1").count(), 1);
+        assert_eq!(
+            orch.db.local.query_opt_text(
+                "SELECT e.turn_id FROM attention_pushes p JOIN events e ON e.id=p.delivered_event_id
+                 WHERE p.id=?1 AND e.event_type='attention:briefing'",
+                (push,),
+            ).await.unwrap(),
+            Some(successor)
         );
     }
 
@@ -4057,8 +4193,36 @@ mod tests {
             .unwrap();
         queue_launch(&orch, &snapshot, 2, "crashed").await;
         brief(&orch, "r2", "t2", "j2").await;
+        let db = &orch.db.local;
+        db.execute_script(
+            r#"
+            INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at)
+              VALUES('withdrawn-input','j2','resume with this','queue',1,2);
+            INSERT INTO events(id, run_id, turn_id, sequence, timestamp, event_type, data, created_at)
+              VALUES('withdrawn-event','r2','t2',3,2,'user',
+                     '{"queuedMessageId":"withdrawn-input","raw":{"continuation_queue_claim":true}}',2);
+            "#,
+        )
+        .await
+        .unwrap();
 
         super::recover_on_startup(&orch).await;
+
+        assert_eq!(
+            db.query_opt_text(
+                "SELECT content FROM queued_messages WHERE id='withdrawn-input' AND delivered_at IS NULL",
+                (),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some("resume with this"),
+        );
+        assert!(db
+            .query_opt_text("SELECT id FROM events WHERE id='withdrawn-event'", ())
+            .await
+            .unwrap()
+            .is_none());
 
         assert_eq!(
             request_state(&orch, "req2").await,
@@ -4120,10 +4284,20 @@ mod tests {
             .await;
             orch.db.local.execute("INSERT INTO runs(id,project_id,issue_id,job_id,session_id,status,started_at,created_at,updated_at) VALUES('warm','p','i','j','s','live',1,1,1)", ()).await.unwrap();
             brief(&orch, "cold", "t", "j").await;
+            orch.db.local.execute_script(
+                r#"
+                INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at)
+                  VALUES('warm-input','j','queued hello','queue',1,2);
+                INSERT INTO events(id, run_id, turn_id, sequence, timestamp, event_type, data, created_at)
+                  VALUES('warm-input-event','cold','t',3,2,'user',
+                         '{"queuedMessageId":"warm-input","raw":{"continuation_queue_claim":true}}',2);
+                "#,
+            ).await.unwrap();
             let delivered = Arc::new(Mutex::new(Vec::new()));
             let receipt_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let stdin = Arc::new(Mutex::new(has_control.then(|| {
                 Box::new(RefusingControl {
+                    failed_send_author: None,
                     open_error: "unexpected queued cold open",
                     next_send_error: refused.then_some(reason),
                     delivered: delivered.clone(),
@@ -4166,7 +4340,14 @@ mod tests {
                 continue;
             }
             let error = result.expect_err("the warm process did not take the prompt");
-            assert!(delivery_returned(&orch, "j", "t").await);
+            assert_eq!(delivery_returned(&orch, "j", "t").await, !has_control);
+            assert_eq!(
+                orch.db.local.query_opt_text(
+                    "SELECT id FROM queued_messages WHERE id='warm-input' AND delivered_at IS NULL",
+                    (),
+                ).await.unwrap().is_some(),
+                !has_control,
+            );
             assert_eq!(started(&receipt_reads), 0);
             assert_eq!(
                 orch.process_state.get_occupancy("warm"),
@@ -4220,7 +4401,10 @@ mod tests {
                 orch.process_state.capture_process_identity("warm"),
                 Some(identity)
             );
-            assert!(delivered.lock().unwrap()[0].contains("queued retry"));
+            let inputs = delivered.lock().unwrap();
+            assert!(inputs[0].contains("queued hello"));
+            assert!(inputs[1].contains("queued retry"));
+            assert!(!inputs[1].contains("queued hello"));
             assert_eq!(started(&receipt_reads), 1);
         }
     }
@@ -4868,14 +5052,12 @@ mod tests {
                 .unwrap();
         assert_eq!(reloaded.resume_json.as_deref(), Some(input.as_str()));
         let mut registration = None;
-        let mut delivery = crate::orchestrator::attention_push::TurnDelivery::Unknown;
         let error = super::start_leased_inner(
             &orch,
             &super::OrdinaryLease::Private(request),
             reloaded,
             None,
             &mut registration,
-            &mut delivery,
         )
         .unwrap_err();
         assert!(error.contains("no longer available"), "{error}");
@@ -4931,17 +5113,35 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        let mut registration = None;
-        let mut delivery = crate::orchestrator::attention_push::TurnDelivery::Unknown;
-        let error = super::start_leased_inner(
-            &orch,
-            &super::OrdinaryLease::Private(request),
-            prepared,
-            None,
-            &mut registration,
-            &mut delivery,
-        )
-        .unwrap_err();
+        orch.db
+            .local
+            .execute_script(
+                r#"
+                INSERT INTO queued_messages(id, job_id, content, delivery, created_at, delivered_at)
+                  VALUES('supply-input','j','retain across supply hold','queue',1,2);
+                INSERT INTO events(id, run_id, session_id, turn_id, sequence, timestamp, event_type, data, created_at)
+                  VALUES('supply-event','cold','s','t',2,2,'user',
+                         '{"queuedMessageId":"supply-input","raw":{"continuation_queue_claim":true}}',2);
+                "#,
+            )
+            .await
+            .unwrap();
+        orch.db
+            .local
+            .write(|conn| {
+                Box::pin(async move {
+                    cairn_db::storage::skyline_watermarks::record_event_insert(
+                        conn,
+                        "supply-event",
+                    )
+                    .await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+        let error = super::start_leased(&orch, super::OrdinaryLease::Private(request), prepared)
+            .unwrap_err();
         assert!(error.contains("no longer available"), "{error}");
         assert_ne!(orch.process_state.has_process("cold"), Some(true));
         assert!(
@@ -5056,14 +5256,12 @@ mod tests {
                 .unwrap();
         assert_eq!(prepared.provider_account_id, None);
         let mut registration = None;
-        let mut delivery = crate::orchestrator::attention_push::TurnDelivery::Unknown;
         let error = super::start_leased_inner(
             &orch,
             &super::OrdinaryLease::Private(request),
             prepared,
             None,
             &mut registration,
-            &mut delivery,
         )
         .unwrap_err();
         assert_eq!(error, cure);
@@ -5120,7 +5318,50 @@ mod tests {
         )
         .await;
         assert_eq!(held.kind, crate::orchestrator::wakes::HoldKind::Resume);
+        assert!(orch
+            .db
+            .local
+            .query_opt_text(
+                "SELECT id FROM queued_messages WHERE id='supply-input' AND delivered_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM events WHERE id='supply-event')",
+                (),
+            )
+            .await
+            .unwrap()
+            .is_some());
+        orch.db.local.execute_script(
+            "UPDATE jobs SET model='opus' WHERE id='j';
+             INSERT INTO runs(id, project_id, issue_id, job_id, session_id, status, start_mode, started_at, created_at, updated_at)
+               VALUES('prior','p','i','j','s','exited','fresh',1,1,1);
+             INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, started_at, created_at, updated_at)
+               VALUES('prior-turn','s','prior','j',0,'complete','initial',1,1,1);
+             UPDATE turns SET predecessor_id='prior-turn' WHERE id='t';",
+        ).await.unwrap();
+        orch.run_bearers.mark_callback_socket_live();
+        seed_builder_execution_snapshot(&orch).await;
+        let stdin: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let captured = stdin.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || {
+                Box::new(super::super::lifecycle::testing::RegisteringBackend(
+                    captured.clone(),
+                ))
+            },
+        );
         assert_held_until_an_account_is_added(&orch, &held).await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let input = String::from_utf8(stdin.lock().unwrap().clone()).unwrap();
+                if !input.is_empty() {
+                    assert_eq!(input.matches("retain across supply hold").count(), 1);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the supply release opens a provider turn");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9426,6 +9667,122 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn continue_starts_a_gated_initial_recipe_launch_on_its_selected_model() {
+        use super::super::node_selection::tests::{serve_claude_and_codex, two_makers};
+        use crate::orchestrator::wakes::{self, HoldKind, SupplyRefusal};
+        use cairn_models::managed::{codex::CODEX, testing::installed_release};
+
+        let token = codex_subscription(Some("chatgpt-pool"));
+        let mut orch = codex_route_fixture("codex-gated-initial.db", &token).await;
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = orch.models_runtime().clone();
+        runtime.managed.codex = Arc::new(installed_release(&CODEX, root.path(), "exit 0"));
+        orch.set_models_runtime_for_test(runtime);
+        serve_claude_and_codex(&orch, two_makers());
+        seed_builder_execution_snapshot(&orch).await;
+        let db = orch.db.local.clone();
+        db.execute_script(
+            "UPDATE executions SET snapshot=json_set(snapshot,
+                '$.recipe.nodes[0].agentConfig',
+                json_object('agentConfigId','builder','models',json_array('codex/gpt-5.6-sol')),
+                '$.agents.builder',
+                json_object('id','builder','name','Builder','description','','prompt','Run the recipe',
+                    'tools',json_array(),'models',json_array('codex/gpt-5.6-sol'))) WHERE id='e';
+             UPDATE jobs SET agent_config_id='builder', current_turn_id='t' WHERE id='j';
+             UPDATE turns SET start_reason='initial' WHERE id='t';",
+        )
+        .await
+        .unwrap();
+
+        let selecting = orch.clone();
+        let selection_db = db.clone();
+        let job = super::super::load_job(db.clone(), "j".into(), "test job")
+            .await
+            .unwrap();
+        let selection = tokio::task::spawn_blocking(move || {
+            use super::super::node_selection::{select_job_model, store_job_model_selection};
+            select_job_model(&selecting, &selection_db, &job).unwrap();
+            let mut selection = selecting.job_selection("j").unwrap().unwrap();
+            assert_eq!(selection.chosen.backend, "codex");
+            selection.extras.reasoning_effort = Some("high".into());
+            store_job_model_selection(&selection_db, "j", &selection).unwrap();
+            selection
+        })
+        .await
+        .unwrap();
+
+        let reason = "Codex pool placement kept changing before launch";
+        let held = wakes::arm_operator_supply_hold(
+            &db,
+            SupplyRefusal {
+                job_id: "j".into(),
+                kind: HoldKind::Launch,
+                backend: "codex".into(),
+                run_id: Some("cold".into()),
+                turn_id: Some("t".into()),
+                refusal: cairn_models::supply::CapacityRefusal {
+                    subject: "codex/gpt-5.6-sol".into(),
+                    reason: reason.into(),
+                    retry_at: None,
+                    retry_account: None,
+                },
+                now: orch.services.clock.now(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!held.releasable());
+        assert!(wakes::settle_supply_held_start(&orch, &db, "j", reason)
+            .await
+            .unwrap());
+
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = starts.clone();
+        let _backend = crate::orchestrator::session::install_orchestrator_test_session_backend(
+            &orch,
+            move || Box::new(CountingBackend(counted.clone())),
+        );
+        orch.run_bearers.mark_callback_socket_live();
+        set_ceiling(&orch, 1);
+        let continuing = orch.clone();
+        let run = tokio::task::spawn_blocking(move || {
+            super::super::continue_job_impl(
+                super::super::WakeCause::Operator,
+                &continuing,
+                "j",
+                None,
+                None,
+                None,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            db.query_opt(
+                "SELECT model, json_extract(runtime_capability_json, '$.provider'),
+                        json_extract(agent_config_json, '$.extras.reasoningEffort')
+                   FROM prepared_ordinary_launches WHERE run_id=?1",
+                (run.id.clone(),),
+                |row| Ok((row.text(0)?, row.text(1)?, row.opt_text(2)?)),
+            )
+            .await
+            .unwrap(),
+            Some(("gpt-5.6-sol".into(), "codex".into(), Some("high".into())))
+        );
+        let reading = orch.clone();
+        let retained = tokio::task::spawn_blocking(move || reading.node_selection("e", "builder"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained, Some(selection));
+        orch.mark_startup_recovery_ready();
+        promote_until_started(&orch, &run.id).await;
+        assert_eq!(started(&starts), 1);
+    }
+
     async fn codex_resume_fixture(name: &str) -> (Orchestrator, String) {
         let token = codex_subscription(Some("chatgpt-pool"));
         let mut orch = codex_route_fixture(name, &token).await;
@@ -9455,6 +9812,140 @@ mod tests {
             Some(key.as_str())
         );
         (orch, key)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_lease_returns_do_not_spend_the_pool_replacement_budget() {
+        use cairn_core_base::storage::{
+            continue_prepared_pool_launch,
+            host_network::{
+                begin_host_network_episode, end_host_network_episode, return_lease_for_host_network,
+            },
+            park_prepared_ordinary_launch, reap_expired_admissions, requeue_orphaned_admissions,
+            transition_admission,
+        };
+
+        let (orch, key) = codex_resume_fixture("codex-returned-lease.db").await;
+        let db = &orch.db.local;
+        for returned_by in ["queue", "restart", "expiry", "offline", "park"] {
+            let (lease, _, slot) = lease_cold_with_slot(&orch).await;
+            let slot = slot.expect("each lease reserves a fresh slot");
+            assert_eq!(
+                recorded_route(&orch).await.claim_key,
+                Some(slot.concrete_key())
+            );
+            drop(slot);
+            match returned_by {
+                "queue" => assert!(transition_admission(
+                    db,
+                    &lease.request_id,
+                    lease.lease_owner.as_deref().unwrap(),
+                    lease.lease_generation,
+                    "leased",
+                    "queued",
+                    10,
+                )
+                .await
+                .unwrap()),
+                "restart" => assert_eq!(
+                    requeue_orphaned_admissions(db, &lease.workspace_key, None, 10)
+                        .await
+                        .unwrap(),
+                    1
+                ),
+                "expiry" => assert_eq!(
+                    reap_expired_admissions(db, lease.lease_expires_at.unwrap() + 1)
+                        .await
+                        .unwrap(),
+                    1
+                ),
+                "offline" => {
+                    begin_host_network_episode(db, "offline", "test-host", 10, "test")
+                        .await
+                        .unwrap();
+                    assert!(return_lease_for_host_network(
+                        db,
+                        &lease.request_id,
+                        lease.lease_owner.as_deref().unwrap(),
+                        lease.lease_generation,
+                        "offline",
+                        10,
+                    )
+                    .await
+                    .unwrap());
+                    assert!(end_host_network_episode(db, "offline", 11, "test")
+                        .await
+                        .unwrap());
+                }
+                "park" => {
+                    assert!(park_prepared_ordinary_launch(
+                        db,
+                        &lease.request_id,
+                        lease.lease_generation,
+                        "pool_drift",
+                        "test",
+                        10,
+                    )
+                    .await
+                    .unwrap());
+                    assert!(
+                        continue_prepared_pool_launch(db, &lease.workspace_key, "cold")
+                            .await
+                            .unwrap()
+                            .is_some()
+                    );
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                recorded_route(&orch).await.claim_key.as_deref(),
+                Some(key.as_str())
+            );
+        }
+        let (lease, snapshot, slot) = lease_cold_with_slot(&orch).await;
+        let placement = crate::backends::OrdinaryPlacement {
+            server_instance_key: Some(key.clone()),
+            pool_ineligible_reason: None,
+        };
+        assert!(!super::admission_drifted(&lease, slot.as_ref(), &placement));
+        assert_eq!(snapshot.runtime_capability.pool_replacements, 0);
+
+        let identity = key
+            .rsplit_once("@codex-")
+            .map_or(key.as_str(), |(id, _)| id);
+        let changed = crate::backends::OrdinaryPlacement {
+            server_instance_key: Some(crate::backends::codex::pool::versioned_key(
+                identity,
+                Some("999.0.0"),
+            )),
+            pool_ineligible_reason: None,
+        };
+        assert!(super::admission_drifted(&lease, slot.as_ref(), &changed));
+        drop(slot);
+        let request_id = lease.request_id.clone();
+        let starting = orch.clone();
+        assert_eq!(
+            tokio::task::spawn_blocking(move || {
+                let lock = starting.job_launch_lock("j");
+                super::readmit(
+                    &starting,
+                    &starting.db.local,
+                    &lease,
+                    &snapshot,
+                    "codex",
+                    changed,
+                    lock.lock().unwrap(),
+                )
+            })
+            .await
+            .unwrap(),
+            Ok(false)
+        );
+        let next = cairn_core_base::storage::get_prepared_ordinary_launch(db, &request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.runtime_capability.pool_replacements, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9506,6 +9997,18 @@ mod tests {
         assert_eq!(after.enqueue_seq, before.enqueue_seq);
         assert_eq!(after.claim_key, Some(key));
         assert!(no_supply_hold(&orch).await);
+        let replacements = orch
+            .db
+            .local
+            .query_one(
+                "SELECT json_extract(runtime_capability_json, '$.pool_replacements')
+                   FROM prepared_ordinary_launches WHERE run_id='cold'",
+                (),
+                |row| row.i64(0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replacements, 1);
         drop(other);
     }
 

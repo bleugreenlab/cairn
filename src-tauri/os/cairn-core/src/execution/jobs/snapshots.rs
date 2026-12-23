@@ -116,13 +116,17 @@ pub(crate) fn store_queued_event_with_turn(
     now: i32,
     turn_id: Option<&str>,
 ) -> Result<String, String> {
+    let mut event = queued_transcript_event(session_id, message);
+    if let Some(raw) = event.raw.as_mut().filter(|_| turn_id.is_some()) {
+        raw["continuation_queue_claim"] = serde_json::json!(true);
+    }
     store_transcript_event_with_turn(
         orch,
         run_id,
         session_id,
         now,
         turn_id,
-        queued_transcript_event(session_id, message),
+        event,
         Carries::Nothing,
     )
 }

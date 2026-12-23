@@ -477,6 +477,29 @@ async fn write_claim_server(
     Ok(())
 }
 
+pub(super) async fn unpin_returned_claims(
+    conn: &crate::storage::TrackedConnection,
+    mut rows: super::local_db::TrackedRows,
+) -> DbResult<u64> {
+    let mut returned = Vec::new();
+    while let Some(row) = rows.next().await? {
+        returned.push((row.text(0)?, row.text(1)?));
+    }
+    drop(rows);
+    for (request_id, claim_json) in &returned {
+        let claim: RuntimeResourceClaim = decode_json(claim_json, "runtime resource claim")?;
+        if let Some((pool, _)) = claim
+            .server_instance_key
+            .as_deref()
+            .filter(|key| key.starts_with("codex:"))
+            .and_then(|key| key.split_once('#'))
+        {
+            write_claim_server(conn, request_id, pool).await?;
+        }
+    }
+    Ok(returned.len() as u64)
+}
+
 pub async fn pin_leased_claim(
     db: &LocalDb,
     request_id: &str,
@@ -596,13 +619,14 @@ pub async fn park_prepared_ordinary_launch(
     let changed = db.write(move |conn| {
         let (request_id, gate, reason) = (request_id.clone(), gate.clone(), reason.clone());
         Box::pin(async move {
-            let changed = conn.execute(
+            let rows = conn.query(
                 "UPDATE runtime_admission_requests
                     SET state='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?3
-                  WHERE request_id=?1 AND lease_generation=?2 AND state IN ('leased','starting')",
+                  WHERE request_id=?1 AND lease_generation=?2 AND state IN ('leased','starting')
+                  RETURNING request_id,claim_json",
                 params![request_id.clone(), generation, now],
             ).await?;
-            if changed != 1 {
+            if unpin_returned_claims(conn, rows).await? != 1 {
                 return Ok(false);
             }
             conn.execute(
@@ -777,22 +801,25 @@ pub async fn requeue_orphaned_admissions(
 ) -> DbResult<u64> {
     let workspace = workspace.to_string();
     let current_owner = current_owner.map(str::to_string);
-    let changed = db.write(move |conn| {
-        let workspace = workspace.clone();
-        let current_owner = current_owner.clone();
-        Box::pin(async move {
-            Ok(match current_owner {
-                Some(owner) => conn.execute(
-                    "UPDATE runtime_admission_requests SET state='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?2 WHERE workspace_key=?1 AND state IN ('leased','starting','active') AND (lease_owner IS NULL OR lease_owner<>?3)",
-                    params![workspace, now, owner],
-                ).await?,
-                None => conn.execute(
-                    "UPDATE runtime_admission_requests SET state='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?2 WHERE workspace_key=?1 AND state IN ('leased','starting','active')",
-                    params![workspace, now],
-                ).await?,
+    let changed = db
+        .write(move |conn| {
+            let workspace = workspace.clone();
+            let current_owner = current_owner.clone();
+            Box::pin(async move {
+                let rows = conn
+                    .query(
+                        "UPDATE runtime_admission_requests
+                    SET state='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?2
+                  WHERE workspace_key=?1 AND state IN ('leased','starting','active')
+                    AND (?3 IS NULL OR lease_owner IS NULL OR lease_owner<>?3)
+                  RETURNING request_id,claim_json",
+                        params![workspace, now, current_owner],
+                    )
+                    .await?;
+                unpin_returned_claims(conn, rows).await
             })
         })
-    }).await?;
+        .await?;
     if changed > 0 {
         db.provider_admission_changed();
     }
@@ -2440,7 +2467,17 @@ pub async fn transition_admission(
         let (request_id, owner, from, to) =
             (request_id.clone(), owner.clone(), from.clone(), to.clone());
         Box::pin(async move {
-            Ok(conn.execute("UPDATE runtime_admission_requests SET state=?5,updated_at=?6 WHERE request_id=?1 AND lease_owner=?2 AND lease_generation=?3 AND state=?4", params![request_id,owner,generation,from,to,now]).await?)
+            let sql = "UPDATE runtime_admission_requests SET state=?5,updated_at=?6
+                         WHERE request_id=?1 AND lease_owner=?2 AND lease_generation=?3 AND state=?4";
+            if to == "queued" {
+                let rows = conn.query(
+                    &format!("{sql} RETURNING request_id,claim_json"),
+                    params![request_id,owner,generation,from,to,now],
+                ).await?;
+                unpin_returned_claims(conn, rows).await
+            } else {
+                Ok(conn.execute(sql, params![request_id,owner,generation,from,to,now]).await?)
+            }
         })
     }).await?;
     if changed > 0 {
@@ -2547,9 +2584,22 @@ pub async fn finish_admission_by_launch_key(
 }
 
 pub async fn reap_expired_admissions(db: &LocalDb, now: i64) -> DbResult<u64> {
-    let changed = db.write(move |conn| Box::pin(async move {
-        Ok(conn.execute("UPDATE runtime_admission_requests SET state='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?1 WHERE state IN ('leased','starting','active') AND lease_expires_at < ?1", (now,)).await?)
-    })).await?;
+    let changed = db
+        .write(move |conn| {
+            Box::pin(async move {
+                let rows = conn
+                    .query(
+                        "UPDATE runtime_admission_requests
+                SET state='queued',lease_owner=NULL,lease_expires_at=NULL,updated_at=?1
+              WHERE state IN ('leased','starting','active') AND lease_expires_at < ?1
+              RETURNING request_id,claim_json",
+                        (now,),
+                    )
+                    .await?;
+                unpin_returned_claims(conn, rows).await
+            })
+        })
+        .await?;
     if changed > 0 {
         db.provider_admission_changed();
     }

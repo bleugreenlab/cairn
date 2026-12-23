@@ -36,13 +36,15 @@ pub struct PendingDelivery {
     detail: Option<String>,
     uri: Option<String>,
     created_at: i64,
+    #[serde(skip)]
+    replay_pending: bool,
 }
 
 pub type PendingDeliveries = Arc<Vec<PendingDelivery>>;
 
 impl PendingDelivery {
     fn expires_at(&self) -> Option<i64> {
-        (self.source == PendingDeliverySource::SideChannel)
+        (self.source == PendingDeliverySource::SideChannel && !self.replay_pending)
             .then(|| self.created_at + crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS)
     }
 }
@@ -125,6 +127,7 @@ pub async fn list_pending_deliveries(
             detail: Some(detail),
             uri: Some(notice.child_uri),
             created_at: notice.created_at,
+            replay_pending: notice.replay_pending,
         }
     }));
 
@@ -136,6 +139,7 @@ pub async fn list_pending_deliveries(
         detail: Some(format!("{}: {}", message.sender_name, message.content)),
         uri: None,
         created_at: message.created_at,
+        replay_pending: false,
     }));
 
     items.sort_by(|a, b| {
@@ -161,6 +165,7 @@ async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<Pendi
         detail: None,
         uri: attention_push::push_address(&push).map(str::to_string),
         created_at: push.created_at,
+        replay_pending: false,
     };
     // WHY: A direct push can reference the recipient's home; the message row supplies the sender and preview.
     let message = cairn_attention::delivery::direct_push_message(db, &push, |id| async move {
@@ -656,6 +661,7 @@ mod tests {
             detail: None,
             uri: None,
             created_at,
+            replay_pending: false,
         };
         let horizon = crate::orchestrator::wakes::NOTICE_DELIVERY_HORIZON_SECS;
 

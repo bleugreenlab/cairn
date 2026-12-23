@@ -18,17 +18,17 @@ use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-pub(in crate::backends) const RUN_ID: &str = "scripted-run";
-pub(in crate::backends) const SESSION_ID: &str = "scripted-session";
-pub(in crate::backends) const UNKNOWN_TOOL: &str = "frobnicate";
+pub(crate) const RUN_ID: &str = "scripted-run";
+pub(crate) const SESSION_ID: &str = "scripted-session";
+pub(crate) const UNKNOWN_TOOL: &str = "frobnicate";
 
-pub(in crate::backends) struct ScriptedComplete {
+pub(crate) struct ScriptedComplete {
     replies: Mutex<VecDeque<CompletionReply>>,
     bodies: Arc<Mutex<Vec<Value>>>,
 }
 
 impl ScriptedComplete {
-    pub(in crate::backends) fn new(
+    pub(crate) fn new(
         replies: Vec<CompletionReply>,
     ) -> (Self, Arc<Mutex<Vec<Value>>>) {
         let bodies = Arc::new(Mutex::new(Vec::new()));
@@ -51,7 +51,7 @@ impl Complete for ScriptedComplete {
     }
 }
 
-pub(in crate::backends) async fn orchestrator(
+pub(crate) async fn orchestrator(
     complete: Arc<dyn Complete>,
 ) -> (Orchestrator, tempfile::TempDir) {
     use crate::orchestrator::OrchestratorBuilder;
@@ -86,7 +86,7 @@ pub(in crate::backends) async fn orchestrator(
     (orch, db_dir)
 }
 
-pub(in crate::backends) async fn prepare_run(orch: &Orchestrator, run_id: &str, session_id: &str) {
+pub(crate) async fn prepare_run(orch: &Orchestrator, run_id: &str, session_id: &str) {
     use cairn_db::turso::params;
     let now = chrono::Utc::now().timestamp() as i32;
     let (rid, sid) = (run_id.to_string(), session_id.to_string());
@@ -123,7 +123,7 @@ pub(in crate::backends) async fn prepare_run(orch: &Orchestrator, run_id: &str, 
         .register(run_id.to_string(), handle);
 }
 
-pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
+pub(crate) fn session_config(model: &str) -> SessionConfig {
     SessionConfig {
         run_id: RUN_ID.to_string(),
         working_dir: "/tmp".to_string(),
@@ -166,7 +166,7 @@ pub(in crate::backends) fn session_config(model: &str) -> SessionConfig {
     }
 }
 
-pub(in crate::backends) async fn record_turn<A>(
+pub(crate) async fn record_turn<A>(
     config: SessionConfig,
     replies: Vec<CompletionReply>,
     make_adapter: impl FnOnce(&Orchestrator) -> A,
@@ -205,7 +205,7 @@ where
 }
 
 #[track_caller]
-pub(in crate::backends) fn assert_golden(actual: &[String], expected: &[&str]) {
+pub(crate) fn assert_golden(actual: &[String], expected: &[&str]) {
     if actual
         .iter()
         .map(String::as_str)
@@ -236,7 +236,7 @@ fn call_ids(count: usize) -> impl Iterator<Item = String> {
     (1..=count).map(|n| format!("call-{n}"))
 }
 
-pub(in crate::backends) fn chat_text(text: &str) -> CompletionReply {
+pub(crate) fn chat_text(text: &str) -> CompletionReply {
     let response: ChatResponse = serde_json::from_value(json!({
         "choices": [{"message": {"role": "assistant", "content": text}}],
         "finish_reason": "stop",
@@ -245,7 +245,7 @@ pub(in crate::backends) fn chat_text(text: &str) -> CompletionReply {
     CompletionReply::Chat(response)
 }
 
-pub(in crate::backends) fn messages_text(text: &str) -> CompletionReply {
+pub(crate) fn messages_text(text: &str) -> CompletionReply {
     let response: MessagesResponse = serde_json::from_value(json!({
         "content": [{"type": "text", "text": text}],
         "stop_reason": "end_turn",
@@ -254,7 +254,7 @@ pub(in crate::backends) fn messages_text(text: &str) -> CompletionReply {
     CompletionReply::Messages(response)
 }
 
-pub(in crate::backends) fn messages_tool_uses(count: usize) -> CompletionReply {
+pub(crate) fn messages_tool_uses(count: usize) -> CompletionReply {
     let uses: Vec<Value> = call_ids(count)
         .map(|id| json!({"type": "tool_use", "id": id, "name": UNKNOWN_TOOL, "input": {}}))
         .collect();

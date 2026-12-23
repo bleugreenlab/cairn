@@ -2693,6 +2693,10 @@ struct BatchCoordinate {
 }
 
 impl BatchCoordinate {
+    fn detached_residence(&self, page_call: bool) -> Option<BatchResidence> {
+        (page_call || self.branch.is_some()).then_some(BatchResidence::Detached)
+    }
+
     fn decide(
         explicit: Option<String>,
         service_branch: Option<String>,
@@ -3115,8 +3119,8 @@ async fn prepare_and_run_batch(
     // WHY: the shells' `CAIRN_BATCH_EXECUTOR` carries only the call-level selector, never a
     // default or affinity.
     let selectors = selector::BatchSelectors::of(effective.as_ref());
-    let batch_residence = match if page_call {
-        Ok(BatchResidence::Detached)
+    let batch_residence = match if let Some(residence) = coordinate.detached_residence(page_call) {
+        Ok(residence)
     } else {
         BatchResidence::for_job_batch(
             orch,
@@ -3994,7 +3998,7 @@ impl BatchPlacement {
         let named = request
             .executor
             .as_ref()
-            .is_some_and(|selector| !selector.is_empty());
+            .is_some_and(|selector| selector.name.is_some());
         if residence == BatchResidence::Detached && request.pinned_executor_id.is_none() && !named {
             request.placement_mobility =
                 cairn_common::executor_protocol::PlacementMobility::SpillEligible;
@@ -7121,6 +7125,45 @@ mod tests {
             })
         );
     }
+    #[test]
+    fn captured_branch_attempts_spill_unless_machine_pinned() {
+        use cairn_common::executor_protocol::PlacementMobility;
+
+        assert_eq!(
+            BatchCoordinate::decide(None, None, true)
+                .unwrap()
+                .detached_residence(false),
+            None
+        );
+        for (explicit, service) in [(Some("main".into()), None), (None, Some("main".into()))] {
+            let coordinate = BatchCoordinate::decide(explicit, service, true).unwrap();
+            let mut placement = test_placement(false);
+            placement.residence = coordinate.detached_residence(false).unwrap();
+            assert_eq!(placement.residence, BatchResidence::Detached);
+            for (selector, expected) in [
+                (None, PlacementMobility::SpillEligible),
+                (
+                    Some(ExecutorSelector {
+                        os: Some("linux".into()),
+                        ..ExecutorSelector::default()
+                    }),
+                    PlacementMobility::SpillEligible,
+                ),
+                (
+                    Some(named_selector("local")),
+                    PlacementMobility::PinnedOrColocated,
+                ),
+            ] {
+                placement.template.executor = selector.clone();
+                let request = placement.attempt(None, false, placement.residence, PinBasis::Warmth);
+                assert_eq!(request.placement_mobility, expected);
+                assert_eq!(request.executor, selector);
+                assert_eq!(request.pinned_executor_id, None);
+                assert_eq!(request.mutation_policy, MutationPolicy::PureVerdict);
+            }
+        }
+    }
+
     fn local_home() -> HomeExecutor {
         HomeExecutor {
             executor_id: "colocated".into(),

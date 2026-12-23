@@ -231,12 +231,17 @@ pub async fn return_lease_for_host_network(
         .write(move |conn| {
             let (request_id, owner, episode_id) = values.clone();
             Box::pin(async move {
-                Ok(conn
-                    .execute(
-                        "UPDATE runtime_admission_requests SET state='queued',lease_owner=NULL,lease_expires_at=NULL,network_wait_episode_id=?4,network_wait_since=?5,updated_at=?5 WHERE request_id=?1 AND lease_owner=?2 AND lease_generation=?3 AND state='leased'",
+                let rows = conn
+                    .query(
+                        "UPDATE runtime_admission_requests
+                            SET state='queued',lease_owner=NULL,lease_expires_at=NULL,
+                                network_wait_episode_id=?4,network_wait_since=?5,updated_at=?5
+                          WHERE request_id=?1 AND lease_owner=?2 AND lease_generation=?3 AND state='leased'
+                          RETURNING request_id,claim_json",
                         params![request_id, owner, generation, episode_id, now],
                     )
-                    .await?)
+                    .await?;
+                super::runtime_admission::unpin_returned_claims(conn, rows).await
             })
         })
         .await?;

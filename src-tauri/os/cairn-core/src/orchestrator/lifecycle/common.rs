@@ -122,6 +122,14 @@ pub(super) fn settle_turn_outcome(
                         }
                     }
 
+                    if from == TurnState::Pending && outcome == TurnState::Cancelled {
+                        crate::orchestrator::attention_push::revert_turn_deliveries_conn(
+                            conn,
+                            &turn_id,
+                            crate::orchestrator::attention_push::TurnDelivery::Unknown,
+                        )
+                        .await?;
+                    }
                     if outcome == TurnState::Complete {
                         crate::execution::checks_turn_end::request_checks_for_completed_turn(
                             conn, &turn_id,

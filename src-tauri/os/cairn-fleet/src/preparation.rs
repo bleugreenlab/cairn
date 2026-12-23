@@ -334,6 +334,93 @@ pub fn describe_preparation_rejections(rejected: &[PlacementRejection]) -> Strin
 mod tests {
     use super::*;
 
+    #[test]
+    fn captured_branch_placement_respects_repository_and_population() {
+        use crate::eligibility::{structural_candidate_rejection, CandidateFacts, PlacementScope};
+        use cairn_common::executor_protocol::{
+            ExecutorCapabilities, ExecutorSelector, MachineRole, PeerProtocol,
+        };
+
+        let capabilities: ExecutorCapabilities = serde_json::from_value(serde_json::json!({
+            "os": "linux",
+            "arch": "x86_64",
+            "logicalCores": 8,
+            "toolchains": [],
+            "projectsServed": ["p"],
+        }))
+        .unwrap();
+        let reject = |request: &CellRequest| {
+            structural_candidate_rejection(
+                CandidateFacts {
+                    executor_id: "remote",
+                    advertised_at_unix_ms: 1,
+                    capabilities: &capabilities,
+                    isolation: None,
+                    role: MachineRole::General,
+                    publish_kinds: &[],
+                    preparation_refusals: &Default::default(),
+                    colocated: false,
+                    peer: PeerProtocol::CURRENT,
+                },
+                PlacementScope::of(request),
+                1,
+                || "remote".into(),
+            )
+        };
+
+        let mut request =
+            crate::queue::tests::request("branch", PlacementMobility::PinnedOrColocated);
+        assert!(matches!(
+            reject(&request),
+            Some(PlacementRejectionReason::NotColocated)
+        ));
+        request.placement_mobility = PlacementMobility::SpillEligible;
+        assert_eq!(reject(&request), None);
+
+        request.executor = Some(ExecutorSelector {
+            os: Some("linux".into()),
+            ..ExecutorSelector::default()
+        });
+        assert_eq!(reject(&request), None);
+
+        let mut ambient = request.clone();
+        ambient.executor = None;
+        ambient.placement_mobility = PlacementMobility::PinnedOrColocated;
+        ambient.repository = RepositoryLocator::ExistingCheckout {
+            project_id: "p".into(),
+            repository_id: "p".into(),
+            absolute_path: "/repo".into(),
+        };
+        assert!(matches!(
+            reject(&ambient),
+            Some(PlacementRejectionReason::NotColocated)
+        ));
+        ambient.placement_mobility = PlacementMobility::SpillEligible;
+        assert!(matches!(
+            reject(&ambient),
+            Some(PlacementRejectionReason::RepositoryNotTransferable { .. })
+        ));
+
+        let mut config = ExecutorConfig {
+            project_id: "p".into(),
+            project_key: "p".into(),
+            default_timeout_seconds: 60,
+            setup_commands: Vec::new(),
+            populate: Default::default(),
+            population_source_root: None,
+        };
+        config.populate.copy.push(".env".into());
+        require_colocated_population(&mut request, &config).unwrap();
+        assert_eq!(
+            request.placement_mobility,
+            PlacementMobility::PinnedOrColocated
+        );
+        assert!(matches!(
+            reject(&request),
+            Some(PlacementRejectionReason::PinMismatch { .. })
+        ));
+    }
+
     fn refusal(project_id: &str, identity: &str) -> PreparationRefusal {
         PreparationRefusal {
             project_id: project_id.into(),

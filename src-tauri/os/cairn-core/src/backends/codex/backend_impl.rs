@@ -469,6 +469,7 @@ impl AgentBackend for CodexBackend {
             &native_goal(&config),
             control.as_mut(),
         )?;
+        transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id)?;
         orch.start_attempts.delivering_input(&config.run_id);
         control.open_turn(
             &config.message_content.with_text(config.prompt.clone()),
@@ -480,10 +481,6 @@ impl AgentBackend for CodexBackend {
             None,
             control.delivery_receipt(),
         );
-
-        if let Err(e) = transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id) {
-            log::warn!("Failed to transition codex run to running: {}", e);
-        }
 
         let SessionEvents::CodexAppServer {
             notifications: Some(notification_rx),
@@ -1503,11 +1500,12 @@ fn start_pooled_thread(
     let mut control = launched.control;
     let opening = if session_kind {
         super::apply_goal_intent_at_launch(orch, &config.run_id, &native, control.as_mut())?;
-        orch.start_attempts.delivering_input(&config.run_id);
         config.message_content.with_text(config.prompt.clone())
     } else {
         config.message_content.clone()
     };
+    transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id)?;
+    orch.start_attempts.delivering_input(&config.run_id);
     control.open_turn(&opening, config.opening_author)?;
     crate::backends::rewind_checkpoint::bind_delivered_turn(
         &run_db,
@@ -1515,10 +1513,6 @@ fn start_pooled_thread(
         None,
         control.delivery_receipt(),
     );
-
-    if let Err(e) = transition_run_to_live(CODEX_BACKEND_NAME, orch, &run_db, &config.run_id) {
-        log::warn!("Failed to transition codex pooled thread to running: {}", e);
-    }
 
     let cleanup = Arc::new(attachment);
     let process_job_id: Option<String> = run_job_id(CODEX_BACKEND_NAME, &run_db, &config.run_id);
@@ -1747,6 +1741,7 @@ mod tests {
         writer_held: Arc<std::sync::atomic::AtomicBool>,
         writer_refused: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
         first_client: Mutex<Option<Arc<AppServerClient>>>,
+        lose_turn_reply: Arc<std::sync::atomic::AtomicBool>,
         first_client_has_child: std::sync::atomic::AtomicBool,
     }
 
@@ -1764,6 +1759,7 @@ mod tests {
                 writer_held: Arc::default(),
                 writer_refused: Arc::default(),
                 first_client: Mutex::default(),
+                lose_turn_reply: Arc::default(),
                 first_client_has_child: Default::default(),
             }
         }
@@ -1881,9 +1877,15 @@ mod tests {
             let missing_threads = self.missing_threads.clone();
             let writer_held = self.writer_held.clone();
             let writer_refused = self.writer_refused.clone();
+            let lose_turn_reply = self.lose_turn_reply.clone();
             let (client, stream) = AppServerClient::for_test_with_notifications(
                 move |request| {
                     sent.lock().unwrap().push((ordinal, request.clone()));
+                    if request["method"] == "turn/start"
+                        && lose_turn_reply.swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        return Err("the transport closed after turn/start was written".into());
+                    }
                     if request["method"] == "thread/resume" {
                         if let Some(id) = request["params"]["threadId"].as_str() {
                             if writer_held.load(std::sync::atomic::Ordering::Acquire) {

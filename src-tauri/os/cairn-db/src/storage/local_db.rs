@@ -2995,12 +2995,14 @@ pub struct TrackedConnection {
     slot: ConnectionSlot,
     commit_callbacks: std::sync::Mutex<Vec<fn()>>,
     commit_announcements: std::sync::Mutex<Vec<(&'static str, String)>>,
+    commit_db_changes: std::sync::Mutex<Vec<serde_json::Value>>,
     route: Arc<crate::stored_status::AnnouncementRoute>,
 }
 
 struct CommitHints {
     callbacks: Vec<fn()>,
     announcements: Vec<(&'static str, String)>,
+    db_changes: Vec<serde_json::Value>,
 }
 
 impl CommitHints {
@@ -3010,6 +3012,9 @@ impl CommitHints {
         }
         for (projection, project_id) in self.announcements {
             route.deliver(projection, &project_id);
+        }
+        for payload in self.db_changes {
+            route.deliver_db_change(payload);
         }
     }
 }
@@ -3025,6 +3030,7 @@ impl TrackedConnection {
             slot,
             commit_callbacks: std::sync::Mutex::new(Vec::new()),
             commit_announcements: std::sync::Mutex::new(Vec::new()),
+            commit_db_changes: std::sync::Mutex::new(Vec::new()),
             route,
         }
     }
@@ -3043,10 +3049,18 @@ impl TrackedConnection {
         }
     }
 
+    pub fn db_change_on_commit(&self, payload: serde_json::Value) {
+        let mut pending = self.commit_db_changes.lock().unwrap();
+        if !pending.contains(&payload) {
+            pending.push(payload);
+        }
+    }
+
     fn take_commit_callbacks(&self) -> CommitHints {
         CommitHints {
             callbacks: std::mem::take(&mut *self.commit_callbacks.lock().unwrap()),
             announcements: std::mem::take(&mut *self.commit_announcements.lock().unwrap()),
+            db_changes: std::mem::take(&mut *self.commit_db_changes.lock().unwrap()),
         }
     }
 
