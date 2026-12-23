@@ -80,15 +80,27 @@ impl super::Orchestrator {
         routes.pop()
     }
 
-    pub fn authorizes_object_delta_upload(
+    pub async fn authorizes_object_delta_upload(
         &self,
         coordinate: &ObjectTransferCoordinate,
         base_commit: &str,
-    ) -> bool {
-        !coordinate
+    ) -> Result<(), String> {
+        if coordinate
             .request_id
             .starts_with(REPLICATION_REQUEST_PREFIX)
-            && self.authorizes_object_transfer(coordinate, base_commit)
+        {
+            return Err("a replication transfer only fetches; it uploads no delta".into());
+        }
+        if self.authorizes_object_transfer(coordinate, base_commit) {
+            return Ok(());
+        }
+        // WHY: This runner retires its own attempts in memory, sometimes before their rows settle,
+        // so a row may authorize only a batch an earlier runner placed.
+        if crate::runs::batches::detached::placed_here(&coordinate.request_id) {
+            return Err(self.object_plane.request_refusal_reason(coordinate));
+        }
+        crate::runs::batches::adopted::authorize_upload_from_grant(self, coordinate, base_commit)
+            .await
     }
 
     pub fn authorizes_object_transfer(

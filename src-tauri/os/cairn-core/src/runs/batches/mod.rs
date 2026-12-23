@@ -24,6 +24,6 @@ pub mod types;
 pub mod unplaced;
 
 pub use control::BatchControl;
-pub(crate) use records::PersistedResolution;
 pub use records::SnapshotAttribution;
 pub use records::{DurableCancel, PersistedSettlement, PlacedOn};
+pub(crate) use records::{GrantedAttempt, PersistedResolution};

@@ -631,8 +631,8 @@ impl ObjectPlaneState {
                     && retired.attempt_id == coordinate.attempt_id
             })
             .unwrap_or_else(|| {
-                "this runner holds no upload authority for its attempt: the attempt was settled \
-                 or retired, or this runner never granted it; its commit was discarded"
+                "no attempt live in this runner holds upload authority under this request and \
+                 attempt, and no cause was recorded; its commit was discarded"
                     .to_owned()
             }),
         }

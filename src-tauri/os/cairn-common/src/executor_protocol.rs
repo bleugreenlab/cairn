@@ -11815,6 +11815,13 @@ pub struct LearnedResourceEstimate {
 /// The outcome it reports is the one the second seal would have produced, with
 /// evidence on the item that made a change and none on the batch. An older
 /// executor reports the same outcome after sealing twice.
+///
+/// cairn/10623 does not move the number. After a restart the runner accepts a
+/// delta upload for a run batch an earlier runner granted, checking the
+/// attempt, machine and base commit its durable row recorded at grant. Every
+/// executor already uploads with those coordinates on its current link, so an
+/// older one gets nothing wrong; only the refusal's free text changes. No
+/// frame or field changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 218;
 
 #[cfg(test)]

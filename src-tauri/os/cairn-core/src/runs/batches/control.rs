@@ -974,6 +974,21 @@ impl BatchControl {
         persisted
             .granted_ms
             .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+        // WHY: an earlier attempt's pin can still name another machine; the claim being bound decides.
+        if let Some(executor_id) = orch.fleet.claimed_executor_of(&self.request_id) {
+            persisted.placed_on = Some(PlacedOn {
+                name: orch.fleet.executor_name_for_text(&executor_id),
+                executor_id,
+            });
+        }
+        persisted.grant = persisted
+            .placed_on
+            .as_ref()
+            .map(|placed| super::GrantedAttempt {
+                attempt_id: request.attempt_id.clone(),
+                executor_id: placed.executor_id.clone(),
+                base_commit: checkout.clone(),
+            });
         *self.pending_grant.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingGrant {
             resolution: bound.clone(),
             settlement: persisted.clone(),
@@ -1163,6 +1178,16 @@ impl BatchControl {
         &self,
         fleet: &crate::fleet::Fleet,
     ) -> Result<(), String> {
+        // WHY: this precedes every placement, so an earlier attempt loses its upload authority
+        // before another can be granted.
+        if let Some(persisted) = self
+            .persisted
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            persisted.grant = None;
+        }
         let Some(db) = self.recorded_db() else {
             return Ok(());
         };

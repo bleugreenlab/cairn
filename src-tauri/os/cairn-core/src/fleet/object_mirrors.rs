@@ -675,7 +675,10 @@ mod tests {
             coordinate.clone()
         };
         assert!(orch.authorizes_object_transfer(&transfer, &first));
-        assert!(!orch.authorizes_object_delta_upload(&transfer, &first));
+        assert!(orch
+            .authorizes_object_delta_upload(&transfer, &first)
+            .await
+            .is_err());
         record_holdings(&orch, &first);
         assert!(!orch.authorizes_object_transfer(&transfer, &first));
         assert!(orch

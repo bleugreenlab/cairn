@@ -49,8 +49,17 @@ pub(crate) struct PersistedResolution {
     pub(crate) default_branch: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct GrantedAttempt {
+    pub(crate) attempt_id: String,
+    pub(crate) executor_id: String,
+    pub(crate) base_commit: String,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PersistedSettlement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) grant: Option<GrantedAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) compile_coordinates: Option<super::super::branch::RunCompileCoordinates>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +150,7 @@ impl PersistedSettlement {
                 payload: serde_json::json!({"commands": []}),
                 ..Default::default()
             },
+            grant: None,
             granted_ms: None,
             compile_coordinates: None,
             compile_attempt: None,
@@ -276,6 +286,7 @@ impl RunBatchSettlement {
 
     pub fn persist(&self, residence: BatchResidence) -> PersistedSettlement {
         PersistedSettlement {
+            grant: None,
             granted_ms: None,
             compile_coordinates: self.compile_coordinates.clone(),
             compile_attempt: self.compile_attempt.clone(),

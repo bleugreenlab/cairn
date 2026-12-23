@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cairn_common::executor_protocol::{CellOutcome, ReauthorizedTransfer};
+use cairn_common::executor_protocol::{
+    CellOutcome, ObjectTransferCoordinate, ReauthorizedTransfer,
+};
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
@@ -837,6 +839,124 @@ async fn settle_captures(
             log::warn!("could not settle adopted output {}: {error}", owner.uri());
         }
     }
+}
+
+// WHY: Nothing here is copied into the object plane. The row stays the only authority, so a
+// cancel or loss written to it ends the upload's permission without a second revocation.
+pub(crate) async fn authorize_upload_from_grant(
+    orch: &Orchestrator,
+    coordinate: &ObjectTransferCoordinate,
+    base_commit: &str,
+) -> Result<(), String> {
+    let unreadable = |error: String| {
+        format!(
+            "Cairn could not read the batch's durable record to confirm its grant ({error}); its commit was discarded"
+        )
+    };
+    let request_id = coordinate.request_id.as_str();
+    for db in orch.db.all_dbs().await {
+        let Some(batch) = detached::load(&db, request_id).await.map_err(unreadable)? else {
+            continue;
+        };
+        let answered = db
+            .query_opt_text(
+                "SELECT attempt_id FROM run_batch_adopted_outcomes WHERE request_id=?1 LIMIT 1",
+                params![request_id],
+            )
+            .await
+            .map_err(|error| unreadable(error.to_string()))?;
+        let refusal = match answered {
+            Some(attempt) => Some(format!(
+                "the result of attempt {attempt} had already reached Cairn"
+            )),
+            None => grant_refusal(orch, &batch, coordinate, base_commit),
+        };
+        return match refusal {
+            Some(why) => Err(format!("{why}; its commit was discarded")),
+            None => {
+                log::info!(
+                    "object authority for request {request_id} attempt {} on executor_id={} generation {} comes from its durable grant: an earlier runner placed it",
+                    coordinate.attempt_id,
+                    coordinate.executor_id,
+                    coordinate.connection_generation,
+                );
+                Ok(())
+            }
+        };
+    }
+    Err(orch.object_plane.request_refusal_reason(coordinate))
+}
+
+fn grant_refusal(
+    orch: &Orchestrator,
+    batch: &detached::DetachedBatch,
+    coordinate: &ObjectTransferCoordinate,
+    base_commit: &str,
+) -> Option<String> {
+    let settlement = batch.settlement.as_ref();
+    if let Some(cancel) = settlement.and_then(|settlement| settlement.cancelled.as_ref()) {
+        return Some(cancel.detail(false, false).trim_end_matches('.').to_owned());
+    }
+    match batch.state {
+        detached::DetachedState::Running => {}
+        detached::DetachedState::Lost => {
+            return Some(format!(
+                "its batch was settled lost ({})",
+                batch
+                    .lost_evidence
+                    .as_deref()
+                    .unwrap_or("no evidence was recorded")
+            ))
+        }
+        detached::DetachedState::Settled => {
+            return Some(format!(
+                "its batch had already settled ({})",
+                batch.verdict.as_deref().unwrap_or("no verdict recorded")
+            ))
+        }
+        detached::DetachedState::Parked => {
+            return Some("its batch is waiting to be placed, so no attempt is granted".into())
+        }
+    }
+    if batch.published_ms.is_some() {
+        return Some("its batch had already published its result".into());
+    }
+    if !batch.commits {
+        return Some("its batch carries no commit_msg, so it publishes nothing".into());
+    }
+    let Some((settlement, grant)) =
+        settlement.and_then(|settlement| Some((settlement, settlement.grant.as_ref()?)))
+    else {
+        return Some(
+            "Cairn restarted while it ran, and its durable record names no granted attempt".into(),
+        );
+    };
+    if grant.attempt_id != coordinate.attempt_id {
+        return Some(format!(
+            "attempt {} of its batch was granted in its place",
+            grant.attempt_id
+        ));
+    }
+    if grant.executor_id != coordinate.executor_id {
+        return Some(format!(
+            "its attempt was granted to {}, not to {}",
+            orch.fleet.executor_name_for_text(&grant.executor_id),
+            orch.fleet.executor_name_for_text(&coordinate.executor_id),
+        ));
+    }
+    if grant.base_commit != base_commit {
+        return Some(format!(
+            "its attempt was granted on {}, and this delta is based on {base_commit}",
+            grant.base_commit
+        ));
+    }
+    if settlement
+        .routed_request()
+        .is_none_or(|request| request.repository.identity() != coordinate.repository)
+    {
+        return Some("its upload names a repository its attempt was not granted".into());
+    }
+    None
 }
 
 async fn recover_delta(
@@ -1711,6 +1831,144 @@ mod parked_cancel_tests {
         assert_eq!(settlement.cancelled, control.cancelled());
         assert_eq!(settlement.cancelled.unwrap().by, "operator");
         assert_eq!(settlement.late_cancel, None);
+    }
+}
+
+#[cfg(test)]
+mod upload_grant_tests {
+    use super::super::GrantedAttempt;
+    use super::*;
+    use crate::runs::publication::testing::identity_request;
+
+    fn granted(request_id: &str) -> (detached::DetachedBatch, ObjectTransferCoordinate) {
+        let mut request = identity_request("p", "repository");
+        request.request_id = request_id.into();
+        let coordinate = ObjectTransferCoordinate {
+            repository: request.repository.identity(),
+            request_id: request_id.into(),
+            attempt_id: "granted".into(),
+            executor_id: "exec-a".into(),
+            connection_generation: 1,
+        };
+        let mut settlement = PersistedSettlement::for_test(Some("the batch"), Some(request), None);
+        settlement.grant = Some(GrantedAttempt {
+            attempt_id: "granted".into(),
+            executor_id: "exec-a".into(),
+            base_commit: "base".into(),
+        });
+        let batch = detached::DetachedBatch {
+            commits: true,
+            lost_evidence: None,
+            settlement: Some(settlement),
+            ..detached::testing::running(request_id)
+        };
+        (batch, coordinate)
+    }
+
+    #[tokio::test]
+    async fn only_the_live_granted_attempt_uploads_after_a_restart() {
+        let orch = detached::testing::orch_with_job().await;
+        let (batch, coordinate) = granted("row");
+        let refusal = |batch: &detached::DetachedBatch, coordinate: &_, base: &str| {
+            grant_refusal(&orch, batch, coordinate, base)
+        };
+        assert_eq!(refusal(&batch, &coordinate, "base"), None);
+        assert!(refusal(&batch, &coordinate, "other").is_some());
+
+        let mut superseded = coordinate.clone();
+        superseded.attempt_id = "earlier".into();
+        assert!(refusal(&batch, &superseded, "base")
+            .unwrap()
+            .contains("attempt granted"));
+        let mut elsewhere = coordinate.clone();
+        elsewhere.executor_id = "exec-b".into();
+        assert!(refusal(&batch, &elsewhere, "base").is_some());
+        let mut foreign = coordinate.clone();
+        foreign.repository.repository_id = "other".into();
+        assert!(refusal(&batch, &foreign, "base").is_some());
+
+        for state in [
+            detached::DetachedState::Parked,
+            detached::DetachedState::Settled,
+            detached::DetachedState::Lost,
+        ] {
+            let mut ended = batch.clone();
+            ended.state = state;
+            assert!(refusal(&ended, &coordinate, "base").is_some());
+        }
+        let mut published = batch.clone();
+        published.published_ms = Some(1);
+        assert!(refusal(&published, &coordinate, "base").is_some());
+        let mut commitless = batch.clone();
+        commitless.commits = false;
+        assert!(refusal(&commitless, &coordinate, "base").is_some());
+        let mut ungranted = batch.clone();
+        ungranted.settlement.as_mut().unwrap().grant = None;
+        assert!(refusal(&ungranted, &coordinate, "base").is_some());
+
+        let mut cancelled = batch.clone();
+        cancelled.settlement.as_mut().unwrap().cancelled =
+            Some(super::super::DurableCancel::now("operator"));
+        assert!(refusal(&cancelled, &coordinate, "base")
+            .unwrap()
+            .starts_with("cancelled by operator"));
+        let mut late = batch;
+        late.settlement.as_mut().unwrap().late_cancel = Some("left to publish".into());
+        assert_eq!(
+            refusal(&late, &coordinate, "base"),
+            None,
+            "a cancel that lost to publication leaves the commit standing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_never_restores_authority_this_runner_retired_or_a_result_already_used() {
+        let orch = detached::testing::orch_with_job().await;
+        let db = &orch.db.local;
+        for request_id in ["grant-placed-here", "grant-answered"] {
+            let (batch, coordinate) = granted(request_id);
+            detached::insert(db, &batch).await.unwrap();
+            orch.authorizes_object_delta_upload(&coordinate, "base")
+                .await
+                .unwrap();
+            if request_id == "grant-placed-here" {
+                drop(detached::LiveBatch::claim_for_test(request_id));
+            } else {
+                db.execute(
+                    "INSERT INTO run_batch_adopted_outcomes(request_id,attempt_id,job_id,executor_id,machine,outcome_json,state,received_ms) VALUES(?1,'granted','job','exec-a','exec-a','{}','received',1)",
+                    params![request_id],
+                )
+                .await
+                .unwrap();
+            }
+            assert!(
+                orch.authorizes_object_delta_upload(&coordinate, "base")
+                    .await
+                    .is_err(),
+                "{request_id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn placing_again_withdraws_the_recorded_grant() {
+        let orch = detached::testing::orch_with_job().await;
+        let (batch, coordinate) = granted("grant-replaced");
+        detached::insert(&orch.db.local, &batch).await.unwrap();
+        let control = super::super::BatchControl::with_request_id("grant-replaced", true);
+        control.set_persisted(batch.settlement.unwrap());
+        control.row_written(orch.db.local.clone());
+        orch.authorizes_object_delta_upload(&coordinate, "base")
+            .await
+            .unwrap();
+        control
+            .persist_recorded_settlement(&orch.fleet)
+            .await
+            .unwrap();
+        assert!(orch
+            .authorizes_object_delta_upload(&coordinate, "base")
+            .await
+            .is_err());
     }
 }
 
