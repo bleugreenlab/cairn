@@ -82,3 +82,56 @@ pub async fn owning_db_for_project(
 ) -> Result<Arc<LocalDb>, CairnError> {
     Ok(dbs.local.clone())
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobOwner {
+    Thread,
+    Issue,
+    Unknown,
+}
+
+pub async fn job_owner(db: &LocalDb, job_id: &str) -> JobOwner {
+    let job_id = job_id.to_string();
+    let query_job_id = job_id.clone();
+    let row = db
+        .read(move |conn| {
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT execution_id, issue_id, thread_id FROM jobs WHERE id = ?1",
+                        cairn_db::turso::params![query_job_id],
+                    )
+                    .await?;
+                let Some(row) = rows.next().await? else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    row.get::<Option<String>>(0)?,
+                    row.get::<Option<String>>(1)?,
+                    row.get::<Option<String>>(2)?,
+                )))
+            })
+        })
+        .await;
+    let Ok(Some((execution_id, issue_id, thread_id))) = row else {
+        return JobOwner::Unknown;
+    };
+    classify_owner(
+        execution_id.as_deref(),
+        issue_id.as_deref(),
+        thread_id.as_deref(),
+    )
+}
+
+pub fn classify_owner(
+    execution_id: Option<&str>,
+    issue_id: Option<&str>,
+    thread_id: Option<&str>,
+) -> JobOwner {
+    let issue_owned = execution_id.is_some() || issue_id.is_some();
+    match (thread_id.is_some(), issue_owned) {
+        (true, _) => JobOwner::Thread,
+        (false, true) => JobOwner::Issue,
+        (false, false) => JobOwner::Unknown,
+    }
+}

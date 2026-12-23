@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 const NOT_CHECK_SEMANTICS: &[(&str, &str)] = &[
     (
         "os/cairn-core/src/execution/cache.rs",
-        "read-time admission SQL applies uniformly to every stored row; it does not change what a recorded verdict meant",
+        "recipe checkpoint integration, not check-verdict production",
     ),
     (
         "os/cairn-core/src/execution/checks_status.rs",
@@ -347,6 +347,17 @@ fn every_check_shaped_module_is_classified() {
             &["cache.rs", "selection.rs", "inputs.rs", "wire.rs"][..],
         ),
         ("os/cairn-core/src/config", &["check"][..], &[][..]),
+        (
+            "os/cairn-checks/src",
+            &["check", "lint_"][..],
+            &[
+                "cache.rs",
+                "failure.rs",
+                "selection.rs",
+                "inputs.rs",
+                "verdict.rs",
+            ][..],
+        ),
     ] {
         for entry in std::fs::read_dir(workspace.join(directory)).unwrap() {
             let path = entry.unwrap().path();

@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use cairn_db::turso::params;
 
-use crate::execution::check_parsers::without_plain_passes;
+use crate::check_parsers::without_plain_passes;
 use cairn_core_base::storage::{
     fold_if_due, DbError, DbResult, FoldTally, LocalDb, RowExt, FOLD_AT_LOG_BYTES,
 };
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SlimmingBudget {
+pub struct SlimmingBudget {
     // WHY: a pre-slimming row runs to about 4 MB, so this bounds the text one page holds in memory
     // and binds into its write.
     pub page_rows: usize,
@@ -18,7 +18,7 @@ pub(crate) struct SlimmingBudget {
 }
 
 impl SlimmingBudget {
-    pub(crate) const PRODUCTION: Self = Self {
+    pub const PRODUCTION: Self = Self {
         page_rows: 8,
         pages: None,
         pause: Duration::from_millis(50),
@@ -50,10 +50,7 @@ struct PageWrite {
     bytes_after: u64,
 }
 
-pub(crate) async fn slim_cached_results(
-    db: &LocalDb,
-    budget: SlimmingBudget,
-) -> DbResult<SlimmingReport> {
+pub async fn slim_cached_results(db: &LocalDb, budget: SlimmingBudget) -> DbResult<SlimmingReport> {
     let mut report = SlimmingReport::default();
     let (mut cursor, completed_at) = db
         .query_one(
@@ -165,8 +162,8 @@ async fn write_page(db: &LocalDb, rewrites: Arc<Vec<Rewrite>>, cursor: i64) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::cache::testing::{cache_db, many_passes_result};
-    use crate::execution::check_parsers::ParsedCheckResult;
+    use crate::cache::testing::{cache_db, many_passes_result};
+    use crate::check_parsers::ParsedCheckResult;
 
     async fn insert(db: &LocalDb, input: &str, json: &str) {
         db.execute(

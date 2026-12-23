@@ -1,0 +1,22 @@
+pub mod cache;
+pub mod cached_result_slimming;
+pub mod check_evidence;
+pub mod check_identity;
+pub mod check_parsers;
+pub mod failure;
+pub mod incident_sources;
+pub mod inputs;
+pub mod lane_breaker;
+pub mod late_write_checks;
+pub mod lint_baseline;
+pub mod platform_gaps;
+pub mod selection;
+pub mod verdict;
+
+#[cfg(test)]
+ctor::declarative::ctor! {
+    #[ctor(unsafe)]
+    fn install_test_identity() {
+        cairn_checkenv::install_test_identity();
+    }
+}

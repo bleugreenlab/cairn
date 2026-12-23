@@ -1,7 +1,7 @@
 use sha2::{Digest, Sha256};
 
-use crate::config::project_settings::CheckCommand;
-use crate::execution::inputs::InputSelector;
+use crate::inputs::InputSelector;
+use cairn_config::project_settings::CheckCommand;
 
 pub const CHECK_RESULT_SCHEMA_VERSION: u32 = 1;
 pub const CHECK_PARSER_VERSION: u32 = 2;
@@ -81,14 +81,14 @@ pub fn verdict_environment_names(check: &CheckCommand) -> Vec<String> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum VerdictRuntime {
+pub enum VerdictRuntime {
     Keyed(Vec<&'static str>),
     NotReusable(String),
 }
 
 const KEYED_TOOLCHAINS: &[(&str, &str)] = &[("bun", "bun"), ("rust", "rustc")];
 
-pub(crate) fn verdict_runtime(check: &CheckCommand) -> VerdictRuntime {
+pub fn verdict_runtime(check: &CheckCommand) -> VerdictRuntime {
     let toolchains = check
         .executor
         .as_ref()
@@ -116,14 +116,14 @@ pub(crate) fn verdict_runtime(check: &CheckCommand) -> VerdictRuntime {
 }
 
 impl VerdictRuntime {
-    pub(crate) fn instruments(&self) -> &[&'static str] {
+    pub fn instruments(&self) -> &[&'static str] {
         match self {
             Self::Keyed(instruments) => instruments,
             Self::NotReusable(_) => &[],
         }
     }
 
-    pub(crate) fn reuse_refusal(&self) -> Option<&str> {
+    pub fn reuse_refusal(&self) -> Option<&str> {
         match self {
             Self::Keyed(_) => None,
             Self::NotReusable(reason) => Some(reason),
@@ -131,7 +131,7 @@ impl VerdictRuntime {
     }
 }
 
-pub(crate) fn expected_verdict_runtime(
+pub fn expected_verdict_runtime(
     runtime: &VerdictRuntime,
     expected_toolchain: &str,
 ) -> Vec<(String, String)> {
@@ -141,7 +141,7 @@ pub(crate) fn expected_verdict_runtime(
     )
 }
 
-pub(crate) fn expected_planning_toolchain(
+pub fn expected_planning_toolchain(
     checks: &std::collections::HashMap<String, CheckCommand>,
     checkout: &std::path::Path,
 ) -> String {
@@ -180,7 +180,7 @@ fn is_rust_check(command: &str) -> bool {
     command.contains("test:rust") || command.contains("cargo test") || command.contains("nextest")
 }
 
-pub(crate) fn content_identity(
+pub fn content_identity(
     check: &CheckCommand,
     selector: &InputSelector,
     entries: Option<&[(String, String)]>,
@@ -192,7 +192,7 @@ pub(crate) fn content_identity(
         tree_hash.to_string()
     } else {
         entries
-            .map(|entries| crate::execution::selection::check_input_hash(entries, selector))
+            .map(|entries| crate::selection::check_input_hash(entries, selector))
             .unwrap_or_else(|| tree_hash.to_string())
     };
     let mut selector_definition = selector.definition().to_vec();
@@ -267,16 +267,16 @@ pub(crate) fn content_identity(
     }
 }
 
-pub(crate) fn workspace_inputs_reusable(
-    policy: &crate::config::project_settings::ExecutionProjectPolicy,
+pub fn workspace_inputs_reusable(
+    policy: &cairn_config::project_settings::ExecutionProjectPolicy,
 ) -> bool {
     policy.populate.is_empty()
 }
 
-pub(crate) fn workspace_input_hash(
+pub fn workspace_input_hash(
     existing: &str,
     check: &CheckCommand,
-    policy: &crate::config::project_settings::ExecutionProjectPolicy,
+    policy: &cairn_config::project_settings::ExecutionProjectPolicy,
     extra_inputs: &std::collections::HashMap<String, Vec<String>>,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -311,9 +311,7 @@ struct CheckRunnerInputs<'a> {
     extra_inputs: std::collections::BTreeMap<&'a String, &'a Vec<String>>,
 }
 
-pub(crate) fn runner_inputs_json(
-    extra_inputs: &std::collections::HashMap<String, Vec<String>>,
-) -> String {
+pub fn runner_inputs_json(extra_inputs: &std::collections::HashMap<String, Vec<String>>) -> String {
     serde_json::to_string(&CheckRunnerInputs {
         version: 1,
         extra_inputs: extra_inputs.iter().collect(),
@@ -321,7 +319,7 @@ pub(crate) fn runner_inputs_json(
     .expect("runner input declarations are serializable")
 }
 
-pub(crate) fn change_fingerprint(
+pub fn change_fingerprint(
     paths: &[&str],
     base_content: Option<&[(String, Option<String>)]>,
 ) -> String {
@@ -459,6 +457,38 @@ pub fn combined_result_key(
     digest(hasher)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn command_result_identity(
+    check: &CheckCommand,
+    selector: &InputSelector,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    platform: &str,
+    toolchain: &str,
+    change: Option<&str>,
+    against_a_base: bool,
+    check_semantics: &str,
+) -> String {
+    let (os, arch) = platform.split_once('-').unwrap_or((platform, "unknown"));
+    let content = content_identity(check, selector, entries, tree_hash, change, against_a_base);
+    let environment = environment_identity(
+        CheckEnvironmentInput {
+            os: os.to_string(),
+            arch: arch.to_string(),
+            executor_id: None,
+            device_id: None,
+            capabilities: vec![cairn_checkenv::keyed_identity_for(
+                toolchain,
+                verdict_runtime(check).instruments(),
+            )],
+            check_semantics_id: Some(check_semantics.to_string()),
+            variable_names: verdict_environment_names(check),
+        },
+        |name| std::env::var(name).ok(),
+    );
+    combined_result_key(&content, &environment)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,10 +519,10 @@ mod tests {
         let check = command("command: bun run x\nimpact: [a/**]\n");
         let selector = InputSelector::from_globs(&["a/**".into()]);
         let original = content_identity(&check, &selector, None, "tree", None, false);
-        let policy = crate::config::project_settings::ExecutionProjectPolicy::default();
+        let policy = cairn_config::project_settings::ExecutionProjectPolicy::default();
         let extras = HashMap::new();
         let make = |check: &CheckCommand,
-                    policy: &crate::config::project_settings::ExecutionProjectPolicy,
+                    policy: &cairn_config::project_settings::ExecutionProjectPolicy,
                     extras: &HashMap<String, Vec<String>>| {
             workspace_input_hash(&original.fingerprint, check, policy, extras)
         };
@@ -514,7 +544,7 @@ mod tests {
         let empty = HashMap::from([("rust:elsewhere".into(), Vec::new())]);
         assert_ne!(baseline, make(&check, &policy, &empty));
         let mut narrow = check.clone();
-        narrow.narrow_memory_class = Some(crate::config::project_settings::NarrowMemoryClass {
+        narrow.narrow_memory_class = Some(cairn_config::project_settings::NarrowMemoryClass {
             excludes_crates: vec!["heavy".into()],
             excludes_selected: Vec::new(),
         });
@@ -569,7 +599,7 @@ mod tests {
 
     #[test]
     fn cross_targets_move_the_content_identity_and_only_when_declared() {
-        let selector = crate::execution::inputs::InputSelector::from_globs(&["a/**".to_string()]);
+        let selector = crate::inputs::InputSelector::from_globs(&["a/**".to_string()]);
         let entries = vec![("a/x".to_string(), "1".repeat(40))];
         let identity = |yaml: &str| {
             content_identity(
@@ -597,7 +627,7 @@ mod tests {
 
     #[test]
     fn tree_impact_changes_the_key_and_tree_full_does_not() {
-        let selector = crate::execution::inputs::InputSelector::from_globs(&["a/**".to_string()]);
+        let selector = crate::inputs::InputSelector::from_globs(&["a/**".to_string()]);
         let entries = vec![("a/x".to_string(), "1".repeat(40))];
         let identity = |yaml: &str| {
             content_identity(
@@ -634,8 +664,6 @@ mod tests {
 
     #[test]
     fn only_declared_toolchain_versions_move_the_lookup_environment_and_input_key() {
-        use crate::execution::checks::{check_command_identity, CheckChange};
-
         let base = "rustc=rustc 1.97.1;bun=1.3.14;node=24.22.2";
         let other_rust = base.replace("1.97.1", "1.99.1");
         let other_bun = base.replace("1.3.14", "1.4.4");
@@ -652,14 +680,15 @@ mod tests {
                 )
             };
             let key = |tools| {
-                check_command_identity(
+                command_result_identity(
                     &check,
                     &selector,
                     None,
                     "tree",
                     "linux-x86_64",
                     tools,
-                    CheckChange::unknown("test"),
+                    None,
+                    false,
                     "build",
                 )
             };
@@ -782,4 +811,168 @@ mod tests {
         assert_ne!(make(None).fingerprint, make(Some("")).fingerprint);
         assert_ne!(make(Some("a")).fingerprint, make(Some("b")).fingerprint);
     }
+}
+
+use cairn_core_base::jj::GraphFileChange;
+use std::collections::BTreeSet;
+
+pub const EXECUTOR_PROTOCOL_CHECK: &str = "executor-protocol";
+
+pub fn transport_paths(changed: &[GraphFileChange]) -> BTreeSet<&str> {
+    changed
+        .iter()
+        .flat_map(|change| {
+            std::iter::once(change.path.as_str()).chain(change.previous_path.as_deref())
+        })
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+pub fn needs_executor_base_content(check_name: &str) -> bool {
+    check_name == EXECUTOR_PROTOCOL_CHECK
+}
+
+pub fn check_platform_identity() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn check_toolchain_identity() -> &'static str {
+    cairn_checkenv::keyed_toolchain_identity()
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ChangeBasis<'a> {
+    Against {
+        changed: &'a [GraphFileChange],
+        base_entries: Option<&'a [(String, Option<String>)]>,
+        base_findings: Option<&'a crate::lint_baseline::LintBaselines>,
+    },
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CheckChange<'a> {
+    pub name: &'a str,
+    pub basis: ChangeBasis<'a>,
+}
+
+impl<'a> CheckChange<'a> {
+    pub fn unknown(name: &'a str) -> Self {
+        Self {
+            name,
+            basis: ChangeBasis::Unknown,
+        }
+    }
+}
+
+pub fn is_base_relative(name: &str, check: &CheckCommand) -> bool {
+    check.base_relative || needs_executor_base_content(name)
+}
+
+fn change_identity(
+    check: &CheckCommand,
+    selector: &InputSelector,
+    change: CheckChange<'_>,
+) -> Option<String> {
+    if !is_base_relative(change.name, check) {
+        return None;
+    }
+    let unformable = || format!("unformable:{}", uuid::Uuid::new_v4().simple());
+    let ChangeBasis::Against {
+        changed,
+        base_entries,
+        ..
+    } = change.basis
+    else {
+        return Some(unformable());
+    };
+    let paths: Vec<&str> = transport_paths(changed)
+        .into_iter()
+        .filter(|path| selector.matches(path))
+        .collect();
+    let base_content = if needs_executor_base_content(change.name) {
+        let Some(base_entries) = base_entries else {
+            return Some(unformable());
+        };
+        Some(base_entries.to_vec())
+    } else {
+        None
+    };
+    Some(change_fingerprint(&paths, base_content.as_deref()))
+}
+
+fn judged_against_a_base(change: CheckChange<'_>) -> bool {
+    let ChangeBasis::Against {
+        base_findings: Some(baselines),
+        ..
+    } = change.basis
+    else {
+        return false;
+    };
+    baselines.for_check(change.name).is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_command_identity(
+    check: &CheckCommand,
+    selector: &InputSelector,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    platform: &str,
+    toolchain: &str,
+    change: CheckChange<'_>,
+    check_semantics: &str,
+) -> String {
+    let against_a_base = judged_against_a_base(change);
+    let change = change_identity(check, selector, change);
+    command_result_identity(
+        check,
+        selector,
+        entries,
+        tree_hash,
+        platform,
+        toolchain,
+        change.as_deref(),
+        against_a_base,
+        check_semantics,
+    )
+}
+
+pub fn check_result_key(
+    check: &CheckCommand,
+    selector: &InputSelector,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    platform: &str,
+    toolchain: &str,
+    change: CheckChange<'_>,
+) -> String {
+    check_command_identity(
+        check,
+        selector,
+        entries,
+        tree_hash,
+        platform,
+        toolchain,
+        change,
+        cairn_checkenv::check_semantics_identity(),
+    )
+}
+
+pub fn check_input_hash(
+    check: &CheckCommand,
+    selector: &InputSelector,
+    entries: Option<&[(String, String)]>,
+    tree_hash: &str,
+    change: CheckChange<'_>,
+) -> String {
+    check_result_key(
+        check,
+        selector,
+        entries,
+        tree_hash,
+        &check_platform_identity(),
+        check_toolchain_identity(),
+        change,
+    )
 }

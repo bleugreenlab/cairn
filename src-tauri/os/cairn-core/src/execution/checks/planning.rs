@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::cache::ReusableCheckLookup;
 use crate::fleet::purpose::RegenerationLease;
 use cairn_config::project_source::ConfigRevision;
 

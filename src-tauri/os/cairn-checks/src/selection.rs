@@ -1,14 +1,14 @@
 use cairn_fleet::check_declaration::MemoryClass;
 use std::collections::{BTreeSet, HashMap};
 
-use crate::config::project_settings::CheckCommand;
-use crate::execution::inputs::{InputSelector, ResolvedInputs, RustCompileProof};
+use crate::inputs::{InputSelector, ResolvedInputs, RustCompileProof};
+use cairn_config::project_settings::CheckCommand;
 use cairn_core_base::jj::GraphFileChange;
 
 const CHANGED_FILES_PLACEHOLDER: &str = "{changedFiles}";
-pub(crate) const TARGETS_PLACEHOLDER: &str = "{targets}";
+pub const TARGETS_PLACEHOLDER: &str = "{targets}";
 
-pub(crate) fn whole_suite_command(check: &CheckCommand) -> Result<String, String> {
+pub fn whole_suite_command(check: &CheckCommand) -> Result<String, String> {
     if let Some(explicit) = check.full_command.as_deref() {
         if explicit.trim().is_empty() {
             return Err("fullCommand must not be empty".to_string());
@@ -81,29 +81,29 @@ pub enum CheckScope {
 #[serde(rename_all = "camelCase")]
 pub struct CheckPlan {
     #[serde(default = "workspace_reuse_default")]
-    pub(crate) workspace_inputs_reusable: bool,
-    pub(crate) name: String,
-    pub(crate) applies: bool,
-    pub(crate) command: String,
-    pub(crate) scope: CheckScope,
-    pub(crate) resource_class: crate::config::project_settings::CheckResourceClass,
-    pub(crate) verdict_environment_names: Vec<String>,
-    pub(crate) verdict_platforms: Vec<String>,
-    pub(crate) verdict_runtime: Vec<(String, String)>,
+    pub workspace_inputs_reusable: bool,
+    pub name: String,
+    pub applies: bool,
+    pub command: String,
+    pub scope: CheckScope,
+    pub resource_class: cairn_config::project_settings::CheckResourceClass,
+    pub verdict_environment_names: Vec<String>,
+    pub verdict_platforms: Vec<String>,
+    pub verdict_runtime: Vec<(String, String)>,
     #[serde(default)]
-    pub(crate) reuse_refusal: Option<String>,
+    pub reuse_refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) verdict_executor_ids: Option<Vec<String>>,
+    pub verdict_executor_ids: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) config_error: Option<String>,
+    pub config_error: Option<String>,
     #[serde(default)]
-    pub(crate) memory_class: MemoryClass,
+    pub memory_class: MemoryClass,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) fixes: bool,
+    pub fixes: bool,
 }
 
 impl CheckPlan {
-    pub(crate) fn allows_key_reuse(&self) -> bool {
+    pub fn allows_key_reuse(&self) -> bool {
         self.workspace_inputs_reusable && self.reuse_refusal.is_none()
     }
 }
@@ -112,13 +112,13 @@ fn workspace_reuse_default() -> bool {
     true
 }
 
-pub(crate) fn consider_workspace_inputs(plans: &mut [CheckPlan]) {
+pub fn consider_workspace_inputs(plans: &mut [CheckPlan]) {
     for plan in plans {
         plan.applies = true;
     }
 }
 
-pub(crate) fn plan_checks(
+pub fn plan_checks(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
     changed_files: &[GraphFileChange],
@@ -146,7 +146,7 @@ fn unexpandable_plan(
          form of this command to fall back to."
     );
     log::warn!("{error}");
-    let runtime = crate::execution::check_identity::verdict_runtime(check);
+    let runtime = crate::check_identity::verdict_runtime(check);
     CheckPlan {
         workspace_inputs_reusable: true,
         name: name.to_string(),
@@ -154,11 +154,9 @@ fn unexpandable_plan(
         command: check.command.clone(),
         scope: CheckScope::Full,
         resource_class: check.resource_class,
-        verdict_environment_names: crate::execution::check_identity::verdict_environment_names(
-            check,
-        ),
-        verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
-        verdict_runtime: crate::execution::check_identity::expected_verdict_runtime(
+        verdict_environment_names: crate::check_identity::verdict_environment_names(check),
+        verdict_platforms: crate::check_identity::verdict_platforms(check),
+        verdict_runtime: crate::check_identity::expected_verdict_runtime(
             &runtime,
             expected_toolchain,
         ),
@@ -178,9 +176,9 @@ fn plan_one(
     expected_toolchain: &str,
 ) -> CheckPlan {
     let selector = inputs.for_check(name);
-    let runtime = crate::execution::check_identity::verdict_runtime(check);
+    let runtime = crate::check_identity::verdict_runtime(check);
     let verdict_runtime =
-        || crate::execution::check_identity::expected_verdict_runtime(&runtime, expected_toolchain);
+        || crate::check_identity::expected_verdict_runtime(&runtime, expected_toolchain);
     let full_plan = |scope: CheckScope, applies: bool| {
         let (command, config_error) = if !contains_selector_placeholder(&check.command) {
             (check.command.clone(), None)
@@ -202,10 +200,8 @@ fn plan_one(
             command,
             scope,
             resource_class: check.resource_class,
-            verdict_environment_names: crate::execution::check_identity::verdict_environment_names(
-                check,
-            ),
-            verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
+            verdict_environment_names: crate::check_identity::verdict_environment_names(check),
+            verdict_platforms: crate::check_identity::verdict_platforms(check),
             verdict_runtime: verdict_runtime(),
             reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
             verdict_executor_ids: None,
@@ -256,10 +252,8 @@ fn plan_one(
             command,
             scope: CheckScope::Partial,
             resource_class: check.resource_class,
-            verdict_environment_names: crate::execution::check_identity::verdict_environment_names(
-                check,
-            ),
-            verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
+            verdict_environment_names: crate::check_identity::verdict_environment_names(check),
+            verdict_platforms: crate::check_identity::verdict_platforms(check),
             verdict_runtime: verdict_runtime(),
             reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
             verdict_executor_ids: None,
@@ -287,9 +281,10 @@ fn plan_one(
                     command,
                     scope: CheckScope::Partial,
                     resource_class: check.resource_class,
-                    verdict_environment_names:
-                        crate::execution::check_identity::verdict_environment_names(check),
-                    verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
+                    verdict_environment_names: crate::check_identity::verdict_environment_names(
+                        check,
+                    ),
+                    verdict_platforms: crate::check_identity::verdict_platforms(check),
                     verdict_runtime: verdict_runtime(),
                     reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
                     verdict_executor_ids: None,
@@ -309,9 +304,10 @@ fn plan_one(
                     command,
                     scope: CheckScope::Full,
                     resource_class: check.resource_class,
-                    verdict_environment_names:
-                        crate::execution::check_identity::verdict_environment_names(check),
-                    verdict_platforms: crate::execution::check_identity::verdict_platforms(check),
+                    verdict_environment_names: crate::check_identity::verdict_environment_names(
+                        check,
+                    ),
+                    verdict_platforms: crate::check_identity::verdict_platforms(check),
                     verdict_runtime: verdict_runtime(),
                     reuse_refusal: runtime.reuse_refusal().map(str::to_owned),
                     verdict_executor_ids: None,
@@ -330,17 +326,17 @@ const RELATED_RUST_COMMAND: &str = "bun run test:rust {changedFiles}";
 
 const RUST_LINT_COMMAND: &str = "bun run check:rust";
 
-pub(crate) fn can_prove_rust_compile(command: &str) -> bool {
+pub fn can_prove_rust_compile(command: &str) -> bool {
     command == RELATED_RUST_COMMAND
         || command == RUST_LINT_COMMAND
         || command.starts_with("cargo ")
         || command.starts_with("cd src-tauri && cargo ")
 }
 
-pub(crate) fn command_compiled_crates(
+pub fn command_compiled_crates(
     command: &str,
     inputs: &ResolvedInputs,
-    tree: &crate::execution::inputs::TreeSnapshot<'_>,
+    tree: &crate::inputs::TreeSnapshot<'_>,
 ) -> Option<BTreeSet<String>> {
     if command == RUST_LINT_COMMAND {
         return inputs.rust_lint_workspace_members(tree);
@@ -351,12 +347,12 @@ pub(crate) fn command_compiled_crates(
         .map(|proof| proof.touched())
 }
 
-pub(crate) fn guaranteed_rust_compile(
+pub fn guaranteed_rust_compile(
     plan: &CheckPlan,
     check: &CheckCommand,
     inputs: &ResolvedInputs,
     changed: &[GraphFileChange],
-    tree: &crate::execution::inputs::TreeSnapshot<'_>,
+    tree: &crate::inputs::TreeSnapshot<'_>,
 ) -> Option<RustCompileProof> {
     if !plan.applies || plan.config_error.is_some() {
         return None;
@@ -481,7 +477,7 @@ fn declarative_cargo_roots(command: &str, members: &BTreeSet<String>) -> Option<
     })
 }
 
-pub(crate) fn matched_change_paths(
+pub fn matched_change_paths(
     selector: &InputSelector,
     changed_files: &[GraphFileChange],
 ) -> Vec<String> {
@@ -496,7 +492,7 @@ pub(crate) fn matched_change_paths(
     }
 }
 
-pub(crate) fn keyed_by_change(selector: &InputSelector, changed_files: &[GraphFileChange]) -> bool {
+pub fn keyed_by_change(selector: &InputSelector, changed_files: &[GraphFileChange]) -> bool {
     all_candidate_paths(changed_files)
         .iter()
         .any(|path| selector.matches(path))
@@ -513,18 +509,18 @@ fn all_candidate_paths(changed_files: &[GraphFileChange]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-pub(crate) fn check_input_hash(entries: &[(String, String)], selector: &InputSelector) -> String {
+pub fn check_input_hash(entries: &[(String, String)], selector: &InputSelector) -> String {
     cairn_common::check_slice::selection_hash(selected_entries(entries, selector))
 }
 
-pub(crate) fn selected_entries<'a>(
+pub fn selected_entries<'a>(
     entries: &'a [(String, String)],
     selector: &InputSelector,
 ) -> Vec<&'a (String, String)> {
     cairn_common::check_slice::selected_entries(entries, |path| selector.matches(path))
 }
 
-pub(crate) use cairn_common::check_slice::build_glob_set;
+pub use cairn_common::check_slice::build_glob_set;
 
 fn placeholder_is_expandable(template: &str, placeholder: &str) -> bool {
     let Some(index) = template.find(placeholder) else {
@@ -638,9 +634,9 @@ mod tests {
             impact: impact.map(|globs| globs.iter().map(|s| s.to_string()).collect()),
             scope: None,
             main_impact: Vec::new(),
-            policy: crate::config::project_settings::CheckPolicy::Advisory,
-            when: crate::config::project_settings::CheckWhen::Write,
-            resource_class: crate::config::project_settings::CheckResourceClass::Shared,
+            policy: cairn_config::project_settings::CheckPolicy::Advisory,
+            when: cairn_config::project_settings::CheckWhen::Write,
+            resource_class: cairn_config::project_settings::CheckResourceClass::Shared,
             timeout: None,
             executor: None,
             verdict_environment: Vec::new(),
@@ -655,11 +651,11 @@ mod tests {
         }
     }
 
-    fn inputs(checks: &HashMap<String, CheckCommand>) -> crate::execution::inputs::ResolvedInputs {
-        crate::execution::inputs::ResolvedInputs::resolve(
+    fn inputs(checks: &HashMap<String, CheckCommand>) -> crate::inputs::ResolvedInputs {
+        crate::inputs::ResolvedInputs::resolve(
             checks,
             &HashMap::new(),
-            &crate::execution::inputs::TreeSnapshot::empty(),
+            &crate::inputs::TreeSnapshot::empty(),
         )
     }
 
@@ -1067,7 +1063,7 @@ mod tests {
         );
     }
 
-    use crate::execution::inputs::fixtures::TreeFixture;
+    use crate::inputs::fixtures::TreeFixture;
 
     fn plan_on_tree(
         check: CheckCommand,
@@ -1076,7 +1072,7 @@ mod tests {
     ) -> CheckPlan {
         let map = HashMap::from([("check".to_string(), check)]);
         let entries = tree.entries();
-        let snapshot = crate::execution::inputs::TreeSnapshot::new(Some(&entries), tree);
+        let snapshot = crate::inputs::TreeSnapshot::new(Some(&entries), tree);
         let inputs = ResolvedInputs::resolve(&map, &HashMap::new(), &snapshot);
         plan_checks(&map, &inputs, changed, "").pop().unwrap()
     }
@@ -1124,7 +1120,7 @@ mod tests {
             check("bun run test:rust {changedFiles}", Some(&["src-tauri/**"])),
         )]);
         let entries = tree.entries();
-        let snapshot = crate::execution::inputs::TreeSnapshot::new(Some(&entries), &tree);
+        let snapshot = crate::inputs::TreeSnapshot::new(Some(&entries), &tree);
         let inputs = ResolvedInputs::resolve(&checks, &HashMap::new(), &snapshot);
         let proof = |path| {
             let changed = [change(path, "modified")];

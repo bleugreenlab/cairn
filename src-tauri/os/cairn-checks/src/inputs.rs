@@ -1,31 +1,31 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::config::project_settings::{CheckCommand, CheckScopeSelector};
-use crate::execution::selection::build_glob_set;
+use crate::selection::build_glob_set;
+use cairn_config::project_settings::{CheckCommand, CheckScopeSelector};
 
 const GRAPH_MEMO_CAPACITY: usize = 8;
 
-pub(crate) trait BlobReader: Send + Sync {
+pub trait BlobReader: Send + Sync {
     fn read(&self, ids: &[&str]) -> Result<HashMap<String, Vec<u8>>, String>;
 }
 
-#[cfg(test)]
-pub(crate) struct NoBlobs;
+#[cfg(any(test, feature = "test-utils"))]
+pub struct NoBlobs;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl BlobReader for NoBlobs {
     fn read(&self, _ids: &[&str]) -> Result<HashMap<String, Vec<u8>>, String> {
         Ok(HashMap::new())
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 static NO_BLOBS: NoBlobs = NoBlobs;
 
-pub(crate) struct TreeBlobs<'a> {
-    pub(crate) jj: &'a cairn_core_base::jj::JjEnv,
-    pub(crate) repository: &'a std::path::Path,
+pub struct TreeBlobs<'a> {
+    pub jj: &'a cairn_core_base::jj::JjEnv,
+    pub repository: &'a std::path::Path,
 }
 
 impl BlobReader for TreeBlobs<'_> {
@@ -34,20 +34,20 @@ impl BlobReader for TreeBlobs<'_> {
     }
 }
 
-pub(crate) struct WitnessedBlobs<'a> {
+pub struct WitnessedBlobs<'a> {
     inner: &'a dyn BlobReader,
     failed: std::sync::atomic::AtomicBool,
 }
 
 impl<'a> WitnessedBlobs<'a> {
-    pub(crate) fn new(inner: &'a dyn BlobReader) -> Self {
+    pub fn new(inner: &'a dyn BlobReader) -> Self {
         Self {
             inner,
             failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    pub(crate) fn any_failed(&self) -> bool {
+    pub fn any_failed(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
@@ -101,18 +101,18 @@ mod witnessed_blobs_tests {
     }
 }
 
-pub(crate) struct TreeSnapshot<'a> {
+pub struct TreeSnapshot<'a> {
     entries: Option<&'a [(String, String)]>,
     blobs: &'a dyn BlobReader,
 }
 
 impl<'a> TreeSnapshot<'a> {
-    pub(crate) fn new(entries: Option<&'a [(String, String)]>, blobs: &'a dyn BlobReader) -> Self {
+    pub fn new(entries: Option<&'a [(String, String)]>, blobs: &'a dyn BlobReader) -> Self {
         Self { entries, blobs }
     }
 
-    #[cfg(test)]
-    pub(crate) fn empty() -> TreeSnapshot<'static> {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn empty() -> TreeSnapshot<'static> {
         TreeSnapshot {
             entries: None,
             blobs: &NO_BLOBS,
@@ -120,7 +120,7 @@ impl<'a> TreeSnapshot<'a> {
     }
 }
 
-pub(crate) fn workspace_runner_support(tree: &TreeSnapshot<'_>) -> Result<(), String> {
+pub fn workspace_runner_support(tree: &TreeSnapshot<'_>) -> Result<(), String> {
     let entries = tree.entries.ok_or_else(|| {
         "Cannot verify Workspace runner support without the evaluated code tree".to_string()
     })?;
@@ -155,7 +155,7 @@ enum SelectorKind {
     Closure(ClosureMatcher),
 }
 
-pub(crate) struct InputSelector {
+pub struct InputSelector {
     kind: SelectorKind,
     main_only: Option<globset::GlobSet>,
     definition: Vec<String>,
@@ -163,7 +163,7 @@ pub(crate) struct InputSelector {
 }
 
 impl InputSelector {
-    pub(crate) fn everything() -> Self {
+    pub fn everything() -> Self {
         Self {
             kind: SelectorKind::Everything,
             main_only: None,
@@ -172,7 +172,7 @@ impl InputSelector {
         }
     }
 
-    pub(crate) fn from_globs(globs: &[String]) -> Self {
+    pub fn from_globs(globs: &[String]) -> Self {
         let mut definition = globs.to_vec();
         definition.sort();
         match build_glob_set(globs) {
@@ -215,7 +215,7 @@ impl InputSelector {
         self
     }
 
-    pub(crate) fn matches(&self, path: &str) -> bool {
+    pub fn matches(&self, path: &str) -> bool {
         self.triggers(path)
             || self
                 .main_only
@@ -223,7 +223,7 @@ impl InputSelector {
                 .is_some_and(|set| set.is_match(path))
     }
 
-    pub(crate) fn triggers(&self, path: &str) -> bool {
+    pub fn triggers(&self, path: &str) -> bool {
         match &self.kind {
             SelectorKind::Everything | SelectorKind::Unresolved => true,
             SelectorKind::Globs(set) => set.is_match(path),
@@ -231,23 +231,23 @@ impl InputSelector {
         }
     }
 
-    pub(crate) fn definition(&self) -> &[String] {
+    pub fn definition(&self) -> &[String] {
         &self.definition
     }
 
-    pub(crate) fn keys_on_whole_tree(&self) -> bool {
+    pub fn keys_on_whole_tree(&self) -> bool {
         matches!(self.kind, SelectorKind::Everything)
     }
 
-    pub(crate) fn is_declared(&self) -> bool {
+    pub fn is_declared(&self) -> bool {
         !matches!(self.kind, SelectorKind::Everything)
     }
 
-    pub(crate) fn narrows(&self) -> bool {
+    pub fn narrows(&self) -> bool {
         matches!(self.kind, SelectorKind::Globs(_) | SelectorKind::Closure(_))
     }
 
-    pub(crate) fn config_error(&self) -> Option<&str> {
+    pub fn config_error(&self) -> Option<&str> {
         self.config_error.as_deref()
     }
 }
@@ -269,7 +269,7 @@ impl std::fmt::Debug for InputSelector {
     }
 }
 
-pub(crate) struct ResolvedInputs {
+pub struct ResolvedInputs {
     selectors: HashMap<String, InputSelector>,
     extra_inputs: HashMap<String, Vec<String>>,
     rust_graph: Option<Arc<DomainGraph>>,
@@ -278,7 +278,7 @@ pub(crate) struct ResolvedInputs {
 static EVERYTHING: OnceLock<InputSelector> = OnceLock::new();
 
 impl ResolvedInputs {
-    pub(super) fn rust_for_tree(tree: &TreeSnapshot<'_>) -> Self {
+    pub fn rust_for_tree(tree: &TreeSnapshot<'_>) -> Self {
         Self {
             selectors: HashMap::new(),
             extra_inputs: HashMap::new(),
@@ -289,18 +289,18 @@ impl ResolvedInputs {
         }
     }
 
-    pub(crate) fn resolve(
+    pub fn resolve(
         checks: &HashMap<String, CheckCommand>,
         extra_inputs: &HashMap<String, Vec<String>>,
         tree: &TreeSnapshot<'_>,
     ) -> Self {
         let graph = if checks.values().any(|check| {
             check.scope.is_some()
-                || crate::execution::selection::can_prove_rust_compile(&check.command)
+                || crate::selection::can_prove_rust_compile(&check.command)
                 || check.narrow_memory_class.is_some()
                 || check
                     .command
-                    .contains(crate::execution::selection::TARGETS_PLACEHOLDER)
+                    .contains(crate::selection::TARGETS_PLACEHOLDER)
         }) {
             project_graph(tree)
         } else {
@@ -326,7 +326,7 @@ impl ResolvedInputs {
         }
     }
 
-    pub(crate) fn memory_class(
+    pub fn memory_class(
         &self,
         check: &CheckCommand,
         matched: &[String],
@@ -376,7 +376,7 @@ impl ResolvedInputs {
         graph.selection_closure(declaration, &owners).memory_class()
     }
 
-    pub(crate) fn affected_rust_members(&self, changed: &[String]) -> Option<Vec<String>> {
+    pub fn affected_rust_members(&self, changed: &[String]) -> Option<Vec<String>> {
         self.rust_graph.as_ref()?.affected_members(changed)
     }
 
@@ -421,10 +421,7 @@ impl ResolvedInputs {
             .collect()
     }
 
-    pub(crate) fn rust_lint_workspace_members(
-        &self,
-        tree: &TreeSnapshot<'_>,
-    ) -> Option<BTreeSet<String>> {
+    pub fn rust_lint_workspace_members(&self, tree: &TreeSnapshot<'_>) -> Option<BTreeSet<String>> {
         let graph = self.rust_graph.as_ref()?;
         let entries = tree.entries?;
         (graph.unmodeled.is_none()
@@ -434,7 +431,7 @@ impl ResolvedInputs {
         .then(|| graph.nodes.keys().cloned().collect())
     }
 
-    pub(super) fn rust_dependency_roots<'a>(
+    pub fn rust_dependency_roots<'a>(
         &self,
         crates: impl IntoIterator<Item = &'a str>,
     ) -> Option<BTreeSet<String>> {
@@ -467,7 +464,7 @@ impl ResolvedInputs {
         Some(roots)
     }
 
-    pub(crate) fn guaranteed_rust_compile(
+    pub fn guaranteed_rust_compile(
         &self,
         roots: &BTreeSet<String>,
         test_roots: bool,
@@ -513,7 +510,7 @@ impl ResolvedInputs {
         })
     }
 
-    pub(super) fn rust_crate_root(&self, name: &str) -> Option<&str> {
+    pub fn rust_crate_root(&self, name: &str) -> Option<&str> {
         let graph = self.rust_graph.as_ref()?;
         if graph.unmodeled.is_some() {
             return None;
@@ -521,7 +518,7 @@ impl ResolvedInputs {
         graph.nodes.get(name)?.roots.first().map(String::as_str)
     }
 
-    pub(super) fn diagnostic_crate_roots<'a>(
+    pub fn diagnostic_crate_roots<'a>(
         &self,
         named: impl IntoIterator<Item = &'a str>,
         paths: impl IntoIterator<Item = &'a str>,
@@ -546,35 +543,31 @@ impl ResolvedInputs {
         (!implicated.is_empty()).then_some(implicated)
     }
 
-    pub(crate) fn for_check(&self, name: &str) -> &InputSelector {
+    pub fn for_check(&self, name: &str) -> &InputSelector {
         self.selectors
             .get(name)
             .unwrap_or_else(|| EVERYTHING.get_or_init(InputSelector::everything))
     }
 
-    pub(crate) fn resolve_for_tree(
-        &self,
-        check: &CheckCommand,
-        tree: &TreeSnapshot<'_>,
-    ) -> InputSelector {
+    pub fn resolve_for_tree(&self, check: &CheckCommand, tree: &TreeSnapshot<'_>) -> InputSelector {
         resolve_one(check, &self.extra_inputs, tree)
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct RustCompileProof {
+pub struct RustCompileProof {
     #[serde(default)]
-    pub(crate) crates: BTreeSet<String>,
+    pub crates: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) lib_tests: BTreeSet<String>,
+    pub lib_tests: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) all_targets: BTreeSet<String>,
+    pub all_targets: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) replays: Option<String>,
+    pub replays: Option<String>,
 }
 
 impl RustCompileProof {
-    pub(crate) fn touched(&self) -> BTreeSet<String> {
+    pub fn touched(&self) -> BTreeSet<String> {
         let mut crates = self.crates.clone();
         crates.extend(self.lib_tests.iter().cloned());
         crates.extend(self.all_targets.iter().cloned());
@@ -582,7 +575,7 @@ impl RustCompileProof {
     }
 }
 
-pub(crate) fn resolve_one(
+pub fn resolve_one(
     check: &CheckCommand,
     extra_inputs: &HashMap<String, Vec<String>>,
     tree: &TreeSnapshot<'_>,
@@ -595,9 +588,9 @@ pub(crate) fn resolve_one(
     resolve_selector(check, extra_inputs, graph.as_ref())
 }
 
-pub(crate) fn selection_closure(
+pub fn selection_closure(
     snapshot: &TreeSnapshot<'_>,
-    declaration: &crate::config::project_settings::NarrowMemoryClass,
+    declaration: &cairn_config::project_settings::NarrowMemoryClass,
     packages: Option<&BTreeSet<String>>,
 ) -> cairn_fleet::check_declaration::CompileClosure {
     let Some(graph) = project_graph(snapshot) else {
@@ -612,16 +605,14 @@ pub(crate) fn selection_closure(
     }
 }
 
-pub(crate) fn any_check_declares_inputs<'a>(
-    checks: impl IntoIterator<Item = &'a CheckCommand>,
-) -> bool {
+pub fn any_check_declares_inputs<'a>(checks: impl IntoIterator<Item = &'a CheckCommand>) -> bool {
     checks
         .into_iter()
         .any(|check| check.impact.is_some() || check.scope.is_some())
 }
 
-pub(crate) fn impact_tree_config_error(check: &CheckCommand) -> Option<String> {
-    if check.tree != crate::config::project_settings::CheckTree::Impact {
+pub fn impact_tree_config_error(check: &CheckCommand) -> Option<String> {
+    if check.tree != cairn_config::project_settings::CheckTree::Impact {
         return None;
     }
     let problem = if check.impact.as_ref().is_none_or(|globs| globs.is_empty()) {
@@ -929,7 +920,7 @@ impl DomainGraph {
 
     fn selection_closure(
         &self,
-        declaration: &crate::config::project_settings::NarrowMemoryClass,
+        declaration: &cairn_config::project_settings::NarrowMemoryClass,
         selected: &BTreeSet<String>,
     ) -> cairn_fleet::check_declaration::CompileClosure {
         use cairn_fleet::check_declaration::CompileClosure;
@@ -981,7 +972,7 @@ impl DomainGraph {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ProjectGraph {
+pub struct ProjectGraph {
     rust: Option<Arc<DomainGraph>>,
     ts: Option<Arc<DomainGraph>>,
 }
@@ -1902,13 +1893,14 @@ fn join_relative(dir: &str, target: &str) -> String {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod fixtures {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod fixtures {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    pub(crate) struct TreeFixture {
+    #[derive(Default)]
+    pub struct TreeFixture {
         entries: Vec<(String, String)>,
         blobs: HashMap<String, Vec<u8>>,
         reads: AtomicUsize,
@@ -1922,22 +1914,18 @@ pub(crate) mod fixtures {
     }
 
     impl TreeFixture {
-        pub(crate) fn new() -> Self {
-            Self {
-                entries: Vec::new(),
-                blobs: HashMap::new(),
-                reads: AtomicUsize::new(0),
-            }
+        pub fn new() -> Self {
+            Self::default()
         }
 
-        pub(crate) fn file(mut self, path: &str, content: &str) -> Self {
+        pub fn file(mut self, path: &str, content: &str) -> Self {
             let id = blob_id(content.as_bytes());
             self.blobs.insert(id.clone(), content.as_bytes().to_vec());
             self.entries.push((path.to_string(), id));
             self
         }
 
-        pub(crate) fn source(mut self, path: &str, version: &str) -> Self {
+        pub fn source(mut self, path: &str, version: &str) -> Self {
             self.entries.push((
                 path.to_string(),
                 blob_id(format!("{path}:{version}").as_bytes()),
@@ -1945,13 +1933,13 @@ pub(crate) mod fixtures {
             self
         }
 
-        pub(crate) fn entries(&self) -> Vec<(String, String)> {
+        pub fn entries(&self) -> Vec<(String, String)> {
             let mut entries = self.entries.clone();
             entries.sort();
             entries
         }
 
-        pub(crate) fn reads(&self) -> usize {
+        pub fn reads(&self) -> usize {
             self.reads.load(Ordering::SeqCst)
         }
     }
@@ -1970,15 +1958,15 @@ pub(crate) mod fixtures {
         }
     }
 
-    pub(crate) fn repo_root() -> PathBuf {
+    pub fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(3)
-            .expect("cairn-core sits three levels under the repo root")
+            .expect("cairn-checks sits three levels under the repo root")
             .to_path_buf()
     }
 
-    pub(crate) fn real_workspace() -> TreeFixture {
+    pub fn real_workspace() -> TreeFixture {
         let root = repo_root();
         let mut paths: Vec<String> = vec![
             "src-tauri/Cargo.toml".to_string(),
@@ -2048,7 +2036,7 @@ mod tests {
         let fixture = real_workspace();
         let entries = fixture.entries();
         let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
-        let declaration = crate::config::project_settings::NarrowMemoryClass {
+        let declaration = cairn_config::project_settings::NarrowMemoryClass {
             excludes_crates: vec!["cairn-core".into(), "cairn".into()],
             excludes_selected: vec!["cairn-vcs".into()],
         };
@@ -2087,7 +2075,7 @@ version = "0.1.0"
             );
         let entries = fixture.entries();
         let snapshot = TreeSnapshot::new(Some(&entries), &fixture);
-        let declaration = crate::config::project_settings::NarrowMemoryClass {
+        let declaration = cairn_config::project_settings::NarrowMemoryClass {
             excludes_crates: vec!["heavy".into()],
             excludes_selected: vec![],
         };
@@ -2101,7 +2089,7 @@ version = "0.1.0"
         );
     }
     use super::*;
-    use crate::config::project_settings::{CheckPolicy, CheckResourceClass, CheckWhen};
+    use cairn_config::project_settings::{CheckPolicy, CheckResourceClass, CheckWhen};
 
     fn check(command: &str, impact: Option<&[&str]>, scope: Option<&[&str]>) -> CheckCommand {
         CheckCommand {
@@ -2998,7 +2986,7 @@ mid = { path = "os/mid", package = "cairn-mid" }
 
     fn split_check() -> CheckCommand {
         CheckCommand {
-            narrow_memory_class: Some(crate::config::project_settings::NarrowMemoryClass {
+            narrow_memory_class: Some(cairn_config::project_settings::NarrowMemoryClass {
                 excludes_crates: vec!["cairn-core".into(), "cairn".into()],
                 excludes_selected: vec!["cairn-sandbox".into(), "cairn-vcs".into()],
             }),
@@ -3089,10 +3077,10 @@ mid = { path = "os/mid", package = "cairn-mid" }
         let none = HashMap::new();
         for narrow in [
             &["src-tauri/os/cairn-common/src/paths.rs"][..],
+            &["src-tauri/cairn-exec/src/lib.rs"],
             &["src-tauri/os/cairn-uri/src/lib.rs"],
             &["src-tauri/os/cairn-models/tests/pin.rs"],
             &["src-tauri/os/cairn-db/src/storage/mod.rs"],
-            &["src-tauri/cairn-exec/src/lib.rs"],
             &[
                 "src-tauri/os/cairn-common/src/paths.rs",
                 "src-tauri/os/cairn-uri/src/lib.rs",

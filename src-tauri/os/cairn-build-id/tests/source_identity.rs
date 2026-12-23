@@ -203,9 +203,9 @@ fn edits_to_check_semantics_move_both_identities() {
     let workspace = Workspace::new();
     let mut before = workspace.build();
     for relative in [
-        "os/cairn-core/src/execution/selection.rs",
-        "os/cairn-core/src/execution/check_parsers.rs",
-        "os/cairn-core/src/execution/lint_baseline.rs",
+        "os/cairn-checks/src/selection.rs",
+        "os/cairn-checks/src/check_parsers.rs",
+        "os/cairn-checks/src/lint_baseline.rs",
         "os/cairn-core/src/execution/checks_turn_end.rs",
         "os/cairn-core/src/execution/checks/planning.rs",
         "os/cairn-checkenv/src/lib.rs",
@@ -226,18 +226,13 @@ fn edits_to_check_semantics_move_both_identities() {
 #[test]
 fn a_missing_check_semantics_root_fails_the_build_naming_it() {
     let workspace = Workspace::new();
-    std::fs::remove_file(
-        workspace
-            .root
-            .join("os/cairn-core/src/execution/check_parsers.rs"),
-    )
-    .unwrap();
+    std::fs::remove_file(workspace.root.join("os/cairn-checks/src/check_parsers.rs")).unwrap();
     let error = workspace
         .try_build()
         .err()
         .expect("a missing root must fail the build");
     assert!(
-        error.contains("check-semantics root os/cairn-core/src/execution/check_parsers.rs"),
+        error.contains("check-semantics root os/cairn-checks/src/check_parsers.rs"),
         "{error}"
     );
 }

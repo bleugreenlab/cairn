@@ -1,0 +1,39 @@
+[package]
+name = "cairn-checks"
+version.workspace = true
+edition = "2021"
+license = "BUSL-1.1"
+description = "Check evidence, selection, and result storage"
+
+[dependencies]
+cairn-cfg-gates = { path = "../cairn-cfg-gates" }
+cairn-checkenv = { path = "../cairn-checkenv" }
+cairn-common = { path = "../cairn-common" }
+cairn-config = { path = "../cairn-config" }
+cairn-core-base = { path = "../cairn-core-base" }
+cairn-db = { path = "../cairn-db" }
+cairn-fleet = { path = "../cairn-fleet" }
+cairn-platform = { path = "../cairn-platform" }
+cairn-vcs = { path = "../cairn-vcs" }
+chrono = "0.4"
+globset = "0.4"
+json5 = "0.4"
+log = "0.4"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "time"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+cairn-checkenv = { path = "../cairn-checkenv", features = ["test-utils"] }
+ctor = { version = "1", default-features = false }
+cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
+serde_yaml = "0.9"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[features]
+test-utils = ["cairn-core-base/test-utils"]

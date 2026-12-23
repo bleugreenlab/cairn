@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::callback::types::ChangeItem;
 
+pub use cairn_common::shell_words::normalize_command;
 pub use cairn_core_base::labels::crud::DEFAULT_WORKSPACE_ID as WORKSPACE_ID;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -403,30 +404,5 @@ mod tests {
         assert_ne!(spend.scope, other.scope);
         assert_ne!(spend.scope, sign_in.scope);
         assert!(spend.summary.contains("acc_1"), "{}", spend.summary);
-    }
-}
-
-pub fn normalize_command(cmd: &str) -> String {
-    cairn_common::shell_words::command_for_classification(cmd)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[cfg(test)]
-mod command_normalization_tests {
-    use super::normalize_command;
-
-    #[test]
-    fn normalize_command_reads_through_only_a_whole_line_launcher() {
-        assert_eq!(
-            normalize_command("bash -lc 'git status --short'"),
-            normalize_command("git status --short")
-        );
-        let chained = "bash -c 'echo a' && echo 'b   c'";
-        assert_eq!(
-            normalize_command(chained),
-            chained.split_whitespace().collect::<Vec<_>>().join(" ")
-        );
     }
 }

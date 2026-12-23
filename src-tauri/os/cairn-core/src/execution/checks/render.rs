@@ -563,15 +563,7 @@ pub fn suppressed_check_message(suppressed: &SuppressedCheck) -> String {
     }
 }
 
-pub fn lane_breaker_sentence(suppressed: &SuppressedCheck) -> String {
-    let signature = suppressed.lane_signature().unwrap_or_default();
-    format!(
-        "tripped after {} identical infrastructure failures (sig {}: \"{}\"); waits for a new input, a change in the machines that can run it, or a genuine verdict for this input",
-        suppressed.streak(),
-        crate::execution::lane_breaker::short_signature(signature),
-        crate::execution::lane_breaker::evidence_excerpt(&suppressed.evidence().output_tail),
-    )
-}
+pub use cairn_checks::lane_breaker::lane_breaker_sentence;
 
 pub fn format_check_summary(
     results: &[CheckOutcome],

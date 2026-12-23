@@ -7299,7 +7299,9 @@ fn observation_of(
 #[tokio::test]
 async fn a_rust_lint_red_stores_its_findings_ahead_of_the_compile_chatter() {
     let db = cache_db().await;
-    let fixture = compact_json(include_str!("../fixtures/rust_lint_result.json"));
+    let fixture = compact_json(include_str!(
+        "../../../../cairn-checks/src/fixtures/rust_lint_result.json"
+    ));
     let outcome = run_rust_lint(
         db.clone(),
         "ih-lint-red",

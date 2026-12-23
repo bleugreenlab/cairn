@@ -3,12 +3,12 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::execution::check_evidence::{EvidenceAccounting, Ingestion, NAMED_IDS, RERUN_PASS};
-use crate::execution::checks::{RustcDiagnostic, RustcSpan};
+use crate::check_evidence::{EvidenceAccounting, Ingestion, NAMED_IDS, RERUN_PASS};
+use crate::failure::{RustcDiagnostic, RustcSpan};
 
 const FAILURE_EXCERPT_CHARS: usize = 1_500;
 
-pub(crate) const MAX_FAILURE_NAMES: usize = 5;
+pub const MAX_FAILURE_NAMES: usize = 5;
 
 const MESSAGE_CHARS: usize = 240;
 
@@ -16,29 +16,29 @@ const MESSAGE_CHARS: usize = 240;
 // command input.
 const REPORT_CHARS: usize = 1_500;
 
-pub(crate) const RUST_LINT_PARSER: &str = "rust-lint";
+pub const RUST_LINT_PARSER: &str = "rust-lint";
 
-pub(crate) const ESLINT_PARSER: &str = "eslint";
+pub const ESLINT_PARSER: &str = "eslint";
 
 const LINT_PARSERS: [&str; 2] = [RUST_LINT_PARSER, ESLINT_PARSER];
 
-pub(crate) fn is_lint_parser(parser: &str) -> bool {
+pub fn is_lint_parser(parser: &str) -> bool {
     LINT_PARSERS.contains(&parser)
 }
 
 // WHY: mirrors MAX_RECORDED_FINDINGS in scripts/lib/lint-baseline.ts; a set past it is dropped, not
 // truncated, because a truncated baseline subtracts too little.
-pub(crate) const MAX_LINT_TREE_FINDINGS: usize = 1_000;
+pub const MAX_LINT_TREE_FINDINGS: usize = 1_000;
 
 const FINGERPRINT_CHARS: usize = 1_000;
 
-pub(crate) const BUN_TEST_PARSER: &str = "bun-test";
+pub const BUN_TEST_PARSER: &str = "bun-test";
 
-pub(crate) const CARGO_TEST_PARSER: &str = "cargo-test";
+pub const CARGO_TEST_PARSER: &str = "cargo-test";
 
 const TEST_RUNNER_PARSERS: [&str; 4] = ["nextest", "vitest", BUN_TEST_PARSER, CARGO_TEST_PARSER];
 
-pub(crate) fn is_test_runner_parser(parser: &str) -> bool {
+pub fn is_test_runner_parser(parser: &str) -> bool {
     TEST_RUNNER_PARSERS.contains(&parser)
 }
 
@@ -46,105 +46,105 @@ pub(crate) fn is_test_runner_parser(parser: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct ParsedCheckResult {
     #[serde(default = "current_result_schema_version")]
-    pub(crate) schema_version: u32,
+    pub schema_version: u32,
     #[serde(default)]
-    pub(crate) complete: bool,
+    pub complete: bool,
     #[serde(default = "unknown_selection")]
-    pub(crate) selection: String,
+    pub selection: String,
     #[serde(default)]
-    pub(crate) tests: Vec<CheckTestResult>,
+    pub tests: Vec<CheckTestResult>,
     #[serde(default)]
-    pub(crate) undeclared_skips: usize,
+    pub undeclared_skips: usize,
     pub parser: String,
-    pub(crate) passed: usize,
-    pub(crate) failed: usize,
+    pub passed: usize,
+    pub failed: usize,
     #[serde(default)]
-    pub(crate) suite_failures: usize,
-    pub(crate) skipped: usize,
+    pub suite_failures: usize,
+    pub skipped: usize,
     #[serde(default)]
-    pub(crate) deferred: usize,
-    pub(crate) failures: Vec<CheckFailure>,
+    pub deferred: usize,
+    pub failures: Vec<CheckFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) report: Option<String>,
+    pub report: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) phases: Option<CheckPhases>,
+    pub phases: Option<CheckPhases>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) unverified: Option<String>,
+    pub unverified: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) lint_findings: Option<LintFindings>,
+    pub lint_findings: Option<LintFindings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) plan_audit: Option<ParsedPlanAudit>,
+    pub plan_audit: Option<ParsedPlanAudit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting: Option<EvidenceAccounting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) ingestion: Option<Ingestion>,
+    pub ingestion: Option<Ingestion>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) compile_diagnostics: Vec<RustcDiagnostic>,
+    pub compile_diagnostics: Vec<RustcDiagnostic>,
 }
 
-pub(crate) const PLAN_AUDIT_FAILURE_PREFIX: &str = "plan-audit ";
+pub const PLAN_AUDIT_FAILURE_PREFIX: &str = "plan-audit ";
 
-pub(crate) const PLAN_AUDIT_EXIT_CODE: i32 = 1;
+pub const PLAN_AUDIT_EXIT_CODE: i32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ParsedPlanAudit {
-    pub(crate) state: String,
+pub struct ParsedPlanAudit {
+    pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) note: Option<String>,
+    pub note: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) ran_no_test: bool,
+    pub ran_no_test: bool,
     #[serde(default = "unknown_selection")]
-    pub(crate) selection: String,
+    pub selection: String,
     #[serde(default)]
-    pub(crate) explained: usize,
+    pub explained: usize,
     #[serde(default)]
-    pub(crate) rows: Vec<PlanAuditRow>,
+    pub rows: Vec<PlanAuditRow>,
     #[serde(flatten)]
-    pub(crate) measurements: serde_json::Map<String, serde_json::Value>,
+    pub measurements: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ParsedPlanAudit {
-    pub(crate) fn evaluated(&self) -> bool {
+    pub fn evaluated(&self) -> bool {
         self.state == "evaluated"
     }
 
-    pub(crate) fn tells_it_went_unjudged(&self) -> bool {
+    pub fn tells_it_went_unjudged(&self) -> bool {
         !self.evaluated() && (!self.ran_no_test || self.selection == "full")
     }
 
-    pub(crate) fn gating(&self) -> impl Iterator<Item = &PlanAuditRow> {
+    pub fn gating(&self) -> impl Iterator<Item = &PlanAuditRow> {
         self.rows.iter().filter(|row| row.gates())
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct PlanAuditRow {
-    pub(crate) id: String,
-    pub(crate) status: String,
-    pub(crate) file: String,
-    pub(crate) rule: String,
-    pub(crate) table: String,
-    pub(crate) statement: String,
+pub struct PlanAuditRow {
+    pub id: String,
+    pub status: String,
+    pub file: String,
+    pub rule: String,
+    pub table: String,
+    pub statement: String,
     #[serde(default)]
-    pub(crate) lines: Vec<i64>,
+    pub lines: Vec<i64>,
     #[serde(default)]
-    pub(crate) columns: Vec<String>,
+    pub columns: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) sql_head: Option<String>,
+    pub sql_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) issue: Option<String>,
+    pub issue: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) kind: Option<String>,
+    pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) known_shape: Option<String>,
+    pub known_shape: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) excerpt: Option<String>,
+    pub excerpt: Option<String>,
 }
 
 impl PlanAuditRow {
-    pub(crate) fn gates(&self) -> bool {
+    pub fn gates(&self) -> bool {
         plan_audit_status_gates(&self.status)
     }
 
@@ -181,50 +181,50 @@ impl PlanAuditRow {
     }
 }
 
-pub(crate) fn plan_audit_status_gates(status: &str) -> bool {
+pub fn plan_audit_status_gates(status: &str) -> bool {
     matches!(status, "failed" | "stale")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LintFindings {
+pub struct LintFindings {
     #[serde(default)]
-    pub(crate) tree: Option<Vec<String>>,
+    pub tree: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) baseline: Option<LintBaselineRecord>,
+    pub baseline: Option<LintBaselineRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LintBaselineRecord {
-    pub(crate) base: String,
-    pub(crate) commit: String,
-    pub(crate) tree: String,
-    pub(crate) input_hash: String,
+    pub base: String,
+    pub commit: String,
+    pub tree: String,
+    pub input_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) inherited: Option<usize>,
+    pub inherited: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) resolved: Option<usize>,
+    pub resolved: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) missing: Option<String>,
+    pub missing: Option<String>,
 }
 
 impl ParsedCheckResult {
-    pub(crate) fn lint_tree_findings(&self) -> Option<&[String]> {
+    pub fn lint_tree_findings(&self) -> Option<&[String]> {
         self.lint_findings.as_ref()?.tree.as_deref()
     }
 
-    pub(crate) fn plan_audit_gating(&self) -> usize {
+    pub fn plan_audit_gating(&self) -> usize {
         self.plan_audit
             .as_ref()
             .map_or(0, |audit| audit.gating().count())
     }
 
-    pub(crate) fn exit_is_plan_audits(&self, exit: Option<i32>) -> bool {
+    pub fn exit_is_plan_audits(&self, exit: Option<i32>) -> bool {
         exit == Some(PLAN_AUDIT_EXIT_CODE) && self.plan_audit_gating() > 0
     }
 
-    pub(crate) fn plan_audit_not_evaluated(&self) -> Option<String> {
+    pub fn plan_audit_not_evaluated(&self) -> Option<String> {
         self.plan_audit
             .as_ref()
             .filter(|audit| audit.tells_it_went_unjudged())
@@ -257,15 +257,15 @@ pub struct CheckPhases {
 #[serde(rename_all = "camelCase")]
 pub struct CheckPhasePass {
     pub name: String,
-    pub(crate) wall_ms: u64,
+    pub wall_ms: u64,
     pub compile_ms: u64,
     pub test_ms: u64,
     #[serde(default)]
-    pub(crate) compiled_units: u64,
+    pub compiled_units: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) local_units: Option<u64>,
+    pub local_units: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) compiled_crates: Vec<String>,
+    pub compiled_crates: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_ms: Option<u64>,
 }
@@ -331,26 +331,26 @@ fn unknown_selection() -> String {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckTestResult {
-    pub(crate) id: String,
-    pub(crate) status: String,
+    pub id: String,
+    pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) duration_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
     #[serde(default = "one_attempt")]
-    pub(crate) attempts: u32,
+    pub attempts: u32,
     #[serde(default)]
-    pub(crate) retried: bool,
+    pub retried: bool,
     #[serde(default)]
-    pub(crate) flaky: bool,
+    pub flaky: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) failure_message: Option<String>,
+    pub failure_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) skip_reason: Option<String>,
+    pub skip_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) skip_declaration: Option<String>,
+    pub skip_declaration: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) skip_declaration_source: Option<String>,
+    pub skip_declaration_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) started_offset_ms: Option<u64>,
+    pub started_offset_ms: Option<u64>,
 }
 
 fn one_attempt() -> u32 {
@@ -358,7 +358,7 @@ fn one_attempt() -> u32 {
 }
 
 impl CheckTestResult {
-    pub(crate) fn is_plain_pass(&self) -> bool {
+    pub fn is_plain_pass(&self) -> bool {
         self.status == "passed"
             && self.attempts <= 1
             && !self.retried
@@ -370,7 +370,7 @@ impl CheckTestResult {
     }
 }
 
-pub(crate) fn without_plain_passes(json: &str) -> Option<String> {
+pub fn without_plain_passes(json: &str) -> Option<String> {
     use serde::Deserialize;
     let mut value: serde_json::Value = serde_json::from_str(json).ok()?;
     let tests = value.get_mut("tests")?.as_array_mut()?;
@@ -379,7 +379,7 @@ pub(crate) fn without_plain_passes(json: &str) -> Option<String> {
     (tests.len() < read).then(|| value.to_string())
 }
 
-pub(crate) fn stored_result_json(json: Option<String>) -> Option<String> {
+pub fn stored_result_json(json: Option<String>) -> Option<String> {
     json.map(|json| without_plain_passes(&json).unwrap_or(json))
 }
 
@@ -391,15 +391,15 @@ impl ParsedCheckResult {
             .find(|line| line.starts_with("Check result transfer: "))
     }
 
-    pub(crate) fn is_test_runner(&self) -> bool {
+    pub fn is_test_runner(&self) -> bool {
         self.verdict_facts().is_test_runner()
     }
 
-    pub(crate) fn is_incomplete_lint(&self) -> bool {
+    pub fn is_incomplete_lint(&self) -> bool {
         self.verdict_facts().is_incomplete_lint()
     }
 
-    pub(crate) fn tests_run(&self) -> usize {
+    pub fn tests_run(&self) -> usize {
         self.verdict_facts().tests_run()
     }
 
@@ -415,11 +415,11 @@ impl ParsedCheckResult {
         }
     }
 
-    pub(crate) fn is_fast_tier(&self) -> bool {
+    pub fn is_fast_tier(&self) -> bool {
         self.selection == FAST_TIER_SELECTION
     }
 
-    pub(crate) fn fast_tier_label(&self) -> Option<String> {
+    pub fn fast_tier_label(&self) -> Option<String> {
         self.is_fast_tier()
             .then(|| fast_tier_label(self.tests_run(), self.deferred, self.skipped))
     }
@@ -427,13 +427,13 @@ impl ParsedCheckResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerdictFacts<'a> {
-    pub(crate) parser: Cow<'a, str>,
-    pub(crate) selection: Cow<'a, str>,
-    pub(crate) complete: bool,
-    pub(crate) passed: usize,
-    pub(crate) failed: usize,
-    pub(crate) skipped: usize,
-    pub(crate) unverified: Option<Cow<'a, str>>,
+    pub parser: Cow<'a, str>,
+    pub selection: Cow<'a, str>,
+    pub complete: bool,
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub unverified: Option<Cow<'a, str>>,
 }
 
 pub const VERDICT_FACTS_SQL: &str = "CASE WHEN json_valid(target_results_json) \
@@ -441,15 +441,15 @@ pub const VERDICT_FACTS_SQL: &str = "CASE WHEN json_valid(target_results_json) \
      '$.passed','$.failed','$.skipped','$.unverified') END";
 
 impl VerdictFacts<'_> {
-    pub(crate) fn is_test_runner(&self) -> bool {
+    pub fn is_test_runner(&self) -> bool {
         is_test_runner_parser(&self.parser)
     }
 
-    pub(crate) fn is_incomplete_lint(&self) -> bool {
+    pub fn is_incomplete_lint(&self) -> bool {
         is_lint_parser(&self.parser) && !self.complete
     }
 
-    pub(crate) fn tests_run(&self) -> usize {
+    pub fn tests_run(&self) -> usize {
         self.passed + self.failed
     }
 }
@@ -481,7 +481,7 @@ impl VerdictFacts<'static> {
 
 pub const FAST_TIER_SELECTION: &str = "fast";
 
-pub(crate) fn fast_tier_label(ran: usize, deferred: usize, skipped: usize) -> String {
+pub fn fast_tier_label(ran: usize, deferred: usize, skipped: usize) -> String {
     let mut label = format!("fast tier: {ran} ran, {deferred} deferred");
     if skipped > 0 {
         label.push_str(&format!(", {skipped} skipped"));
@@ -492,9 +492,9 @@ pub(crate) fn fast_tier_label(ran: usize, deferred: usize, skipped: usize) -> St
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckFailure {
-    pub(crate) name: String,
+    pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) message: Option<String>,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -505,11 +505,11 @@ enum ParserKind {
     Tsc,
 }
 
-pub(crate) fn is_vitest_command(command: &str) -> bool {
+pub fn is_vitest_command(command: &str) -> bool {
     detect_parser(command) == Some(ParserKind::Vitest)
 }
 
-pub(crate) fn is_test_runner_command(command: &str) -> bool {
+pub fn is_test_runner_command(command: &str) -> bool {
     matches!(
         detect_parser(command),
         Some(ParserKind::Rust | ParserKind::Vitest | ParserKind::BunTest)
@@ -535,7 +535,7 @@ fn detect_parser(command: &str) -> Option<ParserKind> {
     None
 }
 
-pub(crate) fn parse_check_output(command: &str, output: &str) -> Option<ParsedCheckResult> {
+pub fn parse_check_output(command: &str, output: &str) -> Option<ParsedCheckResult> {
     let clean = strip_ansi(output);
     let parsed = parse_structured_artifact(&clean).or_else(|| match detect_parser(command) {
         Some(ParserKind::Rust) => parse_rust(&clean),
@@ -1428,7 +1428,7 @@ static NEXTEST_SLOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^\s*SLOW\s+\[[^\]]*\]\s+(?:\(\s*\d+/\d+\)\s+)?(\S+)\s+(\S+)\s*$").unwrap()
 });
 
-pub(crate) fn extract_running_tests(output: &str) -> Vec<String> {
+pub fn extract_running_tests(output: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for cap in NEXTEST_SLOW.captures_iter(output) {
@@ -1772,7 +1772,7 @@ fn parse_cargo_test(clean: &str) -> Option<ParsedCheckResult> {
     })
 }
 
-pub(crate) fn shown_failure_names<S: AsRef<str>>(names: &[S]) -> (Vec<&str>, usize) {
+pub fn shown_failure_names<S: AsRef<str>>(names: &[S]) -> (Vec<&str>, usize) {
     let (audit, tests): (Vec<&str>, Vec<&str>) = names
         .iter()
         .map(AsRef::as_ref)
@@ -1785,14 +1785,14 @@ pub(crate) fn shown_failure_names<S: AsRef<str>>(names: &[S]) -> (Vec<&str>, usi
     (shown, tests.len().saturating_sub(MAX_FAILURE_NAMES))
 }
 
-pub(crate) fn join_failure_names<S: AsRef<str>>(names: &[S]) -> String {
+pub fn join_failure_names<S: AsRef<str>>(names: &[S]) -> String {
     match shown_failure_names(names) {
         (shown, 0) => shown.join(", "),
         (shown, more) => format!("{}, +{more} more", shown.join(", ")),
     }
 }
 
-pub(crate) fn format_failure_names(parsed: &ParsedCheckResult) -> Option<String> {
+pub fn format_failure_names(parsed: &ParsedCheckResult) -> Option<String> {
     if parsed.failures.is_empty() {
         return None;
     }
@@ -1812,7 +1812,7 @@ pub(crate) fn format_failure_names(parsed: &ParsedCheckResult) -> Option<String>
     Some(format!("{count}: {names}"))
 }
 
-pub(crate) fn format_failure_excerpt(parsed: Option<&ParsedCheckResult>, raw_tail: &str) -> String {
+pub fn format_failure_excerpt(parsed: Option<&ParsedCheckResult>, raw_tail: &str) -> String {
     if let Some(p) = parsed {
         if let Some(report) = p.report.as_deref().filter(|r| !r.trim().is_empty()) {
             return report_excerpt(report, raw_tail, FAILURE_EXCERPT_CHARS);
@@ -1829,7 +1829,7 @@ pub(crate) fn format_failure_excerpt(parsed: Option<&ParsedCheckResult>, raw_tai
     anchored_tail(raw_tail, FAILURE_EXCERPT_CHARS)
 }
 
-pub(crate) fn report_excerpt(report: &str, stored_tail: &str, max: usize) -> String {
+pub fn report_excerpt(report: &str, stored_tail: &str, max: usize) -> String {
     let report = report.trim_end();
     let lead = stored_tail
         .find(report)
@@ -1838,7 +1838,7 @@ pub(crate) fn report_excerpt(report: &str, stored_tail: &str, max: usize) -> Str
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ReportedTest {
+pub enum ReportedTest {
     Failed,
     NotFailed,
 }
@@ -1862,7 +1862,7 @@ static NEXTEST_ROW: LazyLock<Regex> = LazyLock::new(|| {
 static LIBTEST_ROW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^test \S+ .*?\.\.\. (ok|FAILED|ignored)\b").unwrap());
 
-pub(crate) fn reported_test(line: &str) -> Option<ReportedTest> {
+pub fn reported_test(line: &str) -> Option<ReportedTest> {
     let clean = if line.contains('\x1b') {
         Cow::Owned(strip_ansi(line))
     } else {
@@ -1917,7 +1917,7 @@ fn head_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
-pub(crate) fn tail_chars(s: &str, max: usize) -> String {
+pub fn tail_chars(s: &str, max: usize) -> String {
     let n = s.chars().count();
     if n <= max {
         return s.to_string();
@@ -1949,7 +1949,7 @@ fn abbreviated_lines(s: &str) -> std::borrow::Cow<'_, str> {
 
 const ANCHOR_ELISION: &str = "\n…\n";
 
-pub(crate) fn anchored_tail(s: &str, max: usize) -> String {
+pub fn anchored_tail(s: &str, max: usize) -> String {
     let abbreviated = abbreviated_lines(s);
     let s = abbreviated.as_ref();
     let total = s.chars().count();
@@ -2004,7 +2004,7 @@ pub(crate) fn anchored_tail(s: &str, max: usize) -> String {
 // nonzero_exit_and_stderr_are_rendered_in_stable_item_body test.
 const STDERR_SECTION: &str = "\n\nstderr:\n";
 
-pub(crate) fn stream_tail(s: &str, max: usize) -> String {
+pub fn stream_tail(s: &str, max: usize) -> String {
     let abbreviated = abbreviated_lines(s);
     let s = abbreviated.as_ref();
     let total = s.chars().count();
@@ -2545,7 +2545,7 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn the_pass_summary_reconciles_whatever_the_rerun_skipped_beside_its_targets() {
-        use crate::execution::check_evidence::rerun_fixture;
+        use crate::check_evidence::rerun_fixture;
         let artifact = rerun_fixture::artifact_beside_ignored(2, 2, 2);
         let parsed =
             parse_check_output("bun run test:rust", &rerun_fixture::lane_output(&artifact))
@@ -2568,7 +2568,7 @@ test result: FAILED. 2 passed; 2 failed; 1 ignored; 0 measured; 0 filtered out; 
 
     #[test]
     fn a_named_rerun_summary_is_witnessed_after_the_pass_and_its_promotions_reconcile() {
-        use crate::execution::check_evidence::rerun_fixture;
+        use crate::check_evidence::rerun_fixture;
         let artifact = rerun_fixture::artifact(2);
         let parsed =
             parse_check_output("bun run test:rust", &rerun_fixture::lane_output(&artifact))
@@ -3740,8 +3740,8 @@ Exit code: 1";
         );
         assert_eq!(parsed.tests[3].duration_ms, Some(84));
         assert_eq!(
-            crate::execution::checks_status::verdict_evidence(true, Some(&parsed)),
-            crate::execution::checks_status::VerdictEvidence::Verified
+            crate::verdict::verdict_evidence(true, Some(&parsed)),
+            crate::verdict::VerdictEvidence::Verified
         );
         assert_eq!(
             parse_check_output("cd api && bun test --isolate", BUN_PASS_FIXTURE),

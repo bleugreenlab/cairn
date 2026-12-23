@@ -587,26 +587,8 @@ pub(crate) async fn claim_rearm_conn(
     })
 }
 
-pub(crate) async fn retire_answered_conn(
-    conn: &TrackedConnection,
-    job: &str,
-    head: &str,
-    lane: &str,
-    ran_at: i64,
-    publication: Option<&str>,
-) -> DbResult<()> {
-    conn.execute(
-        "UPDATE check_compile_holds
-         SET state='retired',retire_reason='fresh verdict recorded',updated_at_ms=MAX(updated_at_ms,?4)
-         WHERE job_id=?1 AND check_name=?3 AND held_at_ms<=?4
-           AND (source_publication_id IS NULL OR source_publication_id IS NOT ?5)
-           AND ((state='held' AND sealed_commit=?2)
-             OR (state='rearm_pending' AND successor_commit=?2))",
-        params![job, head, lane, ran_at, publication],
-    )
-    .await?;
-    Ok(())
-}
+#[cfg(test)]
+use crate::execution::cache::retire_answered_conn;
 
 pub(crate) async fn retire_superseded_conn(
     conn: &TrackedConnection,

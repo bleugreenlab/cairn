@@ -1,8 +1,8 @@
-use crate::config::project_settings::{CheckCommand, CheckWhen};
 use cairn_cfg_gates::{gated_spans, GatedSpan, ReadSource};
+use cairn_config::project_settings::{CheckCommand, CheckWhen};
 use std::collections::{HashMap, HashSet};
 
-pub(crate) const GATED_OSES: [&str; 2] = ["macos", "windows"];
+pub const GATED_OSES: [&str; 2] = ["macos", "windows"];
 
 const NAMED_FILES: usize = 3;
 
@@ -36,7 +36,7 @@ pub struct GapFile {
 }
 
 impl GapFile {
-    pub(crate) fn answering(&self) -> &[String] {
+    pub fn answering(&self) -> &[String] {
         if self.tests && !self.runners.is_empty() {
             &self.runners
         } else {
@@ -53,7 +53,7 @@ fn union(files: &[GapFile], of: impl Fn(&GapFile) -> &[String]) -> Vec<String> {
 }
 
 impl PlatformGap {
-    pub(crate) fn answer(&mut self, has_verdict: &dyn Fn(&str) -> bool) {
+    pub fn answer(&mut self, has_verdict: &dyn Fn(&str) -> bool) {
         for file in &mut self.files {
             file.answered_by = file
                 .answering()
@@ -64,7 +64,7 @@ impl PlatformGap {
         self.answered = self.files.iter().all(|file| file.answered_by.is_some());
     }
 
-    pub(crate) fn unanswered(&self) -> Option<PlatformGap> {
+    pub fn unanswered(&self) -> Option<PlatformGap> {
         let files: Vec<GapFile> = self
             .files
             .iter()
@@ -78,7 +78,7 @@ impl PlatformGap {
         })
     }
 
-    pub(crate) fn answered_by(&self) -> Vec<String> {
+    pub fn answered_by(&self) -> Vec<String> {
         let mut lanes: Vec<String> = self
             .files
             .iter()
@@ -90,7 +90,7 @@ impl PlatformGap {
     }
 }
 
-pub(crate) fn os_label(os: &str) -> &str {
+pub fn os_label(os: &str) -> &str {
     match os {
         "macos" => "macOS",
         "windows" => "Windows",
@@ -98,7 +98,7 @@ pub(crate) fn os_label(os: &str) -> &str {
     }
 }
 
-pub(crate) type ChangedLines = (String, Vec<(u32, u32)>);
+pub type ChangedLines = (String, Vec<(u32, u32)>);
 
 fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
@@ -137,7 +137,7 @@ fn relative<'a>(file: &'a str, dir: &str) -> &'a str {
 
 const ROOT_DIRS: [&str; 4] = ["tests", "examples", "benches", "src/bin"];
 
-pub(crate) fn crate_roots(
+pub fn crate_roots(
     files: &[&str],
     exists: &dyn Fn(&str) -> bool,
     list: &dyn Fn(&str) -> Vec<String>,
@@ -172,7 +172,7 @@ pub(crate) fn crate_roots(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RootKind {
+pub enum RootKind {
     Lib,
     Bin,
     Test,
@@ -223,20 +223,16 @@ fn package_name(manifest: &str) -> Option<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GatedHit {
-    pub(crate) os: String,
-    pub(crate) file: String,
-    pub(crate) module: String,
-    pub(crate) tests: bool,
-    pub(crate) root: RootKind,
-    pub(crate) test_path: String,
+pub struct GatedHit {
+    pub os: String,
+    pub file: String,
+    pub module: String,
+    pub tests: bool,
+    pub root: RootKind,
+    pub test_path: String,
 }
 
-pub(crate) fn gated_hits(
-    changed: &[ChangedLines],
-    spans: &[GatedSpan],
-    root: RootKind,
-) -> Vec<GatedHit> {
+pub fn gated_hits(changed: &[ChangedLines], spans: &[GatedSpan], root: RootKind) -> Vec<GatedHit> {
     let mut hits = Vec::new();
     for (file, ranges) in changed {
         for span in spans {
@@ -359,12 +355,12 @@ fn recommended_for(file: &GapFile, checks: &HashMap<String, CheckCommand>) -> Ve
     }
 }
 
-pub(crate) struct HeadTree<'a> {
-    pub(crate) read: &'a dyn ReadSource,
-    pub(crate) list: &'a dyn Fn(&str) -> Vec<String>,
+pub struct HeadTree<'a> {
+    pub read: &'a dyn ReadSource,
+    pub list: &'a dyn Fn(&str) -> Vec<String>,
 }
 
-pub(crate) fn platform_gaps(
+pub fn platform_gaps(
     patch: &str,
     tree: &HeadTree<'_>,
     checks: &HashMap<String, CheckCommand>,
@@ -510,12 +506,12 @@ fn tests_clause(files: &[&GapFile]) -> &'static str {
     }
 }
 
-pub(crate) struct LaneVerdict {
-    pub(crate) state: String,
-    pub(crate) citation: String,
+pub struct LaneVerdict {
+    pub state: String,
+    pub citation: String,
 }
 
-pub(crate) fn notice_lines(
+pub fn notice_lines(
     gap: &PlatformGap,
     verdict: &dyn Fn(&str) -> Option<LaneVerdict>,
 ) -> Vec<String> {
@@ -570,7 +566,7 @@ pub(crate) fn notice_lines(
     lines
 }
 
-pub(crate) fn merge_lines(gap: &PlatformGap) -> Vec<String> {
+pub fn merge_lines(gap: &PlatformGap) -> Vec<String> {
     let Some(open) = gap.unanswered() else {
         return Vec::new();
     };
@@ -596,7 +592,7 @@ pub(crate) fn merge_lines(gap: &PlatformGap) -> Vec<String> {
     lines
 }
 
-pub(crate) fn job_range(
+pub fn job_range(
     head: Option<&str>,
     plan: Option<(String, String)>,
     projected: Option<(String, String)>,

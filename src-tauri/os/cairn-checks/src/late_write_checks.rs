@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 const FOLDED_COMMITS_NAMED: usize = 8;
 
-pub(crate) const SHORT_COMMIT_LEN: usize = 12;
+pub const SHORT_COMMIT_LEN: usize = 12;
 
 #[derive(Debug, Default)]
 struct JobWaves {
@@ -27,21 +27,16 @@ struct State {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct LateWriteChecks {
+pub struct LateWriteChecks {
     state: Mutex<State>,
 }
 
 impl LateWriteChecks {
-    pub(crate) fn open(self: &Arc<Self>, job_id: &str, wave_id: &str) -> WaveTicket {
+    pub fn open(self: &Arc<Self>, job_id: &str, wave_id: &str) -> WaveTicket {
         self.open_ordered(job_id, wave_id, None)
     }
 
-    pub(crate) fn open_recovered(
-        self: &Arc<Self>,
-        job_id: &str,
-        wave_id: &str,
-        order: i64,
-    ) -> WaveTicket {
+    pub fn open_recovered(self: &Arc<Self>, job_id: &str, wave_id: &str, order: i64) -> WaveTicket {
         self.open_ordered(job_id, wave_id, Some(order as u64))
     }
 
@@ -77,10 +72,10 @@ impl LateWriteChecks {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub(crate) struct SupersededWaves {
-    pub(crate) commits: Vec<String>,
-    pub(crate) total: usize,
-    pub(crate) failures: Vec<FoldedFailure>,
+pub struct SupersededWaves {
+    pub commits: Vec<String>,
+    pub total: usize,
+    pub failures: Vec<FoldedFailure>,
 }
 
 impl SupersededWaves {
@@ -94,26 +89,26 @@ impl SupersededWaves {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FoldedFailure {
-    pub(crate) commit: Option<String>,
-    pub(crate) lane: String,
+pub struct FoldedFailure {
+    pub commit: Option<String>,
+    pub lane: String,
     seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaneVerdict {
+pub enum LaneVerdict {
     Passed,
     Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LateDisposition {
+pub enum LateDisposition {
     Superseded,
     Deliver(Option<SupersededWaves>),
 }
 
 #[derive(Debug)]
-pub(crate) struct WaveTicket {
+pub struct WaveTicket {
     registry: Arc<LateWriteChecks>,
     job_id: String,
     wave_id: String,
@@ -124,7 +119,7 @@ pub(crate) struct WaveTicket {
 }
 
 impl WaveTicket {
-    pub(crate) fn recorded<'a>(&self, verdicts: impl IntoIterator<Item = (&'a str, LaneVerdict)>) {
+    pub fn recorded<'a>(&self, verdicts: impl IntoIterator<Item = (&'a str, LaneVerdict)>) {
         let mut failed = Vec::new();
         let mut state = self.registry.lock();
         let job = state.jobs.entry(self.job_id.clone()).or_default();
@@ -159,7 +154,7 @@ impl WaveTicket {
             .collect()
     }
 
-    pub(crate) fn planned(&self, commit: &str) {
+    pub fn planned(&self, commit: &str) {
         let _ = self.commit.set(commit.to_string());
         let mut state = self.registry.lock();
         let job = state.jobs.entry(self.job_id.clone()).or_default();
@@ -169,7 +164,7 @@ impl WaveTicket {
         }
     }
 
-    pub(crate) fn settle_late(&self) -> LateDisposition {
+    pub fn settle_late(&self) -> LateDisposition {
         let mut state = self.registry.lock();
         let Some(job) = state.jobs.get_mut(&self.job_id) else {
             return LateDisposition::Deliver(None);
@@ -194,11 +189,11 @@ impl WaveTicket {
         LateDisposition::Deliver((superseded.total > 0).then_some(superseded))
     }
 
-    pub(crate) fn commit(&self) -> Option<&str> {
+    pub fn commit(&self) -> Option<&str> {
         self.commit.get().map(String::as_str)
     }
 
-    pub(crate) fn restore_finished(&self) {
+    pub fn restore_finished(&self) {
         let mut state = self.registry.lock();
         if let Some(job) = state.jobs.get_mut(&self.job_id) {
             if job.newest_planned == Some(self.seq) {
@@ -207,15 +202,15 @@ impl WaveTicket {
         }
     }
 
-    pub(crate) fn opened_at_ms(&self) -> i64 {
+    pub fn opened_at_ms(&self) -> i64 {
         self.opened_at_ms
     }
 
-    pub(crate) fn wave_id(&self) -> &str {
+    pub fn wave_id(&self) -> &str {
         &self.wave_id
     }
 
-    pub(crate) fn job_id(&self) -> &str {
+    pub fn job_id(&self) -> &str {
         &self.job_id
     }
 }
@@ -235,7 +230,7 @@ impl Drop for WaveTicket {
     }
 }
 
-pub(crate) fn short_commit(commit: &str) -> &str {
+pub fn short_commit(commit: &str) -> &str {
     commit.get(..SHORT_COMMIT_LEN).unwrap_or(commit)
 }
 

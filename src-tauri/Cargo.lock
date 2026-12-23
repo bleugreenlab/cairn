@@ -1093,6 +1093,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "cairn-checks"
+version = "0.14.10"
+dependencies = [
+ "cairn-cfg-gates",
+ "cairn-checkenv",
+ "cairn-common",
+ "cairn-config",
+ "cairn-core-base",
+ "cairn-db",
+ "cairn-fleet",
+ "cairn-platform",
+ "cairn-vcs",
+ "chrono",
+ "ctor",
+ "globset",
+ "json5",
+ "log",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "cairn-cmd"
 version = "0.14.10"
 dependencies = [
@@ -1226,6 +1255,7 @@ dependencies = [
  "cairn-cfg-gates",
  "cairn-channels",
  "cairn-checkenv",
+ "cairn-checks",
  "cairn-codec",
  "cairn-common",
  "cairn-config",
@@ -2136,6 +2166,7 @@ dependencies = [
  "bytes",
  "cairn-attention",
  "cairn-checkenv",
+ "cairn-checks",
  "cairn-codec",
  "cairn-common",
  "cairn-config",

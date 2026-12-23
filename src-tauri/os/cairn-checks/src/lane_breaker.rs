@@ -1,14 +1,14 @@
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
 
-use crate::execution::cache::{CheckResultCacheEntry, SuppressedCheck, SuppressedScope};
+use crate::cache::{CheckResultCacheEntry, SuppressedCheck, SuppressedScope};
 use cairn_core_base::storage::{DbResult, RowExt};
 
 pub const LANE_IDENTICAL_FAILURE_BOUND: i64 = 3;
 
-pub(crate) const LANE_SCOPE_PREFIX: &str = "lane:";
+pub const LANE_SCOPE_PREFIX: &str = "lane:";
 
-pub(crate) fn failure_signature(
+pub fn failure_signature(
     failure_kind: &str,
     cause: &str,
     exit_code: i32,
@@ -19,7 +19,7 @@ pub(crate) fn failure_signature(
     digest([failure_kind, cause, exit_code.as_str(), evidence.as_str()])
 }
 
-pub(crate) fn placement_facts(fleet: Option<&str>, environments: &[&str]) -> String {
+pub fn placement_facts(fleet: Option<&str>, environments: &[&str]) -> String {
     let mut environments = environments.to_vec();
     environments.sort_unstable();
     let mut parts = vec![fleet.unwrap_or("")];
@@ -36,7 +36,7 @@ fn digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-pub(crate) fn normalize_evidence(line: &str) -> String {
+pub fn normalize_evidence(line: &str) -> String {
     use std::sync::LazyLock;
     static MARKER_HOST: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"^(CAIRN_[A-Z_]+_EXIT: .*? (?:exited -?[0-9]+|on PATH) on )[^\s:;]+")
@@ -58,7 +58,7 @@ pub(crate) fn normalize_evidence(line: &str) -> String {
     SPACE.replace_all(&line, " ").into_owned()
 }
 
-pub(crate) fn evidence_excerpt(output_tail: &str) -> String {
+pub fn evidence_excerpt(output_tail: &str) -> String {
     const LIMIT: usize = 160;
     let mut lines = output_tail
         .lines()
@@ -82,18 +82,18 @@ pub(crate) fn evidence_excerpt(output_tail: &str) -> String {
     }
 }
 
-pub(crate) fn short_signature(signature: &str) -> &str {
+pub fn short_signature(signature: &str) -> &str {
     &signature[..signature.len().min(12)]
 }
 
-pub(crate) async fn lane_trip_conn(
+pub async fn lane_trip_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
     placement_facts: Option<&str>,
 ) -> DbResult<Option<SuppressedCheck>> {
-    let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
+    let schema = crate::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
     let runner_build = cairn_checkenv::implementation_identity();
     let mut verdicts = conn
         .query(
@@ -203,7 +203,7 @@ pub(crate) async fn lane_trip_conn(
         .map_err(cairn_core_base::storage::DbError::internal)?,
     };
     Ok(Some(SuppressedCheck {
-        domain: crate::execution::cache::InfraRepairDomain::Lane,
+        domain: crate::cache::InfraRepairDomain::Lane,
         scopes: vec![SuppressedScope {
             scope: format!("{LANE_SCOPE_PREFIX}{signature}"),
             executor_id: None,
@@ -215,20 +215,20 @@ pub(crate) async fn lane_trip_conn(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ReviewFailureFacts {
-    pub(crate) placement_facts: Option<String>,
-    pub(crate) answered_since: bool,
-    pub(crate) substrate_shape: Option<crate::execution::checks::SubstrateFailureShape>,
+pub struct ReviewFailureFacts {
+    pub placement_facts: Option<String>,
+    pub answered_since: bool,
+    pub substrate_shape: Option<crate::failure::SubstrateFailureShape>,
 }
 
-pub(crate) async fn newest_review_failure_conn(
+pub async fn newest_review_failure_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
     failure_kind: &str,
 ) -> DbResult<Option<ReviewFailureFacts>> {
-    let schema = crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
+    let schema = crate::check_identity::CHECK_RESULT_SCHEMA_VERSION as i64;
     let mut failures = conn
         .query(
             "SELECT ran_at, runner_build_id, verdict_environment_hash, placement_facts,
@@ -253,7 +253,7 @@ pub(crate) async fn newest_review_failure_conn(
     );
     let substrate_shape = substrate_shape
         .as_deref()
-        .and_then(crate::execution::checks::SubstrateFailureShape::from_stored);
+        .and_then(crate::failure::SubstrateFailureShape::from_stored);
     drop(failures);
     let mut verdicts = conn
         .query(
@@ -284,7 +284,7 @@ pub(crate) async fn newest_review_failure_conn(
     }))
 }
 
-pub(crate) async fn held_lane_conn(
+pub async fn held_lane_conn(
     conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
@@ -373,9 +373,7 @@ pub async fn held_review_lanes(
                                 project,
                                 check_name,
                                 job_id,
-                                sentence: crate::execution::checks::lane_breaker_sentence(
-                                    &suppressed,
-                                ),
+                                sentence: lane_breaker_sentence(&suppressed),
                             });
                         }
                     }
@@ -388,6 +386,16 @@ pub async fn held_review_lanes(
     }
     held.sort_by(|a, b| (&a.project, &a.check_name).cmp(&(&b.project, &b.check_name)));
     Ok(held)
+}
+
+pub fn lane_breaker_sentence(suppressed: &SuppressedCheck) -> String {
+    let signature = suppressed.lane_signature().unwrap_or_default();
+    format!(
+        "tripped after {} identical infrastructure failures (sig {}: \"{}\"); waits for a new input, a change in the machines that can run it, or a genuine verdict for this input",
+        suppressed.streak(),
+        short_signature(signature),
+        evidence_excerpt(&suppressed.evidence().output_tail),
+    )
 }
 
 #[cfg(test)]

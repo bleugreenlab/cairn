@@ -20,6 +20,7 @@ the dependency versions Cairn ships.
 |---|---|
 | `cairn-core` | Orchestration engine: recipe-based DAG execution, agent backend processes, configuration resolution, memory capture, and the business logic, with no Tauri dependency |
 | `cairn-core-base` | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
+| `cairn-checks` | Check substrate below the engine: input selection, result parsing and evidence, verdict storage and reuse, lint baselines, platform coverage, and lane bookkeeping |
 | `cairn-fleet` | Synchronous executor placement, execution queue and journal, and project service infrastructure below the engine |
 | `cairn-resources` | The `cairn://` resource surface: read and write dispatch and every resource renderer, above `cairn-core`, which calls it through its `ResourcePort` |
 | `cairn-workflow` | Durable recipe advancement, effect processing, and workflow persistence |

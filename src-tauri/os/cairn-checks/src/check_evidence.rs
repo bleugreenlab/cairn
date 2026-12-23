@@ -1,23 +1,23 @@
 use serde::{Deserialize, Serialize};
 
-use crate::execution::cache::ObservationTestCounts;
-use crate::execution::check_parsers::ParsedCheckResult;
-use crate::execution::checks::CheckFailureKind;
+use crate::cache::ObservationTestCounts;
+use crate::check_parsers::ParsedCheckResult;
+use crate::failure::CheckFailureKind;
 
-pub(crate) const NAMED_IDS: usize = 10;
+pub const NAMED_IDS: usize = 10;
 const NAME_CHARS: usize = 300;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct StatusCounts {
-    pub(crate) passed: usize,
-    pub(crate) failed: usize,
-    pub(crate) skipped: usize,
-    pub(crate) deferred: usize,
+pub struct StatusCounts {
+    pub passed: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub deferred: usize,
 }
 
 impl StatusCounts {
-    pub(crate) fn total(&self) -> usize {
+    pub fn total(&self) -> usize {
         self.passed + self.failed + self.skipped + self.deferred
     }
 }
@@ -37,24 +37,24 @@ pub struct RunnerTotals {
 #[serde(rename_all = "camelCase", default)]
 pub struct PassAccounting {
     pub pass: String,
-    pub(crate) processes: usize,
-    pub(crate) started: Option<usize>,
-    pub(crate) enumerated: StatusCounts,
-    pub(crate) unresolved: usize,
-    pub(crate) unresolved_ids: Vec<String>,
+    pub processes: usize,
+    pub started: Option<usize>,
+    pub enumerated: StatusCounts,
+    pub unresolved: usize,
+    pub unresolved_ids: Vec<String>,
     pub runner: Option<RunnerTotals>,
-    pub(crate) runner_reconciled: Option<bool>,
-    pub(crate) filtered_skips: usize,
-    pub(crate) skip_witnesses: usize,
-    pub(crate) terminal_without_start: usize,
-    pub(crate) retried: usize,
-    pub(crate) collection_failures: usize,
-    pub(crate) stderr_only_failures: usize,
+    pub runner_reconciled: Option<bool>,
+    pub filtered_skips: usize,
+    pub skip_witnesses: usize,
+    pub terminal_without_start: usize,
+    pub retried: usize,
+    pub collection_failures: usize,
+    pub stderr_only_failures: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
-pub(crate) enum Inventory {
+pub enum Inventory {
     Unavailable {
         reason: String,
     },
@@ -70,46 +70,46 @@ pub(crate) enum Inventory {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct Transfers {
-    pub(crate) self_skips: usize,
-    pub(crate) ledger_only_skips: usize,
-    pub(crate) tier_overlap: usize,
-    pub(crate) rerun_superseded: usize,
-    pub(crate) rerun_declined: usize,
-    pub(crate) rerun_untargeted: usize,
+pub struct Transfers {
+    pub self_skips: usize,
+    pub ledger_only_skips: usize,
+    pub tier_overlap: usize,
+    pub rerun_superseded: usize,
+    pub rerun_declined: usize,
+    pub rerun_untargeted: usize,
 }
 
-pub(crate) const RERUN_PASS: &str = "rerun";
+pub const RERUN_PASS: &str = "rerun";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct FinalCounts {
+pub struct FinalCounts {
     #[serde(flatten)]
-    pub(crate) counts: StatusCounts,
-    pub(crate) rows: usize,
-    pub(crate) duplicate_ids: usize,
+    pub counts: StatusCounts,
+    pub rows: usize,
+    pub duplicate_ids: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceAccounting {
-    pub(crate) version: u32,
-    pub(crate) inventory: Inventory,
+    pub version: u32,
+    pub inventory: Inventory,
     #[serde(default)]
     pub passes: Vec<PassAccounting>,
     #[serde(default)]
-    pub(crate) transfers: Transfers,
+    pub transfers: Transfers,
     #[serde(default, rename = "final")]
-    pub(crate) final_rows: FinalCounts,
+    pub final_rows: FinalCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) blocked_by: Option<String>,
+    pub blocked_by: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) uninstrumented: Vec<String>,
+    pub uninstrumented: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) rerun_summary: Option<String>,
+    pub rerun_summary: Option<String>,
 }
 
-pub(crate) const ACCOUNTING_VERSION: u32 = 1;
+pub const ACCOUNTING_VERSION: u32 = 1;
 
 fn cap(name: &str) -> String {
     name.chars().take(NAME_CHARS).collect()
@@ -120,7 +120,7 @@ fn cap_ids(ids: &[String]) -> Vec<String> {
 }
 
 impl EvidenceAccounting {
-    pub(crate) fn from_artifact(value: &serde_json::Value) -> Option<Self> {
+    pub fn from_artifact(value: &serde_json::Value) -> Option<Self> {
         let mut accounting: Self = serde_json::from_value(value.get("accounting")?.clone()).ok()?;
         if accounting.version != ACCOUNTING_VERSION {
             return None;
@@ -145,21 +145,21 @@ impl EvidenceAccounting {
         Some(accounting)
     }
 
-    pub(crate) fn folded_rerun(&self) -> bool {
+    pub fn folded_rerun(&self) -> bool {
         self.passes.iter().any(|pass| pass.pass == RERUN_PASS)
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(crate) struct Ingestion {
-    pub(crate) received: usize,
-    pub(crate) kept: usize,
-    pub(crate) duplicate_rows: usize,
-    pub(crate) duplicate_ids: Vec<String>,
-    pub(crate) invalid_rows: usize,
+pub struct Ingestion {
+    pub received: usize,
+    pub kept: usize,
+    pub duplicate_rows: usize,
+    pub duplicate_ids: Vec<String>,
+    pub invalid_rows: usize,
     #[serde(skip_serializing_if = "is_zero")]
-    pub(crate) unenumerated: usize,
+    pub unenumerated: usize,
 }
 
 fn is_zero(count: &usize) -> bool {
@@ -184,7 +184,7 @@ pub enum EvidenceClass {
 }
 
 impl EvidenceClass {
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Accounted => "accounted",
             Self::NoEnumerationExpected => "no enumeration expected",
@@ -213,20 +213,20 @@ impl EvidenceClass {
 #[serde(rename_all = "camelCase")]
 pub struct EvidenceReconciliation {
     pub class: EvidenceClass,
-    pub(crate) fresh: bool,
+    pub fresh: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) reused_from: Option<String>,
-    pub(crate) inventory: String,
-    pub(crate) started: Option<usize>,
-    pub(crate) runner_total: Option<usize>,
-    pub(crate) enumerated: Option<usize>,
-    pub(crate) unresolved: usize,
-    pub(crate) handed_off: Option<usize>,
-    pub(crate) ingested: Option<usize>,
-    pub(crate) persisted: Option<usize>,
-    pub(crate) findings: Vec<String>,
-    pub(crate) notes: Vec<String>,
-    pub(crate) uninstrumented: Vec<String>,
+    pub reused_from: Option<String>,
+    pub inventory: String,
+    pub started: Option<usize>,
+    pub runner_total: Option<usize>,
+    pub enumerated: Option<usize>,
+    pub unresolved: usize,
+    pub handed_off: Option<usize>,
+    pub ingested: Option<usize>,
+    pub persisted: Option<usize>,
+    pub findings: Vec<String>,
+    pub notes: Vec<String>,
+    pub uninstrumented: Vec<String>,
 }
 
 pub struct EvidenceInputs<'a> {
@@ -264,7 +264,7 @@ fn sum_options(values: impl Iterator<Item = Option<usize>>) -> Option<usize> {
     any.then_some(sum)
 }
 
-pub(crate) fn unsupported_evidence() -> EvidenceReconciliation {
+pub fn unsupported_evidence() -> EvidenceReconciliation {
     EvidenceReconciliation {
         class: EvidenceClass::Unsupported,
         fresh: true,
@@ -646,7 +646,7 @@ pub fn reconcile_evidence(inputs: EvidenceInputs<'_>) -> EvidenceReconciliation 
 }
 
 impl EvidenceReconciliation {
-    pub(crate) fn has_populations(&self) -> bool {
+    pub fn has_populations(&self) -> bool {
         self.ingested.is_some() || self.persisted.is_some_and(|stored| stored > 0)
     }
 
@@ -705,34 +705,34 @@ impl EvidenceReconciliation {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod rerun_fixture {
+#[cfg(any(test, feature = "test-utils"))]
+pub mod rerun_fixture {
     use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
     use serde_json::json;
 
-    pub(crate) const FLAKY: &str = "cairn-models::cairn_models$tests::flaky";
-    pub(crate) const FAILS: &str = "cairn-models::cairn_models$tests::fails";
-    pub(crate) const IGNORED: [&str; 2] = [
+    pub const FLAKY: &str = "cairn-models::cairn_models$tests::flaky";
+    pub const FAILS: &str = "cairn-models::cairn_models$tests::fails";
+    pub const IGNORED: [&str; 2] = [
         "cairn-models::cairn_models$tests::ign_one",
         "cairn-models::cairn_models$only_ignored::ign_two",
     ];
 
-    pub(crate) fn first_summary(ignored: usize) -> String {
+    pub fn first_summary(ignored: usize) -> String {
         format!("Summary [   1.000s] 3 tests run: 1 passed, 2 failed, {ignored} skipped")
     }
 
-    pub(crate) fn rerun_summary(ignored: usize) -> String {
+    pub fn rerun_summary(ignored: usize) -> String {
         format!(
             "Summary [   0.100s] 2 tests run: 1 passed, 1 failed, {} skipped",
             1 + ignored
         )
     }
 
-    pub(crate) fn artifact(rerun_superseded: usize) -> serde_json::Value {
+    pub fn artifact(rerun_superseded: usize) -> serde_json::Value {
         artifact_beside_ignored(rerun_superseded, 0, 0)
     }
 
-    pub(crate) fn artifact_beside_ignored(
+    pub fn artifact_beside_ignored(
         rerun_superseded: usize,
         ignored: usize,
         rerun_untargeted: usize,
@@ -786,7 +786,7 @@ pub(crate) mod rerun_fixture {
         })
     }
 
-    pub(crate) fn lane_output(artifact: &serde_json::Value) -> String {
+    pub fn lane_output(artifact: &serde_json::Value) -> String {
         let report = artifact["report"].as_str().unwrap_or_default();
         let mut summaries = report.lines().filter(|line| line.starts_with("Summary ["));
         let first = summaries.next().unwrap_or_default();
@@ -802,7 +802,7 @@ pub(crate) mod rerun_fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::check_parsers::parse_check_output;
+    use crate::check_parsers::parse_check_output;
     use cairn_fleet::check_declaration::RESULT_ARTIFACT_JSON_MARKER;
     use serde_json::json;
 
@@ -977,10 +977,9 @@ mod tests {
             " ✓ src/b.test.ts (11 tests) 5ms\n\n Test Files  1 passed (1)\n      Tests  11 passed (11)\n",
         )
         .unwrap();
-        let compact = crate::execution::cache::compact_verdict_result_for_test(
-            &serde_json::to_string(&parsed).unwrap(),
-        )
-        .unwrap();
+        let compact =
+            crate::cache::compact_verdict_result_for_test(&serde_json::to_string(&parsed).unwrap())
+                .unwrap();
         let stored_parse: ParsedCheckResult = serde_json::from_str(&compact).unwrap();
         for parsed in [&parsed, &stored_parse] {
             let evidence = reconcile(Some(parsed), Some(&stored(0, 0, 0, 0)));
@@ -1101,7 +1100,7 @@ mod tests {
             )
         );
         let parsed = parse_check_output(COMMAND, &full).unwrap();
-        let compact = crate::execution::cache::compact_verdict_result_for_test(
+        let compact = crate::cache::compact_verdict_result_for_test(
             serde_json::to_string(&parsed).unwrap().as_str(),
         )
         .unwrap();

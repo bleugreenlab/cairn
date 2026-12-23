@@ -63,6 +63,13 @@ pub fn command_for_classification(command: &str) -> Cow<'_, str> {
     launcher_inner(command).map_or(Cow::Borrowed(command), Cow::Owned)
 }
 
+pub fn normalize_command(cmd: &str) -> String {
+    command_for_classification(cmd)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub fn literal_argv(command: &str) -> Option<Vec<String>> {
     if command.contains(['\0', '#'])
         || command
@@ -770,5 +777,23 @@ mod tests {
             }
         }
         assert_eq!(literal_argv(r"e\cho x"), None);
+    }
+}
+
+#[cfg(test)]
+mod command_normalization_tests {
+    use super::normalize_command;
+
+    #[test]
+    fn normalize_command_reads_through_only_a_whole_line_launcher() {
+        assert_eq!(
+            normalize_command("bash -lc 'git status --short'"),
+            normalize_command("git status --short")
+        );
+        let chained = "bash -c 'echo a' && echo 'b   c'";
+        assert_eq!(
+            normalize_command(chained),
+            chained.split_whitespace().collect::<Vec<_>>().join(" ")
+        );
     }
 }

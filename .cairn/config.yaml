@@ -1192,7 +1192,7 @@ checks:
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
     mergeQueue: { lane: heavy, platform: { os: macos, cfg: true } }
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-fleet -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-fleet/test-utils,cairn-fleet/internal-api,cairn-mcp/test-utils,cairn-pr/test-utils
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-checks -p cairn-fleet -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-fleet/test-utils,cairn-fleet/internal-api,cairn-mcp/test-utils,cairn-pr/test-utils
     executor:
       os: macos
       requiredToolchains:
@@ -1207,6 +1207,7 @@ checks:
     - rust:cairn-common
     - rust:cairn-core
     - rust:cairn-core-base
+    - rust:cairn-checks
     - rust:cairn-fleet
     - rust:cairn-mcp
     - rust:cairn-pr
@@ -1864,7 +1865,8 @@ extraInputs:
   # Fixture and contract generators compile API source outside the Bun workspace graph.
   - api/**
   # Cross-language pin test reads the backend synthetic-workspace import list.
-  - src-tauri/os/cairn-core/src/execution/inputs.rs
+  - src-tauri/os/cairn-checks/src/inputs.rs
+  - src-tauri/os/cairn-checks/src/fixtures/**
   # Tests that hold scripts to the Rust, workflow and doc files they mirror.
   - .github/workflows/**
   - docs/releases.md
@@ -1931,6 +1933,15 @@ extraInputs:
   - src-tauri/packs/core/skills/chat-views/SKILL.md
   # models.test.ts imports the golden file cairn-core's catalog test writes.
   - src-tauri/os/cairn-core/src/orchestrator/fixtures/catalog_listing.json
+  rust:cairn-checks:
+  # cairn-checks/src/inputs.rs derives the real project graph from these manifests,
+  # listed in code rather than read through a path the audit can follow.
+  - tsconfig.json
+  - tsconfig.node.json
+  - packages/*/package.json
+  - packages/*/tsconfig.json
+  - web/package.json
+  - web/tsconfig.json
   rust:cairn-config:
   # project_settings.rs parses the live config.
   - .cairn/config.yaml
@@ -1945,6 +1956,7 @@ extraInputs:
   - src-tauri/os/cairn-resources/src/**
   - src-tauri/cairn-transport/src/**
   rust:cairn-core:
+  - src-tauri/os/cairn-checks/src/fixtures/**
   # Handoff audits compare the stored projections with the engine's transition sites.
   - src-tauri/os/cairn-core-base/src/jobs/queries.rs
   - src-tauri/os/cairn-fleet/src/project_services/rows.rs
@@ -1961,14 +1973,6 @@ extraInputs:
   - package.json
   - packages/ui/src/actions/definitions.ts
   - packages/ui/src/actions/types.ts
-  # execution/inputs.rs derives the real project graph from these manifests,
-  # listed in code rather than read through a path the audit can follow.
-  - tsconfig.json
-  - tsconfig.node.json
-  - packages/*/package.json
-  - packages/*/tsconfig.json
-  - web/package.json
-  - web/tsconfig.json
   # Approvals tests share the runner-route contract with the phone.
   - fixtures/approvals/runner-routes-v1.json
   # The iOS wire generator example embeds the companion protocol it renders.

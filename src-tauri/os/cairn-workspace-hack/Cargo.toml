@@ -9,7 +9,7 @@
 #
 # A Cargo.lock or member-manifest change makes this file stale, and the
 # workspace-hack check then fails until it is regenerated.
-# inputs-fingerprint: 022021b7a5aed8bdc06f579d72ce75225a9ce123f97acd32dfc189af06a02af3
+# inputs-fingerprint: 3d4f0f0c80f6aa9a1f254077d2309598c0f2cbaaca052171f11db275026b1b5a
 
 [package]
 name = "cairn-workspace-hack"
@@ -27,6 +27,7 @@ bench = false
 [features]
 ws-cairn-attention = ["dep:cairn-attention", "cairn-attention/test-utils"]
 ws-cairn-checkenv = ["dep:cairn-checkenv", "cairn-checkenv/test-utils"]
+ws-cairn-checks = ["dep:cairn-checks", "cairn-checks/test-utils"]
 ws-cairn-codec = ["dep:cairn-codec", "cairn-codec/test-utils"]
 ws-cairn-common = ["dep:cairn-common", "cairn-common/pinned-tls", "cairn-common/pq-sig", "cairn-common/test-utils"]
 ws-cairn-config = ["dep:cairn-config", "cairn-config/test-utils"]
@@ -52,6 +53,7 @@ ws-cairn-workflow = ["dep:cairn-workflow", "cairn-workflow/test-utils"]
 [dependencies]
 cairn-attention = { path = "../cairn-attention", optional = true, default-features = false }
 cairn-checkenv = { path = "../cairn-checkenv", optional = true, default-features = false }
+cairn-checks = { path = "../cairn-checks", optional = true, default-features = false }
 cairn-codec = { path = "../cairn-codec", optional = true, default-features = false }
 cairn-common = { path = "../cairn-common", optional = true, default-features = false }
 cairn-config = { path = "../cairn-config", optional = true, default-features = false }

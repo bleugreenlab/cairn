@@ -1,3 +1,14 @@
+pub(crate) use cairn_checks::cache::{head_verdicts, head_verdicts_conn, ReusedCheckVerdict};
+use cairn_checks::cache::{reusable_verdict, CheckReuseScope};
+#[cfg(test)]
+use cairn_checks::cache::{reusable_verdict_for_check_conn, ReusableCheckLookup};
+pub use cairn_checks::check_identity::check_toolchain_identity;
+#[cfg(test)]
+use cairn_checks::check_identity::EXECUTOR_PROTOCOL_CHECK;
+pub(crate) use cairn_checks::check_identity::{
+    check_command_identity, check_input_hash, check_platform_identity, check_result_key,
+    is_base_relative, needs_executor_base_content, transport_paths, ChangeBasis, CheckChange,
+};
 use cairn_fleet::check_declaration::{BASE_CONTENT_CONTENT_ENV, CHANGED_FILES_CONTENT_ENV};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -13,7 +24,7 @@ use crate::execution::cache::{
     record_cached_check_observation, record_fresh_check_observation, store_check_result,
     CachedCheckObservationWrite, CheckExecutionClaim, CheckResultCacheEntry, CheckResultCacheWrite,
     CheckTestResultRow, FreshCheckObservationWrite, InfraRepairDomain, InfraScopes,
-    ReusableCheckLookup, SuppressedCheck,
+    SuppressedCheck,
 };
 use crate::execution::inputs::{
     any_check_declares_inputs, InputSelector, ResolvedInputs, TreeBlobs, TreeSnapshot,
@@ -63,8 +74,8 @@ pub(crate) use failure::{
     cargo_json_compile_errors, check_result_from_cell_outcome, compile_failure, host_ended_compile,
     human_compile_errors, reported_cargo_packages, rust_error_code, CheckExecutionFailure,
     CompileErrorRecord, CompileFailure, CompileFingerprint, CompileSite, CompileTarget,
-    CompileTargets, HostEnding, RustcDiagnostic, RustcSpan, StopEnding, StoredCompileEvidence,
-    SubstrateFailure, SubstrateFailureShape, MAIN_COMPILE_LANES, OUTPUT_TAIL_CHARS,
+    CompileTargets, HostEnding, RustcSpan, StopEnding, StoredCompileEvidence, SubstrateFailure,
+    SubstrateFailureShape, MAIN_COMPILE_LANES, OUTPUT_TAIL_CHARS,
 };
 #[cfg(test)]
 use failure::{
@@ -323,20 +334,6 @@ pub(crate) fn check_transport_env(
         env.push((BASE_CONTENT_CONTENT_ENV.to_string(), base_content));
     }
     env
-}
-
-pub(crate) fn transport_paths(changed: &[GraphFileChange]) -> BTreeSet<&str> {
-    changed
-        .iter()
-        .flat_map(|change| {
-            std::iter::once(change.path.as_str()).chain(change.previous_path.as_deref())
-        })
-        .filter(|path| !path.is_empty())
-        .collect()
-}
-
-pub(crate) fn needs_executor_base_content(check_name: &str) -> bool {
-    check_name == EXECUTOR_PROTOCOL_CHECK
 }
 
 fn write_check_transport_env(
@@ -1213,7 +1210,6 @@ const DEFAULT_WRITE_CHECK_TIMEOUT_MS: u32 = 600_000;
 pub(crate) const DEFAULT_REVIEW_CHECK_TIMEOUT_MS: u32 = 1_800_000;
 const MAX_CHECK_TIMEOUT_MS: u32 = 3_600_000;
 
-const EXECUTOR_PROTOCOL_CHECK: &str = "executor-protocol";
 #[cfg(test)]
 const EXECUTOR_PROTOCOL_SOURCE: &str = "src-tauri/os/cairn-common/src/executor_protocol.rs";
 const EXECUTOR_WIRE_POLICY_FILE: &str = "scripts/executor-wire-paths.json";
@@ -1941,14 +1937,6 @@ impl CheckOutcome {
     }
 }
 
-pub(crate) fn check_platform_identity() -> String {
-    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
-}
-
-pub fn check_toolchain_identity() -> &'static str {
-    cairn_checkenv::keyed_toolchain_identity()
-}
-
 fn check_environment_fingerprint(variable_names: impl IntoIterator<Item = String>) -> String {
     cairn_checkenv::local_fingerprint(variable_names)
 }
@@ -2343,81 +2331,6 @@ pub(super) fn observed_verdict_environment_hash(
 
 pub(crate) const MAIN_CADENCE_STREAM_PREFIX: &str = "main-cadence:";
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum ChangeBasis<'a> {
-    Against {
-        changed: &'a [GraphFileChange],
-        base_entries: Option<&'a [(String, Option<String>)]>,
-        base_findings: Option<&'a crate::execution::lint_baseline::LintBaselines>,
-    },
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CheckChange<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) basis: ChangeBasis<'a>,
-}
-
-impl<'a> CheckChange<'a> {
-    pub(crate) fn unknown(name: &'a str) -> Self {
-        Self {
-            name,
-            basis: ChangeBasis::Unknown,
-        }
-    }
-}
-
-pub(crate) fn is_base_relative(name: &str, check: &CheckCommand) -> bool {
-    check.base_relative || needs_executor_base_content(name)
-}
-
-fn change_identity(
-    check: &CheckCommand,
-    selector: &InputSelector,
-    change: CheckChange<'_>,
-) -> Option<String> {
-    if !is_base_relative(change.name, check) {
-        return None;
-    }
-    let unformable = || format!("unformable:{}", uuid::Uuid::new_v4().simple());
-    let ChangeBasis::Against {
-        changed,
-        base_entries,
-        ..
-    } = change.basis
-    else {
-        return Some(unformable());
-    };
-    let paths: Vec<&str> = transport_paths(changed)
-        .into_iter()
-        .filter(|path| selector.matches(path))
-        .collect();
-    let base_content = if needs_executor_base_content(change.name) {
-        let Some(base_entries) = base_entries else {
-            return Some(unformable());
-        };
-        Some(base_entries.to_vec())
-    } else {
-        None
-    };
-    Some(crate::execution::check_identity::change_fingerprint(
-        &paths,
-        base_content.as_deref(),
-    ))
-}
-
-fn judged_against_a_base(change: CheckChange<'_>) -> bool {
-    let ChangeBasis::Against {
-        base_findings: Some(baselines),
-        ..
-    } = change.basis
-    else {
-        return false;
-    };
-    baselines.for_check(change.name).is_some()
-}
-
 pub(crate) fn key_base_entries(
     checks: &HashMap<String, CheckCommand>,
     jj: &JjEnv,
@@ -2431,85 +2344,6 @@ pub(crate) fn key_base_entries(
         .any(|name| needs_executor_base_content(name))
         .then(|| executor_base_content_entries(jj, repository, base, head, changed).ok())
         .flatten()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn check_command_identity(
-    check: &CheckCommand,
-    selector: &InputSelector,
-    entries: Option<&[(String, String)]>,
-    tree_hash: &str,
-    platform: &str,
-    toolchain: &str,
-    change: CheckChange<'_>,
-    check_semantics: &str,
-) -> String {
-    let (os, arch) = platform.split_once('-').unwrap_or((platform, "unknown"));
-    let against_a_base = judged_against_a_base(change);
-    let change = change_identity(check, selector, change);
-    let content = crate::execution::check_identity::content_identity(
-        check,
-        selector,
-        entries,
-        tree_hash,
-        change.as_deref(),
-        against_a_base,
-    );
-    let environment = crate::execution::check_identity::environment_identity(
-        crate::execution::check_identity::CheckEnvironmentInput {
-            os: os.to_string(),
-            arch: arch.to_string(),
-            executor_id: None,
-            device_id: None,
-            capabilities: vec![cairn_checkenv::keyed_identity_for(
-                toolchain,
-                crate::execution::check_identity::verdict_runtime(check).instruments(),
-            )],
-            check_semantics_id: Some(check_semantics.to_string()),
-            variable_names: crate::execution::check_identity::verdict_environment_names(check),
-        },
-        |name| std::env::var(name).ok(),
-    );
-    crate::execution::check_identity::combined_result_key(&content, &environment)
-}
-
-pub(crate) fn check_result_key(
-    check: &CheckCommand,
-    selector: &InputSelector,
-    entries: Option<&[(String, String)]>,
-    tree_hash: &str,
-    platform: &str,
-    toolchain: &str,
-    change: CheckChange<'_>,
-) -> String {
-    check_command_identity(
-        check,
-        selector,
-        entries,
-        tree_hash,
-        platform,
-        toolchain,
-        change,
-        cairn_checkenv::check_semantics_identity(),
-    )
-}
-
-pub(crate) fn check_input_hash(
-    check: &CheckCommand,
-    selector: &InputSelector,
-    entries: Option<&[(String, String)]>,
-    tree_hash: &str,
-    change: CheckChange<'_>,
-) -> String {
-    check_result_key(
-        check,
-        selector,
-        entries,
-        tree_hash,
-        &check_platform_identity(),
-        check_toolchain_identity(),
-        change,
-    )
 }
 
 pub(crate) fn check_input_hashes(
@@ -2607,13 +2441,6 @@ fn check_result_key_for_executed_command(
     )
 }
 
-pub(crate) struct ReusedCheckVerdict {
-    pub(crate) entry: crate::execution::cache::CheckResultCacheEntry,
-    pub(crate) source_observation_id: String,
-    pub(crate) environment_fingerprint: String,
-    pub(crate) number: u64,
-}
-
 pub(crate) fn reusable_verdict_for_plan(
     db: Arc<LocalDb>,
     project_id: &str,
@@ -2637,315 +2464,6 @@ pub(crate) fn reusable_verdict_for_plan(
         plan.verdict_executor_ids.as_deref(),
         &effective_verdict_environment_hash(plan, effective_env),
     )
-}
-
-pub(crate) async fn reusable_verdict_for_check_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
-    project_id: &str,
-    governing_revision: &cairn_config::project_source::ConfigRevision,
-    name: &str,
-    check: &CheckCommand,
-    input_hash: &str,
-    expected_toolchain: &str,
-) -> Option<ReusedCheckVerdict> {
-    let runtime = crate::execution::check_identity::verdict_runtime(check);
-    if runtime.reuse_refusal().is_some() {
-        return None;
-    }
-    let environment_hash = cairn_checkenv::verdict_environment_with_runtime(
-        &cairn_checkenv::verdict_environment_hash(
-            crate::execution::check_identity::verdict_environment_names(check),
-            |variable| std::env::var(variable).ok(),
-        ),
-        &crate::execution::check_identity::expected_verdict_runtime(&runtime, expected_toolchain),
-    );
-    reusable_verdict_conn(
-        conn,
-        CheckReuseScope {
-            project_id,
-            governing_revision,
-        },
-        name,
-        input_hash,
-        &crate::execution::check_identity::verdict_platforms(check),
-        None,
-        &environment_hash,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-struct CheckReuseScope<'a> {
-    project_id: &'a str,
-    governing_revision: &'a cairn_config::project_source::ConfigRevision,
-}
-
-fn reusable_verdict(
-    db: Arc<LocalDb>,
-    scope: CheckReuseScope<'_>,
-    check_name: &str,
-    input_hash: &str,
-    verdict_platforms: &[String],
-    executor_ids: Option<&[String]>,
-    verdict_environment_hash: &str,
-) -> Option<ReusedCheckVerdict> {
-    let CheckReuseScope {
-        project_id,
-        governing_revision,
-    } = scope;
-    let governing_revision = governing_revision.clone();
-    let project_id = project_id.to_string();
-    let check_name = check_name.to_string();
-    let input_hash = input_hash.to_string();
-    let verdict_platforms = verdict_platforms.to_vec();
-    let executor_ids = executor_ids.map(<[String]>::to_vec);
-    let verdict_environment_hash = verdict_environment_hash.to_string();
-    crate::execution::cache::run_checkpoint_cache_db(async move {
-        db.read(move |conn| {
-            Box::pin(async move {
-                Ok(reusable_verdict_conn(
-                    conn,
-                    CheckReuseScope {
-                        project_id: &project_id,
-                        governing_revision: &governing_revision,
-                    },
-                    &check_name,
-                    &input_hash,
-                    &verdict_platforms,
-                    executor_ids.as_deref(),
-                    &verdict_environment_hash,
-                )
-                .await)
-            })
-        })
-        .await
-        .map_err(|error| error.to_string())
-    })
-    .ok()
-    .flatten()
-}
-
-async fn reusable_verdict_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
-    scope: CheckReuseScope<'_>,
-    check_name: &str,
-    input_hash: &str,
-    verdict_platforms: &[String],
-    executor_ids: Option<&[String]>,
-    verdict_environment_hash: &str,
-) -> Option<ReusedCheckVerdict> {
-    let CheckReuseScope {
-        project_id,
-        governing_revision,
-    } = scope;
-    let reused = crate::execution::cache::get_reusable_check_result_conn(
-        conn,
-        ReusableCheckLookup {
-            project_id,
-            governing_revision,
-            check_name,
-            input_hash,
-            verdict_platforms,
-            executor_ids,
-            check_semantics_id: cairn_checkenv::check_semantics_identity(),
-            verdict_environment_hash,
-            result_schema_version: crate::execution::check_identity::CHECK_RESULT_SCHEMA_VERSION
-                as i64,
-        },
-    )
-    .await
-    .ok()
-    .flatten()?;
-    let number = crate::execution::cache::get_check_observation_number_conn(
-        conn,
-        project_id,
-        &reused.source_observation_id,
-    )
-    .await
-    .ok()
-    .flatten()?;
-    Some(ReusedCheckVerdict {
-        entry: reused.entry,
-        source_observation_id: reused.source_observation_id,
-        environment_fingerprint: reused.environment_fingerprint,
-        number,
-    })
-}
-
-pub(crate) fn head_verdicts(
-    db: Arc<LocalDb>,
-    project_id: &str,
-    checks: &HashMap<String, CheckCommand>,
-    head: crate::execution::cache::HeadVerdictKeys<'_>,
-    whole_suite: &HashMap<String, String>,
-) -> Result<Vec<crate::execution::checks_status::LaneRow>, String> {
-    let project_id = project_id.to_string();
-    let checks = checks.clone();
-    let head = crate::execution::cache::OwnedHeadVerdictKeys::from(head);
-    let whole_suite = whole_suite.clone();
-    crate::execution::cache::run_checkpoint_cache_db(async move {
-        db.read(move |conn| {
-            Box::pin(async move {
-                head_verdicts_conn(conn, &project_id, &checks, head.keys(), &whole_suite).await
-            })
-        })
-        .await
-        .map_err(|error| format!("Failed to read head verdicts: {error}"))
-    })
-}
-
-pub(crate) async fn head_verdicts_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
-    project_id: &str,
-    checks: &HashMap<String, CheckCommand>,
-    head: crate::execution::cache::HeadVerdictKeys<'_>,
-    whole_suite: &HashMap<String, String>,
-) -> cairn_core_base::storage::DbResult<Vec<crate::execution::checks_status::LaneRow>> {
-    use crate::execution::checks_status::{entry_existence, select_lane_row, LaneRow};
-    let mut by_name: HashMap<String, LaneRow> =
-        crate::execution::cache::list_check_results_for_inputs_conn(conn, project_id, checks, head)
-            .await?
-            .into_iter()
-            .map(|lane| (lane.row.check_name.clone(), lane))
-            .collect();
-    let workspace = matches!(
-        head.governing_revision,
-        cairn_config::project_source::ConfigRevision::WorkspaceCommit { .. }
-    );
-    for (name, input_hash) in head.input_hashes {
-        let Some(check) = checks.get(name) else {
-            continue;
-        };
-        if by_name.get(name).is_some_and(|lane| {
-            lane.row.failure_kind.as_deref() == Some(CheckFailureKind::UnknownExecutorName.as_str())
-        }) {
-            continue;
-        }
-        let reused = reusable_verdict_for_check_conn(
-            conn,
-            project_id,
-            head.governing_revision,
-            name,
-            check,
-            input_hash,
-            head.expected_toolchain,
-        )
-        .await;
-        let subtracting = crate::execution::lint_baseline::subtracts_base_findings(name);
-        if reused.is_none() && !subtracting {
-            continue;
-        }
-        let reused = reused.map(|reused| reused.entry);
-        let own = by_name.remove(name);
-        let earlier_build = own.as_ref().and_then(|own| own.earlier_build.clone());
-        let mut candidates: Vec<_> = match own {
-            Some(own) if earlier_build.is_some() && reused.is_some() => {
-                reused.into_iter().chain(own.newer_attempt).collect()
-            }
-            Some(own) => std::iter::once(own.row)
-                .chain(reused)
-                .chain(own.newer_attempt)
-                .collect(),
-            None => reused.into_iter().collect(),
-        };
-        if subtracting {
-            let platforms = crate::execution::check_identity::verdict_platforms(check);
-            let reader =
-                head.base_commit
-                    .map(|commit| crate::execution::lint_baseline::ReaderBase {
-                        commit,
-                        keys: head.base_lint,
-                    });
-            let mut judged = Vec::with_capacity(candidates.len());
-            for row in candidates {
-                judged.extend(
-                    crate::execution::checks_status::judged_row_verdict_conn(
-                        conn, project_id, name, &platforms, row, reader, workspace,
-                    )
-                    .await?
-                    .map(|(row, _)| row),
-                );
-            }
-            candidates = judged;
-        }
-        if let Some(mut lane) = select_lane_row(candidates) {
-            lane.earlier_build = earlier_build.filter(|_| lane.row.input_hash != *input_hash);
-            by_name.insert(name.clone(), lane);
-        }
-    }
-    for (name, input_hash) in whole_suite {
-        let Some(check) = checks.get(name) else {
-            continue;
-        };
-        if crate::execution::lint_baseline::subtracts_base_findings(name)
-            || by_name.get(name).is_some_and(|lane| {
-                entry_existence(&lane.row).answers_the_lane()
-                    || lane.row.failure_kind.as_deref()
-                        == Some(CheckFailureKind::UnknownExecutorName.as_str())
-            })
-        {
-            continue;
-        }
-        let Some(reused) = reusable_verdict_for_check_conn(
-            conn,
-            project_id,
-            head.governing_revision,
-            name,
-            check,
-            input_hash,
-            head.expected_toolchain,
-        )
-        .await
-        else {
-            continue;
-        };
-        if !answers_a_scoped_lane(&reused.entry) {
-            continue;
-        }
-        let newer_attempt = by_name
-            .remove(name)
-            .map(|lane| lane.row)
-            .filter(|attempt| attempt.ran_at > reused.entry.ran_at);
-        by_name.insert(
-            name.clone(),
-            LaneRow {
-                row: reused.entry,
-                newer_attempt,
-                held: None,
-                earlier_build: None,
-            },
-        );
-    }
-    let mut rows: Vec<LaneRow> = by_name.into_values().collect();
-    for lane in &mut rows {
-        if lane.row.failure_kind.as_deref() == Some(CheckFailureKind::Infrastructure.as_str()) {
-            lane.held = crate::execution::lane_breaker::held_lane_conn(
-                conn,
-                project_id,
-                &lane.row.check_name,
-                &lane.row.input_hash,
-                lane.row.cached == Some(true),
-            )
-            .await?;
-        }
-    }
-    rows.sort_by(|left, right| left.row.check_name.cmp(&right.row.check_name));
-    Ok(rows)
-}
-
-// WHY: A whole-suite run includes every test a scoped selection could choose,
-// so only its verified green answers the scoped lane. Its red may come from a
-// test outside the lane's selection, so it is never the lane's own red.
-fn answers_a_scoped_lane(row: &crate::execution::cache::CheckResultCacheEntry) -> bool {
-    use crate::execution::checks_status::{entry_evidence, VerdictEvidence};
-    if !row.passed || !matches!(entry_evidence(row), VerdictEvidence::Verified) {
-        return false;
-    }
-    match row.target_results_json.as_deref() {
-        None => true,
-        Some(json) => serde_json::from_str::<ParsedCheckResult>(json)
-            .is_ok_and(|parsed| !parsed.is_test_runner() || parsed.selection == "full"),
-    }
 }
 
 fn unix_time_ms_for_checks() -> u64 {

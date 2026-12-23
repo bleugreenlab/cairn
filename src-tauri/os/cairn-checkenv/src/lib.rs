@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(
             moved_by(&[
                 "src-tauri/os/cairn-config/src/project_settings.rs",
-                "src-tauri/os/cairn-core/src/execution/check_identity.rs",
+                "src-tauri/os/cairn-checks/src/check_identity.rs",
                 "src-tauri/os/cairn-core/src/execution/checks/requests/answered.rs",
                 "src-tauri/os/cairn-core/src/execution/checks/requests/answered_tests.rs",
                 "src-tauri/os/cairn-core/src/execution/checks_status.rs",
@@ -539,20 +539,20 @@ mod tests {
             ]),
             [
                 "os/cairn-config/src/project_settings.rs",
-                "os/cairn-core/src/execution/check_identity.rs",
+                "os/cairn-checks/src/check_identity.rs",
                 "os/cairn-core/src/execution/checks/requests/answered.rs",
             ]
         );
         assert_eq!(
             moved_by(&[
                 "src-tauri/os/cairn-core/src/execution/checks/write_wave/durable.rs",
-                "src-tauri/os/cairn-core/src/execution/inputs.rs",
+                "src-tauri/os/cairn-checks/src/inputs.rs",
                 "src-tauri/os/cairn-core/src/execution/wire.rs",
                 "src-tauri/cairn-exec/src/lib.rs",
             ]),
             [
                 "os/cairn-core/src/execution/checks/write_wave/durable.rs",
-                "os/cairn-core/src/execution/inputs.rs",
+                "os/cairn-checks/src/inputs.rs",
                 "os/cairn-core/src/execution/wire.rs",
             ]
         );
@@ -566,13 +566,13 @@ mod tests {
             "os/cairn-config/src/project_settings.rs",
             "os/cairn-core/src/execution/checks.rs",
             "os/cairn-core/src/execution/checks/planning.rs",
-            "os/cairn-core/src/execution/check_identity.rs",
-            "os/cairn-core/src/execution/check_parsers.rs",
-            "os/cairn-core/src/execution/check_evidence.rs",
-            "os/cairn-core/src/execution/selection.rs",
-            "os/cairn-core/src/execution/inputs.rs",
+            "os/cairn-checks/src/check_identity.rs",
+            "os/cairn-checks/src/check_parsers.rs",
+            "os/cairn-checks/src/check_evidence.rs",
+            "os/cairn-checks/src/selection.rs",
+            "os/cairn-checks/src/inputs.rs",
             "os/cairn-core/src/execution/impact_slice.rs",
-            "os/cairn-core/src/execution/lint_baseline.rs",
+            "os/cairn-checks/src/lint_baseline.rs",
             "os/cairn-core/src/execution/checks_turn_end.rs",
             "os/cairn-core/src/execution/wire.rs",
             "os/cairn-db/src/storage/check_transports.rs",
@@ -586,7 +586,7 @@ mod tests {
             "os/cairn-core/src/execution/impact_slice/tests.rs",
             "os/cairn-core/src/execution/checks_status.rs",
             "os/cairn-core/src/execution/checks_turn_end_lifecycle_tests.rs",
-            "os/cairn-core/src/execution/cache.rs",
+            "os/cairn-checks/src/cache.rs",
             "os/cairn-core/src/execution/checks.md",
             "os/cairn-db/src/storage/check_transports/tests.rs",
             "Cargo.toml",
