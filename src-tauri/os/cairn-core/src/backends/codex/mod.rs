@@ -1,4 +1,8 @@
 mod backend_impl;
+#[cfg(test)]
+pub(crate) use backend_impl::BEFORE_ACQUIRE_SHARD;
+
+pub(crate) const THREAD_OWNERSHIP_HOLD_PREFIX: &str = "codex/thread ownership/";
 pub(crate) use backend_impl::{
     codex_image_transport, discover_catalog_blocking, reattach_pooled_session, AttemptGate,
     Reattached,

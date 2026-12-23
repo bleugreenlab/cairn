@@ -899,7 +899,8 @@ fn drain_private_lane(orch: &Orchestrator, lane: &str) -> Result<(), String> {
         }
         let floor = orch.process_floor_refusal();
         let offline = orch.host_network.offline_hold();
-        let room = cairn_core_base::storage::SharedServerRoom::new(orch.codex_pool.joinable_keys());
+        let room = cairn_core_base::storage::SharedServerRoom::new(orch.codex_pool.joinable_keys())
+            .with_released_threads(orch.codex_pool.released_thread_ids());
         let lease_room = room.clone();
         let now = chrono::Utc::now().timestamp();
         let decision = run_db(async move {
@@ -1018,8 +1019,70 @@ fn pin_shared_slot(
     {
         return Ok(SharedSlot::NotPooled);
     }
-    let slot = orch.codex_pool.reserve_slot(&key);
-    if slot.new_shard() && room.admits(&key) {
+    let slot = match &snapshot.session_start {
+        cairn_core_base::storage::PreparedSessionStart::Resume { backend_id, .. } => {
+            match orch.codex_pool.reserve_resume_slot(&key, backend_id) {
+                Ok(slot) => slot,
+                Err(crate::backends::codex::pool::AttachRefused::Held(_)) => {
+                    orch.codex_pool.reserve_slot(&key)
+                }
+                Err(error) => {
+                    let reason = error.to_string();
+                    let refusal = cairn_models::supply::CapacityRefusal {
+                        subject: format!(
+                            "{}{backend_id}/{key}",
+                            crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX
+                        ),
+                        reason: reason.clone(),
+                        retry_at: Some(
+                            orch.services.clock.now()
+                                + crate::backends::codex::pool::SWEEP_INTERVAL.as_secs() as i64,
+                        ),
+                        retry_account: None,
+                    };
+                    hold_unserved_launch(
+                        orch,
+                        &snapshot.job_id,
+                        &snapshot.run_id,
+                        &snapshot.turn_id,
+                        &snapshot.reason,
+                        &refusal,
+                        snapshot.resume_json.as_deref(),
+                    )?;
+                    if finish(
+                        orch,
+                        &OrdinaryLease::Private(lease.clone()),
+                        "cancelled",
+                        Some(&reason),
+                    )? {
+                        return_undelivered_attention(
+                            orch,
+                            &snapshot.run_id,
+                            &snapshot.turn_id,
+                            TurnDelivery::NeverSent,
+                        );
+                        let owning = owning_db_for_job(orch, &snapshot.job_id)?;
+                        super::run_db_borrowed(
+                            crate::orchestrator::wakes::settle_supply_held_start(
+                                orch,
+                                &owning,
+                                &snapshot.job_id,
+                                &reason,
+                            ),
+                        )?;
+                    }
+                    return Ok(SharedSlot::Replaced);
+                }
+            }
+        }
+        _ => orch.codex_pool.reserve_slot(&key),
+    };
+    let was_owner_resume = matches!(
+        &snapshot.session_start,
+        cairn_core_base::storage::PreparedSessionStart::Resume { backend_id, .. }
+            if room.admits_resume(backend_id)
+    );
+    if slot.new_shard() && (room.admits(&key) || was_owner_resume) {
         drop(slot);
         let readmitted = run_db({
             let db = orch.db.local.clone();
@@ -1056,6 +1119,11 @@ fn pin_shared_slot(
         return Ok(SharedSlot::Requeued);
     }
     let concrete = slot.concrete_key();
+    log::debug!(
+        "ordinary admission {} selected Codex server {}",
+        lease.request_id,
+        slot.server_id()
+    );
     let pinned = run_db({
         let db = orch.db.local.clone();
         let request_id = lease.request_id.clone();
@@ -1084,18 +1152,13 @@ fn admission_drifted(
     slot: Option<&crate::backends::codex::pool::SlotTicket>,
     now: &crate::backends::OrdinaryPlacement,
 ) -> bool {
-    let admitted = lease
-        .resource_claim
-        .server_instance_key
-        .as_deref()
-        .map(|key| crate::backends::codex::pool::split_concrete_key(key).0);
-    if admitted != now.server_instance_key.as_deref() {
-        return true;
-    }
-    match (admitted, slot) {
-        (None, _) => false,
-        (Some(_), None) => true,
-        (Some(_), Some(slot)) => slot.is_stale(),
+    let admitted = lease.resource_claim.server_instance_key.as_deref();
+    match (admitted, now.server_instance_key.as_deref(), slot) {
+        (None, None, _) => false,
+        (Some(admitted), Some(key), Some(slot)) => {
+            admitted != slot.concrete_key() || !slot.matches_pool_key(key) || slot.is_stale()
+        }
+        _ => true,
     }
 }
 
@@ -1373,8 +1436,8 @@ fn start_leased_on(
                 Ok(_) => {}
                 Err(finish_error) => {
                     return Err(format!(
-                    "{error}; additionally failed to terminalize admission lease: {finish_error}"
-                ))
+                        "{error}; additionally failed to terminalize admission lease: {finish_error}"
+                    ));
                 }
             }
             if let Some(identity) = registration.as_ref() {
@@ -1397,7 +1460,9 @@ fn start_leased_on(
                         "{error}; additionally failed to terminalize admission lease: {finish_error}"
                     ));
                 }
-                log::warn!("ordinary admission {run_id} lease was not journalled after its outage: {finish_error}");
+                log::warn!(
+                    "ordinary admission {run_id} lease was not journalled after its outage: {finish_error}"
+                );
             }
             if owed {
                 host_offline::launch_owed_successor(orch, &run_id);
@@ -1780,8 +1845,8 @@ fn start_leased_inner(
                 Some(identity)
             } else {
                 let text = format!(
-                        "prepared ordinary launch account {account_id} is no longer available for {backend_name}"
-                    );
+                    "prepared ordinary launch account {account_id} is no longer available for {backend_name}"
+                );
                 let policy = crate::orchestrator::session::AccountPolicy::resolve(
                     orch,
                     provider,
@@ -1851,17 +1916,17 @@ fn start_leased_inner(
         });
         apply_prepared_identity_metadata(identity, metadata);
     }
-    if let Some(placement) = crate::backends::backend_for_name(Some(&backend_name))
-        .ordinary_placement(orch, identity_override.as_ref())
-    {
-        if admission_drifted(private, slot.as_ref(), &placement) {
+    let placement = crate::backends::backend_for_name(Some(&backend_name))
+        .ordinary_placement(orch, identity_override.as_ref());
+    if let Some(placement) = placement.as_ref() {
+        if admission_drifted(private, slot.as_ref(), placement) {
             drop(slot);
             return readmit(
                 orch,
                 private,
                 &snapshot.runtime_capability,
                 &backend_name,
-                placement,
+                placement.clone(),
                 launch_guard,
             );
         }
@@ -1953,6 +2018,27 @@ fn start_leased_inner(
             transition(orch, lease, "starting", "active")?;
             let _ = publish_turn.send(owner);
             Ok(true)
+        }
+        Err(error)
+            if error == crate::backends::codex::pool::RESUME_OWNER_GONE
+                && registration.is_none()
+                && placement.is_some() =>
+        {
+            drop(_admitted_slot);
+            orch.process_state.revoke_pending_admission_claim(
+                &snapshot.run_id,
+                lease.request_id(),
+                lease.generation(),
+            );
+            transition(orch, lease, "starting", "leased")?;
+            readmit(
+                orch,
+                private,
+                &snapshot.runtime_capability,
+                &backend_name,
+                placement.expect("pooled resume had a placement"),
+                launch_guard,
+            )
         }
         Err(error) => Err(error),
     }
@@ -2767,27 +2853,47 @@ mod tests {
     async fn assert_first_provider_turn_bound(orch: &Orchestrator, n: u32) {
         for (sql, expected) in [
             (
-                format!("SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE run_id='r{n}' AND event_type='system:codex_goal_turn_started'"),
+                format!(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE run_id='r{n}' AND event_type='system:codex_goal_turn_started'"
+                ),
                 "1".to_string(),
             ),
             (
-                format!("SELECT turn_id FROM events WHERE run_id='r{n}' AND event_type='system:codex_goal_turn_started'"),
+                format!(
+                    "SELECT turn_id FROM events WHERE run_id='r{n}' AND event_type='system:codex_goal_turn_started'"
+                ),
                 format!("t{n}"),
             ),
             (
-                format!("SELECT json_extract(data,'$.raw.providerTurnId') FROM events WHERE run_id='r{n}' AND event_type='system:codex_goal_turn_started'"),
+                format!(
+                    "SELECT json_extract(data,'$.raw.providerTurnId') FROM events WHERE run_id='r{n}' AND event_type='system:codex_goal_turn_started'"
+                ),
                 format!("provider-r{n}"),
             ),
-            (format!("SELECT state FROM turns WHERE id='t{n}'"), "running".to_string()),
-            (format!("SELECT run_id FROM turns WHERE id='t{n}'"), format!("r{n}")),
+            (
+                format!("SELECT state FROM turns WHERE id='t{n}'"),
+                "running".to_string(),
+            ),
+            (
+                format!("SELECT run_id FROM turns WHERE id='t{n}'"),
+                format!("r{n}"),
+            ),
             (
                 format!("SELECT CAST(COUNT(*) AS TEXT) FROM turns WHERE job_id='j{n}'"),
                 "1".to_string(),
             ),
-            (format!("SELECT current_turn_id FROM jobs WHERE id='j{n}'"), format!("t{n}")),
-            (format!("SELECT COALESCE(exit_reason,'none') FROM runs WHERE id='r{n}'"), "none".to_string()),
             (
-                format!("SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE run_id='r{n}' AND event_type='system:error'"),
+                format!("SELECT current_turn_id FROM jobs WHERE id='j{n}'"),
+                format!("t{n}"),
+            ),
+            (
+                format!("SELECT COALESCE(exit_reason,'none') FROM runs WHERE id='r{n}'"),
+                "none".to_string(),
+            ),
+            (
+                format!(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE run_id='r{n}' AND event_type='system:error'"
+                ),
                 "0".to_string(),
             ),
         ] {
@@ -2988,26 +3094,7 @@ mod tests {
             ))
             .await;
             if provider_hold {
-                let execution_snapshot = serde_json::json!({
-                    "recipe": {
-                        "id": "r", "name": "R", "description": null, "trigger": "manual",
-                        "nodes": [
-                            {"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0.0, "y": 0.0}}
-                        ],
-                        "edges": []
-                    },
-                    "agents": {}, "skills": {},
-                    "triggerContext": {"issueId": "i", "projectId": "p", "triggerType": "manual"},
-                    "delegatedPackets": [], "createdAt": 1
-                }).to_string();
-                orch.db
-                    .local
-                    .execute(
-                        "UPDATE executions SET snapshot=?1 WHERE id='e'",
-                        [execution_snapshot],
-                    )
-                    .await
-                    .unwrap();
+                seed_builder_execution_snapshot(&orch).await;
                 orch.db.local.execute_script(
                     "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,yield_reason,created_at,updated_at)
                        VALUES('held','s','cold','j',0,'yielded','initial','provider_limit',0,0);
@@ -3499,7 +3586,11 @@ mod tests {
             "1"
         );
         assert_eq!(
-            text(&orch, "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE run_id='r2' AND event_type<>'user'").await,
+            text(
+                &orch,
+                "SELECT CAST(COUNT(*) AS TEXT) FROM events WHERE run_id='r2' AND event_type<>'user'"
+            )
+            .await,
             "0"
         );
     }
@@ -5010,8 +5101,11 @@ mod tests {
         );
         promote_and_settle(&orch);
 
-        assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1,
-            "watchdog reclamation must not cross the backend start boundary for a consumed prepared launch");
+        assert_eq!(
+            starts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "watchdog reclamation must not cross the backend start boundary for a consumed prepared launch"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -7978,6 +8072,19 @@ mod tests {
     }
 
     async fn enqueue_codex(orch: &Orchestrator) {
+        enqueue_codex_start(
+            orch,
+            crate::backends::SessionStart::New {
+                session_id: "s".into(),
+            },
+        )
+        .await;
+    }
+
+    async fn enqueue_codex_start(
+        orch: &Orchestrator,
+        session_start: crate::backends::SessionStart,
+    ) {
         let orch = orch.clone();
         let started = tokio::task::spawn_blocking(move || {
             let mut prepared = super::PreparedJob {
@@ -7987,9 +8094,7 @@ mod tests {
                 project_id: "p".into(),
                 run_id: "cold".into(),
                 session_id: "s".into(),
-                session_start: crate::backends::SessionStart::New {
-                    session_id: "s".into(),
-                },
+                session_start,
                 prompt: "queued hello".into(),
                 job_model: Some(crate::models::Model::from("gpt-5.4")),
                 agent_config: None,
@@ -8780,6 +8885,184 @@ mod tests {
         cairn_core_base::storage::PreparedOrdinaryLaunch,
         Option<crate::backends::codex::pool::SlotTicket>,
     ) {
+        let (lease, snapshot, slot) = pin_cold(orch).await;
+        let slot = match slot {
+            super::SharedSlot::Pinned(slot) => Some(slot),
+            super::SharedSlot::NotPooled => None,
+            _ => panic!("the lease keeps its slot"),
+        };
+        (lease, snapshot, slot)
+    }
+
+    async fn seed_builder_execution_snapshot(orch: &Orchestrator) {
+        let execution_snapshot = serde_json::json!({
+            "recipe": {
+                "id": "r", "name": "R", "description": null, "trigger": "manual",
+                "nodes": [
+                    {"id": "builder", "nodeType": "agent", "name": "Builder", "position": {"x": 0.0, "y": 0.0}}
+                ],
+                "edges": []
+            },
+            "agents": {}, "skills": {},
+            "triggerContext": {"issueId": "i", "projectId": "p", "triggerType": "manual"},
+            "delegatedPackets": [], "createdAt": 1
+        })
+        .to_string();
+        orch.db
+            .local
+            .execute(
+                "UPDATE executions SET snapshot=?1 WHERE id='e'",
+                [execution_snapshot],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn codex_resume_fixture(name: &str) -> (Orchestrator, String) {
+        let token = codex_subscription(Some("chatgpt-pool"));
+        let mut orch = codex_route_fixture(name, &token).await;
+        let mut runtime = orch.models_runtime().clone();
+        runtime.host = Arc::new(crate::orchestrator::launch_coverage_tests::InertHost);
+        orch.set_models_runtime_for_test(runtime);
+        orch.run_bearers.mark_callback_socket_live();
+        orch.db
+            .local
+            .execute_script(
+                "UPDATE sessions SET backend_id='target' WHERE id='s';
+                 UPDATE jobs SET current_turn_id='t', model='gpt-5.4' WHERE id='j';",
+            )
+            .await
+            .unwrap();
+        enqueue_codex_start(
+            &orch,
+            crate::backends::SessionStart::Resume {
+                session_id: "s".into(),
+                backend_id: "target".into(),
+            },
+        )
+        .await;
+        let key = codex_pool_key(&orch, &token);
+        assert_eq!(
+            recorded_route(&orch).await.claim_key.as_deref(),
+            Some(key.as_str())
+        );
+        (orch, key)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_resume_pins_a_draining_owner_and_readmits_if_it_is_lost() {
+        use crate::backends::codex::pool::{testing::recording_server_on, AttachmentKind};
+        let (orch, key) = codex_resume_fixture("codex-resume-owner-loss.db").await;
+        let (owner, _stream, _) = recording_server_on(&orch.codex_pool, &key);
+        let (attached, _) = owner
+            .attach_for_test(
+                "target",
+                AttachmentKind::Session,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let other = owner.reserve_for_test("other").unwrap();
+        drop(attached);
+        assert!(owner.settle_releases(std::time::Duration::from_secs(5)));
+        owner.drain_for_test();
+        assert!(!orch.codex_pool.joinable_keys().contains(&key));
+
+        let before = recorded_route(&orch).await;
+        let (lease, snapshot, slot) = lease_cold_with_slot(&orch).await;
+        let slot = slot.expect("resume pins a shared server");
+        assert!(slot.is_loaded_owner());
+        assert_eq!(slot.server_id(), owner.id());
+        assert_eq!(
+            recorded_route(&orch).await.claim_key,
+            Some(slot.concrete_key())
+        );
+
+        let starting = orch.clone();
+        let started = tokio::task::spawn_blocking(move || {
+            use crate::backends::codex::BEFORE_ACQUIRE_SHARD;
+            BEFORE_ACQUIRE_SHARD.with(|hook| {
+                hook.replace(Some(Box::new(move || owner.lose_channel_for_test())));
+            });
+            let started = super::start_leased_for_test(&starting, lease, snapshot, Some(slot));
+            assert!(BEFORE_ACQUIRE_SHARD.with(|hook| hook.borrow_mut().take().is_none()));
+            started
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!started);
+        let after = recorded_route(&orch).await;
+        assert_eq!(after.state, "queued");
+        assert_eq!(after.enqueue_seq, before.enqueue_seq);
+        assert_eq!(after.claim_key, Some(key));
+        assert!(no_supply_hold(&orch).await);
+        drop(other);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_resume_with_the_wrong_credential_holds_without_consuming_attention() {
+        use crate::backends::codex::pool::{testing::recording_server_on, AttachmentKind};
+        use crate::orchestrator::wakes::{active_provider_hold, release_on_supply_change};
+        let (orch, key) = codex_resume_fixture("codex-resume-wrong-credential.db").await;
+        seed_builder_execution_snapshot(&orch).await;
+        let other_key = codex_pool_key(&orch, &codex_subscription(Some("chatgpt-other")));
+        assert_ne!(key, other_key);
+        let (owner, _stream, _) = recording_server_on(&orch.codex_pool, &other_key);
+        let (attached, _) = owner
+            .attach_for_test(
+                "target",
+                AttachmentKind::Session,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        drop(attached);
+        assert!(owner.settle_releases(std::time::Duration::from_secs(5)));
+        let push = brief(&orch, "cold", "t", "j").await;
+        assert!(!delivery_returned(&orch, "j", "t").await);
+
+        let (_, _, slot) = pin_cold(&orch).await;
+        assert!(matches!(slot, super::SharedSlot::Replaced));
+        let hold = active_provider_hold(&orch.db.local, "j")
+            .await
+            .unwrap()
+            .expect("ownership hold");
+        assert!(delivery_returned(&orch, "j", "t").await);
+        let now = orch.services.clock.now();
+        assert!(!release_on_supply_change(&orch, &hold, now).await.unwrap());
+
+        owner.lose_channel_for_test();
+        let hold = active_provider_hold(&orch.db.local, "j")
+            .await
+            .unwrap()
+            .expect("still held");
+        assert!(release_on_supply_change(&orch, &hold, now).await.unwrap());
+        assert!(no_supply_hold(&orch).await);
+        let successor = text(&orch, "SELECT current_turn_id FROM jobs WHERE id='j'").await;
+        assert_ne!(successor, "t");
+        let carrying_turn = orch
+            .db
+            .local
+            .query_text(
+                "SELECT e.turn_id FROM attention_pushes p JOIN events e ON e.id=p.delivered_event_id
+                  WHERE p.id=?1 AND e.event_type='attention:briefing'",
+                (push,),
+            )
+            .await
+            .unwrap();
+        assert_eq!(carrying_turn, Some(successor));
+    }
+
+    async fn pin_cold(
+        orch: &Orchestrator,
+    ) -> (
+        cairn_core_base::storage::AdmissionRequest,
+        cairn_core_base::storage::PreparedOrdinaryLaunch,
+        super::SharedSlot,
+    ) {
         orch.db
             .local
             .execute(
@@ -8810,14 +9093,7 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             let room =
                 cairn_core_base::storage::SharedServerRoom::new(orch.codex_pool.joinable_keys());
-            let slot =
-                match super::pin_shared_slot(&orch, &mut lease, &mut snapshot, &room).unwrap() {
-                    super::SharedSlot::Pinned(slot) => Some(slot),
-                    super::SharedSlot::NotPooled => None,
-                    super::SharedSlot::Replaced | super::SharedSlot::Requeued => {
-                        panic!("the lease keeps its slot")
-                    }
-                };
+            let slot = super::pin_shared_slot(&orch, &mut lease, &mut snapshot, &room).unwrap();
             (lease, snapshot, slot)
         })
         .await

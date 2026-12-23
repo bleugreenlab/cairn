@@ -876,6 +876,12 @@ pub(crate) fn codex_image_transport(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_ACQUIRE_SHARD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 fn acquire_shard(
     orch: &Orchestrator,
     codex_auth: &CodexAuth,
@@ -892,7 +898,7 @@ fn acquire_shard(
     let (oauth_state, account_id) = codex_oauth_state(orch, codex_auth)?;
     let pool_key = super::placement::pool_key(orch, codex_auth);
     let mut ticket = match ticket {
-        Some(ticket) if ticket.key() != pool_key => {
+        Some(ticket) if !ticket.matches_pool_key(&pool_key) => {
             return Err(
                 "this session was admitted onto another pooled Codex server than its credential now names"
                     .to_string(),
@@ -905,6 +911,10 @@ fn acquire_shard(
 
     let codex_auth = codex_auth.clone();
     let pool_key_for_record = pool_key.clone();
+    #[cfg(test)]
+    if let Some(before_start) = BEFORE_ACQUIRE_SHARD.with(|hook| hook.borrow_mut().take()) {
+        before_start();
+    }
     let server = orch
         .codex_pool
         .start_shard(&mut ticket, move |server_id| {
@@ -993,7 +1003,13 @@ fn acquire_shard(
             }
             Ok((client, super::pool::pool_host(orch, oauth_state)))
         })
-        .map_err(|error| format!("Failed to start Codex app-server pool: {error}"))?;
+        .map_err(|error| {
+            if error == super::pool::RESUME_OWNER_GONE {
+                error
+            } else {
+                format!("Failed to start Codex app-server pool: {error}")
+            }
+        })?;
     Ok((server, ticket, account_id))
 }
 
@@ -1257,9 +1273,21 @@ pub(crate) fn start_pooled_thread(
         );
         return Err("Missing Codex credentials".to_string());
     };
+    let loaded_owner = ticket
+        .as_ref()
+        .is_some_and(super::pool::SlotTicket::is_loaded_owner);
+    if loaded_owner
+        && ticket
+            .as_ref()
+            .is_some_and(super::pool::SlotTicket::is_stale)
+    {
+        return Err(super::pool::RESUME_OWNER_GONE.to_string());
+    }
     let (server, ticket, account_id) =
         acquire_shard(orch, &codex_auth, ticket).inspect_err(|error| {
-            insert_error_event(orch, &config.run_id, session_id.as_deref(), error);
+            if error != super::pool::RESUME_OWNER_GONE {
+                insert_error_event(orch, &config.run_id, session_id.as_deref(), error);
+            }
         })?;
 
     let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
@@ -1300,6 +1328,26 @@ pub(crate) fn start_pooled_thread(
     };
     let deadline = server.router().client().request_deadline();
     let (mut reservation, mut ticket) = match known_thread.as_deref() {
+        Some(thread) if loaded_owner => (
+            Some(
+                server
+                    .reserve_until(
+                        thread,
+                        ticket,
+                        deadline
+                            .min(std::time::Instant::now() + std::time::Duration::from_secs(30)),
+                        still_wanted.as_ref(),
+                    )
+                    .map_err(|error| {
+                        if server.is_lost() || server.is_closed() {
+                            super::pool::RESUME_OWNER_GONE.to_string()
+                        } else {
+                            error
+                        }
+                    })?,
+            ),
+            None,
+        ),
         Some(thread) if matches!(&start, SessionStart::Resume { .. }) => (
             Some(server.reserve_until(
                 thread,

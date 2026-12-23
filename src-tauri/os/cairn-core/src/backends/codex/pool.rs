@@ -35,7 +35,7 @@ impl PoolHost for CorePoolHost {
             .run_bearers
             .revoke_pool(server_id, "closed (pooled Codex server exited)");
     }
-    fn server_exited(&self, server_id: &str, reaped: bool) {
+    fn server_exited(&self, server_id: &str, reaped: bool) -> bool {
         let db = self.orch.db.local.clone();
         let server_id = server_id.to_string();
         let closed = cairn_core_base::storage::run_db_blocking(move || async move {
@@ -58,6 +58,7 @@ impl PoolHost for CorePoolHost {
             }
             Ok::<_, String>(gone)
         });
+        let confirmed = reaped || matches!(&closed, Ok(true));
         match closed {
             Ok(true) => {}
             Ok(false) => log::warn!(
@@ -69,7 +70,12 @@ impl PoolHost for CorePoolHost {
             &self.orch,
             cairn_core_base::storage::CODEX_POOL_SERVER_LANE,
         );
+        confirmed
     }
+    fn ownership_changed(&self) {
+        self.orch.supply_changed().notify_one();
+    }
+
     fn server_lost(&self, loss: ServerLoss) {
         let (sessions, calls): (Vec<LostAttachment>, Vec<LostAttachment>) = loss
             .attachments
@@ -146,6 +152,17 @@ pub mod testing {
         crossbeam_channel::Sender<Value>,
         Arc<Mutex<Vec<Value>>>,
     ) {
+        recording_server_on(pools, "identity")
+    }
+
+    pub fn recording_server_on(
+        pools: &Arc<CodexAppServerPool>,
+        key: &str,
+    ) -> (
+        Arc<PooledAppServer>,
+        crossbeam_channel::Sender<Value>,
+        Arc<Mutex<Vec<Value>>>,
+    ) {
         let requests: Arc<Mutex<Vec<Value>>> = Default::default();
         let (client, stream) = AppServerClient::for_test_with_notifications(
             |request| match request["method"].as_str() {
@@ -160,7 +177,7 @@ pub mod testing {
             },
             requests.clone(),
         );
-        let mut ticket = pools.reserve_slot(&"identity".to_string());
+        let mut ticket = pools.reserve_slot(&key.to_string());
         let server = pools
             .start_shard(&mut ticket, |_| {
                 Ok((

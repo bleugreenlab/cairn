@@ -98,7 +98,10 @@ impl ProviderLimitHold {
         if self.state != "active" || self.resume_gate.is_some() || self.is_queue_held() {
             return None;
         }
-        let due = if self.boundary_source == "account_switch" {
+        let due = if self.boundary_source == "account_switch"
+            || self.subject.as_deref().is_some_and(|subject| {
+                subject.starts_with(crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX)
+            }) {
             self.retry_not_before?
         } else if let Some(at) = self.retry_not_before {
             let hash = self.id.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
@@ -1968,6 +1971,25 @@ async fn hold_can_launch(
     hold: &ProviderLimitHold,
     now: i64,
 ) -> Result<bool, String> {
+    if let Some((thread, key)) = hold.subject.as_deref().and_then(|subject| {
+        subject
+            .strip_prefix(crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX)?
+            .split_once('/')
+    }) {
+        if !orch.codex_pool.can_place_resume(key, thread) {
+            rearm(
+                db,
+                hold,
+                Some(now + crate::backends::codex::pool::SWEEP_INTERVAL.as_secs() as i64),
+                None,
+                None,
+                now,
+            )
+            .await?;
+            return Ok(false);
+        }
+        return Ok(true);
+    }
     if hold.kind == HoldKind::Launch {
         let probe_orch = orch.clone();
         let job = hold.job_id.clone();
@@ -2376,6 +2398,12 @@ async fn resolve_supply_hold(
     }
     if let Some(run_id) = hold.run_id.as_deref() {
         let note = match trigger {
+            _ if hold.subject.as_deref().is_some_and(|subject| {
+                subject.starts_with(crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX)
+            }) =>
+            {
+                "The Codex thread is available to resume."
+            }
             Trigger::SupplyChanged => "An account can serve this node again, so it resumes now.",
             Trigger::Queue => "The run queue admits this node again, so it resumes now.",
             Trigger::ProviderAnswered => "Its provider answers again, so this node resumes now.",

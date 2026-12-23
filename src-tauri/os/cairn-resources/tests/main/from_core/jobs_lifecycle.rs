@@ -266,6 +266,200 @@ async fn a_warm_process_overtaking_a_queued_cold_wake_receives_the_prepared_prom
     }
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_warm_pooled_codex_process_overtaking_a_queued_cold_wake_receives_the_prepared_prompt() {
+    use cairn_core::credentials::{ApiProvider, ProviderAuth};
+    use cairn_core_base::storage::RowExt as _;
+    use cairn_models::{codex::app_server::AppServerClient, session::codex::CodexControl};
+    use cairn_session::backends::codex::pool::{
+        split_concrete_key, AttachRefused, AttachmentKind, TestPoolHost,
+    };
+
+    let mut orch = idle_cold_job("pooled-codex-overtakes-cold-wake").await;
+    orch.startup_readiness = cairn_core::internal::orchestrator::StartupReadiness::pending();
+    orch.db
+        .local
+        .execute_script(
+            "UPDATE jobs SET model='gpt-5.4' WHERE id='j';
+             UPDATE sessions SET backend='codex', backend_id='native-thread' WHERE id='sess-a';",
+        )
+        .await
+        .unwrap();
+    std::fs::create_dir_all(&orch.config_dir).unwrap();
+    orch.add_account(
+        ApiProvider::OpenAI,
+        "Codex test account".into(),
+        ProviderAuth::ApiKey {
+            value: "sk-test-warm-pool".into(),
+        },
+        None,
+    )
+    .unwrap();
+    orch.run_bearers.mark_callback_socket_live();
+    direct_message(&orch, "m-peer", Some("peer-run")).await;
+    continue_cold(
+        &orch,
+        None,
+        Some(
+            cairn_core::internal::execution::jobs::lifecycle::ResumeContext {
+                suppress_user_event: true,
+                suppress_self_suspend_note: true,
+                ..Default::default()
+            },
+        ),
+    )
+    .await;
+    let (cold_run, prompt, holders, briefings) = orch
+            .db
+            .local
+            .query_opt(
+                "SELECT p.run_id, p.prompt,
+                        (SELECT COUNT(*) FROM events e WHERE e.turn_id=p.turn_id AND json_extract(e.data,'$.content')=p.prompt),
+                        (SELECT COUNT(*) FROM events e WHERE e.turn_id=p.turn_id AND e.event_type='attention:briefing')
+                   FROM prepared_ordinary_launches p WHERE p.job_id='j'",
+                (),
+                |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?)),
+            )
+            .await
+            .unwrap()
+            .expect("the wake is prepared");
+    assert_eq!(holders, 0, "no event on the turn holds the prepared prompt");
+    assert_eq!(briefings, 1);
+
+    orch.db
+            .local
+            .execute(
+                "INSERT INTO runs(id,job_id,session_id,status,started_at,start_mode,created_at,updated_at) VALUES('warm','j','sess-a','live',5,'resume',5,5)",
+                (),
+            )
+            .await
+            .unwrap();
+    let key = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT COALESCE(json_extract(r.claim_json,'$.serverInstanceKey'),
+                         json_extract(r.claim_json,'$.server_instance_key'))
+           FROM runtime_admission_requests r
+           JOIN prepared_ordinary_launches p USING(request_id)
+          WHERE p.run_id=?1 AND r.state='queued' AND p.route='pooled'
+                AND json_extract(p.session_start_json,'$.kind')='resume'
+                AND json_extract(p.session_start_json,'$.backend_id')='native-thread'",
+            (cold_run.clone(),),
+            |row| row.text(0),
+        )
+        .await
+        .unwrap()
+        .expect("the wake is queued for pooled admission");
+    assert!(split_concrete_key(&key).1.is_none());
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (client, _server_notifications) = AppServerClient::for_test_with_notifications(
+        |request| match request["method"].as_str() {
+            Some("turn/start") => Ok(serde_json::json!({"result":{"turn":{"id":"provider-turn"}}})),
+            Some("thread/goal/get") => Ok(serde_json::json!({"result":{"goal":null}})),
+            Some("thread/unsubscribe") => {
+                Ok(serde_json::json!({"result":{"status":"unsubscribed"}}))
+            }
+            method => Err(format!("unexpected app-server method {method:?}")),
+        },
+        requests.clone(),
+    );
+    let client = Arc::new(client);
+    let pool = orch.codex_pool();
+    let mut ticket = pool.reserve_slot(&key);
+    let server = pool
+        .start_shard(&mut ticket, |_| {
+            Ok((client.clone(), Arc::new(TestPoolHost::default())))
+        })
+        .unwrap();
+    drop(ticket);
+    let provider_turn = Arc::new(Mutex::new(None));
+    let (attachment, _notifications) = server
+        .attach_for_test(
+            "native-thread",
+            AttachmentKind::Session,
+            Some("warm"),
+            Some("sess-a"),
+            provider_turn.clone(),
+        )
+        .unwrap();
+    assert!(attachment.is_current());
+    assert!(matches!(
+        pool.reserve_resume_slot(&key, "native-thread"),
+        Err(AttachRefused::Held(_))
+    ));
+
+    let mut handle = RunHandle::new(
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(Some(Box::new(CodexControl::new(
+            client,
+            "native-thread".into(),
+            "/tmp/p".into(),
+            None,
+            None,
+            None,
+            provider_turn,
+        ))))),
+        Some("sess-a".into()),
+        Some("j".into()),
+    );
+    handle.backend = Some("codex".into());
+    handle.model = Some("gpt-5.4".into());
+    handle.pooled_thread = Some(Arc::new(attachment));
+    orch.process_state
+        .register_process("warm".into(), handle)
+        .unwrap();
+    orch.process_state.transition_to_warm("warm");
+    orch.mark_startup_recovery_ready();
+
+    let (state, detail) = settled_admission(&orch).await;
+    assert_eq!(
+        (state.as_str(), detail.as_deref()),
+        (
+            "cancelled",
+            Some("warm process won queued cold launch race")
+        ),
+        "the pooled warm process takes the wake"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let cold_outcome = loop {
+        let outcome = orch
+            .db
+            .local
+            .query_opt(
+                "SELECT status || ':' || COALESCE(exit_reason, '') FROM runs WHERE id=?1",
+                (cold_run.clone(),),
+                |row| row.text(0),
+            )
+            .await
+            .unwrap()
+            .expect("the cold run");
+        if outcome != "starting:" || std::time::Instant::now() >= deadline {
+            break outcome;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(cold_outcome, "exited:warm_race_reused");
+    let requests = requests.lock().unwrap();
+    let start = requests
+        .iter()
+        .find(|request| request["method"] == "turn/start")
+        .expect("the warm app-server receives a turn");
+    assert_eq!(start["params"]["threadId"], "native-thread");
+    assert!(
+        start["params"]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(&prompt))),
+        "the warm turn must carry the prepared prompt {prompt:?}, got {start}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_compaction_carries_channel_cursor_through_rotation() {
     let orch = test_orchestrator(migrated_test_db("manual-compaction-channel-cursor").await);

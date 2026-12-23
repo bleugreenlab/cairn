@@ -10,6 +10,7 @@ use serde_json::Value;
 use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::thread_router::{RouteOwner, RouteTaken, Scoped, ThreadRouter};
 use cairn_models::session::codex::thread::{loaded_threads_within, release_thread_owing};
+use cairn_models::wire::codex_app_server::thread::ThreadUnsubscribeStatus;
 use cairn_models::wire::codex_app_server::Notification;
 
 const RELEASE_STEP: Duration = Duration::from_secs(3);
@@ -32,11 +33,16 @@ pub trait PoolHost: Send + Sync {
     fn refresh_tokens(&self, client: &AppServerClient, request_id: &Value);
     fn standing_token_refusal(&self) -> Option<String>;
     fn server_closed(&self, server_id: &str);
-    fn server_exited(&self, _server_id: &str, _reaped: bool) {}
+    fn server_exited(&self, _server_id: &str, reaped: bool) -> bool {
+        reaped
+    }
+    fn ownership_changed(&self) {}
     fn server_lost(&self, loss: ServerLoss);
 }
 
 pub type PoolKey = String;
+
+pub const RESUME_OWNER_GONE: &str = "The admitted Codex resume owner is no longer available";
 
 const VERSION_SEPARATOR: &str = "@codex-";
 
@@ -45,6 +51,11 @@ pub fn versioned_key(identity: &str, version: Option<&str>) -> PoolKey {
         Some(version) => format!("{identity}{VERSION_SEPARATOR}{version}"),
         None => identity.to_string(),
     }
+}
+
+fn key_identity(key: &str) -> &str {
+    key.rsplit_once(VERSION_SEPARATOR)
+        .map_or(key, |(identity, _)| identity)
 }
 
 fn key_version(key: &str) -> Option<&str> {
@@ -143,7 +154,13 @@ pub struct ServerLoss {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachRefused {
     Held(RouteTaken),
-    ReleasePending { thread_id: String },
+    ReleasePending {
+        thread_id: String,
+    },
+    OwnerUnavailable {
+        thread_id: String,
+        server_id: String,
+    },
     ServerGone,
 }
 
@@ -154,6 +171,13 @@ impl std::fmt::Display for AttachRefused {
             Self::ReleasePending { thread_id } => write!(
                 f,
                 "Codex thread {thread_id} is still being released by a pooled Codex server"
+            ),
+            Self::OwnerUnavailable {
+                thread_id,
+                server_id,
+            } => write!(
+                f,
+                "Waiting for Codex server {server_id} to unload thread {thread_id}; the owner is closing or cannot serve the selected credential scope"
             ),
             Self::ServerGone => write!(f, "the pooled Codex server is gone"),
         }
@@ -265,7 +289,7 @@ fn run_release_job(job: ReleaseJob) {
         );
     }
     let now = Instant::now();
-    let uncertain = {
+    let (uncertain, settled) = {
         let mut slots = lock(&threads);
         let mut stats = lock(&stats);
         stats.last_activity = Some(now);
@@ -287,7 +311,11 @@ fn run_release_job(job: ReleaseJob) {
                     slots.remove(&thread_id);
                 }
                 stats.uncertain.remove(&thread_id);
-                stats.released.insert(thread_id.clone(), now);
+                if *status == ThreadUnsubscribeStatus::NotLoaded {
+                    stats.released.remove(&thread_id);
+                } else {
+                    stats.released.insert(thread_id.clone(), now);
+                }
             }
             Err(error) => {
                 log::warn!("codex pool: unsubscribing thread {thread_id} failed: {error}");
@@ -303,16 +331,22 @@ fn run_release_job(job: ReleaseJob) {
                 stats.uncertain.insert(thread_id.clone(), now);
             }
         }
-        slots
-            .values()
-            .filter(|slot| matches!(slot, ThreadSlot::Uncertain { .. }))
-            .count()
+        (
+            slots
+                .values()
+                .filter(|slot| matches!(slot, ThreadSlot::Uncertain { .. }))
+                .count(),
+            ours && unsubscribed.is_ok(),
+        )
     };
     if let Some(server) = server.upgrade() {
         if uncertain >= UNCERTAIN_DRAIN_AT {
             server.drain("unconfirmed releases keep recurring");
         }
         server.close_if_drained();
+        if settled {
+            server.host.ownership_changed();
+        }
     }
 }
 
@@ -333,6 +367,7 @@ enum ProbeAnswer {
 }
 
 struct Probe {
+    started: Instant,
     deadline: Instant,
     state: Mutex<ProbeState>,
     done: Condvar,
@@ -540,6 +575,7 @@ impl PooledAppServer {
             server_id: self.id.clone(),
             server: Arc::downgrade(self),
             new_shard: false,
+            loaded_owner: false,
             held: true,
         }
     }
@@ -643,6 +679,16 @@ impl PooledAppServer {
         self.router.clone()
     }
 
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn drain_for_test(self: &Arc<Self>) {
+        self.drain("test");
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn lose_channel_for_test(self: &Arc<Self>) {
+        self.channel_closed();
+    }
+
     pub fn is_closed(&self) -> bool {
         self.router.is_closed()
     }
@@ -714,9 +760,14 @@ impl PooledAppServer {
                 if Arc::ptr_eq(sibling, self) {
                     continue;
                 }
-                let refused = refusal(&lock(&sibling.threads), thread_id);
-                if let Some(refused) = refused {
+                let slots = lock(&sibling.threads);
+                if let Some(refused) = refusal(&slots, thread_id) {
                     break 'reserve Err(refused);
+                }
+                if lock(&sibling.stats).released.contains_key(thread_id) {
+                    break 'reserve Err(AttachRefused::ReleasePending {
+                        thread_id: thread_id.to_string(),
+                    });
                 }
             }
             let mut slots = lock(&self.threads);
@@ -833,8 +884,10 @@ impl PooledAppServer {
             match &health.in_flight {
                 Some(probe) => probe.clone(),
                 None => {
+                    let started = Instant::now();
                     let probe = Arc::new(Probe {
-                        deadline: Instant::now() + deadline,
+                        started,
+                        deadline: started + deadline,
                         state: Mutex::new(ProbeState::default()),
                         done: Condvar::new(),
                     });
@@ -918,7 +971,7 @@ impl PooledAppServer {
                 health.consecutive_failures = 0;
                 health.last_latency_ms = Some(elapsed.as_millis() as u64);
                 drop(health);
-                self.reconcile_unloads(&loaded);
+                self.reconcile_unloads(&loaded, probe.started);
                 Liveness::Responsive { loaded }
             }
             ProbeAnswer::Failed(error) => {
@@ -935,19 +988,24 @@ impl PooledAppServer {
         }
     }
 
-    fn reconcile_unloads(&self, loaded: &[String]) {
+    fn reconcile_unloads(&self, loaded: &[String], probe_started: Instant) {
         let now = Instant::now();
         let mut stats = lock(&self.stats);
         let unloaded: Vec<(String, Instant)> = stats
             .released
             .iter()
-            .filter(|(thread_id, _)| !loaded.contains(thread_id))
+            .filter(|(thread_id, at)| **at <= probe_started && !loaded.contains(thread_id))
             .map(|(thread_id, at)| (thread_id.clone(), *at))
             .collect();
+        let changed = !unloaded.is_empty();
         for (thread_id, released_at) in unloaded {
             stats.released.remove(&thread_id);
             stats.confirmed_unloads += 1;
             stats.last_unload_after_secs = Some(now.duration_since(released_at).as_secs());
+        }
+        drop(stats);
+        if changed {
+            self.host.ownership_changed();
         }
     }
 
@@ -988,11 +1046,18 @@ impl PooledAppServer {
         };
         self.router.close();
         self.host.server_closed(&self.id);
-        self.reap_off_thread();
+        let has_child = lock(&self.router.client().child_handle()).is_some();
         if let Some(pool) = self.pool.upgrade() {
-            pool.remove_server(self);
+            if has_child && !lock(&self.stats).released.is_empty() {
+                pool.move_to_retiring(self);
+            } else {
+                pool.remove_server(self);
+            }
         }
-        lock(&self.stats).released.clear();
+        if !has_child {
+            lock(&self.stats).released.clear();
+        }
+        self.reap_off_thread();
         if attachments.is_empty() {
             log::info!("codex pool: server {} closed", self.id);
             return;
@@ -1011,7 +1076,8 @@ impl PooledAppServer {
         });
     }
 
-    fn reap_off_thread(&self) {
+    fn reap_off_thread(self: &Arc<Self>) {
+        let server = Arc::downgrade(self);
         let client = self.router.client();
         let host = self.host.clone();
         let id = self.id.clone();
@@ -1019,7 +1085,15 @@ impl PooledAppServer {
             .name(format!("{id}-reap"))
             .spawn(move || {
                 let reaped = client.shutdown_and_reap(REAP_BOUND);
-                host.server_exited(&id, reaped);
+                if host.server_exited(&id, reaped) {
+                    if let Some(server) = server.upgrade() {
+                        lock(&server.stats).released.clear();
+                        if let Some(pool) = server.pool.upgrade() {
+                            pool.remove_server(&server);
+                        }
+                        host.ownership_changed();
+                    }
+                }
             });
         if let Err(error) = spawned {
             log::warn!(
@@ -1034,7 +1108,7 @@ impl PooledAppServer {
             match self.resume_gate.try_lock() {
                 Ok(guard) => return Some(guard),
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    return Some(poisoned.into_inner())
+                    return Some(poisoned.into_inner());
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {}
             }
@@ -1115,6 +1189,7 @@ impl ThreadReservation {
             server_id: server.id.clone(),
             server: Arc::downgrade(&server),
             new_shard: false,
+            loaded_owner: false,
             held: true,
         };
         self.let_go();
@@ -1159,6 +1234,7 @@ impl ThreadReservation {
                 recovery: None,
             },
         );
+        lock(&server.stats).released.remove(&self.thread_id);
         drop(slots);
         self.settled = true;
         server.touch();
@@ -1211,6 +1287,8 @@ impl ThreadReservation {
             let job =
                 server.release_job(&self.thread_id, UNATTACHED, Owed::default(), RELEASE_STEP);
             server.queue_release(job);
+        } else {
+            server.close_if_drained();
         }
     }
 }
@@ -1384,6 +1462,7 @@ pub struct SlotTicket {
     server_id: String,
     server: Weak<PooledAppServer>,
     new_shard: bool,
+    loaded_owner: bool,
     held: bool,
 }
 
@@ -1404,10 +1483,20 @@ impl SlotTicket {
         self.new_shard
     }
 
+    pub fn is_loaded_owner(&self) -> bool {
+        self.loaded_owner
+    }
+
+    pub fn matches_pool_key(&self, key: &str) -> bool {
+        self.key == key || (self.loaded_owner && key_identity(&self.key) == key_identity(key))
+    }
+
     pub fn is_stale(&self) -> bool {
         match self.server.upgrade() {
             Some(server) => {
-                server.is_lost() || server.is_closed() || server.retiring.load(Ordering::SeqCst)
+                server.is_lost()
+                    || server.is_closed()
+                    || (!self.loaded_owner && server.retiring.load(Ordering::SeqCst))
             }
             None => self.pool.upgrade().is_none_or(|pool| {
                 !lock(&pool.pools)
@@ -1505,13 +1594,84 @@ impl CodexAppServerPool {
     }
 
     fn servers(&self) -> Vec<Arc<PooledAppServer>> {
-        let mut servers = Self::live_shards(&lock(&self.pools));
+        let pools = lock(&self.pools);
+        let mut servers = Self::live_shards(&pools);
         servers.extend(lock(&self.retiring).iter().cloned());
         servers
     }
 
     pub fn reserve_slot(self: &Arc<Self>, key: &PoolKey) -> SlotTicket {
+        self.reserve_slot_locked(key, &mut lock(&self.pools))
+    }
+
+    pub fn reserve_resume_slot(
+        self: &Arc<Self>,
+        key: &PoolKey,
+        thread_id: &str,
+    ) -> Result<SlotTicket, AttachRefused> {
         let mut pools = lock(&self.pools);
+        let owner_ticket = self.with_resume_owner(&pools, key, thread_id, true, |server| {
+            server.tickets.fetch_add(1, Ordering::SeqCst);
+            SlotTicket {
+                pool: Arc::downgrade(self),
+                key: server.key.clone(),
+                server_id: server.id.clone(),
+                server: Arc::downgrade(server),
+                new_shard: false,
+                loaded_owner: true,
+                held: true,
+            }
+        })?;
+        Ok(owner_ticket.unwrap_or_else(|| self.reserve_slot_locked(key, &mut pools)))
+    }
+
+    pub fn can_place_resume(&self, key: &str, thread_id: &str) -> bool {
+        self.with_resume_owner(&lock(&self.pools), key, thread_id, false, |_| ())
+            .is_ok()
+    }
+
+    fn with_resume_owner<T>(
+        &self,
+        pools: &HashMap<PoolKey, Vec<Shard>>,
+        key: &str,
+        thread_id: &str,
+        admit_releasing: bool,
+        on_owner: impl FnOnce(&Arc<PooledAppServer>) -> T,
+    ) -> Result<Option<T>, AttachRefused> {
+        let retiring = lock(&self.retiring);
+        let live = Self::live_shards(pools);
+        let servers = live.iter().chain(retiring.iter());
+        for server in servers {
+            let slots = lock(&server.threads);
+            let releasing = admit_releasing
+                && matches!(slots.get(thread_id), Some(ThreadSlot::Releasing { .. }));
+            if !releasing {
+                if let Some(refused) = refusal(&slots, thread_id) {
+                    return Err(refused);
+                }
+            }
+            if !releasing && !lock(&server.stats).released.contains_key(thread_id) {
+                continue;
+            }
+            if server.is_closed()
+                || server.is_lost()
+                || key_identity(&server.key) != key_identity(key)
+            {
+                return Err(AttachRefused::OwnerUnavailable {
+                    thread_id: thread_id.to_string(),
+                    server_id: server.id.clone(),
+                });
+            }
+            return Ok(Some(on_owner(server)));
+        }
+        Ok(None)
+    }
+
+    fn reserve_slot_locked(
+        self: &Arc<Self>,
+        key: &PoolKey,
+        pools: &mut HashMap<PoolKey, Vec<Shard>>,
+    ) -> SlotTicket {
         let shards = pools.entry(key.clone()).or_default();
         for shard in shards.iter_mut() {
             match shard {
@@ -1525,6 +1685,7 @@ impl CodexAppServerPool {
                             server_id: server.id.clone(),
                             server: Arc::downgrade(server),
                             new_shard: false,
+                            loaded_owner: false,
                             held: true,
                         };
                     }
@@ -1537,6 +1698,7 @@ impl CodexAppServerPool {
                         server_id: id.clone(),
                         server: Weak::new(),
                         new_shard: true,
+                        loaded_owner: false,
                         held: true,
                     };
                 }
@@ -1554,8 +1716,22 @@ impl CodexAppServerPool {
             server_id: id,
             server: Weak::new(),
             new_shard: true,
+            loaded_owner: false,
             held: true,
         }
+    }
+
+    pub fn released_thread_ids(&self) -> HashSet<String> {
+        self.servers()
+            .iter()
+            .flat_map(|server| {
+                lock(&server.stats)
+                    .released
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     pub fn joinable_keys(&self) -> HashSet<PoolKey> {
@@ -1608,8 +1784,14 @@ impl CodexAppServerPool {
         ticket: &mut SlotTicket,
         build: impl FnOnce(&str) -> Result<(Arc<AppServerClient>, Arc<dyn PoolHost>), String>,
     ) -> Result<Arc<PooledAppServer>, String> {
+        if ticket.loaded_owner && ticket.is_stale() {
+            return Err(RESUME_OWNER_GONE.to_string());
+        }
         if let Some(server) = ticket.server.upgrade() {
             return Ok(server);
+        }
+        if ticket.loaded_owner {
+            return Err(RESUME_OWNER_GONE.to_string());
         }
         let init_lock = {
             let mut locks = lock(&self.init_locks);
@@ -1783,8 +1965,7 @@ impl CodexAppServerPool {
             server.close_if_drained();
         }
         // WHY: the pool-wide reservation fence must keep seeing an unconfirmed release.
-        lock(&self.retiring)
-            .retain(|server| !server.is_closed() || !lock(&server.threads).is_empty());
+        lock(&self.retiring).retain(|server| !server.is_closed() || server.occupied());
     }
 
     fn move_to_retiring(&self, server: &Arc<PooledAppServer>) {
@@ -1820,7 +2001,13 @@ impl CodexAppServerPool {
 
     pub fn sweep(&self) {
         for server in self.servers() {
-            if server.is_lost() || !server.occupied() {
+            if server.is_lost() {
+                if !lock(&server.stats).released.is_empty() {
+                    server.reap_off_thread();
+                }
+                continue;
+            }
+            if !server.occupied() {
                 continue;
             }
             server.retry_uncertain_releases();
@@ -1849,13 +2036,13 @@ impl CodexAppServerPool {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
-struct TestPoolHost {
+pub struct TestPoolHost {
     closed: Mutex<Vec<String>>,
     lost: Mutex<Vec<ServerLoss>>,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 impl PoolHost for TestPoolHost {
     fn refresh_tokens(&self, _client: &AppServerClient, _id: &Value) {
         panic!("unexpected refresh");

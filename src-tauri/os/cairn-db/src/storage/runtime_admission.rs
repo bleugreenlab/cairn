@@ -1273,15 +1273,30 @@ fn adds_resident_process(claim: &RuntimeResourceClaim, resident_servers: &HashSe
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SharedServerRoom(HashSet<String>);
+pub struct SharedServerRoom {
+    pool_keys: HashSet<String>,
+    released_threads: HashSet<String>,
+}
 
 impl SharedServerRoom {
     pub fn new(pool_keys: HashSet<String>) -> Self {
-        Self(pool_keys)
+        Self {
+            pool_keys,
+            released_threads: HashSet::new(),
+        }
+    }
+
+    pub fn with_released_threads(mut self, released_threads: HashSet<String>) -> Self {
+        self.released_threads = released_threads;
+        self
     }
 
     pub fn admits(&self, pool_key: &str) -> bool {
-        self.0.contains(pool_key)
+        self.pool_keys.contains(pool_key)
+    }
+
+    pub fn admits_resume(&self, thread_id: &str) -> bool {
+        self.released_threads.contains(thread_id)
     }
 }
 
@@ -1529,7 +1544,12 @@ pub async fn lease_next_admission_within(
         };
 
         let candidates = format!(
-            "SELECT request_id,priority,claim_json FROM runtime_admission_requests
+            "SELECT request_id,priority,claim_json,
+                (SELECT json_extract(p.session_start_json,'$.backend_id')
+                 FROM prepared_ordinary_launches p
+                 WHERE p.request_id=runtime_admission_requests.request_id
+                   AND json_extract(p.session_start_json,'$.kind')='resume')
+             FROM runtime_admission_requests
              WHERE workspace_key=?1 AND resource_lane=?2 AND state='queued'
                AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL}
              ORDER BY CASE WHEN ?3=1 THEN priority ELSE 1-priority END DESC, enqueue_seq"
@@ -1547,7 +1567,12 @@ pub async fn lease_next_admission_within(
                 network_held.push(id);
                 continue;
             }
-            let candidate_process_units = if !joins_shared_server(&candidate, shared_room.as_ref())
+            let joins_loaded_owner = candidate.server_instance_key.is_some()
+                && row.opt_text(3)?.as_deref().is_some_and(|thread| {
+                    shared_room.as_ref().is_some_and(|room| room.admits_resume(thread))
+                });
+            let candidate_process_units = if !joins_loaded_owner
+                && !joins_shared_server(&candidate, shared_room.as_ref())
                 && adds_resident_process(&candidate, &unit_keys)
             {
                 u64::from(candidate.resident_process_units)
@@ -1955,9 +1980,10 @@ pub async fn list_queued_ordinary_launches(db: &LocalDb) -> DbResult<Vec<QueuedO
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
-    let db = crate::storage::migrated_test_db("prepared-ordinary-launch.db").await;
+async fn ordinary_launch_fixture(
+    name: &str,
+) -> (LocalDb, NewAdmissionRequest, PreparedOrdinaryLaunch) {
+    let db = crate::storage::migrated_test_db(name).await;
     db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
@@ -2032,6 +2058,60 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
         urgent: false,
         now: 1,
     };
+    (db, ordinary_request, launch)
+}
+
+#[tokio::test]
+async fn loaded_codex_resume_does_not_need_a_new_process_unit() {
+    let (db, mut request, mut launch) = ordinary_launch_fixture("loaded-codex-resume.db").await;
+    request.resource_claim.server_instance_key = Some("codex:credential@codex-2".into());
+    launch.runtime_capability.class = PreparedRuntimeClass::MultiplexedServer;
+    launch.runtime_capability.claim = request.resource_claim.clone();
+    launch.session_start = PreparedSessionStart::Resume {
+        session_id: "s".into(),
+        backend_id: "provider-thread".into(),
+    };
+    enqueue_prepared_ordinary_launch(&db, request, launch, None, None)
+        .await
+        .unwrap();
+    for (thread_id, can_lease) in [("another-thread", false), ("provider-thread", true)] {
+        let room =
+            SharedServerRoom::default().with_released_threads(HashSet::from([thread_id.into()]));
+        let decision = lease_next_admission_within(
+            &db,
+            "w",
+            "codex-process",
+            "runner",
+            10,
+            300,
+            RuntimeResourceCapacity {
+                resident_process_units: 0,
+                logical_stream_units: 1,
+            },
+            None,
+            None,
+            MemoryPriority::Interactive,
+            None,
+            None,
+            Some(&room),
+        )
+        .await
+        .unwrap();
+        if can_lease {
+            assert!(matches!(decision, LeaseDecision::Leased(_)), "{decision:?}");
+        } else {
+            assert!(
+                matches!(decision, LeaseDecision::Blocked { .. }),
+                "{decision:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
+    let (db, ordinary_request, launch) =
+        ordinary_launch_fixture("prepared-ordinary-launch.db").await;
     let admission =
         enqueue_prepared_ordinary_launch(&db, ordinary_request.clone(), launch.clone(), None, None)
             .await

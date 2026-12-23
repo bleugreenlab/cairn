@@ -563,6 +563,11 @@ impl Hold {
             Hold::Continue => {
                 "its last turn stopped with a tool call that may already have run (or its retries ended); it waits for the operator's Continue, and this message stays queued until then".into()
             }
+            Hold::NoSupply { subject, .. }
+                if subject.starts_with(crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX) =>
+            {
+                "it is waiting for its Codex thread to become available, and reads this once it resumes".into()
+            }
             Hold::NoSupply {
                 subject,
                 retry_not_before,
@@ -654,6 +659,11 @@ impl Hold {
                 gate: None,
             } => format!("held: provider limit until {}", Self::time(*at)),
             Hold::ProviderLimit { .. } => "held: provider limit".into(),
+            Hold::NoSupply { subject, .. }
+                if subject.starts_with(crate::backends::codex::THREAD_OWNERSHIP_HOLD_PREFIX) =>
+            {
+                "held: waiting for Codex thread".into()
+            }
             Hold::NoSupply {
                 retry_not_before: Some(at),
                 ..

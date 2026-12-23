@@ -534,7 +534,7 @@ impl CodexSessionProvider for RecordingCodex {
     }
 }
 
-struct InertHost;
+pub(crate) struct InertHost;
 
 impl SessionHost for InertHost {
     fn name(&self) -> &str {

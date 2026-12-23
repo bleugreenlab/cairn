@@ -76,6 +76,30 @@ pub fn pool_resume_after_unsubscribe_while_loaded(env: &ContractEnv) -> CaseResu
         "thread/unsubscribe on the idle thread",
     )?;
     let loaded = c.ok(loaded_threads(&client), "thread/loaded/list")?;
+    let other = c.setup(
+        env.launch(Some(&mcp), None),
+        "starting the second app-server",
+    )?;
+    let cwd = env.dir().join("work").to_string_lossy().into_owned();
+    let params = build_thread_resume_params(
+        &thread,
+        &cwd,
+        "never",
+        "danger-full-access",
+        Some(FAKE_MODEL),
+        None,
+        None,
+        "You are the codex-contract test agent.",
+        None,
+    );
+    let other_resume = other.send_request("thread/resume", params);
+    let other_error = match other_resume {
+        Ok(_) => return Err(c.fail("second server resumed a thread still loaded on the first")),
+        Err(error) => error.to_string(),
+    };
+    c.that(other_error.contains("already has an active writer"), || {
+        format!("second server refused resume for an unexpected reason: {other_error}")
+    })?;
     let mut resumed = c.ok(
         env.open(&client, Open::new().mcp(mcp).resume(&thread)),
         "resuming the unsubscribed thread through Cairn's open",
@@ -94,6 +118,7 @@ pub fn pool_resume_after_unsubscribe_while_loaded(env: &ContractEnv) -> CaseResu
         json!({
             "unsubscribe": format!("{status:?}"),
             "loadedAfterUnsubscribe": loaded.contains(&thread),
+            "otherServerResumeError": other_error,
             "resumedSameThread": resumed.thread_id == thread,
             "resumedTurn": status_name(&done),
             "providerRequests": served,

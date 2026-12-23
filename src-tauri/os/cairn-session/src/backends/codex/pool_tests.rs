@@ -1451,6 +1451,8 @@ fn a_thread_held_on_one_shard_is_refused_on_its_sibling_until_released() {
     );
     assert_eq!(b.reserve("thread-t", b.ticket()).err(), pending());
     lock(&a.threads).remove("thread-t");
+    assert_eq!(b.reserve("thread-t", b.ticket()).err(), pending());
+    a.reconcile_unloads(&[], Instant::now());
 
     let (on_b, _rx) = b
         .attach(
@@ -1469,6 +1471,8 @@ fn a_thread_held_on_one_shard_is_refused_on_its_sibling_until_released() {
     );
     drop(on_b);
     assert!(b.settle_releases(Duration::from_secs(5)));
+    assert_eq!(a.reserve("thread-t", a.ticket()).err(), pending());
+    b.reconcile_unloads(&[], Instant::now());
     assert!(a.reserve("thread-t", a.ticket()).is_ok());
 }
 
@@ -1742,4 +1746,206 @@ fn a_shard_whose_release_is_retired_mid_start_is_never_published() {
         server.is_closed(),
         "closed once its last ticket is given back"
     );
+}
+
+#[test]
+fn released_thread_resumes_on_its_draining_shard() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let key = versioned_key("a", Some("1"));
+    let mut streams = Vec::new();
+    let mut ticket = pool.reserve_slot(&key);
+    let owner = start_on(&pool, &mut ticket, &mut streams);
+    let (attachment, _rx) = owner
+        .attach(
+            "target",
+            ticket,
+            AttachmentKind::Session,
+            Some("before"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+    let other_work = owner.reserve("other", pool.reserve_slot(&key)).unwrap();
+    drop(attachment);
+    assert!(owner.settle_releases(Duration::from_secs(5)));
+    let regular_tickets: Vec<_> = (1..SHARD_THREADS)
+        .map(|_| pool.reserve_slot(&key))
+        .collect();
+    assert!(!pool.joinable_keys().contains(&key));
+    assert_eq!(
+        pool.reserve_resume_slot(&key, "target")
+            .unwrap()
+            .server_id(),
+        owner.id()
+    );
+    drop(regular_tickets);
+    owner.drain("test");
+    let mut fresh = pool.reserve_slot(&key);
+    let successor = start_on(&pool, &mut fresh, &mut streams);
+
+    assert!(!owner.is_closed());
+    assert_ne!(fresh.server_id(), owner.id());
+    assert!(matches!(
+        successor.reserve("target", fresh),
+        Err(AttachRefused::ReleasePending { .. })
+    ));
+    let other_key = versioned_key("b", Some("1"));
+    assert!(pool.can_place_resume(&key, "target"));
+    assert!(!pool.can_place_resume(&other_key, "target"));
+    assert!(matches!(
+        pool.reserve_resume_slot(&other_key, "target"),
+        Err(AttachRefused::OwnerUnavailable { .. })
+    ));
+
+    let mut resume = pool.reserve_resume_slot(&key, "target").unwrap();
+    assert!(!resume.is_stale());
+    assert_eq!(resume.server_id(), owner.id());
+    assert!(resume.matches_pool_key(&versioned_key("a", Some("2"))));
+    let selected = pool
+        .start_shard(&mut resume, |_| panic!("the owner is already running"))
+        .unwrap();
+    let mut reservation = selected.reserve("target", resume).unwrap();
+    selected
+        .router()
+        .client()
+        .send_request("thread/resume", serde_json::json!({ "threadId": "target" }))
+        .unwrap();
+    reservation.opened();
+    assert!(pool.released_thread_ids().contains("target"));
+    let (resumed, _rx) = reservation
+        .attach(AttachmentKind::Session, Some("after"), None, no_turn())
+        .unwrap();
+    assert!(!pool.released_thread_ids().contains("target"));
+    assert!(pool.reserve_resume_slot(&key, "target").is_err());
+
+    drop(resumed);
+    assert!(owner.settle_releases(Duration::from_secs(5)));
+    drop(other_work);
+    assert!(owner.is_closed());
+    assert!(pool.reserve_resume_slot(&key, "target").is_err());
+    owner.channel_closed();
+    assert!(pool.can_place_resume(&other_key, "target"));
+    assert_eq!(
+        pool.reserve_resume_slot(&key, "target")
+            .unwrap()
+            .server_id(),
+        successor.id()
+    );
+}
+
+#[test]
+fn an_admitted_codex_owner_that_exits_is_not_replaced_at_start() {
+    let pool = Arc::new(CodexAppServerPool::default());
+    let key = versioned_key("a", Some("1"));
+    let mut streams = Vec::new();
+    let mut ticket = pool.reserve_slot(&key);
+    let owner = start_on(&pool, &mut ticket, &mut streams);
+    let (attachment, _rx) = owner
+        .attach(
+            "target",
+            ticket,
+            AttachmentKind::Session,
+            Some("before"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+    let stale_probe = Instant::now();
+    drop(attachment);
+    assert!(owner.settle_releases(Duration::from_secs(5)));
+    owner.reconcile_unloads(&[], stale_probe);
+    let mut ticket = pool.reserve_resume_slot(&key, "target").unwrap();
+    assert!(ticket.is_loaded_owner());
+    owner.channel_closed();
+    assert!(ticket.is_stale());
+    assert_eq!(
+        pool.start_shard(&mut ticket, |_| panic!(
+            "the claim cannot start a replacement"
+        ))
+        .err()
+        .as_deref(),
+        Some(RESUME_OWNER_GONE)
+    );
+}
+
+#[test]
+fn a_later_reap_releases_a_dead_codex_owners_writer_fence() {
+    use cairn_platform::services::process::{ChildProcess, MockChildProcess};
+
+    struct DelayedExit {
+        exited: Arc<AtomicBool>,
+        checked: crossbeam_channel::Sender<()>,
+    }
+
+    impl ChildProcess for DelayedExit {
+        fn id(&self) -> u32 {
+            42
+        }
+
+        fn take_stdout(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+            None
+        }
+
+        fn take_stderr(&mut self) -> Option<Box<dyn std::io::BufRead + Send>> {
+            None
+        }
+
+        fn take_stdin(&mut self) -> Option<Box<dyn std::io::Write + Send>> {
+            None
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            if self.exited.load(Ordering::SeqCst) {
+                let mut child = MockChildProcess::with_stdout(42, vec![]);
+                child.kill()?;
+                child.try_wait()
+            } else {
+                let _ = self.checked.try_send(());
+                Err(std::io::Error::other("exit not yet measurable"))
+            }
+        }
+    }
+
+    let pool = Arc::new(CodexAppServerPool::default());
+    let key = "identity-a".to_string();
+    let mut streams = Vec::new();
+    let mut ticket = pool.reserve_slot(&key);
+    let owner = start_on(&pool, &mut ticket, &mut streams);
+    let (session, _rx) = owner
+        .attach(
+            "thread-t",
+            ticket,
+            AttachmentKind::Session,
+            Some("run-a"),
+            None,
+            no_turn(),
+        )
+        .unwrap();
+    drop(session);
+    assert!(owner.settle_releases(Duration::from_secs(5)));
+
+    let exited = Arc::new(AtomicBool::new(false));
+    let (checked, first_check) = crossbeam_channel::bounded(1);
+    *lock(&owner.router().client().child_handle()) = Some(Box::new(DelayedExit {
+        exited: exited.clone(),
+        checked,
+    }));
+    owner.channel_closed();
+    first_check.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!pool.can_place_resume(&key, "thread-t"));
+
+    exited.store(true, Ordering::SeqCst);
+    pool.sweep();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pool.can_place_resume(&key, "thread-t") {
+        assert!(
+            Instant::now() < deadline,
+            "exit must clear the writer fence"
+        );
+        std::thread::yield_now();
+    }
 }
