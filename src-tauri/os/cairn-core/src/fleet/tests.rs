@@ -9688,7 +9688,7 @@ async fn assigned_within(
 }
 
 #[tokio::test]
-async fn a_cold_compile_takes_fitting_room_while_the_larger_machine_is_busy() {
+async fn a_cold_compile_waits_for_a_busy_larger_machine_instead_of_taking_deferred_room() {
     const GIB: u64 = 1024 * 1024 * 1024;
     const SMALL: u64 = 12_992_276_070;
     let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-prior-busy.db").await);
@@ -9752,9 +9752,11 @@ async fn a_cold_compile_takes_fitting_room_while_the_larger_machine_is_busy() {
     pool.record_room("bgsrv-ub", 1, 1, sized_room(SMALL, 64));
     let plan = Arc::new(ReservationPlan::new(db, &request, None));
     let mut deliveries = joined(&pool, &request, plan).await;
+    assert_eq!(assigned_within(&mut deliveries).await, None);
+    pool.record_room("bbs", 1, 2, sized_room(62 * GIB, 64));
     assert_eq!(
         assigned_within(&mut deliveries).await.as_deref(),
-        Some("bgsrv-ub")
+        Some("bbs")
     );
 }
 
