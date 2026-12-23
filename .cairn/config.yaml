@@ -890,11 +890,9 @@ checks:
   # base-relative: the base enters the result key only as the finding set it
   # subtracts. The queue and main run fullCommand instead. The impact names
   # Rust sources and what they embed, and check-rust.ts's own import closure.
-  # Linux only (tenet 1525). Clippy's findings depend on cfg and on type widths
-  # (st_mode is u32 on Linux, u16 on macOS), so a branch verdict counts only
-  # from Linux, the platform whose main rows are its baseline; a macOS pass
-  # once stood in for a Linux red (cairn/9002). The baseline lookup admits only
-  # rows from verdictPlatforms. macOS is linted on main by rust-lint-macos.
+  # Tenet 1535: branch and queue verdicts target Linux, natively or from a
+  # macOS host with a matching cross target and sysroot. Main cadence
+  # dispatches on native Linux; rust-lint-macos checks native macOS separately.
   rust-lint:
     mergeQueue: { lane: heavy, selection: full }
     command: bun run check:rust
@@ -905,6 +903,13 @@ checks:
       - rust
     verdictPlatforms:
     - linux
+    crossTargets:
+    - triple: x86_64-unknown-linux-gnu
+      hostOs: macos
+      sysrootDigest: f42779e44410835c846cf260682157d3eb792230772a522108b52a9605a9763a
+    - triple: aarch64-unknown-linux-gnu
+      hostOs: macos
+      sysrootDigest: c392b9a877b1e6762054253974aed1e12f972d6a1883c90f48c259e8b53674b7
     when: main
     mainCadence:
       platforms:
@@ -962,7 +967,7 @@ checks:
     - scripts/lib/workspace-hack.ts
     - package.json
     - bun.lock
-  # Strict clippy on macOS (tenet 1525) covers code only macOS compiles.
+  # Strict clippy on macOS (tenet 1535) covers code only macOS compiles.
   # The queue runs it for macOS cfg triggers before landing; main provides
   # the post-merge backstop. A check of its own, not a macOS
   # lane of rust-lint: each mainCadence platform must be a verdict platform,
@@ -1264,7 +1269,7 @@ checks:
   # self-rebuild path). The --os-gated argument selects those
   # mechanically each run: every module and #[test] fn whose cfg requires
   # target_os = "macos" (the cairn-cfg-gates walk, held by its tests). A Linux
-  # verdict does not speak for them (tenet 1525). Measured 12-11:
+  # verdict does not speak for them. Measured 12-11:
   # 665 s on bgsrv-mac and 669 s on bginf-studio, 1,029 tests, against 49 s and
   # 54 s for the three crates alone; about 11 minutes of either is compiling
   # cairn-core's lib test binary, which no other main lane builds on macOS.
