@@ -223,6 +223,64 @@ fn deployment_serves(inventory: &Inventory, deployment: &DeploymentId, verb: Ver
         })
 }
 
+pub(crate) async fn resident_completion_route(
+    orch: &Orchestrator,
+    model: &str,
+    codec: Option<&str>,
+    frame: &str,
+) -> Result<Option<Route>, String> {
+    let view = models::view(orch).await?;
+    let Some((deployment, pool)) = resident_for(&view, model, VerbKind::Complete) else {
+        return Ok(None);
+    };
+    let inventory = served_inventory(orch).await?;
+    let Some(profile) = inventory
+        .deployments
+        .get(deployment)
+        .and_then(|record| inventory.profiles.get(&record.profile))
+    else {
+        return Ok(None);
+    };
+    if !deployment_serves(&inventory, deployment, VerbKind::Complete)
+        || profile.decide_supports_segments != Some(true)
+        || codec.is_some_and(|codec| {
+            !profile
+                .decide_segment_codecs
+                .iter()
+                .any(|item| item == codec)
+        })
+        || !profile
+            .decide_segment_frames
+            .iter()
+            .any(|item| item == frame)
+    {
+        return Ok(None);
+    }
+    route(&inventory, &orch.fleet.network(), deployment, pool, None)
+        .await
+        .map(Some)
+}
+
+fn resident_for<'a>(
+    view: &'a models::ModelsView,
+    model: &str,
+    verb: VerbKind,
+) -> Option<(&'a DeploymentId, &'a PoolKey)> {
+    let deployment = view
+        .routes
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(model))?
+        .1
+        .get(&verb)?;
+    let pool = view.pools.iter().find(|pool| {
+        pool.residents.iter().any(|resident| {
+            &resident.deployment == deployment
+                && matches!(resident.phase.as_ref(), Some(Phase::Healthy { .. }))
+        })
+    })?;
+    Some((deployment, &pool.key))
+}
+
 pub(crate) async fn resident_segment_route(
     orch: &Orchestrator,
     model: &str,
@@ -231,20 +289,7 @@ pub(crate) async fn resident_segment_route(
 ) -> Result<Option<Route>, String> {
     let inventory = served_inventory(orch).await?;
     let view = models::view(orch).await?;
-    let Some(deployment) = view
-        .routes
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(model))
-        .and_then(|(_, verbs)| verbs.get(&VerbKind::Decide))
-    else {
-        return Ok(None);
-    };
-    let Some(pool) = view.pools.iter().find(|pool| {
-        pool.residents.iter().any(|resident| {
-            &resident.deployment == deployment
-                && matches!(resident.phase.as_ref(), Some(Phase::Healthy { .. }))
-        })
-    }) else {
+    let Some((deployment, pool)) = resident_for(&view, model, VerbKind::Decide) else {
         return Ok(None);
     };
     let Some(profile) = inventory
@@ -269,15 +314,9 @@ pub(crate) async fn resident_segment_route(
     {
         return Ok(None);
     }
-    route(
-        &inventory,
-        &orch.fleet.network(),
-        deployment,
-        &pool.key,
-        None,
-    )
-    .await
-    .map(Some)
+    route(&inventory, &orch.fleet.network(), deployment, pool, None)
+        .await
+        .map(Some)
 }
 
 pub(crate) async fn ask(

@@ -1,4 +1,5 @@
 mod adapter;
+pub(crate) use adapter::segments_endpoint;
 mod playground;
 #[cfg(test)]
 mod tests;

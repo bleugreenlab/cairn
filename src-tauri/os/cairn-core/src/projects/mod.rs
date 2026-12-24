@@ -7,6 +7,7 @@ pub mod impact;
 pub mod inspection;
 pub mod library_trust;
 pub mod remote;
+pub(crate) mod segment_warmer;
 pub mod subprocess;
 
 use std::collections::{BTreeMap, HashMap};

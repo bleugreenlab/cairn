@@ -533,6 +533,15 @@ pub async fn run_write_checks_after_seal(
     target: WriteCheckTarget<'_>,
 ) -> Option<String> {
     if let (Some(run), WriteCheckTarget::Sealed { branch, commit }) = (run_context, &target) {
+        if run.project_id == branch.project_id {
+            crate::projects::segment_warmer::start(
+                orch,
+                &branch.project_id,
+                &branch.object_repository_path,
+                None,
+                commit,
+            );
+        }
         shadow::start(orch, run, branch, commit);
     }
     run_write_checks_after_seal_for_suite(orch, run_context, cwd, tool_use_id, target, None).await

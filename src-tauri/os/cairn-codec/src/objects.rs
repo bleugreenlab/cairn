@@ -6,7 +6,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use gix_hash::{oid, Kind as HashKind, ObjectId};
-use gix_object::{CommitRefIter, Find, Kind as ObjectKind, TreeRefIter};
+use gix_object::{CommitRefIter, Find, FindHeader, Kind as ObjectKind, TreeRefIter};
 use gix_pack::cache;
 use gix_pack::data::decode::entry::ResolvedBase;
 use gix_pack::{data, index};
@@ -382,6 +382,28 @@ impl ObjectStore {
         let oid = parse_oid(oid_hex)?;
         let budget = ReadBudget { limits, entries: 0 };
         budget.check()?;
+        if let Some(limit) = limits.max_blob_bytes.filter(|_| self.pack.is_none()) {
+            let header = self
+                .repo
+                .try_header(&oid)
+                .map_err(|error| ObjectReadError::MalformedObject {
+                    oid: oid.to_string(),
+                    detail: error.to_string(),
+                })?
+                .ok_or_else(|| ObjectReadError::MissingObject(oid.to_string()))?;
+            if header.kind != ObjectKind::Blob {
+                return Err(ObjectReadError::WrongKind {
+                    oid: oid.to_string(),
+                    expected: "blob",
+                });
+            }
+            if header.size > limit as u64 {
+                return Err(ObjectReadError::BlobLimitExceeded {
+                    size: usize::try_from(header.size).unwrap_or(usize::MAX),
+                    limit,
+                });
+            }
+        }
         let (kind, bytes) = self
             .resolve_object(&oid)
             .ok_or_else(|| ObjectReadError::MissingObject(oid.to_string()))?;

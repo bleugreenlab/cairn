@@ -908,6 +908,18 @@ pub async fn land_on_default(
         match landed {
             Attempt::Landed(landed) => {
                 let Landed { commit, published } = *landed;
+                if let Some(tip) = commit
+                    .as_deref()
+                    .filter(|_| target == merge_context.default_branch)
+                {
+                    crate::projects::segment_warmer::start(
+                        orch,
+                        &merge_context.project_id,
+                        std::path::Path::new(&merge_context.repo_path),
+                        Some(&prospect.prepared.base_commit),
+                        tip,
+                    );
+                }
                 return Ok(DefaultLanding {
                     landed_commit: commit,
                     judged_source: Some(prospect.prepared.head_before.clone()),

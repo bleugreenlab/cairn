@@ -39,7 +39,9 @@ pub(super) fn endpoint(route: &Route) -> Endpoint {
     }
 }
 
-fn segments_endpoint(route: &Route) -> cairn_models::wire::decisions::http::DecisionsEndpoint {
+pub(crate) fn segments_endpoint(
+    route: &Route,
+) -> cairn_models::wire::decisions::http::DecisionsEndpoint {
     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
     headers.extend(authorization(route));
     cairn_models::wire::decisions::http::DecisionsEndpoint {

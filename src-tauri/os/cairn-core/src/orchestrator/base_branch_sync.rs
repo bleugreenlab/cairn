@@ -882,7 +882,10 @@ pub(crate) async fn fetch_origin_serialized(
     let registry = &orch.base_branch_sync;
     let (observation, result) = with_fetch_lock(orch, &store, || async {
         let observation = registry.observe();
+        let record_tip = record.is_some();
         let fetched = tokio::task::spawn_blocking(move || {
+            let tracking = format!("refs/remotes/origin/{fetched_branch}");
+            let old = record_tip.then(|| read_ref(&repo, &tracking)).flatten();
             git.fetch_origin_branch(&repo, &fetched_branch).or_else(|error| {
                 if lost_ref_race_is_settled(&repo, &error) {
                     log::debug!("git fetch origin lost a ref-lock race to a fetch that landed the same update: {error}");
@@ -890,7 +893,9 @@ pub(crate) async fn fetch_origin_serialized(
                 } else {
                     Err(error)
                 }
-            })
+            })?;
+            let tip = record_tip.then(|| read_ref(&repo, &tracking)).flatten();
+            Ok((old, tip))
         })
         .await
         .map_err(|error| format!("git fetch origin task failed: {error}"))
@@ -900,21 +905,30 @@ pub(crate) async fn fetch_origin_serialized(
     .await;
     if let Some(record) = record {
         match &result {
-            Ok(()) => {
-                let repo = repo_path.to_path_buf();
-                let tracking = format!("refs/remotes/origin/{branch}");
-                let tip = tokio::task::spawn_blocking(move || read_ref(&repo, &tracking))
-                    .await
-                    .ok()
-                    .flatten();
-                registry.record_check(record.project_id, branch, tip, record.source, observation);
+            Ok((old, tip)) => {
+                let accepted = registry.record_check(
+                    record.project_id,
+                    branch,
+                    tip.clone(),
+                    record.source,
+                    observation,
+                );
+                if let (true, Some(old), Some(tip)) = (accepted, old.as_deref(), tip.as_deref()) {
+                    crate::projects::segment_warmer::start(
+                        orch,
+                        record.project_id,
+                        repo_path,
+                        Some(old),
+                        tip,
+                    );
+                }
             }
             Err(error) => {
                 registry.record_check_error(record.project_id, branch, error, observation)
             }
         }
     }
-    result
+    result.map(drop)
 }
 
 pub(crate) async fn fetch_origin_observation_serialized(
