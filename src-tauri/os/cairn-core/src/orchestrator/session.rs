@@ -3382,7 +3382,15 @@ fn load_launch_library(
             }
         }
         let read_only = agent_config
-            .and_then(|config| by_id.get(&config.id))
+            .and_then(|config| {
+                by_id.get(&config.id).or_else(|| {
+                    let mut matches = by_id
+                        .values()
+                        .filter(|agent| agent.id.eq_ignore_ascii_case(&config.id));
+                    let first = matches.next()?;
+                    matches.next().is_none().then_some(first)
+                })
+            })
             .is_some_and(|agent| agent.read_only);
         by_id.retain(|id, agent| {
             contextual_policy.is_selected(ContextualPackageKind::Agent, id, &agent.bundles)

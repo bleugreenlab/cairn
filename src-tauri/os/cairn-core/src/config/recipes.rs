@@ -239,42 +239,14 @@ impl LibraryItem for FileRecipe {
 }
 
 pub fn recipe_file_in(dir: &Path, id: &str) -> Result<Option<PathBuf>, String> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Ok(None);
-    };
-    let mut candidates: Vec<(bool, u8, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some((stem, ext)) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.rsplit_once('.'))
-        else {
-            continue;
-        };
-        let rank = match ext {
+    library::matching_definition(dir, id, |path| {
+        let rank = match path.extension()?.to_str()? {
             "yaml" => 0,
             "yml" => 1,
-            _ => continue,
+            _ => return None,
         };
-        if !stem.eq_ignore_ascii_case(id) || path.is_dir() {
-            continue;
-        }
-        candidates.push((stem != id, rank, stem.to_string(), path));
-    }
-    candidates.sort();
-    let Some((inexact, _, stem, path)) = candidates.first() else {
-        return Ok(None);
-    };
-    if *inexact {
-        if let Some((_, _, other, _)) = candidates.iter().find(|c| &c.2 != stem) {
-            return Err(format!(
-                "recipe id `{id}` matches both `{stem}` and `{other}` in {}; name one exactly",
-                dir.display()
-            ));
-        }
-    }
-    Ok(Some(path.clone()))
+        (!path.is_dir()).then_some((path.file_stem()?.to_str()?, rank))
+    })
 }
 
 fn load_recipe_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<FileRecipe>> {
@@ -506,7 +478,7 @@ pub fn delete_recipe(
 }
 
 pub(crate) fn reserved_system_worker(id: &str) -> Option<SystemWorker> {
-    match id {
+    match id.to_ascii_lowercase().as_str() {
         "inference-generate" => Some(SystemWorker::InferenceProfiler),
         "queue-fix" => Some(SystemWorker::QueueFix),
         _ => None,
@@ -928,7 +900,7 @@ edges: []
             load_recipe_file(&path, Origin::Workspace),
             ConfigResult::Err { .. }
         ));
-        let reserved = temp.path().join("queue-fix.yaml");
+        let reserved = temp.path().join("Queue-Fix.yaml");
         std::fs::write(&reserved, content.replace("system: true\n", "")).unwrap();
         for origin in [
             Origin::Project { key: "test".into() },

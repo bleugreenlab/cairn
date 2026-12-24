@@ -89,15 +89,19 @@ thread_local! {
 }
 
 fn load_route_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<FileRoute>> {
-    let path = dir.join(format!("{id}.yaml"));
-    path.is_file().then(|| {
-        load(
-            &path,
-            id.to_string(),
-            origin.clone(),
-            &FactRegistry::default(),
-        )
-    })
+    library::load_matching(
+        dir,
+        id,
+        |path| library::file_definition(path, "yaml"),
+        |path| {
+            load(
+                &path,
+                id_from_path(&path).unwrap(),
+                origin.clone(),
+                &FactRegistry::default(),
+            )
+        },
+    )
 }
 
 fn enumerate_routes(
@@ -171,6 +175,17 @@ pub fn get_project_route(roots: &LibraryRoots, id: &str) -> Result<Option<FileRo
     }
 }
 
+pub fn route_file_in(
+    roots: &LibraryRoots,
+    origin: &Origin,
+    id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let dir = roots
+        .layer_dir(LibraryKind::Route, origin)
+        .ok_or_else(|| format!("No {origin} layer for route `{id}`"))?;
+    library::matching_definition(&dir, id, |path| library::file_definition(path, "yaml"))
+}
+
 pub fn delete_route(
     roots: &LibraryRoots,
     id: &str,
@@ -178,13 +193,9 @@ pub fn delete_route(
 ) -> Result<Option<PathBuf>, String> {
     let (origin, path) = match layer {
         Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
-            let path = roots
-                .layer_dir(LibraryKind::Route, origin)
-                .ok_or_else(|| format!("No {origin} layer to delete route `{id}` from"))?
-                .join(format!("{id}.yaml"));
-            if !path.is_file() {
+            let Some(path) = route_file_in(roots, origin, id)? else {
                 return Ok(None);
-            }
+            };
             (origin.clone(), path)
         }
         Some(origin) => match roots.resolve_in(LibraryKind::Route, origin, id, load_route_in) {
@@ -341,6 +352,20 @@ mod tests {
         for id in SHIPPED {
             ok_route(&routes, id);
         }
+    }
+
+    #[test]
+    fn explicit_workspace_delete_uses_the_stored_route_path() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("routes/stored.yaml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "malformed").unwrap();
+        let roots = LibraryRoots::workspace(temp.path());
+        assert_eq!(
+            delete_route(&roots, "Stored", Some(&Origin::Workspace)).unwrap(),
+            Some(path.clone())
+        );
+        assert!(!path.exists());
     }
 
     #[test]

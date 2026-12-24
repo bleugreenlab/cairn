@@ -66,9 +66,12 @@ impl LibraryItem for FileResponse {
 }
 
 fn load_response_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<FileResponse>> {
-    let path = dir.join(format!("{id}.md"));
-    path.is_file()
-        .then(|| load_response_file(&path, origin.clone()))
+    library::load_matching(
+        dir,
+        id,
+        |path| library::file_definition(path, "md"),
+        |path| load_response_file(&path, origin.clone()),
+    )
 }
 
 fn enumerate_responses(
@@ -139,13 +142,15 @@ pub fn delete_response(
 ) -> Result<Option<PathBuf>, String> {
     let (origin, path) = match layer {
         Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
-            let path = roots
+            let dir = roots
                 .layer_dir(LibraryKind::Response, origin)
-                .ok_or_else(|| format!("No {origin} layer to delete response `{id}` from"))?
-                .join(format!("{id}.md"));
-            if !path.is_file() {
+                .ok_or_else(|| format!("No {origin} layer to delete response `{id}` from"))?;
+            let Some(path) = library::matching_definition(&dir, id, |path| {
+                library::file_definition(path, "md")
+            })?
+            else {
                 return Ok(None);
-            }
+            };
             (origin.clone(), path)
         }
         Some(origin) => match resolve_response_in(roots, origin, id) {
@@ -249,6 +254,20 @@ mod tests {
         assert!(
             matches!(&listed[0], ConfigResult::Err { path, .. } if path.starts_with(&project_dir))
         );
+    }
+
+    #[test]
+    fn explicit_workspace_delete_uses_the_stored_response_path() {
+        let temp = tempdir().unwrap();
+        let path = temp.path().join("responses/stored.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "malformed").unwrap();
+        let roots = LibraryRoots::workspace(temp.path());
+        assert_eq!(
+            delete_response(&roots, "Stored", Some(&Origin::Workspace)).unwrap(),
+            Some(path.clone())
+        );
+        assert!(!path.exists());
     }
 
     #[test]

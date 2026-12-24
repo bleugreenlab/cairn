@@ -161,9 +161,12 @@ impl FileAgent {
 }
 
 fn load_agent_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<FileAgent>> {
-    let path = dir.join(format!("{id}.md"));
-    path.is_file()
-        .then(|| load_agent_file(&path, origin.clone()))
+    library::load_matching(
+        dir,
+        id,
+        |path| library::file_definition(path, "md"),
+        |path| load_agent_file(&path, origin.clone()),
+    )
 }
 
 fn enumerate_agents(
@@ -509,10 +512,12 @@ pub fn delete_agent(
             let Some(dir) = roots.layer_dir(LibraryKind::Agent, origin) else {
                 return Err(format!("No {origin} layer to delete agent `{id}` from"));
             };
-            let path = dir.join(format!("{id}.md"));
-            if !path.is_file() {
+            let Some(path) = library::matching_definition(&dir, id, |path| {
+                library::file_definition(path, "md")
+            })?
+            else {
                 return Ok(None);
-            }
+            };
             (origin.clone(), path)
         }
         Some(origin @ Origin::Pack { .. }) => match find_agent_in(roots, origin, id) {
@@ -557,6 +562,8 @@ pub fn delete_agent(
         }
     }
     gate.check(widening)?;
+    let canonical = id_from_path(&path).unwrap_or_else(|| id.to_owned());
+    let id = canonical.as_str();
     let changed = library::remove_definition(roots, LibraryKind::Agent, id, &origin, &path)?;
     let mut pins = agent_pins::load_pins(&roots.workspace);
     if pins.get(id).is_some() {
@@ -631,7 +638,7 @@ mod tests {
         write_item(
             &config_dir,
             LibraryKind::Agent,
-            "shared",
+            "Shared",
             &agent_body("Workspace"),
         );
         write_item(
@@ -652,9 +659,20 @@ mod tests {
             crate::library::ProjectTrust::Trusted,
         ));
 
-        let shared = get_agent(&roots, "shared").unwrap().unwrap();
-        assert_eq!(shared.name, "Project");
-        assert!(shared.is_project_scoped());
+        for spelling in ["shared", "Shared"] {
+            let shared = resolve_agent(&roots, spelling).unwrap();
+            assert_eq!(shared.item.id, "shared");
+            assert_eq!(shared.item.name, "Project");
+            assert_eq!(shared.shadows, [Origin::Workspace]);
+        }
+        let rows = list_agent_rows(&roots).unwrap();
+        let shared: Vec<_> = rows
+            .iter()
+            .filter(|row| row.name.eq_ignore_ascii_case("shared"))
+            .collect();
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].name, "shared");
+        assert_eq!(shared[0].shadows, [Origin::Workspace]);
 
         let workspace = get_agent(&roots, "workspace-only").unwrap().unwrap();
         assert_eq!(workspace.name, "Workspace Only");
@@ -741,6 +759,35 @@ mod tests {
             personal.exists(),
             "the earlier proof cannot expose a wider fallback"
         );
+    }
+
+    #[test]
+    fn mixed_case_pack_references_remain_removed() {
+        let temp = tempdir().unwrap();
+        let config_dir = temp.path();
+        install_pack_lock(config_dir, "core", &[]);
+        write_pack_item(
+            config_dir,
+            "core",
+            LibraryKind::Agent,
+            "explore",
+            &agent_body("Explore"),
+        );
+        let roots = LibraryRoots::workspace(config_dir);
+        let pack = Origin::Pack { id: "core".into() };
+        assert_eq!(resolve_agent(&roots, "Explore").unwrap().item.id, "explore");
+        delete_agent(&roots, "Explore", Some(&pack), AgentFenceGate::Unverified)
+            .unwrap()
+            .unwrap();
+        let roots = LibraryRoots::workspace(config_dir);
+        assert!(get_agent(&roots, "Explore").unwrap().is_none());
+        assert!(
+            matches!(resolve_agent(&roots, "cairn://packs/core/agents/Explore"), Err(ResolveError::Removed { name, .. }) if name == "explore")
+        );
+        assert!(matches!(
+            find_agent_in(&roots, &pack, "Explore"),
+            Err(ResolveError::Removed { .. })
+        ));
     }
 
     #[test]
@@ -833,7 +880,7 @@ mod tests {
         save_agent(&roots, &agent, None, AgentFenceGate::Unverified).unwrap();
         assert_eq!(std::fs::read(&shipped).unwrap(), before);
         assert_eq!(
-            get_agent(&roots, "build").unwrap().unwrap().icon.as_deref(),
+            get_agent(&roots, "Build").unwrap().unwrap().icon.as_deref(),
             Some("hammer")
         );
 

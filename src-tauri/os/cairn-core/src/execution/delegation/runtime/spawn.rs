@@ -131,13 +131,13 @@ fn select_task_skills(
     let mut pins = std::collections::BTreeMap::new();
     let mut packages = std::collections::BTreeMap::new();
     for name in names {
-        if pins.contains_key(name) {
-            return Err(format!("Duplicate task skill '{name}'"));
-        }
         let (pin, package) =
             crate::config::skills::capture_execution_skill(roots, name, ExecutionSource::Explicit)?;
-        pins.insert(name.clone(), pin);
-        packages.insert(name.clone(), package);
+        if pins.contains_key(&pin.name) {
+            return Err(format!("Duplicate task skill '{name}'"));
+        }
+        packages.insert(pin.name.clone(), package);
+        pins.insert(pin.name.clone(), pin);
     }
     Ok(TaskSkillSelection::Explicit { pins, packages })
 }
@@ -2044,6 +2044,59 @@ pub mod unstarted_child_tests {
         assert_ne!(text(&orch, head).await.as_deref(), Some("T1"));
     }
     #[tokio::test(flavor = "multi_thread")]
+    async fn delegated_explore_uses_the_reading_prompt() {
+        let (orch, _executor) = parent_fixture("explore-reading.db").await;
+        let parent = ParentRunContext {
+            run_id: "run-parent".into(),
+            job_id: "j-parent".into(),
+            execution_id: Some("e".into()),
+            project_id: "p".into(),
+            project_key: "prj".into(),
+        };
+        for (id, name) in [("explore", "Explore"), ("pr-review", "PR Review")] {
+            std::fs::write(
+                orch.config_dir.join("agents").join(format!("{id}.md")),
+                format!("---\nname: {name}\ndescription: Reads code\nreadOnly: true\n---\nRead the code.\n"),
+            ).unwrap();
+        }
+        let mut payload = explore_payload("Read the code");
+        for (reference, expected_id) in [
+            ("Explore", "explore"),
+            ("EXPLORE", "explore"),
+            ("PR Review", "pr-review"),
+        ] {
+            payload.subagent_type = reference.into();
+            let (agent, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
+                .await
+                .unwrap();
+            assert_eq!(agent.id, expected_id);
+            let render = |agent| {
+                crate::orchestrator::session::current_prompt(
+                    &orch,
+                    &parent.run_id,
+                    agent,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let has_authoring = |prompt: crate::orchestrator::session::CurrentPrompt| {
+                prompt
+                    .segments
+                    .iter()
+                    .any(|segment| segment.text.contains("## Placing What You Learn"))
+            };
+            assert!(has_authoring(render(None)));
+            assert!(!has_authoring(render(Some(&agent))));
+            if expected_id == "explore" {
+                let mut historical = agent.clone();
+                historical.id = "Explore".into();
+                assert!(!has_authoring(render(Some(&historical))));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_pending_composer_steer_ends_a_task_wait_and_the_child_reports_once() {
         use crate::messages::queued::{enqueue_async, Delivery};
 
@@ -2531,11 +2584,15 @@ pub mod unstarted_child_tests {
         let original = "---\nname: Frozen\ndescription: Fixture\n---\n\nOriginal package.\n";
         std::fs::write(&source, original).unwrap();
         let mut payload = explore_payload("frozen package");
-        payload.skills = Some(vec!["frozen-pending".into()]);
+        payload.skills = Some(vec!["Frozen-Pending".into()]);
         let (agent, _) = resolve_task_agent_config(&orch, &parent, None, &payload)
             .await
             .unwrap();
         let roots = library_roots::roots(&orch.config_dir, None);
+        let duplicates = ["Frozen-Pending".into(), "frozen-pending".into()];
+        assert!(select_task_skills(&roots, Some(&duplicates), false, false)
+            .unwrap_err()
+            .contains("Duplicate task skill"));
         let (packet, _) = prepare_task_packet(
             &orch.db.local,
             &[],

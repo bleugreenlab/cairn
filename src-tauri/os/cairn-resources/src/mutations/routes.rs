@@ -142,24 +142,7 @@ pub(super) async fn patch(
     let roots = write_roots(o, p).await?;
     let requested = super::write_layer(Some(pay), &roots, p)?;
     let layer = requested.clone().unwrap_or(Origin::Workspace);
-    let path = route_path(&roots, &layer, id)?;
-    if !path.exists() {
-        let roots = cairn_config::library::LibraryRoots::workspace(&o.config_dir);
-        match cairn_core::config::routes::resolve_route(&roots, id) {
-            Ok(resolved) => match resolved.origin.pack_id() {
-                Some(_) if requested.as_ref().is_some_and(Origin::is_workspace) => {}
-                Some(pack) => {
-                    return Err(cairn_config::library::pack_edit_refusal(
-                        cairn_config::library::LibraryKind::Route,
-                        id,
-                        pack,
-                    ))
-                }
-                None => return Err(format!("Route not found: {id}")),
-            },
-            Err(_) => return Err(format!("Route not found: {id}")),
-        }
-    }
+    let (path, id) = patch_destination(&roots, &layer, requested.is_some(), id)?;
     if dry {
         return Ok(format!("Would update route '{id}'"));
     }
@@ -167,8 +150,43 @@ pub(super) async fn patch(
         .map_err(|e| e.to_string())?;
     std::fs::write(&path, text).map_err(|e| e.to_string())?;
     cairn_core::config::commit_config_paths(&[path], &format!("cairn: update route {id}"));
-    emit_change(o, "modified", id);
-    Ok(ack(o, r, format!("Updated route '{id}'"), &layer, id).await)
+    emit_change(o, "modified", &id);
+    Ok(ack(o, r, format!("Updated route '{id}'"), &layer, &id).await)
+}
+
+fn patch_destination(
+    roots: &LibraryRoots,
+    layer: &Origin,
+    explicit_layer: bool,
+    id: &str,
+) -> Result<(PathBuf, String), String> {
+    use cairn_core::config::routes::{resolve_route, route_file_in};
+    if let Some(path) = route_file_in(roots, layer, id)? {
+        let stored_id = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap()
+            .to_owned();
+        return Ok((path, stored_id));
+    }
+    let mut workspace = roots.clone();
+    workspace.project = None;
+    match resolve_route(&workspace, id) {
+        Ok(resolved) => match resolved.origin.pack_id() {
+            Some(_) if explicit_layer && layer.is_workspace() => {
+                let id = resolved.item.id;
+                Ok((route_path(roots, layer, &id)?, id))
+            }
+            Some(pack) => Err(cairn_config::library::pack_edit_refusal(
+                LibraryKind::Route,
+                id,
+                pack,
+            )),
+            None => Err(format!("Route not found: {id}")),
+        },
+        Err(error) if error.is_not_found() => Err(format!("Route not found: {id}")),
+        Err(error) => Err(error.to_string()),
+    }
 }
 pub(super) async fn delete(
     o: &Orchestrator,
@@ -182,10 +200,7 @@ pub(super) async fn delete(
     let roots = write_roots(o, p).await?;
     let layer = super::write_layer(pay, &roots, p)?;
     let exists = match &layer {
-        Some(Origin::Workspace) => route_path(&roots, &Origin::Workspace, id)?.is_file(),
-        Some(_) => cairn_core::config::routes::get_project_route(&roots, id)
-            .map(|route| route.is_some())
-            .unwrap_or(true),
+        Some(origin) => cairn_core::config::routes::route_file_in(&roots, origin, id)?.is_some(),
         None => cairn_core::config::routes::get_route(&roots, id)
             .map(|route| route.is_some())
             .unwrap_or(false),
@@ -204,4 +219,41 @@ pub(super) async fn delete(
         o.emit_pack_registry_change();
     }
     Ok(format!("Deleted route '{id}'"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cairn_config::library::PackLayer;
+
+    #[test]
+    fn mixed_case_patch_keeps_workspace_and_pack_route_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let pack = temp.path().join("pack");
+        let stored = workspace.join("routes/stored.yaml");
+        let bundled = pack.join("routes/bundled.yaml");
+        for path in [&stored, &bundled] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                path,
+                "name: Fixture\ndescription: A route fixture\nwhen:\n  - fact: attention\n    presence: away\ntransforms: []\nto:\n  kind: channel\n  register: notify\n  initiatedBy: operator_subscription\ndedupe: 10m\n",
+            )
+            .unwrap();
+        }
+        let mut roots = LibraryRoots::workspace(&workspace);
+        roots.packs = vec![PackLayer {
+            id: "test".into(),
+            root: pack,
+            removed: Default::default(),
+        }];
+        assert_eq!(
+            patch_destination(&roots, &Origin::Workspace, false, "Stored").unwrap(),
+            (stored, "stored".into())
+        );
+        assert_eq!(
+            patch_destination(&roots, &Origin::Workspace, true, "Bundled").unwrap(),
+            (workspace.join("routes/bundled.yaml"), "bundled".into())
+        );
+    }
 }

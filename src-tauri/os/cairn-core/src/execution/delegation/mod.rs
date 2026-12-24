@@ -164,9 +164,15 @@ pub(crate) fn create_or_reuse_task_packet(
         let compatible = match (input.requested_skills, &existing.task_skills) {
             (None, _) | (Some([]), TaskSkillSelection::ExplicitEmpty) => true,
             (Some(names), TaskSkillSelection::Explicit { pins, .. }) => {
-                let names: std::collections::BTreeSet<_> = names.iter().collect();
-                names.len() == input.requested_skills.unwrap_or_default().len()
-                    && names.into_iter().eq(pins.keys())
+                let mut matched = std::collections::BTreeSet::new();
+                names.len() == pins.len()
+                    && names.iter().all(|name| {
+                        crate::config::skills::matching_pinned_skill_index(
+                            pins.keys().map(String::as_str),
+                            name,
+                        )
+                        .is_some_and(|index| matched.insert(index))
+                    })
             }
             _ => false,
         };

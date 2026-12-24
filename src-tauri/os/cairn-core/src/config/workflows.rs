@@ -140,12 +140,16 @@ fn package_code_hash(dir: &Path) -> String {
     )
 }
 
-fn load_workflow_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<FileWorkflow>> {
-    let dir_path = dir.join(id);
-    dir_path
-        .join(MANIFEST_FILE)
+fn workflow_definition(path: &Path) -> Option<(&str, u8)> {
+    path.join(MANIFEST_FILE)
         .exists()
-        .then(|| load_workflow_dir(&dir_path, origin.clone()))
+        .then_some((path.file_name()?.to_str()?, 0))
+}
+
+fn load_workflow_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<FileWorkflow>> {
+    library::load_matching(dir, id, workflow_definition, |path| {
+        load_workflow_dir(&path, origin.clone())
+    })
 }
 
 fn enumerate_workflows(
@@ -313,11 +317,10 @@ pub fn delete_workflow(
         Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
             let dir = roots
                 .layer_dir(LibraryKind::Workflow, origin)
-                .ok_or_else(|| format!("No {origin} layer to delete workflow `{id}` from"))?
-                .join(id);
-            if !dir.is_dir() {
+                .ok_or_else(|| format!("No {origin} layer to delete workflow `{id}` from"))?;
+            let Some(dir) = library::matching_definition(&dir, id, workflow_definition)? else {
                 return Ok(None);
-            }
+            };
             (origin.clone(), dir)
         }
         Some(origin) => match resolve_workflow_in(roots, origin, id) {
@@ -740,7 +743,15 @@ mod tests {
         };
         save_workflow(&LibraryRoots::workspace(cfg), &spec).unwrap();
         assert!(cfg.join("workflows").join("gone").exists());
-        delete_workflow(&LibraryRoots::workspace(cfg), "gone", None).unwrap();
+        assert_eq!(
+            delete_workflow(
+                &LibraryRoots::workspace(cfg),
+                "Gone",
+                Some(&Origin::Workspace)
+            )
+            .unwrap(),
+            Some(cfg.join("workflows/gone"))
+        );
         assert!(!cfg.join("workflows").join("gone").exists());
     }
 

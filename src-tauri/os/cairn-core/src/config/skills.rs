@@ -113,25 +113,36 @@ fn recognizes_legacy(origin: &Origin) -> bool {
     !matches!(origin, Origin::Pack { .. })
 }
 
+fn skill_definition<'a>(path: &'a Path, origin: &Origin) -> Option<(&'a str, u8)> {
+    if path.join("SKILL.md").exists() {
+        return Some((path.file_name()?.to_str()?, 0));
+    }
+    if recognizes_legacy(origin) {
+        return library::file_definition(path, "md").map(|(stem, _)| (stem, 1));
+    }
+    None
+}
+
 fn load_skill_in(dir: &Path, id: &str, origin: &Origin) -> Option<ConfigResult<FileSkill>> {
-    let dir_path = dir.join(id);
-    if dir_path.join("SKILL.md").exists() {
-        return Some(load_skill_dir(&dir_path, origin.clone()));
-    }
-    let legacy_path = dir.join(format!("{id}.md"));
-    if !legacy_path.is_file() || !recognizes_legacy(origin) {
-        return None;
-    }
-    if origin.is_project() {
-        return Some(load_skill_file(&dir_path, legacy_path, origin.clone()));
-    }
-    match migrate_legacy_skill(dir, id) {
-        Ok(()) => Some(load_skill_dir(&dir_path, origin.clone())),
-        Err(error) => Some(ConfigResult::Err {
-            path: legacy_path,
-            error,
-        }),
-    }
+    library::load_matching(
+        dir,
+        id,
+        |path| skill_definition(path, origin),
+        |path| {
+            if path.is_dir() {
+                return load_skill_dir(&path, origin.clone());
+            }
+            let id = path.file_stem().and_then(|stem| stem.to_str()).unwrap();
+            let dir_path = dir.join(id);
+            if origin.is_project() {
+                return load_skill_file(&dir_path, path, origin.clone());
+            }
+            match migrate_legacy_skill(dir, id) {
+                Ok(()) => load_skill_dir(&dir_path, origin.clone()),
+                Err(error) => ConfigResult::Err { path, error },
+            }
+        },
+    )
 }
 
 fn enumerate_skills(
@@ -432,7 +443,7 @@ pub(crate) fn capture_execution_skill(
         .any(|path| path.starts_with("scripts/"));
     Ok((
         cairn_domain::ExecutionSkillPin {
-            name: name.into(),
+            name: skill.id,
             uri,
             revision,
             has_scripts,
@@ -514,16 +525,38 @@ pub(crate) fn verify_job_skill_pins<'a>(
     .collect()
 }
 
+pub(crate) fn matching_pinned_skill_index<'a>(
+    names: impl Iterator<Item = &'a str>,
+    requested: &str,
+) -> Option<usize> {
+    let mut folded = None;
+    let mut ambiguous = false;
+    for (index, name) in names.enumerate() {
+        if name == requested {
+            return Some(index);
+        }
+        if name.eq_ignore_ascii_case(requested) && folded.replace(index).is_some() {
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        None
+    } else {
+        folded
+    }
+}
+
 pub async fn pinned_skill_for_job(
     db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     skill_name: &str,
 ) -> Result<Option<VerifiedSkillPin>, String> {
-    Ok(crate::execution::jobs::job_prompt_pins(db, job_id)
+    let mut skills = crate::execution::jobs::job_prompt_pins(db, job_id)
         .await?
-        .skills
-        .into_iter()
-        .find(|(pin, _)| pin.name == skill_name))
+        .skills;
+    let index =
+        matching_pinned_skill_index(skills.iter().map(|(pin, _)| pin.name.as_str()), skill_name);
+    Ok(index.map(|index| skills.remove(index)))
 }
 
 pub(crate) fn pinned_skill_prompt(
@@ -689,12 +722,13 @@ pub fn delete_skill(
         Some(origin @ (Origin::Project { .. } | Origin::Workspace)) => {
             let dir = roots
                 .layer_dir(LibraryKind::Skill, origin)
-                .ok_or_else(|| format!("No {origin} layer to delete skill `{id}` from"))?
-                .join(id);
-            if !dir.is_dir() {
+                .ok_or_else(|| format!("No {origin} layer to delete skill `{id}` from"))?;
+            let Some(path) =
+                library::matching_definition(&dir, id, |path| skill_definition(path, origin))?
+            else {
                 return Ok(None);
-            }
-            (origin.clone(), dir)
+            };
+            (origin.clone(), path)
         }
         Some(origin) => match resolve_skill_in(roots, origin, id) {
             Ok(resolved) => (resolved.origin, resolved.item.dir_path),
@@ -960,6 +994,23 @@ mod tests {
     }
 
     #[test]
+    fn pinned_skill_lookup_prefers_exact_names_and_reads_old_mixed_case_pins() {
+        assert_eq!(
+            matching_pinned_skill_index(["Rust-Dev"].into_iter(), "rust-dev"),
+            Some(0)
+        );
+        let variants = ["Rust-Dev", "rust-dev"];
+        assert_eq!(
+            matching_pinned_skill_index(variants.into_iter(), "rust-dev"),
+            Some(1)
+        );
+        assert_eq!(
+            matching_pinned_skill_index(variants.into_iter(), "RUST-DEV"),
+            None
+        );
+    }
+
+    #[test]
     fn execution_skill_capture_excludes_children_and_checks_the_revision() {
         use cairn_domain::ExecutionSource;
         let temp = tempdir().unwrap();
@@ -1211,7 +1262,15 @@ mod tests {
         let d = cfg.join("skills/testing");
         write_skill_md(&d, "---\nname: testing\ndescription: Test\n---\n\nPrompt.");
 
-        delete_skill(&LibraryRoots::workspace(cfg), "testing", None).unwrap();
+        assert_eq!(
+            delete_skill(
+                &LibraryRoots::workspace(cfg),
+                "Testing",
+                Some(&Origin::Workspace)
+            )
+            .unwrap(),
+            Some(d.clone())
+        );
         assert!(!d.exists());
     }
 

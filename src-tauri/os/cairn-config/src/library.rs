@@ -419,13 +419,21 @@ pub fn remove_definition(
     origin: &Origin,
     path: &Path,
 ) -> Result<PathBuf, String> {
+    let dir = match origin {
+        Origin::Pack { id } => roots.pack(id).map(|layer| layer.root.join(kind.dir())),
+        _ => roots.layer_dir(kind, origin),
+    };
+    let canonical = dir
+        .as_deref()
+        .and_then(|dir| definition_id(dir, kind, path))
+        .ok_or_else(|| format!("No exact {kind} definition to remove for `{name}`"))?;
     match origin {
         Origin::Pack { id } => pack::lock::record_removal_from(
             &cairn_platform::services::RealFileSystem,
             &roots.workspace,
             id,
             kind.pack_kind(),
-            name,
+            canonical,
         ),
         Origin::Project { .. } | Origin::Workspace => {
             if path.is_dir() {
@@ -618,8 +626,9 @@ impl LibraryRoots {
                 };
                 let entry = load(&dir, name, &origin).ok_or_else(not_found)?;
                 if gated {
-                    let path = entry_path(&entry, &dir, kind, name);
-                    self.project_gate(kind, name, &path)?;
+                    let canonical = entry_name(&entry, &dir, kind, name);
+                    let path = entry_path(&entry, &dir, kind, &canonical);
+                    self.project_gate(kind, &canonical, &path)?;
                 }
                 into(origin, entry)
             }
@@ -660,12 +669,23 @@ impl LibraryRoots {
                     });
                 }
                 let origin = Origin::Pack { id: pack.clone() };
-                return match load(&layer.root.join(kind.dir()), name, &origin) {
-                    Some(entry) => Ok(Resolved {
-                        item: into_item(entry, &origin)?,
-                        origin,
-                        shadows: Vec::new(),
-                    }),
+                let dir = layer.root.join(kind.dir());
+                return match load(&dir, name, &origin) {
+                    Some(entry) => {
+                        let canonical = entry_name(&entry, &dir, kind, name);
+                        if layer.removed.contains(&(kind, canonical.clone())) {
+                            return Err(ResolveError::Removed {
+                                kind,
+                                pack: pack.clone(),
+                                name: canonical,
+                            });
+                        }
+                        Ok(Resolved {
+                            item: into_item(entry, &origin)?,
+                            origin,
+                            shadows: Vec::new(),
+                        })
+                    }
                     None => Err(ResolveError::NotFound {
                         kind,
                         name: pack_item_uri(pack, kind, name),
@@ -681,8 +701,9 @@ impl LibraryRoots {
 
         if let (Some(dir), Some(origin)) = (self.project_dir(kind), self.project_origin()) {
             if let Some(entry) = load(&dir, name, &origin) {
-                let path = entry_path(&entry, &dir, kind, name);
-                match self.project_gate(kind, name, &path) {
+                let canonical = entry_name(&entry, &dir, kind, name);
+                let path = entry_path(&entry, &dir, kind, &canonical);
+                match self.project_gate(kind, &canonical, &path) {
                     Ok(()) => found = Some((origin, entry)),
                     Err(ResolveError::Untrusted { path, .. }) => untrusted = Some(path),
                     Err(error) => return Err(error),
@@ -704,8 +725,12 @@ impl LibraryRoots {
             let origin = Origin::Pack {
                 id: layer.id.clone(),
             };
-            if let Some(entry) = load(&layer.root.join(kind.dir()), name, &origin) {
-                if layer.removed.contains(&(kind, entry_name(&entry, name))) {
+            let dir = layer.root.join(kind.dir());
+            if let Some(entry) = load(&dir, name, &origin) {
+                if layer
+                    .removed
+                    .contains(&(kind, entry_name(&entry, &dir, kind, name)))
+                {
                     continue;
                 }
                 pack_hits.push((origin, entry));
@@ -755,105 +780,86 @@ impl LibraryRoots {
         if let Some(ResolveError::Invalid { path, error, .. }) = self.missing_pinned_view() {
             return Err(format!("{}: {error}", path.display()));
         }
-        let mut project: BTreeMap<String, ConfigResult<T>> = BTreeMap::new();
-        if let (Some(origin), Some(dir)) = (self.project_origin(), self.project_dir(kind)) {
-            if dir.is_dir() {
-                for (name, entry) in enumerate(&dir, &origin)? {
-                    project.entry(name).or_insert(entry);
-                }
-            }
-        }
-        let mut workspace: BTreeMap<String, ConfigResult<T>> = BTreeMap::new();
-        let workspace_dir = self.workspace.join(kind.dir());
-        if workspace_dir.is_dir() {
-            for (name, entry) in enumerate(&workspace_dir, &Origin::Workspace)? {
-                workspace.entry(name).or_insert(entry);
-            }
-        }
-        let mut packs: BTreeMap<String, Vec<(Origin, ConfigResult<T>)>> = BTreeMap::new();
-        for layer in &self.packs {
-            let dir = layer.root.join(kind.dir());
-            if !dir.is_dir() {
-                continue;
-            }
-            let origin = Origin::Pack {
-                id: layer.id.clone(),
-            };
-            for (name, entry) in enumerate(&dir, &origin)? {
-                if layer.removed.contains(&(kind, name.clone())) {
-                    continue;
-                }
-                packs.entry(name).or_default().push((origin.clone(), entry));
-            }
-        }
-
-        let names: BTreeSet<String> = project
-            .keys()
-            .chain(workspace.keys())
-            .chain(packs.keys())
-            .cloned()
-            .collect();
-        let trusted = self.project.as_ref().is_some_and(|p| p.trust.is_trusted());
-        let project_origin = self.project_origin();
-
+        let mut groups =
+            BTreeMap::<String, BTreeMap<Origin, BTreeMap<String, ConfigResult<T>>>>::new();
         let mut rows = Vec::new();
-        for name in names {
-            let mut in_force: Option<(Origin, ConfigResult<T>)> = None;
-            let mut shadows = Vec::new();
-
-            if let (Some(entry), Some(origin)) = (project.remove(&name), &project_origin) {
-                if !trusted {
-                    rows.push(Listed {
-                        name: name.clone(),
-                        entry,
-                        origin: origin.clone(),
-                        shadows: Vec::new(),
-                        status: ListedStatus::Untrusted,
-                    });
-                } else {
-                    in_force = Some((origin.clone(), entry));
+        let mut add_layer = |dir: &Path,
+                             origin: Origin,
+                             removed: Option<&BTreeSet<(LibraryKind, String)>>|
+         -> Result<(), String> {
+            if dir.is_dir() {
+                for (name, entry) in enumerate(dir, &origin)? {
+                    if removed.is_some_and(|removed| removed.contains(&(kind, name.clone()))) {
+                        continue;
+                    }
+                    if origin.is_project()
+                        && !self.project.as_ref().is_some_and(|p| p.trust.is_trusted())
+                    {
+                        rows.push(Listed {
+                            name,
+                            entry,
+                            origin: origin.clone(),
+                            shadows: Vec::new(),
+                            status: ListedStatus::Untrusted,
+                        });
+                    } else {
+                        groups
+                            .entry(name.to_ascii_lowercase())
+                            .or_default()
+                            .entry(origin.clone())
+                            .or_default()
+                            .entry(name)
+                            .or_insert(entry);
+                    }
                 }
             }
+            Ok(())
+        };
+        if let (Some(origin), Some(dir)) = (self.project_origin(), self.project_dir(kind)) {
+            add_layer(&dir, origin, None)?;
+        }
+        add_layer(&self.workspace.join(kind.dir()), Origin::Workspace, None)?;
+        for layer in &self.packs {
+            add_layer(
+                &layer.root.join(kind.dir()),
+                Origin::Pack {
+                    id: layer.id.clone(),
+                },
+                Some(&layer.removed),
+            )?;
+        }
 
-            if let Some(entry) = workspace.remove(&name) {
-                if in_force.is_none() {
-                    in_force = Some((Origin::Workspace, entry));
-                } else {
-                    shadows.push(Origin::Workspace);
-                }
-            }
-
-            let mut hits = packs.remove(&name).unwrap_or_default();
-            if in_force.is_some() {
-                shadows.extend(hits.into_iter().map(|(origin, _)| origin));
-            } else if hits.len() > 1 {
-                let ids: Vec<String> = hits
-                    .iter()
-                    .filter_map(|(origin, _)| origin.pack_id().map(str::to_string))
-                    .collect();
-                let (origin, entry) = hits.remove(0);
-                rows.push(Listed {
-                    name,
-                    entry,
-                    origin,
-                    shadows: Vec::new(),
-                    status: ListedStatus::Collision { packs: ids },
-                });
+        for layers in groups.into_values() {
+            let mut layers = layers.into_iter();
+            let Some((origin, entries)) = layers.next() else {
                 continue;
+            };
+            let shadows: Vec<_> = layers.map(|(origin, _)| origin).collect();
+            let mut collisions: Vec<_> = shadows
+                .iter()
+                .filter_map(|origin| origin.pack_id().map(str::to_owned))
+                .collect();
+            let status = if let Some(pack) = origin.pack_id().filter(|_| !collisions.is_empty()) {
+                collisions.insert(0, pack.to_owned());
+                ListedStatus::Collision { packs: collisions }
             } else {
-                in_force = hits.pop();
-            }
-
-            if let Some((origin, entry)) = in_force {
+                ListedStatus::Active
+            };
+            for (name, entry) in entries {
                 rows.push(Listed {
                     name,
                     entry,
-                    origin,
-                    shadows,
-                    status: ListedStatus::Active,
+                    origin: origin.clone(),
+                    shadows: if status == ListedStatus::Active {
+                        shadows.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    status: status.clone(),
                 });
             }
         }
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rows)
     }
 }
@@ -865,11 +871,95 @@ fn entry_path<T>(entry: &ConfigResult<T>, dir: &Path, kind: LibraryKind, name: &
     }
 }
 
-fn entry_name<T: LibraryItem>(entry: &ConfigResult<T>, requested: &str) -> String {
-    match entry {
-        ConfigResult::Ok(item) => item.library_id().to_string(),
-        ConfigResult::Err { .. } => requested.to_string(),
+pub fn matching_definition(
+    dir: &Path,
+    id: &str,
+    classify: impl Fn(&Path) -> Option<(&str, u8)>,
+) -> Result<Option<PathBuf>, String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some((stem, rank)) = classify(&path) {
+            if stem.eq_ignore_ascii_case(id) {
+                candidates.push((stem != id, rank, stem.to_owned(), path));
+            }
+        }
     }
+    select_definition(dir, id, candidates)
+}
+
+fn select_definition(
+    dir: &Path,
+    id: &str,
+    mut candidates: Vec<(bool, u8, String, PathBuf)>,
+) -> Result<Option<PathBuf>, String> {
+    candidates.sort();
+    let Some((inexact, _, stem, path)) = candidates.first() else {
+        return Ok(None);
+    };
+    if *inexact {
+        if let Some((_, _, other, _)) = candidates.iter().find(|c| &c.2 != stem) {
+            return Err(format!(
+                "definition id `{id}` matches both `{stem}` and `{other}` in {}; name one exactly",
+                dir.display()
+            ));
+        }
+    }
+    Ok(Some(path.clone()))
+}
+
+pub fn load_matching<T>(
+    dir: &Path,
+    id: &str,
+    classify: impl Fn(&Path) -> Option<(&str, u8)>,
+    load: impl FnOnce(PathBuf) -> ConfigResult<T>,
+) -> Option<ConfigResult<T>> {
+    match matching_definition(dir, id, classify) {
+        Ok(path) => path.map(load),
+        Err(error) => Some(ConfigResult::Err {
+            path: dir.to_path_buf(),
+            error,
+        }),
+    }
+}
+
+pub fn file_definition<'a>(path: &'a Path, extension: &str) -> Option<(&'a str, u8)> {
+    if path.extension()?.to_str()? != extension || !path.is_file() {
+        return None;
+    }
+    Some((path.file_stem()?.to_str()?, 0))
+}
+
+fn definition_id<'a>(dir: &Path, kind: LibraryKind, path: &'a Path) -> Option<&'a str> {
+    let relative = path.strip_prefix(dir).ok()?;
+    let first = Path::new(relative.iter().next()?);
+    match kind {
+        LibraryKind::Workflow => first.to_str(),
+        LibraryKind::Skill
+            if !first.extension().is_some_and(|ext| ext == "md")
+                || relative.components().count() > 1
+                || path.is_dir() =>
+        {
+            first.to_str()
+        }
+        _ => first.file_stem()?.to_str(),
+    }
+}
+
+fn entry_name<T: LibraryItem>(
+    entry: &ConfigResult<T>,
+    dir: &Path,
+    kind: LibraryKind,
+    requested: &str,
+) -> String {
+    match entry {
+        ConfigResult::Ok(item) => item.library_id(),
+        ConfigResult::Err { path, .. } => definition_id(dir, kind, path).unwrap_or(requested),
+    }
+    .to_owned()
 }
 
 pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
@@ -1104,3 +1194,33 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod name_matching_tests {
+    use super::*;
+
+    #[test]
+    fn exact_names_win_but_inexact_variants_are_ambiguous() {
+        let dir = Path::new("agents");
+        let entries = ["Explore", "explore"];
+        let lookup = |id: &str| {
+            select_definition(
+                dir,
+                id,
+                entries
+                    .iter()
+                    .map(|&stem| {
+                        (
+                            stem != id,
+                            0,
+                            stem.to_owned(),
+                            dir.join(format!("{stem}.md")),
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        assert_eq!(lookup("Explore").unwrap(), Some(dir.join("Explore.md")));
+        assert!(lookup("EXPLORE").unwrap_err().contains("name one exactly"));
+    }
+}
