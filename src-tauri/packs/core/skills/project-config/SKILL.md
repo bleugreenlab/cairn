@@ -24,7 +24,7 @@ persisted source, not the presence of checkout `.cairn/`, determines what is in 
 - **InTree:** edit `.cairn/config.yaml` on your branch and commit it. A direct
   write to a versioned project's config is refused to agents; the operator's own
   Settings and project MCP-server saves are carried out, landing on the default
-  branch like any merge (or committing on the branch his checkout is on). A
+  branch like any merge (or committing on the branch their checkout is on). A
   `checks` change governs the commits carrying it and reaches new work once
   merged; the settings resource refuses InTree `checks` patches.
 
