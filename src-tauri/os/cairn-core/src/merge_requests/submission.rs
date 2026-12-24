@@ -252,22 +252,40 @@ pub async fn submit_after_publish(
         synced_artifact_id: Some(synced_artifact_id.to_string()),
         ..Default::default()
     };
-    let outcome = db
+    let (outcome, reviewer) = db
         .write(move |conn| {
             let (job, head, provenance) = (job.clone(), head.clone(), provenance.clone());
             Box::pin(async move {
-                submit_published_head_conn(
+                let outcome = submit_published_head_conn(
                     conn,
                     &job,
                     &head,
                     &provenance,
                     chrono::Utc::now().timestamp_millis(),
                 )
-                .await
+                .await?;
+                let mut reviewer = None;
+                if let Some(submission) = outcome.recorded().filter(|s| s.artifact_version > 1) {
+                    let owner_wrote_revision = {
+                        let mut rows = conn
+                            .query(
+                                "SELECT 1 FROM artifacts WHERE id = ?1 AND written_by_job_id = ?2",
+                                (submission.artifact_id.as_str(), job.as_str()),
+                            )
+                            .await?;
+                        rows.next().await?.is_some()
+                    };
+                    if owner_wrote_revision {
+                        use crate::execution::review_rounds::{request_revision_conn, Revision};
+                        reviewer = request_revision_conn(conn, &job, Revision::Head(&head)).await?;
+                    }
+                }
+                Ok((outcome, reviewer))
             })
         })
         .await
-        .unwrap_or_else(|error| SubmitOutcome::Unrecorded(error.to_string()));
+        .unwrap_or_else(|error| (SubmitOutcome::Unrecorded(error.to_string()), None));
+    crate::execution::review_rounds::notify_revision(orch, reviewer);
     if let Some(submission) = outcome.recorded() {
         after_recorded(orch, submission).await;
     }

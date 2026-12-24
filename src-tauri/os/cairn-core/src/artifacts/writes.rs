@@ -337,7 +337,7 @@ pub async fn store_artifact_version(
         Some(review) => review.head.clone(),
         None => crate::artifacts::written_at_commit(orch, db, &job_id).await,
     };
-    let (stored, delivery) = db
+    let (stored, delivery, reviewer) = db
         .write(|conn| {
             let prose_hold_reason = prose_hold_reason.clone();
             let review = review.clone();
@@ -408,7 +408,25 @@ pub async fn store_artifact_version(
                 } else {
                     None
                 };
-                Ok((stored, delivery))
+                let reviewer = if !create_pr
+                    && !is_verdict
+                    && written_by_job_id.as_deref() == Some(job_id.as_str())
+                    && stored.version > 1
+                {
+                    use crate::execution::review_rounds::{request_revision_conn, Revision};
+                    request_revision_conn(
+                        conn,
+                        &job_id,
+                        Revision::Artifact {
+                            id: &stored.artifact_id,
+                            version: stored.version,
+                        },
+                    )
+                    .await?
+                } else {
+                    None
+                };
+                Ok((stored, delivery, reviewer))
             })
         })
         .await
@@ -416,6 +434,7 @@ pub async fn store_artifact_version(
     if let Some(delivery) = delivery {
         delivery.notify(orch).await;
     }
+    crate::execution::review_rounds::notify_revision(orch, reviewer);
     Ok(stored)
 }
 

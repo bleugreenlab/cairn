@@ -550,21 +550,49 @@ async fn advance_record(
     output_name: &str,
     to_version: i64,
 ) -> Result<(), String> {
-    db.execute(
+    db.write(|conn| {
+        let consumer_id = consumer.job_id.clone();
+        let from_version = consumer.held_version;
+        let producer = producer_job_id.to_string();
+        let output_name = output_name.to_string();
+        Box::pin(async move {
+            advance_record_conn(
+                conn,
+                &consumer_id,
+                &producer,
+                &output_name,
+                from_version,
+                to_version,
+            )
+            .await
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) async fn advance_record_conn(
+    conn: &cairn_db::storage::TrackedConnection,
+    consumer: &str,
+    producer: &str,
+    output_name: &str,
+    from_version: i64,
+    to_version: i64,
+) -> cairn_db::storage::DbResult<()> {
+    conn.execute(
         "UPDATE job_artifact_inputs SET version = ?1, updated_at = ?2
          WHERE job_id = ?3 AND producer_job_id = ?4 AND output_name = ?5 AND version = ?6",
         params![
             to_version,
             chrono::Utc::now().timestamp(),
-            consumer.job_id.as_str(),
-            producer_job_id,
+            consumer,
+            producer,
             output_name,
-            consumer.held_version
+            from_version
         ],
     )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    .await?;
+    Ok(())
 }
 
 async fn latest_run(db: &LocalDb, job_id: &str) -> Option<String> {

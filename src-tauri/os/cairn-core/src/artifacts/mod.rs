@@ -1,6 +1,8 @@
 pub mod contract;
 pub mod queries;
 pub(crate) mod review_anchor;
+#[cfg(feature = "test-utils")]
+pub use review_anchor::at_turn_start as anchor_review_at_turn_start;
 pub mod writes;
 
 use crate::orchestrator::Orchestrator;

@@ -1590,6 +1590,40 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         .unwrap();
     assert_eq!(routed, vec![(BUILDER.to_string(), "steer".to_string())]);
 
+    f.db.execute_script(format!(
+        "INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+           VALUES ('review-session', '{REVIEWER}', 'codex', 'closed', 1, 20, 20);
+         INSERT INTO runs (id, job_id, issue_id, project_id, session_id, status, start_mode,
+                           created_at, updated_at)
+           VALUES ('review-run', '{REVIEWER}', '{ISSUE}', '{project}', 'review-session', 'live', 'fresh', 20, 20);
+         INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
+           VALUES ('review-turn-1', 'review-session', 'review-run', '{REVIEWER}', 1, 'complete', 'initial', 20, 20),
+                  ('review-turn-2', 'review-session', NULL, '{REVIEWER}', 2, 'pending', 'resume', 21, 21);
+         UPDATE jobs SET status = 'running', current_session_id = 'review-session',
+                         current_turn_id = 'review-turn-1' WHERE id = '{REVIEWER}';",
+        project = f.project_id,
+    ))
+    .await
+    .unwrap();
+    let round = || async {
+        f.db.query_one(
+            "SELECT rounds_run FROM jobs WHERE id = ?1",
+            (REVIEWER,),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap()
+    };
+
+    let unchanged = write_create_pr(
+        &orch,
+        "patch",
+        json!({"title": "Feature", "body": "Prose only"}),
+    )
+    .await;
+    assert!(unchanged.contains("only the PR's prose was"), "{unchanged}");
+    assert_eq!(round().await, 1);
+
     let h2 = f.commit(&orch, "feature.txt", "h2\n").await;
     let reply = write_create_pr(&orch, "patch", json!({"title": "Feature", "body": "Fixed"})).await;
     assert!(
@@ -1597,12 +1631,41 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         "{reply}"
     );
     assert_eq!(current(&f.db).await.unwrap().head.head_oid, h2);
-    f.db.execute_script(format!(
-        "UPDATE jobs SET rounds_run = 2, review_anchor_round = 2, review_anchor_head = '{h2}'
-          WHERE id = '{REVIEWER}';"
-    ))
-    .await
-    .unwrap();
+    assert_eq!(round().await, 2);
+    assert!(f.db.query_opt_text(
+        "SELECT wake FROM attention_pushes WHERE recipient = ?1 AND key LIKE 'direct:reconcile:review-revision:%'",
+        (REVIEWER,),
+    ).await.unwrap().is_some_and(|wake| wake == "wake"));
+    let message_reviewer = |content: &'static str| {
+        write_as_builder(
+            &orch,
+            "",
+            json!({"changes": [{
+                "target": format!("{NODE_URI}/task/review"),
+                "mode": "append",
+                "payload": {"content": content}
+            }]}),
+        )
+    };
+    let direct = message_reviewer("The empty case is covered in this revision.").await;
+    assert!(direct.contains("Sent direct message"), "{direct}");
+    assert_eq!(round().await, 2);
+
+    cairn_core::artifacts::anchor_review_at_turn_start(&orch, &f.db, "review-turn-2")
+        .await
+        .unwrap();
+    let anchor =
+        f.db.query_one(
+            "SELECT review_anchor_round, review_anchor_head FROM jobs WHERE id = ?1",
+            (REVIEWER,),
+            |row| Ok((row.i64(0)?, row.text(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anchor, (2, h2.clone()));
+    let active = message_reviewer("The new assertion covers a zero-length input.").await;
+    assert!(active.contains("Sent direct message"), "{active}");
+    assert_eq!(round().await, 2);
     verdict(json!({"verdict": "approved"})).await.unwrap();
 
     let mut stewarding = snapshot.clone();
@@ -1627,14 +1690,61 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         .await
         .expect("the approval binds the head it reviewed");
     assert_eq!(approved.commit, h2);
-    let h3 = f.commit(&orch, "feature.txt", "h3\n").await;
-    let stale = require_approval(h3.clone())
+    let stale = require_approval(h1.clone())
         .await
-        .expect_err("a later task commit is not approved");
+        .expect_err("approval does not bind a different head");
     assert!(
-        stale.contains(&format!("approved `{h2}`, not head `{h3}`")),
+        stale.contains(&format!("approved `{h2}`, not head `{h1}`")),
         "{stale}"
     );
+    f.db.execute(
+        "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
+        params![snapshot.to_json().unwrap(), EXECUTION],
+    )
+    .await
+    .unwrap();
+    verdict(json!({
+        "verdict": "changes_requested",
+        "findings": [{"summary": "Another gap", "detail": "Cover non-empty inputs too"}]
+    }))
+    .await
+    .unwrap();
+    f.db.execute(
+        "UPDATE jobs SET rounds_allowed = 2 WHERE id = ?1",
+        (REVIEWER,),
+    )
+    .await
+    .unwrap();
+    let h3 = f.commit(&orch, "feature.txt", "h3\n").await;
+    let cap = write_create_pr(
+        &orch,
+        "patch",
+        json!({"title": "Feature", "body": "Second revision"}),
+    )
+    .await;
+    assert!(
+        cap.contains(&format!("Submitted `{}`", short(&h3))),
+        "{cap}"
+    );
+    let stopped =
+        f.db.query_one(
+            "SELECT rounds_run, rounds_stopped_at IS NOT NULL FROM jobs WHERE id = ?1",
+            (REVIEWER,),
+            |row| Ok((row.i64(0)?, row.i64(1)?)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped, (2, 1));
+    let escalation =
+        f.db.query_opt_text(
+            "SELECT m.content FROM messages m JOIN message_recipients mr ON mr.message_id = m.id
+          WHERE mr.recipient_job_id = ?1 AND m.id LIKE 'reconcile:review-rounds-stop:%'",
+            (REVIEWER,),
+        )
+        .await
+        .unwrap()
+        .expect("the reviewer receives the filer escalation");
+    assert!(escalation.contains("cairn://p/sub/1"), "{escalation}");
 }
 
 const PLAN: &str = "cairn://p/sub/2/1/builder/plan";

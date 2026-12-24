@@ -56,11 +56,7 @@ async fn load_round(db: &LocalDb, job_id: &str) -> Result<Option<Round>, String>
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn at_turn_start(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    turn_id: &str,
-) -> Result<(), String> {
+pub async fn at_turn_start(orch: &Orchestrator, db: &LocalDb, turn_id: &str) -> Result<(), String> {
     let Some(job_id) = db
         .query_opt_text(
             "SELECT job_id FROM turns WHERE id = ?1",
@@ -155,6 +151,42 @@ pub(crate) async fn prepare_write(
     let anchored_round = round.anchored_round.ok_or_else(|| {
         "The review round has not started; the verdict was not recorded.".to_string()
     })?;
+    if let Some((execution, input)) = &round.artifact_input {
+        let (job_id, execution, input, previous) = (
+            job_id.to_owned(),
+            execution.clone(),
+            input.clone(),
+            round.artifact_id.clone(),
+        );
+        let revision = db
+            .write(|conn| {
+                let (job_id, execution, input, previous) = (
+                    job_id.clone(),
+                    execution.clone(),
+                    input.clone(),
+                    previous.clone(),
+                );
+                Box::pin(async move {
+                    reanchor_artifact_conn(
+                        conn,
+                        &job_id,
+                        &execution,
+                        &input,
+                        anchored_round,
+                        previous.as_deref(),
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(version) = revision {
+            return Err(format!(
+                "The submitted '{}' revision changed to v{version}; no verdict was recorded. Read v{version}, then write the verdict again.",
+                input.name,
+            ));
+        }
+    }
     if round
         .artifact_input
         .as_ref()
@@ -224,6 +256,36 @@ pub(crate) async fn prepare_write(
     Ok(write)
 }
 
+async fn reanchor_artifact_conn(
+    conn: &TrackedConnection,
+    job_id: &str,
+    execution: &str,
+    input: &ArtifactReviewInput,
+    round: i64,
+    previous: Option<&str>,
+) -> DbResult<Option<i64>> {
+    let current = crate::execution::review_verdicts::current_reviewed_artifact_conn(
+        conn,
+        execution,
+        &input.producer,
+        &input.name,
+    )
+    .await?;
+    let Some(current) = current.filter(|id| Some(id.as_str()) != previous) else {
+        return Ok(None);
+    };
+    let mut rows = conn
+        .query(
+            "UPDATE jobs SET review_anchor_artifact_id = ?1
+          WHERE id = ?2 AND review_anchor_round = ?3 AND COALESCE(rounds_run, 1) = ?3
+            AND review_anchor_artifact_id IS ?4 AND rounds_stopped_at IS NULL
+          RETURNING (SELECT version FROM artifacts WHERE id = ?1)",
+            params![current, job_id, round, previous],
+        )
+        .await?;
+    rows.next().await?.map(|row| row.i64(0)).transpose()
+}
+
 impl VerdictWrite {
     pub(crate) async fn advance_conn(
         &self,
@@ -238,7 +300,7 @@ impl VerdictWrite {
             .await?;
             if current.is_none() || current != self.artifact_id {
                 return Err(DbError::Row(format!(
-                    "The submitted '{name}' revision changed or was not loaded at the start of this round. Start a new review round; no verdict was recorded."
+                    "The submitted '{name}' revision changed or was not loaded at the start of this round; no verdict was recorded. Read the latest revision before writing again."
                 )));
             }
         }

@@ -25,7 +25,7 @@ archival_progress pass:0o watermark:0o cursor:0o updated_at:0o
 archive_remote_migration id:0o objects_migrated:0o objects_already_remote:0o bytes_uploaded:0o bytes_freed:0o corrupt_objects:0o failed_objects:0o cycle_corrupt_objects:0o cycle_failed_objects:0o remaining_objects:0o remaining_bytes:0o last_pass_at:0o last_halt:0o completed_at:0o updated_at:0o
 artifact_content id:0v artifact_node_id:0v execution_id:0v job_id:0v data:0j version:0v created_at:0v updated_at:0v
 artifact_reads reader_job_id:0o job_id:0o output_name:0o version:0o read_at:0o
-artifacts id:0v job_id:0v artifact_type:0v schema_version:0v data:0v version:0v parent_version_id:0v output_name:0v created_at:0v updated_at:0v seen_at:0v confirmed:0v written_at_commit:0v written_by_job_id:0v resumes_producer:0v reviewed_artifact_id:0v
+artifacts id:0v job_id:0v artifact_type:0v schema_version:0v data:0v version:0v parent_version_id:0v output_name:0v created_at:0v updated_at:0v seen_at:0v confirmed:0v written_at_commit:0v written_by_job_id:0v resumes_producer:0v reviewed_artifact_id:0v review_round:0v
 ask_conditions id:0o ask_kind:0o ask_id:0o job_id:0o issue_id:0o effect:0o until_json:0o created_by:0o created_at:0o fired_at:0o fired_kind:0o fired_reason:0o delivered_at:0o
 attachments project_id:0o scope:0o scope_key:0o issue_number:0o thread_id:0o ordinal:0o content_hash:0o kind:0o media_type:0o declared_media_type:0o file_name:0o byte_size:0o origin_node_uri:0o origin_message_id:0o author_principal_json:0o appearance_snapshot_json:0o created_at:0o retired_at:0o removed_at:0o removed_by:0o removal_reason:0o removal_decision_id:0o
 attention_push_retirement_backfill id:0o upper_bound_rowid:0o last_rowid:0o started_at:0o completed_at:0o

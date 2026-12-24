@@ -609,41 +609,92 @@ async fn branchless_report_confirmation_requires_the_current_reviews_verdict() {
     .unwrap();
     db.execute_script(
         r#"INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
-             VALUES ('report-v1','job-worker','report',0,'{"title":"Report","body":"first"}',1,'report',1,1),
-                    ('report-v2','job-worker','report',0,'{"title":"Report","body":"revised"}',2,'report',2,2);
-           UPDATE jobs SET review_anchor_artifact_id = 'report-v1' WHERE id = 'job-review';"#,
+             VALUES ('report-v1','job-worker','report',0,'{"title":"Report","body":"first"}',1,'report',1,1);
+           INSERT INTO job_artifact_inputs (job_id, producer_job_id, output_name, version, updated_at)
+             VALUES ('job-review','job-worker','report',1,1);
+           INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at)
+             VALUES ('report-review-session','job-review','codex','closed',1,1,1);
+           INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, updated_at)
+             VALUES ('report-review-1','report-review-session','job-review',1,'complete','initial',1,1),
+                    ('report-review-2','report-review-session','job-review',2,'pending','resume',2,2);
+           UPDATE jobs SET review_anchor_artifact_id = 'report-v1', current_session_id = 'report-review-session',
+                           current_turn_id = 'report-review-1' WHERE id = 'job-review';"#,
     )
     .await
     .unwrap();
 
     let orch = orchestrator(&temp, db.clone());
-    let operator = Confirmer::Operator(cairn_common::identity::PrincipalRef::Machine {
-        device_id: "desk".into(),
-    });
-    let confirm = || {
-        confirm_gated_artifact_as(
-            &orch,
-            "job-worker",
-            &operator,
-            ConfirmTarget {
-                artifact_id: Some("report-v2".into()),
-                ..Default::default()
-            },
-        )
-    };
-    let review = || {
+    let verdict = |payload: serde_json::Value| {
         cairn_core::artifacts::writes::store_artifact(
             &orch,
             "job-review",
             "review-verdict",
             "verdict",
-            json!({"verdict": "approved"}).to_string(),
+            payload.to_string(),
             true,
             false,
             Some("job-review"),
         )
     };
-    let refused = confirm()
+    verdict(json!({
+        "verdict": "changes_requested",
+        "findings": [{"summary": "Missing evidence", "detail": "Add the observed result"}]
+    }))
+    .await
+    .unwrap();
+    db.execute(
+        "UPDATE jobs SET status = 'complete' WHERE id = 'job-review'",
+        (),
+    )
+    .await
+    .unwrap();
+
+    let uri = "cairn://p/csl/1/1/worker/report";
+    let patch = crate::callback_fixtures::change_resource_as_run(
+        &orch,
+        write_to(
+            uri,
+            "patch",
+            json!({"body": "Revised report with evidence"}),
+        ),
+        Some("run-worker"),
+    )
+    .await;
+    let revised_id = db.query_opt_text(
+        "SELECT id FROM artifacts WHERE job_id = 'job-worker' AND output_name = 'report' AND version = 2",
+        (),
+    ).await.unwrap().unwrap_or_else(|| panic!("report patch did not land: {patch}"));
+    assert_eq!(
+        db.query_one(
+            "SELECT rounds_run FROM jobs WHERE id = 'job-review'",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap(),
+        2
+    );
+    assert_eq!(db.query_opt_text(
+        "SELECT wake FROM attention_pushes WHERE recipient = 'job-review' AND key LIKE 'direct:reconcile:review-revision:%'",
+        (),
+    ).await.unwrap().as_deref(), Some("wake"));
+
+    let operator = Confirmer::Operator(cairn_common::identity::PrincipalRef::Machine {
+        device_id: "desk".into(),
+    });
+    let confirm = |artifact_id: String| {
+        confirm_gated_artifact_as(
+            &orch,
+            "job-worker",
+            &operator,
+            ConfirmTarget {
+                artifact_id: Some(artifact_id),
+                ..Default::default()
+            },
+        )
+    };
+    let review = || verdict(json!({"verdict": "approved"}));
+    let refused = confirm(revised_id.clone())
         .await
         .expect_err("unreviewed report is refused")
         .to_string();
@@ -654,15 +705,37 @@ async fn branchless_report_confirmation_requires_the_current_reviews_verdict() {
     let stale = review().await.err().expect("stale review is refused");
     assert!(stale.contains("revision changed"), "{stale}");
 
+    cairn_core::artifacts::anchor_review_at_turn_start(&orch, &db, "report-review-2")
+        .await
+        .unwrap();
     db.execute(
-        "UPDATE jobs SET rounds_run = 2, review_anchor_round = 2, review_anchor_artifact_id = 'report-v2' WHERE id = 'job-review'",
+        "UPDATE jobs SET status = 'running' WHERE id = 'job-review'",
         (),
     )
     .await
     .unwrap();
+    let patch = crate::callback_fixtures::change_resource_as_run(
+        &orch,
+        write_to(
+            uri,
+            "patch",
+            json!({"body": "Evidence with the source recorded"}),
+        ),
+        Some("run-worker"),
+    )
+    .await;
+    let third = db.query_opt_text(
+        "SELECT id FROM artifacts WHERE job_id = 'job-worker' AND output_name = 'report' AND version = 3",
+        (),
+    ).await.unwrap().unwrap_or_else(|| panic!("third report revision did not land: {patch}"));
+    let stale = review()
+        .await
+        .err()
+        .expect("the anchored v2 verdict is refused");
+    assert!(stale.contains("revision changed to v3"), "{stale}");
     let verdict = review()
         .await
-        .expect("artifact-only review needs no branch");
+        .expect("the same round can record a verdict after reviewing v3");
     let reviewed: Option<String> = db
         .query_opt_text(
             "SELECT reviewed_artifact_id FROM artifacts WHERE id = ?1",
@@ -670,9 +743,19 @@ async fn branchless_report_confirmation_requires_the_current_reviews_verdict() {
         )
         .await
         .unwrap();
-    assert_eq!(reviewed.as_deref(), Some("report-v2"));
+    assert_eq!(reviewed.as_deref(), Some(third.as_str()));
+    assert_eq!(
+        db.query_one(
+            "SELECT rounds_run FROM jobs WHERE id = 'job-review'",
+            (),
+            |row| row.i64(0),
+        )
+        .await
+        .unwrap(),
+        2
+    );
     assert!(matches!(
-        confirm().await.unwrap(),
-        Confirmed::Now { version: 2 }
+        confirm(third).await.unwrap(),
+        Confirmed::Now { version: 3 }
     ));
 }

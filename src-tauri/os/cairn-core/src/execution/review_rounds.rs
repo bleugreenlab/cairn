@@ -66,6 +66,8 @@ struct Node {
     stopped: bool,
     has_run: bool,
     anchored_round: Option<i64>,
+    running: bool,
+    anchored_verdict: bool,
 }
 
 async fn node(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Node>> {
@@ -74,10 +76,14 @@ async fn node(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Node>> 
             "SELECT j.execution_id, j.recipe_node_id, e.snapshot, j.rounds_run, j.rounds_allowed,
                     j.rounds_stopped_at IS NOT NULL,
                     EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id),
-                    j.review_anchor_round
+                    j.review_anchor_round, j.status = 'running',
+                    EXISTS (SELECT 1 FROM artifacts a
+                             WHERE a.job_id = j.id AND a.artifact_type = ?2
+                               AND a.written_by_job_id = j.id
+                               AND a.review_round = j.review_anchor_round)
                FROM jobs j LEFT JOIN executions e ON e.id = j.execution_id
               WHERE j.id = ?1",
-            params![job_id],
+            params![job_id, VERDICT_TYPE],
         )
         .await?;
     let Some(row) = rows.next().await? else {
@@ -110,6 +116,8 @@ async fn node(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<Node>> 
         stopped: row.i64(5)? != 0,
         has_run: row.i64(6)? != 0,
         anchored_round: row.opt_i64(7)?,
+        running: row.i64(8)? != 0,
+        anchored_verdict: row.i64(9)? != 0,
     }))
 }
 
@@ -195,6 +203,146 @@ pub(crate) async fn settle_conn(
     Ok(Rounds::Untouched)
 }
 
+pub(crate) enum Revision<'a> {
+    Head(&'a str),
+    Artifact { id: &'a str, version: i32 },
+}
+
+pub(crate) async fn request_revision_conn(
+    conn: &TrackedConnection,
+    builder: &str,
+    revision: Revision<'_>,
+) -> DbResult<Option<String>> {
+    let Some(reviewer) =
+        cairn_db::storage::address_lookup::task_job_id(conn, builder, "review").await?
+    else {
+        return Ok(None);
+    };
+    let mut rows = conn
+        .query(
+            "SELECT r.recipe_node_id, r.execution_id, r.review_anchor_head,
+                    r.review_anchor_artifact_id, v.data
+               FROM jobs r JOIN jobs b ON b.id = r.parent_job_id
+               JOIN artifacts v ON v.id = (
+                   SELECT a.id FROM artifacts a WHERE a.job_id = r.id AND a.artifact_type = ?2
+                     AND a.written_by_job_id = r.id
+                    ORDER BY a.version DESC LIMIT 1
+               )
+              WHERE r.id = ?1 AND r.execution_id = b.execution_id
+                AND r.status IN ('running', 'complete', 'idle')
+                AND r.review_anchor_round IS NOT NULL
+                AND r.rounds_stopped_at IS NULL",
+            params![reviewer.as_str(), VERDICT_TYPE],
+        )
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    drop(rows);
+    let (Some(recipe_node), Some(execution)) = (row.opt_text(0)?, row.opt_text(1)?) else {
+        return Ok(None);
+    };
+    if verdict_output_conn(conn, &recipe_node, &execution)
+        .await?
+        .is_none()
+        || !super::review_verdict_delivery::changes_requested(&row.text(4)?)?
+    {
+        return Ok(None);
+    }
+
+    let (target, artifact) = match revision {
+        Revision::Head(head)
+            if row.opt_text(3)?.is_none()
+                && row.opt_text(2)?.is_some_and(|anchor| anchor != head) =>
+        {
+            (format!("submitted head `{head}`"), None)
+        }
+        Revision::Artifact { id, version } => {
+            let Some(previous) = row.opt_text(3)? else {
+                return Ok(None);
+            };
+            let mut rows = conn
+                .query(
+                    "SELECT new.output_name, i.version
+                   FROM artifacts new JOIN artifacts old
+                     ON new.job_id = old.job_id AND new.output_name = old.output_name
+                   JOIN job_artifact_inputs i
+                     ON i.job_id = ?4 AND i.producer_job_id = new.job_id AND i.output_name = new.output_name
+                  WHERE new.id = ?1 AND old.id = ?2 AND new.job_id = ?3
+                    AND new.version > old.version",
+                    params![id, previous, builder, reviewer.as_str()],
+                )
+                .await?;
+            let Some(row) = rows.next().await? else {
+                return Ok(None);
+            };
+            let name = row.text(0)?;
+            let previous_version = row.i64(1)?;
+            (
+                format!("`{name}` revision {version}"),
+                Some((name, previous_version, version)),
+            )
+        }
+        Revision::Head(_) => return Ok(None),
+    };
+
+    let rounds = settle_conn(conn, Some(builder), &reviewer, Wake::Wake).await?;
+    if matches!(
+        rounds,
+        Rounds::Started { .. } | Rounds::UnboundedStarted { .. } | Rounds::Joined
+    ) {
+        if let Some((name, previous_version, version)) =
+            artifact.filter(|(_, held, version)| *held < i64::from(*version))
+        {
+            super::artifact_revisions::advance_record_conn(
+                conn,
+                &reviewer,
+                builder,
+                &name,
+                previous_version,
+                i64::from(version),
+            )
+            .await?;
+        }
+    }
+    match rounds {
+        Rounds::Started { round, .. } | Rounds::UnboundedStarted { round } => {
+            let content = format!(
+                "The builder revised {target} after your findings. Review it in round {round}."
+            );
+            crate::messages::delivery::insert_system_direct_push_once_conn(
+                conn,
+                &reviewer,
+                None,
+                &content,
+                crate::messages::queued::DeliveryUrgency::Queue,
+                &format!("review-revision:{reviewer}:{round}"),
+            )
+            .await?;
+            Ok(Some(reviewer))
+        }
+        Rounds::Stopped { now: true, .. } => Ok(Some(reviewer)),
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn notify_revision(orch: &crate::orchestrator::Orchestrator, reviewer: Option<String>) {
+    if let Some(reviewer) = reviewer {
+        orch.notifier.emit_change("messages");
+        orch.notifier.emit_change("attention_pushes");
+        let orch = orch.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = crate::messages::delivery::nudge_job_for_urgency(
+                &orch,
+                &reviewer,
+                crate::messages::queued::DeliveryUrgency::Queue,
+            ) {
+                log::warn!("Review revision wake for {reviewer} failed: {error}");
+            }
+        });
+    }
+}
+
 async fn ask_for_round(
     conn: &TrackedConnection,
     job_id: &str,
@@ -219,7 +367,7 @@ async fn ask_for_round(
     } else {
         round_already_asked(conn, job_id).await?
     };
-    if pending_round {
+    if pending_round || (node.produces_verdict && node.running && !node.anchored_verdict) {
         return Ok(Rounds::Joined);
     }
     let allowed = node.bound.map(|bound| node.rounds_allowed.unwrap_or(bound));
@@ -652,6 +800,47 @@ mod tests {
         );
         assert_eq!(state(&db).await, (Some(2), None, 0, false));
         assert!(notices(&db).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn running_round_joins_only_until_its_verdict() {
+        let db = execution("review-rounds-running-verdict.db").await;
+        db.execute(
+            "UPDATE jobs SET status = 'running', rounds_run = 1, rounds_allowed = 1,
+                             review_anchor_round = 1 WHERE id = 'review'",
+            (),
+        )
+        .await
+        .unwrap();
+        db.write(|conn| {
+            Box::pin(async move {
+                let mut reviewer = node(conn, "review").await?.unwrap();
+                reviewer.produces_verdict = true;
+                assert_eq!(
+                    ask_for_round(conn, "review", &reviewer, Wake::Wake).await?,
+                    Rounds::Joined
+                );
+                conn.execute(
+                    "INSERT INTO artifacts (id, job_id, artifact_type, output_name, data, version,
+                                        written_by_job_id, review_round, created_at, updated_at)
+                 VALUES ('v1', 'review', ?1, 'verdict', '{}', 1, 'review', 1, 1, 1)",
+                    params![VERDICT_TYPE],
+                )
+                .await?;
+                let mut reviewer = node(conn, "review").await?.unwrap();
+                reviewer.produces_verdict = true;
+                assert_eq!(
+                    ask_for_round(conn, "review", &reviewer, Wake::Wake).await?,
+                    Rounds::Stopped {
+                        rounds: 1,
+                        now: true
+                    },
+                );
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

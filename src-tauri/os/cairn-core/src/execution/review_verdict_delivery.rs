@@ -32,6 +32,12 @@ struct Finding {
     location: Option<String>,
 }
 
+pub(super) fn changes_requested(data: &str) -> DbResult<bool> {
+    let verdict: Verdict = serde_json::from_str(data)
+        .map_err(|error| DbError::Row(format!("Invalid stored review verdict: {error}")))?;
+    Ok(matches!(verdict.verdict, VerdictKind::ChangesRequested))
+}
+
 impl Verdict {
     fn render(&self, reviewer: &str, name: &str, version: i64, round: i64, target: &str) -> String {
         let label = match self.verdict {
@@ -196,10 +202,26 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
     let execution_id = row.opt_text(13)?;
     let upstream_bound = stewarding || cut;
 
+    conn.execute(
+        "UPDATE artifacts SET review_round = ?1 WHERE id = ?2",
+        params![round, artifact_id],
+    )
+    .await?;
+
     let reviewer_uri = node_uri(conn, &reviewer).await?;
     let builder_uri = node_uri(conn, &builder).await?;
-    let content = verdict.render(&reviewer_uri, &name, version, round, &target);
+    let mut content = verdict.render(&reviewer_uri, &name, version, round, &target);
     let approved = matches!(verdict.verdict, VerdictKind::Approved);
+    if !approved && reviewer_uri == format!("{builder_uri}/task/review") {
+        let revision = match row.opt_text(14)? {
+            Some(name) => format!("Patch `cairn:~/{name}` with a revised deliverable"),
+            None => "Patch `cairn:~/create-pr` to submit the revised head".to_string(),
+        };
+        content.push_str(&format!(
+            "\n\n{revision} to trigger the next review round automatically if rounds remain. \
+             Message `cairn:~/task/review` directly to discuss or decline a finding without a new revision."
+        ));
+    }
     let urgency = if approved && !upstream_bound {
         DeliveryUrgency::Passive
     } else {
