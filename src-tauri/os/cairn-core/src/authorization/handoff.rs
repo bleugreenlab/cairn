@@ -169,7 +169,8 @@ pub(crate) async fn stop_batch_permissions_conn(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Withdrawal {
+#[doc(hidden)]
+pub enum Withdrawal {
     NotPending,
     Withdrawn {
         restored_outer_wait: bool,
@@ -178,7 +179,8 @@ pub(crate) enum Withdrawal {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum HandBack {
+#[doc(hidden)]
+pub enum HandBack {
     NoTurn,
     HeldByAnotherWait,
     Unyielded,
@@ -190,14 +192,16 @@ pub(crate) enum HandBack {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HandBackPolicy {
+#[doc(hidden)]
+pub enum HandBackPolicy {
     Resume,
     // WHY: an operator Compact withdraws every ask of a session it is about to kill and
     // settles the turn itself; un-yielding would restart work in the session being torn down.
     None,
 }
 
-pub(crate) async fn withdraw_permission_request(
+#[doc(hidden)]
+pub async fn withdraw_permission_request(
     orch: &Orchestrator,
     run_id: &str,
     request_id: &str,

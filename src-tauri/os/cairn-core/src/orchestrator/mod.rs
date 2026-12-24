@@ -1410,7 +1410,8 @@ pub struct Orchestrator {
     pub repl_state: Arc<crate::execution::repl::state::ReplState>,
     project_overlays: Arc<cairn_core_base::git::overlay::ProjectOverlayRegistry>,
 
-    pub(crate) park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
+    #[doc(hidden)]
+    pub park_slots: Arc<crate::orchestrator::lifecycle::ParkSlots>,
     pub quiesce: Arc<crate::teardown::QuiesceGate>,
     pub(crate) turn_end_tails: Arc<crate::orchestrator::lifecycle::TurnEndTails>,
     pub(crate) permission_waiters: Arc<crate::authorization::permission::PermissionWaiters>,
@@ -1498,7 +1499,8 @@ pub struct Orchestrator {
     pub(crate) pending_deliveries_cache: Arc<generation_cache::PendingDeliveriesCache>,
     pub(crate) context_lists: Arc<config_resource::ContextListCache>,
     pub(crate) hold_sources: Arc<crate::notifications::HoldRegistry>,
-    pub(crate) operator_requests: Arc<crate::operator_requests::registry::RequestRegistry>,
+    #[doc(hidden)]
+    pub operator_requests: Arc<crate::operator_requests::registry::RequestRegistry>,
     invoke_authority: Arc<std::sync::Mutex<Option<crate::operator_requests::InvokeAuthority>>>,
     pub fleet: crate::fleet::Fleet,
     residency_ports: Arc<ResidencyPorts>,

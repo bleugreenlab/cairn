@@ -145,12 +145,16 @@ pub(crate) fn batch_placement_mobility(policy: &MutationPolicy) -> PlacementMobi
     }
 }
 
-pub(crate) struct CheckBatchWire {
-    pub(crate) request: CellRequest,
-    pub(crate) items: Vec<PureVerdictBatchItem>,
+#[doc(hidden)]
+pub struct CheckBatchWire {
+    #[doc(hidden)]
+    pub request: CellRequest,
+    #[doc(hidden)]
+    pub items: Vec<PureVerdictBatchItem>,
 }
 
-pub(crate) fn build_check_batch_wire(
+#[doc(hidden)]
+pub fn build_check_batch_wire(
     batch: &PlannedCheckBatchRequest,
     request_id: String,
     attempt_id: String,

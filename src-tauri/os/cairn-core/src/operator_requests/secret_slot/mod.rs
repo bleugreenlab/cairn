@@ -43,7 +43,8 @@ pub(crate) const ACTOR: &str = "security.secret_slot";
 
 const STARTUP_REGISTRATION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub(crate) struct SecretSlotConsumer;
+#[doc(hidden)]
+pub struct SecretSlotConsumer;
 
 pub(crate) fn install(orch: &Orchestrator) -> Result<(), String> {
     orch.operator_requests

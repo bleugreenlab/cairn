@@ -88,7 +88,8 @@ impl WithdrawalHost for FleetHooks<'_> {
 
 pub(crate) type RunBatchHold = cairn_fleet::execution_lifetime::RunBatchHold<()>;
 
-pub(crate) trait DispatchFleetInternal {
+#[doc(hidden)]
+pub trait DispatchFleetInternal {
     fn spawn_leader(&self, leader: impl std::future::Future<Output = ()> + Send + 'static);
     #[allow(clippy::result_large_err)]
     fn submit_pure_verdict(

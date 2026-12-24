@@ -56,7 +56,8 @@ mod board;
 mod failure;
 pub mod handoff;
 mod manual;
-mod planning;
+#[doc(hidden)]
+pub mod planning;
 #[cfg(test)]
 pub(crate) use planning::SUBMISSION_GATES;
 mod render;
@@ -141,8 +142,8 @@ use planning::{
 };
 #[cfg(test)]
 pub(crate) use planning::{
-    complete_each_member_once, job_verdict_request, refuse_unplaceable_items, reserve_batch_items,
-    run_planned_checks, run_planned_checks_at_commit_with_coordinates, JobVerdictTarget,
+    complete_each_member_once, refuse_unplaceable_items, reserve_batch_items, run_planned_checks,
+    run_planned_checks_at_commit_with_coordinates,
 };
 use planning::{holds_no_verdict, needs_execution, sealed_coordinates, slot_check_env, GroupWait};
 pub use planning::{verify_review_tree, ReviewTreeGateResult};
@@ -209,7 +210,8 @@ fn write_check_planning_infrastructure_failure(error: &str) -> String {
 }
 
 #[derive(Debug)]
-pub(crate) enum CommitChecksContractError {
+#[doc(hidden)]
+pub enum CommitChecksContractError {
     Missing,
     NoChecks,
     Untrusted(std::path::PathBuf),
@@ -948,7 +950,8 @@ pub struct PlannedCheckRequest {
 }
 
 impl PlannedCheckRequest {
-    pub(crate) fn into_batch(self, mutation_policy: MutationPolicy) -> PlannedCheckBatchRequest {
+    #[doc(hidden)]
+    pub fn into_batch(self, mutation_policy: MutationPolicy) -> PlannedCheckBatchRequest {
         PlannedCheckBatchRequest {
             project_caches: None,
             producer: self.producer,
@@ -972,7 +975,8 @@ impl PlannedCheckRequest {
 }
 
 #[derive(Clone)]
-pub(crate) struct PlannedCheckBatchRequest {
+#[doc(hidden)]
+pub struct PlannedCheckBatchRequest {
     pub project_caches: Option<Box<cairn_common::executor_protocol::ProjectCacheDispatch>>,
     pub producer: CheckProducer,
     pub project_id: String,
@@ -1129,10 +1133,14 @@ use crate::config::project_source::{resolve, ProjectConfigSource, Revision, CONF
 use crate::config::tree_readers::ObjectRepoTree;
 
 #[derive(Debug, Clone)]
-pub(crate) struct CommitChecksContract {
-    pub(crate) contract: ChecksContract,
-    pub(crate) governing_revision: cairn_config::project_source::ConfigRevision,
-    pub(crate) workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
+#[doc(hidden)]
+pub struct CommitChecksContract {
+    #[doc(hidden)]
+    pub contract: ChecksContract,
+    #[doc(hidden)]
+    pub governing_revision: cairn_config::project_source::ConfigRevision,
+    #[doc(hidden)]
+    pub workspace_policy: Option<crate::config::project_settings::ExecutionProjectPolicy>,
 }
 
 impl CommitChecksContract {
@@ -1300,7 +1308,8 @@ pub(crate) fn parse_commit_checks_contract(
     })
 }
 
-pub(crate) fn checks_contract_at_commit(
+#[doc(hidden)]
+pub fn checks_contract_at_commit(
     source: &ProjectConfigSource<'_>,
     object_repository: &Path,
     commit: &str,
@@ -1315,7 +1324,8 @@ pub(crate) fn checks_contract_at_commit(
         .ok()
 }
 
-pub(crate) async fn load_checks_contract_at_commit_detailed(
+#[doc(hidden)]
+pub async fn load_checks_contract_at_commit_detailed(
     db: &LocalDb,
     home: &Path,
     project_id: &str,
@@ -1406,7 +1416,8 @@ pub(crate) async fn load_write_cadence_checks_contract(
     .await
 }
 
-pub(crate) async fn load_checks_contract_at_commit(
+#[doc(hidden)]
+pub async fn load_checks_contract_at_commit(
     db: &LocalDb,
     home: &Path,
     project_id: &str,

@@ -16,7 +16,8 @@ use cairn_core_base::storage::RowExt;
 use cairn_vcs::PublicationIdentity;
 
 #[derive(Debug, Clone)]
-pub(crate) struct PublishedSlotDelta {
+#[doc(hidden)]
+pub struct PublishedSlotDelta {
     pub commit: String,
     pub patch: String,
     pub paths: Vec<String>,
@@ -26,7 +27,8 @@ pub(crate) struct PublishedSlotDelta {
 }
 
 #[derive(Debug)]
-pub(crate) enum CheckDeltaRefusal {
+#[doc(hidden)]
+pub enum CheckDeltaRefusal {
     Retryable(String),
     Spent(String),
 }
@@ -40,7 +42,8 @@ impl std::fmt::Display for CheckDeltaRefusal {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn publish_and_seal_slot_delta_replayable(
+#[doc(hidden)]
+pub async fn publish_and_seal_slot_delta_replayable(
     orch: &Orchestrator,
     store_dir: &Path,
     request: &CellRequest,
@@ -90,7 +93,8 @@ pub(crate) fn delta_paths_outside(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn publish_and_seal_slot_delta_within(
+#[doc(hidden)]
+pub async fn publish_and_seal_slot_delta_within(
     orch: &Orchestrator,
     store_dir: &Path,
     request: &CellRequest,
@@ -591,11 +595,13 @@ pub struct RunnerPublicationTarget {
 #[derive(Debug)]
 pub struct SlotPublication {
     pub(crate) consume_receipt: bool,
-    pub(crate) outcome: SlotPublicationOutcome,
+    #[doc(hidden)]
+    pub outcome: SlotPublicationOutcome,
 }
 
 #[derive(Debug)]
-pub(crate) enum SlotPublicationOutcome {
+#[doc(hidden)]
+pub enum SlotPublicationOutcome {
     Published {
         landed: cairn_vcs::LogicalHeadPublication,
         export: Result<(), String>,
@@ -618,11 +624,14 @@ pub(crate) fn publication_key(request_id: &str) -> String {
 }
 
 #[derive(Debug)]
-pub(crate) struct IntegrationNote {
-    pub(crate) head: String,
+#[doc(hidden)]
+pub struct IntegrationNote {
+    #[doc(hidden)]
+    pub head: String,
     // WHY: A moved head can contain a sibling's work. Preserve it by publishing a child
     // with the head's description instead of amending a commit the batch never built on.
-    pub(crate) amend_converted: bool,
+    #[doc(hidden)]
+    pub amend_converted: bool,
 }
 
 #[derive(Debug)]
@@ -852,7 +861,8 @@ pub struct PublicationCoordinate {
     pub db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
 }
 
-pub(crate) async fn prepare_publication(
+#[doc(hidden)]
+pub async fn prepare_publication(
     orch: &Orchestrator,
     project_id: &str,
     branch: &str,
@@ -921,7 +931,8 @@ fn unprepared(reason: &str) -> String {
 
 pub struct PreparedSlot {
     pub(crate) available: AvailableDelta,
-    pub(crate) plan: Option<IntegrationPlan>,
+    #[doc(hidden)]
+    pub plan: Option<IntegrationPlan>,
     pub coordinate: Result<PublicationCoordinate, String>,
     pub(crate) sealed: Option<SealedPublication>,
     pub(crate) run_id: Option<String>,
@@ -1183,7 +1194,8 @@ async fn prepare_slot_branch(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn land_prepared_slot_delta(
+#[doc(hidden)]
+pub async fn land_prepared_slot_delta(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
     request: &CellRequest,
@@ -1321,11 +1333,13 @@ pub struct OwnDelta<'a> {
     pub(crate) message: &'a str,
     pub(crate) author: Option<&'a PublicationIdentity>,
     pub(crate) slot: PreparedSlot,
-    pub(crate) fold: DeltaFold,
+    #[doc(hidden)]
+    pub fold: DeltaFold,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DeltaFold {
+#[doc(hidden)]
+pub enum DeltaFold {
     Integrate,
     Exact,
 }
@@ -1654,7 +1668,8 @@ pub(crate) async fn logical_commit_barrier(
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-pub(crate) async fn publish_visible_slot_delta(
+#[doc(hidden)]
+pub async fn publish_visible_slot_delta(
     orch: &Orchestrator,
     target: &RunnerPublicationTarget,
     request: &CellRequest,
@@ -1742,8 +1757,10 @@ pub(crate) fn git_is_ancestor(repository: &Path, ancestor: &str, descendant: &st
 
 // WHY: For carried parents, held work can change the merge base without moving
 // the head. A head comparison alone cannot revalidate a preplanned integration.
-pub(crate) struct IntegrationPlan {
-    pub(crate) head: String,
+#[doc(hidden)]
+pub struct IntegrationPlan {
+    #[doc(hidden)]
+    pub head: String,
     reusable: bool,
     landing: PlannedLanding,
 }
@@ -2134,7 +2151,8 @@ fn remove_created_exact_branch(store_dir: &Path, branch: &str, head: &str) {
 }
 
 impl SlotPublicationOutcome {
-    pub(crate) fn capture_patch(&mut self, repository: &Path) {
+    #[doc(hidden)]
+    pub fn capture_patch(&mut self, repository: &Path) {
         let Self::Published {
             landed,
             patch,
@@ -2190,29 +2208,39 @@ pub async fn record_accepted_branch_head(
     }
 }
 
-pub(crate) struct LandingRungs<'a> {
-    pub(crate) project_id: &'a str,
-    pub(crate) store_dir: &'a Path,
-    pub(crate) branch: &'a str,
-    pub(crate) routed: Option<RoutedLanding<'a>>,
+#[doc(hidden)]
+pub struct LandingRungs<'a> {
+    #[doc(hidden)]
+    pub project_id: &'a str,
+    #[doc(hidden)]
+    pub store_dir: &'a Path,
+    #[doc(hidden)]
+    pub branch: &'a str,
+    #[doc(hidden)]
+    pub routed: Option<RoutedLanding<'a>>,
     // WHY: A sealed batch still holds its branch until it answers, so its own origin
     // push must name the same admission used at landing.
-    pub(crate) admission: crate::orchestrator::BatchAdmission<'a>,
+    #[doc(hidden)]
+    pub admission: crate::orchestrator::BatchAdmission<'a>,
 }
 
-pub(crate) struct RoutedLanding<'a> {
+#[doc(hidden)]
+pub struct RoutedLanding<'a> {
     pub(crate) job_id: &'a str,
     pub(crate) project_id: &'a str,
     pub(crate) db: &'a cairn_core_base::storage::LocalDb,
 }
 
-pub(crate) struct LandingReport {
-    pub(crate) published: Result<(), String>,
+#[doc(hidden)]
+pub struct LandingReport {
+    #[doc(hidden)]
+    pub published: Result<(), String>,
     pub(crate) warnings: String,
 }
 
 // WHY: Run these rungs outside the store lock: the origin push performs network I/O.
-pub(crate) async fn climb_landing_rungs(
+#[doc(hidden)]
+pub async fn climb_landing_rungs(
     orch: &Orchestrator,
     rungs: &LandingRungs<'_>,
     head: &str,
@@ -2369,7 +2397,8 @@ fn straddled_conflict_message(head: &str, delta_commit: &str, paths: &[String]) 
     )
 }
 
-pub(crate) fn finalize_delta_receipt(
+#[doc(hidden)]
+pub fn finalize_delta_receipt(
     orch: &Orchestrator,
     delta: &crate::fleet::MutationDelta,
 ) -> Result<(), String> {
@@ -2382,9 +2411,6 @@ pub(crate) fn finalize_delta_receipt(
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
-
-#[cfg(test)]
-mod slot_publication_tests;
 
 #[cfg(test)]
 mod publication_mode_tests {

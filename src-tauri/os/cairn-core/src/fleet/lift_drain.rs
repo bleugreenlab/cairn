@@ -20,7 +20,8 @@ use crate::orchestrator::Orchestrator;
 const KIND: &str = "lift_drain";
 const RECOVERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub(crate) struct LiftDrainConsumer {
+#[doc(hidden)]
+pub struct LiftDrainConsumer {
     gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -159,7 +160,8 @@ async fn refresh_cards(orch: &Orchestrator, ids: &[String]) {
 }
 
 impl LiftDrainConsumer {
-    pub(crate) fn new() -> Arc<Self> {
+    #[doc(hidden)]
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             gate: Arc::new(tokio::sync::Mutex::new(())),
         })
@@ -198,7 +200,8 @@ impl LiftDrainConsumer {
         Ok(())
     }
 
-    pub(crate) async fn recover(&self, orch: &Orchestrator) -> Result<(), String> {
+    #[doc(hidden)]
+    pub async fn recover(&self, orch: &Orchestrator) -> Result<(), String> {
         let _gate = self.gate.lock().await;
         let attempts = store::unresolved_claims(&orch.db.local, RequestKind::LiftDrain)
             .await

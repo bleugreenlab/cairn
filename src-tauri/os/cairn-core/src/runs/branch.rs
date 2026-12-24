@@ -475,7 +475,8 @@ pub async fn resolve_current_for_read(
     resolve_run_coordinate(orch, run, db).await
 }
 
-pub(crate) async fn resolve_current_for_run(
+#[doc(hidden)]
+pub async fn resolve_current_for_run(
     orch: &Orchestrator,
     run_id: &str,
 ) -> Result<BranchResolution, String> {

@@ -1,10 +1,12 @@
-use super::testing::*;
-use super::*;
-use crate::runs::batches::{cancel, detached, BatchControl};
-
+use cairn_common::executor_protocol::{CellRequest, MutationDelta};
+use cairn_core::internal::orchestrator::{
+    self, acquire_store_lock, BranchReservation, JjStoreGuard, Orchestrator, STORE_LOCK_TIMEOUT,
+};
+use cairn_core::runs::batches::{cancel, detached, held, BatchControl};
+use cairn_core::runs::publication::{testing::*, *};
 use cairn_core_base::jj::tests::{git, git_stdout};
-
-use std::sync::Arc;
+use cairn_core_base::storage::RowExt;
+use std::{path::Path, sync::Arc};
 
 async fn reserve(orch: &Orchestrator, fx: &Straddle, branches: &[&str]) -> BranchReservation {
     orch.reserve_branches(
@@ -34,7 +36,7 @@ async fn drain(orch: &Orchestrator, fx: &Straddle, branch: &str) -> Vec<held::Dr
         &reservation,
         &guard,
         &coordinate.prepared.head_after,
-        crate::orchestrator::BatchAdmission::None,
+        orchestrator::BatchAdmission::None,
     )
     .await
     .expect("nothing moved between preparation and the drain")
@@ -44,7 +46,7 @@ async fn lock(orch: &Orchestrator, fx: &Straddle) -> JjStoreGuard {
     acquire_store_lock(
         orch,
         Some(fx.store()),
-        crate::orchestrator::StoreLockClass::Foreground,
+        orchestrator::StoreLockClass::Foreground,
         "slot publication test",
         STORE_LOCK_TIMEOUT,
     )
@@ -77,10 +79,9 @@ fn is_ancestor(fx: &Straddle, ancestor: &str, descendant: &str) -> bool {
         .success()
 }
 fn exact_delta(fx: &Straddle, slot: PreparedSlot) -> OwnDelta<'_> {
-    OwnDelta {
-        fold: DeltaFold::Exact,
-        ..own_delta(fx, &fx.request, &fx.delta, "fix", slot)
-    }
+    let mut own = own_delta(fx, &fx.request, &fx.delta, "fix", slot);
+    own.fold = DeltaFold::Exact;
+    own
 }
 fn published_paths(patch: &str) -> Vec<String> {
     cairn_core_base::jj::parse_git_diff(patch)
@@ -293,7 +294,7 @@ async fn a_cancelled_publication_keeps_the_store_guard_until_it_finishes() {
     let contender = orch
         .acquire_jj_store_lock_with_timeout(
             fx.store(),
-            crate::orchestrator::StoreLockClass::Foreground,
+            orchestrator::StoreLockClass::Foreground,
             "contending writer",
             Some(std::time::Duration::from_millis(500)),
         )
@@ -348,7 +349,7 @@ async fn a_run_resolving_its_branch_beside_a_publication_is_never_refused() {
     };
     let fx = Arc::new(fx);
     let orch = orchestrator(&fx).await;
-    let resolve = || crate::runs::branch::resolve_current_for_run(&orch, "run-feature");
+    let resolve = || cairn_core::runs::branch::resolve_current_for_run(&orch, "run-feature");
     let before = resolve()
         .await
         .expect("the run's branch resolves")
@@ -514,16 +515,14 @@ async fn a_cancel_after_the_upload_is_observed_leaves_the_publication_to_stand()
     assert!(orch
         .object_plane
         .authorizes(&coordinate, &fx.request.base_commit));
-    assert!(
-        crate::orchestrator::base_advance::inflight_run_batch_on_branch(
-            &orch.db.local,
-            FEATURE_JOB,
-            "feature",
-        )
-        .await
-        .unwrap()
-        .is_some()
-    );
+    assert!(orchestrator::base_advance::inflight_run_batch_on_branch(
+        &orch.db.local,
+        FEATURE_JOB,
+        "feature",
+    )
+    .await
+    .unwrap()
+    .is_some());
 
     let publication = publish_visible_slot_delta(
         &orch,
@@ -570,16 +569,14 @@ async fn a_cancel_after_the_upload_is_observed_leaves_the_publication_to_stand()
     assert!(row
         .reason
         .contains("cancel arrived after its commands finished; left to publish"));
-    assert!(
-        crate::orchestrator::base_advance::inflight_run_batch_on_branch(
-            &orch.db.local,
-            FEATURE_JOB,
-            "feature",
-        )
-        .await
-        .unwrap()
-        .is_none()
-    );
+    assert!(orchestrator::base_advance::inflight_run_batch_on_branch(
+        &orch.db.local,
+        FEATURE_JOB,
+        "feature",
+    )
+    .await
+    .unwrap()
+    .is_none());
 }
 #[tokio::test]
 #[serial_test::serial(jj)]
@@ -994,7 +991,9 @@ async fn a_check_fold_prepared_before_base_replay_preserves_the_new_base() {
             "export replay",
         )
         .unwrap();
-    assert!(!git_is_ancestor(&fx.repository, &source, &replayed));
+    assert!(!cairn_vcs::jj::StoreGit::at(fx.repository.join(".git"))
+        .is_ancestor(&source, &replayed)
+        .unwrap());
 
     let (_, outcome) = delta_barrier(
         &orch,
@@ -1250,7 +1249,7 @@ async fn a_drain_lands_a_held_delta_once_the_branch_can_take_it() {
         "unpublished",
         "a landing owes its push until it is settled"
     );
-    held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
+    held::settle_drained(&orch, drained, orchestrator::BatchAdmission::None).await;
     assert_eq!(
         held_status(&orch, "attempt-3231").await.0,
         "landed",
@@ -1436,8 +1435,7 @@ async fn a_held_commit_already_on_the_branch_still_owes_its_push() {
         "nothing moved the branch: {drained:?}"
     );
     assert_eq!(held_status(&orch, "attempt-3231").await.0, "unpublished");
-    let notes =
-        held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
+    let notes = held::settle_drained(&orch, drained, orchestrator::BatchAdmission::None).await;
     assert_eq!(
         held_status(&orch, "attempt-3231").await.0,
         "unpublished",
@@ -1514,8 +1512,7 @@ async fn an_ordinary_landing_whose_push_succeeds_settles_an_unpublished_held_row
         &["remote", "add", "origin", &unreachable.to_string_lossy()],
     );
     let drained = drain(&orch, &fx, "later").await;
-    let notes =
-        held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
+    let notes = held::settle_drained(&orch, drained, orchestrator::BatchAdmission::None).await;
     assert_eq!(
         held_status(&orch, "attempt-3231").await.0,
         "unpublished",
@@ -1541,7 +1538,7 @@ async fn an_ordinary_landing_whose_push_succeeds_settles_an_unpublished_held_row
             store_dir: fx.store(),
             branch: "later",
             routed: None,
-            admission: crate::orchestrator::BatchAdmission::None,
+            admission: orchestrator::BatchAdmission::None,
         },
         &head,
         Ok(()),
@@ -1765,7 +1762,7 @@ async fn a_barrier_lands_held_deltas_in_order_before_its_own() {
         request_id: "request-own".into(),
         ..fx.request.clone()
     };
-    let own = crate::fleet::MutationDelta {
+    let own = MutationDelta {
         base_commit: fx.base.clone(),
         delta_commit: own_commit,
         upload_receipt: None,
@@ -1796,7 +1793,7 @@ async fn a_barrier_lands_held_deltas_in_order_before_its_own() {
         2,
         "{drained:?}"
     );
-    held::settle_drained(&orch, drained, crate::orchestrator::BatchAdmission::None).await;
+    held::settle_drained(&orch, drained, orchestrator::BatchAdmission::None).await;
     let first = landed_head(&orch, "attempt-3231").await;
     let second = landed_head(&orch, "attempt-next").await;
     assert_eq!(
@@ -1840,7 +1837,7 @@ async fn publish_over_a_rewritten_carried_parent(
     let drained = drain(orch, fx, "later").await;
     assert!(held::any_landed(&drained), "{drained:?}");
     if settle {
-        held::settle_drained(orch, drained, crate::orchestrator::BatchAdmission::None).await;
+        held::settle_drained(orch, drained, orchestrator::BatchAdmission::None).await;
     }
     let drained_head = bookmark_at(fx, "later");
     let rewrite = side_commit(fx, &drained_head, &[("mine.rs", "the sibling's rewrite\n")]);
@@ -2005,7 +2002,7 @@ async fn a_drain_stops_at_a_held_delta_whose_objects_are_missing() {
         request_id: "request-third".into(),
         ..fx.request.clone()
     };
-    let third_delta = crate::fleet::MutationDelta {
+    let third_delta = MutationDelta {
         base_commit: fx.base.clone(),
         delta_commit: side_commit(&fx, &fx.base, &[("third.rs", "third\n")]),
         upload_receipt: None,

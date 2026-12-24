@@ -190,8 +190,8 @@ pub struct RestartResumeSummary {
     pub given_up: usize,
 }
 
-pub(crate) const RESTART_RESUME_RETRY_SECS: i64 =
-    crate::orchestrator::PROCESS_SWEEP_INTERVAL_SECS as i64;
+#[doc(hidden)]
+pub const RESTART_RESUME_RETRY_SECS: i64 = crate::orchestrator::PROCESS_SWEEP_INTERVAL_SECS as i64;
 pub(crate) const RESTART_RESUME_WINDOW_SECS: i64 = 600;
 pub(crate) const RESTART_RESUME_MAX_ATTEMPTS: i64 = 10;
 
@@ -381,7 +381,8 @@ fn is_live_host_cut(reason: &str) -> bool {
     reason == "crash" || reason == "provider_failure"
 }
 
-pub(crate) const CUT_GRACE_SECS: i64 = 30;
+#[doc(hidden)]
+pub const CUT_GRACE_SECS: i64 = 30;
 
 pub(crate) const CUT_CHAIN_BUDGET: usize = 3;
 
@@ -1013,12 +1014,14 @@ async fn cut_chain(
     Ok(chain)
 }
 
-pub(crate) fn provider_unreachable(api_error: Option<&str>, status: Option<i64>) -> bool {
+#[doc(hidden)]
+pub fn provider_unreachable(api_error: Option<&str>, status: Option<i64>) -> bool {
     api_error == Some("connection_failed")
         || status.is_some_and(|status| (500..=599).contains(&status))
 }
 
-pub(crate) fn provider_overloaded(status: Option<i64>) -> bool {
+#[doc(hidden)]
+pub fn provider_overloaded(status: Option<i64>) -> bool {
     matches!(status, Some(503 | 529))
 }
 

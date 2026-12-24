@@ -3041,7 +3041,8 @@ async fn resume_suspended_permission(
     .await
 }
 
-pub(crate) async fn recover_permission_answers(orch: &Orchestrator, boot_at: i64) -> DbResult<()> {
+#[doc(hidden)]
+pub async fn recover_permission_answers(orch: &Orchestrator, boot_at: i64) -> DbResult<()> {
     let db = &orch.db.local;
     let pending = db
         .query_all(

@@ -28,7 +28,8 @@ use cairn_fleet::residency_store::ResidencyRoute;
 
 pub(super) const REATTACH_REFUSED_PACE_MS: u64 = 250;
 
-pub(crate) enum Reattached {
+#[doc(hidden)]
+pub enum Reattached {
     Answered(Box<ResidencyResult>),
     RouteForgotten,
     DevSetupAdmissionRequired,
@@ -56,7 +57,8 @@ pub(super) fn naming_earlier_refusals(
     }
 }
 
-pub(crate) trait ResidencyRoutesFleetInternal {
+#[doc(hidden)]
+pub trait ResidencyRoutesFleetInternal {
     fn with_residency_route_path(path: PathBuf) -> Self;
 }
 
@@ -72,7 +74,8 @@ impl ResidencyRoutesFleetInternal for Fleet {
     }
 }
 
-pub(crate) trait ResidencyRoutesFleetInternal2 {
+#[doc(hidden)]
+pub trait ResidencyRoutesFleetInternal2 {
     fn residency_acquisition_repository(
         &self,
         submitted: &RepositoryLocator,

@@ -1145,7 +1145,8 @@ pub(crate) async fn verify(
     }
 }
 
-pub(crate) async fn recover_interrupted(orch: &Orchestrator) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn recover_interrupted(orch: &Orchestrator) -> Result<(), String> {
     let adapter = orch.operator_requests.consumer(super::KIND)?;
     let _gate = adapter.exclusion().await;
     let attempts = cairn_db::storage::requests::unresolved_claims(
@@ -1233,7 +1234,8 @@ async fn release_cut_alone_ref(orch: &Orchestrator, request_id: &str) {
     }
 }
 
-pub(crate) async fn request_settled(
+#[doc(hidden)]
+pub async fn request_settled(
     orch: &Orchestrator,
     request_id: &str,
     outcome: cairn_db::storage::requests::SettlementOutcome,

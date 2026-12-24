@@ -114,13 +114,15 @@ pub fn definition(kind: &str) -> Result<&'static KindDefinition, String> {
 pub(crate) use cairn_common::requests::ActorFacts;
 
 #[derive(Debug, Clone)]
-pub(crate) struct ExecutorTarget {
+#[doc(hidden)]
+pub struct ExecutorTarget {
     pub uri: String,
     pub executor_id: String,
     pub drain_key: String,
 }
 
-pub(crate) struct ConsumerReport {
+#[doc(hidden)]
+pub struct ConsumerReport {
     pub outcome: RequestAttemptOutcome,
     pub document: Value,
     pub settled: bool,
@@ -128,7 +130,8 @@ pub(crate) struct ConsumerReport {
 }
 
 #[async_trait]
-pub(crate) trait RequestConsumer: Send + Sync {
+#[doc(hidden)]
+pub trait RequestConsumer: Send + Sync {
     fn kind(&self) -> &'static str;
     fn actor(&self) -> &'static str;
     // WHY: Hold this gate across claim and dispatch so recovery cannot reconcile a claim whose effect is still in flight.
@@ -211,7 +214,8 @@ impl RequestRegistry {
         &self.carry_gate
     }
 
-    pub(crate) fn register(&self, adapter: Arc<dyn RequestConsumer>) -> Result<(), String> {
+    #[doc(hidden)]
+    pub fn register(&self, adapter: Arc<dyn RequestConsumer>) -> Result<(), String> {
         let entry = definition(adapter.kind())?;
         if entry.actor != adapter.actor() {
             return Err(format!(

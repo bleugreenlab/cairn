@@ -71,6 +71,7 @@ pub mod terminal_recovery_clock;
 pub mod terminal_refs;
 pub mod terminal_slug;
 pub mod triggers;
-pub(crate) mod wire;
+#[doc(hidden)]
+pub mod wire;
 
 pub use crate::models::Initiator;

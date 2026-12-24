@@ -406,15 +406,22 @@ pub(crate) async fn execute_job_verdict(
     })
 }
 
-pub(crate) struct JobVerdictTarget {
-    pub(crate) project_id: String,
-    pub(crate) project_key: String,
-    pub(crate) repository: String,
-    pub(crate) store_dir: PathBuf,
-    pub(crate) coordinate: String,
+#[doc(hidden)]
+pub struct JobVerdictTarget {
+    #[doc(hidden)]
+    pub project_id: String,
+    #[doc(hidden)]
+    pub project_key: String,
+    #[doc(hidden)]
+    pub repository: String,
+    #[doc(hidden)]
+    pub store_dir: PathBuf,
+    #[doc(hidden)]
+    pub coordinate: String,
 }
 
-pub(crate) async fn job_verdict_request(
+#[doc(hidden)]
+pub async fn job_verdict_request(
     orch: &Orchestrator,
     db: &LocalDb,
     target: JobVerdictTarget,

@@ -1,6 +1,6 @@
 use super::restart_resume_tests::{
-    host, launched_turns, ledger, seed_delegated_task_cut, seed_delivery_node_job,
-    seed_idle_delivery_builder, seed_node_job, seed_turn, settlement, status, tick, BOOT_AT,
+    host, launched_turns, ledger, seed_delivery_node_job, seed_idle_delivery_builder,
+    seed_node_job, seed_turn, status, tick, BOOT_AT,
 };
 use cairn_db::turso::params;
 
@@ -342,45 +342,6 @@ async fn an_unreachable_provider_holds_the_cut_without_charging_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_permanently_refused_task_is_parked_for_its_spawner_once() {
-    let (orch, db, _prompts, _backend) = host("cut-resume-permanent-task").await;
-    seed_delegated_task_cut(&db, "jsp", 1, "jt").await;
-    db.execute(
-        "UPDATE sessions SET status = 'closed' WHERE id = 's-jt'",
-        (),
-    )
-    .await
-    .unwrap();
-    db.execute("UPDATE jobs SET status = 'pending' WHERE id = 'jt'", ())
-        .await
-        .unwrap();
-
-    let pass = tick(&orch, BOOT_AT).await;
-    assert_eq!(pass.given_up, 1, "{pass:?}");
-    let entries = ledger(&db, "turn-jt").await;
-    assert_eq!(entries[0], "attempt:1/refused_permanent", "{entries:?}");
-    match crate::execution::delegation::runtime::operator_park::latest_park(&db, "jt").await {
-        Some(crate::execution::delegation::runtime::operator_park::ParkStanding::Parked(park)) => {
-            assert!(
-                park.stopped()
-                    .starts_with("cut off, and Cairn gave up resuming it"),
-                "{}",
-                park.stopped()
-            )
-        }
-        other => panic!("the spawner is answered: {other:?}"),
-    }
-    tick(&orch, BOOT_AT + 10 * super::RESTART_RESUME_RETRY_SECS).await;
-    assert_eq!(
-        db.query_opt_i64("SELECT COUNT(*) FROM task_parks WHERE job_id = 'jt'", ())
-            .await
-            .unwrap(),
-        Some(1),
-        "parked once"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusals_count_across_the_cuts_of_one_episode() {
     let (orch, db, prompts, _backend) = host("cut-resume-episode-refusals").await;
     seed_node_job(&db, "j", 1, "active").await;
@@ -502,21 +463,6 @@ async fn outage_holds_release_on_the_providers_answer_not_on_an_account_change()
     assert_eq!(prompts.lock().unwrap().len(), 2, "both held jobs resume");
 }
 
-#[test]
-fn only_connection_and_server_errors_are_outages() {
-    use super::{provider_overloaded, provider_unreachable};
-    assert!(provider_unreachable(Some("connection_failed"), None));
-    for status in [500, 502, 503, 504, 529] {
-        assert!(provider_unreachable(None, Some(status)), "{status}");
-    }
-    for status in [400, 401, 402, 403, 413, 429] {
-        assert!(!provider_unreachable(None, Some(status)), "{status}");
-    }
-    assert!(!provider_unreachable(Some("invalid_request"), None));
-    assert!(provider_overloaded(Some(529)) && provider_overloaded(Some(503)));
-    assert!(!provider_overloaded(Some(500)));
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_lease_the_watchdog_sweep_owns_keeps_a_cut_from_the_ledger() {
     for (reason, owed) in [
@@ -548,95 +494,6 @@ async fn only_a_lease_the_watchdog_sweep_owns_keeps_a_cut_from_the_ledger() {
         .unwrap();
         let pass = tick(&orch, BOOT_AT).await;
         assert_eq!(pass.selected, usize::from(owed), "{reason}: {pass:?}");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claude_terminal_error_parks_the_process_warm_or_stops_a_one_shot() {
-    for workflow in [false, true] {
-        let (orch, db, _prompts, _backend) = host(&format!("cut-resume-claude-{workflow}")).await;
-        seed_node_job(&db, "j", 1, "active").await;
-        if workflow {
-            db.execute(
-                "UPDATE jobs SET agent_config_id = 'workflow' WHERE id = 'j'",
-                (),
-            )
-            .await
-            .unwrap();
-        }
-        seed_turn(
-            &db,
-            "turn-j",
-            "j",
-            Some("r-j"),
-            1,
-            "running",
-            "initial",
-            None,
-        )
-        .await;
-        orch.process_state
-            .register_process(
-                "r-j".into(),
-                crate::agent_process::process::RunHandle::test_handle(Some("s-j"), Some("j")),
-            )
-            .unwrap();
-        assert!(orch.process_state.begin_turn("r-j", "turn-j"));
-
-        let completing = orch.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::orchestrator::lifecycle::apply_claude_turn_completion(
-                &completing,
-                &completing.services.emitter,
-                "r-j",
-                Some("s-j"),
-                crate::agent_process::completion::ClaudeTurnOutcome::Failed {
-                    message: "The provider returned a terminal error.".into(),
-                },
-                cairn_session::agent_process::completion::ClaudeTurnContext {
-                    terminal_tool_completed: false,
-                    terminal_interrupt_ack_pending: false,
-                },
-            )
-        })
-        .await
-        .unwrap();
-
-        let run = db
-            .query_opt_text("SELECT status FROM runs WHERE id = 'r-j'", ())
-            .await
-            .unwrap();
-        if workflow {
-            assert_eq!(settlement(&db, "turn-j").await, "interrupted/crash");
-            assert_eq!(run.as_deref(), Some("crashed"));
-            assert!(
-                orch.process_state.find_process_by_session("s-j").is_none(),
-                "a one-shot's process ends with its run"
-            );
-        } else {
-            assert_eq!(
-                settlement(&db, "turn-j").await,
-                "interrupted/provider_failure"
-            );
-            assert_eq!(run.as_deref(), Some("live"));
-            assert!(orch.process_state.is_warm("r-j"), "parked warm for reuse");
-            let pass = tick(
-                &orch,
-                chrono::Utc::now().timestamp() + super::CUT_GRACE_SECS + 1,
-            )
-            .await;
-            assert_eq!((pass.selected, pass.admitted), (1, 1), "{pass:?}");
-            assert_eq!(
-                ledger(&db, "turn-j").await,
-                vec!["attempt:1/admitted"],
-                "one attempt, admitted"
-            );
-            assert_eq!(
-                launched_turns(&db, "j").await.len(),
-                1,
-                "its successor started"
-            );
-        }
     }
 }
 

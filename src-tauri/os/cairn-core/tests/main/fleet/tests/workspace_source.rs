@@ -1,14 +1,23 @@
-use super::*;
-use crate::config::project_source_context::ProjectSourceContext;
-use crate::execution::checks::{
+use super::test_orchestrator;
+use cairn_common::executor_protocol::{
+    CellOutcome, CellRequest, ExecutorConfig, MutationPolicy, RepositoryLocator,
+};
+use cairn_common::identity::PrincipalRef;
+use cairn_common::wire_vocabulary::{CellAdmissionKind, CellPriority};
+use cairn_config::library::{ListedStatus, Origin};
+use cairn_core::config::project_source_context::ProjectSourceContext;
+use cairn_core::execution::checks::{
     checks_contract_at_commit, load_checks_contract_at_commit,
     load_checks_contract_at_commit_detailed, CommitChecksContractError,
 };
-use cairn_common::identity::PrincipalRef;
-use cairn_config::library::{ListedStatus, Origin};
+use cairn_core::internal::fleet::{DispatchFleetInternal, Fleet};
+use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
 use cairn_fleet::project_services::sources::{OwnerSources, SourceProvider};
 use cairn_fleet::project_services::ServiceOwner;
+use cairn_fleet::unix_time_ms;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -109,7 +118,7 @@ async fn register_workspace_project(orch: &Orchestrator, id: &str, checkout: &Pa
         )
         .await
         .unwrap();
-    crate::config::trust_for_test(checkout, id);
+    cairn_core::config::trust_for_test(checkout, id);
 }
 
 fn creator() -> PrincipalRef {
@@ -217,10 +226,10 @@ async fn listed_ids(
     Vec<String>,
     Vec<String>,
 ) {
-    let roots = crate::config::library_roots::load(&orch.db.local, &orch.config_dir, Some(id))
+    let roots = cairn_core::config::library_roots::load(&orch.db.local, &orch.config_dir, Some(id))
         .await
         .unwrap();
-    let recipes = crate::config::recipes::list_recipe_rows(&roots)
+    let recipes = cairn_core::config::recipes::list_recipe_rows(&roots)
         .unwrap()
         .into_iter()
         .filter(|row| row.origin.is_project())
@@ -253,7 +262,7 @@ async fn assert_store_check_contract(orch: &Orchestrator, id: &str, checkout: &P
     let context = ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, id)
         .await
         .unwrap();
-    let expected = crate::config::project_settings::load_checks_contract(&context.source());
+    let expected = cairn_core::config::project_settings::load_checks_contract(&context.source());
     let absent_repository = orch.config_dir.join("no-object-repository");
     for objects in [checkout, absent_repository.as_path()] {
         let loaded = checks_contract_at_commit(&context.source(), objects, commit);
@@ -299,7 +308,7 @@ async fn assert_store_check_contract(orch: &Orchestrator, id: &str, checkout: &P
         expected.is_some()
     );
     assert!(
-        !crate::runs::batches::sandbox_policy::is_declared_check(
+        !cairn_core::runs::batches::sandbox_policy::is_declared_check(
             orch,
             id,
             &checkout.to_string_lossy(),
@@ -361,7 +370,7 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
         )
         .unwrap();
 
-    let pool = crate::fleet::open_test_fleet();
+    let pool = super::super::open_test_fleet();
     let mut request = colocated_request("ws", &checkout, &commit);
     let prepared = pool
         .prepare_execution(orch.residency_ports().as_ref(), &mut request)
@@ -457,7 +466,8 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
     let source = cairn_config::project_source::ProjectConfigSource::Workspace {
         snapshot: &snapshot,
     };
-    let policy = crate::config::project_settings::load_execution_project_policy(&source).unwrap();
+    let policy =
+        cairn_core::config::project_settings::load_execution_project_policy(&source).unwrap();
     let mut request = colocated_request("sealed", &checkout, &code);
     request.sealed_workspace_check = Some(cairn_common::executor_protocol::WorkspaceCheckConfig {
         project_id: "sealed".into(),
@@ -465,7 +475,7 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
         setup_commands: policy.setup_commands.clone(),
         populate: policy.populate.clone(),
         requires: policy.requires.clone(),
-        runner_inputs: crate::execution::check_identity::runner_inputs_json(
+        runner_inputs: cairn_core::execution::check_identity::runner_inputs_json(
             &std::collections::HashMap::from([("rust".into(), vec!["store-only/**".into()])]),
         ),
     });
@@ -480,7 +490,7 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
             }],
         )
         .unwrap();
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = super::super::open_test_fleet();
     let prepared = fleet
         .prepare_execution(orch.residency_ports().as_ref(), &mut request)
         .await
@@ -525,7 +535,7 @@ async fn queued_workspace_check_keeps_its_sealed_preparation_after_publication()
 
 fn runner_helper_reads(checkout: &Path, sealed: Option<&str>) -> String {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let mut command = std::process::Command::new(crate::env::resolve_sidecar("bun"));
+    let mut command = std::process::Command::new(cairn_platform::env::resolve_sidecar("bun"));
     command
         .arg("-e")
         .arg(
@@ -554,8 +564,8 @@ fn runner_helper_reads(checkout: &Path, sealed: Option<&str>) -> String {
 
 #[tokio::test]
 async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inputs() {
-    use crate::execution::check_identity::runner_inputs_json;
-    use crate::execution::checks::{job_verdict_request, JobVerdictTarget};
+    use cairn_core::execution::check_identity::runner_inputs_json;
+    use cairn_core::execution::checks::planning::{job_verdict_request, JobVerdictTarget};
     use cairn_fleet::check_declaration::CHECK_RUNNER_INPUTS_ENV;
 
     let temp = tempfile::tempdir().unwrap();
@@ -643,7 +653,7 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
             }],
         )
         .unwrap();
-    let wire = crate::execution::wire::build_check_batch_wire(
+    let wire = cairn_core::execution::wire::build_check_batch_wire(
         &request.into_batch(MutationPolicy::PureVerdict),
         "checkpoint-request".into(),
         "attempt".into(),
@@ -659,7 +669,7 @@ async fn a_workspace_checkpoint_seals_store_runner_inputs_over_planted_extra_inp
         .expect("the checkpoint's process carries its sealed declarations")
         .1;
     assert_eq!(process_inputs, &seal.runner_inputs);
-    let fleet = crate::fleet::open_test_fleet();
+    let fleet = super::super::open_test_fleet();
     let mut cell = wire.request;
     let unsealed = CellRequest {
         sealed_workspace_check: None,

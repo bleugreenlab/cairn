@@ -3,7 +3,8 @@ use crate::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_common::executor_protocol::{ProcessBatch, ProcessBatchExecution, ProcessSandboxMode};
 use cairn_fleet::host::DeclaredCheckPolicy;
 
-pub(super) fn serialize_process_batch(
+#[doc(hidden)]
+pub fn serialize_process_batch(
     batch: ResolvedRunBatch,
     env: &[(String, String)],
     runner_context_id: String,

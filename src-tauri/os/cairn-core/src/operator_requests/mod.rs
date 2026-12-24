@@ -2344,7 +2344,8 @@ async fn acting_attempt(
 }
 
 #[derive(Clone)]
-pub(crate) struct AcceptedRequestContext {
+#[doc(hidden)]
+pub struct AcceptedRequestContext {
     event_id: String,
     claim_id: String,
     acceptance: RequestAcceptance,
@@ -2370,7 +2371,8 @@ impl AcceptedRequestContext {
         &self.event_id
     }
 
-    pub(crate) async fn recheck(&self, orch: &Orchestrator) -> Result<(), String> {
+    #[doc(hidden)]
+    pub async fn recheck(&self, orch: &Orchestrator) -> Result<(), String> {
         self.recheck_for(orch, &self.acceptance).await
     }
 
@@ -2422,7 +2424,8 @@ impl AcceptedRequestContext {
     }
 
     #[allow(dead_code)]
-    pub(crate) async fn report(
+    #[doc(hidden)]
+    pub async fn report(
         &self,
         orch: &Orchestrator,
         receipt_id: &str,
@@ -2485,7 +2488,8 @@ impl AcceptedRequestContext {
     }
 }
 
-pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Result<(), String> {
     let attempt = store::get_attempt_by_event(&orch.db.local, event_id)
         .await
         .map_err(|error| error.to_string())?
@@ -2636,7 +2640,8 @@ pub(crate) async fn dispatch_accepted(orch: &Orchestrator, event_id: &str) -> Re
 }
 
 #[allow(dead_code)]
-pub(crate) async fn recover_claimed_request(
+#[doc(hidden)]
+pub async fn recover_claimed_request(
     orch: &Orchestrator,
     event_id: &str,
     intended: &RequestAcceptance,

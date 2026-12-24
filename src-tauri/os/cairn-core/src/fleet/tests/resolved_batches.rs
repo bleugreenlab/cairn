@@ -89,7 +89,50 @@ async fn a_queued_commitless_batch_leaves_the_queue_when_its_issue_resolves() {
         let id = provenance_request().request_id;
         let (control, live) = owned_live(&id, job, false);
         batch_row(&orch, &id, job, false, "parked").await;
-        let submitting = scratch_submission_with_stop(&orch, None, false, None).await;
+        let mut request = provenance_request();
+        request.repository = RepositoryLocator::ScratchOnly {
+            owner_id: request.project_id.clone(),
+        };
+        request.executor = Some(ExecutorSelector {
+            name: Some(cairn_common::executor_protocol::LOCAL_EXECUTOR_NAME.into()),
+            ..ExecutorSelector::default()
+        });
+        assert!(matches!(
+            cairn_fleet::connection::candidate_rejection(
+                &orch.fleet.lock_connections()[COLOCATED_EXECUTOR_ID],
+                PlacementScope::of(&request),
+                unix_time_ms(),
+            ),
+            Some(PlacementRejectionReason::UpdatePending { .. })
+        ));
+        let batch = ProcessBatch {
+            grant_widening: None,
+            preview: None,
+            files: Vec::new(),
+            runtime_packages: Vec::new(),
+            sequential: true,
+            stop_on_error: true,
+            sandbox_mode: ProcessSandboxMode::Unconfined,
+            timeout_bases: Vec::new(),
+            items: vec![cache_batch_item(Vec::new())],
+            runner_context_id: None,
+            execution_residency: None,
+            containment: None,
+            node_scratch: None,
+        };
+        let prepared = orch
+            .fleet
+            .prepare_execution(orch.residency_ports().as_ref(), &mut request)
+            .await
+            .expect("a scratch request prepares");
+        let submitting = cairn_common::task::spawn({
+            let orch = orch.clone();
+            async move {
+                orch.fleet
+                    .execute_prepared_accounted(&*orch, request, Some(batch), prepared, None, None)
+                    .await
+            }
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
             while orch.fleet.queue.is_empty() {
                 tokio::task::yield_now().await;

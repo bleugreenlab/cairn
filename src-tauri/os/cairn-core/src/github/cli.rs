@@ -330,7 +330,8 @@ pub mod testing {
     static PR_READ_DOUBLES: LazyLock<Mutex<HashMap<String, PathBuf>>> =
         LazyLock::new(Default::default);
 
-    pub(crate) fn serve_pr_reads(upstream: &str, program: PathBuf) {
+    #[doc(hidden)]
+    pub fn serve_pr_reads(upstream: &str, program: PathBuf) {
         PR_READ_DOUBLES
             .lock()
             .unwrap()

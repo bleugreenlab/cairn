@@ -11948,6 +11948,10 @@ pub struct LearnedResourceEstimate {
 /// Removing unused runner imports and the stale call to the retired supervisor
 /// changes neither frame contents nor handling for any supported executor.
 ///
+/// Runner-side fleet, request, and run tests compile in the integration harness.
+/// Existing runner declarations have wider Rust visibility, but peers send
+/// and receive the same frames and apply the same negotiation and policy.
+///
 /// Version 220 (cairn/10853) removes the retired queue work class and optional
 /// companion and cell-retention fields. An executor with this decoder cannot
 /// serve a runner that still sends the retired class, so it publishes under a

@@ -295,7 +295,8 @@ pub async fn acquire(
     acquire_with_logging(orch.residency_ports(), request, true, HomePrices::default()).await
 }
 
-pub(crate) async fn acquire_service_residency(
+#[doc(hidden)]
+pub async fn acquire_service_residency(
     ports: &ResidencyPorts,
     request: ResidencyAcquireRequest,
     fenced_spawn: bool,

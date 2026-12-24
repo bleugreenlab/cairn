@@ -555,7 +555,8 @@ struct ParkSlot {
 pub struct ParkSlots(Mutex<HashMap<String, ParkSlot>>);
 
 impl ParkSlots {
-    pub(crate) fn armed(&self, run_id: &str) -> bool {
+    #[doc(hidden)]
+    pub fn armed(&self, run_id: &str) -> bool {
         self.0.lock().unwrap().contains_key(run_id)
     }
 }

@@ -19,7 +19,8 @@ mod drain_projection;
 pub mod executor_hosts;
 pub mod initialization;
 pub mod leases;
-pub(crate) mod lift_drain;
+#[doc(hidden)]
+pub mod lift_drain;
 #[cfg(test)]
 use cairn_fleet::link_clock;
 use cairn_fleet::load;
@@ -30,6 +31,8 @@ mod narrow_compile;
 mod object_mirrors;
 mod run_batch_adapter;
 use cairn_fleet::occupancy;
+#[doc(hidden)]
+pub use run_batch_adapter::serialize_process_batch;
 pub use run_batch_adapter::submit_run_batch;
 pub(crate) mod operator_act;
 use cairn_fleet::output_guard;
@@ -45,12 +48,12 @@ mod queue_testing;
 use cairn_fleet::repair;
 pub mod residency;
 pub use cairn_common::executor_protocol::memory_reservation_cap;
-#[cfg(test)]
-use cairn_fleet::resident_relay;
 #[cfg(any(test, feature = "test-utils"))]
 use cairn_fleet::resource_profiles;
 use cairn_fleet::rollout;
 use cairn_fleet::seat;
+#[doc(hidden)]
+pub use residency_routes::Reattached;
 pub mod self_update;
 use cairn_fleet::service_placement;
 #[cfg(test)]
@@ -69,8 +72,6 @@ pub const fn desktop_executor() -> &'static str {
 
 #[cfg(test)]
 use crate::orchestrator::Orchestrator;
-#[cfg(test)]
-use crate::runs::batches::types::{ResolvedRunBatch, RunSpec};
 use cairn_common::executor_protocol::executor_names_match;
 #[cfg(test)]
 use cairn_common::executor_protocol::CellCommandClass;
@@ -83,20 +84,15 @@ use cairn_common::executor_protocol::MachineSample;
 pub(crate) use cairn_common::executor_protocol::PublicationCustody;
 use cairn_common::executor_protocol::PublishIsolationEvidence;
 #[cfg(test)]
-use cairn_common::executor_protocol::PublishIsolationVerdict;
-#[cfg(test)]
 use cairn_common::executor_protocol::SandboxCapabilityEvidence;
 #[cfg(test)]
-use cairn_common::executor_protocol::ScratchSyncEstimate;
-#[cfg(test)]
 use cairn_common::executor_protocol::{
-    CellResidency, DeclineReason, ExecutorAdvertisement, ExecutorSubstrateReport,
-    PlacementRejectionReason,
+    DeclineReason, ExecutorSubstrateReport, PlacementRejectionReason,
 };
 #[cfg(test)]
 use cairn_common::executor_protocol::{
-    ExecutionWarmth, ExecutorConfig, ExecutorSubstrateEvidence, ExecutorSubstrateState,
-    PlacementMobility, ProcessBatch, ProcessSandboxMode, ResidentProcessEvent,
+    ExecutionWarmth, ExecutorConfig, ExecutorSubstrateState, PlacementMobility, ProcessBatch,
+    ProcessSandboxMode,
 };
 use cairn_common::executor_protocol::{
     ExecutorMessage, ExecutorSelector, ObjectTransferCoordinate, PlacementDecision,
@@ -111,8 +107,6 @@ use cairn_fleet::connection::ExecutorConnectionState;
 use cairn_fleet::connection::{executor_public_name, ConnectionsGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-#[cfg(test)]
-use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -151,8 +145,6 @@ use cairn_fleet::callback_sink::{BatchLink, RunnerContextExecutorBinding};
 use cairn_fleet::callback_sink::{RunnerCallbackContext, RunnerContextEntry};
 #[cfg(test)]
 use cairn_fleet::candidate_survey::survey_candidates;
-#[cfg(test)]
-use cairn_fleet::connection::candidate_rejection;
 use cairn_fleet::connection::matches_selector;
 use cairn_fleet::connection::{selected_executor, SelectedExecutor};
 #[cfg(test)]
@@ -162,15 +154,9 @@ use cairn_fleet::eligibility::PLACEMENT_REJECTION_REPORT_INTERVAL;
 #[cfg(test)]
 use cairn_fleet::execution_lifetime::residency_queue_entry_id;
 #[cfg(test)]
-use cairn_fleet::execution_lifetime::ExecutedRequest;
-#[cfg(test)]
-use cairn_fleet::execution_lifetime::PlacementStop;
-#[cfg(test)]
 use cairn_fleet::execution_lifetime::WithdrawalCause;
 use cairn_fleet::execution_lifetime::{selected_link_dispatch_error, withdraw_claim};
 pub use cairn_fleet::health_snapshot::evidence_context;
-#[cfg(test)]
-use cairn_fleet::preparation::batch_runs_javascript;
 #[cfg(test)]
 use cairn_fleet::residency_store::residency_placement_request;
 #[cfg(test)]
@@ -193,28 +179,20 @@ pub use purpose::default_wait_horizon_unix_ms;
 pub use purpose::BlockedQuestion;
 #[cfg(test)]
 pub(crate) use residency_routes::residency_placement_request_for_test;
-#[cfg(test)]
-use run_batch_adapter::serialize_process_batch;
 
 #[cfg(test)]
 use cairn_common::executor_protocol::{
-    CellExecutionMeta, ClaimedAttemptAccount, ExecutorHealthStatus, ProcessBatchExecution,
-    ResidentProcessEventKind, RunnerCallback, RunnerCallbackResult,
+    CellExecutionMeta, ExecutorHealthStatus, ProcessBatchExecution, RunnerCallback,
+    RunnerCallbackResult,
 };
 #[cfg(test)]
 use cairn_config::fleet::PlacementStance;
 #[cfg(test)]
 use cairn_fleet::execution_lifetime::residency_core_failure;
-#[cfg(test)]
-#[cfg(test)]
-use purpose::PurposeGate;
 
 use cairn_fleet::callback_sink::check_index_from_stream_id;
 
 use cairn_fleet::RequestIdentity;
-
-#[cfg(test)]
-use cairn_fleet::execution_lifetime::PendingLifetimeResult;
 
 use cairn_domain::CheckResultIdentity;
 #[cfg(test)]
@@ -225,18 +203,15 @@ type CoalescedSubscriber = coalescing::CoalescedSubscriber<CoalescedDelivery>;
 #[cfg(test)]
 use cairn_fleet::placement_state::CheckDispatchPhase;
 #[cfg(test)]
-use cairn_fleet::placement_state::CheckPlacementCandidate;
-#[cfg(test)]
 use cairn_fleet::placement_state::{CheckCandidateStatus, PinnedPlacement};
-#[cfg(test)]
-use cairn_fleet::placement_state::{CheckDispatchDecline, CheckPlacementAccount};
 
 pub(crate) type PublicationCoordination = coalescing::PublicationCoordination<CheckConsumerGuard>;
 pub(crate) type PublicationRole = coalescing::PublicationRole<CheckConsumerGuard>;
 
 #[cfg(test)]
 pub(crate) type CoalescedCellOutcome = coalescing::CoalescedCellOutcome<()>;
-pub(crate) type CoalescedDelivery = coalescing::CoalescedDelivery<()>;
+#[doc(hidden)]
+pub type CoalescedDelivery = coalescing::CoalescedDelivery<()>;
 pub(crate) use coalescing::CoalescedWaitError;
 
 #[cfg(test)]
@@ -258,7 +233,8 @@ pub(crate) struct KnownMachinePlatform {
     pub publish_kinds: Vec<cairn_common::executor_protocol::PublicationKind>,
 }
 
-pub(crate) struct PureVerdictBatchItem {
+#[doc(hidden)]
+pub struct PureVerdictBatchItem {
     pub manual_request_id: Option<String>,
     pub result_identity: CheckResultIdentity,
     pub process: ProcessBatchItem,
@@ -317,7 +293,8 @@ pub use cairn_fleet::runtime::ExecutorEnrollmentGate;
 
 pub type Fleet = cairn_fleet::Fleet<()>;
 
-pub(crate) fn republish_run_request_facts(change: cairn_fleet::host::FleetFactsChange<'_>) {
+#[doc(hidden)]
+pub fn republish_run_request_facts(change: cairn_fleet::host::FleetFactsChange<'_>) {
     use crate::operator_requests::republish::{signal, FactsInput};
     use cairn_fleet::host::FleetFactsChange;
     signal(match change {
@@ -365,7 +342,8 @@ impl CoreFleetInternal for Fleet {
     }
 }
 
-pub(crate) trait CoreFleetInternal2 {
+#[doc(hidden)]
+pub trait CoreFleetInternal2 {
     #[track_caller]
     fn lock_connections(&self) -> ConnectionsGuard<'_>;
     fn advance_self_update_rollout(
@@ -668,9 +646,6 @@ impl CoreFleetExt2 for Fleet {
     }
 }
 
-#[cfg(test)]
-use cairn_fleet::residency_store::PredictedJobHome;
-
 use cairn_fleet::placement_dispatch::Placement;
 
 use cairn_fleet::preparation::ActivePlacementPolicy;
@@ -684,7 +659,8 @@ pub(crate) use assignments::AssignmentsFleetInternal2;
 pub(crate) use check_adoptions::CheckAdoptionsFleetInternal;
 pub use colocated::ColocatedFleetExt;
 pub use dispatch::DispatchFleetExt;
-pub(crate) use dispatch::DispatchFleetInternal;
+#[doc(hidden)]
+pub use dispatch::DispatchFleetInternal;
 pub use drain_projection::DrainProjectionFleetExt;
 pub(crate) use drain_projection::DrainProjectionFleetInternal;
 pub use health::HealthFleetExt;
@@ -715,8 +691,10 @@ pub use relay_authority::RelayAuthorityFleetExt;
 pub(crate) use relay_authority::RelayAuthorityFleetInternal;
 pub(crate) use requirements::RequirementsFleetInternal;
 pub use residency_routes::ResidencyRoutesFleetExt;
-pub(crate) use residency_routes::ResidencyRoutesFleetInternal;
-pub(crate) use residency_routes::ResidencyRoutesFleetInternal2;
+#[doc(hidden)]
+pub use residency_routes::ResidencyRoutesFleetInternal;
+#[doc(hidden)]
+pub use residency_routes::ResidencyRoutesFleetInternal2;
 pub use selection::SelectionFleetExt;
 pub(crate) use selection::SelectionFleetInternal;
 #[cfg(any(test, feature = "test-utils"))]

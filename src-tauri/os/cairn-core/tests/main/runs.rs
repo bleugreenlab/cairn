@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use cairn_core::internal::agent_process::orphan::RecordingProcessTable;
 use cairn_core::models::{RunStartMode, RunStatus};
-use cairn_core::runs::queries;
 use cairn_core::transcripts::stream_store::{
     abort_stream, append_chunks, open_stream, StreamChunkInput,
 };
@@ -1924,4 +1923,15 @@ async fn set_session_parent(db: &LocalDb, id: &str, parent: &str) {
     )
     .await
     .unwrap();
+}
+
+mod queries {
+    pub(super) use cairn_core::runs::queries::*;
+
+    mod cut_resume_tests;
+    mod restart_resume_tests;
+}
+
+mod publication {
+    mod slot_publication_tests;
 }

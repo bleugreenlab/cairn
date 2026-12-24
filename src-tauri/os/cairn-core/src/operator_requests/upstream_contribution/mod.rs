@@ -1,7 +1,8 @@
 pub(crate) mod adopt;
 pub(crate) mod comment;
 pub(crate) mod dependency;
-pub(crate) mod open;
+#[doc(hidden)]
+pub mod open;
 pub(crate) mod parked;
 pub(crate) mod prose;
 pub mod supply;
