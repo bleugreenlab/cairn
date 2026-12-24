@@ -1122,7 +1122,6 @@ fn segments_are_built_once_and_reused_by_id() {
         built("seg-a"),
         built("seg-b"),
         answered(500, 0),
-        checked(&["seg-a", "seg-b"], &[]),
         answered(500, 480),
     ]);
     for _ in 0..2 {
@@ -1144,7 +1143,6 @@ fn segments_are_built_once_and_reused_by_id() {
             "systemone-segments",
             "systemone-segments",
             "systemone",
-            "systemone-segments-check",
             "systemone"
         ]
     );
@@ -1153,11 +1151,7 @@ fn segments_are_built_once_and_reused_by_id() {
         requests[0].1,
         json!({"model": "m", "content": "fn a() {}", "path": "src/a.rs"})
     );
-    assert_eq!(
-        requests[3].1,
-        json!({"model": "m", "segments": ["seg-a", "seg-b"]})
-    );
-    for (_, body) in [&requests[2], &requests[4]] {
+    for (_, body) in [&requests[2], &requests[3]] {
         assert_eq!(
             body["state"],
             json!({"segments": ["seg-a", "seg-b"], "text": "The package arrived broken."})
@@ -1210,8 +1204,24 @@ fn restored_segment_ids_are_checked_without_uploading() {
     let warm = Scripted::replying(vec![checked(&["seg-a", "seg-b"], &[]), answered(1, 0)]);
     ask(&warm, &restored).unwrap();
     assert_eq!(families(&warm), ["systemone-segments-check", "systemone"]);
+    assert_eq!(
+        warm.requests()[0].1,
+        json!({"model": "m", "segments": ["seg-a", "seg-b"]})
+    );
     assert_eq!(stats.get().checked_hits, 2);
-    assert_eq!(stats.get().built, 0);
+    assert_eq!(stats.take().built, 0);
+
+    let fresh = Scripted::replying(vec![answered(1, 0)]);
+    ask(&fresh, &restored).unwrap();
+    assert_eq!(stats.take().checked_hits, 2);
+
+    let expired = restored.with_confirmation_window(Duration::ZERO);
+    let rechecked = Scripted::replying(vec![checked(&["seg-a", "seg-b"], &[]), answered(1, 0)]);
+    ask(&rechecked, &expired).unwrap();
+    assert_eq!(
+        families(&rechecked),
+        ["systemone-segments-check", "systemone"]
+    );
 }
 
 #[test]
@@ -1219,7 +1229,7 @@ fn one_content_is_a_separate_segment_under_each_codec_and_frame() {
     let route = omlx_route();
     let questions = [predicate("damaged")];
     let segments = &sources()[..1];
-    let ids = super::segments::SegmentIds::default();
+    let ids = super::segments::SegmentIds::default().with_confirmation_window(Duration::ZERO);
     let formats = [
         (None, None),
         (Some("codec-a"), Some("frame/1")),

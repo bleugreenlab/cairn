@@ -845,13 +845,11 @@ async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
 
     let pack = |id| json!({"segment": id, "tokens": 10, "bytes": 40, "built": true});
     let decision = json!({"answers": {"local": {"type": "noul", "noul": 0.93}}});
-    let check = json!({"present": ["old"], "missing": [], "hits": 1, "total": 1});
     let conflict = json!({"error": {"message": "{'missing': ['old']}"}});
     let chat = json!({"choices": [{"message": {"role": "assistant", "content": "yes"}}]});
     let replies = Arc::new(Mutex::new(VecDeque::from([
         ("/v1/segments", StatusCode::OK, pack("old")),
         ("/v1/systemone", StatusCode::OK, decision),
-        ("/v1/segments/check", StatusCode::OK, check),
         ("/v1/chat/completions", StatusCode::CONFLICT, conflict),
         ("/v1/segments", StatusCode::OK, pack("new")),
         ("/v1/chat/completions", StatusCode::OK, chat),
@@ -953,11 +951,10 @@ async fn chat_mount_reuses_decision_segments_and_rebuilds_once_on_conflict() {
     assert_eq!(requests[0].1["frame"], "inkling-file-v1");
     assert_eq!(requests[1].1["state"]["segments"], json!(["old"]));
     assert_eq!(requests[2].1["segments"], json!(["old"]));
-    assert_eq!(requests[3].1["segments"], json!(["old"]));
-    assert_eq!(requests[3].1["segment_frame"], "inkling-file-v1");
-    assert_eq!(requests[4].1, requests[0].1);
-    assert_eq!(requests[5].1["segments"], json!(["new"]));
-    assert_eq!(requests[5].1["segment_frame"], "inkling-file-v1");
+    assert_eq!(requests[2].1["segment_frame"], "inkling-file-v1");
+    assert_eq!(requests[3].1, requests[0].1);
+    assert_eq!(requests[4].1["segments"], json!(["new"]));
+    assert_eq!(requests[4].1["segment_frame"], "inkling-file-v1");
 }
 
 #[test]

@@ -615,13 +615,7 @@ mod tests {
                     serde_json::from_value(json!({"segment": "resident-id", "built": true}))
                         .unwrap(),
                 )),
-                CompletionWire::SegmentCheck(_) => Ok(CompletionReply::SegmentCheck(
-                    serde_json::from_value(
-                        json!({"present": ["resident-id"], "missing": [], "hits": 1, "total": 1}),
-                    )
-                    .unwrap(),
-                )),
-                _ => panic!("warming must not run a completion"),
+                _ => panic!("warming must only build segments"),
             }
         }
     }
@@ -675,11 +669,14 @@ mod tests {
             ensure_segments(&transport, target, &[source], &ids, &|| Ok(DEADLINE)).unwrap();
         assert_eq!(stats.checked_hits, 1);
         let calls = transport.0.lock().unwrap();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(
+            calls.len(),
+            2,
+            "a warmed segment is reused without a request"
+        );
         assert_eq!(
             calls[1],
             json!({"path": "src/b.rs", "content": raw, "model": "served", "codec": PREFERRED_CODEC, "frame": FRAME})
         );
-        assert_eq!(calls[2]["segments"], json!(["resident-id"]));
     }
 }

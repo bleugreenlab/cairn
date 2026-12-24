@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 
 use cairn_domain::decision::SegmentSource;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,7 @@ use crate::wire::systemone::segments::{SegmentCheckReply, SegmentCheckRequest, S
 const MAX_ENTRIES: usize = 4096;
 const MAX_MODELS: usize = 32;
 const MAX_PERSISTED_BYTES: usize = 4 * 1024 * 1024;
+const CONFIRMATION_WINDOW: Duration = Duration::from_secs(30);
 const TEMP_PREFIX: &str = ".segment-ids-";
 
 #[derive(Debug, Clone, Copy)]
@@ -36,53 +37,155 @@ struct Key {
     content: [u8; 32],
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SegmentIds {
     directory: Option<PathBuf>,
+    confirmation_window: Duration,
+    // WHY: `persisting` is always taken before `state`, never while holding it.
+    persisting: Mutex<()>,
     state: Mutex<Cache>,
+}
+
+impl Default for SegmentIds {
+    fn default() -> Self {
+        Self {
+            directory: None,
+            confirmation_window: CONFIRMATION_WINDOW,
+            persisting: Mutex::default(),
+            state: Mutex::default(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct Cache {
     models: HashMap<String, ModelIds>,
+    builds: HashMap<Key, Arc<Build>>,
+    writing: Option<String>,
     clock: u64,
     disk_ready: bool,
 }
 
 #[derive(Debug, Default)]
 struct ModelIds {
-    ids: HashMap<Arc<Key>, (String, u64)>,
+    admitted: u64,
+    ids: HashMap<Arc<Key>, Entry>,
     order: BTreeMap<u64, Arc<Key>>,
     used: u64,
-    dirty: bool,
+    unsaved_change: Option<u64>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    id: String,
+    used: u64,
+    settled: u64,
+    confirmed_at: Option<Instant>,
+}
+
+struct Snapshot {
+    admitted: u64,
+    changed: u64,
+    newest_first: Vec<(Arc<Key>, String)>,
+}
+
+#[derive(Debug, Default)]
+struct Build {
+    outcome: Mutex<BuildOutcome>,
+    settled: Condvar,
+}
+
+#[derive(Debug, Default)]
+enum BuildOutcome {
+    #[default]
+    Running,
+    Built(String),
+    Failed,
+}
+
+impl Build {
+    fn wait(&self, timeout: Duration) -> Result<Option<String>, CompletionError> {
+        let outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        let (outcome, _) = self
+            .settled
+            .wait_timeout_while(outcome, timeout, |outcome| {
+                matches!(outcome, BuildOutcome::Running)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        match &*outcome {
+            BuildOutcome::Running => Err(CompletionError::Timeout),
+            BuildOutcome::Built(id) => Ok(Some(id.clone())),
+            BuildOutcome::Failed => Ok(None),
+        }
+    }
+}
+
+struct BuildLead<'a> {
+    ids: &'a SegmentIds,
+    key: &'a Key,
+    build: Arc<Build>,
+    built: Option<String>,
+}
+
+impl BuildLead<'_> {
+    fn finish(mut self, id: String) {
+        self.built = Some(id);
+    }
+}
+
+impl Drop for BuildLead<'_> {
+    fn drop(&mut self) {
+        let built = self.built.take();
+        let mut state = self.ids.state();
+        // WHY: an eviction reported during the build removes this slot, because the build
+        // may predate the eviction; its ID must then not be cached as confirmed.
+        let current = state
+            .builds
+            .get(self.key)
+            .is_some_and(|build| Arc::ptr_eq(build, &self.build));
+        if current {
+            state.builds.remove(self.key);
+            if let Some(id) = &built {
+                state.put(self.key.clone(), id.clone(), self.ids.directory.as_deref());
+            }
+        }
+        drop(state);
+        *self.build.outcome.lock().unwrap_or_else(|e| e.into_inner()) = match built {
+            Some(id) => BuildOutcome::Built(id),
+            None => BuildOutcome::Failed,
+        };
+        self.build.settled.notify_all();
+    }
+}
+
+enum Claim<'a> {
+    Fresh(String),
+    Lead(BuildLead<'a>),
+    Join(Arc<Build>),
 }
 
 impl ModelIds {
-    fn get(&mut self, key: &Key, tick: u64, expected: Option<&str>) -> Option<String> {
-        let (stored, (id, previous)) = self.ids.get_key_value(key)?;
-        if expected.is_some_and(|expected| id != expected) {
-            return None;
-        }
-        let id = id.clone();
+    fn get(&mut self, key: &Key, tick: u64) -> Option<&mut Entry> {
+        let (stored, entry) = self.ids.get_key_value(key)?;
+        let stored = Arc::clone(stored);
+        self.order.remove(&entry.used);
+        self.order.insert(tick, Arc::clone(&stored));
         self.used = tick;
-        if self
-            .order
-            .last_key_value()
-            .is_some_and(|(last, _)| last != previous)
-        {
-            let stored = Arc::clone(stored);
-            self.order.remove(previous);
-            self.order.insert(tick, Arc::clone(&stored));
-            self.ids.get_mut(&stored).expect("key is indexed").1 = tick;
-            self.dirty = true;
-        }
-        Some(id)
+        let entry = self.ids.get_mut(&stored).expect("key is indexed");
+        entry.used = tick;
+        Some(entry)
     }
 
-    fn put(&mut self, key: Key, id: String, tick: u64) {
+    fn put(&mut self, key: Key, id: String, tick: u64, confirmed_at: Option<Instant>) {
         let key = Arc::new(key);
-        if let Some((_, previous)) = self.ids.insert(Arc::clone(&key), (id, tick)) {
-            self.order.remove(&previous);
+        let entry = Entry {
+            id,
+            used: tick,
+            settled: tick,
+            confirmed_at,
+        };
+        if let Some(previous) = self.ids.insert(Arc::clone(&key), entry) {
+            self.order.remove(&previous.used);
         }
         self.order.insert(tick, key);
         if self.ids.len() > MAX_ENTRIES {
@@ -90,13 +193,19 @@ impl ModelIds {
             self.ids.remove(&oldest);
         }
         self.used = tick;
-        self.dirty = true;
+        self.unsaved_change = Some(tick);
     }
 
-    fn remove(&mut self, key: &Key) {
-        if let Some((_, tick)) = self.ids.remove(key) {
-            self.order.remove(&tick);
-            self.dirty = true;
+    fn answers(&self, key: &Key, id: &str, asked: u64) -> bool {
+        self.ids
+            .get(key)
+            .is_some_and(|entry| entry.id == id && entry.settled < asked)
+    }
+
+    fn remove(&mut self, key: &Key, tick: u64) {
+        if let Some(entry) = self.ids.remove(key) {
+            self.order.remove(&entry.used);
+            self.unsaved_change = Some(tick);
         }
     }
 
@@ -121,16 +230,31 @@ impl ModelIds {
         }
         for (key, id) in entries {
             *clock += 1;
-            self.put(key, id, *clock);
+            self.put(key, id, *clock, None);
         }
-        self.dirty = false;
+        self.unsaved_change = None;
     }
 
+    fn snapshot(&self) -> Option<Snapshot> {
+        Some(Snapshot {
+            admitted: self.admitted,
+            changed: self.unsaved_change?,
+            newest_first: self
+                .order
+                .values()
+                .rev()
+                .map(|key| (Arc::clone(key), self.ids[key].id.clone()))
+                .collect(),
+        })
+    }
+}
+
+impl Snapshot {
     fn write(&self, path: &Path, directory: &Path) -> io::Result<()> {
         let mut newest_first = Vec::new();
         let mut size = 2;
-        for key in self.order.values().rev() {
-            let bytes = serde_json::to_vec(&(key.as_ref(), &self.ids[key].0))?;
+        for (key, id) in &self.newest_first {
+            let bytes = serde_json::to_vec(&(key.as_ref(), id))?;
             let entry_size = bytes.len() + usize::from(!newest_first.is_empty());
             if bytes.len() > MAX_PERSISTED_BYTES - 2 {
                 continue;
@@ -216,6 +340,15 @@ impl Cache {
         self.clock
     }
 
+    fn put(&mut self, key: Key, id: String, directory: Option<&Path>) {
+        self.admit(&key.model, directory);
+        let tick = self.tick();
+        self.models
+            .get_mut(&key.model)
+            .expect("model is admitted")
+            .put(key, id, tick, Some(Instant::now()));
+    }
+
     fn admit(&mut self, model: &str, directory: Option<&Path>) {
         if self.models.contains_key(model) {
             return;
@@ -232,12 +365,15 @@ impl Cache {
             let oldest = oldest.clone();
             self.models.remove(&oldest);
         }
-        let used = self.tick();
+        let tick = self.tick();
         let mut bucket = ModelIds {
-            used,
+            admitted: tick,
+            used: tick,
             ..ModelIds::default()
         };
-        if self.disk_ready {
+        // WHY: a model admitted while its file is being written was evicted after that
+        // snapshot was taken, so whatever the file holds is obsolete.
+        if self.disk_ready && self.writing.as_deref() != Some(model) {
             if let Some(directory) = directory {
                 bucket.read(&model_path(directory, model), model, &mut self.clock);
             }
@@ -294,7 +430,7 @@ impl SegmentIds {
         let Some(directory) = self.directory.as_deref() else {
             return Ok(());
         };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state();
         state.prepare_disk(directory)?;
         state.admit(model, Some(directory));
         let tick = state.tick();
@@ -306,12 +442,25 @@ impl SegmentIds {
         let Some(directory) = self.directory.as_deref() else {
             return Ok(());
         };
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.models.get(model).is_some_and(|ids| ids.dirty) {
+        let unsaved = |ids: &ModelIds| ids.unsaved_change.is_some();
+        if !self.state().models.get(model).is_some_and(unsaved) {
             return Ok(());
         }
-        state.prepare_disk(directory)?;
+        let _persisting = self.persisting.lock().unwrap_or_else(|e| e.into_inner());
         let path = model_path(directory, model);
+        let Some(snapshot) = self.snapshot(model, directory, &path)? else {
+            return Ok(());
+        };
+        let written = snapshot.write(&path, directory);
+        self.settle(model, &snapshot, &path, written)
+    }
+
+    fn snapshot(&self, model: &str, directory: &Path, path: &Path) -> io::Result<Option<Snapshot>> {
+        let mut state = self.state();
+        let Some(snapshot) = state.models.get(model).and_then(ModelIds::snapshot) else {
+            return Ok(None);
+        };
+        state.prepare_disk(directory)?;
         if !path.try_exists()? {
             let resident = state
                 .models
@@ -320,41 +469,103 @@ impl SegmentIds {
                 .collect();
             prune(directory, MAX_MODELS - 1, false, &resident)?;
         }
-        let ids = state.models.get_mut(model).expect("model is dirty");
-        ids.write(&path, directory)?;
-        ids.dirty = false;
+        state.writing = Some(model.to_owned());
+        Ok(Some(snapshot))
+    }
+
+    fn settle(
+        &self,
+        model: &str,
+        snapshot: &Snapshot,
+        path: &Path,
+        written: io::Result<()>,
+    ) -> io::Result<()> {
+        let mut state = self.state();
+        state.writing = None;
+        written?;
+        let Some(ids) = state
+            .models
+            .get_mut(model)
+            .filter(|ids| ids.admitted == snapshot.admitted)
+        else {
+            return remove_file(path);
+        };
+        if ids.unsaved_change == Some(snapshot.changed) {
+            ids.unsaved_change = None;
+        }
         Ok(())
     }
 
-    fn get(&self, key: &Key) -> Option<String> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let tick = state.tick();
-        state.models.get_mut(&key.model)?.get(key, tick, None)
+    fn state(&self) -> MutexGuard<'_, Cache> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn confirmed(&self, key: &Key, id: &str) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn is_fresh(&self, entry: &Entry) -> bool {
+        entry
+            .confirmed_at
+            .is_some_and(|at| at.elapsed() < self.confirmation_window)
+    }
+
+    fn cached(&self, key: &Key) -> Option<(String, bool)> {
+        let mut state = self.state();
         let tick = state.tick();
-        if let Some(ids) = state.models.get_mut(&key.model) {
-            ids.get(key, tick, Some(id));
+        let entry = state.models.get_mut(&key.model)?.get(key, tick)?;
+        Some((entry.id.clone(), self.is_fresh(entry)))
+    }
+
+    fn claim<'a>(&'a self, key: &'a Key) -> Claim<'a> {
+        let mut state = self.state();
+        let tick = state.tick();
+        if let Some(entry) = state
+            .models
+            .get_mut(&key.model)
+            .and_then(|ids| ids.get(key, tick))
+            .filter(|entry| self.is_fresh(entry))
+        {
+            return Claim::Fresh(entry.id.clone());
+        }
+        if let Some(build) = state.builds.get(key) {
+            return Claim::Join(Arc::clone(build));
+        }
+        let build = Arc::<Build>::default();
+        state.builds.insert(key.clone(), Arc::clone(&build));
+        Claim::Lead(BuildLead {
+            ids: self,
+            key,
+            build,
+            built: None,
+        })
+    }
+
+    fn tick(&self) -> u64 {
+        self.state().tick()
+    }
+
+    fn confirmed(&self, key: &Key, id: &str, asked: u64) {
+        let mut state = self.state();
+        let tick = state.tick();
+        let Some(ids) = state.models.get_mut(&key.model) else {
+            return;
+        };
+        if ids.answers(key, id, asked) {
+            let entry = ids.get(key, tick).expect("key is indexed");
+            entry.confirmed_at = Some(Instant::now());
         }
     }
 
-    fn put(&self, key: Key, id: String) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.admit(&key.model, self.directory.as_deref());
+    fn missing(&self, key: &Key, id: &str, asked: u64) {
+        let mut state = self.state();
         let tick = state.tick();
-        state
-            .models
-            .get_mut(&key.model)
-            .expect("model is admitted")
-            .put(key, id, tick);
+        let Some(ids) = state.models.get_mut(&key.model) else {
+            return;
+        };
+        if ids.answers(key, id, asked) {
+            ids.remove(key, tick);
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.state()
             .models
             .values()
             .map(|model| model.ids.len())
@@ -371,19 +582,24 @@ impl SegmentIds {
         sources: &[SegmentSource],
         missing: &[String],
     ) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(ids) = state.models.get_mut(target.model) else {
-            return;
-        };
+        let mut state = self.state();
+        let tick = state.tick();
         for source in sources {
             let key = key(target, source);
-            if missing.is_empty()
-                || ids
-                    .ids
-                    .get(&key)
-                    .is_some_and(|(id, _)| missing.contains(id))
-            {
-                ids.remove(&key);
+            state.builds.remove(&key);
+            let Some(ids) = state.models.get_mut(target.model) else {
+                continue;
+            };
+            let Some(entry) = ids.ids.get_mut(&key) else {
+                continue;
+            };
+            if missing.is_empty() || missing.contains(&entry.id) {
+                ids.remove(&key, tick);
+            } else {
+                // WHY: a server can name only the first segment it found evicted, so the
+                // rest of the mount is checked again before the next send.
+                entry.confirmed_at = None;
+                entry.settled = tick;
             }
         }
     }
@@ -454,17 +670,19 @@ pub fn ensure_segments(
     timeout: &dyn Fn() -> Result<Duration, CompletionError>,
 ) -> Result<(Vec<String>, SegmentStats), CompletionError> {
     let mut stats = SegmentStats::default();
-    let mut checked = HashMap::new();
-    for source in sources {
-        let key = key(target, source);
-        if let Some(id) = ids.get(&key) {
-            checked.insert(key, id);
+    let keys: Vec<_> = sources.iter().map(|source| key(target, source)).collect();
+    let mut held = HashMap::new();
+    let mut stale = HashMap::new();
+    for key in &keys {
+        if let Some((id, fresh)) = ids.cached(key) {
+            if fresh { &mut held } else { &mut stale }.insert(key, id);
         }
     }
-    if !checked.is_empty() {
-        let mut requested: Vec<_> = checked.values().cloned().collect();
+    if !stale.is_empty() {
+        let mut requested: Vec<_> = stale.values().cloned().collect();
         requested.sort_unstable();
         requested.dedup();
+        let asked = ids.tick();
         let reply = check_segments(complete, target, &requested, timeout()?)?;
         let mut reported: Vec<_> = reply
             .present
@@ -481,46 +699,78 @@ pub fn ensure_segments(
                 "segment check did not account for each requested ID exactly once".into(),
             ));
         }
-        if !reply.missing.is_empty() {
-            ids.invalidate(target, sources, &reply.missing);
-            checked.retain(|_, id| !reply.missing.contains(id));
+        for key in &keys {
+            let Some(id) = stale.remove(key).or_else(|| held.remove(key)) else {
+                continue;
+            };
+            if reply.missing.contains(&id) {
+                ids.missing(key, &id, asked);
+                continue;
+            }
+            if reply.present.contains(&id) {
+                ids.confirmed(key, &id, asked);
+            }
+            held.insert(key, id);
         }
     }
 
-    stats.checked_hits = checked.len();
-    let ordered: Result<Vec<_>, CompletionError> = sources
-        .iter()
-        .map(|source| {
-            let key = key(target, source);
-            if let Some(id) = checked.get(&key) {
-                ids.confirmed(&key, id);
-                return Ok(id.clone());
+    stats.checked_hits = held.len();
+    let mut ordered = Vec::with_capacity(sources.len());
+    for (source, key) in sources.iter().zip(&keys) {
+        let id = match held.get(key) {
+            Some(id) => id.clone(),
+            None => {
+                let id = build_segment(complete, target, source, key, ids, timeout, &mut stats)?;
+                held.insert(key, id.clone());
+                id
             }
-            let request = SegmentRequest {
-                model: target.model.to_string(),
-                content: source.content.clone(),
-                path: source.path.clone(),
-                codec: target.codec.map(str::to_string),
-                frame: target.frame.map(str::to_string),
-            };
-            let built = complete
-                .complete(CompletionCall::whole(
-                    CompletionWire::Segments(target.endpoint),
-                    request.body(),
-                    timeout()?,
-                ))?
-                .into_segment()?;
-            if built.built {
-                stats.built += 1;
-            } else {
-                stats.server_hits += 1;
-            }
-            checked.insert(key.clone(), built.segment.clone());
-            ids.put(key, built.segment.clone());
-            Ok(built.segment)
-        })
-        .collect();
-    Ok((ordered?, stats))
+        };
+        ordered.push(id);
+    }
+    Ok((ordered, stats))
+}
+
+fn build_segment(
+    complete: &dyn Complete,
+    target: SegmentTarget<'_>,
+    source: &SegmentSource,
+    key: &Key,
+    ids: &SegmentIds,
+    timeout: &dyn Fn() -> Result<Duration, CompletionError>,
+    stats: &mut SegmentStats,
+) -> Result<String, CompletionError> {
+    let lead = loop {
+        let shared = match ids.claim(key) {
+            Claim::Fresh(id) => Some(id),
+            Claim::Join(build) => build.wait(timeout()?)?,
+            Claim::Lead(lead) => break lead,
+        };
+        if let Some(id) = shared {
+            stats.checked_hits += 1;
+            return Ok(id);
+        }
+    };
+    let request = SegmentRequest {
+        model: target.model.to_string(),
+        content: source.content.clone(),
+        path: source.path.clone(),
+        codec: target.codec.map(str::to_string),
+        frame: target.frame.map(str::to_string),
+    };
+    let reply = complete
+        .complete(CompletionCall::whole(
+            CompletionWire::Segments(target.endpoint),
+            request.body(),
+            timeout()?,
+        ))?
+        .into_segment()?;
+    if reply.built {
+        stats.built += 1;
+    } else {
+        stats.server_hits += 1;
+    }
+    lead.finish(reply.segment.clone());
+    Ok(reply.segment)
 }
 
 pub fn check_segments(
@@ -546,6 +796,386 @@ pub fn check_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interface::complete::CompletionReply;
+    use serde_json::json;
+    use std::sync::mpsc;
+    use std::thread;
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    impl SegmentIds {
+        pub(in crate::decide) fn with_confirmation_window(mut self, window: Duration) -> Self {
+            self.confirmation_window = window;
+            self
+        }
+
+        fn get(&self, key: &Key) -> Option<String> {
+            self.cached(key).map(|(id, _)| id)
+        }
+
+        fn put(&self, key: Key, id: String) {
+            self.state().put(key, id, self.directory.as_deref());
+        }
+    }
+
+    fn endpoint() -> DecisionsEndpoint {
+        DecisionsEndpoint {
+            provider_name: "test".into(),
+            backend_key: "test".into(),
+            url: "http://localhost:9/v1/systemone".into(),
+            headers: Vec::new(),
+            context_limits: None,
+            extras: Default::default(),
+            withdrawal: None,
+        }
+    }
+
+    fn target(endpoint: &DecisionsEndpoint) -> SegmentTarget<'_> {
+        SegmentTarget {
+            endpoint,
+            model: "a",
+            codec: None,
+            frame: None,
+        }
+    }
+
+    fn files(names: &[&str]) -> Vec<SegmentSource> {
+        names
+            .iter()
+            .map(|name| SegmentSource {
+                path: (*name).into(),
+                content: (*name).into(),
+            })
+            .collect()
+    }
+
+    struct Server<F>(Mutex<Vec<String>>, F);
+
+    impl<F: Fn(usize) -> Result<(), CompletionError> + Send + Sync> Complete for Server<F> {
+        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+            let CompletionWire::Segments(_) = call.wire else {
+                panic!("only builds are expected");
+            };
+            let path = call.body["path"].as_str().unwrap().to_string();
+            let index = {
+                let mut builds = self.0.lock().unwrap();
+                builds.push(path.clone());
+                builds.len() - 1
+            };
+            (self.1)(index)?;
+            Ok(CompletionReply::Segment(
+                serde_json::from_value(json!({"segment": path, "built": true})).unwrap(),
+            ))
+        }
+    }
+
+    fn wait_for_joiners(ids: &SegmentIds, key: &Key, joiners: usize) {
+        let deadline = Instant::now() + LONG;
+        let held_by_slot_and_leader = 2;
+        while ids.state().builds.get(key).map_or(0, Arc::strong_count)
+            < joiners + held_by_slot_and_leader
+        {
+            assert!(Instant::now() < deadline, "callers never joined the build");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn concurrent_cold_callers_share_one_build_per_key() {
+        let endpoint = endpoint();
+        let target = target(&endpoint);
+        let sources = files(&["a.rs", "b.rs"]);
+        let ids = SegmentIds::default();
+        let first = key(target, &sources[0]);
+        let server = Server(Mutex::default(), |index| {
+            if index == 0 {
+                wait_for_joiners(&ids, &first, 3);
+            }
+            Ok(())
+        });
+        let mut total = SegmentStats::default();
+        thread::scope(|scope| {
+            let callers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| ensure_segments(&server, target, &sources, &ids, &|| Ok(LONG)))
+                })
+                .collect();
+            for caller in callers {
+                let (built, stats) = caller.join().unwrap().unwrap();
+                assert_eq!(built, ["a.rs", "b.rs"]);
+                total.add(stats);
+            }
+        });
+        assert_eq!(*server.0.lock().unwrap(), ["a.rs", "b.rs"]);
+        assert_eq!((total.built, total.checked_hits), (2, 6));
+        assert!(ids.state().builds.is_empty());
+    }
+
+    #[test]
+    fn a_waiter_takes_over_when_the_leader_fails_or_panics() {
+        for panics in [false, true] {
+            let endpoint = endpoint();
+            let target = target(&endpoint);
+            let sources = files(&["a.rs"]);
+            let ids = SegmentIds::default();
+            let only = key(target, &sources[0]);
+            let server = Server(Mutex::default(), |index| {
+                if index > 0 {
+                    return Ok(());
+                }
+                wait_for_joiners(&ids, &only, 2);
+                assert!(!panics, "the leader panics");
+                Err(CompletionError::Timeout)
+            });
+            let outcomes: Vec<_> = thread::scope(|scope| {
+                let callers: Vec<_> = (0..3)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            ensure_segments(&server, target, &sources, &ids, &|| Ok(LONG))
+                        })
+                    })
+                    .collect();
+                callers.into_iter().map(|caller| caller.join()).collect()
+            });
+            let served = outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, Ok(Ok(_))))
+                .count();
+            assert_eq!(served, 2);
+            assert_eq!(
+                outcomes.iter().filter(|o| o.is_err()).count(),
+                panics as usize
+            );
+            assert_eq!(server.0.lock().unwrap().len(), 2);
+            assert!(ids.state().builds.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_waiter_stops_at_its_own_deadline_and_the_leader_continues() {
+        let endpoint = endpoint();
+        let target = target(&endpoint);
+        let sources = files(&["a.rs"]);
+        let ids = SegmentIds::default();
+        let (started, leading) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (started, released) = (Mutex::new(started), Mutex::new(released));
+        let server = Server(Mutex::default(), |_| {
+            started.lock().unwrap().send(()).unwrap();
+            released.lock().unwrap().recv_timeout(LONG).unwrap();
+            Ok(())
+        });
+        thread::scope(|scope| {
+            let leader =
+                scope.spawn(|| ensure_segments(&server, target, &sources, &ids, &|| Ok(LONG)));
+            leading.recv_timeout(LONG).unwrap();
+            let waiter = ensure_segments(&server, target, &sources, &ids, &|| {
+                Ok(Duration::from_millis(20))
+            });
+            release.send(()).unwrap();
+            assert!(matches!(waiter, Err(CompletionError::Timeout)));
+            assert_eq!(leader.join().unwrap().unwrap().1.built, 1);
+        });
+        assert_eq!(server.0.lock().unwrap().len(), 1);
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn warm_hits_leave_the_file_alone_and_changes_reach_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SegmentIds::with_directory(dir.path().into());
+        let endpoint = endpoint();
+        let target = target(&endpoint);
+        let sources = files(&["a.rs", "b.rs"]);
+        let [a, b] = [0, 1].map(|index| key(target, &sources[index]));
+        cache.put(a.clone(), "a".into());
+        cache.put(b.clone(), "b".into());
+        cache.persist("a").unwrap();
+        let path = model_path(dir.path(), "a");
+        fs::remove_file(&path).unwrap();
+        cache.get(&a);
+        cache.confirmed(&b, "b", cache.tick());
+        assert!(matches!(cache.claim(&a), Claim::Fresh(_)));
+        cache.persist("a").unwrap();
+        assert!(!path.exists(), "a hit does not write");
+
+        cache.invalidate(target, &sources, &["a".into()]);
+        cache.persist("a").unwrap();
+        let restored = SegmentIds::with_directory(dir.path().into());
+        restored.restore("a").unwrap();
+        assert_eq!(restored.get(&a), None);
+        assert_eq!(restored.cached(&b), Some(("b".into(), false)));
+    }
+
+    #[test]
+    fn a_change_during_a_write_is_saved_by_the_next_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SegmentIds::with_directory(dir.path().into());
+        let path = model_path(dir.path(), "m");
+        cache.put(entry("m", 0), "first".into());
+        let snapshot = cache.snapshot("m", dir.path(), &path).unwrap().unwrap();
+        cache.put(entry("m", 1), "second".into());
+        let written = snapshot.write(&path, dir.path());
+        cache.settle("m", &snapshot, &path, written).unwrap();
+        cache.persist("m").unwrap();
+        let restored = SegmentIds::with_directory(dir.path().into());
+        restored.restore("m").unwrap();
+        assert_eq!(restored.len(), 2);
+    }
+
+    struct Checker<F>(F);
+
+    impl<F: Fn() -> SegmentCheckReply + Send + Sync> Complete for Checker<F> {
+        fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError> {
+            let CompletionWire::SegmentCheck(_) = call.wire else {
+                panic!("only a check is expected");
+            };
+            Ok(CompletionReply::SegmentCheck((self.0)()))
+        }
+    }
+
+    #[test]
+    fn a_check_that_predates_an_eviction_does_not_confirm() {
+        let endpoint = endpoint();
+        let target = target(&endpoint);
+        let sources = files(&["a.rs", "b.rs"]);
+        let ids = SegmentIds::default();
+        let [a, b] = [0, 1].map(|index| key(target, &sources[index]));
+        for (key, id) in [(&a, "a"), (&b, "b")] {
+            ids.put(key.clone(), id.into());
+        }
+        ids.invalidate(target, &sources, &["other".into()]);
+        let (started, checking) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (started, released) = (Mutex::new(started), Mutex::new(released));
+        let checker = Checker(|| {
+            started.lock().unwrap().send(()).unwrap();
+            released.lock().unwrap().recv_timeout(LONG).unwrap();
+            SegmentCheckReply {
+                present: vec!["a".into(), "b".into()],
+                missing: Vec::new(),
+                hits: 2,
+                total: 2,
+            }
+        });
+        thread::scope(|scope| {
+            let check =
+                scope.spawn(|| ensure_segments(&checker, target, &sources, &ids, &|| Ok(LONG)));
+            checking.recv_timeout(LONG).unwrap();
+            ids.invalidate(target, &sources, &["a".into()]);
+            release.send(()).unwrap();
+            check.join().unwrap().unwrap();
+        });
+        assert_eq!(ids.get(&a), None);
+        assert_eq!(ids.cached(&b), Some(("b".into(), false)));
+        ids.confirmed(&b, "b", ids.tick());
+        assert_eq!(ids.cached(&b), Some(("b".into(), true)));
+    }
+
+    #[test]
+    fn a_late_missing_reply_keeps_a_segment_rebuilt_since_it_was_asked() {
+        let endpoint = endpoint();
+        let target = target(&endpoint);
+        let sources = files(&["a.rs"]);
+        let ids = SegmentIds::default();
+        let a = key(target, &sources[0]);
+        ids.put(a.clone(), "a".into());
+        ids.invalidate(target, &sources, &["other".into()]);
+        let checker = Checker(|| {
+            ids.put(a.clone(), "a".into());
+            SegmentCheckReply {
+                present: Vec::new(),
+                missing: vec!["a".into()],
+                hits: 0,
+                total: 1,
+            }
+        });
+        let (mounted, stats) =
+            ensure_segments(&checker, target, &sources, &ids, &|| Ok(LONG)).unwrap();
+        assert_eq!(mounted, ["a"]);
+        assert_eq!((stats.checked_hits, stats.built), (1, 0));
+    }
+
+    #[test]
+    fn a_build_that_predates_an_eviction_is_not_cached() {
+        let endpoint = endpoint();
+        let target = target(&endpoint);
+        let sources = files(&["a.rs"]);
+        let ids = SegmentIds::default();
+        let server = Server(Mutex::default(), |index| {
+            if index == 0 {
+                ids.invalidate(target, &sources, &["a.rs".into()]);
+            }
+            Ok(())
+        });
+        for cached in [0, 1] {
+            ensure_segments(&server, target, &sources, &ids, &|| Ok(LONG)).unwrap();
+            assert_eq!(ids.len(), cached);
+            assert!(ids.state().builds.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_model_readmitted_during_its_write_does_not_regain_its_old_entries() {
+        for renamed_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = SegmentIds::with_directory(dir.path().into());
+            let path = model_path(dir.path(), "m");
+            cache.put(entry("m", 0), "old".into());
+            let snapshot = cache.snapshot("m", dir.path(), &path).unwrap().unwrap();
+            for i in 0..MAX_MODELS {
+                cache.restore(&format!("other-{i}")).unwrap();
+            }
+            let written = if renamed_first {
+                let written = snapshot.write(&path, dir.path());
+                assert!(path.exists());
+                cache.restore("m").unwrap();
+                written
+            } else {
+                cache.restore("m").unwrap();
+                snapshot.write(&path, dir.path())
+            };
+            assert_eq!(cache.get(&entry("m", 0)), None);
+            cache.settle("m", &snapshot, &path, written).unwrap();
+            assert!(!path.exists());
+
+            cache.put(entry("m", 1), "new".into());
+            cache.persist("m").unwrap();
+            let restored = SegmentIds::with_directory(dir.path().into());
+            restored.restore("m").unwrap();
+            assert_eq!(restored.get(&entry("m", 0)), None);
+            assert_eq!(restored.get(&entry("m", 1)).as_deref(), Some("new"));
+        }
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_change_and_the_model_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SegmentIds::with_directory(dir.path().into());
+        let path = model_path(dir.path(), "m");
+        cache.put(entry("m", 0), "id".into());
+        let snapshot = cache.snapshot("m", dir.path(), &path).unwrap().unwrap();
+        let failed = Err(io::Error::other("disk full"));
+        assert!(cache.settle("m", &snapshot, &path, failed).is_err());
+        assert!(cache.state().writing.is_none());
+        cache.persist("m").unwrap();
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_model_evicted_during_its_write_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = SegmentIds::with_directory(dir.path().into());
+        let path = model_path(dir.path(), "m");
+        cache.put(entry("m", 0), "id".into());
+        let snapshot = cache.snapshot("m", dir.path(), &path).unwrap().unwrap();
+        for i in 0..MAX_MODELS {
+            cache.restore(&format!("other-{i}")).unwrap();
+        }
+        let written = snapshot.write(&path, dir.path());
+        cache.settle("m", &snapshot, &path, written).unwrap();
+        assert!(!path.exists());
+    }
 
     fn entry(model: &str, index: usize) -> Key {
         Key {
@@ -569,8 +1199,8 @@ mod tests {
             cache.put(entry("a", i), "id".into());
         }
         assert_eq!(cache.get(&first).as_deref(), Some("id"));
-        cache.confirmed(&second, "id");
-        cache.confirmed(&entry("a", 2), "stale-id");
+        cache.confirmed(&second, "id", cache.tick());
+        cache.confirmed(&entry("a", 2), "stale-id", cache.tick());
         cache.put(entry("a", MAX_ENTRIES), "new".into());
         assert_eq!(cache.get(&entry("a", 2)), None);
         assert_eq!(cache.get(&first).as_deref(), Some("id"));
@@ -582,35 +1212,13 @@ mod tests {
     #[test]
     fn invalidation_is_scoped_to_matching_sources_ids_and_model() {
         let cache = SegmentIds::default();
-        let endpoint = DecisionsEndpoint {
-            provider_name: "test".into(),
-            backend_key: "test".into(),
-            url: "http://localhost:9/v1/systemone".into(),
-            headers: Vec::new(),
-            context_limits: None,
-            extras: Default::default(),
-            withdrawal: None,
-        };
-        let target = SegmentTarget {
-            endpoint: &endpoint,
-            model: "a",
-            codec: None,
-            frame: None,
-        };
+        let endpoint = endpoint();
+        let target = target(&endpoint);
         let other = SegmentTarget {
             model: "b",
             ..target
         };
-        let sources = [
-            SegmentSource {
-                path: "a.rs".into(),
-                content: "a".into(),
-            },
-            SegmentSource {
-                path: "b.rs".into(),
-                content: "b".into(),
-            },
-        ];
+        let sources = files(&["a.rs", "b.rs"]);
         let a = key(target, &sources[0]);
         let b = key(target, &sources[1]);
         let other_a = key(other, &sources[0]);
@@ -620,6 +1228,8 @@ mod tests {
         cache.invalidate(target, &sources, &["missing".into()]);
         assert_eq!(cache.get(&a), None);
         assert_eq!(cache.get(&b).as_deref(), Some("present"));
+        assert_eq!(cache.cached(&b), Some(("present".into(), false)));
+        assert_eq!(cache.cached(&other_a), Some(("missing".into(), true)));
         assert_eq!(cache.get(&other_a).as_deref(), Some("missing"));
         cache.invalidate(target, &sources, &[]);
         assert_eq!(cache.get(&b), None);
